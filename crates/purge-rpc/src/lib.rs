@@ -181,7 +181,7 @@ mod api_tests {
     use crate::methods::*;
     use crate::sets::{CapSet, STDIO_IN_LIMIT, Transport};
     use crate::table::{
-        CallSet, Dispatcher, METHODS, Method, Notify, Routed, route, serve, write_response,
+        CallSet, Dispatcher, METHODS, Method, Notify, Routed, lookup, route, serve, write_response,
     };
     use crate::timing::{TIMING_LINE_KIND, TimingLine, TimingMark, TimingName, Timings};
 
@@ -380,6 +380,7 @@ mod api_tests {
             },
             ErrorData::Runtime {
                 message: "the harvest store could not be opened".into(),
+                refused: None,
             },
         ]
     }
@@ -437,6 +438,7 @@ mod api_tests {
                     quiet: false,
                 }),
             );
+            put("stdio.kb.list.params", none.clone());
             put(
                 "stdio.cancel.params",
                 v(CancelParams {
@@ -519,6 +521,20 @@ mod api_tests {
                     outcome: RunOutcome::Success,
                 }),
             );
+            put(
+                "stdio.kb.list.result",
+                v(KbList {
+                    packs: vec![KbPackInfo {
+                        id: "mozilla-firefox".into(),
+                        version: 1,
+                        title: "Mozilla Firefox".into(),
+                        programs: vec![
+                            "Mozilla Firefox".into(),
+                            "Mozilla Maintenance Service".into(),
+                        ],
+                    }],
+                }),
+            );
 
             put("pipe.engine.hello.params", none.clone());
             put(
@@ -553,12 +569,21 @@ mod api_tests {
                 v(LeftoversScanParams::Session(ScanSessionParams {
                     session_id: uid(),
                     forced: false,
+                    other_profiles: false,
                 })),
             );
             put(
                 "pipe.leftovers.scan.params.stored",
                 v(LeftoversScanParams::Stored(ScanStoredParams {
                     program_id: git(),
+                    other_profiles: false,
+                })),
+            );
+            put(
+                "pipe.leftovers.scan.params.path",
+                v(LeftoversScanParams::Path(ScanPathParams {
+                    path: "D:\\PortableApps\\Notepad2".parse().unwrap(),
+                    other_profiles: true,
                 })),
             );
             put(
@@ -630,7 +655,14 @@ mod api_tests {
                     expiry_ids: ne(vec![expiry()]),
                 }),
             );
-            put("pipe.broker.shutdown.params", none);
+            put("pipe.broker.shutdown.params", none.clone());
+            put(
+                "pipe.fingerprints.refresh.params",
+                v(RefreshParams {
+                    program_ids: Some(ne(vec![git(), code_user()])),
+                }),
+            );
+            put("pipe.fingerprints.state.params", none);
             put(
                 "pipe.cancel.params",
                 v(CancelParams {
@@ -651,6 +683,7 @@ mod api_tests {
                             "\"C:\\Program Files\\Git\\unins000.exe\" /SILENT".into(),
                         ),
                         signer: Some("Johannes Schindelin".into()),
+                        uninstaller: UninstallerState::Present,
                         co_products: vec![CoProduct {
                             name: "Git Credential Manager".into(),
                             program_id: None,
@@ -663,6 +696,31 @@ mod api_tests {
                             objects: 0,
                         },
                         warnings: vec![warning()],
+                    }],
+                    timings: None,
+                }),
+            );
+            // A program whose uninstaller cannot run: prepared for a forced removal only.
+            put(
+                "pipe.uninstall.prepare.result.no_command",
+                v(PrepareResult {
+                    programs: vec![Prepared {
+                        program_id: code_user(),
+                        session_id: uid(),
+                        route: Route::Medium,
+                        command: String::new(),
+                        quiet_command: None,
+                        signer: None,
+                        uninstaller: UninstallerState::NoCommand,
+                        co_products: vec![],
+                        running: vec![],
+                        fingerprint_summary: FingerprintSummary {
+                            roots: 1,
+                            files: 210,
+                            registry: 9,
+                            objects: 0,
+                        },
+                        warnings: vec![],
                     }],
                     timings: None,
                 }),
@@ -708,6 +766,7 @@ mod api_tests {
                         (TimingName::FirstProgress, 9_034),
                         (TimingName::ScanComplete, 12_310),
                     ])),
+                    app_name: Some("Git".into()),
                 }),
             );
             put(
@@ -915,6 +974,30 @@ mod api_tests {
                 "pipe.broker.shutdown.result",
                 v(ShutdownResult { exiting: true }),
             );
+            put(
+                "pipe.fingerprints.refresh.result",
+                v(RefreshResult {
+                    recorded: 142,
+                    unchanged: 6,
+                    failed: vec![RefreshFailure {
+                        program: ProgramRef {
+                            program_id: code_user(),
+                            name: "Microsoft Visual Studio Code (User)".into(),
+                        },
+                        reason: "The program belongs to another account.".into(),
+                    }],
+                    removed: 2,
+                    cancelled: false,
+                }),
+            );
+            put(
+                "pipe.fingerprints.state.result",
+                v(FingerprintState {
+                    programs: 151,
+                    recorded: 142,
+                    last: Some(started()),
+                }),
+            );
 
             put(
                 "notification.programs.batch",
@@ -1002,6 +1085,10 @@ mod api_tests {
                 "notification.undo.progress",
                 v(progress(11, "restore", None)),
             );
+            put(
+                "notification.refresh.progress",
+                v(progress(13, "record", Some(git()))),
+            );
 
             for data in all_error_data() {
                 put(
@@ -1009,6 +1096,13 @@ mod api_tests {
                     v(ErrorObject::server(data)),
                 );
             }
+            put(
+                "error.runtime.path_refused",
+                v(ErrorObject::path_refused(
+                    "This folder belongs to Git, which is installed. Use Uninstall.",
+                    PathRefusal::OtherApp { name: "Git".into() },
+                )),
+            );
         }
         samples
     }
@@ -1340,8 +1434,55 @@ mod api_tests {
             forced,
             LeftoversScanParams::Session(ScanSessionParams {
                 session_id: uid(),
-                forced: true
+                forced: true,
+                other_profiles: false,
             })
+        );
+        // M4: the folder form. The three forms decode apart, and an object that carries the
+        // members of two of them is none of them.
+        let path = r#""D:\\PortableApps\\Notepad2""#;
+        let program = r#""HKLM|64|Git_is1""#;
+        for params in [
+            format!(r#"{{"session_id":{session_id},"path":{path}}}"#),
+            format!(r#"{{"program_id":{program},"path":{path}}}"#),
+            format!(r#"{{"session_id":{session_id},"program_id":{program},"path":{path}}}"#),
+            format!(r#"{{"path":{path},"forced":true}}"#),
+            format!(r#"{{"path":{path},"forced":false}}"#),
+            r#"{"path":"C:/Windows"}"#.to_owned(),
+            r#"{"path":"\\\\server\\share\\app"}"#.to_owned(),
+            r#"{"path":null}"#.to_owned(),
+            r#"{"other_profiles":true}"#.to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<LeftoversScanParams>(&params).is_err(),
+                "{params}"
+            );
+        }
+        let read = |params: String| serde_json::from_str::<LeftoversScanParams>(&params).unwrap();
+        assert_eq!(
+            read(format!(r#"{{"path":{path}}}"#)),
+            LeftoversScanParams::Path(ScanPathParams {
+                path: "D:\\PortableApps\\Notepad2".parse().unwrap(),
+                other_profiles: false,
+            })
+        );
+        let by_session = read(format!(
+            r#"{{"session_id":{session_id},"other_profiles":true}}"#
+        ));
+        assert!(matches!(&by_session, LeftoversScanParams::Session(s) if !s.forced));
+        assert!(by_session.other_profiles());
+        let stored = read(format!(
+            r#"{{"program_id":{program},"other_profiles":true}}"#
+        ));
+        assert!(matches!(&stored, LeftoversScanParams::Stored(s) if s.program_id == git()));
+        assert!(stored.other_profiles());
+        // `other_profiles` false is written as before M4: the old forms are byte for byte the same.
+        assert_eq!(
+            v(LeftoversScanParams::Stored(ScanStoredParams {
+                program_id: git(),
+                other_profiles: false,
+            })),
+            json!({"program_id": "HKLM|64|Git_is1"})
         );
         for limit in ["0", "501", "-1", "1.5"] {
             let params = format!(r#"{{"scan_id":{scan},"offset":0,"limit":{limit}}}"#);
@@ -1374,6 +1515,13 @@ mod api_tests {
         "CandidateRef",
     ];
 
+    /// The one path type a broker request may hold (M4, `leftovers.scan {path}`): a bounded string of
+    /// a fixed form, allowed in the schema of `leftovers.scan` and nowhere else.
+    const PATH_TYPE: &str = "FolderPath";
+
+    /// The one request whose sample holds a path, and the member that holds it.
+    const PATH_STEM: &str = "pipe.leftovers.scan.params.path";
+
     fn walk(
         node: &Value,
         defs: &Map<String, Value>,
@@ -1395,6 +1543,17 @@ mod api_tests {
                 if def.get("type") != Some(&json!("string")) || def.get("pattern").is_none() {
                     out.push(format!(
                         "{at}: id type {name} is not a string of a fixed form"
+                    ));
+                }
+                return;
+            }
+            if name == PATH_TYPE {
+                if def.get("type") != Some(&json!("string"))
+                    || def.get("pattern").is_none()
+                    || def.get("maxLength").is_none()
+                {
+                    out.push(format!(
+                        "{at}: {name} is not a bounded string of a fixed form"
                     ));
                 }
                 return;
@@ -1486,10 +1645,19 @@ mod api_tests {
                 if transport == Transport::Pipe {
                     walked.insert(dto.type_name.to_string());
                 }
+                let holds_path = schema.to_string().contains(PATH_TYPE);
+                assert_eq!(
+                    holds_path,
+                    dto.type_name == "LeftoversScanParams",
+                    "{} ({}): a path type outside leftovers.scan",
+                    dto.stem,
+                    dto.type_name
+                );
             }
         }
         for name in [
             "NoParams",
+            "RefreshParams",
             "ProgramsParams",
             "RunParams",
             "ObservedParams",
@@ -1636,9 +1804,17 @@ mod api_tests {
             );
             let (mut objects, mut strings) = (Vec::new(), Vec::new());
             positions(fixture, &mut Vec::new(), &mut objects, &mut strings);
+            // The folder form of `leftovers.scan` holds its path at `path` (and only there): that
+            // position takes what `FolderPath` takes, checked below, and nothing else.
+            let is_path = |at: &[Value]| dto.stem == PATH_STEM && at == [json!("path")];
             for object in &objects {
                 for member in ["path", "target", "fingerprint", "scan", "plan", "document"] {
                     for extra in [json!(PATHS[0]), json!({"items": []}), Value::Null, json!(1)] {
+                        if is_path(&[object.clone(), vec![json!(member)]].concat())
+                            && extra.is_string()
+                        {
+                            continue;
+                        }
                         let mut mutated = fixture.clone();
                         at_mut(&mut mutated, object)[member] = extra;
                         assert!(
@@ -1654,11 +1830,17 @@ mod api_tests {
                     for path in PATHS {
                         let mut mutated = fixture.clone();
                         *at_mut(&mut mutated, string) = json!(path);
-                        assert!(
-                            (dto.round_trip)(&mutated.to_string()).is_err(),
-                            "{} took {mutated}",
-                            dto.stem
-                        );
+                        let taken = (dto.round_trip)(&mutated.to_string()).is_ok();
+                        if is_path(string) {
+                            assert_eq!(
+                                taken,
+                                path.parse::<FolderPath>().is_ok(),
+                                "{} at path: {path}",
+                                dto.stem
+                            );
+                            continue;
+                        }
+                        assert!(!taken, "{} took {mutated}", dto.stem);
                         strings_tried += 1;
                     }
                 }
@@ -1707,6 +1889,161 @@ mod api_tests {
         for bad in ["C:\\Windows", "HKLM|64|Git\\x", "HKLM|64|"] {
             assert!(bad.parse::<ProgramId>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_folder_path_has_one_form() {
+        for good in [
+            "D:\\PortableApps\\Notepad2",
+            "c:\\Games\\Some App 2",
+            "E:\\",
+            "C:\\Users\\u\\AppData\\Local\\Ünïcode",
+        ] {
+            let path: FolderPath = good.parse().unwrap_or_else(|e| panic!("{good:?}: {e}"));
+            assert_eq!(path.as_str(), good);
+            assert_eq!(v(&path), json!(good));
+        }
+        let long = format!("C:\\{}", "a".repeat(FolderPath::MAX_CHARS - 3));
+        assert!(long.parse::<FolderPath>().is_ok());
+        let too_long = format!("{long}a");
+        for bad in [
+            "",
+            "C:",
+            "C:dir",
+            "C:/Windows",
+            "C:\\Windows/System32",
+            "\\\\server\\share",
+            "\\\\?\\C:\\Windows",
+            "\\\\.\\PhysicalDrive0",
+            "..\\..\\Windows",
+            "1:\\x",
+            "CC:\\x",
+            "C:\\x:stream",
+            "C:\\x\\*",
+            "C:\\x?",
+            "C:\\x\"",
+            "C:\\x<y>",
+            "C:\\x|y",
+            "C:\\x\ny",
+            "C:\\x\u{0}",
+            "C:\\x\u{7f}",
+            "%SystemRoot%",
+            "HKLM\\SOFTWARE",
+            too_long.as_str(),
+        ] {
+            assert!(bad.parse::<FolderPath>().is_err(), "{bad:?}");
+            assert!(
+                serde_json::from_value::<FolderPath>(json!(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(serde_json::from_value::<FolderPath>(json!(5)).is_err());
+    }
+
+    #[test]
+    fn the_m4_methods_are_served_where_the_plan_says() {
+        let on = |transport, name| lookup(transport, name).map(|spec| spec.method);
+        assert_eq!(on(Transport::Stdio, "fingerprints.refresh"), None);
+        assert_eq!(on(Transport::Stdio, "fingerprints.state"), None);
+        assert_eq!(on(Transport::Pipe, "kb.list"), None);
+        assert_eq!(
+            on(Transport::Pipe, "fingerprints.refresh"),
+            Some(Method::FingerprintsRefresh)
+        );
+        assert_eq!(
+            on(Transport::Pipe, "fingerprints.state"),
+            Some(Method::FingerprintsState)
+        );
+        assert_eq!(on(Transport::Stdio, "kb.list"), Some(Method::KbList));
+        let refresh = Method::FingerprintsRefresh.spec();
+        assert_eq!(refresh.set, CapSet::Execute);
+        assert!(refresh.cancellable && !refresh.consent);
+        assert_eq!(Method::FingerprintsState.spec().set, CapSet::Read);
+        assert_eq!(Method::KbList.spec().set, CapSet::Read);
+        assert_eq!(
+            crate::table::Notice::RefreshProgress.spec().served,
+            crate::table::Served::Pipe
+        );
+        // Through the whole route: -32601 on the other transport.
+        let line = |name| request_line(1, name, &json!({}));
+        assert_eq!(
+            routed::<StdioCall>(&line("fingerprints.refresh")),
+            Err(METHOD_NOT_FOUND)
+        );
+        assert_eq!(routed::<PipeCall>(&line("kb.list")), Err(METHOD_NOT_FOUND));
+        assert_eq!(
+            routed::<PipeCall>(&line("fingerprints.refresh")),
+            Ok(Method::FingerprintsRefresh)
+        );
+        assert_eq!(routed::<StdioCall>(&line("kb.list")), Ok(Method::KbList));
+        // `fingerprints.refresh` takes ids only, at least one when it names any.
+        for params in [
+            r#"{"program_ids":[]}"#,
+            r#"{"program_ids":["C:\\Windows"]}"#,
+            r#"{"all":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RefreshParams>(params).is_err(),
+                "{params}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<RefreshParams>("{}").unwrap(),
+            RefreshParams::default()
+        );
+    }
+
+    #[test]
+    fn the_m4_members_are_optional_and_old_lines_read_as_before() {
+        // A prepared program without the member has its uninstaller; `present` is left out.
+        let mut prepared = samples()["pipe.uninstall.prepare.result"].clone();
+        assert_eq!(prepared["programs"][0].get("uninstaller"), None);
+        let read: PrepareResult = serde_json::from_value(prepared.clone()).unwrap();
+        assert_eq!(read.programs[0].uninstaller, UninstallerState::Present);
+        for (text, state) in [
+            ("no_command", UninstallerState::NoCommand),
+            ("file_missing", UninstallerState::FileMissing),
+        ] {
+            prepared["programs"][0]["uninstaller"] = json!(text);
+            let read: PrepareResult = serde_json::from_value(prepared.clone()).unwrap();
+            assert_eq!(read.programs[0].uninstaller, state);
+        }
+        prepared["programs"][0]["uninstaller"] = json!("broken");
+        assert!(serde_json::from_value::<PrepareResult>(prepared).is_err());
+
+        // A scan result of a broker before M4 has no `app_name`.
+        let mut scan = samples()["pipe.leftovers.scan.result"].clone();
+        scan.as_object_mut().unwrap().remove("app_name");
+        let read: ScanResult = serde_json::from_value(scan.clone()).unwrap();
+        assert_eq!(read.app_name, None);
+        assert_eq!(v(&read), scan);
+
+        // A runtime error without `refused`, and every reason code.
+        let plain = v(ErrorObject::runtime("x"));
+        assert_eq!(plain["data"].as_object().unwrap().len(), 2, "{plain}");
+        for (refused, code) in [
+            (PathRefusal::DenyListed, "deny_listed"),
+            (PathRefusal::OtherApp { name: "Git".into() }, "other_app"),
+            (PathRefusal::KnownFolder, "known_folder"),
+            (PathRefusal::NotAFolder, "not_a_folder"),
+            (PathRefusal::NotCanonical, "not_canonical"),
+        ] {
+            let error = v(ErrorObject::path_refused("No.", refused.clone()));
+            assert_eq!(error["data"]["kind"], "runtime");
+            assert_eq!(error["data"]["refused"]["code"], code);
+            let back: ErrorObject = serde_json::from_value(error).unwrap();
+            assert_eq!(
+                back.data,
+                Some(ErrorData::Runtime {
+                    message: "No.".into(),
+                    refused: Some(refused),
+                })
+            );
+        }
+        assert_eq!(
+            v(PathRefusal::OtherApp { name: "Git".into() }),
+            json!({"code": "other_app", "name": "Git"})
+        );
     }
 
     #[derive(Default)]

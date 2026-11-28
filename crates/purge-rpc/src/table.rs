@@ -156,6 +156,14 @@ method_table! {
     QuarantinePurge => "quarantine.purge", Execute, Pipe, cancel: false, consent: true;
     /// `broker.shutdown`: the broker exits when nothing runs.
     BrokerShutdown => "broker.shutdown", Read, Pipe, cancel: false, consent: false;
+    /// `fingerprints.refresh` ⇢ `refresh.progress`: record the programs of the broker's own
+    /// inventory in its admin-only store (M4 F3). It writes only into Purge's own store and asks no
+    /// consent; it is `Execute` because it writes there, and cancellable between programs.
+    FingerprintsRefresh => "fingerprints.refresh", Execute, Pipe, cancel: true, consent: false;
+    /// `fingerprints.state`: how many of the broker's programs have a record, and since when.
+    FingerprintsState => "fingerprints.state", Read, Pipe, cancel: false, consent: false;
+    /// `kb.list`: the knowledge packs compiled into the engine (M4 F6).
+    KbList => "kb.list", Read, Stdio, cancel: false, consent: false;
 }
 
 impl Method {
@@ -239,6 +247,8 @@ notice_table! {
     ExecProgress => "exec.progress", Pipe;
     /// Progress of an undo.
     UndoProgress => "undo.progress", Pipe;
+    /// Progress of a `fingerprints.refresh`, one line per program.
+    RefreshProgress => "refresh.progress", Pipe;
 }
 
 impl Notice {

@@ -1,0 +1,12 @@
+{
+  "code": -32000,
+  "data": {
+    "kind": "runtime",
+    "message": "This folder belongs to Git, which is installed. Use Uninstall.",
+    "refused": {
+      "code": "other_app",
+      "name": "Git"
+    }
+  },
+  "message": "runtime"
+}

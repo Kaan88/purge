@@ -12,6 +12,12 @@
 //!   character, and is only ever compared with the ids of the broker's own inventory and stored-fingerprint
 //!   index, never turned into a registry path or a file name. The test
 //!   `broker_requests_hold_only_ids_enums_booleans_and_integers` walks the schema of every one.
+//! - **The one path (M4, docs/M4_PLAN.md §3.1):** `leftovers.scan {path}` ([`ScanPathParams`]) names
+//!   a folder to force remove. It is a [`FolderPath`], read only in that form (a local drive path,
+//!   no stream, wildcard or control character, at most [`FolderPath::MAX_CHARS`] characters); the
+//!   broker canonicalises it and refuses it by its own rules before it reads anything there
+//!   ([`PathRefusal`]). No other request may hold one: the tests check that the type appears in the
+//!   schema of `leftovers.scan` alone.
 //!
 //! Result and notification types do not refuse unknown members, so a newer server can add one.
 //!
@@ -374,6 +380,93 @@ impl JsonSchema for True {
     }
 }
 
+/// Why a string is not a [`FolderPath`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderPathError(&'static str);
+
+impl fmt::Display for FolderPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for FolderPathError {}
+
+/// The folder of `leftovers.scan {path}`: the one path a broker request may hold (see the module
+/// rules). Read only as a local drive path, `X:\...`, of at most [`FolderPath::MAX_CHARS`]
+/// characters, with no control character and none of `/ : * ? " < > |` after the drive (so no
+/// alternate data stream, no wildcard, no UNC or device form). This is a first filter, not the
+/// check: the broker canonicalises the path and refuses it with a [`PathRefusal`] by its own rules
+/// (deny list, other programs' roots, known folders, links) before it reads anything there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FolderPath(String);
+
+impl FolderPath {
+    /// The longest path taken, in characters.
+    pub const MAX_CHARS: usize = 1024;
+
+    /// The text, as the client sent it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FolderPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for FolderPath {
+    type Err = FolderPathError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let b = s.as_bytes();
+        if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+            return Err(FolderPathError("a local folder path of the form X:\\..."));
+        }
+        if s.chars().count() > Self::MAX_CHARS {
+            return Err(FolderPathError("the path is over 1024 characters"));
+        }
+        if s[3..]
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        {
+            return Err(FolderPathError(
+                "the path holds a control character or one of / : * ? \" < > |",
+            ));
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl Serialize for FolderPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FolderPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = Cow::<str>::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for FolderPath {
+    fn schema_name() -> Cow<'static, str> {
+        "FolderPath".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^[A-Za-z]:\\\\[^\\u0000-\\u001f\\u007f/:*?\"<>|]*$",
+            "maxLength": 1024
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Shared enums and records.
 // ---------------------------------------------------------------------------------------------------
@@ -461,6 +554,47 @@ pub struct Warning {
     pub code: String,
     /// The text shown.
     pub message: String,
+}
+
+/// Whether a prepared program's own uninstaller can run (M4 F1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UninstallerState {
+    /// It has a command and its file is there: the default, and what a broker before M4 meant.
+    #[default]
+    Present,
+    /// The entry registers no uninstall command.
+    NoCommand,
+    /// The command names a file that is not there.
+    FileMissing,
+}
+
+impl UninstallerState {
+    /// Whether the uninstaller can run; `Prepared` leaves the member out then.
+    pub fn is_present(&self) -> bool {
+        matches!(self, UninstallerState::Present)
+    }
+}
+
+/// Why the broker refused the folder of `leftovers.scan {path}`: the `refused` member of the
+/// `runtime` error it answers (M4 F2). Serialised as an object tagged by `"code"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PathRefusal {
+    /// The folder is, holds or lies in a place the deny list protects (a Windows folder, a volume
+    /// root, `Program Files`, Purge's own directories).
+    DenyListed,
+    /// The folder is, holds or lies inside the root of a program that is installed.
+    OtherApp {
+        /// That program's display name.
+        name: String,
+    },
+    /// The folder is a known folder of the user (Documents, Desktop, a sync root) or lies in one.
+    KnownFolder,
+    /// The path is not a folder (missing, a file, a link or another reparse point).
+    NotAFolder,
+    /// The path does not name itself: its canonical form differs (an 8.3 name, `..`, a trailing dot).
+    NotCanonical,
 }
 
 /// A running process that matters for an uninstall.
@@ -581,6 +715,10 @@ pub struct ScanSessionParams {
     /// Ask for the forced mode. The client can lower the mode this way; it can never raise it.
     #[serde(default)]
     pub forced: bool,
+    /// Also list what the program left in other users' profiles, as report-only rows (M4 F5).
+    /// Absent is `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_profiles: bool,
 }
 
 /// `leftovers.scan` of a program removed outside Purge, from its stored fingerprint: `{program_id}`.
@@ -589,9 +727,28 @@ pub struct ScanSessionParams {
 pub struct ScanStoredParams {
     /// The program whose stored fingerprint is scanned.
     pub program_id: ProgramId,
+    /// Also list what the program left in other users' profiles, as report-only rows (M4 F5).
+    /// Absent is `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_profiles: bool,
 }
 
-/// `leftovers.scan`: one of two forms.
+/// `leftovers.scan` of a folder to force remove (a portable app; M4 F2): `{path, other_profiles?}`.
+/// Always `forced`. The broker refuses a folder by its own rules before it scans, with a `runtime`
+/// error whose `refused` names the [`PathRefusal`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanPathParams {
+    /// The folder.
+    pub path: FolderPath,
+    /// Also list what lies in other users' profiles, as report-only rows (M4 F5). Absent is
+    /// `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_profiles: bool,
+}
+
+/// `leftovers.scan`: one of three forms. An object that carries the members of two of them
+/// (`session_id`, `program_id`, `path`) is none of them and is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum LeftoversScanParams {
@@ -599,6 +756,30 @@ pub enum LeftoversScanParams {
     Session(ScanSessionParams),
     /// From a stored fingerprint.
     Stored(ScanStoredParams),
+    /// A folder, with no uninstall session (M4 F2).
+    Path(ScanPathParams),
+}
+
+impl LeftoversScanParams {
+    /// Whether the scan also lists other users' profiles (report-only rows).
+    pub fn other_profiles(&self) -> bool {
+        match self {
+            LeftoversScanParams::Session(p) => p.other_profiles,
+            LeftoversScanParams::Stored(p) => p.other_profiles,
+            LeftoversScanParams::Path(p) => p.other_profiles,
+        }
+    }
+}
+
+/// `fingerprints.refresh {program_ids?}` ⇢ `refresh.progress`: record the programs of the broker's
+/// own inventory (M4 F3). The ids only narrow the broker's own list: an id it does not list is not
+/// recorded, and nothing else comes from the client. Absent records every program.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshParams {
+    /// The programs to record, at least one; absent for all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_ids: Option<NonEmpty<ProgramId>>,
 }
 
 /// `scan.candidates {scan_id, offset, limit}`.
@@ -961,7 +1142,7 @@ pub struct Prepared {
     pub session_id: UninstallSessionId,
     /// Where its uninstaller runs.
     pub route: Route,
-    /// The command that will run.
+    /// The command that will run; empty when `uninstaller` is not `present`.
     pub command: String,
     /// The quiet command, when there is one.
     #[serde(default)]
@@ -969,6 +1150,11 @@ pub struct Prepared {
     /// The uninstaller's signer, when it is signed.
     #[serde(default)]
     pub signer: Option<String>,
+    /// Whether its uninstaller can run (M4 F1). With `no_command` or `file_missing` the session is
+    /// prepared for a forced removal only: `uninstall.run` and `uninstall.observed` of it are
+    /// refused ("nothing to run") and its `leftovers.scan` is `forced`. Absent is `present`.
+    #[serde(default, skip_serializing_if = "UninstallerState::is_present")]
+    pub uninstaller: UninstallerState,
     /// Products removed with it.
     pub co_products: Vec<CoProduct>,
     /// Processes of the program that run now.
@@ -1046,6 +1232,23 @@ pub struct ScanResult {
     /// The broker's timing marks (M3_DESIGN.md §9.1): for measurement only; a client ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<Timings>,
+    /// The app's name as the broker's own fingerprint gives it: the Leftovers page's title, also of
+    /// a folder scan (M4 F2). Absent from a broker before M4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+}
+
+/// The codes of the row marks a broker puts on [`CandidateRow::warnings`] (M4, docs/M4_PLAN.md
+/// §3.1), beside the blocker names it puts there. A client matches them as written.
+pub mod row_mark {
+    /// The candidate's action is report-only: it is shown and never put in a plan.
+    pub const REPORT_ONLY: &str = "ReportOnly";
+    /// The candidate lies in another user's profile or hive (report-only, M4 F5).
+    pub const OTHER_PROFILE: &str = "OtherProfile";
+    /// The candidate comes from a scanner that has not passed the corpus gate (at most Likely).
+    pub const NEW_SCANNER: &str = "NewScanner";
+    /// The candidate comes from, or is marked by, a knowledge pack.
+    pub const KB_PACK: &str = "KbPack";
 }
 
 /// One candidate of a `scan.candidates` page.
@@ -1374,6 +1577,62 @@ pub struct ShutdownResult {
     pub exiting: bool,
 }
 
+/// A program `fingerprints.refresh` could not record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefreshFailure {
+    /// The program.
+    pub program: ProgramRef,
+    /// Why, in words for the user.
+    pub reason: String,
+}
+
+/// `fingerprints.refresh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefreshResult {
+    /// Programs recorded (new or changed).
+    pub recorded: u32,
+    /// Programs whose record was still current.
+    pub unchanged: u32,
+    /// Programs that could not be recorded.
+    pub failed: Vec<RefreshFailure>,
+    /// Records removed (programs gone from the inventory for long, or over the store's cap).
+    pub removed: u32,
+    /// Whether a `$/cancel` stopped the run; every file written before it is whole.
+    pub cancelled: bool,
+}
+
+/// `fingerprints.state`: how many of the broker's programs have a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FingerprintState {
+    /// Programs in the broker's own inventory.
+    pub programs: u32,
+    /// Of them, those with a stored fingerprint.
+    pub recorded: u32,
+    /// When the last record was written, when there is one.
+    #[serde(default)]
+    pub last: Option<FileTime>,
+}
+
+/// One knowledge pack compiled into the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KbPackInfo {
+    /// The pack's id, e.g. `mozilla-firefox`.
+    pub id: String,
+    /// Its version.
+    pub version: u32,
+    /// Its title.
+    pub title: String,
+    /// The programs it covers, by name.
+    pub programs: Vec<String>,
+}
+
+/// `kb.list`: the knowledge packs compiled into the engine (M4 F6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KbList {
+    /// The packs.
+    pub packs: Vec<KbPackInfo>,
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Notifications.
 // ---------------------------------------------------------------------------------------------------
@@ -1529,6 +1788,7 @@ server_notifications! {
     ConsentShown(ConsentShown),
     ExecProgress(Progress),
     UndoProgress(Progress),
+    RefreshProgress(Progress),
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1604,6 +1864,7 @@ call_set!(
         HistoryIndex(NoParams) -> HistoryIndex,
         UninstallRoute(ProgramParams) -> RouteInfo,
         UninstallRunUser(RunUserParams) -> RunUserResult,
+        KbList(NoParams) -> KbList,
     }
 );
 
@@ -1629,6 +1890,8 @@ call_set!(
         QuarantineExpiring(ExpiringParams) -> ExpiringList,
         QuarantinePurge(PurgeParams) -> PurgeResult,
         BrokerShutdown(NoParams) -> ShutdownResult,
+        FingerprintsRefresh(RefreshParams) -> RefreshResult,
+        FingerprintsState(NoParams) -> FingerprintState,
     }
 );
 
@@ -1689,8 +1952,8 @@ impl Dto {
 }
 
 /// Every type of the engine API with a fixture: the params and result of every method of both call sets,
-/// the second form of the two untagged params, `$/cancel`, every server notification, and one error
-/// object per error kind.
+/// the other forms of the untagged params and of results with a variant worth a fixture of its own,
+/// `$/cancel`, every server notification, and one error object per error kind (two for `runtime`).
 pub fn dtos() -> Vec<Dto> {
     let mut out = StdioCall::dtos();
     out.extend(PipeCall::dtos());
@@ -1705,6 +1968,20 @@ pub fn dtos() -> Vec<Dto> {
     out.push(Dto::of::<PlanCreateParams>(
         "pipe.plan.create.params.preselected".into(),
         Direction::Request(Transport::Pipe),
+    ));
+    // M4: the folder form of `leftovers.scan`, a prepared program without an uninstaller, and the
+    // runtime error of a refused folder.
+    out.push(Dto::of::<LeftoversScanParams>(
+        "pipe.leftovers.scan.params.path".into(),
+        Direction::Request(Transport::Pipe),
+    ));
+    out.push(Dto::of::<PrepareResult>(
+        "pipe.uninstall.prepare.result.no_command".into(),
+        Direction::Result,
+    ));
+    out.push(Dto::of::<ErrorObject>(
+        "error.runtime.path_refused".into(),
+        Direction::Error,
     ));
     for transport in Transport::ALL {
         let prefix = match transport {
