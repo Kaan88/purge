@@ -3,25 +3,37 @@
 #
 #   tools/laptop/lt.sh <worktree> <cargo args...>         sync the worktree, run cargo there
 #   tools/laptop/lt.sh <worktree> --fetch <exe>...        copy release exes back to E:\purge-target\lt\<name>\
+#   tools/laptop/lt.sh <worktree> --clean                 delete the worktree's source copy and target dir there
 #
 # <worktree> is a checkout on this PC (the main checkout or E:\purge-ui-wt\<name>). Its tracked and untracked,
 # non-ignored files are sent to the laptop as a tar with their mtimes, into a fresh E:\purge-lt\src\<name>, so
-# deleted files don't linger and cargo stays incremental (same path, same mtimes). Every worktree shares one
-# target dir, E:\purge-lt\target; cargo's own lock makes parallel builds take turns. Cargo's exit code is
-# passed through. Examples:
+# deleted files don't linger and cargo stays incremental (same path, same mtimes). Each worktree has its OWN
+# target dir (a shared one let parallel worktrees leak into each other's builds): E:\ or C:\purge-lt\t\<name>,
+# on whichever drive had more room when it was made (tools/laptop/lt-target.ps1). Run --clean when a worktree is
+# done; the laptop has little disk. Cargo's exit code is passed through. The ssh session there is elevated, so a
+# test that needs an unelevated process fails there (undo_tests::no_privilege_or_impersonation_outlives_a_request).
 #   tools/laptop/lt.sh . build --release -p purge-ui
 #   tools/laptop/lt.sh E:/purge-ui-wt/m4 test --release -p purge-scan
 #   tools/laptop/lt.sh E:/purge-ui-wt/m4 --fetch Purge.exe purge-engine.exe purge-broker.exe
 set -euo pipefail
 HOST=${PURGE_LAPTOP:-192.168.1.161}
-[ $# -ge 2 ] || { sed -n 2,16p "$0"; exit 2; }
+HERE=$(cd "$(dirname "$0")" && pwd)
+[ $# -ge 2 ] || { sed -n 2,19p "$0"; exit 2; }
 WT=$(cd "$1" && pwd); shift
 NAME=$(basename "$WT"); [ "$WT" = "$(cd /c/Users/kaank/Desktop/uninstall/purge && pwd)" ] && NAME=main
-SRC="E:\\purge-lt\\src\\$NAME"; TGT='E:\purge-lt\target'
+SRC="E:\\purge-lt\\src\\$NAME"
+
+scp -q "$HERE/lt-target.ps1" "$HOST:E:/purge-lt/lt-target.ps1" 2>/dev/null || {
+  ssh -o BatchMode=yes "$HOST" "powershell -NoProfile -Command \"New-Item -ItemType Directory -Force E:\\purge-lt | Out-Null\""
+  scp -q "$HERE/lt-target.ps1" "$HOST:E:/purge-lt/lt-target.ps1"; }
+target() { ssh -o BatchMode=yes "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File E:\\purge-lt\\lt-target.ps1 -Name $NAME $*" | tr -d '\r'; }
+
+if [ "$1" = "--clean" ]; then target -Clean; exit 0; fi
+TGT=$(target); [ -n "$TGT" ] || { echo "lt.sh: no target dir from the laptop" >&2; exit 3; }
 
 if [ "$1" = "--fetch" ]; then
   shift; OUT="/e/purge-target/lt/$NAME"; mkdir -p "$OUT"
-  for f in "$@"; do scp -q "$HOST:E:/purge-lt/target/release/$f" "$OUT/$f"; echo "fetched $OUT/$f"; done
+  for f in "$@"; do scp -q "$HOST:$(printf '%s' "$TGT" | tr '\\' /)/release/$f" "$OUT/$f"; echo "fetched $OUT/$f"; done
   exit 0
 fi
 
