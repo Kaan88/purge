@@ -3636,6 +3636,8 @@ mod tests {
                     | EvidenceKind::OwnedSystemObject
                     // Made by the advice mapping of `purge-model`, never by a scanner.
                     | EvidenceKind::Ai
+                    // M4: stated by X-KB (M4-KB-MATCH), which brings its constructor and test.
+                    | EvidenceKind::KnowledgeRule
             );
             assert_eq!(seen.contains(&kind), expected, "{kind:?}");
         }
