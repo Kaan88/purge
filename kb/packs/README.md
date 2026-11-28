@@ -1,7 +1,93 @@
 # kb/packs
 
-One JSON file per app family (ENGINE_PLAN.md §5.9): `match`, `vendor_aliases`, `leftovers`,
-`parent_if_empty`, `protect`, `user_data`, `file_assoc`, `max_weight`. `purge-engine kb lint` rejects any
-pack that resolves into a deny-list rule or a secrets store.
+One JSON file per app family (ENGINE_PLAN.md §5.9, docs/M4_PLAN.md §4.2 packages 3 and 12). The format, the
+loader and the lint are `crates/purge-kb`; the matcher that applies a pack to a fingerprint is `X-KB` (package
+M4-KB-MATCH), which also writes the first packs. Until then this folder holds no pack.
 
-Empty until M4. First packs planned: Mozilla, VS Code, Git, Python, WinMerge, Notepad++, 7-Zip.
+## Shipping a pack
+
+A pack is compiled into the engine, never read from disk at run time (invariants I6 and I10): add the file
+here **and** a line to `crates/purge-kb/src/shipped.rs`, in file-name order. `cargo test -p purge-kb` fails
+when the folder and that table disagree, and when any pack fails the lint. Run the lint by hand with
+
+    purge-engine kb lint kb/packs/<file>.json
+
+(exit code 0 when every file passes, 2 when one fails or cannot be read, one line per problem on stderr). `--baselines`, the
+conflict check against the baselines, is not available yet in this version (deferred until after 1.0).
+
+## Format
+
+Every field is known; any other field, at any level, fails the lint.
+
+```json
+{
+  "id": "notepad-plus-plus",
+  "version": 1,
+  "title": "Notepad++",
+  "match": [{ "program": "Notepad++", "arp_name": "Notepad++*", "publisher": ["Notepad++ Team"],
+              "signer": [], "installer": ["Nsis"] }],
+  "vendor_aliases": [],
+  "leftovers": [{ "at": "%APPDATA%\Notepad++" }, { "at": "HKCU\Software\Notepad++" }],
+  "parent_if_empty": [],
+  "protect": [],
+  "user_data": ["%APPDATA%\Notepad++\backup"],
+  "file_assoc": [{ "progid_prefix": "Notepad++_file" }],
+  "max_weight": 4
+}
+```
+
+| Field | Kind | Meaning |
+|---|---|---|
+| `id` | | `[a-z0-9-]`, 2 to 48 characters; the why-line says "knowledge pack <id> v<n>" |
+| `version` | | 1 or more, raised with every change |
+| `title` | | the name the Settings card "Knowledge packs" shows |
+| `match` | | the pack applies when any one rule holds. `program` is the name `kb.list` shows; `arp_name` is a `*` glob over the whole ARP display name, case-insensitive (at least 3 literal characters); `publisher`, `signer` and `installer` (`Msi`, `Inno`, `Nsis`, `Burn`, `Unknown`) constrain it when given |
+| `vendor_aliases` | raising | more spellings of the vendor, for the identity |
+| `leftovers` | raising | locations the app leaves behind; `value` names one value of a key |
+| `parent_if_empty` | raising | containers removed only if empty once the leftovers are gone |
+| `file_assoc` | raising | the ProgID prefix of the app's file associations |
+| `protect` | protective | locations blocked for a candidate of any scanner |
+| `user_data` | protective | locations that hold the user's data: never preselected |
+| `max_weight` | | the weight a rule contributes, 1 to 4 (the weight of `KnowledgeRule` evidence: a pack only suggests) |
+
+A pack never ticks anything in M4 (I6): its rules are Tier B evidence, whatever the pack says.
+
+## Templates
+
+A location is a place token, then segments: `%LOCALAPPDATA%\Mozilla\updates\{install_hash}`.
+
+- **Place tokens** (the one table, `purge_model::PlaceToken`, shared with M6's redacted view):
+  `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`, `%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`,
+  `%COMMONPROGRAMFILES%`, `%USERPROFILE%`, `%PUBLIC%`, `HKCU\Software`, `HKCU\Software\Classes`,
+  `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`, `HKLM\SOFTWARE\Classes`. Spelled exactly so. `%TEMP%` and the
+  redaction markers are in the table but not for packs; anything else (`%WINDIR%`, a drive, `HKCR`, `HKU`) is
+  refused.
+- **Placeholders**, filled from the app's fingerprint, each only with a value of its shape: `{guid}` (a braced
+  GUID), `{sid}`, `{ver}` (one to four numbers with dots), `{install_hash}` (16 hex digits). A literal braced
+  GUID is literal text.
+- **One wildcard** `*` at most (one or more characters inside one segment), not in the first segment below the
+  token, and not beside a placeholder.
+- No `.`/`..` segment, no trailing dot or space, no `:`, `/`, `<`, `>`, `"`, `|`, `?`, `%`, control
+  characters or 8.3 short names; at most 12 segments and 260 characters.
+
+## What the lint refuses
+
+- A raising template (`leftovers`, `parent_if_empty`, `file_assoc`) that resolves into a deny rule of
+  `purge-guard` (built-in or `kb/deny.json`), a secrets store (`fs.secrets`, `fs.dotfiles`), a place no app root
+  may be (a user-content folder, a Package Cache), or a value container as a key. Wildcards and placeholders
+  are tried with every name a deny rule spells, so a bare trailing `*` (which could match `steamapps`) never
+  passes: name folders with a glob that has text (`Code*`) or put the `*` above a named leaf (`*\Cache`).
+- A `leftovers` rule naming one of `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.gitconfig`,
+  `.git-credentials`, `.npmrc`, `.pypirc`, `.netrc`, at any depth, by name or by a glob with text.
+- More than one wildcard, a wildcard at depth 1, a token outside the list, an unknown field.
+- A bad id, version, title or name, an empty `match`, an `arp_name` or alias with fewer than 3 literal
+  characters, `max_weight` outside 1 to 4, more than 64 rules in a list, a ProgID prefix that is an
+  extension or a Windows namespace (`CLSID`, `Microsoft.`, …).
+
+Protective rules are held to the form only, not to the deny list: they can only lower.
+
+## Sources
+
+Packs are written from the frozen truth data in this repository and the licence-clean sources of §5.9
+(winget-pkgs, Scoop Main, the chocolatey-community packages, BCU deny data). Winapp2 and BleachBit are
+reference reading only.
