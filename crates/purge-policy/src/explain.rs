@@ -7,7 +7,8 @@
 //!
 //! Detail keys the templates understand (all optional): `root`, `path`, `anchor`, `token`, `baseline`,
 //! and `place` (`shared`: the evidence was lowered because the value is not in a place of the app's own,
-//! which adds [`shared_place_line`]).
+//! which adds [`shared_place_line`]), and for a knowledge rule (M4) [`KB_PACK_KEY`] and
+//! [`KB_PACK_VERSION_KEY`].
 //!
 //! Detail keys of the baseline trust cap (BASELINE_LOCAL_DESIGN.md §4.4), written by the scanner layer
 //! beside `baseline` when an absence was inferred: [`BASELINE_TRUST_KEY`] (`merged` or `local`),
@@ -38,6 +39,17 @@ pub const MAX_FACT_CHARS: usize = 160;
 pub const SHARED_PLACE_KEY: &str = "place";
 /// Detail value of [`SHARED_PLACE_KEY`].
 pub const SHARED_PLACE_VALUE: &str = "shared";
+
+/// Detail key of [`EvidenceKind::KnowledgeRule`] evidence naming the pack the rule comes from (its `id`).
+pub const KB_PACK_KEY: &str = "pack";
+/// Detail key of [`EvidenceKind::KnowledgeRule`] evidence holding the pack's version (`<n>`).
+pub const KB_PACK_VERSION_KEY: &str = "pack_version";
+
+/// Detail key naming the scanner a piece of evidence came from when `purge-plan` merged it into a
+/// candidate listed under another scanner. The same string as `purge_plan::decide::SCANNER_KEY` (a test
+/// there holds them equal); `purge-policy` cannot depend on `purge-plan`, so it is spelled here too. The
+/// cap on unvalidated scanners reads it ([`crate::band::UNVALIDATED_SCANNERS`]).
+pub const SCANNER_KEY: &str = "scanner";
 
 /// The line shown for an item whose reference evidence was lowered for lying in a shared place.
 #[must_use]
@@ -125,6 +137,12 @@ pub enum Note {
     /// P-BL-1: evidence that rests on inferred absence did not support Safe, and no `BaselineInferred`
     /// blocker says so already (BASELINE_LOCAL_DESIGN.md §4.4 layer 3).
     BaselineInferred,
+    /// I5 (M4): the item comes from a scanner in [`crate::band::UNVALIDATED_SCANNERS`], or evidence of
+    /// such a scanner was needed to reach Safe, so it is at most Likely and never preselected.
+    ScannerNotValidated,
+    /// I6 (M4): only a knowledge pack's suggestion would have carried the item to Safe; a pack never
+    /// ticks anything.
+    KnowledgeRuleOnly,
 }
 
 /// The line of a policy note.
@@ -157,6 +175,11 @@ pub fn note_line(note: Note) -> &'static str {
         Note::PartialUndo => "Undo cannot bring back all of it",
         // The same line as `Blocker::BaselineInferred`; [`render`] names the build when a fact has it.
         Note::BaselineInferred => BASELINE_INFERRED_LINE,
+        // The text of docs/M4_PLAN.md F4.
+        Note::ScannerNotValidated => "Not ticked: this kind of leftover is new in this version",
+        Note::KnowledgeRuleOnly => {
+            "Not ticked: a knowledge pack only suggests it; packs never tick anything"
+        }
     }
 }
 
@@ -263,6 +286,14 @@ fn evidence_lines_at(evidence: &Evidence, owner: &str, inferred: bool) -> Vec<St
             Some(anchor) => format!("Refers to {anchor}, which belongs to {owner}"),
             None => format!("Refers to an item that belongs to {owner}"),
         },
+        // The why-line of docs/M4_PLAN.md F6; M4-KB-MATCH fills the facts.
+        KnowledgeRule => match (fact(e, KB_PACK_KEY), fact(e, KB_PACK_VERSION_KEY)) {
+            (Some(pack), Some(version)) => {
+                format!("Known leftover of {owner} (knowledge pack {pack} v{version})")
+            }
+            (Some(pack), None) => format!("Known leftover of {owner} (knowledge pack {pack})"),
+            _ => format!("Known leftover of {owner} (knowledge pack)"),
+        },
         ReferencedByApp => format!("{owner} was set up to keep data here"),
         ProductSubfolderOfVendor => format!("{owner}'s product name under its vendor's name"),
         ExactFullName => format!("Named exactly like {owner}"),
@@ -342,6 +373,12 @@ pub fn blocker_line(blocker: &Blocker) -> String {
         ProgramUnresolved => s("Its program could not be pinned to one file"),
         // [`render`] names the build when a fact of the candidate has it.
         BaselineInferred => baseline_inferred_line(None),
+        // The text of docs/M4_PLAN.md F5, worded as a "Kept:" line.
+        OtherProfile { user } => format!(
+            "Kept: in {}'s profile. Purge does not change other users' files; that user can remove it \
+             by running Purge",
+            clean_text(user).unwrap_or_else(|| "another user".to_owned())
+        ),
     }
 }
 
@@ -528,6 +565,7 @@ mod tests {
             Blocker::MsiPackageUnreadable,
             Blocker::ChangedSinceScan,
             Blocker::BaselineInferred,
+            Blocker::OtherProfile { user: "bob".into() },
         ];
         for b in &all {
             assert_eq!(blocker_line(b).starts_with("Kept: "), b.is_hard(), "{b:?}");
@@ -608,6 +646,46 @@ mod tests {
         }
         assert!(!declares_inferred(&skeleton(Facts::new())));
         assert_eq!(BaselineTrust::Merged.as_fact(), "merged");
+    }
+
+    /// M4-POLICY: the lines of the knowledge rule, the other-profile blocker and the two M4 notes.
+    #[test]
+    fn m4_templates() {
+        let kr = |facts: Facts| ev(EvidenceKind::KnowledgeRule).with_detail(facts);
+        assert_eq!(
+            evidence_lines(
+                &kr(Facts::new()
+                    .with(KB_PACK_KEY, "notepadpp")
+                    .with(KB_PACK_VERSION_KEY, "3")),
+                "Notepad++"
+            ),
+            ["Known leftover of Notepad++ (knowledge pack notepadpp v3)"]
+        );
+        assert_eq!(
+            evidence_lines(&kr(Facts::new().with(KB_PACK_KEY, "git\r\n")), "Git"),
+            ["Known leftover of Git (knowledge pack git)"]
+        );
+        assert_eq!(
+            evidence_lines(&kr(Facts::new()), "Git"),
+            ["Known leftover of Git (knowledge pack)"]
+        );
+        let line = |user: &str| {
+            blocker_line(&Blocker::OtherProfile {
+                user: user.to_owned(),
+            })
+        };
+        assert_eq!(
+            line("bob"),
+            "Kept: in bob's profile. Purge does not change other users' files; that user can \
+             remove it by running Purge"
+        );
+        assert!(line(" \u{7} ").starts_with("Kept: in another user's profile."));
+        assert!(!line(&"x\n".repeat(400)).contains('\n'));
+        assert_eq!(
+            note_line(Note::ScannerNotValidated),
+            "Not ticked: this kind of leftover is new in this version"
+        );
+        assert!(note_line(Note::KnowledgeRuleOnly).starts_with("Not ticked: "));
     }
 
     #[test]

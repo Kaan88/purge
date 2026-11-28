@@ -113,6 +113,15 @@ pub enum Blocker {
     /// Merged or Local, BASELINE_LOCAL_DESIGN.md §4.4). It carries the trust cap (L4): the item is
     /// offered, at most Likely, and never preselected.
     BaselineInferred,
+
+    // M4. Hard blockers are appended here, after the last soft one, so that no earlier position moves.
+    /// Hard (M4, docs/M4_PLAN.md §3.2, invariant I7). The target lies in another user's profile or
+    /// registry hive. Purge only shows such items, never removes them: that user can remove them by
+    /// running Purge themselves.
+    OtherProfile {
+        /// The other user's account name, or their SID when the name is not known.
+        user: String,
+    },
 }
 
 impl Blocker {
@@ -143,7 +152,8 @@ impl Blocker {
             | NotGone
             | Driver
             | HasDependents { .. }
-            | ObjectChangedSinceHarvest => true,
+            | ObjectChangedSinceHarvest
+            | OtherProfile { .. } => true,
             UnmatchedChildren { .. }
             | UserData
             | TooLarge
@@ -199,6 +209,7 @@ impl Blocker {
             ReversibilityPartial => "ReversibilityPartial",
             ProgramUnresolved => "ProgramUnresolved",
             BaselineInferred => "BaselineInferred",
+            OtherProfile { .. } => "OtherProfile",
         }
     }
 }
@@ -243,6 +254,7 @@ mod tests {
                 names: vec!["VendorHelper".into(), "VendorUi".into()],
             },
             ObjectChangedSinceHarvest,
+            OtherProfile { user: "bob".into() },
         ]
     }
 
@@ -264,12 +276,12 @@ mod tests {
         ]
     }
 
-    /// The hard/soft split of §5.3 with the M1b additions and the baseline trust cap: 24 hard blockers,
-    /// 12 soft ones.
+    /// The hard/soft split of §5.3 with the M1b additions, the baseline trust cap and M4's
+    /// `OtherProfile`: 25 hard blockers, 12 soft ones.
     #[test]
     fn hard_and_soft_split_matches_the_plan() {
         let (hard, soft) = (hard(), soft());
-        assert_eq!((hard.len(), soft.len()), (24, 12));
+        assert_eq!((hard.len(), soft.len()), (25, 12));
         for b in &hard {
             assert!(b.is_hard(), "{b:?} must be hard");
         }
@@ -279,7 +291,7 @@ mod tests {
         let mut names: Vec<_> = hard.iter().chain(&soft).map(Blocker::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 36, "a blocker is listed twice");
+        assert_eq!(names.len(), 37, "a blocker is listed twice");
     }
 
     /// C-MODEL-SCOPE: the classes of the M1b blockers, and the lists above cover every variant. The
@@ -339,14 +351,16 @@ mod tests {
                 ReversibilityPartial => 33,
                 ProgramUnresolved => 34,
                 BaselineInferred => 35,
+                OtherProfile { .. } => 36,
             };
-            assert_eq!(b.is_hard(), position < 24, "{b:?}");
+            // Hard: the M1a and M1b block (0 to 23) and the M4 block appended after the soft ones.
+            assert_eq!(b.is_hard(), !(24..36).contains(&position), "{b:?}");
             covered.push(position);
         }
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..36).collect::<Vec<_>>(),
+            (0..37).collect::<Vec<_>>(),
             "a variant is missing from the lists"
         );
         assert_eq!(
@@ -404,6 +418,29 @@ mod tests {
         let read: Vec<Blocker> = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(read.len(), 5);
         assert!(!read.contains(&b));
+        assert_eq!(serde_json::to_value(&read).unwrap(), old);
+    }
+
+    /// M4-POLICY, I7: `OtherProfile` is hard, is the last variant (no earlier position moved), names the
+    /// user on the wire, and a list written before it existed reads and writes as before.
+    #[test]
+    fn other_profile_is_hard_and_names_the_user() {
+        let b = Blocker::OtherProfile { user: "bob".into() };
+        assert!(b.is_hard());
+        assert_eq!(b.name(), "OtherProfile");
+        assert_eq!(hard().last(), Some(&b));
+        let wire = json!({"kind": "OtherProfile", "user": "bob"});
+        assert_eq!(serde_json::to_value(&b).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Blocker>(wire).unwrap(), b);
+        // Whose profile it is must be said.
+        assert!(serde_json::from_value::<Blocker>(json!({"kind": "OtherProfile"})).is_err());
+        let old = json!([{"kind": "UserData"}, {"kind": "BaselineInferred"}]);
+        let read: Vec<Blocker> = serde_json::from_value(old.clone()).unwrap();
+        assert!(
+            !read
+                .iter()
+                .any(|b| matches!(b, Blocker::OtherProfile { .. }))
+        );
         assert_eq!(serde_json::to_value(&read).unwrap(), old);
     }
 
