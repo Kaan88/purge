@@ -18,10 +18,14 @@
 //!   (nothing is Safe or preselected) and the scan reports a warning.
 //! - `external` and `forced`: verify-gone is checked afresh against the current machine (without a
 //!   ProductCode, which the fingerprint does not keep). `forced` never yields Safe.
-//! - `scan --path` ([`scan_path`]) is a **minimal M1a implementation** of the portable-app path: the
-//!   directory becomes the `InstallLocation` of a synthetic inventory entry whose name and publisher come
-//!   from the version resources and signers of the executables directly inside it; that entry is
-//!   harvested like any other and scanned in `forced` mode, so nothing is ever Safe.
+//! - A folder scan (`scan --path`, [`scan_path`]; the broker's `leftovers.scan {path}`, M4 F2) first
+//!   passes [`check_folder`] (spelling, protected places, other programs, reparse points), then the
+//!   directory becomes the `InstallLocation` of a synthetic inventory entry ([`ProgramId::folder`])
+//!   whose name and publisher come from the version resources and signers of the executables directly
+//!   inside it; that entry is harvested like any other and scanned in `forced` mode
+//!   ([`scan_folder`]), so nothing is ever Safe or preselected.
+//! - Every `forced` scan also offers the program's own Uninstall key, unticked
+//!   ([`OwnUninstallKey`]): M4 F1's "Remove entry".
 //!
 //! # What the scan context is built from
 //!
@@ -64,7 +68,7 @@ use purge_harvest::harvest::{
 };
 use purge_harvest::refsnap::EarlyWalk;
 use purge_harvest::refsnap::HarvestCtx;
-use purge_harvest::roots::guard_env;
+use purge_harvest::roots::{RootEnv, RootRejection, guard_env, validate_root};
 use purge_identity::kbdata::Kb;
 use purge_index::baseline::{Baseline, RecordCounts};
 use purge_index::baseline_view::BaselineView;
@@ -79,8 +83,8 @@ use purge_inventory::runner::{ProcessHost, RunError, RunOptions, RunReport, RunR
 use purge_inventory::verify_gone::{self, VerifyTarget};
 use purge_model::{
     AnchorKind, AnchorRef, BaselineTrust, Candidate, Fingerprint, InstallScope, InstallerKind,
-    InventoryDoc, InventoryEntry, MsiContext, OsInfo, ProgramId, RawFlags, ResidueDoc, ScanMode,
-    ScanWarning, Target, VerifyGone, View, WritableBy,
+    InventoryDoc, InventoryEntry, MsiContext, OsInfo, ProgramId, RawFlags, ResidueDoc, RootSource,
+    ScanMode, ScanWarning, Target, VerifyGone, View, WritableBy,
 };
 use purge_plan::decide::{DecideCtx, Limits, M1bDecide, bundle_known, colliding_ids};
 use purge_plan::emit::{Built, build};
@@ -112,8 +116,9 @@ pub type Progress<'a> = &'a mut dyn FnMut(&str);
 /// minutes.
 const TIME_ZONE_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
 
-/// Prefix of the key name of the synthetic inventory entry [`scan_path`] builds.
-pub const PATH_KEY_PREFIX: &str = "purge-path:";
+/// Prefix of the key name of the synthetic inventory entry [`scan_path`] builds
+/// ([`ProgramId::FOLDER_PREFIX`]).
+pub const PATH_KEY_PREFIX: &str = ProgramId::FOLDER_PREFIX;
 
 // ---------------------------------------------------------------------------------------------------------
 // Errors and settings
@@ -758,6 +763,41 @@ impl UninstallCommands {
     /// The quiet command line, as it would be started.
     pub fn quiet_command_line(&self) -> Option<String> {
         self.quiet.as_ref().map(QuietCommand::to_command_line)
+    }
+}
+
+/// Whether an entry's own uninstaller can run (M4 F1): what `uninstall.prepare` reports as its
+/// `uninstaller`, decided from the commands [`uninstall_commands`] resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallerPresence {
+    /// A command whose program is there, or cannot be told to be missing.
+    Present,
+    /// The entry registers no uninstall command (neither `UninstallString` nor a quiet one).
+    NoCommand,
+    /// Every command names a program file the file system says is absent.
+    FileMissing,
+}
+
+/// [`UninstallerPresence`] of `commands`. A program file counts as missing only when the source
+/// answers that it is absent: a path it cannot read, or one that is not absolute, stays `Present`,
+/// and the run reports what happens then.
+pub fn uninstaller_presence(
+    commands: &UninstallCommands,
+    fs: &dyn FileSystemSource,
+) -> UninstallerPresence {
+    let named: Vec<&QuietCommand> = [commands.command.as_ref(), commands.quiet.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if named.is_empty() {
+        UninstallerPresence::NoCommand
+    } else if named
+        .iter()
+        .all(|command| fs.exists(&command.exe).is_absent())
+    {
+        UninstallerPresence::FileMissing
+    } else {
+        UninstallerPresence::Present
     }
 }
 
@@ -1856,13 +1896,18 @@ fn scan_in(
     )
 }
 
-/// Scans a portable app's directory in `forced` mode (`scan --path`; minimal M1a implementation, see the
-/// module documentation). `app_id` defaults to the directory's name, lowercased.
+/// Scans a portable app's directory in `forced` mode (`scan --path`, see the module documentation).
+/// `app_id` defaults to the directory's name, lowercased.
+///
+/// The CLI is lenient about the spelling: quotes and a trailing separator are dropped and an 8.3 name
+/// is resolved to its long form first. What is scanned is then held to every rule of
+/// [`check_folder`], exactly as the broker's `leftovers.scan {path}` is.
 ///
 /// # Errors
 ///
-/// [`PipelineError::Precondition`] when the path is not an existing directory, does not canonicalise, or
-/// is refused as a root (a system location, another installed app's directory, …).
+/// [`PipelineError::Precondition`] when [`check_folder`] refuses the folder (a missing path or a
+/// file, a link, a system or user folder, another installed app's directory, …), or when the harvest
+/// cannot make it a root.
 pub fn scan_path(
     sources: Sources<'_>,
     dir: &str,
@@ -1871,36 +1916,450 @@ pub fn scan_path(
     settings: &Settings,
     progress: Progress<'_>,
 ) -> Result<Scanned, PipelineError> {
-    let mut warnings = Vec::new();
     let (guard, _) = guard_env(sources.reg, sources.sys);
     let raw = dir.trim().trim_matches('"').trim_end_matches('\\');
     let long = sources.fs.long_path(raw).unwrap_or_else(|_| raw.to_owned());
-    let canon = canon_path(&long, &guard, None)
-        .map_err(|e| PipelineError::Precondition(format!("--path {dir:?}: {}", e.code())))?;
+    let spelled = canon_path(&long, &guard, None)
+        .map(|c| c.path)
+        .unwrap_or(long);
+    let folder = check_folder(sources, settings, &spelled)
+        .map_err(|why| PipelineError::Precondition(format!("--path {dir:?}: {why}")))?;
+    scan_folder(sources, &folder, app_id, kb, settings, progress).map(|scan| scan.scanned)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Folder scans (M4 F2): the checks, the identity and the forced scan
+// ---------------------------------------------------------------------------------------------------------
+
+/// Why a folder cannot be force removed (docs/M4_PLAN.md §3.1 `PathRefusal`). Decided by
+/// [`check_folder`] before anything in the folder is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderRefusal {
+    /// A place the guard protects: a volume root, a Windows or `Program Files` directory, Purge's own
+    /// directories, or a folder that holds one of them. `why` names the rule or the place.
+    DenyListed {
+        /// The guard rule or the protected place.
+        why: String,
+    },
+    /// The folder is, holds or lies inside a directory of an installed program.
+    OtherApp {
+        /// That program's display name.
+        name: String,
+        /// Its directory or file the folder collides with.
+        path: String,
+    },
+    /// A known folder of a user (Documents, Desktop, Downloads, AppData, the profile itself, a cloud
+    /// sync root), a folder inside one of the user-content folders or a sync root, or a folder that
+    /// holds a known folder.
+    KnownFolder {
+        /// The rule or the known folder.
+        why: String,
+    },
+    /// Not a plain directory: missing, a file, unreadable, or it or a folder above it is a reparse
+    /// point (a junction, a symbolic link, a mount point, a cloud placeholder).
+    NotAFolder {
+        /// What was found.
+        why: String,
+    },
+    /// The path does not name itself: it does not canonicalise, or its canonical or on-disk long form
+    /// is spelled differently (an 8.3 name, `..`, a doubled separator, a trailing dot or space).
+    NotCanonical {
+        /// What differs.
+        why: String,
+    },
+}
+
+impl FolderRefusal {
+    /// The reason code of the wire (`purge_rpc::methods::PathRefusal`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::DenyListed { .. } => "deny_listed",
+            Self::OtherApp { .. } => "other_app",
+            Self::KnownFolder { .. } => "known_folder",
+            Self::NotAFolder { .. } => "not_a_folder",
+            Self::NotCanonical { .. } => "not_canonical",
+        }
+    }
+
+    /// The sentence for the user (the Force remove dialog's `ForcePathError`, docs/M4_PLAN.md F2).
+    pub fn message(&self) -> String {
+        match self {
+            Self::DenyListed { .. } => {
+                "This is a Windows folder or a folder Purge protects, so it cannot be force removed."
+                    .into()
+            }
+            Self::OtherApp { name, .. } => {
+                format!("This folder belongs to {name}, which is installed. Use Uninstall.")
+            }
+            Self::KnownFolder { .. } => {
+                "This is one of your own folders (Documents, Desktop, Downloads, a OneDrive folder or \
+                 your profile), or lies inside one, so it cannot be force removed."
+                    .into()
+            }
+            Self::NotAFolder { .. } => {
+                "This is not a folder Purge can force remove: it is missing, a file, or a link to \
+                 another place."
+                    .into()
+            }
+            Self::NotCanonical { .. } => {
+                "Type the folder's full name as it is on disk (no short 8.3 names, no \"..\")."
+                    .into()
+            }
+        }
+    }
+}
+
+impl fmt::Display for FolderRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DenyListed { why } => write!(f, "deny_listed ({why})"),
+            Self::OtherApp { name, path } => write!(f, "other_app ({name}: {path})"),
+            Self::KnownFolder { why } => write!(f, "known_folder ({why})"),
+            Self::NotAFolder { why } => write!(f, "not_a_folder ({why})"),
+            Self::NotCanonical { why } => write!(f, "not_canonical ({why})"),
+        }
+    }
+}
+
+impl std::error::Error for FolderRefusal {}
+
+/// A folder [`check_folder`] accepted: canonical, a plain directory with no reparse point on the way,
+/// and nobody else's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedFolder {
+    path: String,
+    leaf: String,
+}
+
+impl CheckedFolder {
+    /// The canonical path, without a trailing separator.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// The rule ids of the guard that name a user's own folder rather than a system place.
+fn is_known_folder_rule(rule: &str) -> bool {
+    matches!(
+        rule,
+        "root.user-content" | "fs.known-folder" | "fs.profile-root" | "fs.sync-root"
+    )
+}
+
+/// A guard rule as a refusal: a user's own folder or a system place.
+fn rule_refusal(rule: String) -> FolderRefusal {
+    if is_known_folder_rule(&rule) {
+        FolderRefusal::KnownFolder { why: rule }
+    } else {
+        FolderRefusal::DenyListed { why: rule }
+    }
+}
+
+/// Decides whether `dir` may be force removed as a folder (M4 F2, docs/M4_PLAN.md §3.1 and I1/I2),
+/// before anything in it is read. Every rule refuses; none can be overridden by the caller.
+///
+/// 1. **Spelling** (`not_canonical`): `dir` must canonicalise ([`canon_path`]) to itself, ignoring
+///    case and one trailing separator; no segment may look like an 8.3 name; and its on-disk long form
+///    must be the same path. So `..`, `.`, a doubled separator, a trailing dot or space, a stream, a
+///    device name or a short name never reaches the other rules.
+/// 2. **Protected places** (`deny_listed` or `known_folder`): a volume root; anything the guard's
+///    root rules refuse ([`DenyList::root_rejection`], with Purge's own directories of `settings`
+///    added); and, checked here as well, a folder that is or holds the Windows directory, a
+///    `Program Files` directory, `ProgramData`, the profiles directory or a Purge directory, or lies
+///    inside the Windows directory or a Purge directory. A user's known folder, its profile, a sync
+///    root or a folder that holds one of them, and anything inside Desktop, Documents, Downloads (the
+///    guard's user-content rule) or a sync root, is `known_folder`.
+/// 3. **Other programs** (`other_app`): a folder that is, holds or lies inside the directory of any
+///    entry of a fresh inventory (its `InstallLocation`, or the folder of its uninstaller, icon or a
+///    service image outside Windows), by [`validate_root`] and the inside test here. An entry whose
+///    program id is the folder's own id ([`ProgramId::folder`]) is a collision and refuses the folder
+///    as that program's.
+/// 4. **The file system** (`not_a_folder`): the folder and every folder above it (below the drive)
+///    must exist and be no reparse point, read with [`FileSystemSource::metadata`] (which does not
+///    follow one), and the folder must be a directory. A junction or link anywhere on the way,
+///    whatever it leads to, is refused: what is scanned is the place the name names.
+///
+/// The executor's guard checks every target again at plan time and before each item (I1); this is the
+/// front door, not the only one.
+///
+/// # Errors
+///
+/// The first [`FolderRefusal`] that applies.
+pub fn check_folder(
+    sources: Sources<'_>,
+    settings: &Settings,
+    dir: &str,
+) -> Result<CheckedFolder, FolderRefusal> {
+    let (mut guard, _) = guard_env(sources.reg, sources.sys);
+    let mut ignored = Vec::new();
+    guard.purge_dirs = canonical_dirs(&settings.purge_dirs, &guard, &mut ignored);
+
+    // 1. The spelling.
+    let input = match dir.strip_suffix('\\') {
+        Some(rest) if rest.len() > 2 => rest,
+        _ => dir,
+    };
+    let canon = canon_path(input, &guard, None).map_err(|e| FolderRefusal::NotCanonical {
+        why: format!("canon.{}: {e}", e.code()),
+    })?;
+    if prefix::fold(&canon.path) != prefix::fold(input) {
+        return Err(FolderRefusal::NotCanonical {
+            why: format!("it is spelled {}", canon.path),
+        });
+    }
     if canon.needs_long_name {
-        return Err(PipelineError::Precondition(format!(
-            "--path {dir:?}: the 8.3 name could not be resolved"
-        )));
+        return Err(FolderRefusal::NotCanonical {
+            why: "a segment looks like an 8.3 short name".into(),
+        });
     }
     let path = canon.path;
-    match sources.fs.metadata(&path) {
-        Ok(meta) if meta.is_dir() && !meta.is_reparse_point() => {}
-        Ok(_) => {
-            return Err(PipelineError::Precondition(format!(
-                "--path {path}: not a plain directory"
-            )));
+    if prefix::depth(&path) < 2 {
+        return Err(FolderRefusal::DenyListed {
+            why: "a volume root".into(),
+        });
+    }
+
+    // 2. Protected places.
+    if let Some(rule) = DenyList::compile(&guard).root_rejection(&path, true) {
+        return Err(rule_refusal(rule));
+    }
+    protected_places(&path, &guard)?;
+
+    // 3. Other programs.
+    let leaf = prefix::leaf(&path).unwrap_or_default().to_owned();
+    other_programs(sources, &guard, &path, &leaf)?;
+
+    // 4. The file system.
+    match sources.fs.long_path(&path) {
+        Ok(long) => {
+            let long = long.trim_end_matches('\\');
+            if prefix::fold(long) != prefix::fold(&path) {
+                return Err(FolderRefusal::NotCanonical {
+                    why: format!("on disk it is {long}"),
+                });
+            }
+        }
+        Err(SourceError::NotFound) => {
+            return Err(FolderRefusal::NotAFolder {
+                why: "it does not exist".into(),
+            });
         }
         Err(e) => {
-            return Err(PipelineError::Precondition(format!(
-                "--path {path}: cannot be read ({e})"
-            )));
+            return Err(FolderRefusal::NotAFolder {
+                why: format!("its long name cannot be read ({e})"),
+            });
         }
     }
-    let leaf = prefix::leaf(&path).unwrap_or("app").to_owned();
+    let mut chain: Vec<&str> = prefix::ancestors(&path)
+        .filter(|a| prefix::depth(a) >= 2)
+        .collect();
+    chain.reverse();
+    chain.push(&path);
+    for at in chain {
+        let meta = match sources.fs.metadata(at) {
+            Ok(meta) => meta,
+            Err(SourceError::NotFound) => {
+                return Err(FolderRefusal::NotAFolder {
+                    why: format!("{at} does not exist"),
+                });
+            }
+            Err(e) => {
+                return Err(FolderRefusal::NotAFolder {
+                    why: format!("{at} cannot be read ({e})"),
+                });
+            }
+        };
+        if meta.is_reparse_point() {
+            return Err(FolderRefusal::NotAFolder {
+                why: format!("{at} is a junction, link or other reparse point"),
+            });
+        }
+        if !meta.is_dir() {
+            return Err(FolderRefusal::NotAFolder {
+                why: format!("{at} is a file"),
+            });
+        }
+    }
+    Ok(CheckedFolder { path, leaf })
+}
 
+/// Rule 2 of [`check_folder`] beyond the guard's own root rules: the system and user places by
+/// containment, both ways, so that a folder holding `Program Files` or a sync root is refused without
+/// relying on how the deny list annotates its rules.
+fn protected_places(path: &str, guard: &GuardEnv) -> Result<(), FolderRefusal> {
+    let canonical = |place: &str| {
+        let place = place.trim().trim_end_matches('\\');
+        (!place.is_empty())
+            .then(|| canon_path(place, guard, None).ok())
+            .flatten()
+            .map(|c| c.path)
+    };
+    // `path` is, or holds, `place`.
+    let holds = |place: &str| canonical(place).is_some_and(|p| prefix::is_same_or_inside(&p, path));
+    // `path` is, or lies inside, `place`.
+    let inside =
+        |place: &str| canonical(place).is_some_and(|p| prefix::is_same_or_inside(path, &p));
+    let system = [
+        Some(guard.windir.as_str()),
+        Some(guard.program_files.as_str()),
+        guard.program_files_x86.as_deref(),
+        Some(guard.program_data.as_str()),
+        Some(guard.profiles_dir.as_str()),
+    ];
+    for place in system.into_iter().flatten() {
+        if holds(place) {
+            return Err(FolderRefusal::DenyListed {
+                why: format!("is or holds {place}"),
+            });
+        }
+    }
+    if inside(&guard.windir) {
+        return Err(FolderRefusal::DenyListed {
+            why: format!("inside {}", guard.windir),
+        });
+    }
+    for dir in &guard.purge_dirs {
+        if holds(dir) || inside(dir) {
+            return Err(FolderRefusal::DenyListed {
+                why: format!("a Purge directory ({dir})"),
+            });
+        }
+    }
+    for root in &guard.sync_roots {
+        if holds(root) || inside(root) {
+            return Err(FolderRefusal::KnownFolder {
+                why: format!("a cloud sync root ({root})"),
+            });
+        }
+    }
+    for profile in &guard.profiles {
+        let known = [&profile.root, &profile.appdata, &profile.local_appdata]
+            .into_iter()
+            .chain(&profile.known_folders)
+            .chain(&profile.user_content_folders);
+        for place in known {
+            if holds(place) {
+                return Err(FolderRefusal::KnownFolder {
+                    why: format!("is or holds the known folder {place}"),
+                });
+            }
+        }
+        for place in &profile.user_content_folders {
+            if inside(place) {
+                return Err(FolderRefusal::KnownFolder {
+                    why: format!("inside {place}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rule 3 of [`check_folder`]: the folder against every entry of a fresh inventory.
+fn other_programs(
+    sources: Sources<'_>,
+    guard: &GuardEnv,
+    path: &str,
+    leaf: &str,
+) -> Result<(), FolderRefusal> {
+    let own = ProgramId::folder(leaf).map_err(|e| FolderRefusal::NotCanonical {
+        why: format!("the folder's name makes no id ({e})"),
+    })?;
+    let inv = inventory(sources);
+    if let Some(entry) = inv.doc.entries.iter().find(|e| e.program_id == own) {
+        return Err(FolderRefusal::OtherApp {
+            name: entry.display_name.clone(),
+            path: entry.key_path.clone(),
+        });
+    }
+    let env = sources.sys.env().unwrap_or_default();
+    let env_map: EnvMap = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut roots = RootEnv::new(guard);
+    // No entry has the folder's id (refused above) and the folder's own entry has no command, so every
+    // entry of the inventory is another app here.
+    let own_entry = synthetic_entry(path, leaf, &DirFacts::default())
+        .map_err(|e| FolderRefusal::NotCanonical { why: e.to_string() })?;
+    roots.add_other_entries(&own_entry, &inv.doc.entries, &env_map);
+    roots.add_services(sources.reg, &env_map);
+    let refused = |name: &str, at: &str| FolderRefusal::OtherApp {
+        name: name.to_owned(),
+        path: at.to_owned(),
+    };
+    match validate_root(path, RootSource::ArpInstallLocation, &roots) {
+        Ok(_) => {}
+        Err(RootRejection::HoldsOtherApp { app, path: at })
+        | Err(RootRejection::ParentOfOtherAnchor { app, path: at, .. }) => {
+            return Err(refused(&app, &at));
+        }
+        Err(RootRejection::NotCanonical(code)) => {
+            return Err(FolderRefusal::NotCanonical {
+                why: format!("canon.{code}"),
+            });
+        }
+        Err(RootRejection::ShortName) => {
+            return Err(FolderRefusal::NotCanonical {
+                why: "an 8.3 short name".into(),
+            });
+        }
+        Err(RootRejection::Denied(rule)) => return Err(rule_refusal(rule)),
+        Err(other) => {
+            return Err(FolderRefusal::DenyListed {
+                why: other.to_string(),
+            });
+        }
+    }
+    if let Some(other) = roots
+        .other_dirs()
+        .iter()
+        .find(|o| prefix::is_same_or_inside(path, &o.path))
+    {
+        return Err(refused(&other.app, &other.path));
+    }
+    // The folder of another app's uninstaller, icon or service image is that app's, whatever its
+    // `InstallLocation` says (outside Windows: a host in System32 says nothing about who owns it).
+    if let Some(other) = roots.other_files().iter().find(|o| {
+        !prefix::is_same_or_inside(&o.path, &guard.windir)
+            && prefix::parent(&o.path)
+                .filter(|dir| prefix::depth(dir) >= 2)
+                .is_some_and(|dir| prefix::is_same_or_inside(path, dir))
+    }) {
+        return Err(refused(&other.app, &other.path));
+    }
+    Ok(())
+}
+
+/// A folder scan: the fingerprint the broker's plan is bound to, and the scan.
+#[derive(Debug, Clone)]
+pub struct FolderScan {
+    /// The harvest of the folder's synthetic entry. Never written to the fingerprint store.
+    pub fingerprint: Fingerprint,
+    /// The forced scan.
+    pub scanned: Scanned,
+}
+
+/// Harvests the folder [`check_folder`] accepted and scans it in `forced` mode (M4 F2): the folder
+/// becomes the `InstallLocation` of a synthetic inventory entry ([`ProgramId::folder`]) whose name and
+/// publisher come from the version resources and signers of the executables directly inside it
+/// (ENGINE_PLAN.md §4.1 "Portable / forced"); that entry is harvested like any other, with no
+/// baseline view, and scanned with [`ScanMode::Forced`], so nothing is Safe or preselected. `app_id`
+/// defaults to the folder's name, lowercased.
+///
+/// # Errors
+///
+/// [`PipelineError::Precondition`] when the harvest cannot make the folder a root.
+pub fn scan_folder(
+    sources: Sources<'_>,
+    folder: &CheckedFolder,
+    app_id: Option<&str>,
+    kb: &Kb,
+    settings: &Settings,
+    progress: Progress<'_>,
+) -> Result<FolderScan, PipelineError> {
+    let mut warnings = Vec::new();
+    let path = folder.path();
     progress("scan --path: reading the executables' version resources and signers");
-    let facts = DirFacts::read(sources, &path);
-    let entry = synthetic_entry(&path, &leaf, &facts)?;
+    let facts = DirFacts::read(sources, path);
+    let entry = synthetic_entry(path, &folder.leaf, &facts)?;
     let inv = inventory(sources);
     warnings.extend(inv.warnings.iter().map(|w| format!("inventory: {w}")));
     let (cache, cache_kind) = table_cache(sources, settings);
@@ -1924,15 +2383,14 @@ pub fn scan_path(
     }
     let mut fp = report.fingerprint;
     fp.warnings.push(
-        "scan --path: minimal M1a implementation; identity from version resources and signers, forced mode"
+        "scan --path: a folder scan; identity from version resources and signers, forced mode"
             .into(),
     );
     warnings.push(
-        "scan --path: minimal M1a implementation (forced mode, nothing is Safe or preselected)"
-            .into(),
+        "scan --path: a folder scan runs in forced mode: nothing is Safe or preselected".into(),
     );
-    let app_id = app_id.map_or_else(|| leaf.to_lowercase(), str::to_owned);
-    run_scan(
+    let app_id = app_id.map_or_else(|| folder.leaf.to_lowercase(), str::to_owned);
+    let scanned = run_scan(
         sources,
         &fp,
         ScanMode::Forced,
@@ -1942,7 +2400,65 @@ pub fn scan_path(
         None,
         warnings,
         progress,
-    )
+    )?;
+    Ok(FolderScan {
+        fingerprint: fp,
+        scanned,
+    })
+}
+
+/// The id of [`OwnUninstallKey`]'s candidates (`Candidate::scanner`).
+pub const OWN_UNINSTALL_KEY: &str = "X-OWNARP";
+
+/// The program's own Uninstall key as a candidate of a `forced` scan (docs/M4_PLAN.md F1: "Remove
+/// entry" is not a feature of its own). Only when the key exists, never for a folder scan (its id has
+/// no key), `DeleteKey` with `UninstallerArtifact` and the common blockers. The forced-mode rule of the
+/// policy keeps it from Safe and from the preselection, so it is always an unticked row the user may
+/// tick; its removal is backed up and undoable like any other key. While Windows Installer still lists
+/// one of the program's products it is `MsiProductStillRegistered` (Protected): that registration is
+/// Windows Installer's to remove.
+///
+/// It reads one named key (no walk) and is run through [`ScanCtx::run`] like a catalog scanner, so the
+/// framework's sealing applies to it too.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OwnUninstallKey;
+
+impl purge_scan::framework::Scanner for OwnUninstallKey {
+    fn id(&self) -> &'static str {
+        OWN_UNINSTALL_KEY
+    }
+
+    fn captured_roots(&self) -> &[purge_scan::framework::RootSpec] {
+        &[]
+    }
+
+    fn scan(&self, ctx: &ScanCtx<'_>, _app: &AppIdentityView) -> Vec<Candidate> {
+        let program = &ctx.fp.app.program_id;
+        if ctx.mode != ScanMode::Forced || program.is_folder() {
+            return Vec::new();
+        }
+        let key = program.key_path();
+        if ctx.reg.key_info(&key).is_err() {
+            return Vec::new();
+        }
+        let mut builder = ctx.candidate(
+            OWN_UNINSTALL_KEY,
+            Target::RegKey { path: key },
+            purge_model::Action::DeleteKey,
+            purge_model::Category::Registration,
+        );
+        builder.uninstaller_artifact("Uninstall key");
+        builder.common_blockers();
+        if ctx
+            .fp
+            .msi
+            .iter()
+            .any(|msi| ctx.product_known(&msi.product_code) != Some(false))
+        {
+            builder.blocker(purge_model::Blocker::MsiProductStillRegistered);
+        }
+        vec![builder.build()]
+    }
 }
 
 /// What the executables directly inside a directory say about their product.
@@ -2022,7 +2538,7 @@ fn synthetic_entry(
     leaf: &str,
     facts: &DirFacts,
 ) -> Result<InventoryEntry, PipelineError> {
-    let program_id = ProgramId::machine(View::K64, format!("{PATH_KEY_PREFIX}{leaf}"))
+    let program_id = ProgramId::folder(leaf)
         .map_err(|e| PipelineError::Precondition(format!("--path {path}: {e}")))?;
     let display_name = facts
         .product
@@ -2158,7 +2674,12 @@ fn run_scan_threads<'scope, 'env>(
     // Other apps, from a fresh inventory.
     let inv = inventory(sources);
     warnings.extend(inv.warnings.iter().map(|w| format!("inventory: {w}")));
-    let mut exclude: Vec<&ProgramId> = vec![&fp.app.program_id];
+    // A folder scan's id names no entry of the inventory (`check_folder` refuses a folder whose id a
+    // real Uninstall key has), so no entry is left out for it: every one stays another app.
+    let mut exclude: Vec<&ProgramId> = Vec::new();
+    if !fp.app.program_id.is_folder() {
+        exclude.push(&fp.app.program_id);
+    }
     exclude.extend(fp.co_removed.iter().map(|c| &c.app.program_id));
     let base_deny = DenyList::compile(&guard);
     let others = other_apps(&inv.doc.entries, &exclude, &env_map, &guard, &base_deny);
@@ -2265,6 +2786,21 @@ fn run_scan_threads<'scope, 'env>(
     for (scanner, found) in scanners.iter().zip(found_by) {
         let found = found.unwrap_or_default();
         per_scanner.push((scanner.id(), found.len()));
+        candidates.extend(found);
+    }
+    // M4 F1 "Remove entry": in a forced scan, after the catalog, the program's own Uninstall key. Not a
+    // catalog scanner (the M4 catalog order is fixed, docs/M4_PLAN.md §3.3) and only in this mode, so
+    // the post and external documents stay as they were.
+    if mode == ScanMode::Forced {
+        let own = OwnUninstallKey;
+        ext.at_scanner(u32::try_from(scanners.len()).unwrap_or(u32::MAX));
+        let found = ctx.run(&own, &app);
+        step.done(&format!(
+            "scan: {} {} candidate(s)",
+            OWN_UNINSTALL_KEY,
+            found.len()
+        ));
+        // `per_scanner` stays the catalog's, one entry per catalog scanner.
         candidates.extend(found);
     }
     warnings.extend(
@@ -4369,6 +4905,51 @@ mod tests {
         assert_eq!(icon_file(r"C:\A,B\b.exe"), r"C:\A,B\b.exe");
         assert!(uninstaller_name("unins000.exe") && uninstaller_name("Uninstall.exe"));
         assert!(!uninstaller_name("firefox.exe"));
+    }
+
+    /// M4 F1: no command is `NoCommand`; a program file the source says is absent is `FileMissing`
+    /// only when every command names one; a present, unreadable or relative one stays `Present`.
+    #[test]
+    fn an_uninstaller_is_missing_only_when_the_source_says_it_is_absent() {
+        let mut fx = Fixture::builder().build();
+        fx.add_file(r"C:\App\unins000.exe", 1);
+        let command = |exe: &str| QuietCommand {
+            exe: exe.to_owned(),
+            args: String::new(),
+            generated: false,
+            kind: InstallerKind::Unknown,
+        };
+        let commands = |interactive: Option<&str>, quiet: Option<&str>| UninstallCommands {
+            command: interactive.map(command),
+            quiet: quiet.map(command),
+        };
+        let presence = |c: UninstallCommands| uninstaller_presence(&c, &fx);
+        assert_eq!(
+            presence(commands(None, None)),
+            UninstallerPresence::NoCommand
+        );
+        assert_eq!(
+            presence(commands(Some(r"C:\App\gone.exe"), None)),
+            UninstallerPresence::FileMissing
+        );
+        assert_eq!(
+            presence(commands(
+                Some(r"C:\App\gone.exe"),
+                Some(r"C:\App\gone2.exe")
+            )),
+            UninstallerPresence::FileMissing
+        );
+        assert_eq!(
+            presence(commands(
+                Some(r"C:\App\gone.exe"),
+                Some(r"C:\App\unins000.exe")
+            )),
+            UninstallerPresence::Present
+        );
+        assert_eq!(
+            presence(commands(Some("unins000.exe"), None)),
+            UninstallerPresence::Present
+        );
     }
 
     #[test]

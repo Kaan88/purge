@@ -63,6 +63,8 @@ pub mod wire;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
+mod force_tests;
+#[cfg(test)]
 mod testkit;
 #[cfg(test)]
 mod timing_tests;

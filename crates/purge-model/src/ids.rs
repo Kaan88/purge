@@ -160,6 +160,40 @@ impl ProgramId {
         })
     }
 
+    /// The id of a folder scan (`leftovers.scan {path}`, `scan --path`; M4 F2): a machine-wide, 64-bit
+    /// id whose key name is [`ProgramId::FOLDER_PREFIX`] and the folder's leaf name. No Uninstall key
+    /// stands behind it: the engine builds a synthetic inventory entry for the folder.
+    ///
+    /// A folder scan never writes a fingerprint and never reads a stored one: the broker refuses a
+    /// stored-fingerprint scan of such an id ([`ProgramId::is_folder`]), and a folder whose id a real
+    /// Uninstall key of the inventory also has is refused as that program's.
+    ///
+    /// # Errors
+    ///
+    /// [`ProgramIdError::BadKeyName`] when `leaf` is empty or holds a backslash or a control character.
+    pub fn folder(leaf: &str) -> Result<Self, ProgramIdError> {
+        if leaf.is_empty() {
+            return Err(ProgramIdError::BadKeyName);
+        }
+        Self::build(None, View::K64, format!("{}{leaf}", Self::FOLDER_PREFIX))
+    }
+
+    /// The key-name prefix of a folder scan's id ([`ProgramId::folder`]).
+    pub const FOLDER_PREFIX: &'static str = "purge-path:";
+
+    /// Whether this is the id of a folder scan ([`ProgramId::folder`]): machine-wide, 64-bit, and the
+    /// key name starts with [`ProgramId::FOLDER_PREFIX`] (ASCII case ignored, as the registry does).
+    pub fn is_folder(&self) -> bool {
+        let prefix = Self::FOLDER_PREFIX;
+        self.sid.is_none()
+            && self.view == View::K64
+            && self.key_name.len() > prefix.len()
+            && self
+                .key_name
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }
+
     /// The hive the entry lives in: [`Hive::Hklm`] or [`Hive::Hku`].
     pub fn hive(&self) -> Hive {
         match &self.sid {
@@ -333,6 +367,32 @@ mod tests {
         /// Test schema id.
         TestSchema = "purge.test/0"
     );
+
+    /// The folder form (M4 F2): one text form, told apart from every per-user, 32-bit or plain id.
+    #[test]
+    fn a_folder_id_is_told_apart() {
+        let f = ProgramId::folder("Notepad2").unwrap();
+        assert_eq!(f.to_string(), "HKLM|64|purge-path:Notepad2");
+        assert!(f.is_folder());
+        assert_eq!(f.to_string().parse::<ProgramId>().unwrap(), f);
+        assert!(
+            "HKLM|64|PURGE-PATH:x"
+                .parse::<ProgramId>()
+                .unwrap()
+                .is_folder()
+        );
+        for not in [
+            "HKLM|64|Git_is1",
+            "HKLM|32|purge-path:x",
+            "HKU:S-1-5-21-1-2-3-1001|64|purge-path:x",
+            "HKLM|64|purge-path:",
+            "HKLM|64|purge-pat",
+        ] {
+            assert!(!not.parse::<ProgramId>().unwrap().is_folder(), "{not}");
+        }
+        assert!(ProgramId::folder("").is_err());
+        assert!(ProgramId::folder(r"a\b").is_err());
+    }
 
     #[test]
     fn program_id_formats_and_parses() {
