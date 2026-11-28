@@ -13,8 +13,9 @@
 //!
 //! 1. **Objections first.** A would-be absorbing parent is checked against every descendant at any depth:
 //!    - a **Blocked** descendant whose blocker names another owner (`ReferencedByOtherApp`,
-//!      `InsideOtherApp`, `ContainsOtherApp`, `OwnedByInstalledMsi`) gives the parent the hard blocker
-//!      `ContainsOtherApp`, so the parent is Blocked too;
+//!      `InsideOtherApp`, `ContainsOtherApp`, `OwnedByInstalledMsi`, and M4's `OtherProfile`, whose owner
+//!      is another user) gives the parent the hard blocker `ContainsOtherApp`, so the parent is Blocked
+//!      too;
 //!    - any other Blocked descendant, and any descendant the policy held back for a reason of its own (a
 //!      soft blocker, no way to undo it, category `UserData` or `System`, harm above Low), gives the parent the soft blocker
 //!      `UnmatchedChildren { n }` with the number of such descendants, so the parent is Likely and
@@ -167,6 +168,8 @@ fn objection(descendant: &Candidate) -> Objection {
                 | Blocker::InsideOtherApp { app }
                 | Blocker::ContainsOtherApp { app } => Some(app.clone()),
                 Blocker::OwnedByInstalledMsi { product, .. } => Some(product.clone()),
+                // I7 (M4): a parent that would take another user's item with it is kept whole.
+                Blocker::OtherProfile { user } => Some(format!("{user}'s files")),
                 _ => None,
             })
             .map_or(Objection::Unmatched, Objection::OtherApp),
@@ -544,6 +547,8 @@ mod tests {
             },
             "{11111111-2222-3333-4444-555555555555}",
         );
+        // M4 (I7): another user's item is kept for its owner like another app's.
+        kept_for(Blocker::OtherProfile { user: "bob".into() }, "bob's files");
         // A parent short of evidence (Weak) is offered all the same.
         let weak = parent(EvidenceKind::VendorContainer);
         let out = run(vec![weak.clone()]);

@@ -253,9 +253,23 @@ pub(crate) fn passes_for_a_mark(c: char) -> bool {
 /// and the transliterated Chinese name, "\u{54c8}\u{5229}\u{b7}\u{6ce2}\u{7279}") and U+30FB, the
 /// katakana middle dot (Japanese writes the parts of a foreign name with it). Drawn when it sits
 /// between two letters with no space beside it, so it cannot read as [`SEP`], which has a space on
-/// each side; written as `\u{hex}` anywhere else (the Fable review of the rules, S2 and S5).
+/// each side; written as `\u{hex}` anywhere else (the Fable review of the rules, S2 and S5). The
+/// letters beside it are those of [`joined_letter`]: a faint modifier letter (U+02CC, U+02BC,
+/// U+02C8) or the long vowel mark U+30FC is alphabetic but no letter a reader sees beside the dot,
+/// so "Vendor \u{2cc}\u{b7}\u{2cc} Safe" would read as the separator (the second Fable review, F1).
 fn joins_words(c: char) -> bool {
     matches!(c as u32, 0xB7 | 0x30FB)
+}
+
+/// The letters a dot of [`joins_words`] may sit between: a letter of [`latin_like`], hiragana
+/// (U+3041 to U+3096), katakana (U+30A1 to U+30FA), CJK ideographs (U+3400 to U+9FFF) and Hangul
+/// syllables (U+AC00 to U+D7A3).
+fn joined_letter(c: char) -> bool {
+    (c.is_alphabetic() && latin_like(c))
+        || matches!(
+            c as u32,
+            0x3041..=0x3096 | 0x30A1..=0x30FA | 0x3400..=0x9FFF | 0xAC00..=0xD7A3
+        )
 }
 
 /// Characters that pass for a path's separators: U+2044 and U+2215 (slashes), U+2216, U+29F5,
@@ -405,10 +419,16 @@ pub(crate) fn pictographic(c: char) -> bool {
 /// Thai (U+0E31, U+0E34 to U+0E3A, U+0E47 to U+0E4E), Lao (U+0EB1, U+0EB4 to U+0EBC, U+0EC8 to
 /// U+0ECD), Tibetan (U+0F71 to U+0F84, U+0F86, U+0F87) and the kana voicing marks (U+3099,
 /// U+309A). Thai and Lao write a vowel above or below a consonant and a tone mark over it, so there
-/// a second mark is drawn when it is a tone mark after a vowel ([`second_mark_drawn`]). Other
-/// scripts' marks (Hebrew points, Arabic harakat, the Indic vowel signs and viramas) are not in the
-/// table: Rust has no general-category table and the broker takes no crate for one, and those
-/// marks are alphabetic, so in a word with an ASCII letter the look-alike rule escapes them.
+/// a second mark is drawn when it is a tone mark after a vowel ([`second_mark_drawn`]); the Lao
+/// subjoined lo U+0EBC does not count (once per letter), and a Tibetan vowel sign takes U+0F7E,
+/// U+0F82 or U+0F83 after it (the second Fable review, F3).
+///
+/// **Not covered** (the second Fable review, F2): the marks of every other script. Rust has no
+/// general-category table and the broker takes no crate for one, so stacks of them pass, also on
+/// an ASCII letter: U+0951 five times, U+A8E0 to U+A8E3, U+17C9 to U+17CD, U+1D165 to U+1D168,
+/// and virama stacks. Planned before the toolkit dialog becomes the default: a const table of the
+/// Mn and Me ranges, generated from `UnicodeData.txt` by a script checked in beside it (no crate),
+/// with this rule applied to all of it.
 pub(crate) fn combining(c: char) -> bool {
     matches!(
         c as u32,
@@ -450,8 +470,14 @@ fn enclosing(c: char) -> bool {
 fn second_mark_drawn(first: char, c: char) -> bool {
     let (f, c) = (first as u32, c as u32);
     (matches!(f, 0xE31 | 0xE34..=0xE3A | 0xE47) && (0xE48..=0xE4E).contains(&c))
-        || (matches!(f, 0xEB1 | 0xEB4..=0xEBC) && (0xEC8..=0xECD).contains(&c))
+        || (matches!(f, 0xEB1 | 0xEB4..=0xEBB) && (0xEC8..=0xECD).contains(&c))
+        || (matches!(f, 0xF71..=0xF7D | 0xF80..=0xF81) && matches!(c, 0xF7E | 0xF82 | 0xF83))
 }
+
+/// The Lao subjoined lo, U+0EBC: written under the consonant as part of it ("\u{eab}\u{ebc}" is
+/// one letter), so it does not count toward the marks on that letter, once (the second Fable
+/// review, F3: "\u{eab}\u{ebc}\u{eb4}\u{ec9}\u{e99}").
+const LAO_LO: char = '\u{ebc}';
 
 /// What a text is, for the rules that hold in a path and not in a display name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,8 +600,9 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
     let mut base = false;
     let mut marks = 0usize;
     let mut first_mark = ' ';
+    let mut lo = false;
     let between_letters = |i: usize| {
-        i > 0 && chars[i - 1].is_alphabetic() && chars.get(i + 1).is_some_and(|n| n.is_alphabetic())
+        i > 0 && joined_letter(chars[i - 1]) && chars.get(i + 1).is_some_and(|n| joined_letter(*n))
     };
     for (i, &c) in chars.iter().enumerate() {
         // Escapes that make the item an attention entry, and those that only write a path's
@@ -594,10 +621,16 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
                 || starts_literal_escape(&chars[i..])
         };
         let soft = kind == Kind::Path && (right_to_left(c) || pictographic(c));
-        if combining(c) {
-            // At most one mark on one letter or digit (a Thai or Lao tone mark after a vowel
-            // besides), and none on anything else.
-            let drawn = base && (marks == 0 || (marks == 1 && second_mark_drawn(first_mark, c)));
+        if c == LAO_LO && base && marks == 0 && !lo {
+            // Part of the consonant: drawn, and no mark of the limit.
+            lo = true;
+        } else if combining(c) {
+            // At most one mark on one letter or digit (a Thai or Lao tone mark after a vowel, a
+            // Tibetan sign after a vowel besides), and none on anything else; a second lo, or one
+            // after a vowel, is a mark too many.
+            let drawn = c != LAO_LO
+                && base
+                && (marks == 0 || (marks == 1 && second_mark_drawn(first_mark, c)));
             strict |= !drawn;
             if marks == 0 {
                 first_mark = c;
@@ -606,6 +639,7 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
         } else {
             base = !strict && !soft && c.is_alphanumeric();
             marks = 0;
+            lo = false;
         }
         if strict {
             flags.escaped = true;
@@ -1440,6 +1474,32 @@ mod tests {
         ] {
             assert_eq!(shown_name(text).text, want, "{text:?}");
         }
+        // The second Fable review, F1: faint modifier letters and the long vowel mark are no
+        // letters beside the dot; Korean and digits.
+        for (text, want) in [
+            (
+                "Vendor \u{2cc}\u{b7}\u{2cc} Safe",
+                "Vendor \u{2cc}\\u{b7}\u{2cc} Safe",
+            ),
+            (
+                "Vendor \u{2bc}\u{b7}\u{2bc} Safe",
+                "Vendor \u{2bc}\\u{b7}\u{2bc} Safe",
+            ),
+            (
+                "Vendor \u{2c8}\u{b7}\u{2c8} Safe",
+                "Vendor \u{2c8}\\u{b7}\u{2c8} Safe",
+            ),
+            (
+                "a \u{30fc}\u{30fb}\u{30fc} b",
+                "a \u{30fc}\\u{30fb}\u{30fc} b",
+            ),
+            ("a\u{b7}1", r"a\u{b7}1"),
+        ] {
+            assert_eq!(shown_name(text).text, want, "{text:?}");
+            assert!(shown_name(text).flags.escaped, "{text:?}");
+        }
+        let korean = "\u{d64d}\u{ae38}\u{b3d9}\u{b7}\u{c804}";
+        assert_eq!(shown_name(korean).text, korean);
         // Inside a path the component is the word: a dot by a separator is no join.
         assert_eq!(shown("C:\\a\u{b7}\\b").text, r"C:\a\u{b7}\b");
     }
@@ -1539,6 +1599,10 @@ mod tests {
             "\u{e01}\u{e23}\u{e38}\u{e07}\u{e40}\u{e17}\u{e1e}",
             "\u{e9e}\u{eb2}\u{eaa}\u{eb2}\u{ea5}\u{eb2}\u{ea7}",
             "\u{e81}\u{eb4}\u{ec8}\u{e99}",
+            // The second Fable review, F3: Lao "to play" (subjoined lo, vowel, tone) and the
+            // Tibetan "om" (vowel sign o and the anusvara above).
+            "\u{eab}\u{ebc}\u{eb4}\u{ec9}\u{e99}",
+            "\u{f68}\u{f7c}\u{f7e}",
             "Ti\u{1ebf}ng Vi\u{1ec7}t",
             "Vie\u{302}t",
             "Hoa\u{300} Kie\u{302}m",
@@ -1549,6 +1613,15 @@ mod tests {
                 assert!(sh.flags.is_plain(), "{word:?}");
             }
         }
+        // The subjoined lo counts once only, and a Tibetan anusvara stays one past the vowel.
+        assert_eq!(
+            shown_name("\u{eab}\u{ebc}\u{ebc}").text,
+            "\u{eab}\u{ebc}\\u{ebc}"
+        );
+        assert_eq!(
+            shown_name("\u{f68}\u{f7c}\u{f7e}\u{f7e}").text,
+            "\u{f68}\u{f7c}\u{f7e}\\u{f7e}"
+        );
         // A third mark on a Thai consonant, or a tone before the vowel, is written out.
         assert_eq!(
             shown_name("\u{e17}\u{e35}\u{e48}\u{e48}").text,

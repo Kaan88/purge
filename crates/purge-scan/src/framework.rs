@@ -715,7 +715,24 @@ impl<'a> ScanCtx<'a> {
         let mut sealed = Vec::with_capacity(found.len());
         // Compiled once per run, and only when a system object needs the guard's object rules.
         let deny = std::cell::OnceCell::new();
+        // I5 (M4): an unvalidated scanner's candidates carry its own id, whatever a reused helper put
+        // there, so the policy's cap on the id cannot be escaped.
+        let unvalidated = purge_policy::band::is_unvalidated_scanner(scanner.id());
         for mut candidate in found {
+            if unvalidated && candidate.scanner != scanner.id() {
+                self.ext.fault(format!(
+                    "{}: candidate {:?} was listed under {:?}; set to the scanner's own id",
+                    scanner.id(),
+                    candidate.target,
+                    candidate.scanner
+                ));
+                candidate.scanner = scanner.id().to_owned();
+            }
+            // I5 (M4): a candidate of a new location keeps the stamp on all its evidence, also on
+            // evidence added after `CandidateBuilder::build`.
+            if let Some(location) = candidate.evidence.iter().find_map(NewLocation::of) {
+                stamp_location(&mut candidate, location);
+            }
             self.record_item_fp(&mut candidate);
             // A candidate of a co-removed product is judged as that product's: its paths and
             // ids are the product's, not the app's (`reg_software::common::for_each_app`).
@@ -1501,6 +1518,7 @@ impl<'a> ScanCtx<'a> {
         CandidateBuilder {
             ctx,
             inferred: None,
+            location: None,
             candidate: Candidate {
                 id: candidate_id(&target),
                 target,
@@ -2119,6 +2137,58 @@ pub const SHARED_PLACE_KEY: &str = "place";
 /// Detail value of [`SHARED_PLACE_KEY`].
 pub const SHARED_PLACE_VALUE: &str = "shared";
 
+/// A place an older, validated scanner reads for the first time in M4 (docs/M4_PLAN.md §5.2 item 7,
+/// I5). Its candidates keep the scanner's id; [`CandidateBuilder::new_location`] stamps all their
+/// evidence with [`NewLocation::id`], one of `purge_policy::band::UNVALIDATED_LOCATIONS`, so the policy
+/// treats it as a suggestion: shown, at most Likely, never ticked, until the corpus gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NewLocation {
+    /// REG-PRIVACY's M4 places: FeatureUsage, `Search\JumplistData` (M4-SCAN-REG2).
+    RegPrivacy,
+    /// REG-DIAG's M4 places: `WINEVT\Publishers`, HeapLeakDetection, Audio PolicyConfig (M4-SCAN-REG2).
+    RegDiag,
+    /// COM-SHELLEX's M4 handler kinds (M4-SCAN-COM).
+    ComShellex,
+}
+
+impl NewLocation {
+    /// Every location.
+    pub const ALL: [NewLocation; 3] = [
+        NewLocation::RegPrivacy,
+        NewLocation::RegDiag,
+        NewLocation::ComShellex,
+    ];
+
+    /// The location id the evidence is stamped with (`<scanner>/M4`).
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            NewLocation::RegPrivacy => "REG-PRIVACY/M4",
+            NewLocation::RegDiag => "REG-DIAG/M4",
+            NewLocation::ComShellex => "COM-SHELLEX/M4",
+        }
+    }
+
+    /// The catalog id of the scanner that reads it.
+    #[must_use]
+    pub fn scanner(self) -> &'static str {
+        match self {
+            NewLocation::RegPrivacy => "REG-PRIVACY",
+            NewLocation::RegDiag => "REG-DIAG",
+            NewLocation::ComShellex => "COM-SHELLEX",
+        }
+    }
+
+    /// The location a piece of evidence is stamped with, if any.
+    #[must_use]
+    pub fn of(evidence: &Evidence) -> Option<NewLocation> {
+        let stamp = evidence.detail.get(purge_policy::explain::SCANNER_KEY)?;
+        NewLocation::ALL
+            .into_iter()
+            .find(|l| l.id().eq_ignore_ascii_case(stamp.trim()))
+    }
+}
+
 /// Builds one [`Candidate`]. Made by [`ScanCtx::candidate`].
 ///
 /// Evidence constructors return whether the evidence was added; they add nothing when the row's condition
@@ -2128,6 +2198,8 @@ pub struct CandidateBuilder<'c> {
     candidate: Candidate,
     /// The weakest inferred trust handed to [`CandidateBuilder::absence`], if any.
     inferred: Option<BaselineTrust>,
+    /// The M4 location of an older scanner the candidate was found at ([`CandidateBuilder::new_location`]).
+    location: Option<NewLocation>,
 }
 
 impl CandidateBuilder<'_> {
@@ -2735,6 +2807,16 @@ impl CandidateBuilder<'_> {
         self
     }
 
+    /// M4 (I5): the candidate was found at a new location of an older scanner. Every piece of its
+    /// evidence, also evidence added after this call, is stamped with the location's id at
+    /// [`CandidateBuilder::build`] (and again in [`ScanCtx::run`]), so the candidate is at most Likely
+    /// and never ticked. The one way a scanner marks such a candidate: no scanner writes the stamp by
+    /// hand.
+    pub fn new_location(&mut self, location: NewLocation) -> &mut Self {
+        self.location = Some(location);
+        self
+    }
+
     /// `WindowsBaseline` when the clean Windows of this build has the target ([`ScanCtx::in_baseline`]).
     pub fn baseline_blocker(&mut self) -> &mut Self {
         if self.ctx.in_baseline(&self.candidate.target) {
@@ -2903,8 +2985,22 @@ impl CandidateBuilder<'_> {
     /// containers, never to a value.
     pub fn build(mut self) -> Candidate {
         self.mark_inferred();
+        if let Some(location) = self.location {
+            stamp_location(&mut self.candidate, location);
+        }
         self.ctx.seal(&mut self.candidate);
         self.candidate
+    }
+}
+
+/// Stamps every piece of `candidate`'s evidence with `location` (I5, [`NewLocation`]), over any scanner
+/// name it held.
+fn stamp_location(candidate: &mut Candidate, location: NewLocation) {
+    for evidence in &mut candidate.evidence {
+        evidence.detail.0.insert(
+            purge_policy::explain::SCANNER_KEY.to_owned(),
+            location.id().to_owned(),
+        );
     }
 }
 
@@ -3086,8 +3182,9 @@ pub(crate) mod testkit {
 mod tests {
     use super::testkit::*;
     use super::*;
-    use purge_model::{HarvestedToken, InnoRecordKind, RefCarrier, SubtreeBaseline, View};
+    use purge_model::{Band, HarvestedToken, InnoRecordKind, RefCarrier, SubtreeBaseline, View};
     use purge_model::{MAX_RESIDUE_ITEMS, ResidueWhy};
+    use purge_policy::explain::SCANNER_KEY;
     use purge_source::fixture::Fixture;
 
     const SID: &str = GuardEnv::SAMPLE_SID;
@@ -3636,6 +3733,8 @@ mod tests {
                     | EvidenceKind::OwnedSystemObject
                     // Made by the advice mapping of `purge-model`, never by a scanner.
                     | EvidenceKind::Ai
+                    // M4: stated by X-KB (M4-KB-MATCH), which brings its constructor and test.
+                    | EvidenceKind::KnowledgeRule
             );
             assert_eq!(seen.contains(&kind), expected, "{kind:?}");
         }
@@ -5201,6 +5300,148 @@ mod tests {
                     && f.contains("trust merged")
                     && f.contains("without the BaselineInferred cap")),
             "{faults:?}"
+        );
+    }
+
+    /// Emits one candidate inside Git's root listed under `listed_as`, optionally at a new location,
+    /// and adds a time-window piece of evidence after `build` (as a scanner might).
+    struct Relabel {
+        id: &'static str,
+        listed_as: &'static str,
+        location: Option<NewLocation>,
+    }
+
+    impl Scanner for Relabel {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn captured_roots(&self) -> &[RootSpec] {
+            &[]
+        }
+
+        fn scan(&self, ctx: &ScanCtx<'_>, _app: &AppIdentityView) -> Vec<Candidate> {
+            let target = path(&format!(r"{GIT_ROOT}\bin\git.dll"));
+            let mut b = ctx.candidate(
+                self.listed_as,
+                target,
+                Action::Quarantine,
+                Category::AppFiles,
+            );
+            assert!(b.inside_install_root());
+            if let Some(location) = self.location {
+                b.new_location(location);
+            }
+            let mut c = b.build();
+            c.evidence.push(
+                Evidence::new(
+                    EvidenceKind::TimeWindow,
+                    Scope::Path,
+                    SourceTrust::AdminOnly,
+                    "fs",
+                )
+                .unwrap(),
+            );
+            vec![c]
+        }
+    }
+
+    fn post_decision(c: &Candidate) -> (Band, bool) {
+        let d = purge_policy::band::decide(
+            c,
+            &purge_policy::band::PolicyCtx {
+                mode: ScanMode::Post,
+                verify_gone: VerifyGone::new(true, true, true),
+                target_scope: purge_policy::band::TargetScope::Machine,
+                baseline_trust: BaselineTrust::Exact,
+            },
+        );
+        (d.band, d.preselected)
+    }
+
+    /// M4-POLICY, Fable S1: a candidate of an unvalidated scanner is listed under that scanner's id
+    /// whatever the scanner (or a helper it reuses) wrote, with a fault; a validated scanner's label
+    /// is left alone.
+    #[test]
+    fn run_lists_an_unvalidated_scanners_candidate_under_its_own_id() {
+        let world = World::new(uninstalled());
+        let app = AppIdentityView::from_fingerprint(&world.fp, &world.env);
+        let _ = ScanExt::none().take_faults();
+        let found = world.ctx().run(
+            &Relabel {
+                id: "FS-TEMP",
+                listed_as: "FS-INSTALLDIR",
+                location: None,
+            },
+            &app,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].scanner, "FS-TEMP");
+        assert_eq!(post_decision(&found[0]), (Band::Likely, false));
+        let faults = ScanExt::none().take_faults();
+        assert!(
+            faults
+                .iter()
+                .any(|f| f.starts_with("FS-TEMP: candidate") && f.contains("FS-INSTALLDIR")),
+            "{faults:?}"
+        );
+        let found = world.ctx().run(
+            &Relabel {
+                id: "TEST-EMIT",
+                listed_as: "FS-INSTALLDIR",
+                location: None,
+            },
+            &app,
+        );
+        assert_eq!(found[0].scanner, "FS-INSTALLDIR");
+        assert_eq!(post_decision(&found[0]), (Band::Safe, true));
+    }
+
+    /// M4-POLICY, Fable B2: a candidate of a new location keeps its scanner's id, every piece of its
+    /// evidence (also what was added after `build`) carries the location's id, which is one of the
+    /// policy's unvalidated locations, and the candidate is Likely and unticked where the same
+    /// candidate without the location is Safe.
+    #[test]
+    fn a_new_location_stamps_all_evidence_and_is_capped() {
+        let world = World::new(uninstalled());
+        let app = AppIdentityView::from_fingerprint(&world.fp, &world.env);
+        for location in NewLocation::ALL {
+            assert!(purge_policy::band::UNVALIDATED_LOCATIONS.contains(&location.id()));
+            assert!(purge_policy::band::is_unvalidated_scanner(location.id()));
+            assert!(!purge_policy::band::is_unvalidated_scanner(
+                location.scanner()
+            ));
+            assert!(
+                crate::catalog::SCANNER_IDS.contains(&location.scanner()),
+                "{location:?}"
+            );
+            let scanner = Relabel {
+                id: location.scanner(),
+                listed_as: location.scanner(),
+                location: Some(location),
+            };
+            let found = world.ctx().run(&scanner, &app);
+            assert_eq!(found.len(), 1);
+            let c = &found[0];
+            assert_eq!(c.scanner, location.scanner());
+            assert_eq!(c.evidence.len(), 2);
+            for e in &c.evidence {
+                assert_eq!(e.detail.get(SCANNER_KEY), Some(location.id()), "{e:?}");
+                assert_eq!(NewLocation::of(e), Some(location));
+            }
+            assert_eq!(post_decision(c), (Band::Likely, false), "{location:?}");
+            assert!(purge_policy::band::is_new_scanner_item(c));
+            let plain = Relabel {
+                location: None,
+                ..scanner
+            };
+            let found = world.ctx().run(&plain, &app);
+            assert_eq!(post_decision(&found[0]), (Band::Safe, true), "{location:?}");
+            assert!(!purge_policy::band::is_new_scanner_item(&found[0]));
+        }
+        assert_eq!(
+            NewLocation::ALL.map(NewLocation::id),
+            purge_policy::band::UNVALIDATED_LOCATIONS
         );
     }
 

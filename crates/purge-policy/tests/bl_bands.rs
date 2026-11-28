@@ -186,9 +186,12 @@ fn absence_dependent_keys() -> Vec<(&'static str, Candidate, i32)> {
 // ---------------------------------------------------------------------------------------------------
 // Golden rows
 
+/// The rows of this file came with policy `bl.1`. Policy `m4.1` (M4-POLICY) keeps every one of them: its
+/// rules touch only knowledge rules, unvalidated scanners and `OtherProfile`, none of which is used here
+/// (checked by running this file with the version string set back to `bl.1`).
 #[test]
-fn policy_version_is_bl_1() {
-    assert_eq!(POLICY_VERSION, "bl.1");
+fn policy_version_is_m4_1() {
+    assert_eq!(POLICY_VERSION, "m4.1");
 }
 
 /// What every absence-dependent kind decides, by trust and by whether the carrier blocker is there.

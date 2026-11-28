@@ -209,6 +209,9 @@ pub const SEARCH_TIMER: &str = "purge.search-field";
 
 /// The edit menus' words: Purge speaks English.
 pub const EDIT_LABELS: EditLabels = EditLabels::ENGLISH;
+/// The timer of the folder field of a forced removal (M4 F2), as [`SEARCH_TIMER`] is the search
+/// field's.
+pub const FORCE_PATH_TIMER: &str = "purge.force-path-field";
 
 /// A short message at the bottom of the page that goes away by itself.
 pub struct Toast {
@@ -226,6 +229,11 @@ pub struct View {
     pub search_field: Option<FieldArea>,
     /// The search field's text area, as last drawn.
     pub search_area: Rect,
+    /// The folder field of a forced removal (`ForcePathField`, M4 F2), wired whole like the
+    /// search field (AGENTS.md rule 2): its text, all its input, and its frame as last drawn.
+    pub force_path: TextField,
+    pub force_input: FieldInput,
+    pub force_field: Option<FieldArea>,
     /// The fonts and glyph caches the pointer's hits on text are measured with outside a draw
     /// (the search field's and the palette's query box). Made on first use; shaping uses the
     /// thread's one font collection, the one the window draws with.
@@ -294,6 +302,11 @@ impl View {
                 .labels(EDIT_LABELS)
                 .timer_name(SEARCH_TIMER),
             search_field: None,
+            force_path: TextField::new(),
+            force_input: FieldInput::new()
+                .labels(EDIT_LABELS)
+                .timer_name(FORCE_PATH_TIMER),
+            force_field: None,
             search_area: Rect::default(),
             hit_gfx: None,
             blink: None,

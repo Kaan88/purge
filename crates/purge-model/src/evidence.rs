@@ -3,8 +3,18 @@
 //! [`EvidenceKind`] lists the §5.3 rows the M1a scanners can produce. The tier, weight and scope of each
 //! row are data of this crate ([`EvidenceKind::default_tier`], [`EvidenceKind::default_weight`],
 //! [`EvidenceKind::scope`]) so that no scanner invents its own numbers; `purge-policy` turns evidence into
-//! a score and a band. Rows of later milestones (`Traced`, `RememberedManifest`, `KnowledgeRule`,
-//! `ContentMentionsAppPath`, `Ai`) are added when their producers land.
+//! a score and a band. Rows of later milestones (`Traced`, `ContentMentionsAppPath`) are added when their
+//! producers land; `RememberedManifest` is not added (docs/M4_PLAN.md §1: the stored fingerprint is the
+//! harvest itself).
+//!
+//! # M4: knowledge rules only suggest (docs/M4_PLAN.md §3.2, invariant I6)
+//!
+//! [`EvidenceKind::KnowledgeRule`] is the §5.3 row `KnowledgeRule{other}`: Tier B, weight 4, the scope the
+//! pack rule declares. The anchored row `KnowledgeRule{shipped, anchored}` (Tier A, weight 8) is
+//! deliberately **not representable**: the variant carries no `anchored` flag, so neither a producer nor
+//! a file read back can claim it. It is enabled only after packs are VM-validated (M4_PLAN §6, "Lifting
+//! I6"), with a new variant and a new policy version. `purge-policy` holds the second half of I6: a
+//! knowledge rule's weight never counts toward the Safe score, so it cannot lift an item either.
 
 use std::collections::BTreeMap;
 
@@ -98,6 +108,11 @@ pub enum EvidenceKind {
     /// A reference to something the app owns (an `.ext` default or OpenWithProgids value naming an owned
     /// ProgID). Its tier is the anchor's tier, at most [`Tier::A`].
     ChainedRef,
+    /// A rule of a knowledge pack names the target as a leftover of the app (M4, §5.9). Tier B, weight 4,
+    /// the scope the rule declares: a pack only suggests (I6). The pack is named in the detail facts
+    /// (`purge_policy::explain::KB_PACK_KEY`, `KB_PACK_VERSION_KEY`). There is no anchored Tier A form;
+    /// see the module docs.
+    KnowledgeRule,
     /// A data directory referenced by the app's configuration. Always user data.
     ReferencedByApp,
     /// `<VendorAlias>\<ProductToken>`.
@@ -131,7 +146,7 @@ impl EvidenceKind {
     /// Every kind, in §5.3 order (positives, then `EmptyAfterPlan`, then the negatives). One entry per row:
     /// [`EvidenceKind::InstallerManifest`] appears once, as its Inno form; its Msi and Burn forms have the
     /// same tier, weight and scope.
-    pub const ALL: [EvidenceKind; 26] = [
+    pub const ALL: [EvidenceKind; 27] = [
         EvidenceKind::InsideInstallRoot,
         EvidenceKind::InstallerManifest(ManifestKind::Inno),
         EvidenceKind::InPreUninstallRefSnapshot,
@@ -145,6 +160,7 @@ impl EvidenceKind {
         EvidenceKind::UninstallerArtifact,
         EvidenceKind::AppxExternalLocation,
         EvidenceKind::ChainedRef,
+        EvidenceKind::KnowledgeRule,
         EvidenceKind::ReferencedByApp,
         EvidenceKind::ProductSubfolderOfVendor,
         EvidenceKind::ExactFullName,
@@ -187,7 +203,8 @@ impl EvidenceKind {
             | AppxExternalLocation
             | ChainedRef
             | EmptyAfterPlan => Tier::A,
-            ReferencedByApp | ProductSubfolderOfVendor | ExactFullName => Tier::B,
+            // I6: a knowledge rule is never Tier A in M4 (the anchored row is not enabled).
+            KnowledgeRule | ReferencedByApp | ProductSubfolderOfVendor | ExactFullName => Tier::B,
             NameTokenExact | VendorContainer | TimeWindow => Tier::C,
             ExecutablesPresent | ManyFiles | GenericName | NameFuzzy | ModifiedAfterUninstall => {
                 Tier::C
@@ -216,6 +233,7 @@ impl EvidenceKind {
             UninstallerArtifact => 6,
             AppxExternalLocation => 8,
             ChainedRef => 5,
+            KnowledgeRule => 4,
             ReferencedByApp => 4,
             ProductSubfolderOfVendor => 3,
             ExactFullName => 4,
@@ -250,6 +268,8 @@ impl EvidenceKind {
             UninstallerArtifact => ScopeSet::PATH_KEY,
             AppxExternalLocation => ScopeSet::PACKAGE,
             ChainedRef => ScopeSet::VALUE_KEY,
+            // "As declared": the pack rule states what it names (a folder, a key, a value).
+            KnowledgeRule => ScopeSet::ANY,
             ReferencedByApp => ScopeSet::PATH,
             ProductSubfolderOfVendor => ScopeSet::PATH_KEY,
             ExactFullName => ScopeSet::PATH_KEY,
@@ -386,6 +406,7 @@ impl Evidence {
             | OwnedSystemObject
             | UninstallerArtifact
             | AppxExternalLocation
+            | KnowledgeRule
             | ReferencedByApp
             | ProductSubfolderOfVendor
             | ExactFullName
@@ -412,7 +433,7 @@ mod tests {
     use Scope::{Key, Object, Package, Path, Value};
 
     /// The §5.3 table, line by line: kind, tier, weight, allowed scopes.
-    const GOLDEN: [(EvidenceKind, Tier, i8, &[Scope]); 26] = [
+    const GOLDEN: [(EvidenceKind, Tier, i8, &[Scope]); 27] = [
         (InsideInstallRoot, Tier::A, 9, &[Path]),
         (
             InstallerManifest(ManifestKind::Inno),
@@ -431,6 +452,12 @@ mod tests {
         (UninstallerArtifact, Tier::A, 6, &[Key, Path]),
         (AppxExternalLocation, Tier::A, 8, &[Package]),
         (ChainedRef, Tier::A, 5, &[Value, Key]),
+        (
+            KnowledgeRule,
+            Tier::B,
+            4,
+            &[Value, Key, Path, Package, Object],
+        ),
         (ReferencedByApp, Tier::B, 4, &[Path]),
         (ProductSubfolderOfVendor, Tier::B, 3, &[Key, Path]),
         (ExactFullName, Tier::B, 4, &[Key, Path]),
@@ -654,6 +681,45 @@ mod tests {
         assert_eq!(Tier::A.at_most(Tier::B), Tier::B);
         assert_eq!(Tier::C.at_most(Tier::Ai), Tier::Ai);
         assert_eq!(Tier::Ai.at_most(Tier::A), Tier::Ai);
+    }
+
+    /// M4-POLICY, I6: the knowledge rule is the §5.3 row `KnowledgeRule{other}` (Tier B, weight 4, as
+    /// declared). The anchored Tier A row has no form: neither the constructor nor a file read back can
+    /// state it, and the kind is not absence-dependent.
+    #[test]
+    fn knowledge_rule_is_tier_b_and_has_no_anchored_form() {
+        assert_eq!(KnowledgeRule.default_tier(), Tier::B);
+        assert_eq!(KnowledgeRule.default_weight(), 4);
+        assert_eq!(KnowledgeRule.scope(), ScopeSet::ANY);
+        assert!(!KnowledgeRule.is_negative());
+        for scope in Scope::ALL {
+            let e = Evidence::new(KnowledgeRule, scope, SourceTrust::AdminOnly, "kb:p").unwrap();
+            assert_eq!((e.tier, e.weight, e.scope), (Tier::B, 4, scope));
+            let key = Target::RegKey {
+                path: r"HKLM\SOFTWARE\Vendor\App".into(),
+            };
+            assert!(!e.is_absence_dependent(&key), "{scope:?}");
+        }
+        assert_eq!(
+            serde_json::to_value(KnowledgeRule).unwrap(),
+            json!("KnowledgeRule")
+        );
+        for anchored in [
+            json!({"KnowledgeRule": {"shipped": true, "anchored": true}}),
+            json!({"KnowledgeRule": "anchored"}),
+            json!("KnowledgeRuleAnchored"),
+        ] {
+            assert!(
+                serde_json::from_value::<EvidenceKind>(anchored.clone()).is_err(),
+                "{anchored}"
+            );
+        }
+        // Exactly one knowledge-rule row, and it is not Tier A.
+        let rows: Vec<_> = EvidenceKind::ALL
+            .iter()
+            .filter(|k| format!("{k:?}").starts_with("Knowledge"))
+            .collect();
+        assert_eq!(rows, [&KnowledgeRule]);
     }
 
     #[test]

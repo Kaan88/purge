@@ -10,6 +10,12 @@
 //! Documents; otherwise a forced scan with nothing ticked), `fingerprints.refresh` with one
 //! `refresh.progress` per program, and `fingerprints.state`.
 //!
+//! M4-FORCE-UI made it answer a forced removal of a listed program (docs/M4_PLAN.md F1) as the
+//! broker will: `uninstall.prepare` of an entry whose details register no uninstall command says
+//! `no_command` with an empty command (its `uninstall.run` is refused, "nothing to run"), and a
+//! session whose uninstaller never ran scans `forced` whatever the client asks, with nothing Safe
+//! and nothing ticked.
+//!
 //! It is never used with the real engine: [`crate::link::BrokerHub`] makes one only for the
 //! sample source, in place of the launch (so no Windows prompt either).
 
@@ -73,6 +79,11 @@ pub struct SampleProgram {
     pub location: String,
     pub uninstall: String,
     pub quiet: bool,
+    /// Its entry registers no uninstall command (`uninstall` is then empty too).
+    pub no_command: bool,
+    /// Its install folder as the sample's inventory has it (`location` is the window's, empty
+    /// for the sample's rows): a folder to force remove that is or lies in it is refused.
+    pub root: String,
 }
 
 /// How long each answer takes, so the steps can be seen (and the rig's waits find them).
@@ -107,6 +118,9 @@ struct State {
     planned: usize,
     /// How many of the sample's programs have a made-up record (`fingerprints.state`, M4 F3).
     recorded: usize,
+    /// Whether the uninstaller of the last prepared session ran (`uninstall.run` or
+    /// `uninstall.observed`): a session that never ran scans `forced`, as the broker does.
+    ran: bool,
 }
 
 /// One step of a sample call's progress: the phase text and, for a call over several programs,
@@ -153,17 +167,20 @@ fn sample_refusal<'a>(
             PathRefusal::KnownFolder,
         ));
     }
-    programs.into_iter().find(|p| within(&p.location)).map(|p| {
-        (
-            format!(
-                "This folder belongs to {}, which is installed. Use Uninstall.",
-                p.name
-            ),
-            PathRefusal::OtherApp {
-                name: p.name.clone(),
-            },
-        )
-    })
+    programs
+        .into_iter()
+        .find(|p| within(&p.location) || within(&p.root))
+        .map(|p| {
+            (
+                format!(
+                    "This folder belongs to {}, which is installed. Use Uninstall.",
+                    p.name
+                ),
+                PathRefusal::OtherApp {
+                    name: p.name.clone(),
+                },
+            )
+        })
 }
 
 /// A `runtime` error of the sample broker, as the real client reports one.
@@ -216,6 +233,7 @@ impl SampleBroker {
                 items: Vec::new(),
                 planned: 0,
                 recorded,
+                ran: false,
             })),
             session: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -234,7 +252,7 @@ impl SampleBroker {
             PipeCall::UninstallPrepare(p) => {
                 let id = p.program_ids.as_slice()[0].clone();
                 let mut program = self.programs.get(&id).cloned().unwrap_or_default();
-                if program.uninstall.is_empty() {
+                if program.uninstall.is_empty() && !program.no_command {
                     // The sample list names no command for some: one in the program's folder,
                     // with the quiet switch most uninstallers of that shape take.
                     let folder = if program.location.is_empty() {
@@ -257,34 +275,71 @@ impl SampleBroker {
                 item["signer"] = json!(format!("{} (sample)", program.name));
                 item["co_products"] = json!([]);
                 item["warnings"] = json!([]);
+                if program.no_command {
+                    // M4 F1: recorded for a forced removal only.
+                    item["command"] = json!("");
+                    item["quiet_command"] = Value::Null;
+                    item["signer"] = Value::Null;
+                    item["uninstaller"] = json!("no_command");
+                }
                 // The first Firefox of the run is still open, so the confirmation's "Check
                 // again" can be seen; once checked again it is closed.
                 if program.name.contains("Firefox") && !FIREFOX_SEEN.swap(true, Ordering::Relaxed) {
                     item["running"] = json!([{ "pid": 4242, "name": "firefox.exe" }]);
                 }
-                self.lock().program = program;
+                {
+                    let mut s = self.lock();
+                    s.program = program;
+                    s.ran = false;
+                }
                 (
                     false,
                     phases(&["harvest", "fingerprint"]),
                     decode(v).map(Answer::Prepare),
                 )
             }
-            PipeCall::UninstallRun(_) => (
-                true,
-                phases(&["Running its uninstaller", "Checking that it is gone"]),
-                decode(fixture("run")).map(Answer::Run),
-            ),
-            PipeCall::UninstallObserved(_) => (
-                false,
-                vec![],
-                decode(fixture("observed")).map(Answer::Observed),
-            ),
+            PipeCall::UninstallRun(_) | PipeCall::UninstallObserved(_)
+                if self.lock().program.no_command =>
+            {
+                (false, vec![], Err(runtime("nothing to run", None)))
+            }
+            PipeCall::UninstallRun(_) => {
+                self.lock().ran = true;
+                (
+                    true,
+                    phases(&["Running its uninstaller", "Checking that it is gone"]),
+                    decode(fixture("run")).map(Answer::Run),
+                )
+            }
+            PipeCall::UninstallObserved(_) => {
+                self.lock().ran = true;
+                (
+                    false,
+                    vec![],
+                    decode(fixture("observed")).map(Answer::Observed),
+                )
+            }
             PipeCall::LeftoversScan(LeftoversScanParams::Path(p)) => {
                 self.scan_folder(p.path.as_str())
             }
             PipeCall::LeftoversScan(p) => {
-                let forced = matches!(p, LeftoversScanParams::Session(s) if s.forced);
-                let items = self.items();
+                // The broker scans `forced` unless its own uninstaller ran (M4 F1: a forced
+                // removal's session never ran); the client can only lower the mode.
+                let ran = self.lock().ran;
+                let forced = match p {
+                    LeftoversScanParams::Session(s) => s.forced || !ran,
+                    _ => false,
+                };
+                let mut items = self.items();
+                if forced {
+                    // The forced mode: nothing Safe, nothing ticked.
+                    for i in &mut items {
+                        i["preselected"] = json!(false);
+                        if i["band"] == "Safe" {
+                            i["band"] = json!("Likely");
+                        }
+                    }
+                }
                 let count = |band: &str| items.iter().filter(|i| i["band"] == band).count();
                 let mut v = fixture("scan");
                 v["mode"] = json!(if forced { "forced" } else { "post" });
@@ -703,6 +758,109 @@ mod tests {
         "HKLM|64|7-Zip".parse().expect("a program id")
     }
 
+    fn portable() -> ProgramId {
+        "HKLM|64|PortableTool".parse().expect("a program id")
+    }
+
+    fn prepare(
+        b: &SampleBroker,
+        rx: &std::sync::mpsc::Receiver<ClientEvent>,
+        id: ProgramId,
+    ) -> purge_rpc::methods::Prepared {
+        let call = b.request(PipeCall::UninstallPrepare(ProgramsParams {
+            program_ids: NonEmpty::new(vec![id]).expect("one"),
+        }));
+        let Answer::Prepare(p) = reply(rx, call) else {
+            panic!("a prepare")
+        };
+        p.programs.into_iter().next().expect("one program")
+    }
+
+    fn scan_session(
+        b: &SampleBroker,
+        rx: &std::sync::mpsc::Receiver<ClientEvent>,
+        session_id: purge_rpc::methods::UninstallSessionId,
+        forced: bool,
+    ) -> Vec<purge_rpc::methods::CandidateRow> {
+        let Answer::Scan(scan) = reply(
+            rx,
+            b.request(PipeCall::LeftoversScan(LeftoversScanParams::Session(
+                ScanSessionParams {
+                    session_id,
+                    forced,
+                    other_profiles: false,
+                },
+            ))),
+        ) else {
+            panic!("a scan")
+        };
+        assert_eq!(scan.mode, purge_model::ScanMode::Forced);
+        assert_eq!((scan.counts.preselected, scan.counts.safe), (0, 0));
+        let call = b.request(PipeCall::ScanCandidates(
+            purge_rpc::methods::CandidatesParams {
+                scan_id: scan.scan_id,
+                offset: 0,
+                limit: serde_json::from_value(json!(500)).expect("a limit"),
+            },
+        ));
+        let Answer::Candidates(page) = reply(rx, call) else {
+            panic!("candidates")
+        };
+        page.items
+    }
+
+    /// M4 F1 on `--sample`: an entry with no uninstall command is prepared `no_command` and its
+    /// run is refused; a session whose uninstaller never ran scans forced, with nothing ticked.
+    #[test]
+    fn a_forced_removal_is_prepared_and_scanned_as_the_broker_will() {
+        let (tx, rx) = channel();
+        let sink = Sink::new(tx, Arc::new(|| {}));
+        let mut programs = HashMap::new();
+        programs.insert(
+            portable(),
+            SampleProgram {
+                name: "Portable Tool".into(),
+                no_command: true,
+                ..SampleProgram::default()
+            },
+        );
+        programs.insert(
+            pid(),
+            SampleProgram {
+                name: "7-Zip".into(),
+                location: r"C:\Program Files\7-Zip".into(),
+                ..SampleProgram::default()
+            },
+        );
+        let pace = Pace {
+            step: Duration::from_millis(4),
+            prompt: Duration::from_millis(4),
+        };
+        let b = SampleBroker::new(sink, programs, pace);
+        let p = prepare(&b, &rx, portable());
+        assert_eq!(
+            p.uninstaller,
+            purge_rpc::methods::UninstallerState::NoCommand
+        );
+        assert!(p.command.is_empty());
+        let call = b.request(PipeCall::UninstallRun(purge_rpc::methods::RunParams {
+            session_id: p.session_id,
+            quiet: false,
+            restore_point: None,
+        }));
+        let Err(ClientError::Rpc(e)) = result(&rx, call) else {
+            panic!("nothing to run")
+        };
+        assert_eq!(e.kind.as_deref(), Some("runtime"));
+        let items = scan_session(&b, &rx, p.session_id, false);
+        assert!(items.iter().all(|i| !i.preselected), "never ran: forced");
+        // A program with a command, scanned without running it: forced too.
+        let p = prepare(&b, &rx, pid());
+        assert!(p.uninstaller.is_present());
+        let items = scan_session(&b, &rx, p.session_id, true);
+        assert!(!items.is_empty() && items.iter().all(|i| !i.preselected));
+    }
+
     fn broker() -> (SampleBroker, std::sync::mpsc::Receiver<ClientEvent>) {
         let (tx, rx) = channel();
         let sink = Sink::new(tx, Arc::new(|| {}));
@@ -714,6 +872,8 @@ mod tests {
                 location: r"C:\Program Files\7-Zip".into(),
                 uninstall: r#""C:\Program Files\7-Zip\Uninstall.exe""#.into(),
                 quiet: true,
+                no_command: false,
+                root: String::new(),
             },
         );
         let pace = Pace {

@@ -18,6 +18,7 @@
 //! | `fingerprint` | [`Fingerprint`] (`purge.fp/0`): what the harvest knows about one app |
 //! | `inventory` | [`InventoryDoc`] (`purge.inventory/0`): one [`InventoryEntry`] per Uninstall key |
 //! | `run` | [`RunDoc`] (`purge.run/0`): the record of one uninstall run, with [`VerifyGone`] |
+//! | `place` | M4/M6: [`PlaceToken`], the one table of base locations knowledge packs and the assistant's redacted view share |
 //! | `object`, `fingerprint_m1b` | M1b: [`ObjectFp`] and the identities it digests, firewall rule strings, the fold; [`MsiFacts`], [`BurnFacts`], [`SysObjects`] |
 //!
 //! Every document starts with a `schema` field holding its id; reading a document with any other id
@@ -34,6 +35,7 @@ mod fingerprint_m1b;
 mod ids;
 mod inventory;
 pub mod object;
+pub mod place;
 mod plan;
 mod residue;
 mod root;
@@ -67,6 +69,7 @@ pub use object::{
     FirewallShape, FwParseError, ObjectFp, ObjectKind, ServiceIdentity, TaskAction, TaskIdentity,
     parse_firewall_rule,
 };
+pub use place::{PlaceKind, PlaceToken, UnknownPlaceToken};
 pub use plan::{Band, Category, Plan, PlanItem, PlanSchema, ScanMode, Tool};
 pub use residue::{
     AdviceDoc, AdviceItem, AdviceReason, AdviceSchema, AdviceVerdict, BoundAdvice,

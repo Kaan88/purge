@@ -516,6 +516,13 @@ fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
             message: "Shown only: Purge does not remove this kind of item.".to_owned(),
         });
     }
+    // I5 (M4): found by a scanner or a location without rig coverage yet, so at most Likely.
+    if purge_policy::band::is_new_scanner_item(candidate) {
+        warnings.push(Warning {
+            code: row_mark::NEW_SCANNER.to_owned(),
+            message: explain::note_line(explain::Note::ScannerNotValidated).to_owned(),
+        });
+    }
     warnings
 }
 
@@ -669,5 +676,57 @@ mod tests {
             .map(|w| w.code)
             .collect();
         assert_eq!(codes, ["StructuralContainer", row_mark::REPORT_ONLY]);
+    }
+
+    /// M4-POLICY (I5): a candidate of an unvalidated scanner, or one whose evidence all comes from an
+    /// unvalidated location, carries the `NewScanner` mark with the policy's line; a validated
+    /// scanner's candidate with such evidence merely merged in does not.
+    #[test]
+    fn a_new_scanners_candidate_gets_the_new_scanner_mark() {
+        use purge_model::{Evidence, EvidenceKind, Facts, Scope, SourceTrust};
+        let codes = |c: &Candidate| -> Vec<String> {
+            super::row(c).warnings.into_iter().map(|w| w.code).collect()
+        };
+        let evidence = |stamp: Option<&str>| {
+            let e = Evidence::new(
+                EvidenceKind::InPreUninstallRefSnapshot,
+                Scope::Value,
+                SourceTrust::AdminOnly,
+                "refsnap",
+            )
+            .unwrap();
+            match stamp {
+                Some(s) => e.with_detail(Facts::new().with(explain::SCANNER_KEY, s)),
+                None => e,
+            }
+        };
+        for scanner in ["REG-NOTIFY", " x-kb ", "FS-TEMP"] {
+            let mut c = candidate(Action::DeleteValue);
+            c.scanner = scanner.into();
+            let row = super::row(&c);
+            assert_eq!(codes(&c), [row_mark::NEW_SCANNER], "{scanner}");
+            assert_eq!(
+                row.warnings[0].message,
+                "Not ticked: this kind of leftover is new in this version"
+            );
+        }
+        // A new location of an old scanner: all evidence stamped.
+        let mut located = candidate(Action::DeleteValue);
+        located.scanner = "REG-PRIVACY".into();
+        located.evidence = vec![evidence(Some("REG-PRIVACY/M4"))];
+        assert_eq!(codes(&located), [row_mark::NEW_SCANNER]);
+        // A validated candidate with stamped evidence merged in, or with none: no mark.
+        let mut merged = candidate(Action::DeleteValue);
+        merged.evidence = vec![evidence(None), evidence(Some("REG-NOTIFY"))];
+        assert!(codes(&merged).is_empty());
+        assert!(codes(&candidate(Action::DeleteValue)).is_empty());
+        // Report-only and new: both marks, blockers first.
+        let mut both = candidate(Action::ReportOnly);
+        both.scanner = "SYS-DEFENDER".into();
+        both.blockers.push(purge_model::Blocker::CannotBackUp);
+        assert_eq!(
+            codes(&both),
+            ["CannotBackUp", row_mark::REPORT_ONLY, row_mark::NEW_SCANNER]
+        );
     }
 }

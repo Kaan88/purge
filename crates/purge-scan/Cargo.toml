@@ -13,9 +13,7 @@ purge-source.workspace = true
 purge-identity.workspace = true
 purge-index.workspace = true
 purge-guard.workspace = true
-
-[dev-dependencies]
-# Tests only: the association scanners' tests ask the real policy what band a candidate gets.
+# M4 (I5): the unvalidated-scanner list and the merge's scanner key (framework.rs, NewLocation).
 purge-policy.workspace = true
 
 [lints]

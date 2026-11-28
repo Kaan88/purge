@@ -141,6 +141,11 @@ try {
     Check 'UninstallButton: an enabled Button with Invoke' ((Get-Type $ub) -eq 'Button' -and (Test-Pattern $ub 'Invoke')) (Describe $ub)
     $db = Find-E2eById $win 'DUninstallButton'
     Add-Result 'INFO' 'DUninstallButton: drawn by the D3/Bold looks only (the D1 pane shows a verdict chip); the rig presses UninstallButton' (Describe $db)
+    # M4 F1, F2 (M4-FORCE-UI): the force-remove entries. Their dialogs are walked by `--sample --script`.
+    $ff = Find-E2eById $win 'ForceFolderButton'
+    Check 'M4: ForceFolderButton "Force remove a folder..." a Button with Invoke' ((Get-Type $ff) -eq 'Button' -and (Test-Pattern $ff 'Invoke')) (Describe $ff)
+    $fr = Find-E2eById $win 'DForceRemoveButton'
+    Add-Result 'INFO' 'M4: DForceRemoveButton "Force remove..." beside DUninstallButton' (Describe $fr)
     $info = Find-E2eById $win 'InfoBarHost'
     Blocked 'm3-clean: InfoBarHost on Programs (the page''s notices)' ([bool]$info) 'UI-PAGES (Programs bars: engine missing, scan notices)' (Describe $info)
 

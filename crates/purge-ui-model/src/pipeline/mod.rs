@@ -10,6 +10,7 @@
 //! request with its answer. At most one call of a model is in flight at a time (the WinUI controllers
 //! awaited each one), and an answer the model is not waiting for is ignored.
 
+pub mod force;
 pub mod page;
 pub mod queue;
 pub mod removed;
@@ -21,6 +22,7 @@ pub mod uninstall;
 use purge_model::ProgramId;
 
 pub use crate::call_error::CallError;
+pub use force::{ForceController, ForceDialog, ForceDialogKind, ForceTarget};
 pub use page::{PageEnv, PageRequest, UninstallPage, UninstallPageView};
 pub use queue::UninstallQueue;
 pub use removed::{
@@ -28,8 +30,8 @@ pub use removed::{
     StoredScanOutcome,
 };
 pub use uninstall::{
-    PipelineRequest, StepState, UninstallAnswer, UninstallConfirmation, UninstallController,
-    UninstallNotice, UninstallOutcome, UninstallStep,
+    ForcedRemoval, PipelineRequest, StepState, UninstallAnswer, UninstallConfirmation,
+    UninstallController, UninstallNotice, UninstallOutcome, UninstallStep,
 };
 
 /// What the Uninstall click asked for: one program (the queue runs one after the other).

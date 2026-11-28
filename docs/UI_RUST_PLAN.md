@@ -109,6 +109,20 @@ What the rig relies on (UI-RIG, 2026-11-25):
 - **Window.** The rig takes the process's top-level element of control type Window (the process also has the winit
   event target and the input indicator panes at the top level). `ConfirmUninstallButton` is disabled for `ARM_DELAY`
   after the dialog opens; the rig waits for it enabled (host probe, 2026-11-28).
+- **Forced removal (M4-FORCE-UI, docs/M4_PLAN.md F1 and F2).** Programs: `DForceRemoveButton` "Force
+  remove…" under (D1: beside) `DUninstallButton`; `DNoUninstallerText` with "No uninstaller is registered." or
+  "Its uninstaller is missing." when the entry has no command or the broker found its file gone (then
+  `DUninstallButton` is disabled with that sentence as its description); `ForceFolderButton` "Force remove a
+  folder…" on the toolbar. The dialogs are `ContentDialog` with `DialogTitle` ("Force remove <name>?" / "Force
+  remove a folder"), `DialogText`, the tick box `ForceUnderstandBox` (CheckBox), `DialogCloseButton` "Not now"
+  (where the keyboard starts; the folder dialog starts in its field) and `DialogPrimaryButton` "Force remove"
+  (disabled until the box is ticked and `ARM_DELAY` has passed); the folder dialog adds `ForcePathField` (Edit),
+  `ForceBrowseButton` "Browse…" and `ForcePathError` (a Text, only when there is an error). The Uninstall page
+  keeps `StepperHost` and `Step_n`; step 2 of a program's forced removal is "2. Uninstaller not run (forced
+  removal): Skipped.", and a folder's run has the two steps "Reading the folder" and "Finding leftovers". The
+  Leftovers page's forced bar reads "Nothing is ticked for you. You chose a forced removal, so nothing is ticked
+  for you."; a program Windows Installer still lists gets a second bar "Windows Installer still lists <name>;
+  its registration is kept. Use Uninstall to remove it.".
 - **Still owed by UI-PAGES** (the probe's BLOCKED lines): the broker consent wait page
   (`WaitingTitleText` "Confirm ... in the Purge security prompt." and `WaitingCodeText`; today
   `WaitingTitleText` is the leftovers scan wait), the first-elevation dialog, the cancelled / error /

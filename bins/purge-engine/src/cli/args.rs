@@ -5,7 +5,7 @@
 //! an unknown option, a missing value and a missing or extra positional argument are usage errors (exit
 //! code 2). `quarantine purge` takes lists: `--ids` and `--confirm-user-data` take every following
 //! argument up to the next option. Verbs of later milestones are recognised, their arguments are not
-//! interpreted, and they report "not implemented" (exit code 1).
+//! interpreted, and they report "not implemented" (exit code 1): today only `kb lint --baselines`.
 //!
 //! The executor verbs (`exec`, `undo`, `journal`, `quarantine`, `plan from-targets`) are parsed in every
 //! build, so a usage error is reported the same way everywhere; only a `rig-exec` build runs them
@@ -36,7 +36,9 @@ verbs:
   walk-floor [--runs <n>] [-o <floor.json>] time a bare read of the registry scope a harvest walks:
                                             every key entered, its values read, nothing tested or
                                             changed (the VM rig holds the harvest's time against it)
-  kb lint <pack.json>... [--baselines <dir>]
+  kb lint <pack.json>...                    check knowledge packs against the format and the deny list
+                                            (--baselines <dir>, the conflict check against baselines,
+                                            is not available yet in this version: exit code 1)
 
   <program_id> is an inventory id (HKLM|64|Git_is1) or the Uninstall key name of exactly one entry.
   scan also writes the sidecar <plan>.scan.json next to the plan.
@@ -394,6 +396,13 @@ pub struct PlanShowArgs {
     pub plan: PathBuf,
 }
 
+/// `kb lint <pack.json>...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KbLintArgs {
+    /// The pack files, in the order given.
+    pub packs: Vec<PathBuf>,
+}
+
 /// The result of parsing the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
@@ -423,6 +432,8 @@ pub enum Invocation {
     Hello,
     /// `walk-floor`.
     WalkFloor(WalkFloorArgs),
+    /// `kb lint`.
+    KbLint(KbLintArgs),
     /// An executor verb (run only by a `rig-exec` build).
     Executor(ExecVerb),
 }
@@ -477,7 +488,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
         Command::QuarantinePurge => quarantine_purge(&rest)
             .map(ExecVerb::QuarantinePurge)
             .map(Invocation::Executor),
-        Command::KbLint => Ok(Invocation::NotImplemented(Command::KbLint, rest)),
+        Command::KbLint => kb_lint(rest),
     }
 }
 
@@ -772,6 +783,23 @@ fn walk_floor(args: &[String]) -> Result<WalkFloorArgs, String> {
     })
 }
 
+/// `kb lint`: one or more pack files. `--baselines` (the conflict check against baselines of
+/// ENGINE_PLAN.md §5.9) is deferred until after 1.0 (docs/M4_PLAN.md §6, "Lifting I6"), so a line with
+/// it is the verb of a later milestone rather than a lint that silently skips the check.
+fn kb_lint(rest: Vec<String>) -> Result<Invocation, String> {
+    let verb = "kb lint";
+    let p = options(verb, &rest, &["baselines"], &[])?;
+    if p.value("baselines").is_some() {
+        return Ok(Invocation::NotImplemented(Command::KbLint, rest));
+    }
+    if p.positional.is_empty() {
+        return Err("kb lint: missing <pack.json>".to_owned());
+    }
+    Ok(Invocation::KbLint(KbLintArgs {
+        packs: p.positional.iter().map(PathBuf::from).collect(),
+    }))
+}
+
 fn no_arguments(verb: &str, args: &[String]) -> Result<(), String> {
     let p = options(verb, args, &[], &[])?;
     no_positional(verb, &p)
@@ -910,31 +938,39 @@ mod tests {
 
     #[test]
     fn later_milestone_verbs_are_recognised_and_keep_their_arguments() {
-        let cases = [(
-            "kb lint a.json b.json --baselines vm/baselines/",
-            Command::KbLint,
-        )];
-        for (line, want) in cases {
-            match p(line) {
-                Ok(Invocation::NotImplemented(cmd, _)) => {
-                    assert_eq!(cmd, want, "{line}");
-                    assert_ne!(cmd.milestone(), "M1a", "{line}");
-                }
-                other => panic!("{line}: {other:?}"),
+        // The baseline conflict check of `kb lint` is deferred: the line keeps its arguments.
+        let line = "kb lint a.json b.json --baselines vm/baselines/";
+        match p(line) {
+            Ok(Invocation::NotImplemented(cmd, args)) => {
+                assert_eq!(cmd, Command::KbLint, "{line}");
+                assert_eq!(cmd.milestone(), "M4", "{line}");
+                assert_eq!(args.len(), 4, "{line}");
             }
+            other => panic!("{line}: {other:?}"),
         }
         assert_eq!(p("--stdio"), Ok(Invocation::Stdio));
         assert_eq!(
             p("--stdio extra"),
             Err("--stdio: unexpected argument 'extra'".into())
         );
+    }
+
+    #[test]
+    fn kb_lint_takes_pack_files() {
         assert_eq!(
             p("kb lint a.json"),
-            Ok(Invocation::NotImplemented(
-                Command::KbLint,
-                vec!["a.json".into()]
-            ))
+            Ok(Invocation::KbLint(KbLintArgs {
+                packs: vec![PathBuf::from("a.json")]
+            }))
         );
+        assert_eq!(
+            p("kb lint a.json b.json"),
+            Ok(Invocation::KbLint(KbLintArgs {
+                packs: vec![PathBuf::from("a.json"), PathBuf::from("b.json")]
+            }))
+        );
+        assert_eq!(err("kb lint"), "kb lint: missing <pack.json>");
+        assert!(err("kb lint a.json --fix").contains("unknown option"));
     }
 
     #[test]

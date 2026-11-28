@@ -4,8 +4,10 @@
 //!
 //! 1. **Merge** ([`merge`]). Candidates of one app on the same target are folded into one. Targets are
 //!    compared in canonical form, case-insensitively. The merged candidate keeps the id and scanner of the
-//!    first candidate in input order; evidence taken from another scanner gets that scanner's id in its
-//!    detail under [`SCANNER_KEY`]. Evidence is united without changing source ids, so the
+//!    first candidate in input order of a scanner not in `purge_policy::band::UNVALIDATED_SCANNERS` (the
+//!    first of all when every one is unvalidated, M4 I5); evidence taken from another scanner gets that
+//!    scanner's id in its detail under [`SCANNER_KEY`] (unless it names one already; an unvalidated
+//!    scanner is always named). Evidence is united without changing source ids, so the
 //!    independent-source bonus of §5.8.1 counts exactly the distinct records. When the candidates disagree
 //!    on the action, the strongest action wins (a removal over delete-if-empty over report-only) and only
 //!    evidence recorded for that action is kept: a `VendorContainer` hint that was offered for
@@ -590,8 +592,13 @@ pub fn deny_exemptions(
     long_names_resolved: bool,
 ) -> Exemptions<'static> {
     let scope = target_scope_in(&candidate.target, env, user_sid);
+    // M4 (I5, I6): a suggestion (a knowledge rule, evidence of an unvalidated scanner or location)
+    // earns no exemption.
     let tier_a = |e: &Evidence, wanted: Scope| {
-        e.scope == wanted && band::effective_tier(e, scope) == Tier::A && effective_weight(e) > 0
+        e.scope == wanted
+            && band::effective_tier(e, scope) == Tier::A
+            && effective_weight(e) > 0
+            && !band::is_suggestion(e)
     };
     let is_key = matches!(candidate.target, Target::RegKey { .. });
     let proven_owned_skeleton = is_key
@@ -631,6 +638,7 @@ pub fn deny_exemptions(
                 && (e.trust == SourceTrust::AdminOnly || scope == TargetScope::PerUser)
                 && matches!(band::effective_tier(e, scope), Tier::A | Tier::B)
                 && effective_weight(e) > 0
+                && !band::is_suggestion(e)
         });
     Exemptions {
         proven_owned_skeleton,
@@ -747,6 +755,8 @@ fn too_large(candidate: &Candidate, ctx: &DecideCtx<'_>) -> bool {
                     && e.scope == Scope::Path
                     && band::effective_tier(e, scope) == Tier::A
                     && effective_weight(e) > 0
+                    // M4 (I5): only validated evidence proves a root that may be large.
+                    && !band::is_suggestion(e)
             });
             let max_files = if proven_root {
                 limits.max_root_files
@@ -885,6 +895,17 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         .iter()
         .find(|c| action_strength(c.action) == strongest)
         .map_or(Action::ReportOnly, |c| c.action);
+    // M4 (I5): the lead is the first candidate of a validated scanner, so whether evidence counts as
+    // an unvalidated scanner's suggestion does not depend on the input order. The others keep theirs.
+    let mut group = group;
+    if let Some(lead) = group
+        .iter()
+        .position(|c| !band::is_unvalidated_scanner(&c.scanner))
+        && lead > 0
+    {
+        let first = group.remove(lead);
+        group.insert(0, first);
+    }
     let mut rest = group.into_iter();
     let Some(mut merged) = rest.next() else {
         unreachable!("a merge group holds at least one candidate");
@@ -901,7 +922,13 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
                 if merged.evidence.contains(&evidence) {
                     continue;
                 }
-                if other.scanner != merged.scanner && evidence.detail.get(SCANNER_KEY).is_none() {
+                // I5 (M4): evidence of an unvalidated scanner always names that scanner, whatever the
+                // scanner wrote under the key itself, so the policy never lets it carry this candidate
+                // into Safe (`purge_policy::band::is_suggestion`).
+                let unvalidated = band::is_unvalidated_scanner(&other.scanner);
+                if other.scanner != merged.scanner
+                    && (unvalidated || evidence.detail.get(SCANNER_KEY).is_none())
+                {
                     evidence
                         .detail
                         .0
@@ -1136,6 +1163,344 @@ mod tests {
             value(&format!(r"HKU\{SID}\Software\Vendor\App"), "InstallDir")
         );
         assert_eq!(band(&c), Band::Safe);
+    }
+
+    /// M4-POLICY: the merge's scanner key is the one the policy reads for the unvalidated-scanner cap.
+    #[test]
+    fn scanner_key_is_the_policys() {
+        assert_eq!(SCANNER_KEY, purge_policy::explain::SCANNER_KEY);
+    }
+
+    /// M4-POLICY, I7: an item in another user's profile or hive is Blocked in every mode, whatever the
+    /// evidence, also when a second scanner found the same target with Safe evidence; it reaches the
+    /// plan document only as a Blocked, unticked item; and a parent that would take it along is Blocked.
+    #[test]
+    fn other_profile_is_never_emitted_into_a_plan() {
+        let deny = deny();
+        let other_key = r"HKU\S-1-5-21-1-2-3-1002\Software\Vendor\App";
+        let mark = || Blocker::OtherProfile { user: "bob".into() };
+        let marked = |id: &str, action: Action| {
+            let mut c = owned_key(id, other_key);
+            c.action = action;
+            c.blockers.push(mark());
+            c
+        };
+        let verify = [
+            VerifyGone::new(true, true, true),
+            VerifyGone::new(false, true, true),
+        ];
+        for mode in [ScanMode::Post, ScanMode::External, ScanMode::Forced] {
+            for verify_gone in verify {
+                let ctx = DecideCtx {
+                    user_sid: Some(SID),
+                    long_names_resolved: true,
+                    ..DecideCtx::new(&deny, mode, verify_gone)
+                };
+                for action in [Action::DeleteKey, Action::ReportOnly] {
+                    // Alone, and merged with an unmarked Safe candidate of another scanner on the
+                    // same key (the marked one first and last).
+                    let unmarked = || {
+                        let mut c = owned_key("plain", other_key);
+                        c.scanner = "REG-PRIVACY".into();
+                        c
+                    };
+                    for input in [
+                        vec![marked("m", action)],
+                        vec![marked("m", action), unmarked()],
+                        vec![unmarked(), marked("m", action)],
+                    ] {
+                        let built = crate::emit::build("vendor-app", input, &ctx);
+                        assert_eq!(built.plan.items.len(), 1, "{mode:?} {action:?}");
+                        let item = &built.plan.items[0];
+                        assert_eq!(
+                            (item.band, item.preselected),
+                            (Band::Blocked, false),
+                            "{mode:?} {verify_gone:?} {action:?}"
+                        );
+                        let scanned = &built.scan.items[0];
+                        assert!(scanned.blockers.contains(&mark()));
+                        let d = scanned.decision.as_ref().expect("decided");
+                        assert_eq!((d.band, d.preselected), (Band::Blocked, false));
+                        assert!(d.explanation.starts_with("Kept: in bob's profile."));
+                    }
+                }
+            }
+        }
+        // A Safe parent key over a marked value: the parent is Blocked and absorbs nothing.
+        let ctx = ctx(&deny);
+        let mut child = owned_value("child", other_key, "InstallDir");
+        child.blockers.push(mark());
+        let parent = owned_key("parent", other_key);
+        let built = crate::emit::build("vendor-app", vec![parent, child], &ctx);
+        assert!(built.scan.absorbed.is_empty());
+        assert!(
+            built
+                .plan
+                .items
+                .iter()
+                .all(|i| (i.band, i.preselected) == (Band::Blocked, false)),
+            "{:?}",
+            built.plan.items
+        );
+    }
+
+    /// M4-POLICY, I5 through the merge: evidence of an unvalidated scanner never carries a validated
+    /// scanner's candidate into Safe, in either input order and whatever the evidence says of its own
+    /// scanner; the same evidence from a validated scanner does (no regression).
+    #[test]
+    fn unvalidated_scanner_evidence_never_lifts_a_merged_candidate() {
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let target = r"C:\Program Files\App\data.bin";
+        // Likely on its own: Tier A, but S = 6.
+        let weak_lead = || {
+            let mut c = cand("lead", path(target), "FS-INSTALLDIR");
+            c.category = Category::AppFiles;
+            c.evidence
+                .push(ev(EvidenceKind::UninstallerArtifact, Scope::Path, "arp"));
+            c
+        };
+        let strong = |scanner: &str, planted: Option<&str>| {
+            let mut c = owned_path("other", target);
+            c.scanner = scanner.into();
+            if let Some(planted) = planted {
+                let e = &mut c.evidence[0];
+                e.detail = e.detail.clone().with(SCANNER_KEY, planted);
+            }
+            c
+        };
+        let verdict = |input: Vec<Candidate>| {
+            let out = decide(input, &ctx);
+            assert_eq!(out.len(), 1);
+            let d = out[0].decision.clone().expect("decided");
+            (d.band, d.preselected)
+        };
+        assert_eq!(verdict(vec![weak_lead()]), (Band::Likely, false));
+        assert_eq!(
+            verdict(vec![strong("FS-APPDATA", None)]),
+            (Band::Safe, true)
+        );
+        // A validated second scanner lifts the merged item, as before M4.
+        assert_eq!(
+            verdict(vec![weak_lead(), strong("FS-APPDATA", None)]),
+            (Band::Safe, true)
+        );
+        for scanner in purge_policy::band::UNVALIDATED_SCANNERS {
+            assert_eq!(verdict(vec![strong(scanner, None)]), (Band::Likely, false));
+            for planted in [None, Some("FS-INSTALLDIR")] {
+                assert_eq!(
+                    verdict(vec![weak_lead(), strong(scanner, planted)]),
+                    (Band::Likely, false),
+                    "{scanner} {planted:?}"
+                );
+                assert_eq!(
+                    verdict(vec![strong(scanner, planted), weak_lead()]),
+                    (Band::Likely, false),
+                    "{scanner} {planted:?} first"
+                );
+            }
+        }
+        // A knowledge rule beside the weak lead does not lift it either.
+        let mut kb = cand("kb", path(target), "X-KB");
+        kb.evidence
+            .push(ev(EvidenceKind::KnowledgeRule, Scope::Path, "kb:app"));
+        let mut lead_kb = weak_lead();
+        lead_kb.evidence.extend(kb.evidence.clone());
+        assert_eq!(verdict(vec![lead_kb]), (Band::Likely, false));
+        assert_eq!(verdict(vec![weak_lead(), kb]), (Band::Likely, false));
+    }
+
+    /// A band and whether the item is ticked.
+    type Verdict = (Band, bool);
+
+    /// The verdicts of `base` alone, merged with `extra` (both input orders), and merged with the same
+    /// candidate under a validated scanner (`control`, both orders).
+    fn gate_case(
+        base: &Candidate,
+        extra: &Candidate,
+        control_scanner: &str,
+        ctx: &DecideCtx<'_>,
+    ) -> (Verdict, [Verdict; 2], [Verdict; 2]) {
+        let verdict = |input: Vec<Candidate>| {
+            let out = decide(input, ctx);
+            assert_eq!(out.len(), 1, "one target, one item");
+            let d = out[0].decision.clone().expect("decided");
+            (d.band, d.preselected)
+        };
+        let mut control = extra.clone();
+        control.scanner = control_scanner.into();
+        (
+            verdict(vec![base.clone()]),
+            [
+                verdict(vec![base.clone(), extra.clone()]),
+                verdict(vec![extra.clone(), base.clone()]),
+            ],
+            [
+                verdict(vec![base.clone(), control.clone()]),
+                verdict(vec![control, base.clone()]),
+            ],
+        )
+    }
+
+    /// M4-POLICY, Fable B1 (a): the declared-segment harm exception. A PATH segment with harm Medium is
+    /// Likely alone; evidence of an unvalidated scanner that declares it does not make it Safe, in
+    /// either order; the same evidence from a validated scanner does.
+    #[test]
+    fn unvalidated_evidence_earns_no_declared_segment() {
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let target = Target::RegMultiSzSegment {
+            path: r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment".into(),
+            name: "Path".into(),
+            segment: r"C:\Program Files\App\bin".into(),
+            index: None,
+        };
+        let mut base = cand("s", target.clone(), "REG-ENV");
+        base.harm = Harm::Medium;
+        base.evidence.extend([
+            ev(
+                EvidenceKind::InPreUninstallRefSnapshot,
+                Scope::Value,
+                "refsnap",
+            ),
+            ev(EvidenceKind::DanglingRef, Scope::Value, "dangling"),
+        ]);
+        let mut extra = cand("x", target, "REG-EXEKEYED");
+        extra.evidence.push(ev(
+            EvidenceKind::PointsIntoInstallRoot,
+            Scope::Value,
+            "points",
+        ));
+        let (alone, merged, control) = gate_case(&base, &extra, "REF-ANY", &ctx);
+        assert_eq!(alone, (Band::Likely, false));
+        assert_eq!(merged, [(Band::Likely, false); 2]);
+        assert_eq!(control, [(Band::Safe, true); 2], "the gate is real");
+    }
+
+    /// M4-POLICY, Fable B1 (b): the blast-radius limit of a proven root. A folder of 5,001 files is
+    /// Likely with `TooLarge`; an unvalidated scanner's install-root evidence does not lift the limit.
+    #[test]
+    fn unvalidated_evidence_proves_no_large_root() {
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let target = path(r"C:\ProgramData\Vendor\App");
+        let mut base = cand("d", target.clone(), "FS-APPDATA");
+        base.evidence.extend([
+            ev(EvidenceKind::HarvestedToken, Scope::Path, "token"),
+            ev(EvidenceKind::UninstallerArtifact, Scope::Path, "unins"),
+        ]);
+        base.child_count = Some(5_001);
+        let mut extra = cand("x", target, "X-SQUIRREL");
+        extra
+            .evidence
+            .push(ev(EvidenceKind::InsideInstallRoot, Scope::Path, "root"));
+        extra.child_count = Some(5_001);
+        let (alone, merged, control) = gate_case(&base, &extra, "FS-INSTALLDIR", &ctx);
+        assert_eq!(alone, (Band::Likely, false));
+        assert_eq!(merged, [(Band::Likely, false); 2]);
+        assert_eq!(control, [(Band::Safe, true); 2], "the gate is real");
+        for order in [vec![base.clone(), extra.clone()], vec![extra, base]] {
+            let out = decide(order, &ctx);
+            assert!(out[0].blockers.contains(&Blocker::TooLarge));
+        }
+    }
+
+    /// M4-POLICY, Fable B1 (c): the deny-list exemptions. A shell key the deny list protects stays
+    /// Blocked when an unvalidated scanner adds a proven skeleton; a validated one lifts it. The same
+    /// holds for the shared-COM value exemption and the Start Menu one, judged on the exemptions.
+    #[test]
+    fn unvalidated_evidence_earns_no_deny_exemption() {
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let shell = r"HKLM\SOFTWARE\Classes\Directory\shell";
+        let base = owned_key("k", shell);
+        let mut extra = cand("x", key(shell), "REG-NOTIFY");
+        extra
+            .evidence
+            .push(ev(EvidenceKind::ProvenOwnedSkeleton, Scope::Key, "subtree"));
+        let (alone, merged, control) = gate_case(&base, &extra, "CLS-VERBS", &ctx);
+        assert_eq!(alone, (Band::Blocked, false));
+        assert_eq!(merged, [(Band::Blocked, false); 2]);
+        assert_eq!(control, [(Band::Safe, true); 2], "the gate is real");
+
+        // Every evidence-earned exemption, with the evidence stamped by an unvalidated scanner or
+        // location, and with a knowledge rule standing in for the Tier A evidence.
+        let stamp = |mut c: Candidate, scanner: &str| {
+            for e in &mut c.evidence {
+                e.detail = e.detail.clone().with(SCANNER_KEY, scanner);
+            }
+            c
+        };
+        let com = owned_value("v", r"HKLM\SOFTWARE\Classes\Interface\{X}", "");
+        let lnk = owned_path(
+            "l",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\App.lnk",
+        );
+        let skeleton = {
+            let mut c = cand("k", key(shell), "CLS-VERBS");
+            c.evidence
+                .push(ev(EvidenceKind::ProvenOwnedSkeleton, Scope::Key, "subtree"));
+            c
+        };
+        let earned = |c: &Candidate| {
+            let ex = exemptions(c, &ctx);
+            [
+                ex.proven_owned_skeleton,
+                ex.shared_com_value,
+                ex.tier_a_start_menu_entry,
+            ]
+        };
+        assert_eq!(earned(&skeleton), [true, false, false]);
+        assert_eq!(earned(&com), [false, true, false]);
+        assert_eq!(earned(&lnk), [false, false, true]);
+        for scanner in ["REG-NOTIFY", "FS-TEMP", "COM-SHELLEX/M4", "reg-privacy/m4"] {
+            for c in [&skeleton, &com, &lnk] {
+                assert_eq!(
+                    earned(&stamp(c.clone(), scanner)),
+                    [false; 3],
+                    "{scanner} {:?}",
+                    c.target
+                );
+            }
+        }
+    }
+
+    /// M4-POLICY, Fable S4: the merged candidate's lead is the first validated scanner's, so the outcome
+    /// does not depend on the input order: an unvalidated scanner first and a validated, Safe one second
+    /// is Safe under the validated scanner, as the other order is.
+    #[test]
+    fn the_lead_is_validated_whatever_the_order() {
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let target = r"C:\Program Files\App\data.bin";
+        let strong = owned_path("strong", target);
+        let mut x = owned_path("x", target);
+        x.scanner = "X-SQUIRREL".into();
+        for input in [
+            vec![x.clone(), strong.clone()],
+            vec![strong.clone(), x.clone()],
+        ] {
+            let out = decide(input, &ctx);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].scanner, "FS-INSTALLDIR");
+            assert_eq!(out[0].id.0, "strong");
+            let d = out[0].decision.as_ref().expect("decided");
+            assert_eq!((d.band, d.preselected), (Band::Safe, true));
+            // The unvalidated scanner's evidence is stamped; the lead's is not.
+            let stamps: Vec<Option<&str>> = out[0]
+                .evidence
+                .iter()
+                .map(|e| e.detail.get(SCANNER_KEY))
+                .collect();
+            assert!(stamps.contains(&None));
+        }
+        // All unvalidated: the first one leads, and the item is capped.
+        let mut y = x.clone();
+        y.scanner = "FS-TEMP".into();
+        y.id = CandidateId("y".into());
+        let out = decide(vec![x, y], &ctx);
+        assert_eq!(out[0].scanner, "X-SQUIRREL");
+        assert_eq!(band(&out[0]), Band::Likely);
     }
 
     /// BL-POLICY: the context's baseline trust reaches the policy (P-BL-1). A key that is Safe on an

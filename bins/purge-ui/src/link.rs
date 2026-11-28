@@ -661,6 +661,13 @@ impl Link {
             ProgramsRequest::Uninstall { targets } => {
                 model.open_uninstall(targets);
             }
+            // M4 F1, F2: the dialogs; nothing starts before the user ticks and confirms.
+            ProgramsRequest::ForceRemove { target, msi } => {
+                let _ = model.open_force_program(target, msi);
+            }
+            ProgramsRequest::ForceFolder => {
+                let _ = model.open_force_folder();
+            }
             ProgramsRequest::OpenFolder { path } => {
                 if !open_folder(Path::new(&path)) {
                     pr.page.folder_missing();
