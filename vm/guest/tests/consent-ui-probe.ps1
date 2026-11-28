@@ -176,7 +176,7 @@ try {
     Check 'long: TogglePattern ticks nothing before the end was seen' ($still.found -eq $true -and $still.verify -and $still.verify.toggle -eq 'Off' -and $still.primary_enabled -eq $false -and (@($still.lines_in_view) -join '-') -eq (@($d.lines_in_view) -join '-')) "toggle=$(if ($still.verify) { $still.verify.toggle }) lines_in_view=$(@($still.lines_in_view) -join '-')"
     $p = Invoke-Press 'press-long' $true 100 1600
     Check 'long: the rig waits for the layout and sees the end of the list before it ticks (review S10)' ($p.layout -eq $true -and $p.end_in_view -eq $true) "layout=$($p.layout) end=$($p.end_in_view) end_key='$($p.end_key)' keys=$($p.end_keys)"
-    Check 'long: End, the box, the delay, Invoke: approved' ([int]$p.pressed -eq 100 -and (Wait-Lines '^answered: quarantine-long: Approved' 1 15)) "enabled=$($p.button_enabled) pressed=$($p.pressed) hint='$($p.hint)'"
+    Check 'long: Page Down to the end (every row on screen, review S-E), the box, the delay, Invoke: approved' ([int]$p.pressed -eq 100 -and (Wait-Lines '^answered: quarantine-long: Approved' 1 15)) "enabled=$($p.button_enabled) pressed=$($p.pressed) hint='$($p.hint)'"
     Check 'the delete-for-good dialog is shown next' (Wait-Lines '^shown: purge' 1 15)
     $d = Invoke-Observe 'observe-purge'
     Check 'purge: every item and file is a line (92 items, 3 files)' ([int]$d.attention_total -eq 93 -and [int]$d.lines -ge 94) "lines=$($d.lines) attention=$($d.attention_total)"
