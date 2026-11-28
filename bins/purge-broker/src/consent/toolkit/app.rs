@@ -29,9 +29,7 @@ use winit::window::WindowButtons;
 
 use super::super::sheet::Sheet;
 use super::access;
-use super::draw::{
-    Frame, Hit, LINE, Layout, MAX_HEIGHT, MIN_HEIGHT, Metrics, WIDTH, draw, measure,
-};
+use super::draw::{Frame, Hit, Layout, MAX_HEIGHT, MIN_HEIGHT, Metrics, WIDTH, draw, measure, saw};
 use super::look::Look;
 use super::state::{Did, Prompt, Scroll};
 
@@ -263,12 +261,9 @@ impl<D: Desk> ConsentApp<D> {
         let Some(open) = self.open.as_ref() else {
             return;
         };
-        let page = open.layout.as_ref().map_or(0.0, |l| l.body.h - LINE);
-        let to = match by {
-            Scroll::Lines(n) => open.scroll + n as f32 * LINE,
-            Scroll::Pages(n) => open.scroll + n as f32 * page.max(LINE),
-            Scroll::Top => 0.0,
-            Scroll::End => f32::MAX,
+        // Before the first layout nothing moves: there is nothing to scroll yet.
+        let Some(to) = open.layout.as_ref().map(|l| l.scrolled(by)) else {
+            return;
         };
         self.scroll_to(cx, to);
     }
@@ -497,6 +492,10 @@ impl<D: Desk> App for ConsentApp<D> {
             .as_ref()
             .is_none_or(|m| m.width != size.0 || m.scale != scale);
         if stale {
+            if open.metrics.is_some() {
+                // The rows moved: what was seen of a row not wholly seen is forgotten (review S-E).
+                open.prompt.measured_again();
+            }
             open.metrics = Some(measure(p, open.prompt.sheet(), size.0, scale));
         }
         let Some(m) = open.metrics.as_ref() else {
@@ -523,10 +522,9 @@ impl<D: Desk> App for ConsentApp<D> {
                 cx.wake_at(now);
             }
         }
-        if lay.end_in_view() {
-            // Counts only once the dialog is on screen; starts the delay of the end.
-            open.prompt.saw_end(now);
-        }
+        // The end of the list and the parts of the rows in view: they count only once the dialog
+        // is on screen, and start the delays of the end and of the attention rows (review S6, S-E).
+        saw(&mut open.prompt, m, &lay, now);
         if let Some(at) = open.prompt.arms_at(now) {
             cx.wake_at(at);
         }

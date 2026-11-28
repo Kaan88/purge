@@ -168,7 +168,9 @@ mod tests {
 
     use super::super::super::samples;
     use super::super::super::sheet::sheet;
-    use super::super::draw::{MAX_HEIGHT, SCROLL_HINT, WIDTH, measure};
+    use super::super::draw::{
+        MAX_HEIGHT, READ_HINT, SCROLL_HINT, WIDTH, measure, page_through, saw,
+    };
     use super::super::state::ARM_DELAY;
     use super::*;
 
@@ -210,13 +212,18 @@ mod tests {
             WIDTH,
             1.0,
         );
-        let lay = Layout::new(&m, (WIDTH, m.window_height(MAX_HEIGHT)), scroll);
+        let size = (WIDTH, m.window_height(MAX_HEIGHT));
         let mut prompt = Prompt::new(sh);
         let t0 = Instant::now();
         prompt.opened(t0);
-        if lay.end_in_view() {
-            prompt.saw_end(t0);
-        }
+        // A scroll below 0: the list paged through to its end, as a reader does (review S-E).
+        let lay = if scroll < 0.0 {
+            page_through(&mut prompt, &m, size, t0)
+        } else {
+            let lay = Layout::new(&m, size, scroll);
+            saw(&mut prompt, &m, &lay, t0);
+            lay
+        };
         let now = t0 + ARM_DELAY;
         setup(&mut prompt, now);
         let mut tree = Tree::new(a11y::id("root"));
@@ -321,8 +328,17 @@ mod tests {
         assert!(verify.is_disabled());
         assert!(!verify.supports_action(Action::Click));
         assert_eq!(verify.toggled(), Some(Toggled::False));
-        // At the end it can.
-        let (b, _) = built("quarantine-long", |_, _| {}, f32::MAX);
+        // Sent to the end at once (End, the thumb dragged down): the rows between were never on
+        // screen, so the box still takes nothing, and the hint says what is left (review S-E).
+        let (b, prompt) = built("quarantine-long", |_, _| {}, f32::MAX);
+        assert!(prompt.seen_end() && !prompt.read_all());
+        let verify = b.node(VERIFY).unwrap();
+        assert!(verify.is_disabled());
+        assert!(!verify.supports_action(Action::Click));
+        assert_eq!(b.node(HINT).unwrap().value(), Some(READ_HINT));
+        // Paged through to the end, every row on screen on the way: it can.
+        let (b, prompt) = built("quarantine-long", |_, _| {}, -1.0);
+        assert!(prompt.seen_end() && prompt.read_all());
         let verify = b.node(VERIFY).unwrap();
         assert!(!verify.is_disabled());
         assert!(verify.supports_action(Action::Click));

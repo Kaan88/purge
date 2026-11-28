@@ -6,8 +6,8 @@
 //! instruction, the list (the only part that scrolls), the verification box, and the foot with the
 //! footer text and the two buttons. The box, the footer and the buttons never scroll out of view.
 //!
-//! Every word drawn is the sheet's, but two hints beside a disabled button ([`SCROLL_HINT`],
-//! [`TICK_HINT`]). Text is wrapped, never cut: a line that does not fit its column breaks inside a
+//! Every word drawn is the sheet's, but three hints beside a disabled button ([`SCROLL_HINT`],
+//! [`READ_HINT`], [`TICK_HINT`]). Text is wrapped, never cut: a line that does not fit its column breaks inside a
 //! word (a path has no spaces), and the only elided text is the title row's, which is the same
 //! fixed words on every dialog. The label of the button that approves is drawn whole, as the
 //! TaskDialog shows it: the view builds it of fixed words and a count, never of a name, and the
@@ -27,7 +27,7 @@ use mdshared_ui::scroll::{draw_scrollbar, scrollbar};
 use super::super::sheet::{Block, Sheet};
 use super::super::view::Icon;
 use super::look::Look;
-use super::state::{Ctl, Prompt};
+use super::state::{Ctl, Prompt, Scroll};
 
 /// The dialog's width, logical px.
 pub const WIDTH: f32 = 620.0;
@@ -40,6 +40,9 @@ pub const LINE: f32 = 40.0;
 
 /// Beside the disabled button while the end of the list has not been on screen.
 pub const SCROLL_HINT: &str = "Scroll to the end of the list to continue.";
+/// Beside the disabled button while the end of the list has been on screen but an attention row
+/// has not (review S-E: End, or a drag of the thumb, skipped it).
+pub const READ_HINT: &str = "Scroll through every marked item to continue.";
 /// Beside the disabled button while the box is not ticked.
 pub const TICK_HINT: &str = "Tick the box to continue.";
 /// The label of Cancel.
@@ -263,6 +266,40 @@ impl Layout {
         self.body.h > 0.0 && self.scroll >= self.max_scroll - 1.0
     }
 
+    /// The part of every line the viewport touches, in the line's own px: `(line, lo, hi, h)`, the
+    /// part `lo..hi` of line `line`, which is `h` tall, is inside the viewport (review S-E;
+    /// [`Prompt::saw_rows`]).
+    pub fn parts_in_view(&self, m: &Metrics) -> Vec<(usize, f32, f32, f32)> {
+        if self.body.h <= 0.0 {
+            return Vec::new();
+        }
+        self.visible
+            .clone()
+            .filter_map(|i| {
+                let r = m.rows.get(i)?;
+                let lo = (self.scroll - r.top).max(0.0);
+                let hi = (self.scroll + self.body.h - r.top).min(r.h);
+                (hi > lo).then_some((i, lo, hi, r.h))
+            })
+            .collect()
+    }
+
+    /// Where a key moves the list to from here. A line is [`LINE`] and a page the viewport less a
+    /// line, but neither is ever more than the viewport, so that a list paged or stepped through
+    /// with the keys has every part of every line on screen on the way (review S-E), however small
+    /// the window.
+    pub fn scrolled(&self, by: Scroll) -> f32 {
+        let view = self.body.h.max(0.0);
+        let line = LINE.min(view);
+        let page = (view - LINE).max(LINE).min(view);
+        match by {
+            Scroll::Lines(n) => self.scroll + n as f32 * line,
+            Scroll::Pages(n) => self.scroll + n as f32 * page,
+            Scroll::Top => 0.0,
+            Scroll::End => f32::MAX,
+        }
+    }
+
     /// Line `i` of the list on screen, not cut to the viewport.
     pub fn row(&self, m: &Metrics, i: usize) -> Rect {
         let r = m.rows[i];
@@ -400,12 +437,39 @@ fn draw_row(p: &mut Painter, look: &Look, block: &Block, r: Rect) {
     }
 }
 
+/// What the window tells the prompt after laying a frame out: the end of the list when it is in
+/// view, and the part of every line in view (review S-E). Both count only once the dialog is on
+/// screen. The one place the window, the preview and the tests say what was seen.
+pub fn saw(prompt: &mut Prompt, m: &Metrics, lay: &Layout, now: Instant) {
+    if lay.end_in_view() {
+        prompt.saw_end(now);
+    }
+    prompt.saw_rows(&lay.parts_in_view(m), now);
+}
+
+/// The list paged through from the top to the end with Page Down, as a reader with the keyboard
+/// does, each page told to `prompt` at `now` ([`saw`]); the layout at the end. For the preview's
+/// pictures and the tests.
+pub fn page_through(prompt: &mut Prompt, m: &Metrics, size: (f32, f32), now: Instant) -> Layout {
+    let mut lay = Layout::new(m, size, 0.0);
+    loop {
+        saw(prompt, m, &lay, now);
+        let next = Layout::new(m, size, lay.scrolled(Scroll::Pages(1)));
+        if next.scroll <= lay.scroll {
+            return lay;
+        }
+        lay = next;
+    }
+}
+
 /// The hint beside the disabled button, if any.
 pub fn hint(prompt: &Prompt, now: Instant) -> Option<&'static str> {
     if prompt.approve_enabled(now) || !prompt.armed(now) {
         None
     } else if !prompt.seen_end() {
         Some(SCROLL_HINT)
+    } else if !prompt.read_all() {
+        Some(READ_HINT)
     } else if prompt.sheet().verification.is_some() && !prompt.ticked() {
         Some(TICK_HINT)
     } else {
@@ -636,8 +700,10 @@ mod tests {
 
     use super::super::super::samples;
     use super::super::super::sheet::sheet;
-    use super::super::state::ARM_DELAY;
+    use super::super::state::{ARM_DELAY, Did};
     use super::*;
+    use mdshared_ui::keys::{KeyName, Mods};
+    use purge_win::taskdialog::Outcome;
 
     fn metrics(rows: usize, verify: bool) -> Metrics {
         let mut top = BODY_TOP;
@@ -777,9 +843,7 @@ mod tests {
                 let t0 = Instant::now();
                 prompt.opened(t0);
                 let lay = Layout::new(&m, (WIDTH, h), 0.0);
-                if lay.end_in_view() {
-                    prompt.saw_end(t0);
-                }
+                saw(&mut prompt, &m, &lay, t0);
                 // The label of the button is drawn whole: it has the room it asks for.
                 assert_eq!(
                     m.approve_w,
@@ -835,6 +899,14 @@ mod tests {
         let now = t0 + ARM_DELAY;
         assert_eq!(hint(&p, now), Some(SCROLL_HINT));
         p.saw_end(now);
+        // The end alone is not enough: the attention rows were not on screen (review S-E).
+        assert_eq!(hint(&p, now), Some(READ_HINT));
+        let whole: Vec<_> = p
+            .unread_lines()
+            .into_iter()
+            .map(|i| (i, 0.0, 30.0, 30.0))
+            .collect();
+        assert!(p.saw_rows(&whole, now));
         assert_eq!(hint(&p, now), Some(TICK_HINT));
         p.press(Ctl::Verify, now);
         // Ticked: the button is still off for the delay of the end, which needs no words.
@@ -842,6 +914,280 @@ mod tests {
         assert!(!p.approve_enabled(now));
         assert!(p.approve_enabled(now + ARM_DELAY));
         assert_eq!(hint(&p, now + ARM_DELAY), None);
+    }
+
+    /// A sheet of `n` lines: a summary line, the attention heading, `attention` attention rows, the
+    /// other items' heading and other items for the rest; with the box.
+    fn long_sheet(n: usize, attention: usize) -> Arc<Sheet> {
+        let mut blocks = vec![
+            Block::Summary("summary".into()),
+            Block::AttentionHeading("heading".into()),
+        ];
+        blocks.extend((0..attention).map(|i| Block::Attention(format!("attention {i}"))));
+        blocks.push(Block::OthersHeading("others".into()));
+        while blocks.len() < n {
+            blocks.push(Block::Other("other".into()));
+        }
+        Arc::new(Sheet {
+            title: "Purge security prompt".into(),
+            icon: Icon::Shield,
+            instruction: "Move the leftovers to quarantine?".into(),
+            blocks,
+            verification: Some("I reviewed the items".into()),
+            approve: "Move the items to quarantine".into(),
+            footer: "Code A1B2-C3D4".into(),
+        })
+    }
+
+    /// The window's part: a key's scroll applied to the layout, then what is in view told.
+    fn key_scroll(p: &mut Prompt, m: &Metrics, lay: &Layout, key: KeyName, now: Instant) -> Layout {
+        let Did::Scroll(by) = p.key(&key, Mods::default(), false, now) else {
+            panic!("{key:?} scrolls");
+        };
+        let next = Layout::new(m, lay.size, lay.scrolled(by));
+        saw(p, m, &next, now);
+        next
+    }
+
+    fn whole_line_of(lay: &Layout, m: &Metrics, i: usize) -> bool {
+        lay.parts_in_view(m)
+            .iter()
+            .any(|&(l, lo, hi, h)| l == i && lo <= 0.0 && hi >= h)
+    }
+
+    /// Review S-E: the end of a long list is not enough. End skips every attention row between;
+    /// the box and the button stay off until each has been on screen, by the keyboard alone too.
+    #[test]
+    fn every_attention_row_must_have_been_on_screen_not_only_the_end() {
+        let sh = long_sheet(400, 200);
+        let m = metrics(400, true);
+        let size = (WIDTH, MAX_HEIGHT);
+        let t0 = Instant::now();
+        let mut p = Prompt::new(sh.clone());
+        p.opened(t0);
+        let top = Layout::new(&m, size, 0.0);
+        saw(&mut p, &m, &top, t0);
+        assert!(!p.seen_end() && !p.read_all());
+        // End: the end is on screen, the rows between never were.
+        let t1 = t0 + ARM_DELAY * 2;
+        let end = key_scroll(&mut p, &m, &top, KeyName::End, t1);
+        assert!(end.end_in_view() && p.seen_end());
+        assert!(!p.read_all());
+        let unread = p.unread_lines();
+        assert!(unread.len() > 150, "{}", unread.len());
+        assert!(
+            unread.iter().all(|&i| !whole_line_of(&top, &m, i)),
+            "the rows of the first screen are read"
+        );
+        let late = t1 + ARM_DELAY * 30;
+        assert!(!p.verify_enabled() && !p.approve_enabled(late));
+        assert_eq!(hint(&p, late), Some(READ_HINT));
+        assert_eq!(p.press(Ctl::Verify, late), Did::Nothing);
+        assert_eq!(p.press(Ctl::Approve, late), Did::Nothing);
+        // The keyboard alone after End: Tab has Cancel only, and Space there cancels.
+        let mut keys = p.clone();
+        assert_eq!(
+            keys.key(&KeyName::Tab, Mods::default(), false, late),
+            Did::Changed
+        );
+        assert_eq!(
+            keys.focus(),
+            Ctl::Cancel,
+            "the box and the button are no stops"
+        );
+        assert_eq!(
+            keys.key(&KeyName::Space, Mods::default(), false, late),
+            Did::Answered(Outcome::Declined)
+        );
+        // Up from the end, a page at a time, to the top: every row is on screen on the way.
+        let t2 = t1 + ARM_DELAY * 3;
+        let mut lay = end;
+        while lay.scroll > 0.0 {
+            lay = key_scroll(&mut p, &m, &lay, KeyName::PageUp, t2);
+        }
+        assert!(p.read_all() && p.unread_lines().is_empty());
+        assert!(p.verify_enabled());
+        // The rows' own delay: a tick at once does not enable the button for a second.
+        assert_eq!(
+            p.key(&KeyName::Tab, Mods::default(), false, t2),
+            Did::Changed
+        );
+        assert_eq!(p.focus(), Ctl::Verify);
+        assert_eq!(
+            p.key(&KeyName::Space, Mods::default(), false, t2),
+            Did::Changed
+        );
+        assert!(p.ticked() && !p.approve_enabled(t2));
+        assert_eq!(p.arms_at(t2), Some(t2 + ARM_DELAY));
+        let early = t2 + ARM_DELAY - Duration::from_millis(1);
+        assert_eq!(
+            p.key(&KeyName::Tab, Mods::default(), false, early),
+            Did::Changed
+        );
+        assert_eq!(p.focus(), Ctl::Cancel, "the button is no stop in the delay");
+        let then = t2 + ARM_DELAY;
+        p.key(&KeyName::Tab, Mods::default(), false, then);
+        p.key(&KeyName::Tab, Mods::default(), false, then);
+        assert_eq!(p.focus(), Ctl::Approve);
+        assert_eq!(
+            p.key(&KeyName::Enter, Mods::default(), false, then),
+            Did::Answered(Outcome::Approved)
+        );
+    }
+
+    /// The same list read with the keyboard alone from the top: Page Down to the end, Down to the
+    /// end, each reads every row; a list with no attention row needs nothing but its end.
+    #[test]
+    fn paging_or_stepping_down_with_the_keys_reads_every_row() {
+        let m = metrics(400, true);
+        let size = (WIDTH, MAX_HEIGHT);
+        for key in [KeyName::PageDown, KeyName::Down] {
+            let t0 = Instant::now();
+            let mut p = Prompt::new(long_sheet(400, 200));
+            p.opened(t0);
+            let mut lay = Layout::new(&m, size, 0.0);
+            saw(&mut p, &m, &lay, t0);
+            let mut steps = 0;
+            while !lay.end_in_view() {
+                lay = key_scroll(&mut p, &m, &lay, key.clone(), t0);
+                steps += 1;
+                assert!(steps < 1000);
+            }
+            assert!(p.seen_end() && p.read_all(), "{key:?}");
+            assert!(p.verify_enabled(), "{key:?}");
+        }
+        // No attention row: the dialog reads as read when it is on screen.
+        let t0 = Instant::now();
+        let mut p = Prompt::new(long_sheet(400, 0));
+        assert!(!p.read_all());
+        p.opened(t0);
+        assert!(p.read_all() && !p.seen_end());
+    }
+
+    /// A row taller than the list is seen part by part, with no part skipped; a row half in view
+    /// is not seen; a part seen before the dialog was on screen does not count.
+    #[test]
+    fn a_tall_row_is_read_part_by_part_and_a_half_row_is_not_read() {
+        let sh = long_sheet(4, 1);
+        // Line 2 is the attention row: 500 px tall, in a window whose list is 60 px.
+        let mut m = metrics(4, true);
+        m.rows[2].h = 500.0;
+        m.rows[3].top = m.rows[2].top + 500.0;
+        m.content_h = m.rows[3].top + m.rows[3].h + BODY_BOTTOM;
+        let size = (WIDTH, TITLE_H + m.header_h + 60.0 + m.verify_h + m.footer_h);
+        let t0 = Instant::now();
+        let mut p = Prompt::new(sh.clone());
+        // Before the dialog is on screen nothing counts.
+        let top = Layout::new(&m, size, 0.0);
+        assert!((top.body.h - 60.0).abs() < 0.01, "{}", top.body.h);
+        assert!(!p.saw_rows(&top.parts_in_view(&m), t0));
+        p.opened(t0);
+        saw(&mut p, &m, &top, t0);
+        assert_eq!(p.unread_lines(), vec![2]);
+        // The thumb dragged to the middle of the row and then to the end: its top and its end
+        // were on screen, not what is between.
+        let mid = Layout::new(&m, size, m.rows[2].top + 200.0);
+        saw(&mut p, &m, &mid, t0);
+        let end = Layout::new(&m, size, f32::MAX);
+        saw(&mut p, &m, &end, t0);
+        assert!(p.seen_end() && !p.read_all());
+        // Stepped down with Down from the top: each step is at most the list's height, so every
+        // part of the row is on screen once.
+        let mut lay = Layout::new(&m, size, 0.0);
+        while !p.read_all() && !lay.end_in_view() {
+            lay = key_scroll(&mut p, &m, &lay, KeyName::Down, t0);
+        }
+        assert!(p.read_all());
+        // A row that is in view but for its last 10 px is not read, at any time.
+        let mut m = metrics(40, true);
+        let sh = long_sheet(40, 30);
+        let size = (WIDTH, MAX_HEIGHT);
+        let mut p = Prompt::new(sh);
+        p.opened(t0);
+        let lay = Layout::new(&m, size, 0.0);
+        let last = lay.visible.end - 1;
+        let cut = lay.row(&m, last).bottom() - lay.body.bottom();
+        if cut < 10.0 {
+            // Make the last row in view stick out of the viewport by 10 px.
+            let grow = 10.0 - cut;
+            m.rows[last].h += grow;
+            for r in &mut m.rows[last + 1..] {
+                r.top += grow;
+            }
+            m.content_h += grow;
+        }
+        let lay = Layout::new(&m, size, 0.0);
+        saw(&mut p, &m, &lay, t0);
+        assert!(
+            p.unread_lines().contains(&last),
+            "line {last} is cut by the viewport"
+        );
+        assert!(!whole_line_of(&lay, &m, last));
+    }
+
+    /// The window's steps are never more than its list is tall: a window so small that its list
+    /// is under a line still reads every row with Down or Page Down.
+    #[test]
+    fn a_small_window_steps_by_what_it_shows() {
+        let m = metrics(60, true);
+        let size = (WIDTH, TITLE_H + m.header_h + 25.0 + m.verify_h + m.footer_h);
+        let lay = Layout::new(&m, size, 0.0);
+        assert!(lay.body.h < LINE);
+        assert!(lay.scrolled(Scroll::Lines(1)) <= lay.body.h + 0.01);
+        assert!(lay.scrolled(Scroll::Pages(1)) <= lay.body.h + 0.01);
+        assert_eq!(lay.scrolled(Scroll::Top), 0.0);
+        // A roomy one: a line is LINE, a page the list less a line.
+        let big = Layout::new(&m, (WIDTH, MAX_HEIGHT), 0.0);
+        assert_eq!(big.scrolled(Scroll::Lines(1)), LINE);
+        assert_eq!(big.scrolled(Scroll::Pages(1)), big.body.h - LINE);
+        for key in [KeyName::PageDown, KeyName::Down] {
+            let t0 = Instant::now();
+            let mut p = Prompt::new(long_sheet(60, 40));
+            p.opened(t0);
+            let mut lay = Layout::new(&m, size, 0.0);
+            saw(&mut p, &m, &lay, t0);
+            while !lay.end_in_view() {
+                lay = key_scroll(&mut p, &m, &lay, key.clone(), t0);
+            }
+            assert!(p.read_all(), "{key:?}");
+        }
+    }
+
+    /// The long sample with the real fonts, in the tallest window and the smallest: paged through
+    /// with the keys it arms, sent to its end with End it does not.
+    #[test]
+    fn the_long_sample_is_read_by_paging_and_not_by_end() {
+        let fonts = super::super::fonts::system().unwrap();
+        let mut gfx = Gfx::with_fonts(&fonts);
+        let all = samples::all();
+        let long = all.iter().find(|s| s.name == "quarantine-long").unwrap();
+        let sh = Arc::new(sheet(&long.view));
+        let mut scratch = mdshared_text::Bitmap::new(1, 1);
+        let m = measure(
+            &mut Painter::new(&mut scratch, &mut gfx, 1.0),
+            &sh,
+            WIDTH,
+            1.0,
+        );
+        for h in [MAX_HEIGHT, MIN_HEIGHT] {
+            let t0 = Instant::now();
+            let mut p = Prompt::new(sh.clone());
+            p.opened(t0);
+            let top = Layout::new(&m, (WIDTH, h), 0.0);
+            saw(&mut p, &m, &top, t0);
+            let end = key_scroll(&mut p, &m, &top, KeyName::End, t0);
+            assert!(end.end_in_view() && !p.read_all(), "{h}");
+            let mut p = Prompt::new(sh.clone());
+            p.opened(t0);
+            let lay = page_through(&mut p, &m, (WIDTH, h), t0);
+            assert!(lay.end_in_view() && p.read_all(), "{h}");
+            p.press(Ctl::Verify, t0);
+            assert!(p.ticked());
+            assert_eq!(
+                p.press(Ctl::Approve, t0 + ARM_DELAY),
+                Did::Answered(Outcome::Approved)
+            );
+        }
     }
 
     /// The label of the button that approves is never elided, so the longest one the view can
