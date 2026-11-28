@@ -508,6 +508,22 @@ pub fn draw(
         let active = matches!(frame.hover, Some(Hit::Thumb | Hit::Track))
             || frame.pressed == Some(Hit::Thumb);
         draw_scrollbar(p, pal, track, thumb, active);
+        // Once the end was seen with attention rows left unread (End, a drag), a tick in the
+        // warning colour on the track where each of them is, so they are found again (the Fable
+        // review of S-E, N8). Before the end nothing: every row is unread then.
+        if prompt.seen_end() && !prompt.read_all() && m.content_h > 0.0 {
+            let tick_h = (2.0 * px).max(2.0);
+            for i in prompt.unread_lines() {
+                let Some(r) = m.rows.get(i) else {
+                    continue;
+                };
+                let y = track.y + (r.top / m.content_h) * track.h;
+                p.fill(
+                    Rect::new(track.x, y.min(track.bottom() - tick_h), track.w, tick_h),
+                    pal.warn,
+                );
+            }
+        }
     }
 
     // The title row.
@@ -1151,6 +1167,69 @@ mod tests {
             }
             assert!(p.read_all(), "{key:?}");
         }
+    }
+
+    /// N8: after End, the unread attention rows are ticked on the scroll bar's track; once every
+    /// row was read, the track is drawn as it always was.
+    #[test]
+    fn the_track_marks_the_rows_end_skipped() {
+        let fonts = super::super::fonts::system().unwrap();
+        let mut gfx = Gfx::with_fonts(&fonts);
+        let all = samples::all();
+        let long = all.iter().find(|s| s.name == "quarantine-long").unwrap();
+        let sh = Arc::new(sheet(&long.view));
+        let mut scratch = mdshared_text::Bitmap::new(1, 1);
+        let m = measure(
+            &mut Painter::new(&mut scratch, &mut gfx, 1.0),
+            &sh,
+            WIDTH,
+            1.0,
+        );
+        let size = (WIDTH, MAX_HEIGHT);
+        let look = Look::of(false, false);
+        let t0 = Instant::now();
+        let mut track_of = |p: &Prompt, lay: &Layout| {
+            let mut bmp = mdshared_text::Bitmap::new(WIDTH as u32, MAX_HEIGHT as u32);
+            let frame = Frame {
+                now: t0,
+                hover: None,
+                pressed: None,
+            };
+            draw(
+                &mut Painter::new(&mut bmp, &mut gfx, 1.0),
+                &look,
+                p,
+                &m,
+                lay,
+                &frame,
+            );
+            let (track, _) = lay.bar.unwrap();
+            let mut px = Vec::new();
+            for y in track.y as usize..track.bottom() as usize {
+                for x in track.x as usize..track.right() as usize {
+                    let at = (y * WIDTH as usize + x) * 4;
+                    px.extend_from_slice(&bmp.pixels[at..at + 4]);
+                }
+            }
+            px
+        };
+        let mut skipped = Prompt::new(sh.clone());
+        skipped.opened(t0);
+        let end = Layout::new(&m, size, f32::MAX);
+        saw(&mut skipped, &m, &end, t0);
+        assert!(skipped.seen_end() && !skipped.read_all());
+        let mut read = Prompt::new(sh.clone());
+        read.opened(t0);
+        let end_read = page_through(&mut read, &m, size, t0);
+        assert_eq!(end_read.scroll, end.scroll);
+        assert!(read.read_all());
+        let a = track_of(&skipped, &end);
+        let b = track_of(&read, &end);
+        assert_ne!(a, b, "the skipped rows are ticked on the track");
+        // Before the end nothing is ticked: the track is the same as for a list fully read.
+        let mut fresh = Prompt::new(sh.clone());
+        fresh.opened(t0);
+        assert_eq!(track_of(&fresh, &end), b);
     }
 
     /// The long sample with the real fonts, in the tallest window and the smallest: paged through

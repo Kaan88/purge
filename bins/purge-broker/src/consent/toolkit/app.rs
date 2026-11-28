@@ -82,6 +82,18 @@ struct Open {
     told: bool,
 }
 
+impl Open {
+    /// The window's size or scale changed: the next frame measures the sheet again, and what was
+    /// seen of an attention row not yet wholly seen is forgotten, since its parts are not where
+    /// they were (review S-E; the Fable review's S7: dropping the metrics here alone made the
+    /// draw's own check see nothing to forget).
+    fn remeasure(&mut self) {
+        if self.metrics.take().is_some() {
+            self.prompt.measured_again();
+        }
+    }
+}
+
 /// The window's application.
 pub struct ConsentApp<D: Desk> {
     desk: D,
@@ -440,7 +452,7 @@ impl<D: Desk> App for ConsentApp<D> {
             Event::Focus(true) => cx.request_redraw_all(),
             Event::Scale(_) | Event::Resize { .. } => {
                 if let Some(open) = self.open.as_mut() {
-                    open.metrics = None;
+                    open.remeasure();
                 }
                 cx.request_redraw_all();
             }
@@ -596,5 +608,56 @@ mod tests {
             ),
             "{config}"
         );
+    }
+
+    /// The Fable review's S7: a change of scale or size forgets what was seen of a row not yet
+    /// wholly seen, as the event drops the metrics (the draw then finds none to compare).
+    #[test]
+    fn a_new_scale_forgets_the_parts_of_rows_seen_before_it() {
+        use super::super::super::sheet::Block;
+        use std::time::Instant;
+        let fonts = super::super::fonts::system().unwrap();
+        let sheet = Arc::new(Sheet {
+            title: "Purge security prompt".into(),
+            icon: super::super::super::view::Icon::Shield,
+            instruction: "Move 1 leftover to quarantine?".into(),
+            blocks: vec![
+                Block::AttentionHeading("heading".into()),
+                Block::Attention("one".into()),
+            ],
+            verification: Some("I reviewed the item".into()),
+            approve: "Move 1 item to quarantine".into(),
+            footer: "Code A1B2-C3D4".into(),
+        });
+        let mut gfx = Gfx::with_fonts(&fonts);
+        let mut scratch = mdshared_text::Bitmap::new(1, 1);
+        let m = measure(
+            &mut Painter::new(&mut scratch, &mut gfx, 1.0),
+            &sheet,
+            WIDTH,
+            1.0,
+        );
+        let mut open = Open {
+            id: 1,
+            prompt: Prompt::new(sheet),
+            metrics: Some(m),
+            layout: None,
+            scroll: 0.0,
+            drawn: true,
+            told: false,
+        };
+        let t0 = Instant::now();
+        open.prompt.opened(t0);
+        assert!(!open.prompt.saw_rows(&[(1, 0.0, 15.0, 30.0)], t0));
+        open.remeasure();
+        assert!(open.metrics.is_none());
+        assert!(!open.prompt.saw_rows(&[(1, 15.0, 30.0, 30.0)], t0));
+        assert_eq!(open.prompt.unread_lines(), vec![1]);
+        // Without metrics (before the first frame) there is nothing to forget, and a second
+        // event in a row forgets nothing new.
+        open.remeasure();
+        assert!(open.prompt.saw_rows(&[(1, 0.0, 30.0, 30.0)], t0));
+        open.remeasure();
+        assert!(open.prompt.read_all(), "a row read stays read");
     }
 }
