@@ -447,10 +447,13 @@ DataHandler, thumbnail, infotip and PropertyHandler, `.ext\PersistentHandler`, `
   such rows but the protection holds; a hive file that is a reparse point or is not owned as a profile hive
   should be is not opened; fixture with a second loaded hive (`SID2` of the test worlds) and one offline hive.
 - *Left to this package by M4-POLICY (Fable review N1):* the policy blocks what carries
-  `Blocker::OtherProfile`, and `purge-plan` blocks a parent over such an item, but nothing yet *recognises*
-  another user's place by itself: a candidate on `HKU\<another SID>` or under another profile's folder that
-  no producer marks is decided like any other. This package attaches the blocker at the one place that
-  knows the profiles (and may add a backstop in the plan's target classification).
+  `Blocker::OtherProfile`, and `purge-plan` blocks a parent over such an item, but nothing recognises
+  another user's place by itself: an unmarked candidate on `HKU\<another account's SID>` or under another
+  profile's folder is decided as a machine-scope item (Rule T applies, nothing blocks it). This package
+  (a) attaches the blocker where the profiles are known, and (b) **adds the backstop in
+  `purge_plan::decide::guard_and_policy`**: with `ctx.user_sid` known, a canonical target in a user-account
+  hive of another SID, or inside another profile of the `GuardEnv`, gets `OtherProfile` whatever the
+  producer wrote. Test: an unmarked Tier A candidate on `SID2`'s hive and folder is Blocked in every mode.
 
 **15. M4-SETTINGS** — F7.
 - Files: **`bins/purge-ui/src/screens/{settings,quarantine}.rs`**, **`bins/purge-ui/src/prefs.rs`**,

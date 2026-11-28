@@ -175,6 +175,9 @@ fn removed(built: &Built) -> Vec<Target> {
 }
 
 /// Whether removing the targets `by` removes `target`: one of them, or inside one of them.
+/// "Inside a ticked target" counts as removed, which holds only for whole-tree actions. The generator
+/// makes only Quarantine, DeleteKey and DeleteValue; tighten this before it generates RemoveDirIfEmpty
+/// (Fable review N-c).
 fn covered(target: &Target, by: &[Target]) -> bool {
     by.iter().any(|p| p == target || nests_in(target, p))
 }

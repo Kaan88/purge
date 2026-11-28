@@ -280,9 +280,12 @@ fn evidence_for(
     found: &Emptiness,
 ) -> Option<Evidence> {
     let admin_backed = |c: &Candidate| {
-        c.evidence
-            .iter()
-            .any(|e| e.trust == SourceTrust::AdminOnly && e.tier == Tier::A && e.weight > 0)
+        c.evidence.iter().any(|e| {
+            e.trust == SourceTrust::AdminOnly
+                && e.tier == Tier::A
+                && e.weight > 0
+                && !purge_policy::band::is_suggestion(e)
+        })
     };
     let trust = if found.covered_by.iter().all(|&i| admin_backed(&decided[i])) {
         SourceTrust::AdminOnly
