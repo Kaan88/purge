@@ -249,7 +249,9 @@ the three files with the dialog's painter and fails on a blank one that `hidden`
 read directly: the font parsers are not a dependency of the broker). **S2** the host configuration is made in one
 function (`app::window_config`) for the broker and the preview, with a test that it carries the files. **S3** a
 panic in the escape pass on the serving thread no longer marks the toolkit dead (a dialog up would have lost its
-`Msg::Close`); it is that dialog's fall back only.
+`Msg::Close`); it is that dialog's fall back only. The four items it left to decide (whole-word homoglyphs,
+right-to-left characters in paths, stacked combining marks, emoji) were decided by the coordinator on 2026-11-28 and
+are rules of `consent::text` for both renderers, none of the toolkit's: M3_DESIGN 8.3 "The text rules of 2026-11-28".
 
 Not seen yet: a real elevated broker drawing with them (the VM run of `m3-consent -ConsentUi toolkit`), and
 Windows 10's copies of the three files.
