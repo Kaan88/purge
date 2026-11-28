@@ -9,7 +9,7 @@ use purge_model::exec::session::SessionId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::methods::{CandidateRef, Route};
+use crate::methods::{CandidateRef, PathRefusal, Route};
 
 /// The line is not JSON.
 pub const PARSE_ERROR: i32 = -32700;
@@ -24,6 +24,10 @@ pub const INVALID_PARAMS: i32 = -32602;
 pub const INTERNAL_ERROR: i32 = -32603;
 /// Every error the engine itself decides; `data` says which.
 pub const SERVER_ERROR: i32 = -32000;
+
+/// The words of [`ErrorObject::not_available_yet`]: a method or form whose engine side is not built in
+/// this version answers a `runtime` error that says so, never a silent no-op.
+pub const NOT_AVAILABLE_YET: &str = "not available yet in this version";
 
 /// What a run did. Carried by results; not an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -144,6 +148,10 @@ pub enum ErrorData {
     Runtime {
         /// What happened.
         message: String,
+        /// For `leftovers.scan {path}`: why the broker refused the folder before it scanned (M4 F2).
+        /// Absent for every other runtime error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<PathRefusal>,
     },
 }
 
@@ -232,6 +240,22 @@ impl ErrorObject {
     pub fn runtime(message: impl Into<String>) -> Self {
         Self::server(ErrorData::Runtime {
             message: message.into(),
+            refused: None,
+        })
+    }
+
+    /// The [`ErrorData::Runtime`] error of a method this build has on the wire but not yet behind it
+    /// (M4: the arms a later package fills). Its message contains [`NOT_AVAILABLE_YET`].
+    pub fn not_available_yet(method: crate::table::Method) -> Self {
+        Self::runtime(format!("{} is {NOT_AVAILABLE_YET}", method.name()))
+    }
+
+    /// The [`ErrorData::Runtime`] error of a folder `leftovers.scan {path}` refused, with the
+    /// sentence for the user and the reason code.
+    pub fn path_refused(message: impl Into<String>, refused: PathRefusal) -> Self {
+        Self::server(ErrorData::Runtime {
+            message: message.into(),
+            refused: Some(refused),
         })
     }
 }
@@ -275,6 +299,7 @@ mod tests {
             },
             ErrorData::Runtime {
                 message: String::new(),
+                refused: None,
             },
         ];
         for data in all {

@@ -4,6 +4,12 @@
 //! (`crates/purge-rpc/fixtures`), made to name the program being uninstalled, and it plays the
 //! broker's security prompt as a `consent.shown` and a short wait.
 //!
+//! M4-RPC added the answers of the M4 wire contract (docs/M4_PLAN.md §3.1), so the UI packages can
+//! be built on `--sample` before the engine side is merged: `leftovers.scan {path}` (refused in the
+//! broker's words for a Windows folder, a folder of an installed sample program and one inside
+//! Documents; otherwise a forced scan with nothing ticked), `fingerprints.refresh` with one
+//! `refresh.progress` per program, and `fingerprints.state`.
+//!
 //! It is never used with the real engine: [`crate::link::BrokerHub`] makes one only for the
 //! sample source, in place of the launch (so no Windows prompt either).
 
@@ -13,10 +19,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use purge_client::{Answer, Broker, CallId, ClientError, ClientEvent, Sink};
+use purge_client::{Answer, Broker, CallId, ClientError, ClientEvent, RpcError, Sink};
 use purge_model::ProgramId;
 use purge_rpc::EngineHello;
-use purge_rpc::methods::{LeftoversScanParams, PipeCall, PlanCreateParams};
+use purge_rpc::error::ErrorData;
+use purge_rpc::methods::{LeftoversScanParams, NonEmpty, PathRefusal, PipeCall, PlanCreateParams};
 use purge_rpc::table::CallSet;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -44,6 +51,12 @@ fn fixture(stem: &str) -> Value {
         }
         "plan" => include_str!("../../../crates/purge-rpc/fixtures/pipe.plan.create.result.json"),
         "exec" => include_str!("../../../crates/purge-rpc/fixtures/pipe.plan.execute.result.json"),
+        "refresh" => {
+            include_str!("../../../crates/purge-rpc/fixtures/pipe.fingerprints.refresh.result.json")
+        }
+        "state" => {
+            include_str!("../../../crates/purge-rpc/fixtures/pipe.fingerprints.state.result.json")
+        }
         _ => "null",
     };
     serde_json::from_str(text).unwrap_or(Value::Null)
@@ -92,6 +105,78 @@ struct State {
     items: Vec<Value>,
     /// How many items the last plan holds.
     planned: usize,
+    /// How many of the sample's programs have a made-up record (`fingerprints.state`, M4 F3).
+    recorded: usize,
+}
+
+/// One step of a sample call's progress: the phase text and, for a call over several programs,
+/// the program it is at.
+struct Phase {
+    text: String,
+    program: Option<ProgramId>,
+}
+
+impl From<&'static str> for Phase {
+    fn from(text: &'static str) -> Self {
+        Phase {
+            text: text.to_owned(),
+            program: None,
+        }
+    }
+}
+
+fn phases(texts: &[&'static str]) -> Vec<Phase> {
+    texts.iter().map(|&t| Phase::from(t)).collect()
+}
+
+/// Whether the sample broker refuses a folder to force remove, and why, in the broker's words
+/// (docs/M4_PLAN.md F2). A stand-in for the broker's own checks, so the dialog's refusal can be
+/// walked on `--sample`; it decides nothing for the real broker.
+fn sample_refusal<'a>(
+    path: &str,
+    programs: impl IntoIterator<Item = &'a SampleProgram>,
+) -> Option<(String, PathRefusal)> {
+    let lower = path.trim_end_matches('\\').to_ascii_lowercase();
+    let within = |root: &str| {
+        let root = root.trim_end_matches('\\').to_ascii_lowercase();
+        !root.is_empty()
+            && (lower == root
+                || lower.starts_with(&format!("{root}\\"))
+                || root.starts_with(&format!("{lower}\\")))
+    };
+    if lower.len() <= 2 || within(r"C:\Windows") {
+        return Some(("This is a Windows folder.".into(), PathRefusal::DenyListed));
+    }
+    if lower.contains(r"\documents") {
+        return Some((
+            "A folder inside Documents cannot be force removed.".into(),
+            PathRefusal::KnownFolder,
+        ));
+    }
+    programs.into_iter().find(|p| within(&p.location)).map(|p| {
+        (
+            format!(
+                "This folder belongs to {}, which is installed. Use Uninstall.",
+                p.name
+            ),
+            PathRefusal::OtherApp {
+                name: p.name.clone(),
+            },
+        )
+    })
+}
+
+/// A `runtime` error of the sample broker, as the real client reports one.
+fn runtime(message: &str, refused: Option<PathRefusal>) -> ClientError {
+    ClientError::Rpc(RpcError {
+        code: purge_rpc::error::SERVER_ERROR,
+        kind: Some("runtime".into()),
+        message: message.to_owned(),
+        data: Some(ErrorData::Runtime {
+            message: message.to_owned(),
+            refused,
+        }),
+    })
 }
 
 /// The made-up broker session.
@@ -117,6 +202,8 @@ impl SampleBroker {
         let hello = serde_json::from_value(fixture("hello"))
             .unwrap_or_else(|e| panic!("the sample broker's hello fixture does not parse: {e}"));
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+        // Most of the sample's programs start recorded, so the state line reads like a real one.
+        let recorded = programs.len() * 9 / 10;
         SampleBroker {
             sink,
             hello,
@@ -128,6 +215,7 @@ impl SampleBroker {
                 program: SampleProgram::default(),
                 items: Vec::new(),
                 planned: 0,
+                recorded,
             })),
             session: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -138,7 +226,7 @@ impl SampleBroker {
     }
 
     /// The answer of `request`, and whether it waits for the security prompt first.
-    fn answer(&self, request: &PipeCall) -> (bool, Vec<&'static str>, Result<Answer, ClientError>) {
+    fn answer(&self, request: &PipeCall) -> (bool, Vec<Phase>, Result<Answer, ClientError>) {
         match request {
             PipeCall::EngineHello(_) => {
                 (false, vec![], Ok(Answer::BrokerHello(self.hello.clone())))
@@ -177,13 +265,13 @@ impl SampleBroker {
                 self.lock().program = program;
                 (
                     false,
-                    vec!["harvest", "fingerprint"],
+                    phases(&["harvest", "fingerprint"]),
                     decode(v).map(Answer::Prepare),
                 )
             }
             PipeCall::UninstallRun(_) => (
                 true,
-                vec!["Running its uninstaller", "Checking that it is gone"],
+                phases(&["Running its uninstaller", "Checking that it is gone"]),
                 decode(fixture("run")).map(Answer::Run),
             ),
             PipeCall::UninstallObserved(_) => (
@@ -191,6 +279,9 @@ impl SampleBroker {
                 vec![],
                 decode(fixture("observed")).map(Answer::Observed),
             ),
+            PipeCall::LeftoversScan(LeftoversScanParams::Path(p)) => {
+                self.scan_folder(p.path.as_str())
+            }
             PipeCall::LeftoversScan(p) => {
                 let forced = matches!(p, LeftoversScanParams::Session(s) if s.forced);
                 let items = self.items();
@@ -202,10 +293,12 @@ impl SampleBroker {
                     "blocked": count("Blocked"),
                     "preselected": items.iter().filter(|i| i["preselected"] == true).count(),
                 });
+                let name = self.lock().program.name.clone();
+                v["app_name"] = json!(name);
                 self.lock().items = items;
                 (
                     false,
-                    vec!["Comparing with the recording", "Checking the registry"],
+                    phases(&["Comparing with the recording", "Checking the registry"]),
                     decode(v).map(Answer::Scan),
                 )
             }
@@ -253,13 +346,20 @@ impl SampleBroker {
                 };
                 (
                     true,
-                    vec!["Moving to quarantine"],
+                    phases(&["Moving to quarantine"]),
                     decode(v).map(Answer::Exec),
                 )
             }
             PipeCall::UndoRun(_) => {
                 let v = json!({"outcome": "complete", "conflicts": [], "alerts": []});
-                (true, vec!["Putting back"], decode(v).map(Answer::Undo))
+                (true, phases(&["Putting back"]), decode(v).map(Answer::Undo))
+            }
+            PipeCall::FingerprintsRefresh(p) => self.refresh(p.program_ids.as_ref()),
+            PipeCall::FingerprintsState(_) => {
+                let mut v = fixture("state");
+                v["programs"] = json!(self.programs.len());
+                v["recorded"] = json!(self.lock().recorded);
+                (false, vec![], decode(v).map(Answer::FingerprintState))
             }
             other => (
                 false,
@@ -270,6 +370,122 @@ impl SampleBroker {
                 ))),
             ),
         }
+    }
+
+    /// `fingerprints.refresh` (M4 F3): one progress line per program it "records", then every
+    /// program counts as recorded. The ids only narrow the sample's own list, as in the broker.
+    fn refresh(
+        &self,
+        only: Option<&NonEmpty<ProgramId>>,
+    ) -> (bool, Vec<Phase>, Result<Answer, ClientError>) {
+        let mut names: Vec<(ProgramId, String)> = self
+            .programs
+            .iter()
+            .filter(|(id, _)| only.is_none_or(|ids| ids.as_slice().contains(id)))
+            .map(|(id, p)| (id.clone(), p.name.clone()))
+            .collect();
+        names.sort_by(|a, b| a.1.cmp(&b.1));
+        let total = names.len();
+        let steps = names
+            .iter()
+            .enumerate()
+            .map(|(k, (id, name))| Phase {
+                text: format!("Recording {} of {total}: {name}", k + 1),
+                program: Some(id.clone()),
+            })
+            .collect();
+        let mut v = fixture("refresh");
+        let unchanged = if only.is_some() {
+            0
+        } else {
+            self.lock().recorded.min(total)
+        };
+        v["recorded"] = json!(total - unchanged);
+        v["unchanged"] = json!(unchanged);
+        v["failed"] = json!([]);
+        v["removed"] = json!(0);
+        v["cancelled"] = json!(false);
+        let mut s = self.lock();
+        s.recorded = if only.is_some() {
+            (s.recorded + total).min(self.programs.len())
+        } else {
+            self.programs.len()
+        };
+        (false, steps, decode(v).map(Answer::Refresh))
+    }
+
+    /// `leftovers.scan {path}` (M4 F2): refused in the broker's words for a Windows folder, a
+    /// folder of an installed sample program and one inside Documents; otherwise a forced scan with
+    /// nothing ticked, the folder itself one unticked row.
+    fn scan_folder(&self, path: &str) -> (bool, Vec<Phase>, Result<Answer, ClientError>) {
+        let refused = sample_refusal(path, self.programs.values());
+        if let Some((message, why)) = refused {
+            return (false, vec![], Err(runtime(&message, Some(why))));
+        }
+        let folder = path.trim_end_matches('\\');
+        let name = folder.rsplit('\\').next().unwrap_or(folder).to_owned();
+        let rows = [
+            (
+                "Likely",
+                "folder",
+                "AppFiles",
+                folder.to_owned(),
+                Some(48_200_000),
+            ),
+            (
+                "Likely",
+                "folder",
+                "AppData",
+                format!(r"C:\Users\Sample\AppData\Roaming\{name}"),
+                Some(310_000),
+            ),
+            (
+                "Weak",
+                "registry_key",
+                "Registration",
+                format!(r"HKCU\Software\{name}"),
+                None,
+            ),
+        ];
+        let items: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (band, kind, category, display, size))| {
+                json!({
+                    "candidate_id": format!("c-5a5b{:012x}", i + 1),
+                    "band": band,
+                    "kind": kind,
+                    "category": category,
+                    "display_name": display,
+                    "owner_program": name,
+                    "size_bytes": size,
+                    "warnings": [],
+                    "preselected": false,
+                })
+            })
+            .collect();
+        let count = |band: &str| items.iter().filter(|i| i["band"] == band).count();
+        let mut v = fixture("scan");
+        v["mode"] = json!("forced");
+        v["app_name"] = json!(name);
+        v["counts"] = json!({
+            "safe": 0, "likely": count("Likely"), "weak": count("Weak"), "blocked": 0,
+            "preselected": 0,
+        });
+        {
+            let mut s = self.lock();
+            s.items = items;
+            s.program = SampleProgram {
+                name,
+                location: folder.to_owned(),
+                ..SampleProgram::default()
+            };
+        }
+        (
+            false,
+            phases(&["Reading the folder", "Finding leftovers"]),
+            decode(v).map(Answer::Scan),
+        )
     }
 
     /// The made-up leftovers of the last prepared program.
@@ -425,7 +641,8 @@ impl Broker for SampleBroker {
                     return;
                 }
                 if let Ok(progress) = serde_json::from_value(json!({
-                    "request": 1, "phase": phase, "done": k, "total": phases.len()
+                    "request": 1, "phase": phase.text, "done": k, "total": phases.len(),
+                    "program_id": phase.program,
                 })) {
                     sink.send(ClientEvent::Progress { call, progress });
                 }
@@ -535,6 +752,7 @@ mod tests {
                 ScanSessionParams {
                     session_id: p.programs[0].session_id,
                     forced: false,
+                    other_profiles: false,
                 },
             ))),
         ) else {
@@ -558,6 +776,123 @@ mod tests {
         let _: purge_rpc::methods::RunResult = decode(fixture("run")).expect("run");
         let _: purge_rpc::methods::PlanCreated = decode(fixture("plan")).expect("plan");
         let _: purge_rpc::methods::ExecResult = decode(fixture("exec")).expect("exec");
+    }
+
+    /// The answer of `call`, error or not.
+    fn result(
+        rx: &std::sync::mpsc::Receiver<ClientEvent>,
+        call: CallId,
+    ) -> Result<Answer, ClientError> {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("an event") {
+                ClientEvent::Reply { call: c, result } if c == call => return result,
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_path(b: &SampleBroker, path: &str) -> CallId {
+        b.request(PipeCall::LeftoversScan(LeftoversScanParams::Path(
+            purge_rpc::methods::ScanPathParams {
+                path: path.parse().expect("a folder path"),
+                other_profiles: false,
+            },
+        )))
+    }
+
+    /// M4 F2 on `--sample`: a refused folder answers the broker's words and its reason code; an
+    /// accepted one is a forced scan with nothing ticked and the folder as one row.
+    #[test]
+    fn a_folder_scan_is_refused_in_the_brokers_words_or_forced_with_nothing_ticked() {
+        let (b, rx) = broker();
+        for (path, code) in [
+            (r"C:\Windows\System32", "deny_listed"),
+            (r"C:\", "deny_listed"),
+            (r"C:\Program Files\7-Zip", "other_app"),
+            (r"C:\Program Files\7-Zip\Lang", "other_app"),
+            (r"C:\Program Files", "other_app"),
+            (r"C:\Users\Sample\Documents\Tool", "known_folder"),
+        ] {
+            let Err(ClientError::Rpc(error)) = result(&rx, scan_path(&b, path)) else {
+                panic!("{path} is refused")
+            };
+            assert_eq!(error.kind.as_deref(), Some("runtime"), "{path}");
+            let Some(ErrorData::Runtime {
+                refused: Some(refused),
+                message,
+            }) = error.data
+            else {
+                panic!("{path}: a reason code")
+            };
+            assert_eq!(
+                serde_json::to_value(&refused).expect("json")["code"],
+                code,
+                "{path}"
+            );
+            assert_eq!(message, error.message, "{path}");
+        }
+        let call = scan_path(&b, r"D:\PortableApps\Notepad2");
+        let Answer::Scan(scan) = reply(&rx, call) else {
+            panic!("a scan")
+        };
+        assert_eq!(scan.mode, purge_model::ScanMode::Forced);
+        assert_eq!(scan.app_name.as_deref(), Some("Notepad2"));
+        assert_eq!(scan.counts.preselected, 0);
+        assert_eq!(scan.counts.safe, 0);
+        let call = b.request(PipeCall::ScanCandidates(
+            purge_rpc::methods::CandidatesParams {
+                scan_id: scan.scan_id,
+                offset: 0,
+                limit: serde_json::from_value(json!(500)).expect("a limit"),
+            },
+        ));
+        let Answer::Candidates(page) = reply(&rx, call) else {
+            panic!("candidates")
+        };
+        assert!(page.items.iter().all(|i| !i.preselected));
+        let folders: Vec<_> = page
+            .items
+            .iter()
+            .filter(|i| i.display_name == r"D:\PortableApps\Notepad2")
+            .collect();
+        assert_eq!(folders.len(), 1, "the folder is one row");
+    }
+
+    /// M4 F3 on `--sample`: a refresh reports one progress line per program, then the state counts
+    /// every program as recorded.
+    #[test]
+    fn a_refresh_records_every_program_with_a_progress_line_each() {
+        let (b, rx) = broker();
+        let state = |rx: &std::sync::mpsc::Receiver<ClientEvent>| {
+            let call = b.request(PipeCall::FingerprintsState(purge_rpc::methods::NoParams {}));
+            let Answer::FingerprintState(state) = reply(rx, call) else {
+                panic!("a state")
+            };
+            state
+        };
+        let before = state(&rx);
+        assert_eq!(before.programs, 1);
+        assert_eq!(before.recorded, 0);
+        let call = b.request(PipeCall::FingerprintsRefresh(
+            purge_rpc::methods::RefreshParams::default(),
+        ));
+        let mut lines = Vec::new();
+        let answer = loop {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("an event") {
+                ClientEvent::Progress { call: c, progress } if c == call => lines.push(progress),
+                ClientEvent::Reply { call: c, result } if c == call => break result,
+                _ => {}
+            }
+        };
+        let Ok(Answer::Refresh(done)) = answer else {
+            panic!("a refresh: {answer:?}")
+        };
+        assert_eq!(done.recorded, 1);
+        assert!(!done.cancelled);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].program_id, Some(pid()));
+        assert!(lines[0].phase.contains("7-Zip"), "{}", lines[0].phase);
+        assert_eq!(state(&rx).recorded, 1);
     }
 
     #[test]

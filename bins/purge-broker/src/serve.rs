@@ -494,6 +494,12 @@ fn program_ids(call: &PipeCall) -> Vec<&ProgramId> {
             p.program_ids.as_slice().iter().collect()
         }
         PipeCall::LeftoversScan(LeftoversScanParams::Stored(s)) => vec![&s.program_id],
+        // M4: the programs a refresh names are checked like any other (another account's hive is
+        // `gone`); absent names the broker's own inventory only.
+        PipeCall::FingerprintsRefresh(p) => p
+            .program_ids
+            .as_ref()
+            .map_or_else(Vec::new, |ids| ids.as_slice().iter().collect()),
         _ => Vec::new(),
     }
 }

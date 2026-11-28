@@ -7,7 +7,15 @@
 //! passed; otherwise it is `forced` ([`purge_model::ScanMode::Forced`]). The client may ask for
 //! `forced` in any case; it can never raise the mode. A scan from a stored fingerprint is `external`:
 //! verify-gone is checked afresh, and the policy applies the forced-mode rules when it fails, so a
-//! program still installed is never Safe.
+//! program still installed is never Safe. A scan of a folder (`{path}`, M4 F2) is always `forced`;
+//! until package M4-FORCE-ENGINE fills its arm it answers that it is not available yet, before it
+//! reads anything.
+//!
+//! # Row marks
+//!
+//! A row's `warnings` carry the names of the candidate's blockers and, for a candidate whose action
+//! is report-only, the mark [`row_mark::REPORT_ONLY`], so the client lists it as shown only
+//! instead of offering a tick that `plan.create` would refuse.
 //!
 //! # Candidate ids
 //!
@@ -23,10 +31,10 @@ use purge_model::{
     Action, Band, BaselineTrust, Candidate, CandidateId, Fingerprint, ProgramId, ScanMode, Target,
 };
 use purge_policy::explain;
-use purge_rpc::error::{ErrorData, ErrorObject, IdKind, Refusal};
+use purge_rpc::error::{ErrorData, ErrorObject, IdKind, NOT_AVAILABLE_YET, Refusal};
 use purge_rpc::methods::{
     BandCounts, CandidateRef, CandidateRow, CandidatesPage, CandidatesParams, ExplainParams,
-    Explanation, ItemKind, LeftoversScanParams, ScanResult, UninstallSessionId, Warning,
+    Explanation, ItemKind, LeftoversScanParams, ScanResult, UninstallSessionId, Warning, row_mark,
 };
 use purge_rpc::timing::TimingName;
 use serde_json::Value;
@@ -180,6 +188,13 @@ pub(crate) fn handle<H: FlowHandler>(
                 .ok_or_else(|| gone(IdKind::Program))?;
             (fingerprint, ScanMode::External, None)
         }
+        // M4-FORCE-ENGINE: canonicalise, refuse by `validate_root` with a `PathRefusal`, harvest the
+        // folder as `pipeline::scan_path` does, scan `Forced`. Until then nothing is read.
+        LeftoversScanParams::Path(_) => {
+            return Err(ErrorObject::runtime(format!(
+                "leftovers.scan of a folder is {NOT_AVAILABLE_YET}"
+            )));
+        }
     };
     if ctx.cancelled() {
         return Err(ErrorObject::runtime("the request was cancelled"));
@@ -219,6 +234,7 @@ pub(crate) fn handle<H: FlowHandler>(
         })
         .collect();
     let baseline_trust = scanned.baseline_trust;
+    let app_name = fingerprint.app.display_name.clone();
     let scan = Scan {
         doc: scanned.built.scan,
         mode,
@@ -227,7 +243,7 @@ pub(crate) fn handle<H: FlowHandler>(
         baseline_trust,
         session,
         program: fingerprint.app.program_id.clone(),
-        app_name: fingerprint.app.display_name.clone(),
+        app_name: app_name.clone(),
         program_roots,
         user_sid: ctx.user_sid().to_owned(),
         fingerprint: Arc::new(fingerprint),
@@ -243,6 +259,7 @@ pub(crate) fn handle<H: FlowHandler>(
         baseline_trust,
         warnings,
         timings: ctx.timings(),
+        app_name: Some(app_name),
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
@@ -366,17 +383,29 @@ pub(crate) fn row(candidate: &Candidate) -> CandidateRow {
         display_name: display_name(candidate),
         owner_program: candidate.owner_program.clone(),
         size_bytes: candidate.size_bytes,
-        warnings: candidate
-            .blockers
-            .iter()
-            .map(|blocker| Warning {
-                code: blocker.name().to_owned(),
-                message: explain::blocker_line(blocker),
-            })
-            .collect(),
+        warnings: row_warnings(candidate),
         preselected: decision
             .is_some_and(|decision| decision.preselected && decision.band == Band::Safe),
     }
+}
+
+/// A row's warnings: the candidate's blockers by name, then the row marks (M4, docs/M4_PLAN.md §3.1).
+fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
+    let mut warnings: Vec<Warning> = candidate
+        .blockers
+        .iter()
+        .map(|blocker| Warning {
+            code: blocker.name().to_owned(),
+            message: explain::blocker_line(blocker),
+        })
+        .collect();
+    if candidate.action == Action::ReportOnly {
+        warnings.push(Warning {
+            code: row_mark::REPORT_ONLY.to_owned(),
+            message: "Shown only: Purge does not remove this kind of item.".to_owned(),
+        });
+    }
+    warnings
 }
 
 /// What kind of item a candidate is, for display.
@@ -424,5 +453,70 @@ fn value_name(path: &str, name: &str) -> String {
         format!("{path}\\(Default)")
     } else {
         format!("{path}\\{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use purge_model::{AppRef, Category, Decision, Harm, Origin, Reversibility};
+
+    use super::*;
+
+    fn candidate(action: Action) -> Candidate {
+        Candidate {
+            id: CandidateId("c-0000000000000001".into()),
+            target: Target::RegValue {
+                path: "HKLM\\SOFTWARE\\Vendor".into(),
+                name: "Path".into(),
+            },
+            action,
+            owner: AppRef {
+                program_id: "HKLM|64|VendorApp".parse().unwrap(),
+                display_name: "Vendor App".into(),
+            },
+            origin: Origin::Scanner,
+            scanner: "TEST".into(),
+            category: Category::Registration,
+            evidence: Vec::new(),
+            blockers: Vec::new(),
+            harm: Harm::Low,
+            reversibility: Reversibility::Full,
+            children: Vec::new(),
+            size_bytes: None,
+            child_count: None,
+            item_fp: None,
+            object_fp: None,
+            display_name: None,
+            owner_program: None,
+            decision: Some(Decision {
+                band: Band::Likely,
+                preselected: false,
+                score: 6,
+                explanation: "test".into(),
+            }),
+        }
+    }
+
+    /// A report-only candidate carries the `ReportOnly` row mark, so the client never offers it a
+    /// tick; any other action carries none.
+    #[test]
+    fn a_report_only_candidate_gets_the_report_only_mark() {
+        let row = row(&candidate(Action::ReportOnly));
+        let codes: Vec<&str> = row.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert_eq!(codes, [row_mark::REPORT_ONLY]);
+        assert!(!row.preselected);
+        let plain = super::row(&candidate(Action::DeleteValue));
+        assert!(plain.warnings.is_empty(), "{:?}", plain.warnings);
+        // Blockers come first, the mark after them.
+        let mut blocked = candidate(Action::ReportOnly);
+        blocked
+            .blockers
+            .push(purge_model::Blocker::StructuralContainer);
+        let codes: Vec<String> = super::row(&blocked)
+            .warnings
+            .into_iter()
+            .map(|w| w.code)
+            .collect();
+        assert_eq!(codes, ["StructuralContainer", row_mark::REPORT_ONLY]);
     }
 }

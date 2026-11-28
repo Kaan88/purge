@@ -584,6 +584,35 @@ fn engine_hello_is_the_medium_hello() {
     assert!(result.get("baseline_trust").is_some());
 }
 
+/// M4-RPC: `kb.list` is on the table and answers "not available yet" until M4-KB-MATCH; the M4
+/// broker methods are `-32601` here.
+#[test]
+fn the_m4_stubs_answer_not_available_yet_and_broker_methods_are_not_found() {
+    let fx = machine();
+    let store = scratch("m4-stub-store");
+    let (lines, _) = run_requests(
+        &fx,
+        None,
+        &store,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "kb.list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "fingerprints.refresh", "params": {}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "fingerprints.state"}),
+        ],
+    );
+    let kb = &response(&lines, 1)["error"];
+    assert_eq!(kb["code"], -32000, "{kb}");
+    assert_eq!(kb["data"]["kind"], "runtime", "{kb}");
+    let message = kb["data"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(purge_rpc::error::NOT_AVAILABLE_YET),
+        "{message}"
+    );
+    for id in [2, 3] {
+        assert_eq!(response(&lines, id)["error"]["code"], -32601, "{id}");
+    }
+}
+
 #[test]
 fn cancel_is_accepted_and_never_answers() {
     let fx = machine();
