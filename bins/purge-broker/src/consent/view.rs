@@ -35,7 +35,8 @@ use purge_model::{Band, Candidate, CandidateId, Category, Target};
 use purge_rpc::methods::{ConfirmCode, RestorePoint};
 
 use super::text::{
-    BULLET, Flags, MARK, SEP, Shown, Stamp, count, grouped, quote, quote_line, shown, size,
+    BULLET, Flags, MARK, SEP, Shown, Stamp, count, grouped, quote, quote_line, quote_line_name,
+    quote_name, shown, size,
 };
 
 /// Entries on one page of the attention list.
@@ -923,6 +924,17 @@ fn capitalised(s: &str) -> String {
 const LEGEND: &str = "Names with hidden or look-alike characters show them as \\u{...}. A name \
                       longer than 80 characters keeps its start and end and says how much it leaves out.";
 
+/// What the summary says when a path's right-to-left letters or emoji are written as escapes
+/// (`Flags::transcribed`), which alone is no attention entry (the Fable review of the rules, S1).
+pub const TRANSCRIBED: &str = "Paths show right-to-left letters and emoji as \\u{...}, so that \
+                               their folders read in their real order.";
+
+fn transcribed_note(flags: Flags, summary: &mut Vec<String>) {
+    if flags.transcribed {
+        summary.push(TRANSCRIBED.to_owned());
+    }
+}
+
 fn footer(code: ConfirmCode) -> String {
     format!("Shown by the administrator part of Purge. Code {code}.")
 }
@@ -936,7 +948,7 @@ fn verification(attention: usize) -> Option<String> {
 }
 
 fn app(name: &str, summary: &mut Vec<String>) -> String {
-    let q = quote(name);
+    let q = quote_name(name);
     if !q.flags.is_plain() {
         summary.push(
             "The program name below has hidden or look-alike characters or is shortened; see the legend."
@@ -975,6 +987,7 @@ fn assemble(head: Head, counts: Counts, rows: Vec<Row>) -> ConsentView {
     if !split.any_flags.is_plain() {
         summary.push(LEGEND.to_owned());
     }
+    transcribed_note(split.any_flags, &mut summary);
     ConsentView {
         variant: head.variant,
         code: head.code,
@@ -1417,6 +1430,7 @@ fn purge_view(
     if !flags.is_plain() {
         summary.push(LEGEND.to_owned());
     }
+    transcribed_note(flags, &mut summary);
     let code = purge_code(units);
     let box_text = if single {
         format!("I reviewed the item marked {MARK}")
@@ -1529,6 +1543,7 @@ fn delete_now_view(
     if !flags.is_plain() {
         summary.push(LEGEND.to_owned());
     }
+    transcribed_note(flags, &mut summary);
     let code = delete_now_code(units);
     let box_text = if single {
         format!("I reviewed the item marked {MARK}")
@@ -1692,6 +1707,7 @@ fn delete_backups_now_view(
     if !flags.is_plain() {
         summary.push(LEGEND.to_owned());
     }
+    transcribed_note(flags, &mut summary);
     let code = delete_backups_now_code(units);
     let box_text = if one {
         format!("I reviewed the backup marked {MARK}")
@@ -1792,7 +1808,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
     if command.exe.trim().is_empty() {
         return Err(ViewError::NoCommand);
     }
-    let name = quote(&facts.app_name);
+    let name = quote_name(&facts.app_name);
     let mut summary = Vec::new();
     let mut attention = Vec::new();
     let mut flags = Flags::default();
@@ -1827,7 +1843,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
         field("args", "Arguments", quote_line(&command.args));
     }
     match &facts.signer {
-        Some(signer) => field("signer", "Signed by", quote_line(signer)),
+        Some(signer) => field("signer", "Signed by", quote_line_name(signer)),
         None => field(
             "signer",
             "Signed by",
@@ -1863,6 +1879,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
     if !flags.is_plain() || flags.look_alike {
         summary.push(LEGEND.to_owned());
     }
+    transcribed_note(flags, &mut summary);
     let code = ConfirmCode::of(&selection_hash(&[CandidateId(format!(
         "uninstall\n{}\n{}\n{}\n{}",
         facts.program_id, facts.quiet, command.exe, command.args

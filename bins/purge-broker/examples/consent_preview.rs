@@ -53,7 +53,7 @@ use purge_broker::consent::toolkit::app::{
     ConsentApp, Desk, Msg, opening_size, window_config, work_height,
 };
 use purge_broker::consent::toolkit::draw::{
-    Frame, Hit, Layout, MAX_HEIGHT, MIN_HEIGHT, WIDTH, draw, measure,
+    Frame, Hit, Layout, MAX_HEIGHT, MIN_HEIGHT, WIDTH, draw, measure, page_through, saw,
 };
 use purge_broker::consent::toolkit::fonts;
 use purge_broker::consent::toolkit::look::{Look, contrast_palette};
@@ -114,13 +114,14 @@ fn render(gfx: &mut Gfx, sh: &Arc<Sheet>, look: &Look, scale: f32, shot: Shot, o
     let t0 = Instant::now();
     let now = t0 + shot.after;
     prompt.opened(t0);
-    let mut lay = Layout::new(&m, (WIDTH, h), 0.0);
-    if shot.at_end {
-        lay = Layout::new(&m, (WIDTH, h), f32::MAX);
-    }
-    if lay.end_in_view() {
-        prompt.saw_end(t0);
-    }
+    // At the end as a reader gets there: paged through, every row on screen on the way (S-E).
+    let lay = if shot.at_end {
+        page_through(&mut prompt, &m, (WIDTH, h), t0)
+    } else {
+        let lay = Layout::new(&m, (WIDTH, h), 0.0);
+        saw(&mut prompt, &m, &lay, t0);
+        lay
+    };
     if shot.ticked {
         prompt.press(Ctl::Verify, now);
     }

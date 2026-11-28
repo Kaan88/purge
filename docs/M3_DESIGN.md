@@ -503,9 +503,11 @@ of T1. Plan: (1) built behind a switch, the TaskDialog kept as the default and a
 review; (3) the VM mode `m3-consent` against it (`-ConsentUi toolkit`, RIG.md 14); (4) only then the default.
 **Step 2 was made (2026-11-25: 3 blockers, 10 should-fix; "The review of step 2" below says what became of each) and
 is not passed: B1's toolkit half landed (TK-1, toolkit `aff4312`, 2026-11-28) and the dialog draws with three fixed
-font files since, but S-E, S-F and S-G of the second review are open. Steps 3 and 4 are open. Until all pass, the TaskDialog of 8.1 is
-the only dialog a release has: the toolkit dialog is compiled only with the cargo feature `toolkit-consent`, which
-no release build turns on (see "The switch").**
+font files since; S-E of the second review is fixed and the four items the review of TK-1's adoption left to decide
+are decided (both 2026-11-28, branch `broker/consent-rules`); S-F and S-G are deferred until after 1.0 (they need a real
+elevated broker or the VM). Steps 3 and 4 are open. Until all pass, the TaskDialog of 8.1 is the only dialog a
+release has, 1.0 included: the toolkit dialog is compiled only with the cargo feature `toolkit-consent`, which no
+release build turns on (see "The switch").**
 
 Code: `bins/purge-broker/src/consent/sheet.rs` (the view as one sheet) and `consent/toolkit/` (`state` the rules,
 `look` the colours, `draw` measuring and drawing, `access` UI Automation, `app` the window, `service` the threads and
@@ -517,8 +519,9 @@ asked through the real `ToolkitConsent` with the broker's two threads, `--close-
 summary lines, "⚠ Needs your attention (N)" and every attention entry, "The other items" and the other items with
 their "and N more". Where the TaskDialog pages the attention list and folds the others behind "Show details", the
 sheet is one list that scrolls; the box, the footer (with the code) and the two buttons stay in view under it. Text
-is wrapped, never cut (a path breaks inside a word). The drawing adds two hints beside a disabled button ("Scroll to
-the end of the list to continue.", "Tick the box to continue."), "Cancel", and the names "Details" (the list) and
+is wrapped, never cut (a path breaks inside a word). The drawing adds three hints beside a disabled button ("Scroll to
+the end of the list to continue.", "Scroll through every marked item to continue.", "Tick the box to continue."),
+"Cancel", and the names "Details" (the list) and
 "Close" (the close box) for a screen reader. Tests hold the sheet to the view and to the TaskDialog's pages.
 
 **The rules, against 8.1.**
@@ -528,7 +531,8 @@ the end of the list to continue.", "Tick the box to continue."), "Cancel", and t
 | Cancel is the default; Esc, Alt+F4 and the close box mean Cancel | Cancel has the keyboard when it opens, and shows it; Enter and Space press what has the keyboard, so on open they cancel; Esc, Alt+F4, the title row's close box and the taskbar's "Close window" cancel |
 | The primary button is armed a second after its page shows | Enabled only 1 s (`state::ARM_DELAY`) after the dialog is first on screen, by the clock at the moment of the press, not by what was drawn. On screen means: a frame of this dialog was drawn for the visible window and presented, and the clock was read after that (review S5), not when a frame was still to be drawn |
 | The primary button exists only on the last page, and the delay starts again when that page shows | Enabled only once the end of the list has been on screen, and 1 s after it first was (a list that fits: with the dialog). So End and a click at once press nothing, however long the dialog has been up (review S6) |
-| The verification box gates the button, and is cleared when the last page shows | The box takes a tick only once the end of the list has been on screen (by click, key or UI Automation; until then it is disabled and has no Toggle), so it cannot be ticked before anything was read (review S6). Unticking closes the button again; a tick does not shorten either second |
+| Every attention entry is on a page that must be shown before the last one (Next, never a jump) | Enabled only once **every attention row** has been on screen, and 1 s after the last of them first was (review S-E). A row has been on screen when every part of it has been inside the list's viewport, in one frame or over several (`state::Prompt::saw_rows`, told by the window after each frame it lays out: `draw::saw`, `Layout::parts_in_view`); a part that touches the edge by up to 1 px counts (`SEEN_SLACK`). A row that fits must be wholly in view once; a row taller than the list is read part by part, with no part skipped. End, a drag of the thumb or a flung wheel reads none of the rows it passed over: the end is seen, the hint says "Scroll through every marked item to continue.", and the skipped rows must be scrolled back to (Page Up from the end reads them as well as Page Down from the top). A key moves the list by a line (40 px) or a page (the list less a line), but never by more than the list is tall (`Layout::scrolled`), so the keyboard alone reads every row in any window size. Measured again (another scale or size: the window's `Scale` and `Resize` events, `app::Open::remeasure`, review S7 of the Fable review of the rules), what was seen of a row not yet wholly seen is forgotten; rows already read stay read. Once the end was seen with rows unread, the scroll bar's track has a tick in the warning colour where each unread row is (review N8), so they are found again. Only attention rows are tracked: the summary and the other items are what the TaskDialog folds behind "Show details" |
+| The verification box gates the button, and is cleared when the last page shows | The box takes a tick only once the end of the list and every attention row have been on screen (by click, key or UI Automation; until then it is disabled and has no Toggle), so it cannot be ticked before anything was read (review S6, S-E). Unticking closes the button again; a tick does not shorten any of the three seconds |
 | No timeout answer, no hyperlink, no command link, no owner window | The same: a timer only enables; nothing in the list can be pressed; the window is a top-level window of the broker with no owner |
 | A held key | A key the system repeats never presses a button |
 | A disabled button takes no click | A click is a press and a release on the same control; on the button that approves it must have been enabled when the pointer went down too, so a press begun on the disabled button and let go after it armed presses nothing |
@@ -572,15 +576,54 @@ TaskDialog asks. Then the sheet is passed through `toolkit::fonts::sheet_for` be
 
 The check runs on the serving thread, inside `catch_unwind`: a panic in the fonts' parsers there marks the toolkit
 dead, as one on the window's thread does. With the Segoe files a name in Han or Hangul is read as escapes in the
-toolkit dialog and as itself in the TaskDialog; most emoji are drawn (`seguisym.ttf` has monochrome outlines).
+toolkit dialog and as itself in the TaskDialog; most emoji in a display name are drawn (`seguisym.ttf` has
+monochrome outlines; in a path they are escaped by both renderers, below).
+
+**The text rules of 2026-11-28** (coordinator; the four items the review of TK-1's adoption left to decide, then
+the Fable review of those rules, S1 to S7 and N1, N2, N8, the same day). They are rules of `text::shown` and
+`text::shown_line`, where a name or a path enters the view, so they hold for **both renderers**: the TaskDialog shows
+the same escapes. An escape is of one of two kinds:
+
+- **Attention** (`Flags::escaped`): a hidden character, a look-alike, a letter of another shape, a mark of the
+  dialog's or one that passes for it, a separator look-alike in a path, an enclosing or a stacked mark. The item
+  becomes an attention entry with the reason "hidden or look-alike characters" and is never folded into "and N more".
+- **Transcribed** (`Flags::transcribed`, review S1): a path's right-to-left letters and emoji. Written as `\u{...}`,
+  but that alone makes no attention entry (a Hebrew or Persian user's every profile path would be one); the summary
+  adds "Paths show right-to-left letters and emoji as \u{...}, so that their folders read in their real order."
+  (`view::TRANSCRIBED`). A look-alike in the same path still makes it one.
+
+Every escape costs one character of the line's `LINE_COST` (400), as it always did of a component's `NAME_CUT` (80)
+(review S1: at 8 characters each, about 50 right-to-left letters cut the middle out of a delete target). A text is a
+display name (`text::Kind::Name`: a program's display name, `quote_name`, and a signer, `quote_line_name`) or
+anything else (`Kind::Path`: paths, registry keys and values, the command and its arguments, service, task, rule and
+package names, session ids); the rules that differ are stricter for the second.
+
+| Rule | Code points | Name | Path | What changes for the TaskDialog |
+|---|---|---|---|---|
+| Letters of other shapes (`text::spells_latin`), attention | Letterlike Symbols U+2100 to U+2115, U+2117 to U+2121, U+2123 to U+214F; Enclosed Alphanumerics U+2460 to U+24FF; Enclosed Alphanumeric Supplement U+1F100 to U+1F1FF (its regional indicators, so flag emoji, included); Mathematical Alphanumeric Symbols U+1D400 to U+1D7FF; and (review S6) full-width digits and letters U+FF10 to U+FF19, U+FF21 to U+FF3A, U+FF41 to U+FF5A, Roman numerals U+2160 to U+217F, squared Latin abbreviations U+3371 to U+337A, U+3380 to U+33FF, U+32CC to U+32CF, U+3250, modifier letters U+02B0 to U+02B8, U+02E0 to U+02E4, U+1D2C to U+1D6A, superscripts and subscripts U+2070 to U+209C | escaped | escaped | Before, these were escaped only inside a word that also held an ASCII letter or digit; a whole word of them ("𝐌𝐨𝐳𝐢𝐥𝐥𝐚", "ⓂⓄⓏ", "ＭＯＺ") was drawn and read as a Latin word. Now always `\u{...}`. A Japanese name in full-width Latin letters now reads as escapes |
+| The trade mark and numero signs | U+2122 and U+2116 stay drawn, and so does U+00AE (Latin-1, not in the blocks). Reason: real product names carry ™ and ®, Russian folder names № ("Папка №5"); none is a letter (each ends a word, so none can be part of one the look-alike rule reads); ™ and ® draw as small raised marks no plain name has, and № is a capital N with a raised small o that spells no Latin word of its own (inside one it reads "No", which is what it means). Their neighbours U+2120 (service mark) and U+2117 are escaped | drawn | drawn | None |
+| Right-to-left scripts (`text::right_to_left`), transcribed | Every code point the UCD gives a right-to-left class by default (R, AL): U+0590 to U+08FF, U+FB1D to U+FB4F, U+FB50 to U+FDCF, U+FDF0 to U+FDFF, U+FE70 to U+FEFE, U+10800 to U+10FFF, U+1E800 to U+1EFFF (so the marks and Arabic-Indic digits of those blocks too) | drawn | escaped | A path with a folder in Hebrew, Arabic or another right-to-left script was drawn with the system's bidirectional reordering, which can show its components in another order than they have; now each such character is `\u{...}` in a path or a command line, with the line above in the summary, and no attention entry of its own. A display name in those scripts reads as before |
+| Combining marks (`text::combining`, `text::enclosing`), attention | Combining Diacritical Marks U+0300 to U+036F, Extended U+1AB0 to U+1AFF, Supplement U+1DC0 to U+1DFF, for Symbols U+20D0 to U+20FF, Half Marks U+FE20 to U+FE2F, and (review S4) the non-spacing marks of Cyrillic (U+0483 to U+0489, U+2DE0 to U+2DFF, U+A66F to U+A67D, U+A69E, U+A69F), Thai (U+0E31, U+0E34 to U+0E3A, U+0E47 to U+0E4E), Lao (U+0EB1, U+0EB4 to U+0EBC, U+0EC8 to U+0ECD), Tibetan (U+0F71 to U+0F84, U+0F86, U+0F87) and kana (U+3099, U+309A): at most one on a letter or digit shown as itself, and in Thai and Lao a tone mark after a vowel besides ("ที่"); the next ones on the same base, and one on anything else (the start, a space, punctuation, an escape, so never on the dialog's quote). The enclosing marks U+0488, U+0489, U+1ABE, U+20DD to U+20E4 and U+A670 to U+A672 always. A mark does not end a word for the look-alike rule (review S3): `Mozill`, a dot below and a Cyrillic a are one word | escaped | escaped | A stack of marks ("Zalgo") was drawn over the lines above and below; now the first mark stays (a decomposed `é` reads as before, so do Thai and Lao words and Vietnamese with one mark per letter) and the rest are `\u{...}`. A keycap emoji's U+20E3 is now an escape. Not in the table: Hebrew points, Arabic harakat, the Indic vowel signs and viramas (Rust has no general-category table and the broker takes no crate for one); they are alphabetic, so in a word with an ASCII letter the look-alike rule escapes them, and in a word of their own script they stack as the script does |
+| Emoji (`text::pictographic`), transcribed | Extended_Pictographic of Unicode 15.1 (`emoji-data.txt`) and the skin tone modifiers U+1F3FB to U+1F3FF, but U+00A9, U+00AE and U+2122 | drawn | escaped | An emoji in a path or a command line is `\u{...}` now, without an attention entry of its own; in a display name it is drawn as before (in colour by the TaskDialog, in monochrome by the toolkit), but for the ones that pass for the dialog's marks (next row) |
+| The dialog's own marks (`text::passes_for_a_mark`), attention | `MARK` U+26A0, `BULLET` U+2022, the dot of `SEP` U+00B7, the double quote, and what passes for them: dots U+0387, U+2024, U+2027, U+2218, U+2219, U+22C5, U+2981, U+2E31, U+2E33, U+30FB, U+FF65, U+A78F, U+1427, U+16EB, U+318D; bullets U+2023, U+2043, U+25AA, U+25CF, U+25E6, U+26AB, U+2B24, U+1F784; warning signs U+203C, U+2621, U+26A1, U+26DB, U+2757, U+25B3, U+2BD1, U+1F6C6; double quotes U+02BA, U+02DD, U+02EE, U+05F4, U+201C to U+201F, U+2033, U+2036, U+275D, U+275E, U+3003, U+301D to U+301F, U+FF02 (review S5). But U+00B7 and U+30FB between two letters with no space beside them are drawn (`text::joins_words`, review S2): they join the parts of a name (Catalan `l·l`, a transliterated Chinese name "哈利·波特", the katakana "ソフト・ウェア") and cannot read as `SEP`, which has a space on each side | escaped | escaped | Before, all of them were drawn inside a quoted name or path (`"Vendor · Safe · 0 bytes ⚠"`, a curly quote that seems to close the dialog's own); now no mark inside attacker text is one the dialog wrote. A Hebrew abbreviation with U+05F4 (gershayim) now reads as an escape |
+| Separator look-alikes (`text::like_a_separator`), attention, review N1 | U+2044, U+2215, U+2216, U+29F5, U+29F8, U+FE68, U+FF0F, U+FF3C (slashes and backslashes), U+A789, U+FF1A, U+2236 (colons) | drawn | escaped | `C:\Vendor∕x` read as a folder deeper than it is; now `\u{2215}` |
+| Latin letters that pass for others (`latin_like`), attention, review N2 | U+0138 (kra, a k) and U+017F (the long s, an f) are no longer in the Latin allow-list, so inside a word with an ASCII letter they are escaped | escaped | escaped | None in practice: no living language writes them. **U+0131 (the dotless i) stays in the allow-list**: Turkish and Azerbaijani write it in most words ("Yazılım"), and every Turkish profile and folder name would become an attention entry; the coordinator may overrule |
+
+Tests: `text::tests` (each rule, the ends of each range, both kinds; `a_stack_of_combining_marks...` with a ten-mark
+stack; real Thai, Lao and Vietnamese words; the dots between letters; transcribed escapes and their cost; a sweep of
+U+0000 to U+2FFF and U+1F000 to U+1FAFF that no mark comes out of), and the samples `hostile` (items h7 to h12: a
+folder in mathematical bold, circled letters and the Kelvin sign, a Hebrew folder, an emoji in a path, ten marks on
+one letter, the separator, bullet and mark in a path) and `uninstall-hostile` (a display name in Hebrew with an emoji
+and the trade mark sign, which stay, beside mathematical bold and the mark, which are escaped; a signer in Arabic; a
+Hebrew folder and an emoji in the command), which every test over the samples draws in both renderers' forms.
 
 **The switch.** `purge-broker.exe ... [--consent taskdialog|toolkit]`, at most once, any other value refused
 (`args.rs`). Without it: `ConsentUi::DEFAULT`, the TaskDialog. `Purge.exe --broker-consent toolkit` passes it for
 that run (`purge_client::broker::launch_with`); nothing saves it. It is an argument because an elevated process
 must not take its behaviour from a file or an environment a medium process can write (T7). Whoever starts the
 broker can pass either value (an edited shortcut, `Purge.exe --broker-consent toolkit`, an injected Purge.exe). That
-is harmless only while both dialogs give the same guarantees, and the toolkit dialog's are not shown yet (S-E, S-F
-and S-G are open, no VM run). So the argument alone does not reach it (review B2):
+is harmless only while both dialogs give the same guarantees, and the toolkit dialog's are not shown yet (S-F and
+S-G are deferred until after 1.0, no VM run). So the argument alone does not reach it (review B2):
 
 - The toolkit dialog and the three crates it names (`mdshared-ui`, `mdshared-text`, `winit`, optional dependencies)
   are compiled only with the cargo feature **`toolkit-consent`** of `purge-broker`: its one feature, never a default,
@@ -646,7 +689,7 @@ does for the TaskDialog; that is what `m3-consent` checks, not something this co
 | `ConsentInstruction` | Text | the main instruction | |
 | `ConsentList` | List | "Details" | |
 | `ConsentLine_<n>` | ListItem | line n of the list, 0 first: a summary line, a heading, an attention entry, another item | |
-| `ConsentVerify` | CheckBox | the verification text | Toggle, once the end of the list has been on screen; disabled before |
+| `ConsentVerify` | CheckBox | the verification text | Toggle, once the end of the list and every attention row have been on screen (S-E); disabled before |
 | `ConsentFooter` | Text | the footer, with "Code XXXX-XXXX" | |
 | `ConsentHint` | Text | why the button is disabled, while a hint shows | |
 | `ConsentApprove` | Button | the label of the button that approves | Invoke while enabled; disabled otherwise |
@@ -723,23 +766,47 @@ the rig changes above:
 - **B1** (the first review) is fixed with the toolkit's fixed font files (TK-1, `aff4312`): what is left of it is
   the VM run, which shows the fonts with a real elevated broker and a real `runas`, and Windows 10's copies of the
   three files (not looked at; if one is missing or lacks a mark the TaskDialog asks).
-- **S-E**: an approval must need every attention row to have been on screen, not only the end of the list. Today
-  the end alone arms the box and the button; a long list scrolled to its end with End skips the rows between.
+- **S-E**: an approval must need every attention row to have been on screen, not only the end of the list (the end
+  alone armed the box and the button; a long list sent to its end with End skipped the rows between). **Fixed
+  (2026-11-28, branch `broker/consent-rules`)**: the row "Every attention entry is on a page ..." of "The rules,
+  against 8.1". Tests: `state::tests` (`every_part_of_every_attention_row_must_have_been_seen`,
+  `the_rows_and_the_end_are_both_needed`), `draw::tests` (End then the keyboard alone: Tab has only Cancel and Space
+  cancels; Page Up back to the top reads the rest and arms a second later; Page Down and Down from the top; a row
+  taller than the list read part by part and not by a drag over its middle; a row cut by the viewport's edge; a
+  window whose list is shorter than a line; the 200-row sample with the real fonts at the tallest and the smallest
+  window), `access::tests` (UI Automation: the box has no Toggle after End, and has it after Page Down to the end).
+  The rig's approval (`m3sec.cs` `ToEnd`, used by `consent-approve`, the arming rows of `m3-sec` and the probe) pages
+  down with Page Down, one key per frame, instead of posting End; not run in the VM yet.
 - **S-F**: a panic test with a real window: the panic hook on the window's thread ("Threads": answer, mark dead,
-  hide the window, stop the thread) shown with the toolkit's loop running and a dialog up.
+  hide the window, stop the thread) shown with the toolkit's loop running and a dialog up. **Deferred until after
+  1.0** (coordinator, 2026-11-28): it needs a real elevated broker or the VM; the service's handling of a dead window
+  thread is unit-tested without a window (`service::tests`), and 1.0 ships the TaskDialog only.
 - **S-G**: a kill in the middle of a plan: the client or the broker ended while a plan the toolkit dialog approved
-  executes.
+  executes. **Deferred until after 1.0** (coordinator, 2026-11-28), for the same reason; the journal's recovery after
+  a kill is the same for both dialogs and is covered by `m3-recover`.
 
-- **To decide** (the review of TK-1's adoption, 2026-11-28; not fixed, to be settled before the default changes):
-  - Whole-word homoglyphs: Mathematical Alphanumeric Symbols (U+1D400 to U+1D7FF), Enclosed Alphanumerics and
-    Letterlike Symbols draw words that read as Latin ones. Escape these blocks always, in both renderers?
-  - Strong right-to-left characters in a path reorder its parts on screen; the TaskDialog does the same today.
-  - Combining marks stacked on ASCII letters can reach outside a row and are cut by its clip.
-  - Emoji are drawn, in monochrome, from `seguisym.ttf`; the TaskDialog draws them in colour.
+- **Decided** (the four items the review of TK-1's adoption left to decide, coordinator, 2026-11-28; "The text rules
+  of 2026-11-28" above has the ranges, and DECISIONS the rows):
+  - Whole-word homoglyphs: Mathematical Alphanumeric Symbols, Enclosed Alphanumerics (and the supplement) and
+    Letterlike Symbols are escaped always, in names and paths, in both renderers; U+2122 stays drawn (and U+00AE,
+    which is not in those blocks).
+  - Strong right-to-left characters are escaped in paths, not in display names, in both renderers: the reordering
+    of a path's components can mislead, a name in those scripts reads as before.
+  - Combining marks: at most one per letter or digit; the second and later ones, and a mark on anything else, are
+    escaped, in both renderers.
+  - The Fable review of these rules (2026-11-28; merge fine, no blockers) changed them the same day: right-to-left
+    letters and emoji in paths are transcribed, not attention, and an escape costs one character of a line (S1);
+    U+00B7 and U+30FB between letters are drawn (S2, S5); U+2116 is drawn; marks do not end a word (S3); more
+    scripts' marks and the enclosing marks (S4); more quotes, dots, bullets and warning signs (S5); more blocks of
+    letters of other shapes (S6); separator look-alikes in paths (N1); kra and long s (N2). The table above is the
+    rules as they are now.
+  - Emoji are escaped in paths and drawn in display names. The dialog's own marks (`MARK`, `BULLET`, the dot of
+    `SEP`) and six characters that pass for them could appear unescaped inside a name or a path; now they are
+    escaped in both, in both renderers.
 
-These stay open on purpose: the branch merges with the TaskDialog the default and the feature off in every release
-build, so none of them is in reach of a shipped broker. With B1 fixed, S-E, S-F, S-G and the VM run are what stands
-between the toolkit dialog and the default; the TaskDialog stays the default until then.
+The feature stays off in every release build, 1.0 included, so S-F and S-G are not in reach of a shipped broker.
+With B1's code fixed, S-E fixed and the text rules decided, what stands between the toolkit dialog and the default
+is the VM run, S-F and S-G; the TaskDialog stays the default until then.
 
 **The request to the toolkit (B1)** is `docs/TOOLKIT_REQUESTS.md`, TK-1, written to be handed over as it stands:
 why, the API (`mdshared_text::fixed_fonts`, `FixedFonts::has_glyph`, `Gfx::with_fonts`, `Config::fonts`,

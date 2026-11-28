@@ -10,11 +10,18 @@
 //! - The button that approves is pressed only when it is enabled, and it is enabled only when all of
 //!   these hold at the moment of the press, by the clock: the dialog has been on screen for
 //!   [`ARM_DELAY`]; the end of the list has been on screen for [`ARM_DELAY`] (the TaskDialog has the
-//!   button on its last page only, and starts the delay again when that page shows); and the
+//!   button on its last page only, and starts the delay again when that page shows); every
+//!   attention row has been on screen, the last of them for [`ARM_DELAY`] (review S-E: the
+//!   TaskDialog shows every attention entry on a page that must be passed through); and the
 //!   verification box, when there is one, is ticked.
-//! - The verification box is ticked only once the end of the list has been on screen: the
-//!   TaskDialog clears it when the last page shows, so that it cannot be ticked before anything was
-//!   read (review S6).
+//! - An attention row has been on screen when every part of it has been inside the list's viewport,
+//!   in one frame or over several ([`Prompt::saw_rows`]): a row that fits is seen when it was
+//!   wholly in view once; a row taller than the viewport, once its parts were in view one after
+//!   the other with no part skipped. End, a drag of the thumb or a wheel flung past rows reads
+//!   none of the rows it skipped; they must be scrolled back to.
+//! - The verification box is ticked only once the end of the list and every attention row have been
+//!   on screen: the TaskDialog clears it when the last page shows, so that it cannot be ticked
+//!   before anything was read (review S6, S-E).
 //! - A press before the dialog is on screen does nothing, whatever it is on, except that a cancel is
 //!   always taken.
 //! - A key the system repeats because it is held never presses a button.
@@ -28,7 +35,7 @@ use std::time::{Duration, Instant};
 use mdshared_ui::keys::{KeyName, Mods};
 use purge_win::taskdialog::Outcome;
 
-use super::super::sheet::Sheet;
+use super::super::sheet::{Block, Sheet};
 
 /// How long the button that approves stays disabled after the dialog is first on screen, and after
 /// the end of its list is: the TaskDialog's delay (review M3-R1 S6), so that a click aimed at
@@ -74,6 +81,50 @@ pub enum Did {
     Answered(Outcome),
 }
 
+/// How much of an attention row's edge may stay outside the viewport, or between two parts seen,
+/// and the row still count as seen, logical px: the rounding of a layout.
+pub const SEEN_SLACK: f32 = 1.0;
+
+/// The parts of one attention row that have been on screen, as fractions of its height (so that a
+/// row measured again keeps what was seen of it in proportion), kept merged and in order.
+#[derive(Debug, Clone, Default)]
+struct Coverage {
+    spans: Vec<(f32, f32)>,
+}
+
+impl Coverage {
+    /// Adds the part `lo..hi` of a row `h` tall (px from its top). Parts that touch or overlap are
+    /// one; a gap of more than [`SEEN_SLACK`] is a part not seen. Returns whether the whole row has
+    /// been seen. A part that is not a number, or of a row with no height, adds nothing.
+    fn add(&mut self, lo: f32, hi: f32, h: f32) -> bool {
+        if !(lo.is_finite() && hi.is_finite() && h.is_finite()) || h <= 0.0 {
+            return false;
+        }
+        let slack = SEEN_SLACK / h;
+        let (lo, hi) = ((lo / h).clamp(0.0, 1.0), (hi / h).clamp(0.0, 1.0));
+        if hi > lo {
+            self.spans.push((lo, hi));
+            self.spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged: Vec<(f32, f32)> = Vec::with_capacity(self.spans.len());
+            for &(a, b) in &self.spans {
+                match merged.last_mut() {
+                    Some(last) if a <= last.1 + slack => last.1 = last.1.max(b),
+                    _ => merged.push((a, b)),
+                }
+            }
+            self.spans = merged;
+        }
+        matches!(self.spans.as_slice(), [(a, b)] if *a <= slack && *b >= 1.0 - slack)
+    }
+}
+
+/// One attention row of the list: its line in the sheet and what of it has been on screen.
+#[derive(Debug, Clone)]
+struct Unread {
+    line: usize,
+    seen: Coverage,
+}
+
 /// One dialog, from its first frame to its answer.
 #[derive(Debug, Clone)]
 pub struct Prompt {
@@ -82,6 +133,11 @@ pub struct Prompt {
     ticked: bool,
     /// When the end of the list was first on screen.
     seen_end: Option<Instant>,
+    /// The attention rows not wholly seen yet (review S-E).
+    unread: Vec<Unread>,
+    /// When the last attention row was first wholly seen; for a list without one, when the dialog
+    /// was first on screen.
+    read: Option<Instant>,
     focus: Ctl,
     ring: bool,
     /// The control a held press of the pointer began on, when a click may come of it.
@@ -92,11 +148,23 @@ pub struct Prompt {
 impl Prompt {
     /// A dialog for `sheet` that is not on screen yet: Cancel has the keyboard and shows it.
     pub fn new(sheet: Arc<Sheet>) -> Prompt {
+        let unread = sheet
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b, Block::Attention(_)))
+            .map(|(line, _)| Unread {
+                line,
+                seen: Coverage::default(),
+            })
+            .collect();
         Prompt {
             sheet,
             opened: None,
             ticked: false,
             seen_end: None,
+            unread,
+            read: None,
             focus: Ctl::Cancel,
             ring: true,
             held: None,
@@ -116,6 +184,9 @@ impl Prompt {
             return false;
         }
         self.opened = Some(now);
+        if self.unread.is_empty() {
+            self.read = Some(now);
+        }
         true
     }
 
@@ -144,17 +215,65 @@ impl Prompt {
         self.seen_end.is_some()
     }
 
+    /// Parts of lines of the list were on screen at `now`: each `(line, lo, hi, h)` says that the
+    /// part `lo..hi` (px from its top) of line `line`, which is `h` tall, was inside the viewport.
+    /// Counts only once the dialog itself is on screen, and only for attention rows (review S-E).
+    /// The call after which every attention row has been wholly seen starts their delay; it returns
+    /// true, every other call false.
+    pub fn saw_rows(&mut self, parts: &[(usize, f32, f32, f32)], now: Instant) -> bool {
+        let Some(opened) = self.opened else {
+            return false;
+        };
+        if self.read.is_some() {
+            return false;
+        }
+        for &(line, lo, hi, h) in parts {
+            if let Some(at) = self.unread.iter().position(|u| u.line == line)
+                && self.unread[at].seen.add(lo, hi, h)
+            {
+                self.unread.remove(at);
+            }
+        }
+        if !self.unread.is_empty() {
+            return false;
+        }
+        // Never before the dialog: a clock read earlier than the one that opened it changes nothing.
+        self.read = Some(now.max(opened));
+        true
+    }
+
+    /// The rows were measured again (another scale): what was seen of a row not yet wholly seen is
+    /// forgotten, since its parts are not where they were. Rows already seen stay seen.
+    pub fn measured_again(&mut self) {
+        for u in &mut self.unread {
+            u.seen = Coverage::default();
+        }
+    }
+
+    /// Whether every attention row has been on screen (review S-E); for a list without one,
+    /// whether the dialog has been.
+    pub fn read_all(&self) -> bool {
+        self.read.is_some()
+    }
+
+    /// The lines of the list that are attention rows not yet wholly seen, in order.
+    pub fn unread_lines(&self) -> Vec<usize> {
+        self.unread.iter().map(|u| u.line).collect()
+    }
+
     /// Whether the box is ticked.
     pub fn ticked(&self) -> bool {
         self.ticked
     }
 
-    /// Whether the box can be ticked: there is one, and the end of the list has been on screen.
+    /// Whether the box can be ticked: there is one, and the end of the list and every attention row
+    /// have been on screen.
     pub fn verify_enabled(&self) -> bool {
         self.answer.is_none()
             && self.sheet.verification.is_some()
             && self.opened.is_some()
             && self.seen_end.is_some()
+            && self.read.is_some()
     }
 
     /// Whether [`ARM_DELAY`] has passed at `now` since the dialog was first on screen.
@@ -169,10 +288,22 @@ impl Prompt {
             .is_some_and(|at| now.saturating_duration_since(at) >= ARM_DELAY)
     }
 
-    /// When a delay that still runs at `now` is over: the dialog's, or the end's once it was on
-    /// screen. `None` when none runs. For the window, which draws again then.
+    /// Whether [`ARM_DELAY`] has passed at `now` since the last attention row was first wholly on
+    /// screen (review S-E); for a list without one, since the dialog was.
+    pub fn read_armed(&self, now: Instant) -> bool {
+        self.read
+            .is_some_and(|at| now.saturating_duration_since(at) >= ARM_DELAY)
+    }
+
+    /// When a delay that still runs at `now` is over: the latest of the dialog's, the end's and the
+    /// attention rows' that have started. `None` when none runs. For the window, which draws again
+    /// then.
     pub fn arms_at(&self, now: Instant) -> Option<Instant> {
-        let at = self.seen_end.or(self.opened)? + ARM_DELAY;
+        let at = [self.opened, self.seen_end, self.read]
+            .into_iter()
+            .flatten()
+            .max()?
+            + ARM_DELAY;
         (at > now).then_some(at)
     }
 
@@ -181,6 +312,7 @@ impl Prompt {
         self.answer.is_none()
             && self.armed(now)
             && self.end_armed(now)
+            && self.read_armed(now)
             && (self.sheet.verification.is_none() || self.ticked)
     }
 
@@ -734,5 +866,100 @@ mod tests {
             Did::Scroll(Scroll::Lines(1))
         );
         assert_eq!(key(&mut p, KeyName::End, now), Did::Scroll(Scroll::End));
+    }
+
+    /// A sheet with attention rows at lines 1, 2 and 4.
+    fn attention_sheet() -> Arc<Sheet> {
+        let mut sh = (*sheet(true)).clone();
+        sh.blocks = vec![
+            Block::AttentionHeading("heading".into()),
+            Block::Attention("one".into()),
+            Block::Attention("two".into()),
+            Block::OthersHeading("others".into()),
+            Block::Attention("three".into()),
+        ];
+        Arc::new(sh)
+    }
+
+    /// Review S-E: every attention row, and every part of it, must have been on screen; the end
+    /// of the list is not enough, and the rows' delay is a second after the last of them.
+    #[test]
+    fn every_part_of_every_attention_row_must_have_been_seen() {
+        let t0 = Instant::now();
+        let mut p = Prompt::new(attention_sheet());
+        assert_eq!(p.unread_lines(), vec![1, 2, 4]);
+        // Before the dialog is on screen nothing counts.
+        assert!(!p.saw_rows(&[(1, 0.0, 30.0, 30.0)], t0));
+        p.opened(t0);
+        assert_eq!(p.unread_lines(), vec![1, 2, 4]);
+        p.saw_end(t0);
+        let now = t0 + ARM_DELAY * 5;
+        assert!(!p.verify_enabled() && !p.approve_enabled(now));
+        // Lines that are not attention rows, and parts of a row, read nothing whole.
+        assert!(!p.saw_rows(&[(0, 0.0, 30.0, 30.0), (3, 0.0, 30.0, 30.0)], now));
+        assert!(!p.saw_rows(&[(1, 0.0, 20.0, 30.0)], now));
+        assert_eq!(p.unread_lines(), vec![1, 2, 4]);
+        // Its other part: the row is read, in two frames.
+        assert!(!p.saw_rows(&[(1, 20.0, 30.0, 30.0)], now));
+        assert_eq!(p.unread_lines(), vec![2, 4]);
+        // A gap of more than the slack is a part not seen, whatever the order the parts come in.
+        assert!(!p.saw_rows(&[(2, 12.0, 30.0, 30.0), (2, 0.0, 10.0, 30.0)], now));
+        assert_eq!(p.unread_lines(), vec![2, 4]);
+        assert!(!p.saw_rows(&[(2, 9.5, 12.5, 30.0)], now));
+        assert_eq!(p.unread_lines(), vec![4]);
+        // A part that is not a number reads nothing.
+        assert!(!p.saw_rows(&[(4, f32::NAN, 30.0, 30.0), (4, 0.0, 30.0, 0.0)], now));
+        // Measured again: what was seen of a row not wholly seen is forgotten.
+        assert!(!p.saw_rows(&[(4, 0.0, 15.0, 30.0)], now));
+        p.measured_again();
+        assert!(!p.saw_rows(&[(4, 15.0, 30.0, 30.0)], now));
+        assert_eq!(p.unread_lines(), vec![4]);
+        assert!(!p.read_all() && !p.verify_enabled());
+        assert_eq!(p.press(Ctl::Verify, now), Did::Nothing);
+        // The last row, with a pixel of slack at its edge: read, once, at `now`.
+        assert!(p.saw_rows(&[(4, 0.5, 29.5, 30.0)], now));
+        assert!(!p.saw_rows(&[(4, 0.0, 30.0, 30.0)], now), "told once");
+        assert!(p.read_all() && p.verify_enabled());
+        assert_eq!(p.press(Ctl::Verify, now), Did::Changed);
+        // The button waits out a second from the last row, though the dialog and the end are long
+        // past theirs.
+        assert!(p.armed(now) && p.end_armed(now) && !p.read_armed(now));
+        assert_eq!(p.arms_at(now), Some(now + ARM_DELAY));
+        assert_eq!(p.press(Ctl::Approve, now), Did::Nothing);
+        assert_eq!(
+            p.press(Ctl::Approve, now + ARM_DELAY),
+            Did::Answered(Outcome::Approved)
+        );
+    }
+
+    /// The rows read before the end was on screen: the end's delay still counts, and the box
+    /// waits for the end too.
+    #[test]
+    fn the_rows_and_the_end_are_both_needed() {
+        let t0 = Instant::now();
+        let mut p = Prompt::new(attention_sheet());
+        p.opened(t0);
+        let whole = [
+            (1, 0.0, 30.0, 30.0),
+            (2, 0.0, 30.0, 30.0),
+            (4, 0.0, 30.0, 30.0),
+        ];
+        assert!(p.saw_rows(&whole, t0));
+        assert!(p.read_all() && !p.seen_end() && !p.verify_enabled());
+        let now = t0 + ARM_DELAY * 3;
+        assert!(p.read_armed(now) && !p.approve_enabled(now));
+        p.saw_end(now);
+        p.press(Ctl::Verify, now);
+        assert!(!p.approve_enabled(now));
+        assert!(p.approve_enabled(now + ARM_DELAY));
+        // A clock read before the dialog opened counts from the opening, as for the end.
+        let mut p = Prompt::new(attention_sheet());
+        let opened = t0 + ARM_DELAY;
+        p.opened(opened);
+        p.saw_end(opened);
+        assert!(p.saw_rows(&whole, t0));
+        p.press(Ctl::Verify, opened);
+        assert!(!p.approve_enabled(opened + ARM_DELAY - Duration::from_millis(1)));
+        assert!(p.approve_enabled(opened + ARM_DELAY));
     }
 }

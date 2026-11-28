@@ -15,6 +15,12 @@
 //!   the Latin-1 letters, Latin Extended-A and Latin Extended Additional is written that way, so
 //!   `Mozill\u{430}` and `Goog\u{217c}e` cannot pass for `Mozilla` and `Google`; a whole word of one
 //!   other script is shown as it is;
+//! - Mathematical Alphanumeric Symbols, Enclosed Alphanumerics (and their supplement) and Letterlike
+//!   Symbols but U+2122 are written that way wherever they are ([`spells_latin`]); so are the
+//!   dialog's own marks and the characters that pass for them ([`passes_for_a_mark`]), and every
+//!   combining mark after the first on one letter or digit, or on nothing ([`combining`]);
+//! - in a path (not in a display name: [`Kind`]), the characters of the right-to-left scripts
+//!   ([`right_to_left`]) and emoji ([`pictographic`]) are written that way too;
 //! - a path whose last component is wholly in a script that borrows Latin shapes while the components
 //!   before it are ASCII (a folder under `C:\Vendor` named in Cyrillic letters that read "Apple") is
 //!   shown as it is but flagged: the view adds an attention reason;
@@ -47,8 +53,15 @@ const TAIL: usize = NAME_CUT - HEAD;
 /// What [`shown`] had to do to a text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Flags {
-    /// At least one character is written as `\u{...}`.
+    /// At least one character is written as `\u{...}` because it is hidden, passes for another
+    /// one or for one of the dialog's marks, or is stacked: the view makes the item an attention
+    /// entry.
     pub escaped: bool,
+    /// At least one character of a path is written as `\u{...}` only because it is of a
+    /// right-to-left script or an emoji ([`right_to_left`], [`pictographic`]). That alone is no
+    /// attention entry (the Fable review of the rules, S1): a Hebrew user's every profile path
+    /// would be one. The view adds a line that says what such escapes are.
+    pub transcribed: bool,
     /// Something was left out (`[N characters not shown]`).
     pub shortened: bool,
     /// A path's last component is wholly in a script that borrows Latin shapes, while the components
@@ -61,11 +74,14 @@ impl Flags {
     /// Adds what `other` did.
     pub fn merge(&mut self, other: Flags) {
         self.escaped |= other.escaped;
+        self.transcribed |= other.transcribed;
         self.shortened |= other.shortened;
         self.look_alike |= other.look_alike;
     }
 
-    /// Whether the text is shown exactly as it is.
+    /// Whether nothing was done to the text that needs the reader's attention: no escape of
+    /// [`Flags::escaped`] and nothing left out. Escapes of [`Flags::transcribed`] alone may be in
+    /// it.
     pub fn is_plain(&self) -> bool {
         !self.escaped && !self.shortened
     }
@@ -123,6 +139,330 @@ pub(crate) fn hidden(c: char) -> bool {
         )
 }
 
+/// Characters that draw a letter or a digit, or a word of them, in a shape of its own, and so spell
+/// a Latin word that is not one: Letterlike Symbols (U+2100 to U+214F: the Kelvin sign is a K,
+/// U+2139 an i, U+212E an e), Enclosed Alphanumerics (U+2460 to U+24FF, circled and parenthesised
+/// letters and digits), the Enclosed Alphanumeric Supplement (U+1F100 to U+1F1FF, the regional
+/// indicators of flag emoji included) and the Mathematical Alphanumeric Symbols (U+1D400 to
+/// U+1D7FF, whole alphabets in bold, italic, script, fraktur, double-struck and monospace). Written
+/// as `\u{hex}` wherever they are, in a name or a path, in both renderers (coordinator, 2026-11-28).
+///
+/// The Fable review of these rules (S6) added the other blocks of letters and digits in shapes of
+/// their own: the full-width digits and letters (U+FF10 to U+FF19, U+FF21 to U+FF3A, U+FF41 to
+/// U+FF5A), the Roman numerals (U+2160 to U+217F), the squared Latin abbreviations of CJK
+/// Compatibility (U+3371 to U+337A, U+3380 to U+33FF) and of Enclosed CJK (U+32CC to U+32CF,
+/// U+3250), the modifier letters (U+02B0 to U+02B8, U+02E0 to U+02E4, U+1D2C to U+1D6A) and the
+/// superscripts and subscripts (U+2070 to U+209C).
+///
+/// But U+2122, the trade mark sign: product names carry it, it is not a letter (it ends a word, so
+/// it is never part of one the look-alike rule reads), and it is drawn as two small raised letters
+/// no plain name has, so it cannot make one name read as another. And U+2116, the numero sign,
+/// which Russian folder names use ("\u{2116} 5"): it is a symbol, not a letter, so it ends a word
+/// too, and its shape (a capital N with a raised small o) spells no Latin word of its own; inside
+/// one it reads as "No", which is what it means. The registered sign U+00AE is Latin-1, not in
+/// these blocks, and stays drawn too.
+pub(crate) fn spells_latin(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2B0..=0x2B8
+            | 0x2E0..=0x2E4
+            | 0x1D2C..=0x1D6A
+            | 0x2070..=0x209C
+            | 0x2100..=0x2115
+            | 0x2117..=0x2121
+            | 0x2123..=0x214F
+            | 0x2160..=0x217F
+            | 0x2460..=0x24FF
+            | 0x3250
+            | 0x32CC..=0x32CF
+            | 0x3371..=0x337A
+            | 0x3380..=0x33FF
+            | 0xFF10..=0xFF19
+            | 0xFF21..=0xFF3A
+            | 0xFF41..=0xFF5A
+            | 0x1D400..=0x1D7FF
+            | 0x1F100..=0x1F1FF
+    )
+}
+
+/// The dialog's own marks ([`MARK`], [`BULLET`], the middle dot of [`SEP`], the double quote of
+/// [`quote`]) and the characters that pass for them. Written as `\u{hex}` in every name and path,
+/// in both renderers, so a mark inside a quoted text is never one the dialog wrote (coordinator,
+/// 2026-11-28; the Fable review of the rules, S5, added the quotes, bullets, dots and warning signs
+/// after U+2E31):
+///
+/// - dots: U+00B7, U+0387 (the Greek ano teleia, which normalises to U+00B7), U+2024, U+2027,
+///   U+2218, U+2219, U+22C5, U+2981, U+2E31, U+2E33, U+30FB, U+FF65, U+A78F, U+1427, U+16EB,
+///   U+318D;
+/// - bullets: U+2022, U+2023, U+2043, U+25AA, U+25CF, U+25E6, U+26AB, U+2B24, U+1F784;
+/// - warning signs: U+26A0, U+203C, U+2621, U+26A1, U+26DB, U+2757, U+25B3, U+2BD1, U+1F6C6;
+/// - double quotes: U+02BA, U+02DD, U+02EE, U+05F4, U+201C to U+201F, U+2033, U+2036, U+275D,
+///   U+275E, U+3003, U+301D to U+301F, U+FF02.
+///
+/// But [`joins_words`]: U+00B7 and U+30FB between two letters are drawn.
+pub(crate) fn passes_for_a_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xB7 | 0x387
+            | 0x2BA
+            | 0x2DD
+            | 0x2EE
+            | 0x5F4
+            | 0x1427
+            | 0x16EB
+            | 0x201C..=0x201F
+            | 0x2022..=0x2024
+            | 0x2027
+            | 0x2033
+            | 0x2036
+            | 0x203C
+            | 0x2043
+            | 0x2218
+            | 0x2219
+            | 0x22C5
+            | 0x25AA
+            | 0x25B3
+            | 0x25CF
+            | 0x25E6
+            | 0x2621
+            | 0x26A0
+            | 0x26A1
+            | 0x26AB
+            | 0x26DB
+            | 0x2757
+            | 0x275D
+            | 0x275E
+            | 0x2981
+            | 0x2B24
+            | 0x2BD1
+            | 0x2E31
+            | 0x2E33
+            | 0x3003
+            | 0x301D..=0x301F
+            | 0x30FB
+            | 0x318D
+            | 0xA78F
+            | 0xFF02
+            | 0xFF65
+            | 0x1F6C6
+            | 0x1F784
+    )
+}
+
+/// The two dots of [`passes_for_a_mark`] that join the words of a name: U+00B7 (Catalan `l\u{b7}l`,
+/// and the transliterated Chinese name, "\u{54c8}\u{5229}\u{b7}\u{6ce2}\u{7279}") and U+30FB, the
+/// katakana middle dot (Japanese writes the parts of a foreign name with it). Drawn when it sits
+/// between two letters with no space beside it, so it cannot read as [`SEP`], which has a space on
+/// each side; written as `\u{hex}` anywhere else (the Fable review of the rules, S2 and S5).
+fn joins_words(c: char) -> bool {
+    matches!(c as u32, 0xB7 | 0x30FB)
+}
+
+/// Characters that pass for a path's separators: U+2044 and U+2215 (slashes), U+2216, U+29F5,
+/// U+29F8, U+FE68, U+FF0F and U+FF3C (slashes and backslashes), U+A789, U+FF1A and U+2236 (colons).
+/// Written as `\u{hex}` in paths (the Fable review of the rules, N1), so `C:\Vendor\u{2215}x` cannot
+/// read as one folder deeper than it is.
+fn like_a_separator(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2044
+            | 0x2215
+            | 0x2216
+            | 0x2236
+            | 0x29F5
+            | 0x29F8
+            | 0xA789
+            | 0xFE68
+            | 0xFF0F
+            | 0xFF1A
+            | 0xFF3C
+    )
+}
+
+/// The characters of the right-to-left scripts: the code points the Unicode Character Database gives
+/// a right-to-left bidirectional class by default (`DerivedBidiClass.txt`, R and AL), which is every
+/// block of those scripts: U+0590 to U+08FF (Hebrew, Arabic, Syriac, Thaana, NKo, Samaritan,
+/// Mandaic and the Arabic supplements; their marks and the Arabic-Indic digits too), U+FB1D to
+/// U+FB4F (Hebrew presentation forms), U+FB50 to U+FDCF and U+FDF0 to U+FDFF (Arabic presentation
+/// forms A), U+FE70 to U+FEFE (Arabic presentation forms B), U+10800 to U+10FFF and U+1E800 to
+/// U+1EFFF (the historic and the newer ones of the supplementary plane). In a path one of them
+/// makes the system's bidirectional layout draw the components around it in another order than
+/// they have, so `C:\Users\<Hebrew>\x` can read as a different folder. Written as `\u{hex}` in
+/// paths, never in display names: a name in Hebrew or Arabic reads as before (coordinator,
+/// 2026-11-28).
+pub(crate) fn right_to_left(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x590..=0x8FF
+            | 0xFB1D..=0xFB4F
+            | 0xFB50..=0xFDCF
+            | 0xFDF0..=0xFDFF
+            | 0xFE70..=0xFEFE
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
+}
+
+/// Emoji: the Extended_Pictographic property of Unicode 15.1 (`emoji-data.txt`) and the skin tone
+/// modifiers U+1F3FB to U+1F3FF, but for U+00A9, U+00AE and U+2122, which draw as text and are in
+/// real product folders' names. Written as `\u{hex}` in paths and kept in display names
+/// (coordinator, 2026-11-28): a picture in a path is not something a reader compares letter by
+/// letter, and the toolkit dialog draws it in monochrome where the TaskDialog draws it in colour.
+pub(crate) fn pictographic(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x203C
+            | 0x2049
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x2388
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x2605
+            | 0x2607..=0x2612
+            | 0x2614..=0x2685
+            | 0x2690..=0x2705
+            | 0x2708..=0x2712
+            | 0x2714
+            | 0x2716
+            | 0x271D
+            | 0x2721
+            | 0x2728
+            | 0x2733..=0x2734
+            | 0x2744
+            | 0x2747
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2763..=0x2767
+            | 0x2795..=0x2797
+            | 0x27A1
+            | 0x27B0
+            | 0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1F0FF
+            | 0x1F10D..=0x1F10F
+            | 0x1F12F
+            | 0x1F16C..=0x1F171
+            | 0x1F17E..=0x1F17F
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1AD..=0x1F1E5
+            | 0x1F201..=0x1F20F
+            | 0x1F21A
+            | 0x1F22F
+            | 0x1F232..=0x1F23A
+            | 0x1F23C..=0x1F23F
+            | 0x1F249..=0x1F3FA
+            | 0x1F3FB..=0x1F3FF
+            | 0x1F400..=0x1F53D
+            | 0x1F546..=0x1F64F
+            | 0x1F680..=0x1F6FF
+            | 0x1F774..=0x1F77F
+            | 0x1F7D5..=0x1F7FF
+            | 0x1F80C..=0x1F80F
+            | 0x1F848..=0x1F84F
+            | 0x1F85A..=0x1F85F
+            | 0x1F888..=0x1F88F
+            | 0x1F8AE..=0x1F8FF
+            | 0x1F90C..=0x1F93A
+            | 0x1F93C..=0x1F945
+            | 0x1F947..=0x1FAFF
+            | 0x1FC00..=0x1FFFD
+    )
+}
+
+/// The combining marks any letter takes: Combining Diacritical Marks (U+0300 to U+036F), their
+/// Extended (U+1AB0 to U+1AFF) and Supplement (U+1DC0 to U+1DFF) blocks, the marks for symbols
+/// (U+20D0 to U+20FF) and the half marks (U+FE20 to U+FE2F). One on a letter or a digit shown as
+/// itself is drawn (`e` and U+0301 is how many file systems hold an e with an acute); every further one on the
+/// same character, and one on nothing (the start of a text, a space, a separator, an escape), is
+/// written as `\u{hex}`, in both renderers: a stack of marks reaches out of its row, over the lines
+/// above and below, and is cut by the row's clip (coordinator, 2026-11-28). The marks of a script's
+/// own block are not these: in a word with an ASCII letter they are escaped by the look-alike rule
+/// when they are alphabetic.
+///
+/// The Fable review of the rules (S4) added the non-spacing marks of the scripts that stack them on
+/// a letter: Cyrillic (U+0483 to U+0489, U+2DE0 to U+2DFF, U+A66F to U+A67D, U+A69E, U+A69F),
+/// Thai (U+0E31, U+0E34 to U+0E3A, U+0E47 to U+0E4E), Lao (U+0EB1, U+0EB4 to U+0EBC, U+0EC8 to
+/// U+0ECD), Tibetan (U+0F71 to U+0F84, U+0F86, U+0F87) and the kana voicing marks (U+3099,
+/// U+309A). Thai and Lao write a vowel above or below a consonant and a tone mark over it, so there
+/// a second mark is drawn when it is a tone mark after a vowel ([`second_mark_drawn`]). Other
+/// scripts' marks (Hebrew points, Arabic harakat, the Indic vowel signs and viramas) are not in the
+/// table: Rust has no general-category table and the broker takes no crate for one, and those
+/// marks are alphabetic, so in a word with an ASCII letter the look-alike rule escapes them.
+pub(crate) fn combining(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x300..=0x36F
+            | 0x483..=0x489
+            | 0xE31
+            | 0xE34..=0xE3A
+            | 0xE47..=0xE4E
+            | 0xEB1
+            | 0xEB4..=0xEBC
+            | 0xEC8..=0xECD
+            | 0xF71..=0xF84
+            | 0xF86..=0xF87
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0x2DE0..=0x2DFF
+            | 0x3099..=0x309A
+            | 0xA66F..=0xA67D
+            | 0xA69E..=0xA69F
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// The enclosing marks, which draw a frame, a circle or a keycap around what they follow, often
+/// wider than the row: U+0488, U+0489, U+1ABE, U+20DD to U+20E4 and U+A670 to U+A672. Written as
+/// `\u{hex}` always, even the first on a letter (the Fable review of the rules, S4).
+fn enclosing(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x488..=0x489 | 0x1ABE | 0x20DD..=0x20E4 | 0xA670..=0xA672
+    )
+}
+
+/// Whether `c` is drawn as the second mark on one letter after `first`: a Thai tone mark or sign
+/// (U+0E48 to U+0E4E) after a Thai vowel above or below (U+0E31, U+0E34 to U+0E3A, U+0E47), and
+/// the same in Lao (U+0EC8 to U+0ECD after U+0EB1, U+0EB4 to U+0EBC). "\u{e17}\u{e35}\u{e48}"
+/// is a common Thai word.
+fn second_mark_drawn(first: char, c: char) -> bool {
+    let (f, c) = (first as u32, c as u32);
+    (matches!(f, 0xE31 | 0xE34..=0xE3A | 0xE47) && (0xE48..=0xE4E).contains(&c))
+        || (matches!(f, 0xEB1 | 0xEB4..=0xEBC) && (0xEC8..=0xECD).contains(&c))
+}
+
+/// What a text is, for the rules that hold in a path and not in a display name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A display name: a program's name, a signer's. Right-to-left scripts and emoji are drawn.
+    Name,
+    /// A path, a registry key, a command line, an identifier: everything that is not a display
+    /// name. Right-to-left characters and emoji are written as `\u{hex}`.
+    Path,
+}
+
 /// Letters of blocks whose shapes can pass for Latin ones (review S6 added the small Roman numerals,
 /// the dental click, Lisu, Cherokee small letters and the phonetic small capitals).
 fn borrows_latin_shapes(c: char) -> bool {
@@ -149,14 +489,20 @@ fn borrows_latin_shapes(c: char) -> bool {
 
 /// Whether a character may be shown as itself in a word that also holds an ASCII letter or digit:
 /// Basic Latin (letters and digits), the Latin-1 letters, Latin Extended-A and Latin Extended
-/// Additional (review S6).
+/// Additional (review S6). But U+0138 (kra, which passes for a k) and U+017F (the long s, which
+/// passes for an f): no living language writes them (the Fable review of the rules, N2). U+0131,
+/// the dotless i, stays: Turkish and Azerbaijani write it in most words.
 fn latin_like(c: char) -> bool {
     c.is_ascii_alphanumeric()
-        || (c.is_alphabetic() && matches!(c as u32, 0xC0..=0xFF | 0x100..=0x17F | 0x1E00..=0x1EFF))
+        || (c.is_alphabetic()
+            && matches!(c as u32, 0xC0..=0xFF | 0x100..=0x17F | 0x1E00..=0x1EFF)
+            && !matches!(c as u32, 0x138 | 0x17F))
 }
 
 /// For each character, whether it sits in a word that holds an ASCII letter or digit and is an
-/// alphanumeric character outside the Latin allow-list of [`latin_like`] (review S6).
+/// alphanumeric character outside the Latin allow-list of [`latin_like`] (review S6). A word is a
+/// run of letters, digits and combining marks: a mark does not end it, so `Mozill`, a dot below and
+/// a Cyrillic a are one word (the Fable review of the rules, S3).
 fn look_alike_in_word(chars: &[char]) -> Vec<bool> {
     let mut out = vec![false; chars.len()];
     let mut start = 0;
@@ -166,7 +512,7 @@ fn look_alike_in_word(chars: &[char]) -> Vec<bool> {
             continue;
         }
         let mut end = start;
-        while end < chars.len() && chars[end].is_alphanumeric() {
+        while end < chars.len() && (chars[end].is_alphanumeric() || combining(chars[end])) {
             end += 1;
         }
         let word = &chars[start..end];
@@ -217,22 +563,55 @@ pub fn left_out(n: usize) -> String {
 
 /// One path component (or a whole name) as pieces of one shown character each; at most
 /// [`NAME_CUT`] of them plus the marker.
-fn component(comp: &str, flags: &mut Flags, cut: bool) -> Vec<String> {
+fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String> {
     let chars: Vec<char> = comp.chars().collect();
     let look_alike = look_alike_in_word(&chars);
     let first_visible = chars.iter().position(|c| *c != ' ');
     let last_visible = chars.iter().rposition(|c| *c != ' ');
     let mut out: Vec<String> = Vec::with_capacity(chars.len().min(NAME_CUT + 1));
+    // Whether the last character that is not a combining mark is a letter or a digit shown as
+    // itself, how many marks followed it, and the first of them.
+    let mut base = false;
+    let mut marks = 0usize;
+    let mut first_mark = ' ';
+    let between_letters = |i: usize| {
+        i > 0 && chars[i - 1].is_alphabetic() && chars.get(i + 1).is_some_and(|n| n.is_alphabetic())
+    };
     for (i, &c) in chars.iter().enumerate() {
-        let escape_it = if c == ' ' {
+        // Escapes that make the item an attention entry, and those that only write a path's
+        // right-to-left letters and emoji out (S1).
+        let mut strict = if c == ' ' {
             first_visible.is_none_or(|f| i < f)
                 || last_visible.is_none_or(|l| i > l)
                 || chars[i - 1] == ' '
         } else {
-            hidden(c) || look_alike[i] || starts_literal_escape(&chars[i..])
+            hidden(c)
+                || spells_latin(c)
+                || (passes_for_a_mark(c) && !(joins_words(c) && between_letters(i)))
+                || enclosing(c)
+                || (kind == Kind::Path && like_a_separator(c))
+                || look_alike[i]
+                || starts_literal_escape(&chars[i..])
         };
-        if escape_it {
+        let soft = kind == Kind::Path && (right_to_left(c) || pictographic(c));
+        if combining(c) {
+            // At most one mark on one letter or digit (a Thai or Lao tone mark after a vowel
+            // besides), and none on anything else.
+            let drawn = base && (marks == 0 || (marks == 1 && second_mark_drawn(first_mark, c)));
+            strict |= !drawn;
+            if marks == 0 {
+                first_mark = c;
+            }
+            marks += 1;
+        } else {
+            base = !strict && !soft && c.is_alphanumeric();
+            marks = 0;
+        }
+        if strict {
             flags.escaped = true;
+            out.push(escape(c));
+        } else if soft {
+            flags.transcribed = true;
             out.push(escape(c));
         } else {
             out.push(c.to_string());
@@ -249,8 +628,15 @@ fn component(comp: &str, flags: &mut Flags, cut: bool) -> Vec<String> {
     out
 }
 
+/// What a piece costs of [`LINE_COST`]: one for an escape, as [`NAME_CUT`] counts it (the Fable
+/// review of the rules, S1: a path of 50 Hebrew letters is not 400 characters long), its
+/// characters for anything else.
 fn cost(piece: &str) -> usize {
-    piece.chars().count()
+    if piece.starts_with("\\u{") {
+        1
+    } else {
+        piece.chars().count()
+    }
 }
 
 /// Keeps both ends of a text whose pieces are together longer than [`LINE_COST`] characters.
@@ -279,8 +665,19 @@ fn cap_line(pieces: &mut Vec<String>, flags: &mut Flags) {
     flags.shortened = true;
 }
 
-/// A name or a path for the dialog (see the module docs). `\` and `/` end a component.
+/// A path for the dialog (see the module docs), or any text that is not a display name. `\` and
+/// `/` end a component.
 pub fn shown(text: &str) -> Shown {
+    shown_as(text, Kind::Path)
+}
+
+/// A display name for the dialog: [`shown`] with the rules of [`Kind::Name`].
+pub fn shown_name(text: &str) -> Shown {
+    shown_as(text, Kind::Name)
+}
+
+/// [`shown`] or [`shown_name`].
+pub fn shown_as(text: &str, kind: Kind) -> Shown {
     let mut flags = Flags::default();
     let mut pieces: Vec<String> = Vec::new();
     let mut parts: Vec<(&str, &str)> = Vec::new();
@@ -301,7 +698,7 @@ pub fn shown(text: &str) -> Shown {
         }
     }
     for (k, &(comp, sep)) in parts.iter().enumerate() {
-        pieces.extend(component(comp, &mut flags, true));
+        pieces.extend(component(comp, kind, &mut flags, true));
         if sep.is_empty() {
             continue;
         }
@@ -326,9 +723,15 @@ pub fn shown(text: &str) -> Shown {
 
 /// Free text for the dialog: the same escapes as [`shown`], but `\` and `/` do not end a component, so
 /// a command's arguments (`/S /D=C:\x`) are one piece, and only the whole text is cut ([`LINE_COST`]).
+/// A command line holds paths: it has the rules of [`Kind::Path`].
 pub fn shown_line(text: &str) -> Shown {
+    shown_line_as(text, Kind::Path)
+}
+
+/// [`shown_line`] with the rules of `kind`.
+pub fn shown_line_as(text: &str, kind: Kind) -> Shown {
     let mut flags = Flags::default();
-    let mut pieces = component(text, &mut flags, false);
+    let mut pieces = component(text, kind, &mut flags, false);
     cap_line(&mut pieces, &mut flags);
     Shown {
         text: pieces.concat(),
@@ -343,9 +746,23 @@ pub fn quote_line(text: &str) -> Shown {
     s
 }
 
+/// [`shown_line_as`] with [`Kind::Name`], in double quotes: a free-text name (a signer's).
+pub fn quote_line_name(text: &str) -> Shown {
+    let mut s = shown_line_as(text, Kind::Name);
+    s.text = format!("\"{}\"", s.text);
+    s
+}
+
 /// [`shown`] in double quotes.
 pub fn quote(text: &str) -> Shown {
     let mut s = shown(text);
+    s.text = format!("\"{}\"", s.text);
+    s
+}
+
+/// [`shown_name`] in double quotes: a program's display name.
+pub fn quote_name(text: &str) -> Shown {
+    let mut s = shown_name(text);
     s.text = format!("\"{}\"", s.text);
     s
 }
@@ -680,8 +1097,497 @@ mod tests {
     #[test]
     fn the_quote_cannot_be_closed_from_inside() {
         let q = quote("a\" \u{b7} Safe \u{b7} \"b");
-        assert_eq!(q.text, "\"a\\u{22} \u{b7} Safe \u{b7} \\u{22}b\"");
+        // The separator the dialog writes cannot come from inside either (coordinator, 2026-11-28).
+        assert_eq!(q.text, "\"a\\u{22} \\u{b7} Safe \\u{b7} \\u{22}b\"");
         assert_eq!(q.text.matches('"').count(), 2);
+    }
+
+    /// Mathematical Alphanumerics, Enclosed Alphanumerics and Letterlike Symbols are written out
+    /// wherever they are, in a name as in a path; the trade mark and registered signs are not.
+    #[test]
+    fn letters_of_other_shapes_are_always_written_out() {
+        for (text, want) in [
+            // A whole word of mathematical bold letters, alone: no ASCII letter beside it.
+            (
+                "\u{1d40c}\u{1d428}\u{1d433}",
+                r"\u{1d40c}\u{1d428}\u{1d433}",
+            ),
+            // Circled letters, parenthesised digits, the Kelvin sign, a script small l.
+            ("\u{24dc}\u{24de}\u{24e9}", r"\u{24dc}\u{24de}\u{24e9}"),
+            ("v\u{2474}", r"v\u{2474}"),
+            ("\u{212a}", r"\u{212a}"),
+            ("Goog\u{2113}e", r"Goog\u{2113}e"),
+            // A squared Latin letter and a flag of regional indicators (the supplement).
+            ("\u{1f130}", r"\u{1f130}"),
+            ("\u{1f1fa}\u{1f1f8}", r"\u{1f1fa}\u{1f1f8}"),
+            // The ends of the blocks.
+            ("\u{2100}\u{214f}", r"\u{2100}\u{214f}"),
+            ("\u{2460}\u{24ff}", r"\u{2460}\u{24ff}"),
+            ("\u{1d400}\u{1d7ff}", r"\u{1d400}\u{1d7ff}"),
+            ("\u{1f100}\u{1f1ff}", r"\u{1f100}\u{1f1ff}"),
+        ] {
+            for kind in [Kind::Name, Kind::Path] {
+                let sh = shown_as(text, kind);
+                assert_eq!(sh.text, want, "{text:?} {kind:?}");
+                assert!(sh.flags.escaped, "{text:?} {kind:?}");
+            }
+            assert_eq!(
+                shown(&format!(r"C:\Vendor\{text}\x")).text,
+                format!(r"C:\Vendor\{want}\x")
+            );
+        }
+        // The trade mark sign (Letterlike, the one exception) and the registered sign (Latin-1).
+        for name in [
+            "Vendor Suite\u{2122}",
+            "Vendor\u{ae} Tools",
+            "Vendor\u{2122} 2026",
+        ] {
+            for kind in [Kind::Name, Kind::Path] {
+                let sh = shown_as(name, kind);
+                assert_eq!(sh.text, name, "{kind:?}");
+                assert!(sh.flags.is_plain(), "{name:?} {kind:?}");
+            }
+        }
+        let path = "C:\\Program Files\\Vendor\u{ae}\\Suite\u{2122}\\app.exe";
+        assert_eq!(shown(path).text, path);
+        // But its neighbours: the service mark and the sound recording copyright.
+        assert_eq!(shown_name("x\u{2120}").text, r"x\u{2120}");
+        assert_eq!(shown_name("\u{2117} x").text, r"\u{2117} x");
+    }
+
+    /// Right-to-left characters are written out in paths and command lines, and shown in names.
+    #[test]
+    fn right_to_left_characters_are_written_out_in_paths_only() {
+        let hebrew = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+        let arabic = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        // A name in either script reads as before, in both renderers.
+        for name in [
+            hebrew,
+            arabic,
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{645}\u{631}",
+        ] {
+            let sh = shown_name(name);
+            assert_eq!(sh.text, name);
+            assert!(sh.flags.is_plain(), "{name}");
+            assert_eq!(quote_line_name(name).text, format!("\"{name}\""));
+        }
+        // In a path every one of them is written out, the separators and the ASCII left alone.
+        let sh = shown(&format!(r"C:\Users\{hebrew}\AppData\{arabic}.txt"));
+        assert_eq!(
+            sh.text,
+            r"C:\Users\\u{5e9}\u{5dc}\u{5d5}\u{5dd}\AppData\\u{645}\u{631}\u{62d}\u{628}\u{627}.txt"
+        );
+        assert!(sh.flags.transcribed && !sh.flags.escaped && sh.flags.is_plain());
+        // A command line holds paths; Arabic-Indic digits, a Hebrew point and the presentation forms
+        // and the supplementary plane are of the same scripts.
+        assert_eq!(
+            shown_line(&format!("/D=C:\\{hebrew}")).text,
+            r"/D=C:\\u{5e9}\u{5dc}\u{5d5}\u{5dd}"
+        );
+        for c in [
+            '\u{590}',
+            '\u{5b0}',
+            '\u{660}',
+            '\u{6f9}',
+            '\u{700}',
+            '\u{7c0}',
+            '\u{8ff}',
+            '\u{fb1d}',
+            '\u{fb50}',
+            '\u{fdf2}',
+            '\u{fe70}',
+            '\u{fefc}',
+            '\u{10800}',
+            '\u{10fff}',
+            '\u{1e900}',
+            '\u{1eeff}',
+        ] {
+            assert_eq!(
+                shown(&format!(r"C:\x{c}\y")).text,
+                format!("C:\\x\\u{{{:x}}}\\y", c as u32),
+                "{c:?}"
+            );
+        }
+        // The neighbours are not: Armenian before, Devanagari after, the Hebrew presentation
+        // forms' Latin neighbour.
+        for c in ['\u{58f}', '\u{900}', '\u{fb06}'] {
+            assert!(!right_to_left(c), "{c:?}");
+        }
+    }
+
+    /// At most one combining mark on one letter or digit; a stack is written out from its second
+    /// mark, and a mark on nothing is written out (coordinator, 2026-11-28).
+    #[test]
+    fn a_stack_of_combining_marks_is_written_out_from_its_second_mark() {
+        // One mark on a letter: drawn, in a name and in a path.
+        for text in ["Cafe\u{301}", "C:\\Cafe\u{301}\\x", "\u{43e}\u{308}"] {
+            let sh = shown(text);
+            assert_eq!(sh.text, text);
+            assert!(sh.flags.is_plain(), "{text:?}");
+        }
+        // Ten marks on one ASCII letter: the first stays on it, the nine above it are written out.
+        let marks: String = [
+            '\u{300}', '\u{301}', '\u{302}', '\u{303}', '\u{304}', '\u{306}', '\u{307}', '\u{308}',
+            '\u{30a}', '\u{30b}',
+        ]
+        .iter()
+        .collect();
+        let zalgo = format!("Mozilla{marks} Firefox");
+        for kind in [Kind::Name, Kind::Path] {
+            let sh = shown_as(&zalgo, kind);
+            assert_eq!(
+                sh.text,
+                "Mozilla\u{300}\\u{301}\\u{302}\\u{303}\\u{304}\\u{306}\\u{307}\\u{308}\\u{30a}\\u{30b} Firefox",
+                "{kind:?}"
+            );
+            assert!(sh.flags.escaped);
+            // Nothing in the text is a mark that is not the first on its letter.
+            let chars: Vec<char> = sh.text.chars().collect();
+            for w in chars.windows(2) {
+                assert!(!(combining(w[0]) && combining(w[1])), "{}", sh.text);
+            }
+        }
+        // Each letter takes its own one.
+        assert_eq!(shown_name("a\u{301}b\u{301}").text, "a\u{301}b\u{301}");
+        assert_eq!(
+            shown_name("a\u{301}\u{301}b\u{301}").text,
+            "a\u{301}\\u{301}b\u{301}"
+        );
+        // A mark on nothing: at the start, after a space, after a separator, after an escape, on
+        // the dialog's quote.
+        assert_eq!(shown_name("\u{338}x").text, r"\u{338}x");
+        assert_eq!(quote_name("\u{338}x").text, "\"\\u{338}x\"");
+        assert_eq!(shown_name("a \u{301}b").text, r"a \u{301}b");
+        assert_eq!(shown("C:\\\u{338}x").text, r"C:\\u{338}x");
+        assert_eq!(shown("x\u{202e}\u{301}").text, r"x\u{202e}\u{301}");
+        assert_eq!(shown("Mozill\u{430}\u{301}").text, r"Mozill\u{430}\u{301}");
+        // A mark on a symbol that is not a letter or a digit.
+        assert_eq!(shown_name("-\u{338}").text, r"-\u{338}");
+        // The ends of the blocks.
+        for c in [
+            '\u{36f}', '\u{1ab0}', '\u{1aff}', '\u{1dc0}', '\u{1dff}', '\u{20d0}', '\u{20ff}',
+            '\u{fe20}', '\u{fe2f}',
+        ] {
+            assert!(combining(c), "{c:?}");
+            assert_eq!(
+                shown_name(&format!("a\u{301}{c}")).text,
+                format!("a\u{301}\\u{{{:x}}}", c as u32)
+            );
+        }
+    }
+
+    /// Emoji are written out in paths and drawn in names; the dialog's own marks are written out in
+    /// both (coordinator, 2026-11-28).
+    #[test]
+    fn emoji_are_written_out_in_paths_and_the_dialogs_marks_everywhere() {
+        // In a name: drawn, as before.
+        for name in [
+            "Party \u{1f600}",
+            "\u{2764} Notes",
+            "Rocket\u{1f680} App",
+            "\u{231a}",
+        ] {
+            let sh = shown_name(name);
+            assert_eq!(sh.text, name);
+            assert!(sh.flags.is_plain(), "{name}");
+        }
+        // In a path, a command line or another identifier: written out, with a skin tone modifier.
+        assert_eq!(
+            shown("C:\\Users\\kaan\\\u{1f600}\\notes.txt").text,
+            r"C:\Users\kaan\\u{1f600}\notes.txt"
+        );
+        assert_eq!(shown("x\u{1f44d}\u{1f3fd}").text, r"x\u{1f44d}\u{1f3fd}");
+        assert_eq!(shown_line("/LOG=\u{2764}.log").text, r"/LOG=\u{2764}.log");
+        for c in [
+            '\u{2600}',
+            '\u{2705}',
+            '\u{2b50}',
+            '\u{3299}',
+            '\u{1f004}',
+            '\u{1f9ff}',
+            '\u{1fa70}',
+            '\u{1fffd}',
+        ] {
+            assert!(pictographic(c), "{c:?}");
+            assert_eq!(
+                shown(&format!("a{c}")).text,
+                format!("a\\u{{{:x}}}", c as u32),
+                "{c:?}"
+            );
+            assert_eq!(shown_name(&format!("a{c}")).text, format!("a{c}"), "{c:?}");
+        }
+        // The copyright, registered and trade mark signs draw as text: not emoji here.
+        for c in ['\u{a9}', '\u{ae}', '\u{2122}'] {
+            assert!(!pictographic(c));
+            assert_eq!(
+                shown(&format!(r"C:\Vendor{c}\x")).text,
+                format!(r"C:\Vendor{c}\x")
+            );
+        }
+        // The dialog's marks and the characters that pass for them: written out in a name and in a
+        // path, whichever renderer draws it.
+        for c in [
+            MARK.chars().next().unwrap(),
+            BULLET.chars().next().unwrap(),
+            '\u{b7}',
+            '\u{387}',
+            '\u{2027}',
+            '\u{2219}',
+            '\u{22c5}',
+            '\u{2981}',
+            '\u{2e31}',
+            // The Fable review's S5: quotes, bullets, dots and warning signs.
+            '\u{2ba}',
+            '\u{2dd}',
+            '\u{2ee}',
+            '\u{5f4}',
+            '\u{201c}',
+            '\u{201f}',
+            '\u{2033}',
+            '\u{2036}',
+            '\u{275d}',
+            '\u{275e}',
+            '\u{3003}',
+            '\u{301d}',
+            '\u{301f}',
+            '\u{ff02}',
+            '\u{25cf}',
+            '\u{25e6}',
+            '\u{2023}',
+            '\u{2043}',
+            '\u{30fb}',
+            '\u{ff65}',
+            '\u{a78f}',
+            '\u{1427}',
+            '\u{16eb}',
+            '\u{2e33}',
+            '\u{2218}',
+            '\u{2b24}',
+            '\u{1f784}',
+            '\u{26ab}',
+            '\u{25aa}',
+            '\u{318d}',
+            '\u{2024}',
+            '\u{2bd1}',
+            '\u{25b3}',
+            '\u{1f6c6}',
+            '\u{26db}',
+            '\u{2757}',
+            '\u{203c}',
+            '\u{26a1}',
+            '\u{2621}',
+        ] {
+            for kind in [Kind::Name, Kind::Path] {
+                let sh = shown_as(&format!("Vendor {c} Safe"), kind);
+                assert_eq!(
+                    sh.text,
+                    format!("Vendor \\u{{{:x}}} Safe", c as u32),
+                    "{c:?} {kind:?}"
+                );
+                assert!(sh.flags.escaped);
+            }
+        }
+        // Nothing a name or a path can hold comes out as one of the marks.
+        for u in (0u32..0x3000).chain(0x1f000..0x1fb00) {
+            let Some(c) = char::from_u32(u) else {
+                continue;
+            };
+            for kind in [Kind::Name, Kind::Path] {
+                for text in [
+                    shown_as(&format!("x {c} y"), kind).text,
+                    shown_as(&format!("x{c}"), kind).text,
+                    shown_line_as(&format!("{c}"), kind).text,
+                ] {
+                    for m in [MARK, BULLET, SEP.trim()] {
+                        assert!(!text.contains(m), "{c:?} {kind:?}");
+                    }
+                }
+                // Between two letters only the two dots that join words are drawn, never the
+                // separator with its spaces.
+                let text = shown_as(&format!("x{c}y"), kind).text;
+                assert!(!text.contains(MARK) && !text.contains(BULLET) && !text.contains(SEP));
+            }
+        }
+    }
+
+    /// The Fable review of the rules, S2 and S5: U+00B7 and U+30FB between two letters join the
+    /// words of a name and are drawn; anywhere else they are written out.
+    #[test]
+    fn a_dot_between_two_letters_is_drawn() {
+        for name in [
+            "Col\u{b7}lecci\u{f3}",
+            "\u{54c8}\u{5229}\u{b7}\u{6ce2}\u{7279}",
+            "\u{30bd}\u{30d5}\u{30c8}\u{30fb}\u{30a6}\u{30a7}\u{30a2}",
+        ] {
+            for kind in [Kind::Name, Kind::Path] {
+                let sh = shown_as(name, kind);
+                assert_eq!(sh.text, name, "{kind:?}");
+                assert!(sh.flags.is_plain(), "{name} {kind:?}");
+            }
+        }
+        for (text, want) in [
+            ("a \u{b7} b", r"a \u{b7} b"),
+            ("a\u{b7} b", r"a\u{b7} b"),
+            ("a \u{b7}b", r"a \u{b7}b"),
+            ("\u{b7}ab", r"\u{b7}ab"),
+            ("ab\u{b7}", r"ab\u{b7}"),
+            ("a\u{b7}1", r"a\u{b7}1"),
+            ("a\u{b7}\u{b7}b", r"a\u{b7}\u{b7}b"),
+            ("\u{30bd} \u{30fb} \u{30d5}", "\u{30bd} \\u{30fb} \u{30d5}"),
+            // The other dots are written out between letters too.
+            ("a\u{2027}b", r"a\u{2027}b"),
+            ("a\u{ff65}b", r"a\u{ff65}b"),
+        ] {
+            assert_eq!(shown_name(text).text, want, "{text:?}");
+        }
+        // Inside a path the component is the word: a dot by a separator is no join.
+        assert_eq!(shown("C:\\a\u{b7}\\b").text, r"C:\a\u{b7}\b");
+    }
+
+    /// The Fable review of the rules, S6, N1, N2 and the numero sign.
+    #[test]
+    fn the_added_blocks_separators_and_letters_are_written_out() {
+        for c in [
+            '\u{ff10}', '\u{ff19}', '\u{ff21}', '\u{ff3a}', '\u{ff41}', '\u{ff5a}', '\u{2160}',
+            '\u{217f}', '\u{3371}', '\u{337a}', '\u{3380}', '\u{33ff}', '\u{32cc}', '\u{32cf}',
+            '\u{3250}', '\u{2b0}', '\u{2b8}', '\u{2e0}', '\u{2e4}', '\u{1d2c}', '\u{1d6a}',
+            '\u{2070}', '\u{209c}',
+        ] {
+            assert!(spells_latin(c), "{c:?}");
+            for kind in [Kind::Name, Kind::Path] {
+                let sh = shown_as(&format!("{c}"), kind);
+                assert_eq!(sh.text, format!("\\u{{{:x}}}", c as u32), "{c:?}");
+                assert!(sh.flags.escaped);
+            }
+        }
+        // The numero sign stays, alone and in a Russian folder's name.
+        for text in [
+            "\u{2116} 5",
+            "\u{41f}\u{430}\u{43f}\u{43a}\u{430} \u{2116}5",
+        ] {
+            for kind in [Kind::Name, Kind::Path] {
+                assert_eq!(shown_as(text, kind).text, text);
+            }
+        }
+        // Separator look-alikes: written out in a path, drawn in a display name.
+        for c in [
+            '\u{2044}', '\u{2215}', '\u{2216}', '\u{29f5}', '\u{29f8}', '\u{ff0f}', '\u{ff3c}',
+            '\u{fe68}', '\u{a789}', '\u{ff1a}', '\u{2236}',
+        ] {
+            let sh = shown(&format!(r"C:\Vendor{c}x"));
+            assert_eq!(
+                sh.text,
+                format!("C:\\Vendor\\u{{{:x}}}x", c as u32),
+                "{c:?}"
+            );
+            assert!(sh.flags.escaped);
+        }
+        assert_eq!(shown_name("AC\u{2215}DC").text, "AC\u{2215}DC");
+        // Kra and the long s pass for k and f in a Latin word; the dotless i of Turkish stays.
+        assert_eq!(shown("Mi\u{17f}e").text, r"Mi\u{17f}e");
+        assert_eq!(shown("\u{138}it").text, r"\u{138}it");
+        let turkish = "Yaz\u{131}l\u{131}m";
+        assert_eq!(shown(turkish).text, turkish);
+        assert!(shown(turkish).flags.is_plain());
+    }
+
+    /// The Fable review of the rules, S3 and S4: a mark does not end a word, the enclosing marks
+    /// are always written out, the marks of Thai, Lao, Tibetan, Cyrillic and kana stack no more
+    /// than one (Thai and Lao: a tone after a vowel), and real Thai and Vietnamese words read.
+    #[test]
+    fn marks_of_more_scripts_stack_no_further_and_real_words_read() {
+        // S3: the look-alike is in the word across the mark.
+        assert_eq!(
+            shown("Mozill\u{323}\u{430}").text,
+            r"Mozill\u{323}\u{430}".replace(r"\u{323}", "\u{323}")
+        );
+        assert_eq!(shown("\u{430}\u{301}pple").text, r"\u{430}\u{301}pple");
+        // S4: enclosing marks, even the first on a letter.
+        for c in [
+            '\u{20dd}', '\u{20e0}', '\u{20e3}', '\u{20e4}', '\u{488}', '\u{489}', '\u{1abe}',
+            '\u{a670}', '\u{a672}',
+        ] {
+            let sh = shown_name(&format!("a{c}"));
+            assert_eq!(sh.text, format!("a\\u{{{:x}}}", c as u32), "{c:?}");
+            assert!(sh.flags.escaped);
+        }
+        // a and eight Thai maitaikhu: one stays.
+        let thai_stack = format!("a{}", "\u{e47}".repeat(8));
+        assert_eq!(
+            shown_name(&thai_stack).text,
+            format!("a\u{e47}{}", r"\u{e47}".repeat(7))
+        );
+        // a and the Cyrillic combining marks, and the Cyrillic Extended-B ones.
+        assert_eq!(
+            shown_name("a\u{483}\u{484}\u{485}\u{486}").text,
+            r"a\u{483}\u{484}\u{485}\u{486}".replacen(r"\u{483}", "\u{483}", 1)
+        );
+        assert_eq!(shown_name("a\u{a67c}\u{a67d}").text, "a\u{a67c}\\u{a67d}");
+        // Kana voicing: one on a kana.
+        assert_eq!(shown_name("\u{304b}\u{3099}").text, "\u{304b}\u{3099}");
+        assert_eq!(
+            shown_name("\u{304b}\u{3099}\u{3099}").text,
+            "\u{304b}\u{3099}\\u{3099}"
+        );
+        // Real Thai: a vowel and a tone on one consonant ("thi", "nan", "pu"), "Thai language",
+        // "Bangkok"; real Lao ("Lao language"); Vietnamese precomposed, and with one mark per letter.
+        for word in [
+            "\u{e17}\u{e35}\u{e48}",
+            "\u{e19}\u{e31}\u{e48}\u{e19}",
+            "\u{e1b}\u{e39}\u{e48}",
+            "\u{e20}\u{e32}\u{e29}\u{e32}\u{e44}\u{e17}\u{e22}",
+            "\u{e01}\u{e23}\u{e38}\u{e07}\u{e40}\u{e17}\u{e1e}",
+            "\u{e9e}\u{eb2}\u{eaa}\u{eb2}\u{ea5}\u{eb2}\u{ea7}",
+            "\u{e81}\u{eb4}\u{ec8}\u{e99}",
+            "Ti\u{1ebf}ng Vi\u{1ec7}t",
+            "Vie\u{302}t",
+            "Hoa\u{300} Kie\u{302}m",
+        ] {
+            for kind in [Kind::Name, Kind::Path] {
+                let sh = shown_as(word, kind);
+                assert_eq!(sh.text, word, "{word:?} {kind:?}");
+                assert!(sh.flags.is_plain(), "{word:?}");
+            }
+        }
+        // A third mark on a Thai consonant, or a tone before the vowel, is written out.
+        assert_eq!(
+            shown_name("\u{e17}\u{e35}\u{e48}\u{e48}").text,
+            "\u{e17}\u{e35}\u{e48}\\u{e48}"
+        );
+        assert_eq!(
+            shown_name("\u{e17}\u{e48}\u{e35}").text,
+            "\u{e17}\u{e48}\\u{e35}"
+        );
+    }
+
+    /// The Fable review of the rules, S1: a path's right-to-left letters and emoji are written
+    /// out without making an attention entry, and an escape costs one character of the line.
+    #[test]
+    fn right_to_left_and_emoji_escapes_are_transcribed_and_cost_one() {
+        let david = "\u{5d3}\u{5d5}\u{5d3}";
+        let sh = shown(&format!(r"C:\Users\{david}\Documents\notes.txt"));
+        assert_eq!(
+            sh.text,
+            r"C:\Users\\u{5d3}\u{5d5}\u{5d3}\Documents\notes.txt"
+        );
+        assert!(sh.flags.transcribed && !sh.flags.escaped && sh.flags.is_plain());
+        let sh = shown("C:\\x\\\u{1f600}");
+        assert!(sh.flags.transcribed && sh.flags.is_plain());
+        // A look-alike beside them is still one.
+        let sh = shown(&format!("C:\\Users\\{david}\\Micr\u{43e}soft"));
+        assert!(sh.flags.transcribed && sh.flags.escaped && !sh.flags.is_plain());
+        // Merged flags keep it.
+        let mut f = Flags::default();
+        f.merge(sh.flags);
+        assert!(f.transcribed);
+        // A path of 60 Hebrew letters in three folders is under the line's cost: not cut.
+        let folder = "\u{5d0}".repeat(20);
+        let long = format!(r"C:\Users\{folder}\{folder}\{folder}\file.txt");
+        let sh = shown(&long);
+        assert!(!sh.flags.shortened, "{}", sh.text);
+        assert_eq!(sh.text.matches(r"\u{5d0}").count(), 60);
+        // In a name they are drawn, as before.
+        assert_eq!(shown_name(david).text, david);
     }
 
     #[test]
@@ -797,12 +1703,11 @@ mod tests {
     fn escapes_count_as_one_character_of_the_name() {
         let sh = shown(&"\u{202e}".repeat(90));
         assert!(sh.flags.escaped && sh.flags.shortened);
-        // Each escape is one character of the name (at most 80 of them), and the whole text is held
-        // to LINE_COST shown characters besides.
+        // Each escape is one character of the name (at most 80 of them), and of the line's
+        // LINE_COST (the Fable review of the rules, S1).
         let n = sh.text.matches("\\u{202e}").count();
-        assert!(n > 0 && n <= NAME_CUT, "{n}");
-        assert!(sh.text.contains("characters not shown]"));
-        assert!(sh.text.chars().count() <= LINE_COST);
+        assert_eq!(n, NAME_CUT);
+        assert!(sh.text.contains("[10 characters not shown]"));
         let ten = shown(&"\u{202e}".repeat(NAME_CUT + 10));
         assert!(ten.flags.shortened);
     }
@@ -822,8 +1727,13 @@ mod tests {
     fn the_shown_text_is_bounded_even_when_every_character_is_an_escape() {
         let hostile = format!("{}\\", "\u{202e}".repeat(80)).repeat(100);
         let sh = shown(&hostile);
+        // An escape costs one of LINE_COST (S1), so the line keeps at most LINE_COST escapes and
+        // separators and the marker: at most 8 characters each.
+        let escapes = sh.text.matches("\\u{202e}").count();
+        assert!(escapes <= LINE_COST, "{escapes}");
+        assert!(sh.flags.shortened);
         assert!(
-            sh.text.chars().count() <= LINE_COST + 30,
+            sh.text.chars().count() <= LINE_COST * 8 + 30,
             "{}",
             sh.text.len()
         );

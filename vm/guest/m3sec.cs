@@ -55,7 +55,7 @@ static partial class M3Sec {
     const int TDM_CLICK_BUTTON = WM_USER + 102, TDM_CLICK_VERIFICATION = WM_USER + 113;
     const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSCOMMAND = 0x112, WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202;
     const int SC_CLOSE = 0xF060, MK_LBUTTON = 1;
-    const ushort VK_END = 0x23;
+    const ushort VK_END = 0x23, VK_NEXT = 0x22;
     // The toolkit dialog's UI Automation ids (bins\purge-broker\src\consent\toolkit\access.rs).
     const string IdApprove = "ConsentApprove", IdCancel = "ConsentCancel", IdVerify = "ConsentVerify", IdFooter = "ConsentFooter",
                  IdHint = "ConsentHint", IdList = "ConsentList", IdLine = "ConsentLine_";
@@ -335,19 +335,31 @@ static partial class M3Sec {
             Thread.Sleep(30);
         }
     }
-    // Sends the toolkit dialog's list to its end and waits until the end is on screen. The key is posted only once the
-    // dialog is laid out (a key that arrives before the first layout scrolls nothing, and the button would then never
-    // be enabled: review S10), not at all when the list fits, and again when the end did not come.
+    // Pages the toolkit dialog's list down to its end and waits until the end is on screen. Page Down, not End: the
+    // button and the box arm only once every attention row has been on screen (review S-E), and End skips the rows
+    // between. One key at a time, the next only once the list has moved (a frame drew the page, so its rows count),
+    // and again when a key moved nothing. The keys are posted only once the dialog is laid out (a key that arrives
+    // before the first layout scrolls nothing: review S10), not at all when the list fits.
     static bool ToEnd(IntPtr h, Dictionary<string, object> rec) {
         rec["layout"] = WaitLayout(h, 5000);
         bool end = WaitEnd(h, 0);
         // Whether the list fits (review S-D: the arming rules are wanted on a list that does not).
         rec["end_at_start"] = end;
         rec["end_key"] = end ? "not needed: the end of the list is on screen" : null;
-        for (int i = 0; i < 3 && !end && IsWindow(h); i++) {
-            rec["end_key"] = PostKey(h, VK_END);
-            rec["end_keys"] = i + 1;
-            end = WaitEnd(h, 1500);
+        int keys = 0, stuck = 0;
+        while (!end && stuck < 3 && keys < 2000 && IsWindow(h)) {
+            int[] before = LinesInView(h);
+            rec["end_key"] = PostKey(h, VK_NEXT);
+            rec["end_keys"] = ++keys;
+            var until = DateTime.Now.AddMilliseconds(1500);
+            bool moved = false;
+            while (DateTime.Now < until) {
+                int[] now = LinesInView(h);
+                if (now[1] != before[1] || now[2] != before[2]) { moved = true; break; }
+                Thread.Sleep(20);
+            }
+            stuck = moved ? 0 : stuck + 1;
+            end = WaitEnd(h, moved ? 100 : 0);
         }
         rec["end_in_view"] = end;
         return end;
