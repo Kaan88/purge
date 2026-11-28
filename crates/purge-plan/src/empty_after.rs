@@ -104,7 +104,9 @@ pub fn pending_children(candidate: &Candidate) -> Option<Vec<String>> {
 }
 
 /// Whether `candidate` is a container waiting for the emptiness check: delete-if-empty on a path or key,
-/// with the pending marker.
+/// with the pending marker. A marker of an unvalidated scanner or location (a suggestion, M4 I5) does
+/// not count: it could earn the container `EmptyAfterPlan`, Tier A. Every marker's listing still counts
+/// in [`pending_children`], where more listed children only make the check stricter.
 #[must_use]
 pub fn is_pending(candidate: &Candidate) -> bool {
     candidate.action == Action::RemoveDirIfEmpty
@@ -115,6 +117,7 @@ pub fn is_pending(candidate: &Candidate) -> bool {
         && candidate.evidence.iter().any(|e| {
             e.kind == EvidenceKind::VendorContainer
                 && e.detail.get(PENDING_KEY) == Some(PENDING_VALUE)
+                && !purge_policy::band::is_suggestion(e)
         })
 }
 
@@ -432,6 +435,39 @@ mod tests {
         let plain = owned_path("p", VENDOR);
         assert!(!is_pending(&plain));
         assert_eq!(pending_children(&plain), None);
+        // M4 (I5): a marker of an unvalidated scanner or location does not make a container pending
+        // (it could earn `EmptyAfterPlan`), but its listing still counts beside a validated marker.
+        for stamp in ["FS-TEMP", "x-squirrel", "REG-PRIVACY/M4"] {
+            let mut suggested = c.clone();
+            for e in &mut suggested.evidence {
+                e.detail = e.detail.clone().with(crate::decide::SCANNER_KEY, stamp);
+            }
+            assert!(!is_pending(&suggested), "{stamp}");
+            let mut both = container("v", path(VENDOR), &[Child::Container("Other")]);
+            both.evidence.extend(suggested.evidence.clone());
+            assert!(is_pending(&both));
+            assert_eq!(
+                pending_children(&both),
+                Some(vec![r"Other\".to_owned(), r"App\".to_owned()])
+            );
+        }
+        // A suggestion-only container is never emptied into a Safe item.
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let mut suggested = container("v", path(VENDOR), &[Child::Container("App")]);
+        suggested.scanner = "FS-APPDATA".into();
+        for e in &mut suggested.evidence {
+            e.detail = e.detail.clone().with(crate::decide::SCANNER_KEY, "FS-TEMP");
+        }
+        let out = decide(
+            vec![suggested, owned_path("a", &format!(r"{VENDOR}\App"))],
+            &ctx,
+        );
+        // Kept as an ordinary delete-if-empty item, or left out: never emptied, never Safe.
+        for vendor in out.iter().filter(|c| c.id.0 == "v") {
+            assert!(!has_empty_after(vendor));
+            assert_ne!(verdict(vendor), (Band::Safe, true));
+        }
     }
 
     #[test]
