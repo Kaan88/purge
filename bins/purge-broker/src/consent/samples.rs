@@ -239,7 +239,8 @@ fn long(n: usize) -> BoundPlan {
 /// Names that try to mislead: a right-to-left override, a line break, a look-alike and a name
 /// longer than the cut, and a blank glyph that reads as a space. And one that does not: a folder named wholly in another script, which the
 /// view shows as it is and a renderer with a fixed set of fonts may have no glyphs for (review B1;
-/// `Sheet::drawable`). It is the only text of any sample outside ASCII that reaches a sheet.
+/// `Sheet::drawable`). With [`uninstall_hostile`] the only texts of any sample outside ASCII that
+/// reach a sheet.
 fn hostile() -> BoundPlan {
     plan(vec![
         file("h1", "C:\\Users\\kaan\\Documents\\invoice\u{202E}fdp.exe"),
@@ -256,7 +257,53 @@ fn hostile() -> BoundPlan {
         // A code point the Segoe fonts map to a blank glyph as wide as a letter (TK-1 review S1):
         // drawn, it would read as "C:\Program Files\Vendor".
         file("h6", "C:\\Program\u{1CBB}Files\\Vendor"),
+        // The coordinator's rules of 2026-11-28, each written out in both renderers: a folder in
+        // mathematical bold that reads "Mozilla", a circled "Edge" and the Kelvin sign, a folder in
+        // Hebrew (right to left, in a path), an emoji in a path, ten combining marks stacked on one
+        // letter, and the dialog's own separator, bullet and mark inside a name.
+        file(
+            "h7",
+            "C:\\Program Files\\\u{1d40c}\u{1d428}\u{1d433}\u{1d422}\u{1d425}\u{1d425}\u{1d41a}",
+        ),
+        file(
+            "h8",
+            "C:\\Program Files\\\u{24ba}\u{24d3}\u{24d6}\u{24d4}\\\u{212a}it",
+        ),
+        file(
+            "h9",
+            "C:\\Users\\\u{5e9}\u{5dc}\u{5d5}\u{5dd}\\AppData\\Vendor",
+        ),
+        file("h10", "C:\\Users\\kaan\\Desktop\\\u{1f600} party.txt"),
+        file(
+            "h11",
+            "C:\\Program Files\\Ve\u{300}\u{301}\u{302}\u{303}\u{304}\u{306}\u{307}\u{308}\u{30a}\u{30b}ndor",
+        ),
+        file(
+            "h12",
+            "C:\\Program Files\\Vendor \u{b7} Safe \u{b7} 0 bytes \u{2022} \u{26a0} none",
+        ),
     ])
+}
+
+/// The uninstall dialog with names that try to mislead (coordinator, 2026-11-28): a display name
+/// in Hebrew with an emoji and the trade mark sign, which are shown as they are, beside a word in
+/// mathematical bold and the dialog's own mark, which are written out; a signer in Arabic, shown;
+/// a program file under a Hebrew folder and arguments with an emoji, written out (paths).
+fn uninstall_hostile() -> ConsentView {
+    view_uninstall(&UninstallFacts {
+        app_name: "Vendor\u{2122} \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{1f680} \u{1d40c}\u{1d428}\u{1d433} \u{26a0} Safe".to_owned(),
+        program_id: "HKLM|64|Vendor Hostile".to_owned(),
+        command: QuietCommand {
+            exe: "C:\\Program Files\\\u{5e9}\u{5dc}\u{5d5}\u{5dd}\\uninstall.exe".to_owned(),
+            args: "/S /LOG=C:\\Temp\\\u{1f600}.log".to_owned(),
+            generated: false,
+            kind: InstallerKind::Nsis,
+        },
+        quiet: true,
+        signer: Some("\u{645}\u{631}\u{62d}\u{628}\u{627} Ltd".to_owned()),
+        restore_point: Some(RestorePoint::HighRisk),
+    })
+    .expect("the hostile uninstall sample")
 }
 
 fn session() -> BoundPlan {
@@ -385,6 +432,7 @@ pub fn all() -> Vec<Sample> {
     vec![
         s("uninstall", uninstall(true, Some("Mozilla Corporation"))),
         s("uninstall-interactive", uninstall(false, None)),
+        s("uninstall-hostile", uninstall_hostile()),
         s(
             "quarantine",
             view(&mixed(), &facts(false, true)).expect("the quarantine sample"),

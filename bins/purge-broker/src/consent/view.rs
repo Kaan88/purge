@@ -35,7 +35,8 @@ use purge_model::{Band, Candidate, CandidateId, Category, Target};
 use purge_rpc::methods::{ConfirmCode, RestorePoint};
 
 use super::text::{
-    BULLET, Flags, MARK, SEP, Shown, Stamp, count, grouped, quote, quote_line, shown, size,
+    BULLET, Flags, MARK, SEP, Shown, Stamp, count, grouped, quote, quote_line, quote_line_name,
+    quote_name, shown, size,
 };
 
 /// Entries on one page of the attention list.
@@ -936,7 +937,7 @@ fn verification(attention: usize) -> Option<String> {
 }
 
 fn app(name: &str, summary: &mut Vec<String>) -> String {
-    let q = quote(name);
+    let q = quote_name(name);
     if !q.flags.is_plain() {
         summary.push(
             "The program name below has hidden or look-alike characters or is shortened; see the legend."
@@ -1792,7 +1793,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
     if command.exe.trim().is_empty() {
         return Err(ViewError::NoCommand);
     }
-    let name = quote(&facts.app_name);
+    let name = quote_name(&facts.app_name);
     let mut summary = Vec::new();
     let mut attention = Vec::new();
     let mut flags = Flags::default();
@@ -1827,7 +1828,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
         field("args", "Arguments", quote_line(&command.args));
     }
     match &facts.signer {
-        Some(signer) => field("signer", "Signed by", quote_line(signer)),
+        Some(signer) => field("signer", "Signed by", quote_line_name(signer)),
         None => field(
             "signer",
             "Signed by",
