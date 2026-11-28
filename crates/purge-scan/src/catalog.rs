@@ -192,6 +192,30 @@ mod tests {
         "REG-DIAG",
     ];
 
+    /// The validated block of the catalog: the M1a and M1b scanners, which passed their corpus gates.
+    /// This number changes only at a corpus gate (docs/M4_PLAN.md §6, "Lifting I5"), together with the
+    /// policy's `UNVALIDATED_SCANNERS`.
+    const VALIDATED: usize = 33;
+
+    /// M4-POLICY, Fable S2 (I5): every scanner after the validated block is capped by the policy, and
+    /// none of the validated block is.
+    #[test]
+    fn every_scanner_after_the_m1b_block_is_unvalidated() {
+        for id in &SCANNER_IDS[VALIDATED..] {
+            assert!(purge_policy::band::is_unvalidated_scanner(id), "{id}");
+        }
+        for id in &SCANNER_IDS[..VALIDATED] {
+            assert!(!purge_policy::band::is_unvalidated_scanner(id), "{id}");
+        }
+        for s in all_scanners().iter().skip(VALIDATED) {
+            assert!(
+                purge_policy::band::is_unvalidated_scanner(s.id()),
+                "{}",
+                s.id()
+            );
+        }
+    }
+
     /// The M1a nineteen first, unchanged, then the fourteen M1b scanners in the design's order.
     #[test]
     fn catalog_lists_exactly_the_m1b_scanners() {

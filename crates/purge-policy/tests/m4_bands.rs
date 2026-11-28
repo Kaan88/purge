@@ -1027,3 +1027,174 @@ impl MaxWithLikely for Band {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Fable review round: B2 and S3
+
+/// The unvalidated ids written out by hand, independent of `is_unvalidated_scanner`: the M4 scanners
+/// and the M4 locations of older scanners.
+const ORACLE: [&str; 22] = [
+    "REG-EXEKEYED",
+    "REG-NOTIFY",
+    "REG-ACTIVESETUP",
+    "REG-NMH",
+    "REG-OFFICEADDIN",
+    "REG-BROWSEREXT",
+    "CLS-AUTOPLAY",
+    "COM-MEDIA",
+    "FS-PREFETCH",
+    "FS-TEMP",
+    "FS-DOTFILES",
+    "FS-DANGLINGLINKS",
+    "FS-INSTALLERICONS",
+    "SYS-DEFENDER",
+    "SYS-NETWORK",
+    "X-SQUIRREL",
+    "X-CLICKONCE",
+    "X-KB",
+    "X-SYSTIDY",
+    "REG-PRIVACY/M4",
+    "REG-DIAG/M4",
+    "COM-SHELLEX/M4",
+];
+
+fn oracle(id: &str) -> bool {
+    let id = id.trim().to_ascii_uppercase();
+    ORACLE.iter().any(|o| *o == id)
+}
+
+/// A spelling of `id` that differs by case or surrounding blanks.
+fn respell(rng: &mut Rng, id: &str) -> String {
+    match rng.below(4) {
+        0 => id.to_owned(),
+        1 => id.to_ascii_lowercase(),
+        2 => format!(" {id}\t"),
+        _ => format!("\n{}", id.to_ascii_lowercase()),
+    }
+}
+
+/// B2: the M4 locations of older scanners are listed, each `<scanner>/M4`, and the oracle agrees with
+/// the policy's list (so the property tests below test the list, not a copy of it).
+#[test]
+fn locations_are_listed_and_the_oracle_matches_the_list() {
+    for location in purge_policy::band::UNVALIDATED_LOCATIONS {
+        assert!(UNVALIDATED_SCANNERS.contains(location), "{location}");
+        let (scanner, tag) = location.split_once('/').unwrap();
+        assert_eq!(tag, "M4");
+        assert!(M1_SCANNERS.contains(&scanner) || ["REG-DIAG", "COM-SHELLEX"].contains(&scanner));
+        assert!(!is_unvalidated_scanner(scanner), "{scanner}");
+    }
+    for id in UNVALIDATED_SCANNERS {
+        assert!(oracle(id), "{id} is listed but not in the oracle");
+    }
+    for id in ORACLE {
+        assert!(
+            is_unvalidated_scanner(id),
+            "{id} is in the oracle but not listed"
+        );
+    }
+}
+
+/// B2: a candidate of a new location keeps its scanner's id, all its evidence carries the location's
+/// id, and it is Likely and unticked in every mode, where the same candidate unstamped is Safe in post
+/// and external modes.
+#[test]
+fn a_new_locations_candidate_is_likely_and_unticked_in_every_mode() {
+    for location in purge_policy::band::UNVALIDATED_LOCATIONS {
+        let scanner = location.split_once('/').unwrap().0;
+        let plain = tier_a_ten(scanner);
+        let mut located = plain.clone();
+        for e in &mut located.evidence {
+            e.detail = e.detail.clone().with(SCANNER_KEY, *location);
+        }
+        for mode in MODES {
+            for verified in [true, false] {
+                let ctx = ctx(mode, verified, TargetScope::Machine);
+                let d = decide(&located, &ctx);
+                assert_eq!(
+                    (d.band, d.preselected, d.score),
+                    (Band::Likely, false, 10),
+                    "{location} {mode:?} verified={verified}"
+                );
+                if verified && mode != ScanMode::Forced {
+                    assert_eq!(verdict(&plain, &ctx), (Band::Safe, true), "{location}");
+                    assert!(lines(&d).contains(&NEW_SCANNER_LINE), "{}", d.explanation);
+                }
+            }
+        }
+        assert!(purge_policy::band::is_new_scanner_item(&located));
+        assert!(!purge_policy::band::is_new_scanner_item(&plain));
+    }
+}
+
+/// S3: the real merge shape. Evidence stamped with an unvalidated scanner or location (any spelling)
+/// added to an unstamped candidate of a validated scanner: Safe only if the candidate alone was Safe,
+/// ticked only if it alone was ticked.
+#[test]
+fn stamped_evidence_added_to_a_validated_candidate_never_lifts_it() {
+    let mut lifted_checked = 0;
+    for seed in SEEDS {
+        let mut rng = Rng(seed ^ 0x3C3C);
+        for i in 0..PER_SEED {
+            let mut base = random_candidate(&mut rng);
+            base.scanner = rng.pick(&M1_SCANNERS).into();
+            base.evidence
+                .retain(|e| e.kind != KR && e.detail.get(SCANNER_KEY).is_none());
+            let mode = rng.pick(&MODES);
+            let ctx = random_ctx(&mut rng, mode);
+            let before = decide(&base, &ctx);
+            let mut merged = base.clone();
+            for _ in 0..=rng.below(3) {
+                let mut e = random_evidence(&mut rng);
+                let id = rng.pick(UNVALIDATED_SCANNERS);
+                e.detail = Facts::new().with(SCANNER_KEY, respell(&mut rng, id));
+                merged.evidence.push(e);
+            }
+            let after = decide(&merged, &ctx);
+            let at = format!("seed {seed:#x} case {i}: {before:?} -> {after:?} for {merged:?}");
+            assert!(
+                after.band != Band::Safe || before.band == Band::Safe,
+                "{at}"
+            );
+            assert!(!after.preselected || before.preselected, "{at}");
+            if before.band != Band::Safe {
+                lifted_checked += 1;
+            }
+        }
+    }
+    assert!(lifted_checked > 1_000);
+}
+
+/// S3: any spelling of a listed scanner id (case, blanks) is capped, judged by the hand-written oracle;
+/// an M1 scanner's candidate is decided as if the cap did not exist.
+#[test]
+fn every_spelling_of_an_unvalidated_scanner_is_capped() {
+    let mut capped_seen = 0;
+    for seed in SEEDS {
+        let mut rng = Rng(seed ^ 0x7E7E);
+        for i in 0..PER_SEED {
+            let mut c = random_candidate(&mut rng);
+            let id = if rng.chance(50) {
+                rng.pick(&ORACLE)
+            } else {
+                rng.pick(&M1_SCANNERS)
+            };
+            c.scanner = respell(&mut rng, id);
+            let mode = rng.pick(&MODES);
+            let ctx = random_ctx(&mut rng, mode);
+            let d = decide(&c, &ctx);
+            if oracle(&c.scanner) {
+                capped_seen += 1;
+                assert!(
+                    d.band != Band::Safe && !d.preselected,
+                    "seed {seed:#x} case {i}: {:?} gave {d:?}",
+                    c.scanner
+                );
+                assert!(purge_policy::band::is_new_scanner_item(&c));
+            } else {
+                assert!(!is_unvalidated_scanner(&c.scanner), "{:?}", c.scanner);
+            }
+        }
+    }
+    assert!(capped_seen > 1_000);
+}

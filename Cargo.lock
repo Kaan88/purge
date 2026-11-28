@@ -3717,6 +3717,7 @@ dependencies = [
  "purge-index",
  "purge-inventory",
  "purge-model",
+ "purge-policy",
  "purge-rpc",
  "purge-scan",
  "purge-source",

@@ -95,6 +95,50 @@ pub const MUST_CLAIM: &[&str] = &[
     r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache",
 ];
 
+/// A root the rig does not capture yet (docs/M4_PLAN.md §3.3, I5). It is accepted only for a scanner,
+/// or an older scanner's M4 location, in `purge_policy::band::UNVALIDATED_SCANNERS`, whose candidates
+/// are capped at Likely: nothing of an uncaptured place is ever ticked by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingRoot {
+    /// The declared root's pattern, exactly as the scanner declares it.
+    pub root: &'static str,
+    /// The declaring scanner, or the location id of an older scanner's new place (`REG-PRIVACY/M4`
+    /// for a root of `REG-PRIVACY`): the part before `/` must be the declaring scanner, and the whole
+    /// id must be unvalidated.
+    pub scanner: &'static str,
+    /// Why the rig does not capture it yet.
+    pub why: &'static str,
+}
+
+/// The roots the rig does not capture yet. Lifting I5 (M4_PLAN §6) means capturing a scanner's rows
+/// in the rig and deleting them here. The M4 scanner packages append their rows.
+pub const M4_PENDING_ROOTS: &[PendingRoot] = &[];
+
+/// The pending rows that name no unvalidated scanner or location, one line each.
+pub fn invalid_pending(pending: &[PendingRoot]) -> Vec<String> {
+    pending
+        .iter()
+        .filter(|p| !purge_policy::band::is_unvalidated_scanner(p.scanner))
+        .map(|p| {
+            format!(
+                "pending root {:?} of {}: only a scanner or location in UNVALIDATED_SCANNERS may have one",
+                p.root, p.scanner
+            )
+        })
+        .collect()
+}
+
+/// Whether a pending row accepts the uncovered root `u`: the same pattern, declared by the scanner the
+/// row names (before any `/`), and the row's id unvalidated.
+pub fn pending_accepts(u: &Uncovered, pending: &[PendingRoot]) -> bool {
+    pending.iter().any(|p| {
+        let declarer = p.scanner.split('/').next().unwrap_or(p.scanner);
+        p.root == u.root.pattern
+            && declarer.eq_ignore_ascii_case(u.scanner)
+            && purge_policy::band::is_unvalidated_scanner(p.scanner)
+    })
+}
+
 /// The fewest scanners the catalog may hold (M1b: 19 + 14).
 pub const MIN_SCANNERS: usize = 33;
 
@@ -308,12 +352,25 @@ pub fn run() -> Result<bool> {
     for meta in &metas {
         roots += meta.captured_roots.len();
         for u in check_scanner(meta, &RIG) {
+            if pending_accepts(&u, M4_PENDING_ROOTS) {
+                println!(
+                    "scanner-coverage: {}: root {:?} pending (not captured by the rig yet; capped at \
+                     Likely)",
+                    u.scanner, u.root.pattern
+                );
+                continue;
+            }
             ok = false;
             eprintln!(
                 "scanner-coverage: {}: root {:?} (depth {:?}): {}",
                 u.scanner, u.root.pattern, u.root.depth, u.reason
             );
         }
+    }
+
+    for line in invalid_pending(M4_PENDING_ROOTS) {
+        ok = false;
+        eprintln!("scanner-coverage: {line}");
     }
 
     for place in MUST_CLAIM {
@@ -381,8 +438,66 @@ mod tests {
         let metas = catalog::metadata();
         assert!(metas.len() >= 18);
         for m in &metas {
-            assert_eq!(check_scanner(m, &RIG), Vec::new(), "{}", m.id);
+            let open: Vec<Uncovered> = check_scanner(m, &RIG)
+                .into_iter()
+                .filter(|u| !pending_accepts(u, M4_PENDING_ROOTS))
+                .collect();
+            assert_eq!(open, Vec::new(), "{}", m.id);
         }
+        assert_eq!(invalid_pending(M4_PENDING_ROOTS), Vec::<String>::new());
+    }
+
+    /// M4 (I5): a pending root is accepted only for an unvalidated scanner, or for an older scanner's
+    /// root under its M4 location id; never for a validated scanner, another scanner or another root.
+    #[test]
+    fn pending_roots_only_for_unvalidated_scanners_and_locations() {
+        let pattern = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage";
+        let uncovered = |scanner: &'static str| Uncovered {
+            scanner,
+            root: RootSpec::reg(pattern, None),
+            reason: "test".into(),
+        };
+        let row = |scanner: &'static str| PendingRoot {
+            root: pattern,
+            scanner,
+            why: "test",
+        };
+        assert!(pending_accepts(
+            &uncovered("REG-PRIVACY"),
+            &[row("REG-PRIVACY/M4")]
+        ));
+        assert!(pending_accepts(
+            &uncovered("REG-NOTIFY"),
+            &[row("REG-NOTIFY")]
+        ));
+        assert!(pending_accepts(
+            &uncovered("COM-SHELLEX"),
+            &[row("COM-SHELLEX/M4")]
+        ));
+        // A validated scanner, a location of another scanner, an unknown location, another root.
+        assert!(!pending_accepts(
+            &uncovered("REG-PRIVACY"),
+            &[row("REG-PRIVACY")]
+        ));
+        assert!(!pending_accepts(
+            &uncovered("REG-DIAG"),
+            &[row("REG-PRIVACY/M4")]
+        ));
+        assert!(!pending_accepts(
+            &uncovered("REG-PRIVACY"),
+            &[row("REG-PRIVACY/M5")]
+        ));
+        let mut other = uncovered("REG-NOTIFY");
+        other.root = RootSpec::reg(r"HKLM\SOFTWARE\Other", None);
+        assert!(!pending_accepts(&other, &[row("REG-NOTIFY")]));
+        assert_eq!(
+            invalid_pending(&[row("REG-PRIVACY/M4"), row("X-KB")]).len(),
+            0
+        );
+        assert_eq!(
+            invalid_pending(&[row("REG-PRIVACY"), row("FS-INSTALLDIR")]).len(),
+            2
+        );
     }
 
     #[test]

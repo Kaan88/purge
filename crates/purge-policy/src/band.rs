@@ -65,10 +65,12 @@
 //!
 //! # M4 (policy `m4.1`, docs/M4_PLAN.md §3.2 and §5)
 //!
-//! Every M4 rule only lowers. A candidate with no knowledge rule, from a scanner not in
-//! [`UNVALIDATED_SCANNERS`], with no evidence merged in from such a scanner and without
-//! `Blocker::OtherProfile` is decided exactly as under `bl.1` (tests/m4_bands.rs and the unchanged
-//! golden tables).
+//! No M4 rule makes anything Safe or ticked. They lower, with one exception: a suggestion (a knowledge
+//! rule, or evidence of an unvalidated scanner or location) still counts toward the score of rule 4,
+//! so it can lift a Weak item to Likely: shown, never ticked. A candidate with no knowledge rule, from
+//! a scanner not in [`UNVALIDATED_SCANNERS`], with no evidence stamped with such a scanner or location
+//! and without `Blocker::OtherProfile` is decided exactly as under `bl.1` (tests/m4_bands.rs and the
+//! unchanged golden tables).
 //!
 //! - **I6, packs only suggest.** `EvidenceKind::KnowledgeRule` is Tier B in the model (rule 1 never
 //!   believes a stored tier above that), and it is a *suggestion* ([`is_suggestion`]): its weight does
@@ -134,7 +136,21 @@ pub const UNVALIDATED_SCANNERS: &[&str] = &[
     "X-CLICKONCE",
     "X-KB",
     "X-SYSTIDY",
+    // M4 locations of older scanners (M4_PLAN §5.2 item 7). A candidate from one of them keeps its
+    // scanner's id (`REG-PRIVACY`, …) and every piece of its evidence carries the location id under
+    // `SCANNER_KEY` (`purge_scan::framework::CandidateBuilder::new_location`), so it is a suggestion
+    // and never reaches Safe. Users: M4-SCAN-REG2 (`REG-PRIVACY/M4`: FeatureUsage,
+    // `Search\JumplistData`; `REG-DIAG/M4`: `WINEVT\Publishers`, HeapLeakDetection, Audio
+    // PolicyConfig) and M4-SCAN-COM (`COM-SHELLEX/M4`: the handler kinds added in M4).
+    "REG-PRIVACY/M4",
+    "REG-DIAG/M4",
+    "COM-SHELLEX/M4",
 ];
+
+/// The location ids of [`UNVALIDATED_SCANNERS`]: new places an older, validated scanner reads in M4.
+/// They never name a scanner of the catalog, only the evidence stamp of
+/// `CandidateBuilder::new_location`.
+pub const UNVALIDATED_LOCATIONS: &[&str] = &["REG-PRIVACY/M4", "REG-DIAG/M4", "COM-SHELLEX/M4"];
 
 /// Whether `scanner` is in [`UNVALIDATED_SCANNERS`] (trimmed, without regard to case: a spelling that
 /// differs only so is capped too).
@@ -151,6 +167,11 @@ pub fn is_unvalidated_scanner(scanner: &str) -> bool {
 /// [`UNVALIDATED_SCANNERS`] (its [`explain::SCANNER_KEY`] detail). Such evidence counts toward the score
 /// a decision reports and toward Likely, but not toward the S ≥ 8 of rule 3 or rule 6, and it is never
 /// the supporting Tier A evidence.
+///
+/// Every gate that Tier A evidence opens on the way to Safe must ask this too, and does: here the
+/// declared-segment harm exception; in `purge-plan` the deny-list exemptions (`deny_exemptions`), the
+/// blast-radius limit of a proven root (`too_large`) and the pending marker of a container
+/// (`empty_after::is_pending`). A new gate that reads evidence must do the same.
 #[must_use]
 pub fn is_suggestion(evidence: &Evidence) -> bool {
     evidence.kind == EvidenceKind::KnowledgeRule
@@ -158,6 +179,27 @@ pub fn is_suggestion(evidence: &Evidence) -> bool {
             .detail
             .get(explain::SCANNER_KEY)
             .is_some_and(is_unvalidated_scanner)
+}
+
+/// Whether `candidate` is wholly the work of code without rig coverage (I5), for the broker's
+/// `NewScanner` row mark: its scanner is in [`UNVALIDATED_SCANNERS`], or it has positive evidence and
+/// every piece of it is stamped with an unvalidated scanner or location (a candidate of a new location
+/// of an older scanner). A validated scanner's candidate that merely has such evidence merged in is
+/// not: it is decided on its own evidence, and a tick it gets is not the new code's.
+#[must_use]
+pub fn is_new_scanner_item(candidate: &Candidate) -> bool {
+    let stamped = |e: &Evidence| {
+        e.detail
+            .get(explain::SCANNER_KEY)
+            .is_some_and(is_unvalidated_scanner)
+    };
+    let mut positive = candidate
+        .evidence
+        .iter()
+        .filter(|e| e.tier != Tier::Ai && effective_weight(e) > 0)
+        .peekable();
+    is_unvalidated_scanner(&candidate.scanner)
+        || (positive.peek().is_some() && positive.all(stamped))
 }
 
 /// Whether a target is machine-wide or belongs to one user, for Rule T (§5.3).
@@ -410,6 +452,8 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
             .filter(|e| {
                 tier_of(e) == Tier::A
                     && effective_weight(e) > 0
+                    // M4 (I5, I6): a suggestion never earns the harm exception.
+                    && !is_suggestion(e)
                     && (e.scope == Scope::Value || e.kind == EvidenceKind::InsideInstallRoot)
             })
             .map(|e| e.kind),
