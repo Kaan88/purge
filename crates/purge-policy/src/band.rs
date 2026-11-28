@@ -34,8 +34,8 @@
 //!    app's own data folder named after the product (a `UserData` path with the `UserData` blocker and
 //!    `ProductSubfolderOfVendor` about that path, without `GenericName`): shown, and by its category and
 //!    blocker never Safe; otherwise **Weak**.
-//! 5. **Caps.** A `Signature` candidate is at most Likely (no shipped-and-anchored knowledge rule exists in
-//!    M1a). A `ProbeAgent` candidate needs engine Tier A for Safe like any other, and is never preselected.
+//! 5. **Caps.** A `Signature` candidate is at most Likely (no shipped-and-anchored knowledge rule exists,
+//!    up to and including M4). A `ProbeAgent` candidate needs engine Tier A for Safe like any other, and is never preselected.
 //! 6. **Mode rules.** `external`: Safe only if the supporting Tier A evidence is `AdminOnly` and the score
 //!    over admin-only evidence is still ≥ 8. `forced`, or verify-gone not passed
 //!    (`VerifyGone::is_passed`): Safe is shown as Likely.
@@ -62,6 +62,27 @@
 //!
 //! With trust Exact or None and no such detail fact nothing is capped and every rule above decides as it
 //! did under policy `m1b.1`. Rule 7 (Ai) is untouched.
+//!
+//! # M4 (policy `m4.1`, docs/M4_PLAN.md §3.2 and §5)
+//!
+//! Every M4 rule only lowers. A candidate with no knowledge rule, from a scanner not in
+//! [`UNVALIDATED_SCANNERS`], with no evidence merged in from such a scanner and without
+//! `Blocker::OtherProfile` is decided exactly as under `bl.1` (tests/m4_bands.rs and the unchanged
+//! golden tables).
+//!
+//! - **I6, packs only suggest.** `EvidenceKind::KnowledgeRule` is Tier B in the model (rule 1 never
+//!   believes a stored tier above that), and it is a *suggestion* ([`is_suggestion`]): its weight does
+//!   not count toward the S ≥ 8 of rule 3 nor toward the admin-only score of rule 6. So a knowledge rule
+//!   alone is at most Likely, and beside real Tier A evidence the item is Safe only if that evidence is
+//!   Safe without it. [`Note::KnowledgeRuleOnly`] says so when the rule alone would have tipped it.
+//! - **I5, unvalidated scanners.** A candidate whose `scanner` is in [`UNVALIDATED_SCANNERS`] is at most
+//!   Likely and never preselected ([`Note::ScannerNotValidated`]), applied after rule 4 and before the
+//!   origin caps of rule 5. Evidence merged into another scanner's candidate from such a scanner is a
+//!   suggestion too, so it cannot carry an older scanner's candidate into Safe either (the same note).
+//! - **I7, other profiles.** `Blocker::OtherProfile` is hard, so rule 2 makes the item Blocked in every
+//!   mode.
+//! - **I4** is rule 6 as before: in a forced scan, or when verify-gone did not pass, nothing is Safe and
+//!   nothing is preselected (the property test of tests/m4_bands.rs).
 
 use purge_model::{
     Action, Band, BaselineTrust, Blocker, Candidate, Category, Decision, Evidence, EvidenceKind,
@@ -74,7 +95,70 @@ use crate::score::{LIKELY_MIN, SAFE_MIN, effective_weight, score, score_where};
 
 /// Version of the rule set in this crate. Bump it with every change that can alter a decision or an
 /// explanation; the golden tests are keyed by it and it is part of the plan hash.
-pub const POLICY_VERSION: &str = "bl.1";
+///
+/// `m4.1` (M4-POLICY): the rules of the M4 section of the module docs. M5-CONTRACT raises it to `m5.1`.
+/// A bump touches, besides this line: `GOLDEN_VERSION` in `tests/golden.rs` and the line of it that
+/// `tests/m1b_bands.rs` (`m1a_band_table_unchanged`) checks; the version assertions in
+/// `tests/{bl_bands,m1b_bands,m4_bands}.rs`; the golden hashes of `purge-plan/tests/m1b.rs`
+/// (`plan_hash_golden_unchanged`); and `bins/purge-engine/tests/golden/inno.plan-show.txt`
+/// (`PURGE_BLESS=1`). Nothing else may change with the version alone.
+pub const POLICY_VERSION: &str = "m4.1";
+
+/// I5 (docs/M4_PLAN.md §3.2, §5.1): the scanners without rig coverage yet. A candidate whose `scanner`
+/// is one of these is at most Likely and never preselected ([`Note::ScannerNotValidated`]), and evidence
+/// merged into another scanner's candidate from one of these ([`explain::SCANNER_KEY`]) never carries
+/// that candidate into Safe ([`is_suggestion`]). Compared trimmed and without regard to case.
+///
+/// Every scanner id M4 adds is listed, in the catalog order of M4_PLAN §3.3, before the scanner itself
+/// lands, so that no scanner package can forget to add its own. **Append** new unvalidated scanners
+/// (M5 adds `X-TRACE` under a `// M5.` comment). A scanner leaves the list only after the corpus gate
+/// (M4_PLAN §6, "Lifting I5"), with a policy version bump.
+pub const UNVALIDATED_SCANNERS: &[&str] = &[
+    // M4.
+    "REG-EXEKEYED",
+    "REG-NOTIFY",
+    "REG-ACTIVESETUP",
+    "REG-NMH",
+    "REG-OFFICEADDIN",
+    "REG-BROWSEREXT",
+    "CLS-AUTOPLAY",
+    "COM-MEDIA",
+    "FS-PREFETCH",
+    "FS-TEMP",
+    "FS-DOTFILES",
+    "FS-DANGLINGLINKS",
+    "FS-INSTALLERICONS",
+    "SYS-DEFENDER",
+    "SYS-NETWORK",
+    "X-SQUIRREL",
+    "X-CLICKONCE",
+    "X-KB",
+    "X-SYSTIDY",
+];
+
+/// Whether `scanner` is in [`UNVALIDATED_SCANNERS`] (trimmed, without regard to case: a spelling that
+/// differs only so is capped too).
+#[must_use]
+pub fn is_unvalidated_scanner(scanner: &str) -> bool {
+    let scanner = scanner.trim();
+    UNVALIDATED_SCANNERS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(scanner))
+}
+
+/// Whether `evidence` may show an item but never carries it into Safe (M4, I5 and I6): a
+/// [`EvidenceKind::KnowledgeRule`], or evidence that `purge-plan` merged in from a scanner in
+/// [`UNVALIDATED_SCANNERS`] (its [`explain::SCANNER_KEY`] detail). Such evidence counts toward the score
+/// a decision reports and toward Likely, but not toward the S ≥ 8 of rule 3 or rule 6, and it is never
+/// the supporting Tier A evidence.
+#[must_use]
+pub fn is_suggestion(evidence: &Evidence) -> bool {
+    evidence.kind == EvidenceKind::KnowledgeRule
+        || evidence
+            .detail
+            .get(explain::SCANNER_KEY)
+            .is_some_and(is_unvalidated_scanner)
+}
 
 /// Whether a target is machine-wide or belongs to one user, for Rule T (§5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -264,10 +348,16 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
             // record or any other evidence recorded with Object scope does not.
             && (!typed_object || e.kind == EvidenceKind::OwnedSystemObject)
     };
-    let supports = |e: &Evidence| supports_uncapped(e) && !capped(e);
+    // M4 (I5, I6): a knowledge rule or evidence of an unvalidated scanner never supports Safe.
+    let supports = |e: &Evidence| supports_uncapped(e) && !capped(e) && !is_suggestion(e);
 
     let any_tier_a = c.evidence.iter().any(|e| tier_of(e) == Tier::A);
     let supported = c.evidence.iter().any(supports);
+    // Only suggestions (M4) would have supported: no "different kind of item" note then.
+    let support_withheld = !supported
+        && c.evidence
+            .iter()
+            .any(|e| supports_uncapped(e) && !capped(e) && is_suggestion(e));
     // The cap is in play: some evidence that counts (not an Ai note) is capped.
     let cap_applies = c.evidence.iter().any(|e| e.tier != Tier::Ai && capped(e));
     let cap_unstated = cap_applies
@@ -277,13 +367,15 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
             .any(|b| matches!(b, Blocker::BaselineInferred));
     // The cap alone took the support away: without it some capped evidence would have supported.
     let support_capped = !supported && c.evidence.iter().any(|e| supports_uncapped(e) && capped(e));
-    // The score that may carry the item into Safe: capped evidence does not count. Dropping positive
-    // evidence never raises a score, so this is at most `total`, and equal to it when nothing is capped.
-    let safe_score = if cap_applies {
+    // The score that may carry the item into Safe: capped evidence (P-BL-1) and suggestions (M4) do not
+    // count. Dropping positive evidence never raises a score, so this is at most `total`, and equal to it
+    // when nothing is capped and nothing is a suggestion.
+    let uncapped_score = if cap_applies {
         score_where(&c.evidence, |e| !capped(e)).total()
     } else {
         total
     };
+    let safe_score = score_where(&c.evidence, |e| !capped(e) && !is_suggestion(e)).total();
     let rule_t_applied = c
         .evidence
         .iter()
@@ -374,8 +466,30 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
     // Why an item with Tier A evidence is not Safe, where no blocker line already says so.
     if !supported && rule_t_applied {
         notes.push(Note::UserWritableSource);
-    } else if !supported && any_tier_a && !support_capped {
+    } else if !supported && any_tier_a && !support_capped && !support_withheld {
         notes.push(Note::ScopeMismatch);
+    }
+    // M4: the item would have been Safe had the suggestions counted; say which kind held it back.
+    let safe_with_suggestions = !safe
+        && (supported || support_withheld)
+        && uncapped_score >= SAFE_MIN
+        && !soft
+        && harm <= Harm::Low
+        && category_ok
+        && actionable;
+    if safe_with_suggestions {
+        if c.evidence
+            .iter()
+            .any(|e| e.kind != EvidenceKind::KnowledgeRule && is_suggestion(e))
+        {
+            notes.push(Note::ScannerNotValidated);
+        }
+        if c.evidence
+            .iter()
+            .any(|e| e.kind == EvidenceKind::KnowledgeRule && e.tier != Tier::Ai)
+        {
+            notes.push(Note::KnowledgeRuleOnly);
+        }
     }
     if strong && !category_ok {
         notes.push(Note::CategoryNeverPreselected);
@@ -399,6 +513,13 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         notes.push(Note::DeclaredSegment);
     }
 
+    // I5 (M4): a scanner without rig coverage never emits Safe.
+    let unvalidated = is_unvalidated_scanner(&c.scanner);
+    if band == Band::Safe && unvalidated {
+        band = Band::Likely;
+        notes.push(Note::ScannerNotValidated);
+    }
+
     // Caps by origin.
     if band == Band::Safe && c.origin == Origin::Signature {
         band = Band::Likely;
@@ -407,8 +528,9 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
 
     // Mode rules.
     if band == Band::Safe && ctx.mode == ScanMode::External {
-        // Capped evidence counts no more here than in rule 3 (P-BL-1).
-        let admin = |e: &Evidence| e.trust == SourceTrust::AdminOnly && !capped(e);
+        // Capped evidence (P-BL-1) and suggestions (M4) count no more here than in rule 3.
+        let admin =
+            |e: &Evidence| e.trust == SourceTrust::AdminOnly && !capped(e) && !is_suggestion(e);
         let admin_supported = c.evidence.iter().any(|e| admin(e) && supports(e));
         if !admin_supported || score_where(&c.evidence, admin).total() < SAFE_MIN {
             band = Band::Likely;
@@ -442,7 +564,8 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         }
     }
 
-    let preselected = band == Band::Safe && c.origin != Origin::ProbeAgent;
+    // The unvalidated-scanner test again, belt and braces: such a candidate cannot be Safe here.
+    let preselected = band == Band::Safe && c.origin != Origin::ProbeAgent && !unvalidated;
     if band == Band::Safe && !preselected {
         notes.push(Note::AgentProposed);
     }
