@@ -14,7 +14,7 @@
 //! | Code | [`Exit`] | When |
 //! |---|---|---|
 //! | 0 | `Ok` | success |
-//! | 1 | `NotImplemented` | `kb lint` (a later milestone) |
+//! | 1 | `NotImplemented` | `kb lint --baselines`: the conflict check against baselines (after 1.0) |
 //! | 2 | `Usage` | a usage error or a broken precondition (unknown program id, unreadable input file, `--mode post` without an uninstall window, no quiet uninstall command; an unknown session, a store that is not installed, a malformed fault or clock variable) |
 //! | 3 | `Runtime` | a runtime error (an output file cannot be written) |
 //! | 4 | `UninstallFailed` | the uninstaller failed, was cancelled or timed out (`run.json` is still written) |
@@ -26,6 +26,8 @@
 //! | 10 | `Partial` | the run did not commit, or an item did not end done; a purge item was not deleted (the document is written) |
 //! | 11 | `UndoConflicts` | an undo (or a rollback) ended with conflicts or failures (the document is written) |
 //! | 12 | `Unrecorded` | the session was not closed (a later recovery finishes it), or its report or index entry could not be written; a purge whose index entry was not updated (the document is written) |
+//!
+//! | 13 | `LintFailed` | `kb lint`: a pack failed the lint (each problem is a line on stderr) |
 //!
 //! When several apply, the higher code is returned: 12 takes precedence over 10 and 11. The document
 //! still states the outcome (the run's state and item outcomes, the undo's counts, each purge result),
@@ -59,8 +61,8 @@ use purge_source::metered::{Meter, MeterSnapshot};
 
 use crate::pipeline::{self, PipelineError, Scanned, Settings, Sources};
 use args::{
-    ExecVerb, HarvestArgs, InventoryArgs, Invocation, PlanShowArgs, ScanArgs, ScanFrom, USAGE,
-    UninstallArgs, WalkFloorArgs,
+    ExecVerb, HarvestArgs, InventoryArgs, Invocation, KbLintArgs, PlanShowArgs, ScanArgs, ScanFrom,
+    USAGE, UninstallArgs, WalkFloorArgs,
 };
 
 /// The process exit code of a CLI run.
@@ -92,11 +94,13 @@ pub enum Exit {
     UndoConflicts,
     /// 12: the session was not closed, or its report or index entry was not written.
     Unrecorded,
+    /// 13: a knowledge pack failed the lint.
+    LintFailed,
 }
 
 impl Exit {
     /// Every exit code, in numeric order.
-    pub const ALL: [Exit; 13] = [
+    pub const ALL: [Exit; 14] = [
         Exit::Ok,
         Exit::NotImplemented,
         Exit::Usage,
@@ -110,6 +114,7 @@ impl Exit {
         Exit::Partial,
         Exit::UndoConflicts,
         Exit::Unrecorded,
+        Exit::LintFailed,
     ];
 
     /// The numeric exit code.
@@ -128,6 +133,7 @@ impl Exit {
             Exit::Partial => 10,
             Exit::UndoConflicts => 11,
             Exit::Unrecorded => 12,
+            Exit::LintFailed => 13,
         }
     }
 
@@ -155,6 +161,7 @@ impl Exit {
             Exit::Unrecorded => {
                 "session not closed, or its report or index entry not written (the document is still written; takes precedence over 10 and 11, which stderr then names)"
             }
+            Exit::LintFailed => "a knowledge pack failed the lint (kb lint)",
         }
     }
 }
@@ -397,6 +404,7 @@ fn run_inner(
         Invocation::Uninstall(a) => with_local_build(env, |env| uninstall(&a, env, started)),
         Invocation::Scan(a) => with_local_build(env, |env| scan(&a, env, started)),
         Invocation::PlanShow(a) => plan_show(&a, env),
+        Invocation::KbLint(a) => kb_lint(&a, env),
         Invocation::BaselineBuild(a) => baseline::build_verb(
             &a,
             env,
@@ -770,6 +778,57 @@ fn plan_show(a: &PlanShowArgs, env: &mut Env<'_>) -> Exit {
     env.emit(None, &text, "plan table")
 }
 
+/// The largest pack file `kb lint` reads; a pack is a few kilobytes.
+const MAX_PACK_BYTES: u64 = 1 << 20;
+
+/// `kb lint`: each file is parsed and linted (`purge_kb::lint_json`) against the deny list of a sample
+/// system (`GuardEnv::sample`), so the verdict is the same on every machine and in CI; the guard checks
+/// the real system's facts again at scan time. One line per file on stdout (`ok <file>: <id> v<n>`),
+/// one line per problem on stderr. The file is read here, never by `purge-kb`, and nothing it holds
+/// becomes part of a pack set a scan uses (I6).
+fn kb_lint(a: &KbLintArgs, env: &mut Env<'_>) -> Exit {
+    let deny = purge_guard::deny::DenyList::compile(&purge_guard::canon::GuardEnv::sample());
+    let mut failed = false;
+    for path in &a.packs {
+        let text = match read_pack(path) {
+            Ok(text) => text,
+            Err(e) => {
+                env.error(&format!("cannot read {}: {e}", path.display()));
+                return Exit::Usage;
+            }
+        };
+        match purge_kb::lint_json(&text, &deny) {
+            Ok(pack) => {
+                let _ = writeln!(
+                    env.stdout,
+                    "ok {}: {} v{}",
+                    path.display(),
+                    pack.id,
+                    pack.version
+                );
+            }
+            Err(errors) => {
+                failed = true;
+                for e in errors {
+                    let _ = writeln!(env.stderr, "{}: {e}", path.display());
+                }
+            }
+        }
+    }
+    if failed { Exit::LintFailed } else { Exit::Ok }
+}
+
+fn read_pack(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a file".into());
+    }
+    if meta.len() > MAX_PACK_BYTES {
+        return Err(format!("larger than {MAX_PACK_BYTES} bytes"));
+    }
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,10 +873,14 @@ mod tests {
     }
 
     fn run_line(line: &str) -> (Exit, String, String) {
+        run_args(line.split_whitespace().map(String::from).collect())
+    }
+
+    /// [`run_line`] with the arguments given one by one (a path may hold a space).
+    fn run_args(args: Vec<String>) -> (Exit, String, String) {
         let fixture = Fixture::new();
         let mut host = NoHost;
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
         let exit = run(
             &args,
             &mut Env {
@@ -839,7 +902,7 @@ mod tests {
     #[test]
     fn exit_codes_are_the_documented_numbers() {
         let codes: Vec<u8> = Exit::ALL.iter().map(|e| e.code()).collect();
-        assert_eq!(codes, (0..=12).collect::<Vec<u8>>());
+        assert_eq!(codes, (0..=13).collect::<Vec<u8>>());
         // The help prints the same table, one code per line.
         for exit in Exit::ALL {
             let line = format!("{:>4}  {}\n", exit.code(), exit.meaning());
@@ -996,11 +1059,70 @@ mod tests {
 
     #[test]
     fn later_milestones_report_not_implemented() {
-        let line = "kb lint a.json";
+        let line = "kb lint a.json --baselines vm/baselines";
         let (exit, out, err) = run_line(line);
         assert_eq!(exit, Exit::NotImplemented, "{line}");
         assert!(out.is_empty(), "{line}");
         assert!(err.contains("not implemented yet"), "{line}: {err}");
+    }
+
+    /// `kb lint` passes a good pack, names each problem of a bad one with its file, and refuses a
+    /// file it cannot read as a usage error.
+    #[test]
+    fn kb_lint_checks_each_file() {
+        let dir = std::env::temp_dir().join(format!("purge-kb-lint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        let bad = dir.join("bad.json");
+        std::fs::write(
+            &good,
+            r#"{"id":"good-app","version":2,"title":"Good","match":[{"program":"Good","arp_name":"Good App*"}],"leftovers":[{"at":"%APPDATA%\Good App"}],"max_weight":4}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &bad,
+            r#"{"id":"bad-app","version":1,"title":"Bad","match":[{"program":"Bad","arp_name":"Bad App*"}],"leftovers":[{"at":"%APPDATA%\Microsoft\Protect"},{"at":"%USERPROFILE%\.ssh"}],"max_weight":8,"tier":"A"}"#,
+        )
+        .unwrap();
+        let g = good.display().to_string();
+        let b = bad.display().to_string();
+
+        let lint = |files: &[&String]| {
+            let mut args = vec!["kb".to_owned(), "lint".to_owned()];
+            args.extend(files.iter().map(|f| (*f).clone()));
+            run_args(args)
+        };
+        let (exit, out, err) = lint(&[&g]);
+        assert_eq!(exit, Exit::Ok, "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "ok {g}: good-app v2
+"
+            )
+        );
+
+        let (exit, _, err) = lint(&[&b]);
+        assert_eq!(exit, Exit::LintFailed, "{err}");
+        assert!(err.contains("unknown field \"tier\""), "{err}");
+
+        // Without the unknown field, every rule problem is named.
+        let text = std::fs::read_to_string(&bad)
+            .unwrap()
+            .replace(r#","tier":"A""#, "");
+        std::fs::write(&bad, text).unwrap();
+        let (exit, out, err) = lint(&[&g, &b]);
+        assert_eq!(exit, Exit::LintFailed, "{err}");
+        assert!(out.contains("good-app v2"), "{out}");
+        assert!(err.contains("secrets store"), "{err}");
+        assert!(err.contains(".ssh"), "{err}");
+        assert!(err.contains("max_weight 8"), "{err}");
+        assert!(err.lines().all(|l| l.starts_with(&b)), "{err}");
+
+        let missing = dir.join("missing.json").display().to_string();
+        let (exit, _, err) = lint(&[&missing]);
+        assert_eq!(exit, Exit::Usage, "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Without `rig-exec`, every executor verb is refused with its own code before anything is read.
