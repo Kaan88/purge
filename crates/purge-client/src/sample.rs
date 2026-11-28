@@ -221,6 +221,18 @@ impl SampleEngine {
     }
 }
 
+/// The sample's entry `id`, as its inventory holds it, for the sample broker (M4): whether it
+/// registers an uninstall command (`uninstall.prepare` answers `no_command` for one that does
+/// not, as the real broker will) and its install folder (a folder to force remove that is or
+/// lies in it is refused as another program's). `None` for an id the sample does not list.
+pub fn sample_entry(id: &ProgramId) -> Option<InventoryEntry> {
+    serde_json::from_str::<InventoryDoc>(INVENTORY)
+        .ok()?
+        .entries
+        .into_iter()
+        .find(|e| e.program_id == *id)
+}
+
 /// The sample's knowledge packs: two of the first packs of docs/M4_PLAN.md F6, as `kb.list`
 /// answers them.
 pub fn sample_packs() -> KbList {
@@ -455,6 +467,19 @@ mod tests {
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(names, ["Notion", "Slack"]);
+    }
+
+    /// M4: the sample broker reads an entry's command and folder from the sample's inventory.
+    #[test]
+    fn the_sample_entries_say_their_command_and_folder() {
+        let id = |s: &str| s.parse::<ProgramId>().expect("a program id");
+        let unnamed =
+            sample_entry(&id("HKLM|32|{E7F8A9B0-C1D2-4E3F-A4B5-C6D7E8F9A0B1}")).expect("listed");
+        assert!(unnamed.uninstall_string.is_none());
+        let keepass = sample_entry(&id("HKLM|64|KeePassXC")).expect("listed");
+        assert!(keepass.uninstall_string.is_some());
+        assert!(keepass.install_location.is_some());
+        assert!(sample_entry(&id("HKLM|64|NotListed")).is_none());
     }
 
     /// M4: the sample lists knowledge packs, so the Settings card can be built on `--sample`.

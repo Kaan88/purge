@@ -1931,6 +1931,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(flow_steps());
     s.extend(appearance_steps());
     s.extend(bold_steps());
+    s.extend(force_steps());
     s
 }
 
@@ -2734,6 +2735,598 @@ fn bold_steps() -> Vec<Step> {
                 Ok("standard again".to_string())
             },
             settle: 700,
+        },
+    ]
+}
+
+// ---- forced removal (M4-FORCE-UI, docs/M4_PLAN.md F1 and F2) --------------------------------------
+
+/// Every bar's text on the page as the last frame declared it ("Title Message").
+fn bar_texts(app: &PurgeApp) -> Vec<String> {
+    app.ctls
+        .iter()
+        .filter(|c| c.id.0 == "InfoBarHost")
+        .map(|c| c.label.clone())
+        .collect()
+}
+
+fn label_of(app: &PurgeApp, name: &'static str) -> String {
+    app.ctl(id(name))
+        .map(|c| c.label.clone())
+        .unwrap_or_default()
+}
+
+fn enabled(app: &PurgeApp, name: &'static str) -> bool {
+    app.ctl(id(name)).is_some_and(|c| !c.disabled)
+}
+
+/// The force-remove dialog is open with these controls, and the keyboard is on `start`.
+fn force_open(app: &PurgeApp, title: &str, start: &'static str) -> Result<String, String> {
+    want(
+        app.model.flow.force.is_some(),
+        "the force-remove dialog is open",
+    )?;
+    let shown = label_of(app, "DialogTitle");
+    want(shown == title, format!("the title is {shown:?}"))?;
+    for name in [
+        "DialogText",
+        "ForceUnderstandBox",
+        "DialogPrimaryButton",
+        "DialogCloseButton",
+    ] {
+        has(app, name)?;
+    }
+    want(
+        app.ctl(id("ForceUnderstandBox"))
+            .is_some_and(|c| c.modal && c.role == Role::Check(Some(false))),
+        "the box starts empty, inside the dialog",
+    )?;
+    want(
+        !enabled(app, "DialogPrimaryButton"),
+        "Force remove waits for the box",
+    )?;
+    want(
+        app.focus.focused() == Some(id(start)),
+        format!(
+            "the keyboard starts on {start}, is on {:?}",
+            app.focus.focused()
+        ),
+    )?;
+    want(!app.model.flow.page.is_busy(), "nothing runs yet")?;
+    Ok(format!("'{shown}', keyboard on {start}"))
+}
+
+/// The forced removal's Leftovers page: the review, nothing ticked, the forced bar in the words
+/// of a removal the user chose.
+fn forced_review(app: &PurgeApp) -> Result<Vec<String>, String> {
+    want(!app.model.flow.page.is_busy(), "the run ended")?;
+    // The standard look shows the review on the pipeline page (D2's flow), the others on the
+    // Leftovers page.
+    want(
+        matches!(app.model.page, Page::Leftovers | Page::Pipeline),
+        format!("on the review, is {:?}", app.model.page),
+    )?;
+    let l = &app.model.flow.leftovers;
+    want(
+        l.phase() == LeftoversPhase::Review,
+        format!("the review is there, is {:?}", l.phase()),
+    )?;
+    want(l.is_forced(), "the scan is forced")?;
+    want(
+        !l.items().is_empty() && l.items().iter().all(|i| !i.checked && !i.preselected),
+        "nothing is ticked",
+    )?;
+    want(l.selected_count() == 0, "zero ticked")?;
+    for c in &app.ctls {
+        if c.id.0 == "ItemTick" {
+            want(
+                c.role == Role::Check(Some(false)),
+                "every box is drawn empty",
+            )?;
+        }
+    }
+    let sub = l.subtitle();
+    want(
+        sub.contains("Forced scan"),
+        format!("the mode line is {sub:?}"),
+    )?;
+    let bars = bar_texts(app);
+    want(
+        bars.iter().any(|b| {
+            b.contains("Nothing is ticked for you.")
+                && b.contains("You chose a forced removal, so nothing is ticked for you.")
+        }),
+        format!("the forced bar says it was chosen: {bars:?}"),
+    )?;
+    Ok(bars)
+}
+
+fn force_steps() -> Vec<Step> {
+    vec![
+        // F1: an entry with no uninstall command: its Uninstall runs nothing and offers Force
+        // remove; from then on the Programs page says why it cannot be uninstalled.
+        Step {
+            name: "force-no-uninstaller",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                // An empty search: Esc in the field clears what an earlier step left there.
+                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.click(cx, id("TabUnnamed"));
+                refocus(app, cx);
+                let pr = &app.model.programs;
+                let row = pr
+                    .rows
+                    .iter()
+                    .position(|&n| pr.all[n].name.starts_with("{E7F8"))
+                    .unwrap_or(0);
+                click_row(app, cx, row);
+            },
+            check: |app| {
+                let shown = label_of(app, "DName");
+                want(
+                    shown.starts_with("{E7F8"),
+                    format!("the unnamed entry is selected, the pane shows {shown:?}"),
+                )?;
+                want(
+                    enabled(app, "DUninstallButton"),
+                    "Uninstall is offered until Purge knows better",
+                )?;
+                Ok(shown)
+            },
+            settle: 900,
+        },
+        Step {
+            name: "force-no-uninstaller-runs-nothing",
+            act: |app, cx| {
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "on the Uninstall page")?;
+                want(!app.model.flow.page.is_busy(), "the run stopped")?;
+                want(
+                    app.model.flow.confirm.is_none(),
+                    "no confirmation: nothing can run",
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| {
+                        b.starts_with("Its uninstaller cannot run. No uninstaller is registered.")
+                    }),
+                    format!("a bar says why: {bars:?}"),
+                )?;
+                want(
+                    app.ctls
+                        .iter()
+                        .any(|c| c.id.0 == "BarButton" && c.label == "Force remove…"),
+                    "the bar offers Force remove",
+                )?;
+                Ok(bars.join(" | "))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "force-from-the-bar",
+            act: |app, cx| {
+                if let Some(b) = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "BarButton" && c.label == "Force remove…")
+                    .map(|c| c.id)
+                {
+                    app.click(cx, b);
+                }
+            },
+            check: |app| {
+                let title = label_of(app, "DialogTitle");
+                want(
+                    title.starts_with("Force remove {E7F8"),
+                    format!("the dialog is the program's: {title:?}"),
+                )?;
+                let t = title.clone();
+                force_open(app, &t, "DialogCloseButton")
+            },
+            settle: 800,
+        },
+        Step {
+            name: "force-no-uninstaller-programs",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+            },
+            check: |app| {
+                want(app.model.flow.force.is_none(), "Esc closed the dialog")?;
+                let why = label_of(app, "DNoUninstallerText");
+                want(
+                    why == "No uninstaller is registered.",
+                    format!("DNoUninstallerText says {why:?}"),
+                )?;
+                want(
+                    app.ctl(id("DUninstallButton")).is_some_and(|c| c.disabled),
+                    "the details pane's Uninstall is disabled",
+                )?;
+                want(enabled(app, "DForceRemoveButton"), "Force remove stays")?;
+                Ok(why)
+            },
+            settle: 900,
+        },
+        Step {
+            name: "force-dialog-opens",
+            act: |app, cx| {
+                app.click(cx, id("TabApps"));
+                retype_search(app, cx, "keepass");
+                refocus(app, cx);
+                click_row(app, cx, 0);
+                app.click(cx, id("DForceRemoveButton"));
+            },
+            check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
+            settle: 900,
+        },
+        Step {
+            name: "force-primary-waits-for-the-box",
+            act: |app, cx| {
+                app.click(cx, id("DialogPrimaryButton"));
+            },
+            check: |app| {
+                want(app.model.flow.force.is_some(), "still open")?;
+                want(!app.model.flow.page.is_busy(), "nothing started")?;
+                want(app.model.page == Page::Programs, "still on Programs")?;
+                Ok("unticked: Force remove does nothing".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "force-tab-stays-in-dialog",
+            act: |app, cx| {
+                app.visited = tab_round(app, cx, false);
+            },
+            check: |app| {
+                let inside = focusable(app, true);
+                let seen: HashSet<Id> = app.visited.iter().copied().collect();
+                want(
+                    seen == inside,
+                    format!("Tab visited {seen:?}, the dialog has {inside:?}"),
+                )?;
+                want(
+                    seen.contains(&id("ForceUnderstandBox"))
+                        && seen.contains(&id("DialogCloseButton")),
+                    "the box and Not now are reached",
+                )?;
+                Ok(format!("{} stops, all in the dialog", seen.len()))
+            },
+            settle: 300,
+        },
+        Step {
+            name: "force-esc-closes",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(app.model.flow.force.is_none(), "closed")?;
+                want(!app.model.flow.page.is_busy(), "nothing runs")?;
+                want(
+                    app.focus.focused() == Some(id("DForceRemoveButton")),
+                    format!(
+                        "the keyboard is back on Force remove, is on {:?}",
+                        app.focus.focused()
+                    ),
+                )?;
+                Ok("closed by Esc; keyboard back".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "force-dialog-by-key",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
+            settle: 700,
+        },
+        Step {
+            name: "force-not-now-closes",
+            act: |app, cx| {
+                app.click(cx, id("DialogCloseButton"));
+            },
+            check: |app| {
+                want(app.model.flow.force.is_none(), "Not now closed it")?;
+                want(!app.model.flow.page.is_busy(), "nothing runs")?;
+                want(
+                    app.focus.focused() == Some(id("DForceRemoveButton")),
+                    format!(
+                        "the keyboard is back on Force remove, is on {:?}",
+                        app.focus.focused()
+                    ),
+                )?;
+                Ok("closed by Not now; keyboard back".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "force-dialog-third",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Space, NONE);
+            },
+            check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
+            settle: 700,
+        },
+        Step {
+            name: "force-box-ticked",
+            act: |app, cx| {
+                app.click(cx, id("ForceUnderstandBox"));
+            },
+            check: |app| {
+                let d = app.model.flow.force.as_ref().ok_or("closed")?;
+                want(d.understood(), "ticked")?;
+                want(
+                    app.ctl(id("ForceUnderstandBox"))
+                        .is_some_and(|c| c.role == Role::Check(Some(true))),
+                    "drawn ticked",
+                )?;
+                want(
+                    enabled(app, "DialogPrimaryButton"),
+                    "Force remove can fire now",
+                )?;
+                Ok("ticked and armed".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "force-confirm-runs",
+            act: |app, cx| {
+                app.click(cx, id("DialogPrimaryButton"));
+            },
+            check: |app| {
+                want(app.model.flow.force.is_none(), "the dialog closed")?;
+                want(app.model.page == Page::Pipeline, "on the Uninstall page")?;
+                want(app.model.flow.page.is_forcing(), "a forced removal runs")?;
+                has(app, "StepperHost")?;
+                let step2 = app
+                    .ctl(Id("Step", 2))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    step2.starts_with("2. Uninstaller not run (forced removal)"),
+                    format!("step 2 reads {step2:?}"),
+                )?;
+                want(
+                    app.ctl(id("CommandText")).is_none(),
+                    "no command: nothing runs",
+                )?;
+                Ok(step2)
+            },
+            settle: 1500,
+        },
+        Step {
+            name: "force-reaches-leftovers",
+            act: nothing,
+            check: |app| {
+                let step2 = app
+                    .model
+                    .flow
+                    .page
+                    .view(app.model.flow_env())
+                    .steps
+                    .get(1)
+                    .map(|s| s.state);
+                want(
+                    step2 == Some(purge_ui_model::pipeline::StepState::Skipped),
+                    format!("step 2 is skipped, is {step2:?}"),
+                )?;
+                let bars = forced_review(app)?;
+                want(
+                    bars.iter().any(|b| {
+                        b.contains(
+                            "Windows Installer still lists KeePassXC; its registration is kept. Use Uninstall to remove it.",
+                        )
+                    }),
+                    format!("the Windows Installer bar: {bars:?}"),
+                )?;
+                Ok(format!(
+                    "{} rows, 0 ticked; {} bars",
+                    app.model.flow.leftovers.items().len(),
+                    bars.len()
+                ))
+            },
+            settle: 6000,
+        },
+        // F2: a folder.
+        page_step("force-back-to-programs", |app, cx| {
+            app.press_key(cx, KeyName::Char('1'), CTRL);
+        }),
+        Step {
+            name: "force-folder-opens",
+            act: |app, cx| {
+                app.click(cx, id("ForceFolderButton"));
+            },
+            check: |app| {
+                has(app, "ForcePathField")?;
+                has(app, "ForceBrowseButton")?;
+                want(app.ctl(id("ForcePathError")).is_none(), "no error yet")?;
+                force_open(app, "Force remove a folder", "ForcePathField")
+            },
+            settle: 900,
+        },
+        Step {
+            name: "force-folder-dark",
+            act: |app, cx| app.set_theme(cx, ThemeChoice::Dark),
+            check: |app| {
+                want(app.pal.dark, "dark")?;
+                want(app.model.flow.force.is_some(), "the dialog stays")?;
+                Ok("the folder dialog in dark".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "force-folder-high-contrast",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+            },
+            check: |app| {
+                want(app.hc, "high contrast")?;
+                want(app.model.flow.force.is_some(), "the dialog stays")?;
+                Ok("the folder dialog in high contrast".to_string())
+            },
+            settle: 600,
+        },
+        // The button acts as the last frame drew it: each tick gets a frame before Enter.
+        Step {
+            name: "force-folder-typed",
+            act: |app, cx| {
+                app.hc_forced = None;
+                app.event(cx, Event::Contrast(false));
+                app.set_theme(cx, ThemeChoice::Light);
+                app.type_text(cx, "portableapps");
+                app.click(cx, id("ForceUnderstandBox"));
+            },
+            check: |app| {
+                let d = app.model.flow.force.as_ref().ok_or("closed")?;
+                want(d.understood(), "ticked")?;
+                want(
+                    app.view.force_path.text() == "portableapps",
+                    format!("the field holds {:?}", app.view.force_path.text()),
+                )?;
+                Ok("typed and ticked".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "force-folder-first-check",
+            act: |app, cx| {
+                app.focus.focus(id("ForcePathField"));
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(app.model.flow.force.is_some(), "the dialog stays open")?;
+                let e = label_of(app, "ForcePathError");
+                want(
+                    e == purge_ui_model::pipeline::strings::FORCE_PATH_NOT_LOCAL,
+                    format!("ForcePathError says {e:?}"),
+                )?;
+                want(
+                    !app.model.flow.page.is_busy() && app.model.page == Page::Programs,
+                    "nothing was sent",
+                )?;
+                Ok(e)
+            },
+            settle: 700,
+        },
+        Step {
+            name: "force-folder-sent",
+            act: |app, cx| {
+                app.focus.focus(id("ForcePathField"));
+                app.press_key(cx, KeyName::Char('a'), CTRL);
+                app.type_text(cx, "c:/program files/7-zip");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                // The forced review of KeePassXC holds the administrator part: the question
+                // before it ends comes first.
+                want(app.model.flow.force.is_none(), "the dialog closed")?;
+                let t = app
+                    .model
+                    .flow
+                    .takeover
+                    .as_ref()
+                    .ok_or("the question before the review ends")?;
+                Ok(format!("{:?} asks {:?}", t.asking, t.holder))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "force-folder-refused",
+            act: |app, cx| {
+                app.click(cx, id("TakeoverEndButton"));
+            },
+            check: |app| {
+                let e = label_of(app, "ForcePathError");
+                want(
+                    e == "This folder belongs to 7-Zip 24.08 (x64), which is installed. Use Uninstall.",
+                    format!("ForcePathError says {e:?}"),
+                )?;
+                want(app.model.force_folder_open(), "the folder dialog is back")?;
+                want(
+                    app.view.force_path.text() == r"c:\program files\7-zip",
+                    format!("the field holds {:?}", app.view.force_path.text()),
+                )?;
+                want(
+                    app.focus.focused() == Some(id("ForcePathField")),
+                    "the keyboard is in the field",
+                )?;
+                let f = app.model.flow.page.force_controller();
+                want(
+                    !f.is_busy() && f.completed_outcome().is_none(),
+                    "nothing was scanned, and nothing more was sent",
+                )?;
+                Ok(e)
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "force-folder-retyped",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('a'), CTRL);
+                app.type_text(cx, r"d:\portableapps\notepad2");
+                app.click(cx, id("ForceUnderstandBox"));
+            },
+            check: |app| {
+                let d = app.model.flow.force.as_ref().ok_or("closed")?;
+                want(d.understood(), "ticked again")?;
+                want(d.error().is_none(), "the refusal went with the edit")?;
+                Ok(app.view.force_path.text().to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "force-folder-accepted",
+            act: |app, cx| {
+                app.focus.focus(id("ForcePathField"));
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(app.model.flow.force.is_none(), "the dialog closed")?;
+                want(app.model.page == Page::Pipeline, "on the Uninstall page")?;
+                let titles: Vec<&str> = app
+                    .model
+                    .flow
+                    .page
+                    .view(app.model.flow_env())
+                    .steps
+                    .iter()
+                    .map(|s| s.title)
+                    .collect();
+                want(
+                    titles == ["Reading the folder", "Finding leftovers"],
+                    format!("the steps are {titles:?}"),
+                )?;
+                Ok(titles.join(", "))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "force-folder-leftovers",
+            act: nothing,
+            check: |app| {
+                let bars = forced_review(app)?;
+                let l = &app.model.flow.leftovers;
+                want(
+                    l.items()
+                        .iter()
+                        .filter(|i| i.display_name == r"d:\portableapps\notepad2")
+                        .count()
+                        == 1,
+                    "the folder is one row",
+                )?;
+                want(
+                    !bars.iter().any(|b| b.contains("Windows Installer")),
+                    "no Windows Installer bar for a folder",
+                )?;
+                Ok(format!(
+                    "{}: {} rows, 0 ticked",
+                    l.program_name(),
+                    l.items().len()
+                ))
+            },
+            settle: 5000,
         },
     ]
 }

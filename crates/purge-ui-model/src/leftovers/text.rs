@@ -384,6 +384,19 @@ pub const BAR_FORCED_TITLE: &str = "Nothing is ticked for you.";
 pub const BAR_FORCED_TEXT: &str = "The uninstaller failed or Purge could not check that the program is gone, so this is a forced scan: \
      Purge ticks nothing, not even Safe items. Tick what you want moved.";
 
+/// The forced bar's text after a forced removal the user chose (M4 F1, F2), in place of
+/// [`BAR_FORCED_TEXT`].
+pub const BAR_FORCED_CHOSEN_TEXT: &str =
+    "You chose a forced removal, so nothing is ticked for you.";
+
+/// The second bar of a program's forced removal while Windows Installer still lists it (M4 F1):
+/// its rows are Protected (`MsiProductStillRegistered`).
+pub fn bar_msi_kept(name: &str) -> String {
+    format!(
+        "Windows Installer still lists {name}; its registration is kept. Use Uninstall to remove it."
+    )
+}
+
 pub fn bar_held_title(name: &str) -> String {
     format!("A scan of {name} is waiting for this page.")
 }

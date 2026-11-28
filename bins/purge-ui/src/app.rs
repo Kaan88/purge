@@ -194,7 +194,13 @@ pub struct PurgeApp {
         crate::look::Design,
         crate::glass::Keys,
     )>,
+    /// The folder the Windows folder dialog of a forced removal chose (M4 F2), handed over from
+    /// the dialog's thread: `Some(None)` when it was cancelled.
+    picked_folder: std::sync::Arc<std::sync::Mutex<Option<Option<PathBuf>>>>,
 }
+
+/// The folder field of a forced removal (M4 F2).
+const FORCE_PATH: Id = screens::FORCE_PATH;
 
 impl PurgeApp {
     pub fn new(o: Options) -> PurgeApp {
@@ -258,6 +264,7 @@ impl PurgeApp {
             paint_check: None,
             // UI-FULLFROST.
             glass_keys: None,
+            picked_folder: Default::default(),
         }
     }
 
@@ -465,6 +472,12 @@ impl PurgeApp {
             Some(id("DialogPrimaryButton"))
         } else if self.model.flow.takeover.is_some() {
             Some(id("TakeoverNotNowButton"))
+        } else if self.model.force_folder_open() {
+            // M4 F2: the folder dialog starts in its field.
+            Some(FORCE_PATH)
+        } else if self.model.flow.force.is_some() {
+            // M4 F1: "Not now" is where the keyboard starts, as in every dialog of Purge's.
+            Some(id("DialogCloseButton"))
         } else {
             None
         };
@@ -475,6 +488,14 @@ impl PurgeApp {
         }
         let open = self.focus.scope() == Some(SCOPE);
         if want && !open {
+            if start == Some(FORCE_PATH)
+                && let Some(d) = &self.model.flow.force
+            {
+                // A folder dialog that opens starts with its text: empty, or the refused path.
+                let _ = self.view.force_input.cancel();
+                self.view.force_path.set_text(d.start_text());
+                self.view.force_path.select_all();
+            }
             match start {
                 Some(on) => self.focus.push_scope_on(SCOPE, on),
                 None => self.focus.push_scope(SCOPE),
@@ -514,7 +535,137 @@ impl PurgeApp {
         }
         let dragging = self.view.search_input.is_dragging();
         ended |= self.view.search_input.cancel() || dragging;
+        // M4 F2: the folder field of a forced removal.
+        let dragging = self.view.force_input.is_dragging();
+        ended |= self.view.force_input.cancel() || dragging;
         ended
+    }
+
+    /// Whether the force-remove dialog is the one shown (no other dialog over it).
+    fn force_shown(&self) -> bool {
+        let f = &self.model.flow;
+        f.force.is_some()
+            && f.confirm.is_none()
+            && f.elevation.showing().is_none()
+            && f.takeover.is_none()
+    }
+
+    /// Whether the folder field of a forced removal takes the pointer and the keys now.
+    fn force_live(&self) -> bool {
+        self.force_shown()
+            && self.model.force_folder_open()
+            && self.view.force_field.is_some()
+            && self.view.palette.is_none()
+    }
+
+    /// Gives one event to the folder field's input, as [`Self::search_event`] does for the
+    /// search field (AGENTS.md rule 2): every pointer event, the keys and text while it has the
+    /// keyboard, and the losses that end its drag. True when the field took it.
+    fn force_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        let Some(area) = self.view.force_field else {
+            return false;
+        };
+        if !self.force_live() {
+            if self.view.force_input.cancel() {
+                cx.request_redraw_all();
+            }
+            return false;
+        }
+        let focused = self.focus.is_focused(FORCE_PATH);
+        let v = &mut self.view;
+        let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
+        let o = v
+            .force_input
+            .event(cx, &mut v.force_path, gfx, area, focused, event);
+        if !o.taken() {
+            return false;
+        }
+        match event {
+            Event::PointerMove { x, y } => {
+                let cursor = v.force_input.cursor_at(area, (*x, *y));
+                cx.set_cursor(cursor.unwrap_or(Cursor::Default));
+                self.pointer = (*x, *y);
+            }
+            Event::Press { x, y, .. } => {
+                self.pointer = (*x, *y);
+                self.close_dropdowns();
+                self.focus.pointer_used();
+                self.pressed = None;
+            }
+            Event::Key(_) => self.focus.key_used(),
+            _ => {}
+        }
+        match o {
+            FieldOutcome::Focus => {
+                self.focus.focus(FORCE_PATH);
+            }
+            FieldOutcome::Edited => self.model.flow_force_edited(),
+            _ => {}
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// "Browse…" of the folder dialog: the Windows folder dialog, off the UI thread; its answer
+    /// comes back through [`Self::take_picked_folder`].
+    fn browse_folder(&mut self, cx: &mut Cx<'_, ()>) {
+        let proxy = cx.proxy();
+        let slot = self.picked_folder.clone();
+        let started = platform::pick_folder_async(None, move |picked| {
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(picked);
+            }
+            proxy.send(());
+        });
+        if !started {
+            self.toast(cx, "A folder dialog is open already.");
+        }
+    }
+
+    /// The folder the Windows dialog chose goes into the field, when the folder dialog is still
+    /// open.
+    fn take_picked_folder(&mut self) {
+        let picked = self.picked_folder.lock().ok().and_then(|mut s| s.take());
+        if let Some(Some(path)) = picked
+            && self.model.force_folder_open()
+        {
+            let _ = self.view.force_input.cancel();
+            self.view.force_path.set_text(&path.to_string_lossy());
+            self.model.flow_force_edited();
+            self.focus.focus(FORCE_PATH);
+        }
+    }
+
+    /// The folder field's timers (its drag's edge scroll, its menu's delay), M4 F2.
+    fn force_timer_fired(&mut self, cx: &mut Cx<'_, ()>, name: &str) {
+        if !self.force_live() {
+            let _ = self.view.force_input.cancel();
+            return;
+        }
+        if let Some(area) = self.view.force_field {
+            let v = &mut self.view;
+            let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
+            if v.force_input
+                .timer_fired(cx, &mut v.force_path, gfx, area, name)
+                .redraw()
+            {
+                cx.request_redraw_all();
+            }
+        }
+    }
+
+    /// "Force remove" of the open force-remove dialog, guarded as the confirmation's Uninstall:
+    /// the button as last drawn must be enabled, and the box ticked and the delay passed now.
+    fn force_confirm(&mut self, cx: &mut Cx<'_, ()>) {
+        let primary = id("DialogPrimaryButton");
+        if self.ctl(primary).is_none_or(|c| c.disabled) {
+            return;
+        }
+        let text = self.view.force_path.text().to_string();
+        if !self.model.flow_force_confirm(cx.now(), &text) && self.model.force_folder_open() {
+            // A folder that failed the first check: the keyboard goes back to the field.
+            self.focus.focus(FORCE_PATH);
+        }
     }
 
     /// Whether the search field takes the pointer and the keys now: drawn on the Programs page,
@@ -609,6 +760,20 @@ impl PurgeApp {
         }
     }
 
+    /// "Force remove…" (M4 F1) and "Force remove a folder…" (M4 F2): their dialogs.
+    fn ask_force(&mut self, cx: &mut Cx<'_, ()>, folder: bool) {
+        let asked = if folder {
+            self.model.ask_force_folder()
+        } else {
+            self.model.ask_force_remove()
+        };
+        if let Err(said) = asked
+            && !said.is_empty()
+        {
+            self.toast(cx, &said);
+        }
+    }
+
     /// A click, or Enter or Space, on the control `id`.
     pub fn activate(&mut self, cx: &mut Cx<'_, ()>, id: Id) {
         let n = id.1 as usize;
@@ -638,6 +803,13 @@ impl PurgeApp {
                 self.view.list.jump_top();
             }
             "UninstallButton" | "DUninstallButton" => self.ask_uninstall(cx),
+            // M4 F1, F2: the force-remove dialogs.
+            "DForceRemoveButton" => self.ask_force(cx, false),
+            "ForceFolderButton" => self.ask_force(cx, true),
+            "ForceUnderstandBox" if self.force_shown() => self.model.flow_force_toggle(),
+            "ForceBrowseButton" if self.force_live() => self.browse_folder(cx),
+            "DialogPrimaryButton" if self.force_shown() => self.force_confirm(cx),
+            "DialogCloseButton" if self.force_shown() => self.model.flow_force_close(),
             // The page's other commands (folder, web search, refresh, the other filters) are in
             // the command palette, which the "..." button opens.
             "Commands" => self.open_palette(),
@@ -941,7 +1113,7 @@ impl PurgeApp {
             }
             // In the flow the review is part of the pipeline page while its run is still shown.
             22 if Look::of(self.model.prefs.design).flow
-                && self.model.flow.page.controller().target().is_some() =>
+                && self.model.flow.page.target().is_some() =>
             {
                 self.go(Page::Pipeline)
             }
@@ -1276,6 +1448,9 @@ impl PurgeApp {
                     self.model.flow_elevation(false);
                 } else if self.model.flow.takeover.is_some() {
                     self.model.flow_takeover(false);
+                } else if self.model.flow.force.is_some() {
+                    // M4: "Not now"; the keyboard goes back to where it was.
+                    self.model.flow_force_close();
                 } else if self.focus.is_focused(SEARCH) {
                     if self.view.search.is_empty() {
                         self.focus.focus(LIST);
@@ -1334,6 +1509,12 @@ impl PurgeApp {
         };
         let press = plain && matches!(name, KeyName::Enter | KeyName::Space);
         match c.role {
+            // The folder field of a forced removal: Enter is the dialog's "Force remove".
+            Role::Edit(_) if c.id == FORCE_PATH => {
+                if plain && name == KeyName::Enter {
+                    self.force_confirm(cx);
+                }
+            }
             // The editing keys were the field's input's (`search_event`); these are the rest.
             Role::Edit(_) if matches!(name, KeyName::Down | KeyName::Enter) => {
                 // Down the list from the search field.
@@ -1833,6 +2014,12 @@ impl PurgeApp {
                 continue;
             }
             let mut node = Self::node_of(c);
+            // M4 F1: a program whose uninstaller cannot run says why on its disabled Uninstall.
+            if c.id == id("DUninstallButton")
+                && let Some(why) = self.model.programs.view.commands.details_no_uninstaller
+            {
+                node.set_description(why);
+            }
             if focused == Some(c.id) {
                 focus = nid;
             }
@@ -1888,6 +2075,8 @@ impl PurgeApp {
                 screens::ELEVATION_TITLE.to_string()
             } else if let Some(t) = &self.model.flow.takeover {
                 screens::takeover_title(t)
+            } else if let Some(t) = self.model.force_title() {
+                t
             } else {
                 "Commands".to_string()
             };
@@ -1966,6 +2155,12 @@ impl PurgeApp {
                         _ => {}
                     }
                 }
+            }
+            a11y::Request::SetValue(node, text)
+                if a11y::id(&FORCE_PATH.author()) == node && self.force_live() =>
+            {
+                self.view.force_path.set_text(&text);
+                self.model.flow_force_edited();
             }
             a11y::Request::SetValue(node, text) if a11y::id(&SEARCH.author()) == node => {
                 self.view.search.set_text(&text);
@@ -2147,6 +2342,7 @@ impl App for PurgeApp {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, ()>, _: ()) {
+        self.take_picked_folder();
         self.pump(cx);
         // The link's answer may have opened a dialog or moved the flow off the page.
         self.search_settle(cx);
@@ -2161,6 +2357,9 @@ impl App for PurgeApp {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, ()>, name: &str) {
+        if name == crate::view::FORCE_PATH_TIMER {
+            return self.force_timer_fired(cx, name);
+        }
         // The search field's input: a drag's edge scroll, its edit menu's delay. A field that
         // is covered or gone scrolls nothing: its drag ends instead (review N1).
         if !self.search_live() {
@@ -2204,7 +2403,7 @@ impl App for PurgeApp {
         };
         // The search field's input sees every event first, wherever it happened: a press
         // elsewhere is what ends its drag and closes its menu.
-        let taken = !blocked && self.search_event(cx, &event);
+        let taken = !blocked && (self.force_event(cx, &event) || self.search_event(cx, &event));
         match event {
             _ if blocked || taken => {}
             Event::PointerMove { x, y } => self.pointer_move(cx, x, y),

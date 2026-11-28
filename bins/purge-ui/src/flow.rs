@@ -10,17 +10,21 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use purge_rpc::methods::{FolderPath, ScanId};
 use purge_rpc::methods::{ItemKind, RestorePoint};
 use purge_ui_model::leftovers::{
     ItemLabel, LeftoversAction, LeftoversCall, LeftoversModel, LeftoversOptions,
 };
 use purge_ui_model::pipeline::page::{BarAction, BarClose, ConfirmButton, ConfirmDialog};
-use purge_ui_model::pipeline::{PageRequest, UninstallConfirmation, UninstallPage};
+use purge_ui_model::pipeline::{
+    ForceDialog, ForcedRemoval, PageRequest, UninstallConfirmation, UninstallPage, UninstallTarget,
+};
 use purge_ui_model::registry_label::RegistryLabel;
 
 use crate::link::Owner;
-use crate::model::{Model, Page};
+use crate::model::{Mode, Model, Page};
 use crate::screens::ARM_DELAY;
+use purge_ui_model::programs::ProgramCommand;
 
 /// When a dialog was first drawn, kept with the dialog itself (review N5): a dialog made anew (a
 /// confirmation that replaces the one open) starts unopened, and one never drawn is never armed.
@@ -165,6 +169,32 @@ pub struct Flow {
     pub takeover: Option<Takeover>,
     /// Its answer, which `link` has still to act on: "End it" (true) or "Not now".
     pub takeover_answer: Option<(Takeover, bool)>,
+    /// The force-remove dialog (M4 F1, F2), while it is open.
+    pub force: Option<ForceDialog>,
+    /// The forced removal whose scan the Leftovers page shows, if it shows one: its bars say so,
+    /// and a folder's re-scan goes out as a folder scan (`link::flow`).
+    pub forced_shown: Option<ForcedShown>,
+}
+
+/// A forced removal's scan on the Leftovers page (M4 F1, F2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcedShown {
+    /// The scan the page was given.
+    pub scan_id: ScanId,
+    /// What was removed.
+    pub removal: ForcedRemoval,
+    /// The program's name (or the folder's).
+    pub name: String,
+}
+
+impl ForcedShown {
+    /// The folder, for a folder's forced removal.
+    pub fn folder(&self) -> Option<&FolderPath> {
+        match &self.removal {
+            ForcedRemoval::Folder(path) => Some(path),
+            ForcedRemoval::Program { .. } => None,
+        }
+    }
 }
 
 /// `RegistryLabel` as the Leftovers model's describer (registry rows in words).
@@ -188,6 +218,8 @@ impl Flow {
             elevation: Elevation::default(),
             takeover: None,
             takeover_answer: None,
+            force: None,
+            forced_shown: None,
         }
     }
 
@@ -210,7 +242,10 @@ impl Flow {
     /// Something is open over the page: the confirmation, the explanation or the takeover
     /// question.
     pub fn dialog_open(&self) -> bool {
-        self.confirm.is_some() || self.elevation.showing().is_some() || self.takeover.is_some()
+        self.confirm.is_some()
+            || self.elevation.showing().is_some()
+            || self.takeover.is_some()
+            || self.force.is_some()
     }
 }
 
@@ -296,6 +331,16 @@ impl Model {
         if !b.enabled {
             return;
         }
+        if b.action == BarAction::ForceRemove {
+            // The dialog with its tick box, for the program on the page: never a removal by itself.
+            if let Some(target) = self.flow.page.target() {
+                let msi = self.programs.page.row(&target.program_id).is_some_and(|r| {
+                    r.entry().entry.installer_kind == purge_model::InstallerKind::Msi
+                });
+                let _ = self.open_force_program(target, msi);
+            }
+            return;
+        }
         let p = &mut self.flow.page;
         let r = match b.action {
             BarAction::Force => p.force(env),
@@ -303,6 +348,7 @@ impl Model {
             BarAction::StartOver => p.start_over(env),
             BarAction::ShowHeld => p.show_held(env),
             BarAction::ShowHanded => p.show_handed(),
+            BarAction::ForceRemove => return,
         };
         self.flow.hidden.clear();
         self.flow.take(r);
@@ -380,6 +426,9 @@ impl Model {
         let held = self.flow.page.held_program();
         let next = self.flow.page.queued_next();
         let mut bars = self.flow.leftovers.bars(held.as_deref(), next.as_deref());
+        if let Some(shown) = self.forced_on_leftovers() {
+            force_bars(&mut bars, shown);
+        }
         bars.retain(|b| {
             !(b.closable
                 && self
@@ -427,6 +476,154 @@ impl Model {
             let r = self.flow.page.on_leftovers_left(env);
             self.flow.take(r);
         }
+    }
+}
+
+/// The Leftovers page's bars for a forced removal the user chose (M4 F1, F2): the forced bar says
+/// it was the user's choice, and a program Windows Installer still lists gets a second bar that
+/// says its registration is kept.
+fn force_bars(
+    bars: &mut Vec<purge_ui_model::info_bar::InfoBar<LeftoversAction>>,
+    shown: &ForcedShown,
+) {
+    use purge_ui_model::info_bar::{InfoBar, Severity};
+    use purge_ui_model::leftovers::text;
+    let Some(at) = bars.iter().position(|b| b.title == text::BAR_FORCED_TITLE) else {
+        return;
+    };
+    bars[at].message = text::BAR_FORCED_CHOSEN_TEXT.to_owned();
+    if shown.removal == (ForcedRemoval::Program { msi: true }) {
+        bars.insert(
+            at + 1,
+            InfoBar::new(Severity::Warning, "", text::bar_msi_kept(&shown.name), true),
+        );
+    }
+}
+
+// ---- forced removal (M4 F1, F2) ----------------------------------------------------------------
+
+/// What "Force remove…" says when nothing is picked, and while a step runs.
+pub const FORCE_SELECT_FIRST: &str = "Select a program first.";
+
+impl Model {
+    /// The forced removal the Leftovers page shows now, if its scan is one.
+    pub fn forced_on_leftovers(&self) -> Option<&ForcedShown> {
+        let shown = self.flow.forced_shown.as_ref()?;
+        let scan = self.flow.leftovers.scan()?;
+        (scan.scan_id == shown.scan_id).then_some(shown)
+    }
+
+    /// "Force remove…" of the details pane: the dialog for its program. `Err` with the sentence
+    /// to say when it cannot open.
+    pub fn ask_force_remove(&mut self) -> Result<(), String> {
+        match &self.mode {
+            Mode::Sample => match self.programs.page.force_target() {
+                Some((target, msi)) => self.open_force_program(target, msi),
+                None => Err(FORCE_SELECT_FIRST.into()),
+            },
+            Mode::Starting | Mode::Fallback(_) => {
+                Err(self.mode.refusal().unwrap_or_default().to_owned())
+            }
+            Mode::Live => {
+                self.programs.command(ProgramCommand::ForceRemove);
+                Ok(())
+            }
+        }
+    }
+
+    /// "Force remove a folder…": the folder dialog.
+    pub fn ask_force_folder(&mut self) -> Result<(), String> {
+        match &self.mode {
+            Mode::Sample => self.open_force_folder(),
+            Mode::Starting | Mode::Fallback(_) => {
+                Err(self.mode.refusal().unwrap_or_default().to_owned())
+            }
+            Mode::Live => {
+                self.programs.command(ProgramCommand::ForceFolder);
+                Ok(())
+            }
+        }
+    }
+
+    /// Opens the force-remove dialog for a program (`ProgramsRequest::ForceRemove`, or the bar
+    /// of an uninstall whose uninstaller cannot run).
+    pub fn open_force_program(&mut self, target: UninstallTarget, msi: bool) -> Result<(), String> {
+        self.open_force(ForceDialog::program(target, msi, ARM_DELAY))
+    }
+
+    /// Opens the folder dialog (`ProgramsRequest::ForceFolder`).
+    pub fn open_force_folder(&mut self) -> Result<(), String> {
+        self.open_force(ForceDialog::folder(ARM_DELAY))
+    }
+
+    fn open_force(&mut self, dialog: ForceDialog) -> Result<(), String> {
+        if self.flow.page.is_busy() {
+            return Err(crate::model::STILL_RUNNING.into());
+        }
+        if self.flow.dialog_open() {
+            return Err(String::new());
+        }
+        self.flow.force = Some(dialog);
+        Ok(())
+    }
+
+    /// The tick box of the open force-remove dialog.
+    pub fn flow_force_toggle(&mut self) {
+        if let Some(d) = &mut self.flow.force {
+            d.toggle_understood();
+        }
+    }
+
+    /// "Not now", Esc: the dialog closes and nothing starts.
+    pub fn flow_force_close(&mut self) {
+        self.flow.force = None;
+    }
+
+    /// The folder field's text changed: its error goes.
+    pub fn flow_force_edited(&mut self) {
+        if let Some(d) = &mut self.flow.force {
+            d.path_edited();
+        }
+    }
+
+    /// "Force remove" at `now` with the folder field's `path`: the forced removal starts on the
+    /// Uninstall page. False when the dialog stays open (not ticked, not armed, or a folder that
+    /// fails the first check, whose sentence is then under the field).
+    pub fn flow_force_confirm(&mut self, now: Instant, path: &str) -> bool {
+        let Some(d) = &mut self.flow.force else {
+            return false;
+        };
+        let Some(target) = d.confirm(now, path) else {
+            return false;
+        };
+        let env = self.flow_env();
+        let r = self.flow.page.begin_force(target, env);
+        if r.is_empty() {
+            return false;
+        }
+        self.flow.force = None;
+        self.flow.take(r);
+        self.page = Page::Pipeline;
+        true
+    }
+
+    /// The broker refused the folder (`PipelineRequest::PathRefused`): the folder dialog opens
+    /// again with the path and the broker's words.
+    pub fn flow_force_refused(&mut self, path: String, message: String) {
+        if self.flow.dialog_open() {
+            return;
+        }
+        self.flow.force = Some(ForceDialog::refused(path, message, ARM_DELAY));
+    }
+
+    /// Whether the open force-remove dialog is the folder one.
+    pub fn force_folder_open(&self) -> bool {
+        self.flow.force.as_ref().is_some_and(ForceDialog::is_folder)
+    }
+
+    /// The title of the open force-remove dialog.
+    pub fn force_title(&self) -> Option<String> {
+        self.flow.force.as_ref().map(ForceDialog::title)
     }
 }
 

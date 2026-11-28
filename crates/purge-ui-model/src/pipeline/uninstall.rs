@@ -11,9 +11,10 @@ use std::collections::HashMap;
 
 use purge_model::{RunOutcome, ScanMode};
 use purge_rpc::error::ErrorData;
+use purge_rpc::methods::FolderPath;
 use purge_rpc::methods::{
     ObservedResult, PrepareResult, Prepared, Progress, RestorePoint, Route, RouteInfo, RunResult,
-    RunUserResult, RunningProcess, ScanResult, UninstallSessionId,
+    RunUserResult, RunningProcess, ScanResult, UninstallSessionId, UninstallerState,
 };
 
 use super::strings;
@@ -59,6 +60,9 @@ pub enum StepState {
     Warning,
     /// Failed.
     Failed,
+    /// Not done on purpose: a forced removal does not run the program's uninstaller (M4 F1), so
+    /// that step and the check after it are skipped, never failed.
+    Skipped,
 }
 
 /// One bar the page shows: the cancelled prompt, an exit code with the forced cleanup and Retry, still
@@ -79,6 +83,9 @@ pub struct UninstallNotice {
     pub can_force: bool,
     /// The bar offers "Start over".
     pub can_start_over: bool,
+    /// The bar offers "Force remove…": the program has no uninstaller that can run (M4 F1). It
+    /// opens the force-remove dialog, whose tick box the user still has to tick.
+    pub can_force_remove: bool,
 }
 
 impl UninstallNotice {
@@ -92,6 +99,7 @@ impl UninstallNotice {
             can_retry: false,
             can_force: false,
             can_start_over: false,
+            can_force_remove: false,
         }
     }
 
@@ -105,6 +113,16 @@ impl UninstallNotice {
         self
     }
 
+    /// The same bar with "Try again" (the forced removal's bars, [`super::force`]).
+    pub(crate) fn with_retry(self) -> Self {
+        self.retry()
+    }
+
+    /// The same bar with "Start over".
+    pub(crate) fn with_start_over(self) -> Self {
+        self.start_over()
+    }
+
     fn code(mut self, exit_code: Option<u32>) -> Self {
         self.exit_code = exit_code;
         self
@@ -116,8 +134,8 @@ impl UninstallNotice {
 pub struct UninstallOutcome {
     /// The program.
     pub target: UninstallTarget,
-    /// The uninstall session.
-    pub session_id: UninstallSessionId,
+    /// The uninstall session; `None` for a folder's forced removal, which has none (M4 F2).
+    pub session_id: Option<UninstallSessionId>,
     /// The scan.
     pub scan_id: purge_rpc::methods::ScanId,
     /// The mode the broker scanned in.
@@ -129,6 +147,22 @@ pub struct UninstallOutcome {
     /// Counts each outcome of a controller, so a page can tell a new scan from the one it holds (the
     /// WinUI page compared object references).
     pub serial: u64,
+    /// Set when the user chose a forced removal (M4 F1, F2): the Leftovers page says so in its
+    /// forced bar, and a folder's re-scan is a folder scan again.
+    pub forced_removal: Option<ForcedRemoval>,
+}
+
+/// What a forced removal the user chose was of (M4 F1, F2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForcedRemoval {
+    /// A listed program whose uninstaller was not run. `msi`: Windows Installer still lists it,
+    /// so the Leftovers page says that its registration is kept.
+    Program {
+        /// Windows Installer still lists the program.
+        msi: bool,
+    },
+    /// A folder (a portable app), scanned with no uninstall session.
+    Folder(FolderPath),
 }
 
 impl UninstallOutcome {
@@ -255,6 +289,30 @@ pub enum PipelineRequest {
         session_id: UninstallSessionId,
         /// The forced mode: nothing pre-selected.
         forced: bool,
+    },
+    /// `leftovers.scan {path}` over the broker: a folder's forced removal (M4 F2, only from
+    /// [`super::force::ForceController`]); `scan.progress` goes to its `on_progress`, the answer to
+    /// its `on_scan`.
+    ScanPath {
+        /// The folder.
+        path: FolderPath,
+    },
+    /// The broker refused the folder of a [`PipelineRequest::ScanPath`] (M4 F2): the window opens
+    /// the folder dialog again with `path` in its field and `message`, the broker's words, under it.
+    /// Nothing was scanned, and nothing more is sent for it.
+    PathRefused {
+        /// The folder as it was sent.
+        path: String,
+        /// Why, in the broker's words.
+        message: String,
+    },
+    /// `uninstall.prepare` said the program's uninstaller cannot run (M4 F1): the Programs page
+    /// disables its Uninstall for it with the reason.
+    UninstallerState {
+        /// The program.
+        program_id: purge_model::ProgramId,
+        /// What the broker found.
+        state: UninstallerState,
     },
     /// End the broker link the UI holds.
     CloseBroker,
@@ -788,6 +846,9 @@ impl UninstallController {
                 }
             },
         };
+        if !program.uninstaller.is_present() {
+            return self.no_uninstaller(program);
+        }
         self.command = Some(program.command.clone());
         self.quiet_command = program.quiet_command.clone();
         self.signer = program.signer.clone();
@@ -1019,17 +1080,59 @@ impl UninstallController {
         self.serial += 1;
         let outcome = UninstallOutcome {
             target,
-            session_id,
+            session_id: Some(session_id),
             scan_id: scan.scan_id,
             mode: scan.mode,
             quiet: self.quiet,
             restore_point: self.restore_point,
             serial: self.serial,
+            forced_removal: None,
         };
         self.completed = Some(outcome.clone());
         self.retry = RetryStage::None;
         self.end();
         vec![PipelineRequest::Completed(outcome)]
+    }
+
+    /// The broker recorded the program but says its uninstaller cannot run (M4 F1): nothing is
+    /// confirmed or run. The bar says why and offers "Force remove…" (the dialog with its tick box,
+    /// never a removal by itself); the Programs page learns the reason.
+    fn no_uninstaller(&mut self, program: Prepared) -> Vec<PipelineRequest> {
+        let reason = strings::no_uninstaller_reason(program.uninstaller);
+        self.set_step(
+            UninstallStep::Record,
+            StepState::Done,
+            Some(strings::RECORDED_BROKER.into()),
+        );
+        self.set_step(UninstallStep::Run, StepState::Warning, Some(reason.into()));
+        self.current_step = UninstallStep::Run;
+        let mut notice = UninstallNotice::new(
+            NoticeKind::Warning,
+            strings::NO_UNINSTALLER_TITLE,
+            format!("{reason} {}", strings::NO_UNINSTALLER_TAIL),
+        );
+        notice.can_force_remove = true;
+        self.add_notice(notice);
+        let out = vec![PipelineRequest::UninstallerState {
+            program_id: program.program_id.clone(),
+            state: program.uninstaller,
+        }];
+        self.prepared = Some(program);
+        self.end();
+        out
+    }
+
+    /// Lets the page move the broker link to the forced removal (one session, one page): true when
+    /// this controller held it. It neither closes the link nor holds it from now on.
+    pub fn release_broker(&mut self) -> bool {
+        self.detached = false;
+        std::mem::take(&mut self.has_broker)
+    }
+
+    /// The page gives this controller the broker link the forced removal held.
+    pub fn adopt_broker(&mut self) {
+        self.has_broker = true;
+        self.detached = false;
     }
 
     // ---- the flow ---------------------------------------------------------------------------------
