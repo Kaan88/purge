@@ -557,3 +557,8 @@ pub const FORCE_ROUTE: &str = "Forced removal: Purge does not run an uninstaller
 pub const FORCE_FOOTER: &str = "A forced removal ticks nothing for you. Purge lists what it finds; you choose on the next page.";
 /// The subtitle's suffix of a forced removal.
 pub const FORCE_SUBTITLE: &str = "forced removal";
+/// The quiet note of a forced removal: there is nothing to run quietly.
+pub const FORCE_QUIET_NOTE: &str =
+    "A forced removal runs no uninstaller, so there is no quiet mode.";
+/// The side note of a forced removal.
+pub const FORCE_SIDE_NOTE: &str = "A forced removal runs nothing and removes nothing by itself: you tick what goes to quarantine on the next page.";

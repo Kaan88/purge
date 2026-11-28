@@ -1094,15 +1094,18 @@ impl ProgramsModel {
         }
     }
 
-    /// Why `program_id` cannot be uninstalled at all, once its details are read: no command
-    /// registered, or the broker found its uninstaller gone.
+    /// Why `program_id` cannot be uninstalled at all: the broker found no command or its file
+    /// gone, or the engine's details (read, not only the list's row) register no command. Without
+    /// an engine the rows carry no command, so only the broker's word counts then.
     pub fn no_uninstaller(&self, program_id: &ProgramId) -> Option<&'static str> {
         let row = self.row(program_id)?;
         if let Some(state) = self.uninstaller_states.get(program_id) {
             return Some(crate::pipeline::strings::no_uninstaller_reason(*state));
         }
-        (row.details_loaded && row.entry().entry.uninstall_string.is_none())
-            .then_some(crate::pipeline::strings::NO_UNINSTALLER_REGISTERED)
+        (row.details_requested
+            && row.details_loaded
+            && row.entry().entry.uninstall_string.is_none())
+        .then_some(crate::pipeline::strings::NO_UNINSTALLER_REGISTERED)
     }
 
     /// The folder of an [`ProgramsRequest::OpenFolder`] is not on this PC.

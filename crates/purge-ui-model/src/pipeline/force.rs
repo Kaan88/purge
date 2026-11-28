@@ -307,6 +307,9 @@ pub struct ForceController {
     serial: u64,
     busy: bool,
     has_broker: bool,
+    // This run had the broker link at some point (the page's route chip says "Administrator"
+    // also once the link went to the Leftovers page with the scan).
+    linked: bool,
     detached: bool,
     waiting: Option<Waiting>,
 }
@@ -354,6 +357,11 @@ impl ForceController {
         self.has_broker
     }
 
+    /// Whether this run reached the administrator part (it may have handed the link on since).
+    pub fn linked(&self) -> bool {
+        self.linked || self.has_broker
+    }
+
     /// Whether the scan is in.
     pub fn ready(&self) -> bool {
         self.completed.is_some()
@@ -369,6 +377,7 @@ impl ForceController {
         }
         self.reset(target);
         self.has_broker = has_broker;
+        self.linked = has_broker;
         self.detached = false;
         self.busy = true;
         let mut out = vec![];
@@ -388,6 +397,7 @@ impl ForceController {
         let session = self.session;
         self.reset(target);
         self.has_broker = has;
+        self.linked = has;
         self.session = session;
         self.busy = true;
         let mut out = vec![];
@@ -465,6 +475,7 @@ impl ForceController {
         match launch.state {
             LaunchState::Started => {
                 self.has_broker = true;
+                self.linked = true;
                 self.gather(&mut out);
                 return out;
             }
@@ -798,6 +809,7 @@ impl ForceController {
         self.target = Some(target);
         self.notices.clear();
         self.session = None;
+        self.linked = false;
         self.launch_state = None;
         self.completed = None;
         self.waiting = None;

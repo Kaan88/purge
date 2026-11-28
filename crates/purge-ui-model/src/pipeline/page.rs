@@ -1008,7 +1008,7 @@ impl UninstallPage {
         let f = &self.force;
         let name = f.target().map(ForceTarget::name).unwrap_or_default();
         let has_target = f.target().is_some();
-        let linked = f.launch_state() == Some(LaunchState::Started) || f.has_broker();
+        let linked = f.linked();
         let route_detail = if !has_target {
             strings::ROUTE_PICK.to_owned()
         } else if f.launch_state() == Some(LaunchState::Cancelled) {
@@ -1072,7 +1072,7 @@ impl UninstallPage {
             quiet_row: false,
             quiet_enabled: false,
             quiet_on: false,
-            quiet_note: strings::QUIET_NOTE_NONE,
+            quiet_note: strings::FORCE_QUIET_NOTE,
             restore_point: RestorePoint::HighRisk,
             restore_enabled: false,
             choices_tooltip: env.check_running.then_some(strings::CHECK_RUNNING_HINT),
