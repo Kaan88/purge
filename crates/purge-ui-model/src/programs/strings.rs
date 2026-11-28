@@ -165,6 +165,11 @@ pub const SAMPLE_NO_ENGINE: &str = "Sample data: no engine is connected.";
 
 /// Notice: a command needs a program.
 pub const SELECT_FIRST: &str = "Select a program first.";
+
+/// The details pane's "Force remove…" (M4 F1).
+pub const FORCE_REMOVE: &str = "Force remove…";
+/// The toolbar's "Force remove a folder…" (M4 F2).
+pub const FORCE_FOLDER: &str = "Force remove a folder…";
 /// Notice: no install folder.
 pub const NO_FOLDER: &str =
     "The install folder is not recorded for this program, or is not on this PC any more.";

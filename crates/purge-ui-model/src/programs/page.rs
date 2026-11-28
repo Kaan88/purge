@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use purge_model::{InstallScope, InstallerKind, ProgramId, View};
-use purge_rpc::methods::{InventoryChanges, ProgramDetails, ProgramPatch};
+use purge_rpc::methods::{InventoryChanges, ProgramDetails, ProgramPatch, UninstallerState};
 
 use super::date::Clock;
 use super::entries::{ProgramEntry, ProgramIcon};
@@ -187,6 +187,16 @@ pub enum ProgramsRequest {
         /// The programs, visible rows first.
         targets: Vec<UninstallTarget>,
     },
+    /// Open the force-remove dialog for this program (M4 F1): nothing starts before the user ticks
+    /// its box and confirms.
+    ForceRemove {
+        /// The program.
+        target: UninstallTarget,
+        /// Windows Installer lists it (its registration is kept by a forced removal).
+        msi: bool,
+    },
+    /// Open the folder dialog of a forced removal (M4 F2).
+    ForceFolder,
     /// Open the folder in Explorer when it exists; otherwise call [`ProgramsModel::folder_missing`].
     OpenFolder {
         /// The install folder.
@@ -212,6 +222,10 @@ pub enum ProgramCommand {
     Refresh,
     /// "Uninstall".
     Uninstall,
+    /// "Force remove…" of the details pane's program (M4 F1).
+    ForceRemove,
+    /// "Force remove a folder…" (M4 F2).
+    ForceFolder,
 }
 
 /// A bar of the page.
@@ -270,6 +284,12 @@ pub struct CommandView {
     pub details_uninstall_enabled: bool,
     /// Its tooltip.
     pub details_uninstall_tooltip: Option<&'static str>,
+    /// Why the details pane's program cannot be uninstalled at all: it registers no uninstall
+    /// command, or the broker found its uninstaller file gone (M4 F1). The details pane's Uninstall
+    /// is disabled with this as its description, and `DNoUninstallerText` says it.
+    pub details_no_uninstaller: Option<&'static str>,
+    /// The details pane's "Force remove…" and the toolbar's "Force remove a folder…".
+    pub force_enabled: bool,
     /// "Open install folder".
     pub open_folder_enabled: bool,
     /// "Search the web".
@@ -470,6 +490,9 @@ pub struct ProgramsModel {
     check_was_running: bool,
     notice_serial_shown: u64,
     uninstalled_here: HashSet<ProgramId>,
+    // What the broker said of programs whose uninstaller cannot run (M4 F1): the medium engine
+    // knows only whether a command is registered, not whether its file is there.
+    uninstaller_states: HashMap<ProgramId, UninstallerState>,
     notice: Option<ProgramsNotice>,
     out: Vec<ProgramsRequest>,
 }
@@ -528,6 +551,7 @@ impl ProgramsModel {
             check_was_running: false,
             notice_serial_shown: 0,
             uninstalled_here: HashSet::new(),
+            uninstaller_states: HashMap::new(),
             notice: None,
             out: vec![],
         }
@@ -1029,8 +1053,56 @@ impl ProgramsModel {
                 let hint = self.uninstall_hint();
                 return self.notice_now(hint);
             }
+            ProgramCommand::ForceRemove | ProgramCommand::ForceFolder
+                if self.engine.can_change_pc && self.check_running() =>
+            {
+                let hint = self.command_hint();
+                return self.notice_now(hint);
+            }
+            ProgramCommand::ForceRemove if self.engine.can_change_pc => match self.force_target() {
+                Some((target, msi)) => {
+                    self.out.push(ProgramsRequest::ForceRemove { target, msi });
+                }
+                None => return self.info_now(strings::SELECT_FIRST),
+            },
+            ProgramCommand::ForceFolder if self.engine.can_change_pc => {
+                self.out.push(ProgramsRequest::ForceFolder);
+            }
+            ProgramCommand::ForceRemove | ProgramCommand::ForceFolder => {
+                let hint = self.uninstall_hint();
+                return self.notice_now(hint);
+            }
         }
         self.take()
+    }
+
+    /// The program "Force remove…" acts on: the details pane's (never the ticked ones: each forced
+    /// removal is confirmed on its own), and whether Windows Installer lists it.
+    pub fn force_target(&self) -> Option<(UninstallTarget, bool)> {
+        let row = self.current.as_ref().and_then(|c| self.row(c))?;
+        let msi = row.entry().entry.installer_kind == InstallerKind::Msi;
+        Some((UninstallTarget::new(row.id().clone(), row.name()), msi))
+    }
+
+    /// The broker's `uninstall.prepare` said this program's uninstaller cannot run (M4 F1): its
+    /// Uninstall is disabled with the reason from now on.
+    pub fn on_uninstaller_state(&mut self, program_id: &ProgramId, state: UninstallerState) {
+        if state.is_present() {
+            self.uninstaller_states.remove(program_id);
+        } else {
+            self.uninstaller_states.insert(program_id.clone(), state);
+        }
+    }
+
+    /// Why `program_id` cannot be uninstalled at all, once its details are read: no command
+    /// registered, or the broker found its uninstaller gone.
+    pub fn no_uninstaller(&self, program_id: &ProgramId) -> Option<&'static str> {
+        let row = self.row(program_id)?;
+        if let Some(state) = self.uninstaller_states.get(program_id) {
+            return Some(crate::pipeline::strings::no_uninstaller_reason(*state));
+        }
+        (row.details_loaded && row.entry().entry.uninstall_string.is_none())
+            .then_some(crate::pipeline::strings::NO_UNINSTALLER_REGISTERED)
     }
 
     /// The folder of an [`ProgramsRequest::OpenFolder`] is not on this PC.
@@ -1186,13 +1258,16 @@ impl ProgramsModel {
         // The toolbar button needs a program; the details pane's button only shows with one.
         let picked = self.current.is_some() || ticked > 0;
         let current = self.current.as_ref().and_then(|c| self.row(c));
+        let no_uninstaller = self.current.as_ref().and_then(|c| self.no_uninstaller(c));
         CommandView {
             uninstall_enabled: can && picked,
             uninstall_tooltip: hint.or((!picked).then_some(strings::SELECT_TO_UNINSTALL)),
             uninstall_label: strings::uninstall_label(ticked),
             uninstall_name: strings::uninstall_name(ticked, current_name),
-            details_uninstall_enabled: can,
-            details_uninstall_tooltip: hint,
+            details_uninstall_enabled: can && no_uninstaller.is_none(),
+            details_uninstall_tooltip: no_uninstaller.or(hint),
+            details_no_uninstaller: no_uninstaller,
+            force_enabled: can,
             open_folder_enabled: current
                 .is_some_and(|r| r.entry().entry.install_location.is_some()),
             web_enabled: current.is_some(),

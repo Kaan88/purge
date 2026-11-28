@@ -10,6 +10,7 @@ use purge_rpc::methods::{
     ScanResult,
 };
 
+use super::force::{ForceController, ForceTarget};
 use super::queue::UninstallQueue;
 use super::strings;
 use super::uninstall::{
@@ -72,6 +73,9 @@ pub enum BarAction {
     ShowHeld,
     /// "Show leftovers" on the handed scan's bar: [`UninstallPage::show_handed`].
     ShowHanded,
+    /// "Force remove…" on the bar of a program whose uninstaller cannot run: the window opens the
+    /// force-remove dialog for [`UninstallPage::target`] (M4 F1).
+    ForceRemove,
 }
 
 /// One button of a bar.
@@ -122,6 +126,8 @@ pub struct StepRow {
     pub step: UninstallStep,
     /// Its title.
     pub title: &'static str,
+    /// Its short name, for D2's strip of stages.
+    pub short: &'static str,
     /// Its state: the glyph's and (for Warning and Failed) the title's colour.
     pub state: StepState,
     /// The glyph.
@@ -343,6 +349,10 @@ pub struct UninstallPage {
     // went. `None` once that scan is no longer the pipeline's.
     handed_quietly: Option<UninstallOutcome>,
     was_busy: bool,
+    // The forced removal (M4 F1, F2) and whether it is the run on the page: the page shows one run
+    // at a time, and the one broker link goes with it.
+    force: ForceController,
+    forcing: bool,
 }
 
 impl UninstallPage {
@@ -361,9 +371,63 @@ impl UninstallPage {
         &self.queue
     }
 
+    /// The forced removal's controller.
+    pub fn force_controller(&self) -> &ForceController {
+        &self.force
+    }
+
+    /// Whether the run on the page is a forced removal.
+    pub fn is_forcing(&self) -> bool {
+        self.forcing
+    }
+
+    /// The program of the run on the page (for a folder, its placeholder target); `None` before
+    /// the first one.
+    pub fn target(&self) -> Option<UninstallTarget> {
+        if self.forcing {
+            self.force.target().map(ForceTarget::uninstall_target)
+        } else {
+            self.controller.target().cloned()
+        }
+    }
+
+    /// Whether the run on the page has its scan in (the flow's review may show).
+    pub fn ready(&self) -> bool {
+        if self.forcing {
+            self.force.ready()
+        } else {
+            self.controller.state_of(UninstallStep::Ready) == StepState::Done
+        }
+    }
+
+    /// What the run on the page holds in the broker session, for the question before another page
+    /// ends it: "the uninstall of App" or "the forced removal of App".
+    pub fn work_name(&self) -> String {
+        let name = if self.forcing {
+            self.force.target().map(ForceTarget::name)
+        } else {
+            self.controller.target().map(|t| t.program_name.clone())
+        }
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "the program".to_owned());
+        if self.forcing {
+            format!("the forced removal of {name}")
+        } else {
+            format!("the uninstall of {name}")
+        }
+    }
+
     /// True while the pipeline runs a step (the Programs page's removed-program check waits meanwhile).
     pub fn is_busy(&self) -> bool {
-        self.controller.is_busy()
+        self.controller.is_busy() || self.force.is_busy()
+    }
+
+    fn completed(&self) -> Option<&UninstallOutcome> {
+        if self.forcing {
+            self.force.completed_outcome()
+        } else {
+            self.controller.completed_outcome()
+        }
     }
 
     /// The program whose scan waits for the Leftovers page, for that page's line; `None` when none waits.
@@ -374,7 +438,7 @@ impl UninstallPage {
     /// The program the queue names after the current one, for the Leftovers page's line; `None` when none.
     pub fn queued_next(&self) -> Option<String> {
         let next = self.queue.next()?;
-        if self.controller.is_busy() {
+        if self.is_busy() {
             return None;
         }
         let name = if next.program_name.is_empty() {
@@ -398,7 +462,7 @@ impl UninstallPage {
         targets: impl IntoIterator<Item = UninstallTarget>,
         env: PageEnv,
     ) -> Vec<PageRequest> {
-        if self.controller.is_busy() {
+        if self.is_busy() {
             return vec![];
         }
         let Some(first) = self.queue.start(targets).cloned() else {
@@ -407,7 +471,34 @@ impl UninstallPage {
         self.start_queued(first, env)
     }
 
+    /// Starts a forced removal (M4 F1, F2) the force-remove dialog confirmed: it replaces the run
+    /// on the page (and any queue), and takes over its broker link. Ignored while a step runs.
+    pub fn begin_force(&mut self, target: ForceTarget, env: PageEnv) -> Vec<PageRequest> {
+        if self.is_busy() {
+            return vec![];
+        }
+        self.queue.start(std::iter::empty());
+        let had = if self.forcing {
+            self.force.release_broker()
+        } else {
+            self.controller.release_broker()
+        };
+        self.forcing = true;
+        let requests = self.force.begin(target, had);
+        let mut out = self.pipeline(requests, env);
+        out.push(PageRequest::HeldScanChanged);
+        self.sync(&mut out);
+        out
+    }
+
     fn start_queued(&mut self, target: UninstallTarget, env: PageEnv) -> Vec<PageRequest> {
+        if self.forcing {
+            // The uninstall takes the page back, with the link the forced removal held.
+            self.forcing = false;
+            if self.force.release_broker() {
+                self.controller.adopt_broker();
+            }
+        }
         let requests = self.controller.begin(target);
         let mut out = self.pipeline(requests, env);
         out.push(PageRequest::HeldScanChanged);
@@ -437,13 +528,20 @@ impl UninstallPage {
         if env.check_running {
             return vec![];
         }
-        let requests = self.controller.retry();
+        let requests = if self.forcing {
+            self.force.retry()
+        } else {
+            self.controller.retry()
+        };
         self.after(requests, env)
     }
 
     /// A bar's "Run forced cleanup".
     pub fn force(&mut self, env: PageEnv) -> Vec<PageRequest> {
         if env.check_running {
+            return vec![];
+        }
+        if self.forcing {
             return vec![];
         }
         let requests = self.controller.force();
@@ -455,13 +553,20 @@ impl UninstallPage {
         if env.check_running {
             return vec![];
         }
-        let requests = self.controller.start_over();
+        let requests = if self.forcing {
+            self.force.start_over()
+        } else {
+            self.controller.start_over()
+        };
         self.after(requests, env)
     }
 
     /// The running card's "Check again".
     pub fn recheck(&mut self, env: PageEnv) -> Vec<PageRequest> {
         if env.check_running {
+            return vec![];
+        }
+        if self.forcing {
             return vec![];
         }
         let requests = self.controller.recheck();
@@ -491,7 +596,7 @@ impl UninstallPage {
     pub fn show_held(&mut self, env: PageEnv) -> Vec<PageRequest> {
         let mut out = vec![];
         if let Some(held) = self.held.clone()
-            && !self.controller.is_busy()
+            && !self.is_busy()
         {
             self.hand_off(held, true, env, &mut out);
         }
@@ -535,24 +640,34 @@ impl UninstallPage {
 
     /// The page goes away: ends the broker unless it was handed over.
     pub fn close(&mut self) -> Vec<PageRequest> {
-        self.controller
-            .close()
-            .into_iter()
-            .map(PageRequest::Pipeline)
-            .collect()
+        let mut requests = self.controller.close();
+        for r in self.force.close() {
+            if !requests.contains(&r) {
+                requests.push(r);
+            }
+        }
+        requests.into_iter().map(PageRequest::Pipeline).collect()
     }
 
     // ---- answers ----------------------------------------------------------------------------------
 
     /// See [`UninstallController::on_launch`].
     pub fn on_launch(&mut self, launch: LaunchResult, env: PageEnv) -> Vec<PageRequest> {
-        let requests = self.controller.on_launch(launch);
+        let requests = if self.forcing {
+            self.force.on_launch(launch)
+        } else {
+            self.controller.on_launch(launch)
+        };
         self.after(requests, env)
     }
 
     /// The window ended this page's broker session: see [`UninstallController::on_broker_ended`].
     pub fn on_broker_ended(&mut self) {
-        self.controller.on_broker_ended();
+        if self.forcing {
+            self.force.on_broker_ended();
+        } else {
+            self.controller.on_broker_ended();
+        }
     }
 
     /// See [`UninstallController::on_run_user_without_broker`].
@@ -565,12 +680,20 @@ impl UninstallPage {
     /// for the confirmation's answer, a failed run can still be cleaned up by force, or a scan
     /// waits for the Leftovers page. Ending the session for another page loses that work.
     pub fn holds_broker_work(&self) -> bool {
-        self.controller.has_broker()
+        if self.forcing {
+            self.force.has_broker()
+        } else {
+            self.controller.has_broker()
+        }
     }
 
     /// See [`UninstallController::on_progress`].
     pub fn on_progress(&mut self, progress: &Progress) {
-        self.controller.on_progress(progress);
+        if self.forcing {
+            self.force.on_progress(progress);
+        } else {
+            self.controller.on_progress(progress);
+        }
     }
 
     /// See [`UninstallController::on_consent_shown`].
@@ -584,7 +707,11 @@ impl UninstallPage {
         result: Result<PrepareResult, CallError>,
         env: PageEnv,
     ) -> Vec<PageRequest> {
-        let requests = self.controller.on_prepare(result);
+        let requests = if self.forcing {
+            self.force.on_prepare(result)
+        } else {
+            self.controller.on_prepare(result)
+        };
         self.after(requests, env)
     }
 
@@ -634,7 +761,11 @@ impl UninstallPage {
         result: Result<ScanResult, CallError>,
         env: PageEnv,
     ) -> Vec<PageRequest> {
-        let requests = self.controller.on_scan(result);
+        let requests = if self.forcing {
+            self.force.on_scan(result)
+        } else {
+            self.controller.on_scan(result)
+        };
         self.after(requests, env)
     }
 
@@ -662,7 +793,7 @@ impl UninstallPage {
         let mut out = vec![];
         // Never while the pipeline runs a step: it may be using the broker the held scan would take with it.
         if let Some(held) = self.held.clone()
-            && !self.controller.is_busy()
+            && !self.is_busy()
             && !env.leftovers_changing
             && !env.leftovers_on_screen
         {
@@ -682,7 +813,7 @@ impl UninstallPage {
         env: PageEnv,
         out: &mut Vec<PageRequest>,
     ) {
-        if self.controller.completed_outcome() != Some(&outcome) {
+        if self.completed() != Some(&outcome) {
             // The pipeline started again meanwhile: this scan is no longer the one on the page.
             if let Some(held) = self.held.clone() {
                 self.drop_held(&held, out);
@@ -697,7 +828,11 @@ impl UninstallPage {
             return;
         }
         self.set_held(None, out);
-        let with_broker = self.controller.take_broker();
+        let with_broker = if self.forcing {
+            self.force.take_broker()
+        } else {
+            self.controller.take_broker()
+        };
         if !navigate {
             self.handed_quietly = Some(outcome.clone());
         }
@@ -721,7 +856,6 @@ impl UninstallPage {
         self.set_held(None, out);
         self.dropped_held = Some(name_of(held));
         self.dropped_rerun = self
-            .controller
             .target()
             .is_some_and(|t| t.program_id == held.target.program_id);
     }
@@ -732,18 +866,18 @@ impl UninstallPage {
         // The pipeline ran again or started anew while a scan waited (it cleared or replaced its
         // outcome): that scan is gone, so say so.
         if let Some(held) = self.held.clone()
-            && self.controller.completed_outcome() != Some(&held)
+            && self.completed() != Some(&held)
         {
             self.drop_held(&held, out);
         }
         if self
             .handed_quietly
             .as_ref()
-            .is_some_and(|h| self.controller.completed_outcome() != Some(h))
+            .is_some_and(|h| self.completed() != Some(h))
         {
             self.handed_quietly = None;
         }
-        let busy = self.controller.is_busy();
+        let busy = self.is_busy();
         if busy != self.was_busy {
             self.was_busy = busy;
             out.push(PageRequest::HeldScanChanged);
@@ -753,7 +887,7 @@ impl UninstallPage {
 
     /// Why the next queued program may not start yet; `None` when it may.
     pub fn why_not_next(&self, env: PageEnv) -> Option<&'static str> {
-        if self.controller.is_busy() {
+        if self.is_busy() {
             Some(strings::NEXT_WAITS_STEP)
         } else if env.check_running {
             Some(strings::CHECK_RUNNING_HINT)
@@ -770,6 +904,9 @@ impl UninstallPage {
 
     /// Everything the page shows now.
     pub fn view(&self, env: PageEnv) -> UninstallPageView {
+        if self.forcing {
+            return self.force_view(env);
+        }
         let c = &self.controller;
         let name = c.target().map(|t| t.program_name.as_str()).unwrap_or("");
         let has_target = c.target().is_some();
@@ -847,19 +984,15 @@ impl UninstallPage {
         UninstallStep::ALL
             .iter()
             .zip(strings::STEP_TITLES)
-            .map(|(&step, title)| {
+            .zip(strings::STEP_SHORT)
+            .map(|((&step, title), short)| {
                 let state = self.controller.state_of(step);
                 StepRow {
                     step,
                     title,
+                    short,
                     state,
-                    glyph: match state {
-                        StepState::Done => strings::GLYPH_DONE,
-                        StepState::Active => strings::GLYPH_ACTIVE,
-                        StepState::Warning => strings::GLYPH_WARNING,
-                        StepState::Failed => strings::GLYPH_FAILED,
-                        StepState::Pending => strings::GLYPH_PENDING,
-                    },
+                    glyph: glyph_of(state),
                     detail: self
                         .controller
                         .detail_of(step)
@@ -870,6 +1003,89 @@ impl UninstallPage {
             .collect()
     }
 
+    /// The page for a forced removal: its own stepper and bars, no command, no quiet choice.
+    fn force_view(&self, env: PageEnv) -> UninstallPageView {
+        let f = &self.force;
+        let name = f.target().map(ForceTarget::name).unwrap_or_default();
+        let has_target = f.target().is_some();
+        let linked = f.launch_state() == Some(LaunchState::Started) || f.has_broker();
+        let route_detail = if !has_target {
+            strings::ROUTE_PICK.to_owned()
+        } else if f.launch_state() == Some(LaunchState::Cancelled) {
+            strings::ROUTE_NOT_GIVEN.to_owned()
+        } else if f.is_busy() && !linked {
+            strings::ROUTE_ASKING.to_owned()
+        } else {
+            strings::FORCE_ROUTE.to_owned()
+        };
+        let steps = f
+            .rows()
+            .iter()
+            .map(|r| StepRow {
+                step: r.step,
+                title: r.title,
+                short: r.short,
+                state: r.state,
+                glyph: glyph_of(r.state),
+                detail: r.detail.clone().filter(|d| !d.is_empty()),
+            })
+            .collect();
+        let mut bars: Vec<Bar> = f.notices().iter().map(|n| notice_bar(n, env)).collect();
+        if env.check_running && has_target {
+            bars.push(Bar {
+                kind: NoticeKind::Info,
+                title: strings::WAITING_FOR_CHECK_TITLE.into(),
+                message: strings::CHECK_RUNNING_HINT.into(),
+                buttons: vec![],
+                close: BarClose::No,
+            });
+        }
+        self.extra_bars(env, &mut bars);
+        UninstallPageView {
+            empty: !has_target,
+            subtitle: if name.is_empty() {
+                strings::NOTHING_RUNNING.to_owned()
+            } else {
+                format!("{name} · {}", strings::FORCE_SUBTITLE)
+            },
+            program_name: if name.is_empty() {
+                strings::NO_PROGRAM_SELECTED.to_owned()
+            } else {
+                name.clone()
+            },
+            initial: name
+                .chars()
+                .next()
+                .map_or_else(|| "?".to_owned(), |ch| fold(ch).to_string()),
+            tile: tile_for(&name),
+            route_text: if linked {
+                strings::ROUTE_ADMIN
+            } else {
+                strings::ROUTE_WAITING
+            },
+            route_chip: linked,
+            route_detail,
+            command: None,
+            signer: String::new(),
+            steps,
+            running: None,
+            quiet_row: false,
+            quiet_enabled: false,
+            quiet_on: false,
+            quiet_note: strings::QUIET_NOTE_NONE,
+            restore_point: RestorePoint::HighRisk,
+            restore_enabled: false,
+            choices_tooltip: env.check_running.then_some(strings::CHECK_RUNNING_HINT),
+            bars,
+            next: None,
+            footer: if has_target {
+                strings::FORCE_FOOTER
+            } else {
+                self.controller.guide_text()
+            },
+        }
+    }
+
     fn running_card(&self, env: PageEnv) -> Option<RunningCard> {
         let running = self.controller.running();
         if running.is_empty() {
@@ -878,7 +1094,7 @@ impl UninstallPage {
         let names = distinct_names(running.iter().map(|p| p.name.as_str()));
         Some(RunningCard {
             text: strings::running_text(&names, running.len()),
-            retry_enabled: !self.controller.is_busy() && !env.check_running,
+            retry_enabled: !self.is_busy() && !env.check_running,
             retry_tooltip: env.check_running.then_some(strings::CHECK_RUNNING_HINT),
         })
     }
@@ -901,6 +1117,13 @@ impl UninstallPage {
                 close: BarClose::No,
             });
         }
+        self.extra_bars(env, &mut bars);
+        bars
+    }
+
+    /// The bars about held, handed and dropped scans: the same for an uninstall and a forced
+    /// removal.
+    fn extra_bars(&self, env: PageEnv, bars: &mut Vec<Bar>) {
         if self.held.is_some() {
             // The broker ends after ten minutes without a request (bins/purge-broker/src/lifetime.rs,
             // IDLE_LIMIT), and the held scan with it.
@@ -911,7 +1134,7 @@ impl UninstallPage {
                 buttons: vec![BarButton {
                     action: BarAction::ShowHeld,
                     label: strings::ACTION_SHOW_LEFTOVERS,
-                    enabled: !env.leftovers_changing && !self.controller.is_busy(),
+                    enabled: !env.leftovers_changing && !self.is_busy(),
                     tooltip: None,
                 }],
                 close: BarClose::No,
@@ -940,12 +1163,11 @@ impl UninstallPage {
                 close: BarClose::Dropped,
             });
         }
-        bars
     }
 
     fn next_card(&self, env: PageEnv) -> Option<NextCard> {
         let next = self.queue.next()?;
-        if self.controller.is_busy() {
+        if self.is_busy() {
             return None;
         }
         let name = if next.program_name.is_empty() {
@@ -975,6 +1197,9 @@ fn notice_bar(notice: &UninstallNotice, env: PageEnv) -> Bar {
         tooltip: env.check_running.then_some(strings::CHECK_RUNNING_HINT),
     };
     let mut buttons = vec![];
+    if notice.can_force_remove {
+        buttons.push(button(BarAction::ForceRemove, strings::ACTION_FORCE_REMOVE));
+    }
     if notice.can_force {
         buttons.push(button(BarAction::Force, strings::ACTION_FORCE));
     }
@@ -998,6 +1223,17 @@ fn notice_bar(notice: &UninstallNotice, env: PageEnv) -> Bar {
         message: notice.message.clone(),
         buttons,
         close: BarClose::Hide,
+    }
+}
+
+fn glyph_of(state: StepState) -> &'static str {
+    match state {
+        StepState::Done => strings::GLYPH_DONE,
+        StepState::Active => strings::GLYPH_ACTIVE,
+        StepState::Warning => strings::GLYPH_WARNING,
+        StepState::Failed => strings::GLYPH_FAILED,
+        StepState::Pending => strings::GLYPH_PENDING,
+        StepState::Skipped => strings::GLYPH_SKIPPED,
     }
 }
 

@@ -1013,3 +1013,94 @@ fn an_uninstall_by_purge_forgets_the_program_and_reads_the_list_again() {
     }));
     assert!(late.view().removed.is_none());
 }
+
+// ---- forced removal (M4-FORCE-UI) ---------------------------------------------------------------
+
+/// The details of `key`, from the `programs.get` fixture, with `command` as its uninstall command.
+fn details_with(key: &str, command: Option<&str>) -> ProgramDetails {
+    let mut v: Value = fixture("crates/purge-rpc/fixtures/stdio.programs.get.result.json");
+    v["program_id"] = json!(format!("{HKLM}{key}"));
+    v["uninstall_command"] = json!(command);
+    v["quiet_uninstall_command"] = Value::Null;
+    wire(v)
+}
+
+#[test]
+fn a_program_with_no_uninstall_command_cannot_be_uninstalled_and_says_why() {
+    let (mut m, _) = page();
+    let beta = pid("Beta");
+    m.on_selection_changed(std::slice::from_ref(&beta), &[]);
+    assert_eq!(
+        m.view().commands.details_no_uninstaller,
+        None,
+        "not before the details are read"
+    );
+    m.on_details(&beta, Ok(Some(details_with("Beta", None))));
+    let c = m.view().commands;
+    assert_eq!(
+        c.details_no_uninstaller,
+        Some("No uninstaller is registered.")
+    );
+    assert!(!c.details_uninstall_enabled);
+    assert_eq!(
+        c.details_uninstall_tooltip,
+        Some("No uninstaller is registered.")
+    );
+    assert!(c.force_enabled, "Force remove stays");
+}
+
+#[test]
+fn a_missing_uninstaller_the_broker_found_disables_uninstall_too() {
+    let (mut m, _) = page();
+    let fox = pid("Firefox");
+    m.on_selection_changed(std::slice::from_ref(&fox), &[]);
+    m.on_details(&fox, Ok(Some(details_with("Firefox", Some("x.exe")))));
+    assert!(m.view().commands.details_uninstall_enabled);
+    m.on_uninstaller_state(&fox, purge_rpc::methods::UninstallerState::FileMissing);
+    let c = m.view().commands;
+    assert_eq!(
+        c.details_no_uninstaller,
+        Some("Its uninstaller is missing.")
+    );
+    assert!(!c.details_uninstall_enabled);
+    m.on_uninstaller_state(&fox, purge_rpc::methods::UninstallerState::Present);
+    assert!(m.view().commands.details_uninstall_enabled);
+}
+
+#[test]
+fn force_remove_asks_for_its_dialog_for_the_details_program_only() {
+    let (mut m, _) = page();
+    m.on_selection_changed(&[pid("User"), pid("Beta")], &[]);
+    let out = m.run_command(ProgramCommand::ForceRemove);
+    assert_eq!(
+        out,
+        vec![ProgramsRequest::ForceRemove {
+            target: UninstallTarget::new(pid("Beta"), "Beta"),
+            msi: false
+        }],
+        "one program, never the ticked ones, and no Uninstall"
+    );
+    assert_eq!(
+        m.run_command(ProgramCommand::ForceFolder),
+        vec![ProgramsRequest::ForceFolder]
+    );
+}
+
+#[test]
+fn force_remove_needs_an_engine_that_can_change_the_pc() {
+    let mut m = ProgramsModel::new(clock(), EngineState::default(), |_| true);
+    let _ = m.on_list(Ok(entries()));
+    let _ = m.on_first_frame();
+    m.on_selection_changed(&[pid("Beta")], &[]);
+    for c in [ProgramCommand::ForceRemove, ProgramCommand::ForceFolder] {
+        let out = m.run_command(c);
+        assert!(
+            out.iter().all(|r| !matches!(
+                r,
+                ProgramsRequest::ForceRemove { .. } | ProgramsRequest::ForceFolder
+            )),
+            "{out:?}"
+        );
+        assert!(m.view().notice.is_some());
+    }
+}

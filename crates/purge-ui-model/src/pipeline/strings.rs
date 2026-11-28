@@ -427,3 +427,133 @@ pub mod confirm {
         )
     }
 }
+
+// ---- forced removal (M4 F1, F2; docs/M4_PLAN.md package M4-FORCE-UI) -------------------------------
+
+/// The glyph of a skipped step.
+pub const GLYPH_SKIPPED: &str = "\u{2212}";
+
+/// Why a program's uninstaller cannot run: the entry registers no command.
+pub const NO_UNINSTALLER_REGISTERED: &str = "No uninstaller is registered.";
+/// Why a program's uninstaller cannot run: the command names a file that is gone.
+pub const UNINSTALLER_MISSING: &str = "Its uninstaller is missing.";
+
+/// The sentence for a broker's [`purge_rpc::methods::UninstallerState`]; empty for one that can run.
+pub fn no_uninstaller_reason(state: purge_rpc::methods::UninstallerState) -> &'static str {
+    use purge_rpc::methods::UninstallerState as U;
+    match state {
+        U::Present => "",
+        U::NoCommand => NO_UNINSTALLER_REGISTERED,
+        U::FileMissing => UNINSTALLER_MISSING,
+    }
+}
+
+/// Bar title: an Uninstall of a program whose uninstaller cannot run.
+pub const NO_UNINSTALLER_TITLE: &str = "Its uninstaller cannot run.";
+/// Bar message after the reason.
+pub const NO_UNINSTALLER_TAIL: &str =
+    "Nothing was run. Force remove lists what it left, with nothing ticked for you.";
+/// The bar's button that opens the force-remove dialog.
+pub const ACTION_FORCE_REMOVE: &str = "Force remove…";
+
+/// The force-remove dialog's title for a program.
+pub fn force_title(program_name: &str) -> String {
+    if program_name.is_empty() {
+        "Force remove this program?".to_owned()
+    } else {
+        format!("Force remove {program_name}?")
+    }
+}
+/// The folder dialog's title.
+pub const FORCE_FOLDER_TITLE: &str = "Force remove a folder";
+/// What a program's forced removal does.
+pub const FORCE_TEXT: &str = "Purge records what the program registered and does not run its uninstaller. \
+     It then lists what it finds with nothing ticked: you tick what goes to quarantine, and you can put it all back.";
+/// What a folder's forced removal does.
+pub const FORCE_FOLDER_TEXT: &str = "For a program that has no uninstaller, such as a portable app. Purge reads the folder \
+     and lists it and what the program left elsewhere, with nothing ticked: you tick what goes to quarantine, and you can put it all back.";
+/// The folder field's label (and accessible name).
+pub const FORCE_PATH_LABEL: &str = "Folder to force remove";
+/// The folder field's placeholder.
+pub const FORCE_PATH_PLACEHOLDER: &str = r"For example D:\PortableApps\Tool";
+/// The mandatory tick box.
+pub const FORCE_UNDERSTAND: &str = "I understand that this skips the program's own uninstaller and that nothing will be ticked for me";
+/// The primary button.
+pub const FORCE_PRIMARY: &str = "Force remove";
+/// The close button.
+pub const FORCE_NOT_NOW: &str = "Not now";
+/// The field is empty.
+pub const FORCE_PATH_EMPTY: &str = "Type the folder to force remove.";
+/// The field does not hold a local folder path (checked before anything is sent).
+pub const FORCE_PATH_NOT_LOCAL: &str =
+    r"Type a folder on a drive of this PC, such as D:\PortableApps\Tool.";
+
+/// The stepper of a program's forced removal: step 2 is skipped, never failed.
+pub const FORCE_STEP_TITLES: [&str; 5] = [
+    "Record what it registered",
+    "Uninstaller not run (forced removal)",
+    "Check that it is gone",
+    "Find its leftovers",
+    "Ready for review",
+];
+/// The short names of those steps (D2's strip).
+pub const FORCE_STEP_SHORT: [&str; 5] = [
+    "Record",
+    "Not run",
+    "Not checked",
+    "Find leftovers",
+    "Ready",
+];
+/// The stepper of a folder's forced removal.
+pub const FOLDER_STEP_TITLES: [&str; 2] = ["Reading the folder", "Finding leftovers"];
+/// Their short names.
+pub const FOLDER_STEP_SHORT: [&str; 2] = ["Read folder", "Find leftovers"];
+/// The short names of an uninstall's steps (D2's strip).
+pub const STEP_SHORT: [&str; 5] = [
+    "Record",
+    "Uninstaller",
+    "Check gone",
+    "Find leftovers",
+    "Ready",
+];
+
+/// Step 2 of a forced removal.
+pub const FORCE_NOT_RUN: &str = "Skipped: you chose a forced removal";
+/// Step 3 of a forced removal.
+pub const FORCE_NOT_CHECKED: &str = "Skipped: its uninstaller was not run";
+/// Step 1 of a folder: the broker checks it before it reads anything.
+pub const FOLDER_CHECKING: &str = "Checking that Purge may force remove this folder";
+/// Step 1 of a folder that was refused.
+pub fn folder_refused_step(message: &str) -> String {
+    format!("Refused: {message}")
+}
+/// Step 1 of a folder while the broker's side is not built.
+pub const FOLDER_NOT_AVAILABLE_STEP: &str = "Not started: not available yet in this version";
+
+/// Bar title: the broker refused the folder.
+pub const FOLDER_REFUSED_TITLE: &str = "Purge cannot force remove this folder.";
+/// Bar title: the broker's side of the forced removal is not built yet.
+pub const NOT_AVAILABLE_TITLE: &str = "Not available yet.";
+
+/// A refusal's sentence when the broker gave no message, by its reason code.
+pub fn refusal_text(refused: &purge_rpc::methods::PathRefusal) -> String {
+    use purge_rpc::methods::PathRefusal as R;
+    match refused {
+        R::DenyListed => "This is a Windows folder.".to_owned(),
+        R::OtherApp { name } => {
+            format!("This folder belongs to {name}, which is installed. Use Uninstall.")
+        }
+        R::KnownFolder => {
+            "A folder of yours, such as Documents, cannot be force removed.".to_owned()
+        }
+        R::NotAFolder => "This is not a folder on this PC.".to_owned(),
+        R::NotCanonical => "Type the folder's full name as Windows shows it.".to_owned(),
+    }
+}
+
+/// The route detail of a forced removal.
+pub const FORCE_ROUTE: &str = "Forced removal: Purge does not run an uninstaller.";
+/// The footer of a forced removal.
+pub const FORCE_FOOTER: &str = "A forced removal ticks nothing for you. Purge lists what it finds; you choose on the next page.";
+/// The subtitle's suffix of a forced removal.
+pub const FORCE_SUBTITLE: &str = "forced removal";
