@@ -149,6 +149,13 @@ pub trait Machine: Send + Sync + 'static {
         let _ = candidates;
         Ok(Vec::new())
     }
+
+    /// The record store of `fingerprints.refresh` and `fingerprints.state` ([`crate::refresh`]):
+    /// the index and the listing of the store `read_fingerprint` and `write_fingerprint` use.
+    /// `None`: this machine has none, and both methods are refused.
+    fn records(&self) -> Option<Box<dyn crate::refresh::RecordStore + '_>> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -377,6 +384,13 @@ impl Machine for LiveMachine {
             })),
             Err(e) => Err(runtime_store(&e)),
         }
+    }
+
+    /// The store's checked `fp`, as `read_fingerprint` and `write_fingerprint` reach it.
+    fn records(&self) -> Option<Box<dyn crate::refresh::RecordStore + '_>> {
+        Some(Box::new(crate::refresh::LiveRecords::new(
+            self.store.clone(),
+        )))
     }
 }
 
