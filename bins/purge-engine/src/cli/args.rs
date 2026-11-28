@@ -81,7 +81,6 @@ exit codes:
   10  partial: not every item ended done (the document is still written)
   11  undo ended with conflicts or failures (the document is still written)
   12  session not closed, or its report or index entry not written (the document is still written; takes precedence over 10 and 11, which stderr then names)
-  13  a knowledge pack failed the lint (kb lint)
 
   --version, -V                             print the version
   --help, -h                                print this help

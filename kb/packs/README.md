@@ -12,7 +12,7 @@ when the folder and that table disagree, and when any pack fails the lint. Run t
 
     purge-engine kb lint kb/packs/<file>.json
 
-(exit code 0 when every file passes, 13 when one fails, one line per problem on stderr). `--baselines`, the
+(exit code 0 when every file passes, 2 when one fails or cannot be read, one line per problem on stderr). `--baselines`, the
 conflict check against the baselines, is not available yet in this version (deferred until after 1.0).
 
 ## Format
