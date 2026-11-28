@@ -196,6 +196,20 @@ each in the file its later package fills (`purge-broker/src/refresh.rs`, the pat
   `purge_policy::band::UNVALIDATED_SCANNERS` is at most Likely and never preselected, with
   `Note::ScannerNotValidated`. The list holds every scanner id added in M4; a scanner leaves it only after the
   corpus gate.
+  - *As built (M4-POLICY, after Fable's review):* evidence merged into another scanner's candidate from a
+    listed scanner carries that scanner's id under `SCANNER_KEY` and is a *suggestion*
+    (`band::is_suggestion`, as a `KnowledgeRule` is): it counts toward Likely, never toward Safe, and opens
+    none of the gates Tier A evidence opens (the declared-segment harm exception, the deny-list exemptions,
+    the large-root limit, a container's pending marker). The merged candidate's lead is the first validated
+    scanner's, whatever the input order. No M4 rule makes anything Safe or ticked; the one rule that is not
+    purely lowering is that a suggestion can lift a Weak item to Likely (shown, unticked).
+  - **New locations of older scanners** (§5.2 item 7) are capped the same way through *location ids* in the
+    list (`band::UNVALIDATED_LOCATIONS`): `REG-PRIVACY/M4` and `REG-DIAG/M4` for package 10 (M4-SCAN-REG2: the
+    REG-PRIVACY and REG-DIAG rests), `COM-SHELLEX/M4` for package 11 (M4-SCAN-COM: the rest of COM-SHELLEX).
+    Their candidates keep the scanner's id; the scanner marks each one with
+    `CandidateBuilder::new_location(NewLocation::…)`, which stamps all its evidence with the location id
+    (never by hand). `ScanCtx::run` also lists every candidate of a listed scanner under that scanner's own
+    id, and the broker's `NewScanner` row mark (`band::is_new_scanner_item`) is on both kinds.
 - `POLICY_VERSION` becomes `m4.1`. Golden files that carry the version are regenerated in the same commit; no
   other golden may change.
 - `ProgramId`: M4-FORCE-ENGINE adds what a folder scan needs (a second id form, or `Scan.program` optional).
@@ -218,7 +232,9 @@ each in the file its later package fills (`purge-broker/src/refresh.rs`, the pat
   keys.
 - **Rig roots:** a location the rig does not capture yet goes into a new list `M4_PENDING_ROOTS` in
   `tools/xtask/src/scanner_coverage.rs` (root, scanner, why). The check accepts a pending root only for a scanner
-  in `UNVALIDATED_SCANNERS`. Nothing under `vm/` is edited.
+  in `UNVALIDATED_SCANNERS`. Nothing under `vm/` is edited. *As built:* M4-POLICY created the list (empty) and
+  the check; a row's `scanner` may also be a location id (`REG-PRIVACY/M4` accepts a root that `REG-PRIVACY`
+  declares). The SCAN packages append rows.
 - **No new executor operation.** M4 scanners use the existing pairs (`Quarantine` of a path, `DeleteKey`,
   `DeleteValue`, `EditSegment`, `RemoveDirIfEmpty`) or `ReportOnly`. Anything that would need a new op (a Defender
   exclusion, deleting a reparse point) is `ReportOnly` in M4 (I7).
@@ -364,7 +380,7 @@ Then the milestone review (Fable, over the whole diff against `348b861`) and its
 **8. M4-SCAN-REG1** — `REG-EXEKEYED`, `REG-NOTIFY`.
 - Files: `crates/purge-scan/src/{reg_exekeyed,reg_notify}.rs`, `tests/exekeyed/`, catalog lines,
   `purge-guard/src/containers.rs` (`M4_VALUE_CONTAINERS`, created here), `scanner_coverage.rs`
-  (`M4_PENDING_ROOTS`, created here).
+  (`M4_PENDING_ROOTS`, already created by M4-POLICY: append rows).
 - Tests, besides the common list of 5.2: a `ShimInclusionList` or `FEATURE_*` key is never offered as a key;
   an exe name that another installed program also ships is not attributed (unique-name rule); `DirectInput\<EXE>*`
   and `GameConfigStore\Children` match by path into the roots, not by a bare name; a notification key of an AUMID
@@ -430,6 +446,11 @@ DataHandler, thumbnail, infotip and PropertyHandler, `.ext\PersistentHandler`, `
   be put in a plan (`plan.create` with its id is refused) and never has a tick; without the flag there are no
   such rows but the protection holds; a hive file that is a reparse point or is not owned as a profile hive
   should be is not opened; fixture with a second loaded hive (`SID2` of the test worlds) and one offline hive.
+- *Left to this package by M4-POLICY (Fable review N1):* the policy blocks what carries
+  `Blocker::OtherProfile`, and `purge-plan` blocks a parent over such an item, but nothing yet *recognises*
+  another user's place by itself: a candidate on `HKU\<another SID>` or under another profile's folder that
+  no producer marks is decided like any other. This package attaches the blocker at the one place that
+  knows the profiles (and may add a backstop in the plan's target classification).
 
 **15. M4-SETTINGS** — F7.
 - Files: **`bins/purge-ui/src/screens/{settings,quarantine}.rs`**, **`bins/purge-ui/src/prefs.rs`**,
