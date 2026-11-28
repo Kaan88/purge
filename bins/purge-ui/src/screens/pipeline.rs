@@ -10,7 +10,7 @@ use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::slider::draw_spinner;
 use purge_ui_model::leftovers::LeftoversPhase;
 use purge_ui_model::pipeline::page::{Bar, BarClose, UninstallPageView};
-use purge_ui_model::pipeline::{NoticeKind, StepState, UninstallStep};
+use purge_ui_model::pipeline::{NoticeKind, StepState};
 
 use crate::model::{Model, Page};
 use crate::ui::{BUTTON_H, Id, Key, Look, Role, Style, Tone, Ui, id, ok_ink};
@@ -41,6 +41,8 @@ impl Mark {
             StepState::Pending => Mark::Waiting,
             StepState::Warning => Mark::Warning,
             StepState::Failed => Mark::Failed,
+            // M4 F1: a forced removal's uninstaller and check, not done on purpose.
+            StepState::Skipped => Mark::Skipped,
         }
     }
 
@@ -161,7 +163,7 @@ fn fraction(v: &UninstallPageView) -> f32 {
         .steps
         .iter()
         .map(|s| match s.state {
-            StepState::Done | StepState::Warning | StepState::Failed => 1.0,
+            StepState::Done | StepState::Warning | StepState::Failed | StepState::Skipped => 1.0,
             StepState::Active => 0.5,
             StepState::Pending => 0.0,
         })
@@ -493,6 +495,7 @@ fn steps(ui: &mut Ui, pv: &UninstallPageView, host: Rect) {
             StepState::Active => pal.accent,
             StepState::Pending => pal.faint,
             StepState::Warning | StepState::Failed => pal.text,
+            StepState::Skipped => pal.muted,
         };
         let ww = ui.p.text_right(
             Face::Ui,
@@ -506,7 +509,7 @@ fn steps(ui: &mut Ui, pv: &UninstallPageView, host: Rect) {
         let tw = mw - 38.0 - ww - 12.0;
         let (face, ink) = match step.state {
             StepState::Active => (Face::Semibold, pal.text),
-            StepState::Pending => (Face::Ui, pal.muted),
+            StepState::Pending | StepState::Skipped => (Face::Ui, pal.muted),
             _ => (Face::Ui, pal.text),
         };
         ui.p.text(face, 14.0, tx, cy - 1.0, step.title, ink, tw);
@@ -769,7 +772,11 @@ fn side_card(ui: &mut Ui, m: &Model, v: &View, pv: &UninstallPageView, side: Rec
         x,
         sy + 12.0,
         sw,
-        "Purge never closes a program for you, and it removes nothing by itself: the uninstaller does the uninstalling.",
+        if m.flow.page.is_forcing() {
+            purge_ui_model::pipeline::strings::FORCE_SIDE_NOTE
+        } else {
+            "Purge never closes a program for you, and it removes nothing by itself: the uninstaller does the uninstalling."
+        },
         pal.muted,
     );
     ui.p.restore(old);
@@ -779,36 +786,41 @@ fn side_card(ui: &mut Ui, m: &Model, v: &View, pv: &UninstallPageView, side: Rec
 
 /// The height of the strip of stages, with the gap under it.
 const STRIP_H: f32 = 76.0;
-/// The stages of the flow: the five steps of the run, then the two that are the user's.
-const STAGES: [&str; 7] = [
-    "Record",
-    "Uninstaller",
-    "Check gone",
-    "Find leftovers",
-    "Ready",
-    "Review",
-    "Quarantine",
-];
-const AT_REVIEW: usize = 6;
-const AT_RESULT: usize = 7;
-const AT_END: usize = 8;
+/// The two stages of the flow after the run's steps: the user's.
+const USER_STAGES: [&str; 2] = ["Review", "Quarantine"];
 
-/// Where the flow is: 0 with nothing started, 1 to 5 for the step reached, then the review, its
-/// result, and 8 when the scan went nowhere (the Leftovers page has none to show).
+/// The flow's stages for a run of `steps` steps: 1 to `steps` for the step reached, then the
+/// review, its result, and the end when the scan went nowhere (the Leftovers page has none to
+/// show). An uninstall has five steps, a folder's forced removal two (M4 F2).
+fn at_review(steps: usize) -> usize {
+    steps + 1
+}
+
+fn at_result(steps: usize) -> usize {
+    steps + 2
+}
+
+fn at_end(steps: usize) -> usize {
+    steps + 3
+}
+
+/// Where the flow is: 0 with nothing started, then as [`at_review`] says.
 fn stage(m: &Model) -> usize {
-    let c = m.flow.page.controller();
-    if c.target().is_none() {
+    let page = &m.flow.page;
+    if page.target().is_none() {
         return 0;
     }
-    let ready = c.state_of(UninstallStep::Ready) == StepState::Done;
-    if !ready || c.is_busy() {
-        let pv = m.flow.page.view(m.flow_env());
+    let pv = page.view(m.flow_env());
+    let n = pv.steps.len();
+    if !page.ready() || page.is_busy() {
         return 1 + current(&pv);
     }
     match m.flow.leftovers.phase() {
-        LeftoversPhase::Scanning | LeftoversPhase::Review | LeftoversPhase::Waiting => AT_REVIEW,
-        LeftoversPhase::Result | LeftoversPhase::Undone | LeftoversPhase::Interrupted => AT_RESULT,
-        LeftoversPhase::Empty => AT_END,
+        LeftoversPhase::Scanning | LeftoversPhase::Review | LeftoversPhase::Waiting => at_review(n),
+        LeftoversPhase::Result | LeftoversPhase::Undone | LeftoversPhase::Interrupted => {
+            at_result(n)
+        }
+        LeftoversPhase::Empty => at_end(n),
     }
 }
 
@@ -838,17 +850,25 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let w = right - left;
     let st = stage(m);
     let moved = m.flow.leftovers.phase() == LeftoversPhase::Result;
+    let n = pv.steps.len();
+    let (at_review, at_result, at_end) = (at_review(n), at_result(n), at_end(n));
+    let stages: Vec<&str> = pv
+        .steps
+        .iter()
+        .map(|s| s.short)
+        .chain(USER_STAGES)
+        .collect();
 
     let y = content.y + 38.0;
     let mut edge = right;
-    if st == AT_REVIEW && m.flow.leftovers.phase() == LeftoversPhase::Review {
+    if st == at_review && m.flow.leftovers.phase() == LeftoversPhase::Review {
         edge = super::leftovers::review_buttons(ui, m, right, y) - 12.0;
     }
     heading(ui, m, &pv, left, edge, y);
 
     // The strip: every stage, and how far the flow has come.
     let top = content.y + 76.0 + (lk.margin - 28.0);
-    let cell = w / STAGES.len() as f32;
+    let cell = w / stages.len() as f32;
     let cy = top + 14.0;
     let done_ink = ok_ink(&pal);
     ui.reg(
@@ -858,26 +878,29 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         &pv.subtitle,
         false,
     );
-    for (k, stage_name) in STAGES.into_iter().enumerate() {
+    for (k, &stage_name) in stages.iter().enumerate() {
         let step = pv.steps.get(k);
         let mk = if let Some(s) = step {
             Mark::of(s.state)
         } else if k == pv.steps.len() {
-            match st {
-                AT_REVIEW => Mark::Yours,
-                AT_RESULT => Mark::Done,
-                AT_END => Mark::Skipped,
-                _ => Mark::Waiting,
+            if st == at_review {
+                Mark::Yours
+            } else if st == at_result {
+                Mark::Done
+            } else if st == at_end {
+                Mark::Skipped
+            } else {
+                Mark::Waiting
             }
+        } else if st == at_result && moved {
+            Mark::Done
+        } else if st == at_result {
+            Mark::Skipped
         } else {
-            match st {
-                AT_RESULT if moved => Mark::Done,
-                AT_RESULT => Mark::Skipped,
-                _ => Mark::Waiting,
-            }
+            Mark::Waiting
         };
         let cx = left + cell * (k as f32 + 0.5);
-        if k + 1 < STAGES.len() {
+        if k + 1 < stages.len() {
             let line = Rect::new(cx + 16.0, cy - 1.0, cell - 32.0, 2.0);
             ui.p.fill(line, pal.line);
             if mk == Mark::Done {
@@ -916,7 +939,7 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         content.w,
         content.bottom() - top - STRIP_H,
     );
-    if st == AT_REVIEW || st == AT_RESULT {
+    if st == at_review || st == at_result {
         super::leftovers::body(ui, m, v, area);
         return;
     }
@@ -1042,13 +1065,13 @@ fn step_card(ui: &mut Ui, pv: &UninstallPageView, r: Rect) {
         );
     }
     for (k, before) in pv.steps.iter().enumerate().take(i) {
-        ui.p.icon(
-            glyph::CHECK,
-            13.0,
-            x + 7.0,
-            y,
-            if ui.hc { pal.text } else { ok_ink(&pal) },
-        );
+        // A step a forced removal skipped is not shown as done.
+        let (g, ink) = if before.state == StepState::Skipped {
+            (glyph::MINUS, pal.muted)
+        } else {
+            (glyph::CHECK, if ui.hc { pal.text } else { ok_ink(&pal) })
+        };
+        ui.p.icon(g, 13.0, x + 7.0, y, ink);
         let said = match &before.detail {
             Some(d) => format!("{}: {d}", before.title),
             None => before.title.to_string(),

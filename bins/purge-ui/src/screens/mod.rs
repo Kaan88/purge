@@ -41,6 +41,7 @@ pub const NAV: [(Page, &str); 6] = [
     (Page::Settings, "NavSettings"),
 ];
 
+pub use programs::FORCE_PATH;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use settings::swatch_id;
 
@@ -199,7 +200,21 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
             elevation(ui, m.flow.elevation.showing_read_only());
         } else if let Some(t) = &m.flow.takeover {
             takeover(ui, t);
+        } else if m.flow.force.is_some() {
+            // M4 F1, F2: the force-remove dialogs (`programs::force_dialog`).
+            programs::force_dialog(ui, m, v);
         }
+    }
+    // A force-remove dialog another dialog covers waits its ARM_DELAY again when it shows.
+    if let Some(d) = &m.flow.force
+        && (m.flow.confirm.is_some()
+            || m.flow.elevation.showing().is_some()
+            || m.flow.takeover.is_some())
+    {
+        d.covered();
+    }
+    if m.flow.force.is_none() {
+        v.force_field = None;
     }
     // A takeover question another dialog covers is not shown: it waits its ARM_DELAY again when
     // it shows once more.
@@ -659,15 +674,15 @@ fn chrome(ui: &mut Ui, m: &Model) {
 
 /// A dialog's card rising into place over the backdrop: what `anim::pop` does, here by hand
 /// because the drawing needs the whole `Ui`. [`close_dialog`] ends it.
-struct Opened {
-    card: Rect,
-    footer: Rect,
+pub(super) struct Opened {
+    pub(super) card: Rect,
+    pub(super) footer: Rect,
     under: mdshared_ui::anim::Snapshot,
     origin: (i32, i32),
     t: f32,
 }
 
-fn open_dialog(ui: &mut Ui, key: &'static str, cw: f32, ch: f32) -> Opened {
+pub(super) fn open_dialog(ui: &mut Ui, key: &'static str, cw: f32, ch: f32) -> Opened {
     let (w, h) = ui.size;
     let pal = ui.pal;
     let card = dialog_card(cw + DIALOG_PAD * 2.0, ch, w, h);
@@ -692,7 +707,7 @@ fn open_dialog(ui: &mut Ui, key: &'static str, cw: f32, ch: f32) -> Opened {
     }
 }
 
-fn close_dialog(ui: &mut Ui, o: Opened) {
+pub(super) fn close_dialog(ui: &mut Ui, o: Opened) {
     ui.modal = false;
     ui.p.restore_offset(o.origin);
     if o.t < 1.0 {

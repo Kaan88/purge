@@ -26,7 +26,7 @@ use purge_model::ProgramId;
 use purge_rpc::methods::{
     CandidateRef, ConsentShown, LeftoversScanParams, NonEmpty, ObservedParams, PipeCall,
     ProgramParams, ProgramsParams, Progress, RestorePoint, RunParams, RunUserParams,
-    ScanSessionParams, StdioCall,
+    ScanPathParams, ScanSessionParams, StdioCall,
 };
 use purge_ui_model::CallError;
 use purge_ui_model::broker_link::BrokerLaunch;
@@ -181,9 +181,7 @@ impl Link {
             Owner::Removed if model.programs.page.check_running() => Use::Busy,
             Owner::Pipeline if model.flow.page.is_busy() => Use::Busy,
             Owner::Pipeline if model.flow.page.holds_broker_work() => {
-                let target = model.flow.page.controller().target();
-                let program = name(target.map_or("", |t| t.program_name.as_str()));
-                Use::Work(format!("the uninstall of {program}"))
+                Use::Work(model.flow.page.work_name())
             }
             Owner::Leftovers => {
                 let l = &model.flow.leftovers;
@@ -240,11 +238,18 @@ impl Link {
                 .all
                 .iter()
                 .map(|p| {
+                    // M4: what the sample's inventory says of the entry (the window's sample rows
+                    // carry no command and no folder): the broker answers `no_command` for one
+                    // that registers none, and refuses a folder in its install folder. For the
+                    // others it makes a command up as before.
+                    let entry = purge_client::sample::sample_entry(&p.id);
                     let program = SampleProgram {
                         name: p.name.clone(),
                         location: p.location.clone(),
                         uninstall: p.uninstall.clone(),
                         quiet: p.quiet,
+                        no_command: entry.as_ref().is_some_and(|e| e.uninstall_string.is_none()),
+                        root: entry.and_then(|e| e.install_location).unwrap_or_default(),
                     };
                     (p.id.clone(), program)
                 })
@@ -361,10 +366,21 @@ impl Link {
                 navigate,
                 with_broker,
             } => {
+                // A forced removal's scan: the Leftovers page's bars say so, and a folder's
+                // re-scan goes out as a folder scan again (`leftovers_call`).
+                model.flow.forced_shown =
+                    outcome
+                        .forced_removal
+                        .clone()
+                        .map(|removal| crate::flow::ForcedShown {
+                            scan_id: outcome.scan_id,
+                            removal,
+                            name: outcome.target.program_name.clone(),
+                        });
                 let request = LeftoversRequest {
                     program_id: outcome.target.program_id.clone(),
                     program_name: outcome.target.program_name.clone(),
-                    session_id: Some(outcome.session_id),
+                    session_id: outcome.session_id,
                     scan_id: outcome.scan_id,
                     mode: outcome.mode,
                     restore_point: outcome.restore_point,
@@ -516,6 +532,27 @@ impl Link {
                 }
                 page.on_scan(Err(no_session()), env)
             }
+            // M4 F2: a folder's forced removal. The broker checks the folder before it reads it.
+            PipelineRequest::ScanPath { path } => {
+                let call = PipeCall::LeftoversScan(LeftoversScanParams::Path(ScanPathParams {
+                    path,
+                    other_profiles: false,
+                }));
+                if self.broker_call(Owner::Pipeline, call, Call::Scan) {
+                    return;
+                }
+                page.on_scan(Err(no_session()), env)
+            }
+            PipelineRequest::PathRefused { path, message } => {
+                model.flow_force_refused(path, message);
+                return;
+            }
+            PipelineRequest::UninstallerState { program_id, state } => {
+                let pr = &mut model.programs;
+                pr.page.on_uninstaller_state(&program_id, state);
+                pr.sync();
+                return;
+            }
             PipelineRequest::CloseBroker => {
                 self.broker.close(Owner::Pipeline);
                 return;
@@ -543,8 +580,29 @@ impl Link {
     // ---- the Leftovers page -------------------------------------------------------------------
 
     fn leftovers_call(&mut self, model: &mut Model, call: LeftoversCall) {
+        // A folder's forced removal has no program id: the page holds a placeholder, and its
+        // re-scan by that id is the folder's scan again (M4 F2). The placeholder never goes out.
+        let folder = model
+            .forced_on_leftovers()
+            .and_then(|f| f.folder().cloned());
         let l = &mut model.flow.leftovers;
         let (pipe, what) = match call {
+            LeftoversCall::Scan(LeftoversScanParams::Stored(p))
+                if p.program_id == purge_ui_model::pipeline::force::folder_placeholder() =>
+            {
+                let Some(path) = folder else {
+                    let r = l.on_scan(Err(CallError::Other(
+                        "This folder's scan can no longer be repeated here.".into(),
+                    )));
+                    model.flow.ltake(r);
+                    return;
+                };
+                let params = LeftoversScanParams::Path(ScanPathParams {
+                    path,
+                    other_profiles: false,
+                });
+                (PipeCall::LeftoversScan(params), Call::LeftoversScan)
+            }
             LeftoversCall::Scan(p) => (PipeCall::LeftoversScan(p), Call::LeftoversScan),
             LeftoversCall::Candidates(p) => (PipeCall::ScanCandidates(p), Call::Candidates),
             LeftoversCall::Explain(p) => {
@@ -648,10 +706,18 @@ impl Link {
                 model.flow.take(r);
             }
             (Call::LeftoversScan, r) => {
-                let r = l.on_scan(match r {
+                let answer = match r {
                     Ok(Answer::Scan(s)) => Ok(s),
                     r => Err(failure(r)),
-                });
+                };
+                // A forced removal's re-scan is still that forced removal.
+                if let Ok(s) = &answer
+                    && model.forced_on_leftovers().is_some()
+                    && let Some(shown) = &mut model.flow.forced_shown
+                {
+                    shown.scan_id = s.scan_id;
+                }
+                let r = model.flow.leftovers.on_scan(answer);
                 model.flow.ltake(r);
             }
             (Call::Candidates, r) => {

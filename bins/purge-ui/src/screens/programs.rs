@@ -31,6 +31,8 @@ pub const SORT_IDS: [&str; 4] = ["SortName", "SortSize", "SortJunk", "SortDate"]
 pub const SORT_KEYS: [SortKey; 4] = [SortKey::Name, SortKey::Size, SortKey::Junk, SortKey::Date];
 pub const LIST: Id = Id("ProgramList", 0);
 pub const SEARCH: Id = Id("SearchBox", 0);
+/// The folder field of a forced removal (M4 F2).
+pub const FORCE_PATH: Id = Id("ForcePathField", 0);
 
 pub fn tab_id(tab: Tab) -> Id {
     id(TAB_IDS[tab.index()])
@@ -48,6 +50,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let label = pr.view.commands.uninstall_label.clone();
     let more = Rect::new(right - 32.0, y - 16.0, 32.0, BUTTON_H);
     let uw = ui.button_w(&label, Some(glyph::DELETE));
+    let folder_label = purge_ui_model::programs::strings::FORCE_FOLDER;
+    let fw = ui.button_w(folder_label, None);
     let sub = pr.view.summary.clone();
     // With sample data the mockup's confirmation and pipeline stand in for the Uninstall page;
     // with the engine the model says when Uninstall can act.
@@ -62,9 +66,19 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         "Programs",
         id("Summary"),
         &sub,
-        more.x - 16.0 - uw - left,
+        more.x - 24.0 - uw - fw - left,
     );
     let ur = Rect::new(more.x - 8.0 - uw, y - 16.0, uw, BUTTON_H);
+    // M4 F2: a folder with no uninstall entry (a portable app). Declared before Uninstall, so Tab
+    // reaches it first, as it is drawn.
+    ui.button(
+        id("ForceFolderButton"),
+        Rect::new(ur.x - 8.0 - fw, y - 16.0, fw, BUTTON_H),
+        folder_label,
+        Style::Standard,
+        None,
+        m.sample() || pr.view.commands.force_enabled,
+    );
     ui.button(
         id("UninstallButton"),
         ur,
@@ -703,7 +717,11 @@ fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     } else {
         "Uninstall".to_string()
     };
-    let can_uninstall = m.sample() || pr.view.commands.details_uninstall_enabled;
+    let no_uninstaller = pr.view.commands.details_no_uninstaller;
+    let can_uninstall =
+        (m.sample() || pr.view.commands.details_uninstall_enabled) && no_uninstaller.is_none();
+    let can_force = m.sample() || pr.view.commands.force_enabled;
+    let force_label = purge_ui_model::programs::strings::FORCE_REMOVE;
     if lk.soft {
         // D1: the verdict first, as the chip the list shows for this program.
         let (text, tone) = verdict_chip(g);
@@ -719,7 +737,30 @@ fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             Some(glyph::DELETE),
             can_uninstall,
         );
+        y += BUTTON_H + 8.0;
+        // M4 F1: without running the uninstaller, behind its own dialog.
+        ui.button(
+            id("DForceRemoveButton"),
+            Rect::new(x, y, w, BUTTON_H),
+            force_label,
+            Style::Standard,
+            None,
+            can_force,
+        );
         y += BUTTON_H + 12.0;
+    }
+    if let Some(reason) = no_uninstaller {
+        let h = ui.p.paragraph_height(Face::Ui, 12.5, w - 22.0, reason);
+        ui.p.icon(glyph::INFO, 13.0, x + 7.0, y + 8.0, pal.muted);
+        ui.p.paragraph(Face::Ui, 12.5, x + 22.0, y, w - 22.0, reason, pal.text);
+        ui.reg(
+            id("DNoUninstallerText"),
+            Rect::new(x, y, w, h),
+            Role::Text,
+            reason,
+            false,
+        );
+        y += h + 16.0;
     }
     if lk.hero {
         y = stats(ui, g, x, y + 4.0, w);
@@ -917,13 +958,23 @@ fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             fill,
         );
         ui.divider(x, pane_bottom, w);
+        // D1: the two buttons side by side at the foot, Uninstall first.
+        let half = (w - 8.0) / 2.0;
         ui.button(
             id("DUninstallButton"),
-            Rect::new(x, pane_bottom + 14.0, w, BUTTON_H),
+            Rect::new(x, pane_bottom + 14.0, half, BUTTON_H),
             &label,
             Style::Accent,
             Some(glyph::DELETE),
             can_uninstall,
+        );
+        ui.button(
+            id("DForceRemoveButton"),
+            Rect::new(x + half + 8.0, pane_bottom + 14.0, half, BUTTON_H),
+            force_label,
+            Style::Standard,
+            None,
+            can_force,
         );
     }
     ui.p.restore(old);
@@ -990,4 +1041,207 @@ fn stats(ui: &mut Ui, g: &Program, x: f32, y: f32, w: f32) -> f32 {
     );
     ui.p.text(Face::Ui, 11.5, tx, cy + 9.0, "Stays behind", pal.muted, tw);
     y + 2.0 * radius + 22.0
+}
+
+// ---- the force-remove dialogs (M4 F1, F2) -------------------------------------------------------
+
+/// The folder dialog's text field's frame, for the hits of its input (`app::force_event`).
+const FIELD_H: f32 = 32.0;
+
+/// The force-remove dialog: "Force remove <name>?" for a program, "Force remove a folder" with
+/// `ForcePathField` (wired whole, AGENTS.md rule 2), `ForceBrowseButton` and `ForcePathError` for
+/// a folder; then the mandatory `ForceUnderstandBox`, `DialogCloseButton` "Not now" and
+/// `DialogPrimaryButton` "Force remove", which waits for the box and for `ARM_DELAY` after the
+/// dialog first shows. Nothing starts but through that button.
+pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
+    use purge_ui_model::pipeline::strings as s;
+    let Some(d) = &m.flow.force else { return };
+    let pal = ui.pal;
+    let cw = 480.0;
+    let now = ui.cx.now();
+    let opened = d.drawn(now);
+    if !d.armed(now) {
+        ui.cx.anim().wake_at(opened + super::ARM_DELAY);
+    }
+    let title = d.title();
+    let th =
+        ui.p.paragraph_height(Face::Semibold, 20.0, cw, &title)
+            .max(24.0);
+    let text_h = ui.p.paragraph_height(Face::Ui, 14.0, cw, d.text());
+    let box_w = cw - TICK - 12.0;
+    let tick_h =
+        ui.p.paragraph_height(Face::Ui, 13.0, box_w, s::FORCE_UNDERSTAND)
+            .max(TICK);
+    let error_h = d
+        .error()
+        .map_or(0.0, |e| ui.p.paragraph_height(Face::Ui, 12.5, cw, e) + 8.0);
+    let folder_h = if d.is_folder() {
+        20.0 + FIELD_H + 8.0 + error_h + 8.0
+    } else {
+        0.0
+    };
+    let ch = super::DIALOG_PAD
+        + th
+        + 16.0
+        + text_h
+        + 16.0
+        + folder_h
+        + tick_h
+        + super::DIALOG_PAD
+        + super::DIALOG_FOOTER;
+    let o = super::open_dialog(ui, "force", cw, ch);
+    let x = o.card.x + super::DIALOG_PAD;
+    let mut y = o.card.y + super::DIALOG_PAD;
+    ui.p.paragraph(Face::Semibold, 20.0, x, y, cw, &title, pal.text);
+    ui.reg(
+        id("DialogTitle"),
+        Rect::new(x, y, cw, th),
+        Role::Text,
+        &title,
+        false,
+    );
+    y += th + 16.0;
+    let a = ui.p.paragraph(Face::Ui, 14.0, x, y, cw, d.text(), pal.text);
+    ui.reg(
+        id("DialogText"),
+        Rect::new(x, y, cw, a),
+        Role::Text,
+        d.text(),
+        false,
+    );
+    y += a + 16.0;
+
+    if d.is_folder() {
+        ui.p.text(
+            Face::Ui,
+            12.5,
+            x,
+            y + 8.0,
+            s::FORCE_PATH_LABEL,
+            pal.muted,
+            cw,
+        );
+        y += 20.0;
+        let bw = ui.button_w("Browse…", None);
+        let field = Rect::new(x, y, cw - bw - 8.0, FIELD_H);
+        path_field(ui, v, field);
+        // The toolkit's folder dialog (`platform::pick_folder_async`) fills the field.
+        ui.button(
+            id("ForceBrowseButton"),
+            Rect::new(field.right() + 8.0, y, bw, FIELD_H),
+            "Browse…",
+            Style::Standard,
+            None,
+            true,
+        );
+        y += FIELD_H + 8.0;
+        if let Some(e) = d.error() {
+            let ink = if ui.hc { pal.text } else { bad_ink(&pal) };
+            let h = ui.p.paragraph(Face::Ui, 12.5, x, y, cw, e, ink);
+            ui.reg(
+                id("ForcePathError"),
+                Rect::new(x, y, cw, h),
+                Role::Text,
+                e,
+                false,
+            );
+            y += h + 8.0;
+        }
+        y += 8.0;
+    } else {
+        v.force_field = None;
+    }
+
+    // The box and its words are one control: a press on either ticks it.
+    let bid = id("ForceUnderstandBox");
+    ui.tick(
+        bid,
+        x,
+        y + TICK / 2.0,
+        Some(d.understood()),
+        true,
+        s::FORCE_UNDERSTAND,
+    );
+    ui.p.paragraph(
+        Face::Ui,
+        13.0,
+        x + TICK + 12.0,
+        y,
+        box_w,
+        s::FORCE_UNDERSTAND,
+        pal.text,
+    );
+    if let Some(c) = ui.ctls.iter_mut().rev().find(|c| c.id == bid) {
+        c.rect = Rect::new(x - 4.0, y - 4.0, cw + 8.0, tick_h + 8.0);
+    }
+
+    let list = [
+        (
+            id("DialogCloseButton"),
+            s::FORCE_NOT_NOW,
+            Style::Standard,
+            None,
+            true,
+        ),
+        (
+            id("DialogPrimaryButton"),
+            s::FORCE_PRIMARY,
+            Style::Accent,
+            None,
+            d.primary_enabled(now),
+        ),
+    ];
+    let by = o.footer.y + (super::DIALOG_FOOTER - BUTTON_H) / 2.0;
+    ui.buttons_right(o.footer.right() - super::DIALOG_PAD, by, &list);
+    super::close_dialog(ui, o);
+    // The field's edit menu, over everything else.
+    if d.is_folder() {
+        let window = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
+        v.force_input.draw_menu(ui.p, &pal, window);
+    }
+}
+
+/// `ForcePathField`: the folder to force remove, in its box.
+fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
+    use purge_ui_model::pipeline::strings as s;
+    let pal = ui.pal;
+    let focused = ui.focus.is_focused(FORCE_PATH) && ui.cx.focused();
+    ui.reg(
+        FORCE_PATH,
+        r,
+        Role::Edit(v.force_path.text().to_string()),
+        s::FORCE_PATH_LABEL,
+        true,
+    );
+    let edge = if focused { pal.accent } else { pal.popup_line };
+    ui.p.frame(r, 5.0, pal.field, edge);
+    let colors = FieldColors {
+        text: pal.text,
+        placeholder: pal.muted,
+        selection: pal.selection,
+        caret: pal.text,
+    };
+    let area = Rect::new(r.x + 10.0, r.y + 1.0, r.w - 20.0, r.h - 2.0);
+    v.force_field = Some(FieldArea::new(
+        r,
+        FieldHit {
+            area,
+            face: Face::Ui,
+            size: 13.0,
+            scale: ui.p.scale,
+        },
+    ));
+    v.force_path.draw_blinking(
+        ui.p,
+        ui.cx.anim(),
+        "force-path-caret",
+        v.blink,
+        area,
+        Face::Ui,
+        13.0,
+        &colors,
+        s::FORCE_PATH_PLACEHOLDER,
+        focused,
+    );
+    ui.ring(FORCE_PATH, r, 5.0);
 }
