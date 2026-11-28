@@ -463,3 +463,26 @@ free places.
 4. **No new outside crates** (MCP and HTTPS written against what Windows and the repo already have).
    Recommendation: yes. The other choice is `rmcp` and an HTTP crate, about twenty more crates in `Purge.exe` and
    `purge-mcp.exe` (none in the broker either way).
+
+## User decisions (2026-11-28, after the plan)
+
+These override the plan where they differ; M6-CONTRACT and M6-ASSIST must design for them.
+
+1. **Providers in 1.0** (in addition to Off, Local model and Anthropic with the user's key):
+   - **Claude CLI** (`claude`) and **Codex CLI** (`codex`) as backends: Purge.exe (medium, never the broker or
+     engine) starts the user's installed CLI as a child process in non-interactive mode, hands it the agent view
+     and the request on stdin, and reads a structured answer back. The user's own CLI login is used; Purge stores
+     no key for these. The CLI is found by an explicit path in Settings (with a "Find" button that looks on PATH
+     once and shows the path for the user to confirm), never re-resolved silently. The same consent, preview and
+     outbox apply: the CLI sends the request to its service, so it counts as Online. No tools: the CLI must be
+     run so it cannot read files or run commands on its own (its no-tools / read-nothing flags); if a CLI version
+     cannot be held to that, the provider refuses with a reason. Timeouts, cancellation and a missing or failing
+     CLI show as a clear state in the pane.
+   - **OpenAI-compatible**: built-in presets for popular providers (at least OpenAI, OpenRouter, Groq, Together,
+     Mistral, DeepSeek, xAI, Google Gemini's OpenAI-compatible endpoint, plus local Ollama and LM Studio), each
+     with its base URL and a model field, plus **any number of custom endpoints** the user adds (name, base URL,
+     model, key). Each saved endpoint has its own key in Credential Manager and its own one-time consent.
+2. **Names may go online** (program and folder names, never contents, user or computer names, SIDs or full
+   paths), after consent and with the preview, provided this does not weaken any other guard in §4 (A1–A12) or
+   the redaction canary test.
+3. **Signatures and KB approvals wait until after 1.0.**
