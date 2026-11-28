@@ -1310,6 +1310,9 @@ mod tests {
         assert_eq!(verdict(vec![weak_lead(), kb]), (Band::Likely, false));
     }
 
+    /// A band and whether the item is ticked.
+    type Verdict = (Band, bool);
+
     /// The verdicts of `base` alone, merged with `extra` (both input orders), and merged with the same
     /// candidate under a validated scanner (`control`, both orders).
     fn gate_case(
@@ -1317,7 +1320,7 @@ mod tests {
         extra: &Candidate,
         control_scanner: &str,
         ctx: &DecideCtx<'_>,
-    ) -> ((Band, bool), [(Band, bool); 2], [(Band, bool); 2]) {
+    ) -> (Verdict, [Verdict; 2], [Verdict; 2]) {
         let verdict = |input: Vec<Candidate>| {
             let out = decide(input, ctx);
             assert_eq!(out.len(), 1, "one target, one item");
