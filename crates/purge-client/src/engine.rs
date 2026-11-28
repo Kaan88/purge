@@ -279,7 +279,8 @@ fn params_of(request: &StdioCall) -> Value {
         StdioCall::EngineHello(p)
         | StdioCall::ProgramsList(p)
         | StdioCall::InventoryChanges(p)
-        | StdioCall::HistoryIndex(p) => json(p),
+        | StdioCall::HistoryIndex(p)
+        | StdioCall::KbList(p) => json(p),
         StdioCall::ProgramsGet(p) | StdioCall::UninstallRoute(p) => json(p),
         StdioCall::ProgramsIcons(p) => json(p),
         StdioCall::ProgramsSizes(p) | StdioCall::InventoryForget(p) => json(p),
@@ -305,6 +306,7 @@ fn answer(m: Method, result: Result<Value, ClientError>) -> Result<Answer, Clien
         Method::HistoryIndex => Answer::HistoryIndex(decode(method, v)?),
         Method::UninstallRoute => Answer::Route(decode(method, v)?),
         Method::UninstallRunUser => Answer::RunUser(decode(method, v)?),
+        Method::KbList => Answer::KbList(decode(method, v)?),
         _ => {
             return Err(ClientError::BadReply(format!(
                 "{method} has no plain answer"

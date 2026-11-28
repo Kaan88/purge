@@ -532,6 +532,8 @@ impl Flow {
             PipeCall::ScanCandidates(params) => crate::scan::candidates(ctx, &params),
             PipeCall::CandidateExplain(params) => crate::scan::explain(ctx, &params),
             PipeCall::PlanCreate(params) => crate::plan::create(self, ctx, params),
+            PipeCall::FingerprintsRefresh(params) => crate::refresh::refresh(self, ctx, &params),
+            PipeCall::FingerprintsState(_) => crate::refresh::state(self, ctx),
             other => Err(ErrorObject::runtime(format!(
                 "{} is not implemented in this build",
                 other.method().name()
@@ -684,6 +686,9 @@ fn prepare<H: FlowHandler>(
             command,
             quiet_command,
             signer,
+            // M4-FORCE-ENGINE reports `no_command` and `file_missing`; until then an entry without
+            // a command still fails above, as before M4.
+            uninstaller: purge_rpc::methods::UninstallerState::Present,
             co_products,
             running,
             fingerprint_summary: summary,

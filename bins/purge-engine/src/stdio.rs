@@ -16,11 +16,12 @@
 //! # Extension points
 //!
 //! `programs.icons` ([`icons`], M3-ICONS) and `uninstall.route` / `uninstall.run_user`
-//! ([`uninstall`], M3-RUNNER) are served here from the inventory the server already keeps. They can
-//! also be replaced or wrapped through [`Extension`]: a server built with one or more extensions
+//! ([`uninstall`], M3-RUNNER) are served here from the inventory the server already keeps;
+//! `kb.list` ([`kb`], M4) is a stub until package M4-KB-MATCH. They can also be replaced or wrapped through [`Extension`]: a server built with one or more extensions
 //! offers every decoded request to them first.
 
 pub mod icons;
+pub mod kb;
 pub mod uninstall;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -756,6 +757,7 @@ impl Dispatcher for Server<'_> {
             StdioCall::ProgramsIcons(params) => self.icons(id, &params, notify),
             StdioCall::UninstallRoute(params) => self.route(&params),
             StdioCall::UninstallRunUser(params) => self.run_user(id, &params, notify),
+            StdioCall::KbList(_) => kb::list(),
         };
         // A `programs.list` that sent its reply still owes its patches; it stays cancellable until
         // [`Server::after_reply`] sends them.

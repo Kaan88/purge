@@ -900,9 +900,11 @@ impl LeftoversModel {
             ScanTarget::Session(session_id) => LeftoversScanParams::Session(ScanSessionParams {
                 session_id: *session_id,
                 forced,
+                other_profiles: false,
             }),
             ScanTarget::Stored(program_id) => LeftoversScanParams::Stored(ScanStoredParams {
                 program_id: program_id.clone(),
+                other_profiles: false,
             }),
         };
         self.target = Some(target);

@@ -194,7 +194,7 @@ impl Broker {
                 self.scan_calls += 1;
                 let forced = match &params {
                     LeftoversScanParams::Session(p) => p.forced,
-                    LeftoversScanParams::Stored(_) => true,
+                    LeftoversScanParams::Stored(_) | LeftoversScanParams::Path(_) => true,
                 };
                 self.scans.push(params);
                 model.on_scan(Ok(scan_result(forced)))
@@ -476,6 +476,49 @@ fn a_forced_scan_preselects_nothing() {
     );
     // The scan asked for the forced mode.
     assert!(matches!(&broker.scans[0], LeftoversScanParams::Session(p) if p.forced));
+}
+
+/// M4-RPC: a row the broker marks `ReportOnly` (`scan::row` does for `Action::ReportOnly`) lands in
+/// the Report-only section, unticked and not tickable, even when it claims to be preselected.
+#[test]
+fn a_report_only_row_mark_lands_in_the_report_only_section() {
+    let mut report_only = row(2, Band::Likely, Category::AppFiles, ItemKind::File, true);
+    report_only.warnings.push(purge_rpc::methods::Warning {
+        code: purge_rpc::methods::row_mark::REPORT_ONLY.into(),
+        message: "Shown only: Purge does not remove this kind of item.".into(),
+    });
+    let mut broker = Broker::with_rows(vec![safe(1, true), report_only]);
+    let mut model = scanned_default(&mut broker);
+    let item = model.item(&id(2)).expect("the item");
+    assert!(item.is_report_only());
+    assert!(!item.selectable());
+    assert!(!checked(&model, 2));
+    assert!(checked(&model, 1));
+    let section = model
+        .groups()
+        .iter()
+        .find(|g| g.name == text::GROUP_REPORT_ONLY)
+        .expect("the Report-only section");
+    assert!(section.is_section);
+    let in_section: Vec<CandidateRef> = section
+        .items
+        .iter()
+        .map(|&i| model.items()[i].candidate_id)
+        .collect();
+    assert_eq!(in_section, [id(2)]);
+    let files = model
+        .groups()
+        .iter()
+        .find(|g| g.name == "Files & folders")
+        .expect("the files group");
+    assert!(
+        files
+            .items
+            .iter()
+            .all(|&i| model.items()[i].candidate_id != id(2))
+    );
+    model.set_checked(&id(2), true);
+    assert!(!checked(&model, 2), "a report-only row takes no tick");
 }
 
 #[test]
@@ -861,6 +904,7 @@ fn put_back_all_while_the_broker_is_closing_starts_a_new_broker() {
         rpc(
             ErrorData::Runtime {
                 message: "the broker is closing".into(),
+                refused: None,
             },
             "the broker is closing",
         ),
@@ -1622,6 +1666,7 @@ fn a_retry_that_never_reached_a_broker_keeps_the_result() {
         rpc(
             ErrorData::Runtime {
                 message: "the broker is closing".into(),
+                refused: None,
             },
             "the broker is closing",
         ),
