@@ -1894,3 +1894,80 @@ fn a_scan_made_during_the_build_is_offered_again() {
     c.close();
     b.exit(SECS);
 }
+
+// ---------------------------------------------------------------------------------------------------
+// M4-RPC: the arms later packages fill
+// ---------------------------------------------------------------------------------------------------
+
+/// A `runtime` error whose message says the method is not available yet.
+fn assert_not_available_yet(reply: &Value) {
+    assert_eq!(reply["error"]["data"]["kind"], "runtime", "{reply}");
+    let message = reply["error"]["data"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains(purge_rpc::error::NOT_AVAILABLE_YET),
+        "{reply}"
+    );
+}
+
+/// `fingerprints.refresh`, `fingerprints.state` and the folder form of `leftovers.scan` are on the
+/// wire and answer "not available yet" until M4-PREHARVEST and M4-FORCE-ENGINE. A refresh that names
+/// another account's program is `gone` before it reaches its arm, like every request with ids.
+#[test]
+fn the_m4_stub_arms_answer_not_available_yet() {
+    let mut b = Broker::start(FixtureMachine::new(app_fixture()));
+    let c = b.client();
+    assert_not_available_yet(&ask(&c, 2, "fingerprints.refresh", json!({})));
+    assert_not_available_yet(&ask(
+        &c,
+        3,
+        "fingerprints.refresh",
+        json!({ "program_ids": [broker_id()] }),
+    ));
+    assert_not_available_yet(&ask(&c, 4, "fingerprints.state", json!({})));
+    let path = ask(
+        &c,
+        5,
+        "leftovers.scan",
+        json!({ "path": r"C:\Program Files\Purge Test App" }),
+    );
+    assert_not_available_yet(&path);
+    assert_eq!(path["error"]["data"].get("refused"), None, "{path}");
+    let other = ask(
+        &c,
+        6,
+        "fingerprints.refresh",
+        json!({ "program_ids": ["HKU:S-1-5-21-9-9-9-1002|64|Other_is1"] }),
+    );
+    assert_eq!(other["error"]["data"]["kind"], "gone", "{other}");
+    // A path the wire form refuses never reaches the broker's arm.
+    let bad = ask(
+        &c,
+        7,
+        "leftovers.scan",
+        json!({ "path": r"\\?\C:\Windows" }),
+    );
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    c.close();
+    b.exit(SECS);
+}
+
+/// The scan result names the app from the broker's own fingerprint (M4: the Leftovers title).
+#[test]
+fn a_scan_result_names_the_app() {
+    let mut b = Broker::start(FixtureMachine::new(app_fixture()));
+    let c = b.client();
+    let prepare = prepared(&c, 2, &[broker_id()]);
+    let session = prepare["result"]["programs"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        prepare["result"]["programs"][0].get("uninstaller"),
+        None,
+        "{prepare}"
+    );
+    let scan = scan_session(&c, 3, &session, true);
+    assert_eq!(scan["result"]["app_name"], BROKER_NAME, "{scan}");
+    c.close();
+    b.exit(SECS);
+}

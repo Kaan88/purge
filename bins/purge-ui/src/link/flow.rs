@@ -509,6 +509,7 @@ impl Link {
                     PipeCall::LeftoversScan(LeftoversScanParams::Session(ScanSessionParams {
                         session_id,
                         forced,
+                        other_profiles: false,
                     }));
                 if self.broker_call(Owner::Pipeline, call, Call::Scan) {
                     return;

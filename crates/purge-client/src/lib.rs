@@ -42,10 +42,10 @@ use purge_rpc::EngineHello;
 use purge_rpc::error::ErrorData;
 use purge_rpc::methods::{
     BaselineChanged, CandidatesPage, ConsentShown, ExecResult, ExpiringList, Explanation,
-    HistoryDetail, HistoryIndex, InventoryChanges, MediumHello, ObservedResult, OutcomeResult,
-    PendingList, PlanCreated, PrepareResult, ProgramDetails, ProgramPatch, ProgramRow, ProgramSize,
-    Progress, PurgeResult, RouteInfo, RunResult, RunUserResult, ScanResult, ShutdownResult,
-    StoredResult, UndoResult,
+    FingerprintState, HistoryDetail, HistoryIndex, InventoryChanges, KbList, MediumHello,
+    ObservedResult, OutcomeResult, PendingList, PlanCreated, PrepareResult, ProgramDetails,
+    ProgramPatch, ProgramRow, ProgramSize, Progress, PurgeResult, RefreshResult, RouteInfo,
+    RunResult, RunUserResult, ScanResult, ShutdownResult, StoredResult, UndoResult,
 };
 
 pub use broker::{Broker, BrokerClient};
@@ -167,6 +167,12 @@ pub enum Answer {
     Purge(PurgeResult),
     /// `broker.shutdown`.
     Shutdown(ShutdownResult),
+    /// `fingerprints.refresh` (M4; its `refresh.progress` lines come as [`ClientEvent::Progress`]).
+    Refresh(RefreshResult),
+    /// `fingerprints.state` (M4).
+    FingerprintState(FingerprintState),
+    /// `kb.list` (M4).
+    KbList(KbList),
 }
 
 /// A JSON-RPC error the engine or the broker answered (`error.data.kind` says which).

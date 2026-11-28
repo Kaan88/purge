@@ -15,6 +15,7 @@
 //! | [`baseline`] | the local-baseline build as the loop sees it, `engine.hello` from the live machine |
 //! | [`consent`] | the consent view model and the dialog, four variants |
 //! | [`purge`] | `quarantine.expiring` and `quarantine.purge` through the purge dialog |
+//! | [`refresh`] | `fingerprints.refresh` and `fingerprints.state` (M4: stubs until package M4-PREHARVEST) |
 //! | [`store_caches`] | the MSI table cache and the local baseline cache in the store's checked `fp\msitables` and `baseline` |
 //! | [`wire`] | the named pipe, the TaskDialog and the parent handle |
 //! | [`timing`] | the timing marks of design 9.1 (gate G12): on four results and in the event log |
@@ -49,6 +50,7 @@ pub mod lifetime;
 pub mod link;
 pub mod plan;
 pub mod purge;
+pub mod refresh;
 pub mod scan;
 pub mod serve;
 pub mod session;

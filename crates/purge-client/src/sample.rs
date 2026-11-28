@@ -19,8 +19,8 @@ use std::time::Duration;
 use purge_model::BaselineTrust;
 use purge_model::{InstallerKind, InventoryDoc, InventoryEntry, ProgramId};
 use purge_rpc::methods::{
-    ElevationType, InventoryChanges, MediumHello, ProgramDetails, ProgramPatch, ProgramRef,
-    ProgramRow, ProgramSize, StdioCall,
+    ElevationType, InventoryChanges, KbList, KbPackInfo, MediumHello, ProgramDetails, ProgramPatch,
+    ProgramRef, ProgramRow, ProgramSize, StdioCall,
 };
 use purge_rpc::{BaselineBuild, BaselineStatus, EngineHello};
 
@@ -215,7 +215,41 @@ impl SampleEngine {
             StdioCall::UninstallRoute(_) | StdioCall::UninstallRunUser(_) => {
                 Err(ClientError::NotAvailable(NOT_LIVE.into()))
             }
+            // M4: made-up packs for the Settings card "Knowledge packs" (`kb.list`).
+            StdioCall::KbList(_) => Ok(Answer::KbList(sample_packs())),
         })
+    }
+}
+
+/// The sample's knowledge packs: two of the first packs of docs/M4_PLAN.md F6, as `kb.list`
+/// answers them.
+pub fn sample_packs() -> KbList {
+    let pack = |id: &str, title: &str, programs: &[&str]| KbPackInfo {
+        id: id.to_owned(),
+        version: 1,
+        title: title.to_owned(),
+        programs: programs.iter().map(|p| (*p).to_owned()).collect(),
+    };
+    KbList {
+        packs: vec![
+            pack(
+                "mozilla",
+                "Mozilla Firefox and Thunderbird",
+                &[
+                    "Mozilla Firefox",
+                    "Mozilla Thunderbird",
+                    "Mozilla Maintenance Service",
+                ],
+            ),
+            pack(
+                "vscode",
+                "Visual Studio Code",
+                &[
+                    "Microsoft Visual Studio Code",
+                    "Visual Studio Code Insiders",
+                ],
+            ),
+        ],
     }
 }
 
@@ -421,6 +455,18 @@ mod tests {
             .map(|r| r.name.as_str())
             .collect();
         assert_eq!(names, ["Notion", "Slack"]);
+    }
+
+    /// M4: the sample lists knowledge packs, so the Settings card can be built on `--sample`.
+    #[test]
+    fn the_sample_lists_knowledge_packs() {
+        let (e, rx) = engine(0);
+        let call = e.request(StdioCall::KbList(NoParams {}));
+        let Ok(Answer::KbList(list)) = reply(&rx, call) else {
+            panic!("a pack list")
+        };
+        assert_eq!(list, sample_packs());
+        assert!(list.packs.iter().all(|p| !p.programs.is_empty()));
     }
 
     #[test]

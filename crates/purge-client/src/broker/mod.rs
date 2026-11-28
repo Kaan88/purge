@@ -516,9 +516,10 @@ fn json<T: serde::Serialize>(value: &T) -> Option<Value> {
 /// `journal.pending` and `broker.shutdown`), else the params object.
 fn pipe_params(request: &PipeCall) -> Option<Value> {
     match request {
-        PipeCall::EngineHello(_) | PipeCall::JournalPending(_) | PipeCall::BrokerShutdown(_) => {
-            None
-        }
+        PipeCall::EngineHello(_)
+        | PipeCall::JournalPending(_)
+        | PipeCall::BrokerShutdown(_)
+        | PipeCall::FingerprintsState(_) => None,
         PipeCall::UninstallPrepare(p) | PipeCall::LeftoversStored(p) => json(p),
         PipeCall::UninstallRun(p) => json(p),
         PipeCall::UninstallObserved(p) => json(p),
@@ -534,6 +535,7 @@ fn pipe_params(request: &PipeCall) -> Option<Value> {
         PipeCall::UndoRun(p) => json(p),
         PipeCall::QuarantineExpiring(p) => json(p),
         PipeCall::QuarantinePurge(p) => json(p),
+        PipeCall::FingerprintsRefresh(p) => json(p),
     }
 }
 
@@ -560,6 +562,8 @@ fn pipe_answer(method: Method, value: Value) -> Result<Answer, ClientError> {
         Method::QuarantineExpiring => Answer::Expiring(decode(name, value)?),
         Method::QuarantinePurge => Answer::Purge(decode(name, value)?),
         Method::BrokerShutdown => Answer::Shutdown(decode(name, value)?),
+        Method::FingerprintsRefresh => Answer::Refresh(decode(name, value)?),
+        Method::FingerprintsState => Answer::FingerprintState(decode(name, value)?),
         other => {
             return Err(ClientError::NotAvailable(format!(
                 "{} is not a request of the administrator part.",
@@ -591,7 +595,8 @@ impl Call for BrokerCall {
                 | ServerNotification::PrepareProgress(progress)
                 | ServerNotification::ScanProgress(progress)
                 | ServerNotification::ExecProgress(progress)
-                | ServerNotification::UndoProgress(progress),
+                | ServerNotification::UndoProgress(progress)
+                | ServerNotification::RefreshProgress(progress),
             ) => self.sink.send(ClientEvent::Progress {
                 call: self.call,
                 progress,

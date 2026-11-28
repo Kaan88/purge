@@ -1,0 +1,13 @@
+{
+  "packs": [
+    {
+      "id": "mozilla-firefox",
+      "programs": [
+        "Mozilla Firefox",
+        "Mozilla Maintenance Service"
+      ],
+      "title": "Mozilla Firefox",
+      "version": 1
+    }
+  ]
+}

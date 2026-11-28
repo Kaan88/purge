@@ -1,0 +1,22 @@
+{
+  "programs": [
+    {
+      "co_products": [],
+      "command": "",
+      "fingerprint_summary": {
+        "files": 210,
+        "objects": 0,
+        "registry": 9,
+        "roots": 1
+      },
+      "program_id": "HKU:S-1-5-21-1-2-3-1001|64|{771FD6B0-FA20-440A-A002-3B3BAC16DC50}_is1",
+      "quiet_command": null,
+      "route": "medium",
+      "running": [],
+      "session_id": "u-1122334455667788",
+      "signer": null,
+      "uninstaller": "no_command",
+      "warnings": []
+    }
+  ]
+}

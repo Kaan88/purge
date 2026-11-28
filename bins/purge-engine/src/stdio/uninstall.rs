@@ -493,7 +493,7 @@ mod tests {
             shell: Some(facts(USER, false)),
         };
         let error = elevated_above_user.check().unwrap_err();
-        let Some(ErrorData::Runtime { message }) = &error.data else {
+        let Some(ErrorData::Runtime { message, .. }) = &error.data else {
             panic!("expected a runtime error, got {:?}", error.data);
         };
         assert!(message.contains("start Purge normally"), "{message}");

@@ -779,6 +779,7 @@ impl Link {
             RemovedRequest::ScanStored { program_id } => {
                 let call = PipeCall::LeftoversScan(LeftoversScanParams::Stored(ScanStoredParams {
                     program_id,
+                    other_profiles: false,
                 }));
                 if !broker_call(self, call, Pending::CheckScan) {
                     let r = pr.page.on_check_scan(Err(no_session()));
