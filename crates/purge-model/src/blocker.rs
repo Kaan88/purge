@@ -354,7 +354,7 @@ mod tests {
                 OtherProfile { .. } => 36,
             };
             // Hard: the M1a and M1b block (0 to 23) and the M4 block appended after the soft ones.
-            assert_eq!(b.is_hard(), position < 24 || position >= 36, "{b:?}");
+            assert_eq!(b.is_hard(), !(24..36).contains(&position), "{b:?}");
             covered.push(position);
         }
         covered.sort_unstable();
