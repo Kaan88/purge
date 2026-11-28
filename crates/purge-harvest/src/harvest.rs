@@ -56,6 +56,7 @@ use purge_index::matcher::AnchorSet;
 use purge_index::ownership::{
     OwnershipIndex, OwnershipInput, OwnershipStats, TableCache, area as ownership_area, pack_guid,
 };
+use purge_index::refscan::{self, HeldWalk, RefScanOptions, Scope};
 use purge_index::sysobj as sysobj_index;
 use purge_model::{
     AppRef, ExeFile, FileTime, Fingerprint, FingerprintSchema, InstallerKind, InventoryDoc,
@@ -291,6 +292,9 @@ pub struct SharedIndexes<'a> {
     table_cache: Option<&'a dyn TableCache>,
     ownership: OnceCell<OwnershipIndex>,
     sysobj: OnceCell<sysobj_index::SysObjectIndex>,
+    /// The one reference walk the harvests of this call share ([`SharedIndexes::with_shared_walk`]);
+    /// `None` when every harvest walks for itself.
+    walk: Option<OnceCell<Option<HeldWalk>>>,
 }
 
 impl<'a> SharedIndexes<'a> {
@@ -306,7 +310,50 @@ impl<'a> SharedIndexes<'a> {
             table_cache,
             ownership: OnceCell::new(),
             sysobj: OnceCell::new(),
+            walk: None,
         }
+    }
+
+    /// The same, and the harvests given these indexes share one reference walk (M4 package 6,
+    /// `fingerprints.refresh`): the first harvest that takes its snapshot walks its scope once and
+    /// holds what it read ([`refscan::hold_walk`]); every later harvest whose snapshot has the same
+    /// scope tests its matcher against that walk instead of walking again. The snapshot is the one
+    /// its own walk would give ([`refscan::HeldWalk::scan`]). A harvest whose scope differs (another
+    /// user's hive), or every harvest when the walk passes its memory cap, walks for itself.
+    pub fn with_shared_walk(mut self) -> Self {
+        self.walk = Some(OnceCell::new());
+        self
+    }
+
+    /// Whether the harvests share one reference walk ([`SharedIndexes::with_shared_walk`]).
+    pub fn shares_walk(&self) -> bool {
+        self.walk.is_some()
+    }
+
+    /// The shared walk for a snapshot over `scope`: made on the first call (whatever its scope), then
+    /// given to every call with that scope. `None` when the walk is not shared, was made for another
+    /// scope, or passed its cap.
+    pub fn held_walk(&self, scope: &Scope) -> Option<&HeldWalk> {
+        let held = self
+            .walk
+            .as_ref()?
+            .get_or_init(|| {
+                refscan::hold_walk(
+                    self.sources.reg,
+                    scope,
+                    &RefScanOptions::default(),
+                    refscan::MAX_HELD_WALK_BYTES,
+                )
+            })
+            .as_ref()?;
+        (held.scope() == scope).then_some(held)
+    }
+
+    /// Whether the shared walk was made, and what it holds: `None` when none was made yet (or the
+    /// walk is not shared), `Some(None)` when it passed its cap, else the bytes it holds.
+    pub fn held_walk_bytes(&self) -> Option<Option<usize>> {
+        let held = self.walk.as_ref()?.get()?;
+        Some(held.as_ref().map(HeldWalk::held_bytes))
     }
 
     /// The MSI table cache.
@@ -445,8 +492,13 @@ pub fn harvest_report_with(
         return harvest_report_shared(entry, inventory, sources, baseline, kb, shared, None, None);
     }
     std::thread::scope(|scope| {
-        // The walk of the reference scan (step 7) starts now and is given its matcher in step 7.
-        let early = EarlyWalk::start(scope, sources.reg, &walk_sids(sources.sys, entry));
+        // The walk of the reference scan (step 7) starts now and is given its matcher in step 7,
+        // unless the harvests of this call share one walk (`SharedIndexes::held_walk`).
+        let early = if shared.shares_walk() {
+            None
+        } else {
+            EarlyWalk::start(scope, sources.reg, &walk_sids(sources.sys, entry))
+        };
         harvest_report_threads(
             entry, inventory, sources, baseline, kb, shared, scope, early,
         )
