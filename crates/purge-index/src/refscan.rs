@@ -811,6 +811,9 @@ enum Tester<'a> {
     /// They are tested as they are read once the matcher is there, and held until then
     /// ([`scan_late`]).
     Late(&'a LateMatcher),
+    /// They are held, all of them, and never tested by the walk ([`hold_walk`]): each matcher is
+    /// tested against them afterwards ([`HeldWalk::scan`]).
+    Hold(&'a HoldCap),
 }
 
 /// The matcher of a [`scan_late`]: the walk starts without it and is given it later.
@@ -944,7 +947,11 @@ struct Visit<'a> {
 impl Visit<'_> {
     /// Whether the walk was abandoned ([`LateMatcher::abandon`]): nothing more needs reading.
     fn abandoned(&self) -> bool {
-        matches!(self.tester, Tester::Late(late) if late.is_abandoned())
+        match self.tester {
+            Tester::Late(late) => late.is_abandoned(),
+            Tester::Hold(cap) => cap.is_over(),
+            Tester::Bare | Tester::Now(_) => false,
+        }
     }
 
     /// Opens `key`. `None` when there is nothing to read: the key is missing (a missing scope root is
@@ -1017,6 +1024,17 @@ impl Visit<'_> {
                                     n_subkeys,
                                     values,
                                 }),
+                            }
+                        }
+                        Tester::Hold(cap) => {
+                            sort_values(&mut values);
+                            if cap.hold(key, &values) {
+                                out.held.push(Held {
+                                    key: key.to_string(),
+                                    n_values,
+                                    n_subkeys,
+                                    values,
+                                });
                             }
                         }
                     }
@@ -1258,6 +1276,32 @@ enum Part {
 /// above them, level by level), the subtrees are walked in parallel, and the pieces are put together in
 /// walk order.
 fn scan_parallel(reg: &dyn RegistrySource, visit: Visit<'_>, threads: usize) -> RefScan {
+    let mut tallies = parallel_tallies(reg, visit, threads);
+    if let Tester::Late(late) = visit.tester {
+        // What the parts read before the matcher was there is tested now, part by part.
+        let Some(matcher) = late.wait() else {
+            return RefScan::default();
+        };
+        tallies = parallel_map(
+            tallies,
+            threads,
+            || (),
+            |(), mut t| {
+                t.flush(matcher, visit.options);
+                t
+            },
+        );
+    }
+    let mut total = Tally::default();
+    for t in tallies {
+        total.absorb(t);
+    }
+    total.scan
+}
+
+/// The parts of a parallel walk of [`scan_parallel`], in walk order, each with what it tested and
+/// what it holds.
+fn parallel_tallies(reg: &dyn RegistrySource, visit: Visit<'_>, threads: usize) -> Vec<Tally> {
     let scope = visit.scope;
     let mut parts: Vec<Part> = scope
         .roots
@@ -1308,34 +1352,14 @@ fn scan_parallel(reg: &dyn RegistrySource, visit: Visit<'_>, threads: usize) -> 
         .flatten()
         .collect();
     }
-    let mut tallies = parallel_map(parts, threads, walker, |w, part| match part {
+    parallel_map(parts, threads, walker, |w, part| match part {
         Part::Done(t) => t,
         Part::Subtree { key, at_root } => {
             let mut t = Tally::for_part();
             visit.subtree(w.as_mut(), key, at_root, &mut t);
             t
         }
-    });
-    if let Tester::Late(late) = visit.tester {
-        // What the parts read before the matcher was there is tested now, part by part.
-        let Some(matcher) = late.wait() else {
-            return RefScan::default();
-        };
-        tallies = parallel_map(
-            tallies,
-            threads,
-            || (),
-            |(), mut t| {
-                t.flush(matcher, visit.options);
-                t
-            },
-        );
-    }
-    let mut total = Tally::default();
-    for t in tallies {
-        total.absorb(t);
-    }
-    total.scan
+    })
 }
 
 /// Runs a reference scan over `scope` and reports every value that refers to an anchor of `matcher`.
@@ -1458,6 +1482,197 @@ fn scan_with_threads(
         }
     }
     walk.out.scan
+}
+
+/// The most value names and data a [`hold_walk`] keeps by default: the cap of a [`scan_late`].
+pub const MAX_HELD_WALK_BYTES: usize = MAX_HELD_BYTES;
+
+/// What a [`hold_walk`] may hold, and whether it went over.
+struct HoldCap {
+    bytes: std::sync::atomic::AtomicUsize,
+    cap: usize,
+    over: std::sync::atomic::AtomicBool,
+}
+
+impl HoldCap {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: std::sync::atomic::AtomicUsize::new(0),
+            cap,
+            over: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Counts what holding the `values` of `key` takes (as [`LateMatcher`] counts it); `false`, and
+    /// the walk abandoned, when that passes the cap.
+    fn hold(&self, key: &str, values: &[RegValue]) -> bool {
+        let bytes: usize = std::mem::size_of::<Held>()
+            + key.len()
+            + values
+                .iter()
+                .map(|v| {
+                    std::mem::size_of::<RegValue>() + v.name.capacity() + v.data.bytes.capacity()
+                })
+                .sum::<usize>();
+        let before = self
+            .bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+        if before.saturating_add(bytes) > self.cap {
+            self.over.store(true, std::sync::atomic::Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    fn is_over(&self) -> bool {
+        self.over.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The walk of a [`hold_walk`]: one tally for a walk on one thread, or the parts of a parallel one
+/// in walk order.
+enum HeldParts {
+    One(Tally),
+    Parts(Vec<Tally>),
+}
+
+/// One walk of a scope, held in memory, that any number of matchers are tested against afterwards
+/// ([`HeldWalk::scan`]): what the harvests of many apps share when their scans have the same scope
+/// (`fingerprints.refresh`, docs/M4_PLAN.md package 6). Each scan is the one [`scan`] makes with
+/// that matcher over the same registry: the same keys were read through the same walker in the same
+/// order, and every value is tested in walk order, as a [`scan_late`] tests what it held.
+pub struct HeldWalk {
+    scope: Scope,
+    options: RefScanOptions,
+    parts: HeldParts,
+    held_bytes: usize,
+}
+
+impl HeldWalk {
+    /// The scope that was walked.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    /// The options of the walk; [`HeldWalk::scan`] tests with them.
+    pub fn options(&self) -> &RefScanOptions {
+        &self.options
+    }
+
+    /// The bytes of value names and data held, as counted against the cap.
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes
+    }
+
+    /// The scan of `matcher` over the walk: the hits and statistics of [`scan`] with `matcher` and
+    /// [`HeldWalk::options`] over [`HeldWalk::scope`].
+    pub fn scan(&self, matcher: &RefMatcher) -> RefScan {
+        match &self.parts {
+            HeldParts::One(tally) => {
+                let mut out = tally.replay_base();
+                out.test_held(matcher, &tally.held, &self.options);
+                out.scan
+            }
+            HeldParts::Parts(tallies) => {
+                let mut total = Tally::default();
+                for tally in tallies {
+                    let mut part = tally.replay_base();
+                    part.test_held(matcher, &tally.held, &self.options);
+                    total.absorb(part);
+                }
+                total.scan
+            }
+        }
+    }
+}
+
+impl Tally {
+    /// A tally with this one's counts and unreadable keys, and none of its hits or held values: what
+    /// a walk that tested nothing yet adds up.
+    fn replay_base(&self) -> Tally {
+        Tally {
+            scan: RefScan {
+                hits: self.scan.hits.clone(),
+                stats: self.scan.stats.clone(),
+            },
+            raw_unreadable: self.raw_unreadable.clone(),
+            last_unreadable: self.last_unreadable.clone(),
+            held: Vec::new(),
+        }
+    }
+
+    /// Tests `held` in order, as [`Tally::flush`] does, leaving it in place.
+    fn test_held(&mut self, matcher: &RefMatcher, held: &[Held], options: &RefScanOptions) {
+        for held in held {
+            self.test(
+                matcher,
+                &held.key,
+                held.n_values,
+                held.n_subkeys,
+                &held.values,
+                options,
+            );
+        }
+    }
+}
+
+/// Walks `scope` once and holds every value it reads (at most `cap` bytes of value names and data,
+/// counted as [`scan_late`] counts them), for [`HeldWalk::scan`]. Read-only, on the threads a
+/// [`scan`] without progress reports uses. `None` when the walk would hold more than `cap`: it stops
+/// at once, and each caller scans on its own.
+pub fn hold_walk(
+    reg: &dyn RegistrySource,
+    scope: &Scope,
+    options: &RefScanOptions,
+    cap: usize,
+) -> Option<HeldWalk> {
+    let threads = if options.max_keys.is_none() {
+        default_threads()
+    } else {
+        1
+    };
+    hold_walk_with_threads(reg, scope, options, cap, threads)
+}
+
+/// [`hold_walk`] on at most `threads` threads.
+fn hold_walk_with_threads(
+    reg: &dyn RegistrySource,
+    scope: &Scope,
+    options: &RefScanOptions,
+    cap: usize,
+    threads: usize,
+) -> Option<HeldWalk> {
+    let hold = HoldCap::new(cap);
+    let visit = Visit {
+        tester: Tester::Hold(&hold),
+        scope,
+        options,
+    };
+    let parts = if threads > 1 && options.max_keys.is_none() {
+        HeldParts::Parts(parallel_tallies(reg, visit, threads))
+    } else {
+        let mut walk = Walk {
+            reg,
+            visit,
+            progress: None,
+            out: Tally::default(),
+        };
+        for index in 0..scope.roots.len() {
+            if walk.root(index).is_break() {
+                break;
+            }
+        }
+        HeldParts::One(walk.out)
+    };
+    if hold.is_over() {
+        return None;
+    }
+    Some(HeldWalk {
+        scope: scope.clone(),
+        options: options.clone(),
+        parts,
+        held_bytes: hold.bytes.load(std::sync::atomic::Ordering::SeqCst),
+    })
 }
 
 /// [`scan`] over [`Scope::standard`] with default options and no progress callback. Fails only when the
@@ -2780,6 +2995,80 @@ mod tests {
         assert_eq!(
             scan_late(&f, &late, &scope, &options),
             Some(scan(&f, &m, &scope, &options, None))
+        );
+    }
+
+    /// One held walk gives every matcher the scan [`scan`] gives it: the same hits in the same order
+    /// and the same statistics, on one thread and on several, with unreadable keys past the listing
+    /// cap; and a walk over its cap gives nothing.
+    #[test]
+    fn a_held_walk_gives_each_matcher_its_own_scan() {
+        let mut other = AnchorSet::new();
+        other.add_root(r"C:\Other");
+        let matchers = [
+            matcher(),
+            RefMatcher::new(&other),
+            RefMatcher::new(&AnchorSet::new()),
+        ];
+        for flaky in [0, MAX_UNREADABLE_LISTED + 77] {
+            let f = big_tree(flaky);
+            let scope = Scope::standard(&f).unwrap();
+            for all_anchors in [false, true] {
+                let options = RefScanOptions {
+                    all_anchors,
+                    ..RefScanOptions::default()
+                };
+                for threads in [1, 4, 8] {
+                    let held = hold_walk_with_threads(
+                        &Flaky(&f),
+                        &scope,
+                        &options,
+                        MAX_HELD_WALK_BYTES,
+                        threads,
+                    )
+                    .expect("under the cap");
+                    assert!(held.held_bytes() > 0);
+                    assert_eq!(held.scope(), &scope);
+                    for (i, m) in matchers.iter().enumerate() {
+                        let expected = scan_with_threads(
+                            &Flaky(&f),
+                            Tester::Now(m),
+                            &scope,
+                            &options,
+                            None,
+                            1,
+                        );
+                        // Twice: a scan leaves the walk as it was.
+                        for round in 0..2 {
+                            let scan = held.scan(m);
+                            let what = format!(
+                                "flaky {flaky}, {threads} threads, matcher {i}, round {round}"
+                            );
+                            assert_eq!(scan.hits, expected.hits, "{what}");
+                            assert_eq!(scan.stats, expected.stats, "{what}");
+                        }
+                    }
+                    assert!(
+                        held.scan(&matchers[0]).hits.len() > 100,
+                        "the fixture has hits"
+                    );
+                }
+            }
+            for threads in [1, 4] {
+                assert!(
+                    hold_walk_with_threads(&f, &scope, &RefScanOptions::default(), 4096, threads)
+                        .is_none(),
+                    "{threads} threads: over the cap"
+                );
+            }
+        }
+        let f = big_tree(0);
+        let scope = Scope::standard(&f).unwrap();
+        let options = RefScanOptions::default();
+        let held = hold_walk(&f, &scope, &options, MAX_HELD_WALK_BYTES).expect("held");
+        assert_eq!(
+            held.scan(&matchers[0]),
+            scan(&f, &matchers[0], &scope, &options, None)
         );
     }
 
