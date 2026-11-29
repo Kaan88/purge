@@ -42,3 +42,4 @@ pub mod sys_burndeps;
 pub mod sys_firewall;
 pub mod sys_service;
 pub mod sys_task;
+pub mod x_kb;
