@@ -117,6 +117,32 @@ pub const M4_VALUE_CONTAINERS: &[&str] = &[
     // root registrations, one key per registration.
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers",
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager",
+    // M4-SCAN-REG2. REG-ACTIVESETUP: the Active Setup component list, one key per component (both
+    // views of the machine's, and each user's record of the components that ran for it).
+    r"*\SOFTWARE\Microsoft\Active Setup\Installed Components",
+    // REG-NMH: each browser's native-messaging host list, one key per host (both views, HKLM and
+    // every user). The machine's 64-bit Mozilla list holds Defender's host on clean Windows.
+    r"*\SOFTWARE\Google\Chrome\NativeMessagingHosts",
+    r"*\SOFTWARE\Chromium\NativeMessagingHosts",
+    r"*\SOFTWARE\Microsoft\Edge\NativeMessagingHosts",
+    r"*\SOFTWARE\BraveSoftware\Brave-Browser\NativeMessagingHosts",
+    r"*\SOFTWARE\Mozilla\NativeMessagingHosts",
+    // REG-OFFICEADDIN: each Office application's add-in list, one key per add-in.
+    r"*\SOFTWARE\Microsoft\Office\*\Addins",
+    // REG-BROWSEREXT: the Chromium browsers' external-extension lists (one key per extension) and
+    // Firefox's, whose values are named after extensions.
+    r"*\SOFTWARE\Google\Chrome\Extensions",
+    r"*\SOFTWARE\Chromium\Extensions",
+    r"*\SOFTWARE\Microsoft\Edge\Extensions",
+    r"*\SOFTWARE\BraveSoftware\Brave-Browser\Extensions",
+    r"*\SOFTWARE\Mozilla\Firefox\Extensions",
+    // REG-PRIVACY (its M4 places): the jump-list usage store, whose values are named by AUMID or path.
+    r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Search\JumplistData",
+    // REG-DIAG (its M4 places): the event publishers (one key per publisher GUID), the heap-leak
+    // diagnosis list (one key per exe name) and each user's per-program audio settings.
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers",
+    r"HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications",
+    r"HKU\*\SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore",
 ];
 
 /// Every value container the guard enforces: [`VALUE_CONTAINERS`], then [`M1B_VALUE_CONTAINERS`], then
@@ -362,6 +388,77 @@ mod tests {
         let value = Target::RegValue {
             path: format!(r"HKLM\{cv}\{ap}\EventHandlers\PlayMusicFilesOnArrival"),
             name: "AppPlayOnArrival".into(),
+        };
+        assert_eq!(check(&value, &env), None);
+    }
+
+    /// M4-SCAN-REG2 (I2): the Active Setup, native-messaging, Office add-in, browser extension,
+    /// jump-list, event publisher, heap-leak and audio lists are structural as keys, in both views and
+    /// every user hive; their entries, single values in them and their neighbours pass.
+    #[test]
+    fn m4_reg2_containers_are_blocked_as_keys_and_their_entries_pass() {
+        let env = GuardEnv::sample();
+        let sw32 = r"HKLM\SOFTWARE\WOW6432Node";
+        let user = format!(r"HKU\{SID}\Software");
+        let cv = r"Microsoft\Windows\CurrentVersion";
+        let audio = r"Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore";
+        let blocked = [
+            r"HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components".to_owned(),
+            format!(r"{sw32}\Microsoft\Active Setup\Installed Components"),
+            format!(r"{user}\Microsoft\Active Setup\Installed Components"),
+            r"HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts".to_owned(),
+            format!(r"{sw32}\Google\Chrome\NativeMessagingHosts"),
+            format!(r"{user}\Google\Chrome\NativeMessagingHosts"),
+            r"HKLM\SOFTWARE\Chromium\NativeMessagingHosts".to_owned(),
+            r"HKLM\SOFTWARE\Microsoft\Edge\NativeMessagingHosts".to_owned(),
+            format!(r"{user}\BraveSoftware\Brave-Browser\NativeMessagingHosts"),
+            r"HKLM\SOFTWARE\Mozilla\NativeMessagingHosts".to_owned(),
+            format!(r"{sw32}\Mozilla\NativeMessagingHosts"),
+            format!(r"{user}\Mozilla\NativeMessagingHosts"),
+            r"HKLM\SOFTWARE\Microsoft\Office\Excel\Addins".to_owned(),
+            format!(r"{sw32}\Microsoft\Office\Outlook\Addins"),
+            format!(r"{user}\Microsoft\Office\Word\Addins"),
+            r"HKLM\SOFTWARE\Google\Chrome\Extensions".to_owned(),
+            format!(r"{sw32}\Google\Chrome\Extensions"),
+            format!(r"{user}\Microsoft\Edge\Extensions"),
+            r"HKLM\SOFTWARE\Chromium\Extensions".to_owned(),
+            r"HKLM\SOFTWARE\BraveSoftware\Brave-Browser\Extensions".to_owned(),
+            r"HKLM\SOFTWARE\Mozilla\Firefox\Extensions".to_owned(),
+            format!(r"{user}\Mozilla\Firefox\Extensions"),
+            format!(r"{user}\{cv}\Search\JumplistData"),
+            format!(r"HKLM\SOFTWARE\{cv}\WINEVT\Publishers"),
+            r"HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications".to_owned(),
+            format!(r"{user}\{audio}"),
+        ];
+        for path in &blocked {
+            assert_eq!(
+                check(&key(path), &env),
+                Some(Blocker::StructuralContainer),
+                "{path}"
+            );
+        }
+        let allowed = [
+            r"HKLM\SOFTWARE\Microsoft\Active Setup\Installed Components\{11111111-2222-3333-4444-555555555555}".to_owned(),
+            format!(r"{user}\Microsoft\Active Setup\Installed Components\App"),
+            r"HKLM\SOFTWARE\Microsoft\Active Setup".to_owned(),
+            r"HKLM\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.vendor.app".to_owned(),
+            r"HKLM\SOFTWARE\Google\Chrome".to_owned(),
+            r"HKLM\SOFTWARE\Microsoft\Office\Excel\Addins\Vendor.Addin".to_owned(),
+            r"HKLM\SOFTWARE\Microsoft\Office\Excel".to_owned(),
+            r"HKLM\SOFTWARE\Google\Chrome\Extensions\abcdefghijklmnopabcdefghijklmnop".to_owned(),
+            r"HKLM\SOFTWARE\Mozilla\Firefox".to_owned(),
+            format!(r"{user}\{cv}\Search"),
+            format!(r"HKLM\SOFTWARE\{cv}\WINEVT\Publishers\{{11111111-2222-3333-4444-555555555555}}"),
+            format!(r"HKLM\SOFTWARE\{cv}\WINEVT\Channels"),
+            r"HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications\app.exe".to_owned(),
+            format!(r"{user}\{audio}\0c3a0e3a_0"),
+        ];
+        for path in &allowed {
+            assert_eq!(check(&key(path), &env), None, "{path}");
+        }
+        let value = Target::RegValue {
+            path: r"HKLM\SOFTWARE\Mozilla\Firefox\Extensions".into(),
+            name: "addon@vendor.example".into(),
         };
         assert_eq!(check(&value, &env), None);
     }
