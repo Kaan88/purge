@@ -8,19 +8,21 @@
 //!
 //! M1a ships the seventeen scanners of §11.1 plus SYS-APPX in its minimal form (APPX-MIN, decision of
 //! 2026-11-12). M1b appends the fourteen COM, system-object, Burn, MSI, privacy and diagnostics
-//! scanners (M1B-SCAN-INTEG), after the M1a ones and in the design's order; the rest join in M4.
+//! scanners (M1B-SCAN-INTEG), after the M1a ones and in the design's order. The M4 scanners follow
+//! under `// M4.`, in the order of docs/M4_PLAN.md §3.3 (REG-EXEKEYED and REG-NOTIFY first); every one
+//! of them is in `purge_policy::band::UNVALIDATED_SCANNERS` until its corpus gate.
 
 use crate::framework::{RootSpec, Scanner};
 use crate::{
     cls_assoc, cls_aumid, cls_fileexts, cls_progid, cls_protocol, cls_regapps, cls_toasts,
     cls_verbs, com_class, com_interface, com_shellex, fs_appdata, fs_installdir, fs_pkgcache,
     fs_shortcuts, fs_uninstaller, fs_vendorparent, fs_wer, ref_any, reg_apppaths, reg_arp_msi,
-    reg_diag, reg_env, reg_instfolders, reg_privacy, reg_run, reg_shareddlls, reg_software,
-    sys_appx, sys_burndeps, sys_firewall, sys_service, sys_task,
+    reg_diag, reg_env, reg_exekeyed, reg_instfolders, reg_notify, reg_privacy, reg_run,
+    reg_shareddlls, reg_software, sys_appx, sys_burndeps, sys_firewall, sys_service, sys_task,
 };
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 33] = [
+pub const SCANNER_IDS: [&str; 35] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -56,10 +58,14 @@ pub const SCANNER_IDS: [&str; 33] = [
     reg_instfolders::ID,
     reg_privacy::ID,
     reg_diag::ID,
+    // M4.
+    reg_exekeyed::ID,
+    reg_notify::ID,
 ];
 
 /// Every scanner of this milestone, in catalog order: files, application keys, classes, packages (M1a),
-/// then COM, system objects, Burn and MSI records, privacy traces and diagnostics (M1b).
+/// then COM, system objects, Burn and MSI records, privacy traces and diagnostics (M1b), then the M4
+/// scanners (unvalidated, I5).
 pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
     vec![
         // M1a.
@@ -97,6 +103,9 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         Box::new(reg_instfolders::RegInstFolders),
         Box::new(reg_privacy::RegPrivacy),
         Box::new(reg_diag::RegDiag),
+        // M4.
+        Box::new(reg_exekeyed::RegExeKeyed),
+        Box::new(reg_notify::RegNotify),
     ]
 }
 
@@ -150,7 +159,9 @@ mod tests {
     use super::*;
     use crate::framework::testkit::World;
     use crate::framework::{AppIdentityView, RootSpecKind};
-    use purge_guard::containers::{M1B_VALUE_CONTAINERS, VALUE_CONTAINERS, all_value_containers};
+    use purge_guard::containers::{
+        M1B_VALUE_CONTAINERS, M4_VALUE_CONTAINERS, VALUE_CONTAINERS, all_value_containers,
+    };
     use purge_source::fixture::Fixture;
 
     const M1A: [&str; 19] = [
@@ -192,6 +203,9 @@ mod tests {
         "REG-DIAG",
     ];
 
+    /// The M4 scanners landed so far, in the order of docs/M4_PLAN.md §3.3.
+    const M4: [&str; 2] = ["REG-EXEKEYED", "REG-NOTIFY"];
+
     /// The validated block of the catalog: the M1a and M1b scanners, which passed their corpus gates.
     /// This number changes only at a corpus gate (docs/M4_PLAN.md §6, "Lifting I5"), together with the
     /// policy's `UNVALIDATED_SCANNERS`.
@@ -216,10 +230,11 @@ mod tests {
         }
     }
 
-    /// The M1a nineteen first, unchanged, then the fourteen M1b scanners in the design's order.
+    /// The M1a nineteen first, unchanged, then the fourteen M1b scanners in the design's order, then
+    /// the M4 scanners in the plan's order.
     #[test]
     fn catalog_lists_exactly_the_m1b_scanners() {
-        let expected: Vec<&str> = M1A.iter().chain(&M1B).copied().collect();
+        let expected: Vec<&str> = M1A.iter().chain(&M1B).chain(&M4).copied().collect();
         let ids: Vec<&str> = all_scanners().iter().map(|s| s.id()).collect();
         assert_eq!(ids, expected);
         assert_eq!(SCANNER_IDS.as_slice(), expected.as_slice());
@@ -242,7 +257,7 @@ mod tests {
         let guard: Vec<&str> = all_value_containers().collect();
         assert_eq!(
             guard.len(),
-            VALUE_CONTAINERS.len() + M1B_VALUE_CONTAINERS.len()
+            VALUE_CONTAINERS.len() + M1B_VALUE_CONTAINERS.len() + M4_VALUE_CONTAINERS.len()
         );
         let declared_set: BTreeSet<&str> = declared.iter().copied().collect();
         let guard_set: BTreeSet<&str> = guard.iter().copied().collect();

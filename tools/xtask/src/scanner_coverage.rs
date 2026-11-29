@@ -27,7 +27,8 @@
 //! # Value containers
 //!
 //! The union of the scanners' `value_containers()` must equal the guard's tables,
-//! `purge_guard::containers::all_value_containers()` (`VALUE_CONTAINERS`, then `M1B_VALUE_CONTAINERS`);
+//! `purge_guard::containers::all_value_containers()` (`VALUE_CONTAINERS`, `M1B_VALUE_CONTAINERS`, then
+//! `M4_VALUE_CONTAINERS`);
 //! `purge-scan`'s own unit tests compare the same two lists.
 
 use std::collections::BTreeSet;

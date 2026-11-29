@@ -257,7 +257,7 @@ fn read_values(ctx: &ScanCtx<'_>, key: &str) -> Option<Vec<RegValue>> {
 ///   the app's programs).
 /// - A **per-user** app: the fingerprint's user and the user whose hive holds the registration, no one
 ///   else: another user's traces of the same path are of that user's own install.
-fn user_sids(ctx: &ScanCtx<'_>) -> Vec<String> {
+pub(crate) fn user_sids(ctx: &ScanCtx<'_>) -> Vec<String> {
     let is_user = |sid: &str| {
         let sid = sid.to_ascii_uppercase();
         (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-"))

@@ -183,7 +183,7 @@ pub fn generic_stem(stem: &str) -> bool {
 ///   is a client of (the ownership index);
 /// - a service's, a scheduled task's or a firewall rule's program `<stem>.exe` that is not the app's
 ///   (outside its roots, not one of its files; the system-object index).
-fn stem_of_other_app(ctx: &ScanCtx<'_>, stem_text: &str) -> bool {
+pub(crate) fn stem_of_other_app(ctx: &ScanCtx<'_>, stem_text: &str) -> bool {
     let same = |file: &str| {
         let name = prefix::leaf(file).unwrap_or(file);
         has_extension(name, &["exe"]) && prefix::eq_ci(stem(name), stem_text)
@@ -263,14 +263,14 @@ type AppPathsRoot = (String, Result<Vec<String>, ()>);
 
 /// The `App Paths` listings, read on first use: one `subkeys()` per root.
 #[derive(Default)]
-struct AppPaths {
+pub(crate) struct AppPaths {
     roots: Option<Vec<AppPathsRoot>>,
 }
 
 impl AppPaths {
     /// Whether `App Paths\<stem>.exe` registers another program (R3a S5): it exists and its default
     /// value is a path outside the app's roots, or cannot be read; or a listing could not be read.
-    fn foreign(&mut self, ctx: &ScanCtx<'_>, stem_text: &str) -> bool {
+    pub(crate) fn foreign(&mut self, ctx: &ScanCtx<'_>, stem_text: &str) -> bool {
         let roots = self.roots.get_or_insert_with(|| {
             app_paths_roots(ctx)
                 .into_iter()
