@@ -23,9 +23,10 @@ use crate::{
 };
 // M4.
 use crate::{fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp};
+use crate::{sys_defender, sys_network, x_clickonce, x_squirrel, x_systidy};
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 42] = [
+pub const SCANNER_IDS: [&str; 47] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -71,6 +72,11 @@ pub const SCANNER_IDS: [&str; 42] = [
     fs_dotfiles::ID,
     fs_danglinglinks::ID,
     fs_installericons::ID,
+    sys_defender::ID,
+    sys_network::ID,
+    x_squirrel::ID,
+    x_clickonce::ID,
+    x_systidy::ID,
 ];
 
 /// Every scanner of this milestone, in catalog order: files, application keys, classes, packages (M1a),
@@ -123,6 +129,11 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         Box::new(fs_dotfiles::FsDotfiles::default()),
         Box::new(fs_danglinglinks::FsDanglingLinks),
         Box::new(fs_installericons::FsInstallerIcons),
+        Box::new(sys_defender::SysDefender),
+        Box::new(sys_network::SysNetwork),
+        Box::new(x_squirrel::XSquirrel),
+        Box::new(x_clickonce::XClickOnce),
+        Box::new(x_systidy::XSysTidy),
     ]
 }
 
@@ -221,7 +232,7 @@ mod tests {
     ];
 
     /// The M4 scanners landed so far, in the order of docs/M4_PLAN.md §3.3.
-    const M4: [&str; 9] = [
+    const M4: [&str; 14] = [
         "REG-EXEKEYED",
         "REG-NOTIFY",
         "CLS-AUTOPLAY",
@@ -231,6 +242,11 @@ mod tests {
         "FS-DOTFILES",
         "FS-DANGLINGLINKS",
         "FS-INSTALLERICONS",
+        "SYS-DEFENDER",
+        "SYS-NETWORK",
+        "X-SQUIRREL",
+        "X-CLICKONCE",
+        "X-SYSTIDY",
     ];
 
     /// The validated block of the catalog: the M1a and M1b scanners, which passed their corpus gates.
@@ -342,13 +358,18 @@ mod tests {
                 "{}",
                 meta.id
             );
-            let kind = if meta.id.starts_with("FS-") {
-                RootSpecKind::Fs
+            // X-SQUIRREL reads the update folders and the `appId` keys, X-CLICKONCE the ClickOnce
+            // store (M4-SCAN-X).
+            let kinds: &[RootSpecKind] = if meta.id.starts_with("FS-") || meta.id == x_clickonce::ID
+            {
+                &[RootSpecKind::Fs]
+            } else if meta.id == x_squirrel::ID {
+                &[RootSpecKind::Fs, RootSpecKind::Reg]
             } else {
-                RootSpecKind::Reg
+                &[RootSpecKind::Reg]
             };
             assert!(
-                meta.captured_roots.iter().all(|r| r.kind == kind),
+                meta.captured_roots.iter().all(|r| kinds.contains(&r.kind)),
                 "{}",
                 meta.id
             );

@@ -635,6 +635,15 @@ pub const SITES: &[Site] = &[
     ),
     site(
         SCAN,
+        "x_systidy.rs",
+        "in_baseline",
+        Class::P,
+        1,
+        0,
+        "union: an empty skeleton key Windows has is not offered as tidy-up",
+    ),
+    site(
+        SCAN,
         "reg_arp_msi.rs",
         "baseline_blocker",
         Class::P,

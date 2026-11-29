@@ -52,3 +52,8 @@ pub mod fs_dotfiles;
 pub mod fs_installericons;
 pub mod fs_prefetch;
 pub mod fs_temp;
+pub mod sys_defender;
+pub mod sys_network;
+pub mod x_clickonce;
+pub mod x_squirrel;
+pub mod x_systidy;
