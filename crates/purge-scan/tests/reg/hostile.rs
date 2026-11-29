@@ -9,7 +9,7 @@
 //! the table would prove nothing.
 //!
 //! A scanner that is added to the catalog must be entered in [`REGISTRY_SCANNERS`],
-//! [`M1B_REGISTRY_SCANNERS`] or [`OTHER_SCANNERS`]; one that reads a new kind of place gets that place
+//! [`M1B_REGISTRY_SCANNERS`], [`M4_REGISTRY_SCANNERS`] or [`OTHER_SCANNERS`]; one that reads a new kind of place gets that place
 //! in [`places`].
 
 use purge_model::{Band, Candidate, InnoRecordKind, RefCarrier, Target};
@@ -54,6 +54,11 @@ const M1B_REGISTRY_SCANNERS: [&str; 9] = [
     "REG-PRIVACY",
     "REG-DIAG",
 ];
+
+/// The M4 scanners that offer registry keys and values (unvalidated, I5: never Safe, never ticked).
+/// Like the M1b ones they read places this table does not plant into (IE feature control, the game
+/// bar's records, notification settings); `tests/exekeyed` holds their hostile entries.
+const M4_REGISTRY_SCANNERS: [&str; 2] = ["REG-EXEKEYED", "REG-NOTIFY"];
 
 /// The scanners that offer files, folders, shortcuts, packages and system objects only.
 const OTHER_SCANNERS: [&str; 11] = [
@@ -562,6 +567,7 @@ fn every_scanner_of_the_catalog_is_in_the_table() {
     let mut table: Vec<&str> = REGISTRY_SCANNERS
         .into_iter()
         .chain(M1B_REGISTRY_SCANNERS)
+        .chain(M4_REGISTRY_SCANNERS)
         .chain(OTHER_SCANNERS)
         .collect();
     catalog.sort_unstable();
@@ -599,7 +605,9 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
                         if !offering.contains(id) {
                             offering.push(id);
                         }
-                    } else if !M1B_REGISTRY_SCANNERS.contains(&c.scanner.as_str()) {
+                    } else if !M1B_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
+                        && !M4_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
+                    {
                         failures.push(format!(
                             "{} offers a registry target but is not a registry scanner",
                             c.scanner
