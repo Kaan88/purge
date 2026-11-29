@@ -15,7 +15,8 @@
 //! - `m1b_scan`: the M1b scanners through harvest and scan (MSI remnants, system objects, COM, Burn,
 //!   diagnostics), with the hostile shapes of R3a;
 //! - `m3_stdio`: the medium engine's `--stdio` server over NDJSON streams (programs, sizes, changes,
-//!   history, hello, cancel) with fixture sources.
+//!   history, hello, cancel) with fixture sources;
+//! - `m4_preharvest`: `harvest_many` (the records of `fingerprints.refresh`) over one reference walk.
 
 mod common;
 mod exit_codes;
@@ -24,4 +25,5 @@ mod inno;
 mod m1b_exec;
 mod m1b_scan;
 mod m3_stdio;
+mod m4_preharvest;
 mod nsis;

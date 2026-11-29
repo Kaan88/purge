@@ -2641,6 +2641,161 @@ pub fn other_apps(
     out
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Many harvests over one walk (M4 package 6, `fingerprints.refresh`)
+// ---------------------------------------------------------------------------------------------------------
+
+/// One step of [`harvest_many`], for its caller's progress, cancel and store.
+#[derive(Debug)]
+pub enum ManyStep<'a> {
+    /// The harvest of `program`, the `index`-th (from 0) of `total`, starts now.
+    Start {
+        /// The program.
+        program: &'a ProgramId,
+        /// Its place in the list.
+        index: usize,
+        /// How many programs the list has.
+        total: usize,
+    },
+    /// The harvest of `program` is done: as [`harvest`] reports it, or why it could not be made.
+    Done {
+        /// The program.
+        program: &'a ProgramId,
+        /// Its harvest (boxed: a harvest is large, a step is small).
+        result: Result<Box<Harvested>, PipelineError>,
+    },
+}
+
+/// What [`harvest_many`] did besides the harvests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManyHarvested {
+    /// Reference walks the harvests shared: 1 once a harvest needed its snapshot, 0 before.
+    pub shared_walks: usize,
+    /// What the shared walk held, in bytes of value names and data; `None` when none was made or it
+    /// passed its cap (then each harvest walked on its own, see `warnings`).
+    pub held_bytes: Option<usize>,
+    /// Warnings of the run as a whole (inventory, baseline, the walk's cap).
+    pub warnings: Vec<String>,
+    /// Whether `each` stopped the run before the last program.
+    pub stopped: bool,
+}
+
+/// Harvests each of `programs` (entries of `inventory`, in this order) as [`harvest`] does, sharing
+/// what one engine call reads of the whole machine at most once: the inventory (the caller's), the
+/// baseline view, the MSI table cache, the ownership and system-object indexes and **one** reference
+/// walk ([`SharedIndexes::with_shared_walk`]: every harvest whose snapshot has the scope of the first
+/// tests its matcher against that walk, and gets the snapshot its own walk would give). For
+/// `fingerprints.refresh`, which records every program the broker lists.
+///
+/// `each` is told when a harvest starts and gets it when it is done; `Break` from either ends the run
+/// at once (a cancel): nothing after it is harvested. A program the inventory does not list is a
+/// [`PipelineError::Precondition`] in its `Done`; the others go on.
+pub fn harvest_many(
+    sources: Sources<'_>,
+    inventory: &Inventory,
+    programs: &[ProgramId],
+    kb: &Kb,
+    settings: &Settings,
+    each: &mut dyn FnMut(ManyStep<'_>) -> std::ops::ControlFlow<()>,
+) -> ManyHarvested {
+    harvest_many_capped(
+        sources,
+        inventory,
+        programs,
+        kb,
+        settings,
+        purge_index::refscan::MAX_HELD_WALK_BYTES,
+        each,
+    )
+}
+
+/// [`harvest_many`] with a shared walk that may hold at most `walk_cap` bytes of value names and
+/// data (tests give a small one to go over it: each harvest then walks on its own, started ahead
+/// as [`harvest`] starts it, and the run warns).
+pub fn harvest_many_capped(
+    sources: Sources<'_>,
+    inventory: &Inventory,
+    programs: &[ProgramId],
+    kb: &Kb,
+    settings: &Settings,
+    walk_cap: usize,
+    each: &mut dyn FnMut(ManyStep<'_>) -> std::ops::ControlFlow<()>,
+) -> ManyHarvested {
+    let mut warnings: Vec<String> = inventory
+        .warnings
+        .iter()
+        .map(|w| format!("inventory: {w}"))
+        .collect();
+    let mut quiet = |_: &str| {};
+    let mut progress: Progress<'_> = &mut quiet;
+    let mut step = Step::new(&mut progress);
+    let baseline = baseline_for(sources, settings, &mut warnings, &mut step);
+    let (cache, cache_kind) = table_cache(sources, settings);
+    let cache = CountingCache::new(cache.as_ref());
+    let shared =
+        SharedIndexes::new(sources, &inventory.doc, Some(&cache)).with_shared_walk_cap(walk_cap);
+    let opts = HarvestOpts {
+        table_cache: Some(&cache),
+        shared: Some(&shared),
+    };
+    let elevated = sources.sys.elevated();
+    let total = programs.len();
+    let mut stopped = false;
+    for (index, program) in programs.iter().enumerate() {
+        if each(ManyStep::Start {
+            program,
+            index,
+            total,
+        })
+        .is_break()
+        {
+            stopped = true;
+            break;
+        }
+        let result = inventory
+            .doc
+            .entry(program)
+            .ok_or_else(|| {
+                PipelineError::Precondition(format!(
+                    "no inventory entry has the program id {program}"
+                ))
+            })
+            .map(|entry| {
+                let mut report =
+                    harvest_report_with(entry, &inventory.doc, sources, &baseline.view, kb, &opts);
+                let mut own = warnings.clone();
+                if !elevated {
+                    let w = not_elevated_warning("harvest");
+                    report.fingerprint.warnings.push(w.clone());
+                    own.push(w);
+                }
+                Box::new(Harvested {
+                    report,
+                    warnings: own,
+                })
+            });
+        if each(ManyStep::Done { program, result }).is_break() {
+            stopped = true;
+            break;
+        }
+    }
+    cache.report(cache_kind, settings);
+    let held = shared.held_walk_bytes();
+    if held == Some(None) {
+        warnings.push(
+            "harvest: the shared reference walk passed its memory cap; each program was walked on \
+             its own"
+                .to_owned(),
+        );
+    }
+    ManyHarvested {
+        shared_walks: usize::from(held.is_some()),
+        held_bytes: held.flatten(),
+        warnings,
+        stopped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

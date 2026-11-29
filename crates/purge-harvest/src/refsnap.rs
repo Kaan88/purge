@@ -671,9 +671,18 @@ impl Capturing<'_> {
                 ..RefSnap::default()
             };
         };
-        let scan = walking.and_then(EarlyWalk::join).unwrap_or_else(|| {
-            refscan::scan(ctx.reg, &matcher, &scope, &RefScanOptions::default(), None)
-        });
+        let options = RefScanOptions::default();
+        let scan = walking
+            .and_then(EarlyWalk::join)
+            .or_else(|| {
+                // The walk the harvests of this engine call share, when it is of this scope
+                // (`SharedIndexes::with_shared_walk`): the same snapshot as a walk of its own.
+                ctx.shared
+                    .and_then(|shared| shared.held_walk(&scope))
+                    .filter(|held| *held.options() == options)
+                    .map(|held| held.scan(&matcher))
+            })
+            .unwrap_or_else(|| refscan::scan(ctx.reg, &matcher, &scope, &options, None));
         Self::report(ctx, scan, warnings)
     }
 

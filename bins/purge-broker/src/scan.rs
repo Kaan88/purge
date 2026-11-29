@@ -183,9 +183,10 @@ pub(crate) fn handle<H: FlowHandler>(
             (session.fingerprint(), mode, Some(params.session_id))
         }
         LeftoversScanParams::Stored(params) => {
-            let fingerprint = machine
-                .read_fingerprint(&params.program_id)?
-                .ok_or_else(|| gone(IdKind::Program))?;
+            // Only a record made for the client's own account (`refresh::record_for`).
+            let fingerprint =
+                crate::refresh::record_for(machine, &params.program_id, ctx.user_sid())?
+                    .ok_or_else(|| gone(IdKind::Program))?;
             (fingerprint, ScanMode::External, None)
         }
         // M4-FORCE-ENGINE: canonicalise, refuse by `validate_root` with a `PathRefusal`, harvest the
