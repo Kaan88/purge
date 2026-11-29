@@ -16,6 +16,15 @@
 //! session whose uninstaller never ran scans `forced` whatever the client asks, with nothing Safe
 //! and nothing ticked.
 //!
+//! M4-EXT-UI made its recording play like M4-PREHARVEST's (docs/M4_PLAN.md F3): `fingerprints.refresh`
+//! records, one `refresh.progress` "Recording i of n: <name>" each and slowly enough to be seen and
+//! cancelled, every program not recorded by a run of this session; a `$/cancel` stops it between two
+//! programs with what was recorded kept; the unnamed sample entry cannot be recorded and is listed
+//! as failed with its reason. `fingerprints.state` counts the records (most sample programs start
+//! with one, [`purge_client::sample::sample_has_record`]) with the time of the last run. A removed
+//! program with a record is found by `leftovers.stored`, and its scan (`leftovers.scan
+//! {program_id}`) is `external`: only its install folder stays Safe and ticked.
+//!
 //! It is never used with the real engine: [`crate::link::BrokerHub`] makes one only for the
 //! sample source, in place of the launch (so no Windows prompt either).
 
@@ -29,7 +38,9 @@ use purge_client::{Answer, Broker, CallId, ClientError, ClientEvent, RpcError, S
 use purge_model::ProgramId;
 use purge_rpc::EngineHello;
 use purge_rpc::error::ErrorData;
-use purge_rpc::methods::{LeftoversScanParams, NonEmpty, PathRefusal, PipeCall, PlanCreateParams};
+use purge_rpc::methods::{
+    LeftoversScanParams, NonEmpty, PathRefusal, PipeCall, PlanCreateParams, StoredResult,
+};
 use purge_rpc::table::CallSet;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -116,18 +127,23 @@ struct State {
     items: Vec<Value>,
     /// How many items the last plan holds.
     planned: usize,
-    /// How many of the sample's programs have a made-up record (`fingerprints.state`, M4 F3).
-    recorded: usize,
+    /// The sample's programs with a made-up record (`fingerprints.state`, M4 F3).
+    recorded: HashSet<ProgramId>,
+    /// The programs a refresh of this session recorded: the next refresh finds them unchanged.
+    current: HashSet<ProgramId>,
+    /// When the last refresh ran, for `fingerprints.state`'s `last`.
+    last: Option<purge_model::FileTime>,
     /// Whether the uninstaller of the last prepared session ran (`uninstall.run` or
     /// `uninstall.observed`): a session that never ran scans `forced`, as the broker does.
     ran: bool,
 }
 
 /// One step of a sample call's progress: the phase text and, for a call over several programs,
-/// the program it is at.
+/// the program it is at, and whether that program is recorded once its step has passed (M4 F3).
 struct Phase {
     text: String,
     program: Option<ProgramId>,
+    records: bool,
 }
 
 impl From<&'static str> for Phase {
@@ -135,8 +151,24 @@ impl From<&'static str> for Phase {
         Phase {
             text: text.to_owned(),
             program: None,
+            records: false,
         }
     }
+}
+
+/// Why the sample cannot record a program, as the broker words it (M4 F3): the unnamed entry.
+fn sample_refresh_failure(name: &str) -> Option<&'static str> {
+    name.starts_with("{E7F8")
+        .then_some("It could not be read: its registry entry changed while Purge read it.")
+}
+
+/// Now, as a `FILETIME`.
+fn file_time_now() -> purge_model::FileTime {
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() / 100);
+    purge_model::FileTime(UNIX_EPOCH_TICKS.saturating_add(u64::try_from(since).unwrap_or(0)))
 }
 
 fn phases(texts: &[&'static str]) -> Vec<Phase> {
@@ -220,7 +252,11 @@ impl SampleBroker {
             .unwrap_or_else(|e| panic!("the sample broker's hello fixture does not parse: {e}"));
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
         // Most of the sample's programs start recorded, so the state line reads like a real one.
-        let recorded = programs.len() * 9 / 10;
+        let recorded = programs
+            .keys()
+            .filter(|id| purge_client::sample::sample_has_record(id))
+            .cloned()
+            .collect();
         SampleBroker {
             sink,
             hello,
@@ -233,6 +269,8 @@ impl SampleBroker {
                 items: Vec::new(),
                 planned: 0,
                 recorded,
+                current: HashSet::new(),
+                last: None,
                 ran: false,
             })),
             session: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -321,6 +359,22 @@ impl SampleBroker {
             }
             PipeCall::LeftoversScan(LeftoversScanParams::Path(p)) => {
                 self.scan_folder(p.path.as_str())
+            }
+            PipeCall::LeftoversStored(p) => {
+                let s = self.lock();
+                let stored = p
+                    .program_ids
+                    .as_slice()
+                    .iter()
+                    .filter(|id| {
+                        s.recorded.contains(*id) || purge_client::sample::sample_has_record(id)
+                    })
+                    .cloned()
+                    .collect();
+                (false, vec![], Ok(Answer::Stored(StoredResult { stored })))
+            }
+            PipeCall::LeftoversScan(LeftoversScanParams::Stored(p)) => {
+                self.scan_stored(&p.program_id)
             }
             PipeCall::LeftoversScan(p) => {
                 // The broker scans `forced` unless its own uninstaller ran (M4 F1: a forced
@@ -412,8 +466,17 @@ impl SampleBroker {
             PipeCall::FingerprintsRefresh(p) => self.refresh(p.program_ids.as_ref()),
             PipeCall::FingerprintsState(_) => {
                 let mut v = fixture("state");
+                let s = self.lock();
+                let recorded = self
+                    .programs
+                    .keys()
+                    .filter(|id| s.recorded.contains(*id))
+                    .count();
                 v["programs"] = json!(self.programs.len());
-                v["recorded"] = json!(self.lock().recorded);
+                v["recorded"] = json!(recorded);
+                if let Some(last) = s.last {
+                    v["last"] = json!(last.0);
+                }
                 (false, vec![], decode(v).map(Answer::FingerprintState))
             }
             other => (
@@ -427,12 +490,16 @@ impl SampleBroker {
         }
     }
 
-    /// `fingerprints.refresh` (M4 F3): one progress line per program it "records", then every
-    /// program counts as recorded. The ids only narrow the sample's own list, as in the broker.
+    /// `fingerprints.refresh` (M4 F3), as M4-PREHARVEST answers it: every program not recorded by a
+    /// run of this session is "recorded", one progress line "Recording i of n: <name>" each, the
+    /// others count as unchanged; the unnamed entry fails with its reason. The ids only narrow the
+    /// sample's own list, as in the broker. Each program is recorded once its step has passed
+    /// (`request`), so a `$/cancel` keeps what was recorded before it.
     fn refresh(
         &self,
         only: Option<&NonEmpty<ProgramId>>,
     ) -> (bool, Vec<Phase>, Result<Answer, ClientError>) {
+        let current = self.lock().current.clone();
         let mut names: Vec<(ProgramId, String)> = self
             .programs
             .iter()
@@ -440,33 +507,71 @@ impl SampleBroker {
             .map(|(id, p)| (id.clone(), p.name.clone()))
             .collect();
         names.sort_by(|a, b| a.1.cmp(&b.1));
+        let asked = names.len();
+        names.retain(|(id, _)| !current.contains(id));
         let total = names.len();
-        let steps = names
+        let steps: Vec<Phase> = names
             .iter()
             .enumerate()
             .map(|(k, (id, name))| Phase {
                 text: format!("Recording {} of {total}: {name}", k + 1),
                 program: Some(id.clone()),
+                records: sample_refresh_failure(name).is_none(),
+            })
+            .collect();
+        let failed: Vec<Value> = names
+            .iter()
+            .filter_map(|(id, name)| {
+                sample_refresh_failure(name).map(
+                    |reason| json!({"program": {"program_id": id, "name": name}, "reason": reason}),
+                )
             })
             .collect();
         let mut v = fixture("refresh");
-        let unchanged = if only.is_some() {
-            0
-        } else {
-            self.lock().recorded.min(total)
-        };
-        v["recorded"] = json!(total - unchanged);
-        v["unchanged"] = json!(unchanged);
-        v["failed"] = json!([]);
+        v["recorded"] = json!(total - failed.len());
+        v["unchanged"] = json!(asked - total);
+        v["failed"] = json!(failed);
         v["removed"] = json!(0);
         v["cancelled"] = json!(false);
-        let mut s = self.lock();
-        s.recorded = if only.is_some() {
-            (s.recorded + total).min(self.programs.len())
-        } else {
-            self.programs.len()
-        };
         (false, steps, decode(v).map(Answer::Refresh))
+    }
+
+    /// `leftovers.scan {program_id}` (M4 F3): the scan of a program removed outside Purge from its
+    /// record, mode `external`. The policy's external rule ticks only what admin-only evidence
+    /// shows: here the install folder stays Safe and ticked, the other Safe rows are Likely.
+    fn scan_stored(&self, id: &ProgramId) -> (bool, Vec<Phase>, Result<Answer, ClientError>) {
+        let name = purge_client::sample::sample_removed()
+            .into_iter()
+            .find(|p| p.program_id == *id)
+            .map(|p| p.name)
+            .or_else(|| self.programs.get(id).map(|p| p.name.clone()))
+            .unwrap_or_default();
+        self.lock().program = SampleProgram {
+            name: name.clone(),
+            ..SampleProgram::default()
+        };
+        let mut items = self.items();
+        for (k, i) in items.iter_mut().enumerate() {
+            if k > 0 && i["band"] == "Safe" {
+                i["band"] = json!("Likely");
+                i["preselected"] = json!(false);
+            }
+        }
+        let count = |band: &str| items.iter().filter(|i| i["band"] == band).count();
+        let mut v = fixture("scan");
+        v["mode"] = json!("external");
+        v["counts"] = json!({
+            "safe": count("Safe"), "likely": count("Likely"), "weak": count("Weak"),
+            "blocked": count("Blocked"),
+            "preselected": items.iter().filter(|i| i["preselected"] == true).count(),
+        });
+        v["app_name"] = json!(name);
+        self.lock().items = items;
+        (
+            false,
+            phases(&["Reading Purge's record", "Checking the registry"]),
+            decode(v).map(Answer::Scan),
+        )
     }
 
     /// `leftovers.scan {path}` (M4 F2): refused in the broker's words for a Windows folder, a
@@ -643,6 +748,14 @@ impl Broker for SampleBroker {
     fn request(&self, request: PipeCall) -> CallId {
         let call = CallId::next();
         let (consent, phases, answer) = self.answer(&request);
+        // A refresh goes one program at a time, slowly enough for its progress and its Cancel to
+        // be seen (M4 F3); every other call spreads its steps over one pace step.
+        let refresh = matches!(request, PipeCall::FingerprintsRefresh(_));
+        let per_step = if refresh {
+            self.pace.step / 4
+        } else {
+            self.pace.step / phases.len().max(1) as u32
+        };
         // A completed plan.execute ends the real broker (it exits after the move); so does this.
         let ends = matches!(request, PipeCall::PlanExecute(_));
         let session = self.session;
@@ -701,7 +814,20 @@ impl Broker for SampleBroker {
                 })) {
                     sink.send(ClientEvent::Progress { call, progress });
                 }
-                std::thread::sleep(pace.step / phases.len().max(1) as u32);
+                std::thread::sleep(per_step);
+                // M4 F3: the program is recorded once its step has passed, unless the call was
+                // cancelled meanwhile (then it was not written).
+                if phase.records
+                    && let Some(id) = &phase.program
+                {
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.cancelled.contains(&call) || !s.live {
+                        continue;
+                    }
+                    s.recorded.insert(id.clone());
+                    s.current.insert(id.clone());
+                    s.last = Some(file_time_now());
+                }
             }
             if phases.is_empty() {
                 std::thread::sleep(pace.step / 4);
@@ -1032,7 +1158,8 @@ mod tests {
         };
         let before = state(&rx);
         assert_eq!(before.programs, 1);
-        assert_eq!(before.recorded, 0);
+        assert_eq!(before.recorded, 1, "7-Zip has a made-up record");
+        assert_eq!(before.last, state(&rx).last, "no run yet");
         let call = b.request(PipeCall::FingerprintsRefresh(
             purge_rpc::methods::RefreshParams::default(),
         ));
@@ -1052,7 +1179,128 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].program_id, Some(pid()));
         assert!(lines[0].phase.contains("7-Zip"), "{}", lines[0].phase);
-        assert_eq!(state(&rx).recorded, 1);
+        assert_eq!(lines[0].phase, "Recording 1 of 1: 7-Zip 24.08 (x64)");
+        assert_eq!((lines[0].done, lines[0].total), (0, Some(1)));
+        let after = state(&rx);
+        assert_eq!(after.recorded, 1);
+        assert!(after.last.is_some(), "the run's time");
+        // A second run finds it recorded already.
+        let call = b.request(PipeCall::FingerprintsRefresh(
+            purge_rpc::methods::RefreshParams::default(),
+        ));
+        let Answer::Refresh(again) = reply(&rx, call) else {
+            panic!("a refresh")
+        };
+        assert_eq!((again.recorded, again.unchanged), (0, 1));
+    }
+
+    /// M4 F3: the unnamed entry is listed as failed with its reason, a cancel stops the run between
+    /// two programs with what was recorded kept, and a removed program with a record scans
+    /// `external`.
+    #[test]
+    fn a_refresh_lists_what_failed_a_cancel_keeps_what_was_recorded() {
+        let (tx, rx) = channel();
+        let sink = Sink::new(tx, Arc::new(|| {}));
+        let mut programs = HashMap::new();
+        for name in [
+            "Alpha",
+            "Beta",
+            "{E7F8A9B0-C1D2-4E3F-A4B5-C6D7E8F9A0B1}",
+            "Zoom",
+        ] {
+            programs.insert(
+                format!("HKLM|64|{name}")
+                    .parse::<ProgramId>()
+                    .expect("an id"),
+                SampleProgram {
+                    name: name.into(),
+                    ..SampleProgram::default()
+                },
+            );
+        }
+        let pace = Pace {
+            step: Duration::from_millis(60),
+            prompt: Duration::from_millis(4),
+        };
+        let b = SampleBroker::new(sink, programs, pace);
+        let call = b.request(PipeCall::FingerprintsRefresh(
+            purge_rpc::methods::RefreshParams::default(),
+        ));
+        let Answer::Refresh(done) = reply(&rx, call) else {
+            panic!("a refresh")
+        };
+        assert_eq!(done.recorded, 3);
+        assert_eq!(done.failed.len(), 1);
+        assert!(done.failed[0].program.name.starts_with("{E7F8"));
+        assert!(done.failed[0].reason.starts_with("It could not be read"));
+
+        // A fresh session cancelled after its first program.
+        let (tx, rx) = channel();
+        let sink = Sink::new(tx, Arc::new(|| {}));
+        let mut programs = HashMap::new();
+        for name in ["Alpha", "Beta", "Gamma", "Zoom"] {
+            programs.insert(
+                format!("HKLM|64|{name}")
+                    .parse::<ProgramId>()
+                    .expect("an id"),
+                SampleProgram {
+                    name: name.into(),
+                    ..SampleProgram::default()
+                },
+            );
+        }
+        let b = SampleBroker::new(sink, programs, pace);
+        let zoom: ProgramId = "HKLM|64|Zoom".parse().expect("an id");
+        assert!(
+            !b.lock().recorded.contains(&zoom),
+            "Zoom starts with no record"
+        );
+        let call = b.request(PipeCall::FingerprintsRefresh(
+            purge_rpc::methods::RefreshParams::default(),
+        ));
+        loop {
+            if let ClientEvent::Progress { call: c, progress } =
+                rx.recv_timeout(Duration::from_secs(5)).expect("an event")
+                && c == call
+                && progress.done == 1
+            {
+                break;
+            }
+        }
+        b.cancel(call);
+        std::thread::sleep(Duration::from_millis(150));
+        let current = b.lock().current.len();
+        assert!(
+            (1..4).contains(&current),
+            "{current} recorded before the stop"
+        );
+        assert!(
+            !b.lock().recorded.contains(&zoom),
+            "Zoom (the last) was not reached"
+        );
+
+        // A removed program with a record: `leftovers.stored` lists it, its scan is external.
+        let notion = purge_client::sample::sample_removed()[0].program_id.clone();
+        let slack = purge_client::sample::sample_removed()[1].program_id.clone();
+        let call = b.request(PipeCall::LeftoversStored(ProgramsParams {
+            program_ids: NonEmpty::new(vec![notion.clone(), slack]).expect("two"),
+        }));
+        let Answer::Stored(stored) = reply(&rx, call) else {
+            panic!("stored")
+        };
+        assert_eq!(stored.stored, vec![notion.clone()]);
+        let call = b.request(PipeCall::LeftoversScan(LeftoversScanParams::Stored(
+            purge_rpc::methods::ScanStoredParams {
+                program_id: notion,
+                other_profiles: false,
+            },
+        )));
+        let Answer::Scan(scan) = reply(&rx, call) else {
+            panic!("a scan")
+        };
+        assert_eq!(scan.mode, purge_model::ScanMode::External);
+        assert_eq!(scan.app_name.as_deref(), Some("Notion"));
+        assert_eq!((scan.counts.safe, scan.counts.preselected), (1, 1));
     }
 
     #[test]

@@ -199,13 +199,7 @@ impl SampleEngine {
                 Ok(Answer::Done)
             }
             StdioCall::InventoryChanges(_) => Ok(Answer::InventoryChanges(InventoryChanges {
-                disappeared: vec![
-                    removed(&format!("HKU:{SAMPLE_SID}|64|Notion"), "Notion"),
-                    removed(&format!("HKU:{SAMPLE_SID}|64|slack"), "Slack"),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
+                disappeared: sample_removed(),
                 appeared: Vec::new(),
             })),
             // Sample data stores no list: nothing to forget.
@@ -231,6 +225,37 @@ pub fn sample_entry(id: &ProgramId) -> Option<InventoryEntry> {
         .entries
         .into_iter()
         .find(|e| e.program_id == *id)
+}
+
+/// The sample's programs Purge has no record of yet (M4 F3), by the key name of their id: the
+/// fingerprint-store probe finds none for them, and the sample broker records them on "Record
+/// now". The removed `slack` can no longer be recorded, so its row says Purge has no record.
+const UNRECORDED: [&str; 5] = [
+    "Docker Desktop",
+    "Paint.NET",
+    "Zoom",
+    "{E7F8A9B0-C1D2-4E3F-A4B5-C6D7E8F9A0B1}",
+    "slack",
+];
+
+/// Whether the sample has a made-up record of `id` (M4 F3): the probe of `--sample` in place of
+/// `fingerprint::may_have_record`, and what the sample broker's `leftovers.stored` lists. Every
+/// sample program has one except the few of [`UNRECORDED`].
+pub fn sample_has_record(id: &ProgramId) -> bool {
+    let text = id.to_string();
+    let key = text.rsplit('|').next().unwrap_or(&text);
+    !UNRECORDED.contains(&key)
+}
+
+/// The sample's programs removed outside Purge, as `inventory.changes` lists them.
+pub fn sample_removed() -> Vec<ProgramRef> {
+    vec![
+        removed(&format!("HKU:{SAMPLE_SID}|64|Notion"), "Notion"),
+        removed(&format!("HKU:{SAMPLE_SID}|64|slack"), "Slack"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The sample's knowledge packs: two of the first packs of docs/M4_PLAN.md F6, as `kb.list`
@@ -373,6 +398,25 @@ mod tests {
         IconsParams, NoParams, NonEmpty, ProgramParams, ProgramsParams, RunUserParams,
     };
     use std::sync::mpsc;
+
+    #[test]
+    fn the_sample_records_most_programs_and_one_removed_one() {
+        let removed = sample_removed();
+        assert_eq!(removed.len(), 2);
+        assert!(sample_has_record(&removed[0].program_id), "Notion");
+        assert!(!sample_has_record(&removed[1].program_id), "Slack");
+        let entries: InventoryDoc = serde_json::from_str(INVENTORY).expect("the sample");
+        let without = entries
+            .entries
+            .iter()
+            .filter(|e| !sample_has_record(&e.program_id))
+            .count();
+        assert_eq!(
+            without,
+            UNRECORDED.len() - 1,
+            "every name but slack is listed"
+        );
+    }
 
     fn engine(rows: usize) -> (SampleEngine, mpsc::Receiver<ClientEvent>) {
         let (tx, rx) = mpsc::channel();
