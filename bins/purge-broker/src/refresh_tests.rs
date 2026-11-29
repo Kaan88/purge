@@ -853,6 +853,17 @@ fn another_users_program_is_never_judged_absent_by_this_account() {
         now(),
     );
     assert_eq!(store.index().files[&name].absent_since, None);
+    // The same with an index that does not know the record's program (lost, or a record of
+    // `prepare`): it is present by the whole inventory, and learns its program.
+    *store.index.lock().unwrap() = None;
+    refresh_as(
+        &*TestMachine::new(fixture_as(OTHER_SID), &store),
+        OTHER_SID,
+        now(),
+    );
+    let entry = &store.index().files[&name];
+    assert_eq!(entry.absent_since, None);
+    assert_eq!(entry.program_id, Some(user_id()));
     // ME's hive is not loaded (ME logged off): OTHER's runs never start its absence, so it is not
     // pruned however long ME stays away.
     let mut fx = fixture_as(OTHER_SID);
