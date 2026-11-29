@@ -262,7 +262,7 @@ pub fn unique_exe_names(ctx: &ScanCtx<'_>) -> Vec<ExeName> {
     let fp = ctx.fp;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<ExeName> = Vec::new();
-    let mut app_paths = AppPaths::default();
+    let mut app_paths = AppPaths::new(ID);
     for exe in &fp.exes {
         let Some(name) = prefix::leaf(&exe.path) else {
             continue;

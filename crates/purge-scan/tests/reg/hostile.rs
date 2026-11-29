@@ -61,7 +61,7 @@ const M1B_REGISTRY_SCANNERS: [&str; 9] = [
 const M4_REGISTRY_SCANNERS: [&str; 2] = ["REG-EXEKEYED", "REG-NOTIFY"];
 
 /// The scanners that offer files, folders, shortcuts, packages and system objects only.
-const OTHER_SCANNERS: [&str; 11] = [
+const OTHER_SCANNERS: [&str; 16] = [
     "FS-INSTALLDIR",
     "FS-UNINSTALLER",
     "FS-APPDATA",
@@ -73,6 +73,12 @@ const OTHER_SCANNERS: [&str; 11] = [
     "SYS-FIREWALL",
     "FS-PKGCACHE",
     "FS-WER",
+    // M4 (M4-SCAN-FS).
+    "FS-PREFETCH",
+    "FS-TEMP",
+    "FS-DOTFILES",
+    "FS-DANGLINGLINKS",
+    "FS-INSTALLERICONS",
 ];
 
 const TOOLS: &str = r"C:\Users\tester\tools";

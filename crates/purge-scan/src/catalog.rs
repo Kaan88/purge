@@ -20,9 +20,11 @@ use crate::{
     reg_diag, reg_env, reg_exekeyed, reg_instfolders, reg_notify, reg_privacy, reg_run,
     reg_shareddlls, reg_software, sys_appx, sys_burndeps, sys_firewall, sys_service, sys_task,
 };
+// M4.
+use crate::{fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp};
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 35] = [
+pub const SCANNER_IDS: [&str; 40] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -61,6 +63,11 @@ pub const SCANNER_IDS: [&str; 35] = [
     // M4.
     reg_exekeyed::ID,
     reg_notify::ID,
+    fs_prefetch::ID,
+    fs_temp::ID,
+    fs_dotfiles::ID,
+    fs_danglinglinks::ID,
+    fs_installericons::ID,
 ];
 
 /// Every scanner of this milestone, in catalog order: files, application keys, classes, packages (M1a),
@@ -106,6 +113,11 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         // M4.
         Box::new(reg_exekeyed::RegExeKeyed),
         Box::new(reg_notify::RegNotify),
+        Box::new(fs_prefetch::FsPrefetch),
+        Box::new(fs_temp::FsTemp),
+        Box::new(fs_dotfiles::FsDotfiles::default()),
+        Box::new(fs_danglinglinks::FsDanglingLinks),
+        Box::new(fs_installericons::FsInstallerIcons),
     ]
 }
 
@@ -204,7 +216,15 @@ mod tests {
     ];
 
     /// The M4 scanners landed so far, in the order of docs/M4_PLAN.md §3.3.
-    const M4: [&str; 2] = ["REG-EXEKEYED", "REG-NOTIFY"];
+    const M4: [&str; 7] = [
+        "REG-EXEKEYED",
+        "REG-NOTIFY",
+        "FS-PREFETCH",
+        "FS-TEMP",
+        "FS-DOTFILES",
+        "FS-DANGLINGLINKS",
+        "FS-INSTALLERICONS",
+    ];
 
     /// The validated block of the catalog: the M1a and M1b scanners, which passed their corpus gates.
     /// This number changes only at a corpus gate (docs/M4_PLAN.md §6, "Lifting I5"), together with the

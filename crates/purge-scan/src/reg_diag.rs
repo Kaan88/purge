@@ -261,16 +261,27 @@ fn app_paths_roots(ctx: &ScanCtx<'_>) -> [String; 3] {
 /// One `App Paths` key and its subkey names; `Err` for a key that could not be read.
 type AppPathsRoot = (String, Result<Vec<String>, ()>);
 
-/// The `App Paths` listings, read on first use: one `subkeys()` per root.
-#[derive(Default)]
+/// The `App Paths` listings, read on first use: one `subkeys()` per root. Also used by the M4 file
+/// scanners that attribute by exe name (FS-PREFETCH, FS-DOTFILES, FS-DANGLINGLINKS), which warn under
+/// their own id.
 pub(crate) struct AppPaths {
+    scanner: &'static str,
     roots: Option<Vec<AppPathsRoot>>,
 }
 
 impl AppPaths {
+    /// Nothing read yet; a listing that cannot be read is warned about under `scanner`.
+    pub(crate) fn new(scanner: &'static str) -> Self {
+        Self {
+            scanner,
+            roots: None,
+        }
+    }
+
     /// Whether `App Paths\<stem>.exe` registers another program (R3a S5): it exists and its default
     /// value is a path outside the app's roots, or cannot be read; or a listing could not be read.
     pub(crate) fn foreign(&mut self, ctx: &ScanCtx<'_>, stem_text: &str) -> bool {
+        let scanner = self.scanner;
         let roots = self.roots.get_or_insert_with(|| {
             app_paths_roots(ctx)
                 .into_iter()
@@ -279,7 +290,7 @@ impl AppPaths {
                         Ok(names) => Ok(names),
                         Err(SourceError::NotFound) => Ok(Vec::new()),
                         Err(e) => {
-                            warn_unread(ctx, ID, &root, &e);
+                            warn_unread(ctx, scanner, &root, &e);
                             Err(())
                         }
                     };
@@ -346,7 +357,7 @@ fn tracing_keys(ctx: &ScanCtx<'_>, out: &mut Vec<Candidate>) {
     if stems.is_empty() {
         return;
     }
-    let mut app_paths = AppPaths::default();
+    let mut app_paths = AppPaths::new(ID);
     for root in TRACING_KEYS {
         let names = match ctx.reg.subkeys(root) {
             Ok(names) => names,
