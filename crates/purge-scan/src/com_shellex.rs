@@ -80,6 +80,32 @@
 //! A place, key, value or class that cannot be read (`AccessDenied`, `NotCaptured`, data not read in
 //! full) makes no candidate and one scan warning (`ScanExt::warn`); "not there" is no warning. Without
 //! the reference walk or the KB the scanner offers nothing and says so.
+//!
+//! # The places added in M4 (M4-SCAN-COM, location `COM-SHELLEX/M4`)
+//!
+//! Every candidate of these places is stamped with [`NewLocation::ComShellex`]: until the corpus gate
+//! it is a suggestion, at most Likely and never ticked (docs/M4_PLAN.md I5). The places above are
+//! judged exactly as in M1b.
+//!
+//! - `<object>\shellex\DataHandler`, a single handler read like `IconHandler`;
+//! - `<Classes>\.<ext>\PersistentHandler` whose default names one of the app's classes itself (the
+//!   chain through the handler's `PersistentAddinsRegistered` is not followed: a persistent handler
+//!   key has no server, so the harvest does not know it as the app's);
+//! - `PropertySystem\PropertyHandlers\.<ext>` below the machine's `CurrentVersion`, in both views (a key
+//!   per extension whose default names the class);
+//! - `Explorer\{Desktop, MyComputer, ControlPanel}\NameSpace\{CLSID}` of the machine in both views and
+//!   of each walked user, listed by name like the handler lists;
+//! - `Explorer\SyncRootManager\<id>` of the machine (64-bit view): an entry a value of which names one of
+//!   the app's classes. It is `DeleteKey` only when every folder its `UserSyncRoots` names is gone; a
+//!   folder that is still there, cannot be told gone, or is no plain full path makes it `ReportOnly`.
+//!   An entry for a user the walk did not cover carries `OtherProfile`. An entry with any other
+//!   subkey, or with a value naming a class that is not the app's, is not offered.
+//!
+//! At these places a class that another installed app claims, that `kb/shared-iids.json` lists as a
+//! shared proxy, that another product's server serves now, or that COM-CLASS protects because another
+//! registration refers to it gives a **Blocked** candidate, so the user sees why it stays; the M1b
+//! places give nothing then, as before. CLS-AUTOPLAY and COM-MEDIA judge the classes they find the
+//! same way ([`class_blockers`], [`standing`], [`build`]).
 
 use std::collections::HashSet;
 
@@ -89,22 +115,27 @@ use purge_model::{
     Action, AnchorKind, AnchorRef, Blocker, Candidate, Category, Evidence, EvidenceKind, Facts,
     SourceTrust, Target, Tier,
 };
-use purge_source::types::{RegData, RegValue, SourceError};
+use purge_source::types::{ExistsState, RegData, RegValue, SourceError};
 
 use crate::cls_progid::classes;
 use crate::com_class::{
     ClassCache, ClassState, HKLM_CLASSES, NO_KB, NO_WALK, Offer, Place, WALK_INCOMPLETE,
-    anchor_ids, bare, classes_roots, com_key_ownership, is_anchor, is_braced_guid,
-    proven_not_windows, shared_iids, split_classes, walk_hits, walked_user_sids, warn_unread,
+    anchor_ids, bare, classes_roots, com_key_ownership, foreign_file_owner, is_anchor,
+    is_braced_guid, proven_not_windows, shared_iids, split_classes, walk_hits, walked_user_sids,
+    warn_unread,
 };
-use crate::framework::{AppIdentityView, RootSpec, ScanCtx, Scanner, anchor_trust, weakest};
+use crate::framework::{
+    AppIdentityView, CandidateBuilder, NewLocation, RootSpec, ScanCtx, Scanner, anchor_trust,
+    weakest,
+};
 
 /// The scanner's catalog id.
 pub const ID: &str = "COM-SHELLEX";
 
 /// The locations the scanner reads: the `shellex` keys of every Classes key (shell objects, ProgIDs,
 /// extensions) down to the handler keys, the class keys COM-CLASS reads for the classes named, the
-/// Explorer extension lists and the shell's approval lists.
+/// Explorer extension lists and the shell's approval lists; since M4 also the persistent handlers of
+/// the extensions, the property handlers, three shell namespaces and the sync root registrations.
 const ROOTS: &[RootSpec] = &[
     RootSpec::reg(r"HKCR\*\shellex", Some(2)),
     RootSpec::reg(r"HKCR\Directory\Background\shellex", Some(2)),
@@ -133,16 +164,43 @@ const ROOTS: &[RootSpec] = &[
         r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Cached",
         Some(0),
     ),
+    // M4 (location `COM-SHELLEX/M4`).
+    RootSpec::reg(r"HKCR\*\PersistentHandler", Some(0)),
+    RootSpec::reg(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers",
+        Some(1),
+    ),
+    RootSpec::reg(
+        r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace",
+        Some(1),
+    ),
+    RootSpec::reg(
+        r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace",
+        Some(1),
+    ),
+    RootSpec::reg(
+        r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ControlPanel\NameSpace",
+        Some(1),
+    ),
+    RootSpec::reg(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager",
+        Some(2),
+    ),
 ];
 
 /// The value containers read here, spelled as the guard lists them
-/// ([`purge_guard::containers::M1B_VALUE_CONTAINERS`], R3a M10). Only single values are offered from
-/// any of the four.
+/// ([`purge_guard::containers::M1B_VALUE_CONTAINERS`], R3a M10; since M4 also
+/// [`purge_guard::containers::M4_VALUE_CONTAINERS`]). Only single values are offered from the first
+/// four; the last two are lists of one key per registration, offered one key at a time. The three
+/// `NameSpace` lists are not here: the deny-list holds them already ([E+A] `reg.explorer`).
 const VALUE_CONTAINERS: &[&str] = &[
     r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks",
     r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SharedTaskScheduler",
     r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved",
     r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Cached",
+    // M4.
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers",
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager",
 ];
 
 /// The shell objects whose handler lists are also listed by name: every file (`*`), the file-system
@@ -170,6 +228,9 @@ const HANDLER_LISTS: &[&str] = &[
 /// The handler keys below `shellex` that are one handler each (besides those named by an interface id).
 const SINGLE_HANDLERS: &[&str] = &["IconHandler", "DropHandler"];
 
+/// The single handlers below `shellex` read since M4 (location `COM-SHELLEX/M4`).
+const M4_SINGLE_HANDLERS: &[&str] = &["DataHandler"];
+
 /// `...\Microsoft\Windows\CurrentVersion` below a `Software` root.
 const CURRENT_VERSION: [&str; 3] = ["Microsoft", "Windows", "CurrentVersion"];
 
@@ -177,8 +238,20 @@ const CURRENT_VERSION: [&str; 3] = ["Microsoft", "Windows", "CurrentVersion"];
 const OVERLAYS: [&str; 2] = ["Explorer", "ShellIconOverlayIdentifiers"];
 const BHOS: [&str; 2] = ["Explorer", "Browser Helper Objects"];
 
+/// The shell namespaces listed by name since M4, below `CurrentVersion\Explorer`: the ones the
+/// deny-list keeps as keys ([E+A] `reg.explorer`).
+const NAMESPACE_FOLDERS: &[&str] = &["Desktop", "MyComputer", "ControlPanel"];
+
 /// The values a `Browser Helper Objects\{CLSID}` key holds as part of the registration.
 const BHO_VALUES: &[&str] = &["NoExplorer"];
+
+/// The one subkey a `SyncRootManager\<id>` entry may have: the sync roots per user.
+const USER_SYNC_ROOTS: &str = "UserSyncRoots";
+
+/// The longest key name, extension or sync root path looked at; a longer one is not offered.
+pub(crate) const MAX_NAME_LEN: usize = 255;
+/// The longest sync root path taken for a plain path.
+const MAX_PATH_LEN: usize = 1024;
 
 /// The COM-SHELLEX scanner.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -231,6 +304,9 @@ impl Scanner for ComShellex {
         for value in &found.values {
             out.extend(value_candidate(ctx, &mut classes, value));
         }
+        for entry in &found.sync_roots {
+            out.extend(sync_root_candidate(ctx, &mut classes, entry));
+        }
         out
     }
 }
@@ -241,7 +317,7 @@ impl Scanner for ComShellex {
 
 /// The registry views a place serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Bits {
+pub(crate) enum Bits {
     /// Both (the Classes, a user's `Software`).
     Both,
     /// The 64-bit view only (`HKLM\SOFTWARE`).
@@ -262,15 +338,15 @@ impl Bits {
 
 /// A `Software` root: `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node` or `HKU\<SID>\Software`.
 #[derive(Debug, Clone)]
-struct SoftwareRoot {
-    root: String,
-    bits: Bits,
-    user: bool,
+pub(crate) struct SoftwareRoot {
+    pub(crate) root: String,
+    pub(crate) bits: Bits,
+    pub(crate) user: bool,
 }
 
 impl SoftwareRoot {
     /// `<root>\Microsoft\Windows\CurrentVersion\<tail>`.
-    fn key(&self, tail: &[&str]) -> String {
+    pub(crate) fn key(&self, tail: &[&str]) -> String {
         let mut out = self.root.clone();
         for seg in CURRENT_VERSION.iter().chain(tail) {
             out.push(prefix::SEP);
@@ -281,7 +357,7 @@ impl SoftwareRoot {
 
     /// The segments of `key` below `<root>\Microsoft\Windows\CurrentVersion`; `None` when it is not
     /// below.
-    fn below<'k>(&self, key: &'k str) -> Option<Vec<&'k str>> {
+    pub(crate) fn below<'k>(&self, key: &'k str) -> Option<Vec<&'k str>> {
         let mut segs = prefix::segments(key);
         for want in prefix::segments(&self.root).chain(CURRENT_VERSION) {
             if !prefix::eq_ci(segs.next()?, want) {
@@ -293,7 +369,7 @@ impl SoftwareRoot {
 }
 
 /// The `Software` roots: the machine's in both views and each walked user's.
-fn software_roots(ctx: &ScanCtx<'_>) -> Vec<SoftwareRoot> {
+pub(crate) fn software_roots(ctx: &ScanCtx<'_>) -> Vec<SoftwareRoot> {
     let mut out = vec![
         SoftwareRoot {
             root: r"HKLM\SOFTWARE".to_owned(),
@@ -312,6 +388,24 @@ fn software_roots(ctx: &ScanCtx<'_>) -> Vec<SoftwareRoot> {
         user: true,
     }));
     out
+}
+
+/// Whether `name` can be one key name offered: not empty, no blank at either end, no control
+/// character, no separator, at most [`MAX_NAME_LEN`] characters, and not `.` or `..`.
+pub(crate) fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= MAX_NAME_LEN
+        && !name.contains(prefix::SEP)
+        && !name.contains('/')
+        && !name.chars().any(char::is_control)
+        && name != "."
+        && name != ".."
+}
+
+/// Whether `name` is a file extension a key may be named after (`.ext`, plain, no further dot rules).
+fn is_extension(name: &str) -> bool {
+    name.starts_with('.') && name.len() > 1 && plain_name(name)
 }
 
 /// Whether `object` (the segments between the Classes root and `shellex`) is a key whose handlers are
@@ -344,6 +438,8 @@ struct HandlerKey {
     bits: Bits,
     /// Values the key may hold besides its default value as part of the registration.
     allowed: &'static [&'static str],
+    /// The M4 location of a place read since M4; `None` for an M1b place.
+    location: Option<NewLocation>,
 }
 
 /// What a listed value is named after.
@@ -364,11 +460,20 @@ struct ListValue {
     bits: Bits,
 }
 
+/// A `SyncRootManager\<id>` entry a value of which names one of the app's classes (M4).
+#[derive(Debug, Clone)]
+struct SyncRootEntry {
+    key: String,
+    id: String,
+    clsid: String,
+}
+
 /// Everything found, each once.
 #[derive(Default)]
 struct Found {
     handlers: Vec<HandlerKey>,
     values: Vec<ListValue>,
+    sync_roots: Vec<SyncRootEntry>,
     seen: HashSet<String>,
 }
 
@@ -390,6 +495,12 @@ impl Found {
         );
         if self.seen.insert(id) {
             self.values.push(value);
+        }
+    }
+
+    fn add_sync_root(&mut self, entry: SyncRootEntry) {
+        if self.seen.insert(format!("s|{}", prefix::fold(&entry.key))) {
+            self.sync_roots.push(entry);
         }
     }
 
@@ -418,6 +529,18 @@ impl Found {
             }
             if let Some(handler) = classes_handler(ctx, &at.place.root, &at.rest) {
                 self.add_handler(handler);
+            } else if let [ext, leaf] = at.rest.as_slice()
+                && prefix::eq_ci(leaf, "PersistentHandler")
+                && is_extension(ext)
+            {
+                // M4: `.ext\PersistentHandler`, default the class.
+                self.add_handler(HandlerKey {
+                    key: format!(r"{}\{ext}\{leaf}", at.place.root),
+                    name: (*leaf).to_owned(),
+                    bits: Bits::Both,
+                    allowed: &[],
+                    location: Some(NewLocation::ComShellex),
+                });
             }
             return;
         }
@@ -433,6 +556,45 @@ impl Found {
                             name: (*name).to_owned(),
                             bits: root.bits,
                             allowed: &[],
+                            location: None,
+                        });
+                    }
+                }
+                // M4: a property handler of an extension, the machine's only.
+                [a, b, ext]
+                    if !root.user
+                        && prefix::eq_ci(a, "PropertySystem")
+                        && prefix::eq_ci(b, "PropertyHandlers")
+                        && is_extension(ext) =>
+                {
+                    if hit.value_name.is_empty() {
+                        self.add_handler(HandlerKey {
+                            key: root.key(&[*a, *b, *ext]),
+                            name: (*ext).to_owned(),
+                            bits: root.bits,
+                            allowed: &[],
+                            location: Some(NewLocation::ComShellex),
+                        });
+                    }
+                }
+                // M4: a sync root registration, the machine's 64-bit view only (Windows keeps them
+                // there for every user).
+                [a, b, id]
+                    if root.bits == Bits::K64
+                        && !root.user
+                        && prefix::eq_ci(a, "Explorer")
+                        && prefix::eq_ci(b, "SyncRootManager") =>
+                {
+                    let clsid = format!("{{{}}}", bare(&hit.anchor.text));
+                    if hit.anchor.kind == AnchorKind::Clsid
+                        && plain_name(id)
+                        && is_braced_guid(&clsid)
+                        && is_anchor(&ctx.fp.anchors.clsids, &clsid)
+                    {
+                        self.add_sync_root(SyncRootEntry {
+                            key: root.key(&[*a, *b, *id]),
+                            id: (*id).to_owned(),
+                            clsid,
                         });
                     }
                 }
@@ -478,19 +640,36 @@ impl Found {
         classes_roots: &[String],
         software: &[SoftwareRoot],
     ) {
-        let mut lists: Vec<(String, Bits, &'static [&'static str])> = Vec::new();
+        type List = (String, Bits, &'static [&'static str], Option<NewLocation>);
+        let mut lists: Vec<List> = Vec::new();
         for root in classes_roots {
             for object in SHELL_OBJECTS {
                 for list in HANDLER_LISTS {
-                    lists.push((format!(r"{root}\{object}\shellex\{list}"), Bits::Both, &[]));
+                    lists.push((
+                        format!(r"{root}\{object}\shellex\{list}"),
+                        Bits::Both,
+                        &[],
+                        None,
+                    ));
                 }
             }
         }
         for root in software {
-            lists.push((root.key(&OVERLAYS), root.bits, &[]));
-            lists.push((root.key(&BHOS), root.bits, BHO_VALUES));
+            lists.push((root.key(&OVERLAYS), root.bits, &[], None));
+            lists.push((root.key(&BHOS), root.bits, BHO_VALUES, None));
         }
-        for (list, bits, allowed) in lists {
+        // M4: the shell namespaces, after every M1b list.
+        for root in software {
+            for folder in NAMESPACE_FOLDERS {
+                lists.push((
+                    root.key(&["Explorer", folder, "NameSpace"]),
+                    root.bits,
+                    &[],
+                    Some(NewLocation::ComShellex),
+                ));
+            }
+        }
+        for (list, bits, allowed, location) in lists {
             let names = match ctx.reg.subkeys(&list) {
                 Ok(names) => names,
                 Err(e) => {
@@ -505,6 +684,7 @@ impl Found {
                         name,
                         bits,
                         allowed,
+                        location,
                     });
                 }
             }
@@ -520,25 +700,26 @@ fn classes_handler(ctx: &ScanCtx<'_>, root: &str, rest: &[&str]) -> Option<Handl
         return None;
     }
     let below = &rest[at + 1..];
-    let handler = match below {
-        [list, _] if HANDLER_LISTS.iter().any(|l| prefix::eq_ci(l, list)) => true,
+    let location = match below {
+        [list, _] if HANDLER_LISTS.iter().any(|l| prefix::eq_ci(l, list)) => None,
         [single]
             if SINGLE_HANDLERS.iter().any(|s| prefix::eq_ci(s, single))
                 || is_braced_guid(single) =>
         {
-            true
+            None
         }
-        _ => false,
+        [single] if M4_SINGLE_HANDLERS.iter().any(|s| prefix::eq_ci(s, single)) => {
+            Some(NewLocation::ComShellex)
+        }
+        _ => return None,
     };
-    if !handler {
-        return None;
-    }
     let name = (*rest.last()?).to_owned();
     Some(HandlerKey {
         key: format!(r"{root}\{}", rest.join(r"\")),
         name,
         bits: Bits::Both,
         allowed: &[],
+        location,
     })
 }
 
@@ -565,7 +746,7 @@ fn owned_value_name(ctx: &ScanCtx<'_>, name: &str, kind: ValueKind) -> Option<St
 
 /// How the class a registration names stands, over the views the registration serves.
 #[derive(Debug, Clone)]
-enum Standing {
+pub(crate) enum Standing {
     /// Absent or proven dangling in every view served, dangling in at least one.
     Dangling {
         /// The tier of the class's own `ComKeyOwnership`, the weakest over the dangling views.
@@ -619,7 +800,7 @@ fn every_class_place(ctx: &ScanCtx<'_>) -> Vec<(Place, bool)> {
 
 /// Judges the class `clsid` (one of the app's) for a registration serving `bits`. `None`: nothing may
 /// be offered.
-fn standing(
+pub(crate) fn standing(
     ctx: &ScanCtx<'_>,
     classes: &mut ClassCache<'_>,
     clsid: &str,
@@ -727,12 +908,62 @@ fn standing(
     }
 }
 
+/// The hard blockers that keep every registration naming the class `clsid` (one of the app's) where
+/// it is, at the M4 places (M4_PLAN package 11: "a CLSID in `kb/shared-iids.json` or with another
+/// referrer is Blocked"): a shared proxy of the KB; another installed app that claims the class; in
+/// any view, a server of another product's, or a registration COM-CLASS saw referring to the class
+/// (another class's `TreatAs`, a shared interface's proxy, another app's records, an installed MSI
+/// product). Empty when none holds; then [`standing`] decides.
+pub(crate) fn class_blockers(
+    ctx: &ScanCtx<'_>,
+    classes: &mut ClassCache<'_>,
+    clsid: &str,
+) -> Vec<Blocker> {
+    let mut out: Vec<Blocker> = Vec::new();
+    let mut push = |blocker: Blocker| {
+        if !out.contains(&blocker) {
+            out.push(blocker);
+        }
+    };
+    if shared_iids().is_none_or(|kb| kb.is_shared_proxy_clsid(clsid)) {
+        push(Blocker::SharedIid);
+    }
+    if let Some(blocker) = ctx.other_apps.anchor_blocker(AnchorKind::Clsid, clsid) {
+        push(blocker);
+    }
+    for (place, _) in every_class_place(ctx) {
+        let view = classes.get(ctx, &place, clsid);
+        if let ClassState::Foreign(file) = &view.state {
+            push(Blocker::ReferencedByOtherApp {
+                app: foreign_file_owner(ctx, file),
+            });
+        }
+        let Some(candidate) = view.candidate.clone() else {
+            continue;
+        };
+        let msi = ctx.msi_blockers(&candidate.target);
+        for blocker in candidate.blockers.iter().chain(&msi) {
+            if matches!(
+                blocker,
+                Blocker::ReferencedByOtherApp { .. }
+                    | Blocker::InsideOtherApp { .. }
+                    | Blocker::ContainsOtherApp { .. }
+                    | Blocker::OwnedByInstalledMsi { .. }
+                    | Blocker::SharedIid
+            ) {
+                push(blocker.clone());
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Candidates
 // ---------------------------------------------------------------------------------------------------------
 
 /// The trimmed string of `data`, `None` when it is no complete string or is empty.
-fn string_of(data: &RegData) -> Option<String> {
+pub(crate) fn string_of(data: &RegData) -> Option<String> {
     if !data.is_complete() {
         return None;
     }
@@ -789,8 +1020,15 @@ fn handler_candidate(
     if ctx.in_baseline(&Target::RegKey { path: key.clone() }) || ctx.in_baseline(&target) {
         return None;
     }
+    let emit = Emit::shellex(handler.location);
+    if handler.location.is_some() {
+        let blockers = class_blockers(ctx, classes, &clsid);
+        if !blockers.is_empty() {
+            return Some(blocked(ctx, &emit, target, &clsid, blockers));
+        }
+    }
     let standing = standing(ctx, classes, &clsid, handler.bits)?;
-    Some(build(ctx, target, &clsid, &standing))
+    Some(build(ctx, &emit, target, &clsid, &standing))
 }
 
 /// The candidate for a value of a list, or nothing.
@@ -809,22 +1047,224 @@ fn value_candidate(
         return None;
     }
     let standing = standing(ctx, classes, &value.clsid, value.bits)?;
-    Some(build(ctx, target, &value.clsid, &standing))
+    Some(build(
+        ctx,
+        &Emit::shellex(None),
+        target,
+        &value.clsid,
+        &standing,
+    ))
 }
 
-/// Builds the candidate on `target` (a handler key, or a value) for the app's class `clsid`.
-fn build(ctx: &ScanCtx<'_>, target: Target, clsid: &str, standing: &Standing) -> Candidate {
+/// Whether `path` is a plain full path whose state the file system can be asked about: `X:\...`, no
+/// `.` or `..` segment, no `%`, `~`, `/` or control character, not overlong.
+fn plain_full_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3
+        && b.len() <= MAX_PATH_LEN
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2] == b'\\'
+        && !path.contains(['%', '~', '/'])
+        && !path.chars().any(char::is_control)
+        && !path.ends_with(prefix::SEP)
+        && path[3..]
+            .split(prefix::SEP)
+            .all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// The candidate for a `SyncRootManager` entry (M4), or nothing.
+fn sync_root_candidate(
+    ctx: &ScanCtx<'_>,
+    classes: &mut ClassCache<'_>,
+    entry: &SyncRootEntry,
+) -> Option<Candidate> {
+    let key = &entry.key;
+    let unread = |at: &str, e: SourceError| warn_unread(ctx, ID, at, &e);
+    let values: Vec<RegValue> = ctx.reg.values(key).map_err(|e| unread(key, e)).ok()?;
+    let subkeys = ctx.reg.subkeys(key).map_err(|e| unread(key, e)).ok()?;
+    // Every value read in full, and every class it names the app's: a registration that names
+    // another class is that class's provider's as well.
+    for value in &values {
+        if !value.data.is_complete() {
+            return None;
+        }
+        if let Some(text) = string_of(&value.data)
+            && is_braced_guid(&text)
+            && !is_anchor(&ctx.fp.anchors.clsids, &text)
+        {
+            return None;
+        }
+    }
+    // The shape Windows writes: at most the per-user list of sync roots below it.
+    if subkeys.iter().any(|s| !prefix::eq_ci(s, USER_SYNC_ROOTS)) {
+        return None;
+    }
+    // A sync root still there (or not known gone) keeps the registration report-only.
+    let mut live = false;
+    if let Some(sub) = subkeys.first() {
+        let roots_key = format!(r"{key}\{sub}");
+        let roots = ctx
+            .reg
+            .values(&roots_key)
+            .map_err(|e| unread(&roots_key, e))
+            .ok()?;
+        let below = ctx
+            .reg
+            .subkeys(&roots_key)
+            .map_err(|e| unread(&roots_key, e))
+            .ok()?;
+        if !below.is_empty() {
+            return None;
+        }
+        for root in &roots {
+            live |= match string_of(&root.data) {
+                Some(path) if plain_full_path(&path) => {
+                    ctx.fs.exists(&path) != ExistsState::Absent
+                        || ctx
+                            .guard
+                            .sync_roots
+                            .iter()
+                            .any(|s| prefix::is_same_or_inside(&path, s))
+                }
+                _ => true,
+            };
+        }
+    }
+    let target = Target::RegKey { path: key.clone() };
+    if ctx.in_baseline(&target) {
+        return None;
+    }
+    let mut emit = Emit::shellex(Some(NewLocation::ComShellex));
+    emit.report_only = live;
+    // `<provider>!<SID>!<account>`: an entry of a user the walk did not cover is that user's.
+    if let Some(user) = entry.id.split('!').nth(1)
+        && user
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("S-1-"))
+        && !walked_user_sids(ctx)
+            .iter()
+            .any(|sid| prefix::eq_ci(sid, user))
+    {
+        emit.blockers.push(Blocker::OtherProfile {
+            user: user.to_owned(),
+        });
+    }
+    let blockers = class_blockers(ctx, classes, &entry.clsid);
+    if !blockers.is_empty() {
+        return Some(blocked(ctx, &emit, target, &entry.clsid, blockers));
+    }
+    let standing = standing(ctx, classes, &entry.clsid, Bits::K64)?;
+    Some(build(ctx, &emit, target, &entry.clsid, &standing))
+}
+
+/// Who emits a candidate built on a class, and how.
+#[derive(Debug, Clone)]
+pub(crate) struct Emit {
+    /// The scanner's catalog id.
+    pub(crate) scanner: &'static str,
+    /// The category.
+    pub(crate) category: Category,
+    /// The M4 location of an older scanner's new place; `None` for an M1b place or an M4 scanner.
+    pub(crate) location: Option<NewLocation>,
+    /// `ReportOnly` instead of the deletion.
+    pub(crate) report_only: bool,
+    /// Blockers of the place itself, added to every candidate.
+    pub(crate) blockers: Vec<Blocker>,
+}
+
+impl Emit {
+    /// COM-SHELLEX at an M1b place (`None`) or at an M4 one.
+    fn shellex(location: Option<NewLocation>) -> Self {
+        Self {
+            scanner: ID,
+            category: Category::ShellCom,
+            location,
+            report_only: false,
+            blockers: Vec::new(),
+        }
+    }
+
+    /// The action on `target`: `ReportOnly`, else the deletion of the key or the value.
+    fn action(&self, target: &Target) -> Action {
+        if self.report_only {
+            Action::ReportOnly
+        } else if matches!(target, Target::RegKey { .. }) {
+            Action::DeleteKey
+        } else {
+            Action::DeleteValue
+        }
+    }
+}
+
+/// A Blocked candidate on `target` for the class `clsid`: the reference to the class (Tier B) and the
+/// class's `blockers`.
+pub(crate) fn blocked(
+    ctx: &ScanCtx<'_>,
+    emit: &Emit,
+    target: Target,
+    clsid: &str,
+    blockers: Vec<Blocker>,
+) -> Candidate {
+    let action = emit.action(&target);
+    let mut b = ctx.candidate(emit.scanner, target, action, emit.category);
+    b.chained_ref(Tier::B, clsid);
+    for blocker in blockers.into_iter().chain(emit.blockers.iter().cloned()) {
+        b.blocker(blocker);
+    }
+    if let Some(location) = emit.location {
+        b.new_location(location);
+    }
+    b.common_blockers();
+    b.build()
+}
+
+/// Builds the candidate on `target` (a key, or a value) for the app's class `clsid`.
+pub(crate) fn build(
+    ctx: &ScanCtx<'_>,
+    emit: &Emit,
+    target: Target,
+    clsid: &str,
+    standing: &Standing,
+) -> Candidate {
     let is_key = matches!(target, Target::RegKey { .. });
-    let action = if is_key {
-        Action::DeleteKey
-    } else {
-        Action::DeleteValue
-    };
+    let action = emit.action(&target);
     let key = match &target {
         Target::RegKey { path } | Target::RegValue { path, .. } => path.clone(),
         _ => String::new(),
     };
-    let mut b = ctx.candidate(ID, target, action, Category::ShellCom);
+    let mut b = ctx.candidate(emit.scanner, target, action, emit.category);
+    class_evidence(ctx, &mut b, clsid, standing);
+    if let Some(blocker) = ctx.other_apps.anchor_blocker(AnchorKind::Clsid, clsid) {
+        b.blocker(blocker);
+    }
+    if is_key && ctx.predates_install(&key) {
+        b.blocker(Blocker::ExistedBeforeInstall);
+    }
+    for blocker in &emit.blockers {
+        b.blocker(blocker.clone());
+    }
+    if let Some(location) = emit.location {
+        b.new_location(location);
+    }
+    b.common_blockers();
+    b.build()
+}
+
+/// The evidence a registration (the builder's key or value target) naming the app's class `clsid`
+/// gets from the class's standing, with its caps: `ComKeyOwnership` on a key, `ChainedRef` to the
+/// class, the class's `DanglingRef` or the harvest's record of a value.
+pub(crate) fn class_evidence(
+    ctx: &ScanCtx<'_>,
+    b: &mut CandidateBuilder<'_>,
+    clsid: &str,
+    standing: &Standing,
+) {
+    let (is_key, key) = match b.target() {
+        Target::RegKey { path } => (true, path.clone()),
+        Target::RegValue { path, .. } => (false, path.clone()),
+        _ => (false, String::new()),
+    };
     let (tier, trust, chain) = match standing {
         Standing::Dangling {
             tier,
@@ -873,14 +1313,6 @@ fn build(ctx: &ScanCtx<'_>, target: Target, clsid: &str, standing: &Standing) ->
     if !ctx.ext.ref_walk_complete() {
         b.cap_at_tier_b(WALK_INCOMPLETE);
     }
-    if let Some(blocker) = ctx.other_apps.anchor_blocker(AnchorKind::Clsid, clsid) {
-        b.blocker(blocker);
-    }
-    if is_key && ctx.predates_install(&key) {
-        b.blocker(Blocker::ExistedBeforeInstall);
-    }
-    b.common_blockers();
-    b.build()
 }
 
 #[cfg(test)]
@@ -904,7 +1336,8 @@ mod tests {
                 "{container}"
             );
             assert!(
-                purge_guard::containers::M1B_VALUE_CONTAINERS.contains(container),
+                purge_guard::containers::M1B_VALUE_CONTAINERS.contains(container)
+                    || purge_guard::containers::M4_VALUE_CONTAINERS.contains(container),
                 "{container}"
             );
         }
@@ -914,6 +1347,7 @@ mod tests {
     fn fixed_lists_fit_the_budget() {
         // One subkeys() call per fixed list: at most 60 per registry view.
         assert!(SHELL_OBJECTS.len() * HANDLER_LISTS.len() <= 60);
+        assert!(2 + NAMESPACE_FOLDERS.len() <= 60);
     }
 
     #[test]
@@ -933,5 +1367,31 @@ mod tests {
             root.key(&["Explorer", "ShellExecuteHooks"]),
             r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellExecuteHooks"
         );
+    }
+
+    #[test]
+    fn plain_paths_and_names() {
+        assert!(plain_full_path(r"C:\Users\tester\Cloud"));
+        for bad in [
+            r"C:\Users\..\x",
+            r"C:\Users\.\x",
+            r"%USERPROFILE%\Cloud",
+            r"C:\PROGRA~1\x",
+            r"\\server\share",
+            r"\\?\C:\x",
+            r"C:/x",
+            "C:\\x\u{1}",
+            "C:",
+            r"C:\a\\b",
+        ] {
+            assert!(!plain_full_path(bad), "{bad}");
+        }
+        assert!(plain_name("App.Handler"));
+        for bad in ["", " x", "a\\b", "..", "x\u{7}", &"x".repeat(300)] {
+            assert!(!plain_name(bad), "{bad:?}");
+        }
+        assert!(is_extension(".appdoc"));
+        assert!(!is_extension("."));
+        assert!(!is_extension("appdoc"));
     }
 }

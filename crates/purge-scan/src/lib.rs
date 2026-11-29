@@ -9,6 +9,7 @@
 pub mod catalog;
 pub mod cls_assoc;
 pub mod cls_aumid;
+pub mod cls_autoplay;
 pub mod cls_fileexts;
 pub mod cls_progid;
 pub mod cls_protocol;
@@ -17,6 +18,7 @@ pub mod cls_toasts;
 pub mod cls_verbs;
 pub mod com_class;
 pub mod com_interface;
+pub mod com_media;
 pub mod com_shellex;
 pub mod framework;
 pub mod fs_appdata;
