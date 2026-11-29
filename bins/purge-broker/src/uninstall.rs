@@ -1021,16 +1021,17 @@ fn within_observation_cap(start: FileTime, end: FileTime) -> bool {
 // leftovers.stored
 // ---------------------------------------------------------------------------------------------------
 
-/// `leftovers.stored`: which of the asked programs have a fingerprint under `<data root>\fp`.
+/// `leftovers.stored`: which of the asked programs have a fingerprint under `<data root>\fp`
+/// made for the client's own account (`refresh::record_for`: another account's cannot be scanned).
 fn stored<H: FlowHandler>(
     flow: &Flow,
-    _ctx: &Ctx<'_, H>,
+    ctx: &Ctx<'_, H>,
     params: &ProgramsParams,
 ) -> Result<Value, ErrorObject> {
     let machine = flow.machine();
     let mut stored = Vec::new();
     for program in params.program_ids.as_slice() {
-        if machine.read_fingerprint(program)?.is_some() {
+        if crate::refresh::record_for(machine, program, ctx.user_sid())?.is_some() {
             stored.push(program.clone());
         }
     }

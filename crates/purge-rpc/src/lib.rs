@@ -988,6 +988,7 @@ mod api_tests {
                     }],
                     removed: 2,
                     cancelled: false,
+                    warnings: Vec::new(),
                 }),
             );
             put(

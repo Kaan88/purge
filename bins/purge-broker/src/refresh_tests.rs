@@ -732,9 +732,18 @@ fn a_removed_program_is_pruned_after_ninety_days_and_kept_before() {
     assert_eq!(pruned.removed, 1, "{pruned:?}");
     assert!(!store.names().contains(&name));
     assert_consistent(&store);
-    // A program that comes back is present again.
-    let back = refresh_all(&before);
-    assert_eq!(back.recorded, 1);
+    // A program that comes back is present again (a day later: the others were recorded again at
+    // 89 days, their records being older than the age limit then).
+    let back = refresh_with(
+        &before,
+        &RefreshParams::default(),
+        Limits::STORE,
+        at(92),
+        &|| false,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!((back.recorded, back.unchanged), (1, 2), "{back:?}");
     assert!(
         store
             .index()
@@ -769,6 +778,347 @@ fn a_record_prepare_wrote_joins_the_index() {
 }
 
 // ---------------------------------------------------------------------------------------------------
+// Whose record, and what the gate sees (the M4-PREHARVEST review)
+// ---------------------------------------------------------------------------------------------------
+
+/// [`machine_fixture`] as the account `sid` sees it: the harvest's interactive user is `sid`.
+fn fixture_as(sid: &str) -> Fixture {
+    let mut fx = machine_fixture();
+    fx.system_mut().user_sid = Some(sid.to_owned());
+    fx
+}
+
+/// A run for the account `sid` at `when`, with the default limits and no cancel.
+fn refresh_as(machine: &dyn Machine, sid: &str, when: FileTime) -> RefreshResult {
+    let settings = Settings::default();
+    let records = machine.records().expect("a store");
+    run_refresh(
+        machine,
+        &*records,
+        &RefreshParams::default(),
+        Run {
+            user_sid: sid,
+            settings: &settings,
+            limits: Limits::STORE,
+            now: when,
+            cancelled: &|| false,
+            progress: &mut |_, _, _| true,
+        },
+    )
+    .expect("refresh")
+}
+
+/// `n` days in `FILETIME` ticks.
+const DAY: u64 = 24 * 60 * 60 * 10_000_000;
+
+#[test]
+fn another_accounts_refresh_records_the_program_again_for_itself() {
+    let store = Arc::new(MemStore::default());
+    refresh_all(&TestMachine::new(machine_fixture(), &store));
+    let theirs = TestMachine::new(fixture_as(OTHER_SID), &store);
+    // The machine-scope programs were recorded for ME: for OTHER they are not current.
+    let result = refresh_as(&*theirs, OTHER_SID, now());
+    assert_eq!(result.unchanged, 0, "{result:?}");
+    for program in [broker_id(), medium_id()] {
+        let fp = theirs.read_fingerprint(&program).unwrap().unwrap();
+        assert!(fp.user_sid.eq_ignore_ascii_case(OTHER_SID), "{program}");
+    }
+    let again = refresh_as(&*theirs, OTHER_SID, now());
+    assert_eq!(again.recorded, 0, "current for OTHER now: {again:?}");
+
+    // A harvest that reads the machine as another account than the caller's writes nothing.
+    let store = Arc::new(MemStore::default());
+    let skewed = TestMachine::new(machine_fixture(), &store);
+    let result = refresh_as(&*skewed, OTHER_SID, now());
+    assert_eq!(result.recorded, 0, "{result:?}");
+    assert!(
+        result
+            .failed
+            .iter()
+            .all(|f| f.reason.contains("another account")),
+        "{result:?}"
+    );
+    assert!(store.names().is_empty());
+}
+
+#[test]
+fn another_users_program_is_never_judged_absent_by_this_account() {
+    let store = Arc::new(MemStore::default());
+    refresh_all(&TestMachine::new(machine_fixture(), &store));
+    let name = record_name(&user_id());
+    // OTHER's run while ME's hive is loaded: ME's per-user program is present.
+    refresh_as(
+        &*TestMachine::new(fixture_as(OTHER_SID), &store),
+        OTHER_SID,
+        now(),
+    );
+    assert_eq!(store.index().files[&name].absent_since, None);
+    // ME's hive is not loaded (ME logged off): OTHER's runs never start its absence, so it is not
+    // pruned however long ME stays away.
+    let mut fx = fixture_as(OTHER_SID);
+    fx.remove_key(&user_id().key_path());
+    let unloaded = TestMachine::new(fx, &store);
+    refresh_as(&*unloaded, OTHER_SID, now());
+    let later = refresh_as(&*unloaded, OTHER_SID, FileTime(now().0 + 91 * DAY));
+    assert_eq!(later.removed, 0, "{later:?}");
+    assert!(store.names().contains(&name));
+    assert_eq!(store.index().files[&name].absent_since, None);
+    // ME's own run with the program gone starts it.
+    let mut fx = machine_fixture();
+    fx.remove_key(&user_id().key_path());
+    refresh_all(&TestMachine::new(fx, &store));
+    assert!(store.index().files[&name].absent_since.is_some());
+}
+
+#[test]
+fn a_record_older_than_thirty_days_is_made_again() {
+    let store = Arc::new(MemStore::default());
+    let machine = TestMachine::new(machine_fixture(), &store);
+    let t0 = now();
+    refresh_as(&*machine, ME, t0);
+    let young = refresh_as(&*machine, ME, FileTime(t0.0 + 29 * DAY));
+    assert_eq!((young.recorded, young.unchanged), (0, 3), "{young:?}");
+    let old = refresh_as(&*machine, ME, FileTime(t0.0 + 31 * DAY));
+    assert_eq!((old.recorded, old.unchanged), (3, 0), "{old:?}");
+    // A record from the future (the clock was set back) is not current either.
+    let back = refresh_as(&*machine, ME, t0);
+    assert_eq!(back.recorded, 3, "{back:?}");
+}
+
+#[test]
+fn a_change_inside_the_install_folder_or_of_the_keys_time_is_recorded_again() {
+    let store = Arc::new(MemStore::default());
+    refresh_all(&TestMachine::new(machine_fixture(), &store));
+    // A self-updater moved files inside the same folder: only the folder's time changed.
+    let mut fx = machine_fixture();
+    fx.set_times(
+        BROKER_DIR,
+        purge_source::types::FileTimes {
+            modified: Some(FileTime(134_100_000_000_000_000)),
+            ..Default::default()
+        },
+    );
+    let writes = store.writes.load(Ordering::SeqCst);
+    let result = refresh_all(&TestMachine::new(fx, &store));
+    assert_eq!((result.recorded, result.unchanged), (1, 2), "{result:?}");
+    assert_eq!(store.writes.load(Ordering::SeqCst), writes + 1);
+    // The Uninstall key was written again with the same values: only its time changed.
+    let store = Arc::new(MemStore::default());
+    refresh_all(&TestMachine::new(machine_fixture(), &store));
+    let mut fx = machine_fixture();
+    fx.set_key_lwt(&medium_id().key_path(), FileTime(134_100_000_000_000_000));
+    let result = refresh_all(&TestMachine::new(fx, &store));
+    assert_eq!((result.recorded, result.unchanged), (1, 2), "{result:?}");
+}
+
+#[test]
+fn a_windows_folder_is_not_part_of_the_gate() {
+    // A Windows Installer program: its uninstaller is `MsiExec.exe` in System32.
+    let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{11111111-2222-3333-4444-555555555555}";
+    let mut fx = machine_fixture();
+    fx.set_value(key, "DisplayName", RegData::from_sz("Msi App"));
+    fx.set_value(
+        key,
+        "UninstallString",
+        RegData::from_sz("MsiExec.exe /X{11111111-2222-3333-4444-555555555555}"),
+    );
+    fx.add_dir(r"C:\Windows\System32");
+    let env: BTreeMap<String, String> = [
+        ("SYSTEMROOT".to_owned(), r"C:\Windows".to_owned()),
+        ("WINDIR".to_owned(), r"C:\Windows".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let gate_of = |fx: &Fixture| {
+        let inventory = pipeline::inventory(pipeline::Sources::of(fx));
+        let entry = inventory
+            .doc
+            .entries
+            .iter()
+            .find(|e| e.display_name == "Msi App")
+            .expect("listed")
+            .clone();
+        let commands = pipeline::uninstall_commands(&entry, &env);
+        let exe = commands.command.expect("a command").exe;
+        assert!(
+            exe.to_ascii_lowercase()
+                .starts_with(r"c:\windows\system32\"),
+            "{exe}"
+        );
+        gate(pipeline::Sources::of(fx), &entry, &env, ME)
+    };
+    let before = gate_of(&fx);
+    // Windows updated: System32's time changed, and a file named like Inno's log appeared there.
+    fx.set_times(
+        r"C:\Windows\System32",
+        purge_source::types::FileTimes {
+            modified: Some(FileTime(134_100_000_000_000_000)),
+            ..Default::default()
+        },
+    );
+    fx.add_file(r"C:\Windows\System32\unins000.dat", 10);
+    assert_eq!(gate_of(&fx), before);
+}
+
+/// A [`TestMachine`] whose Uninstall key of one program vanishes once [`Vanishing::gone`] is set:
+/// the program is uninstalled while the refresh runs.
+struct Vanishing {
+    inner: Arc<TestMachine>,
+    key: String,
+    gone: std::sync::atomic::AtomicBool,
+    /// What a read of the hidden key answers.
+    error: purge_source::types::SourceError,
+}
+
+impl Vanishing {
+    fn hidden(&self, key: &str) -> bool {
+        self.gone.load(Ordering::SeqCst) && key.eq_ignore_ascii_case(&self.key)
+    }
+}
+
+impl purge_source::registry::RegistrySource for Vanishing {
+    fn key_info(
+        &self,
+        key: &str,
+    ) -> purge_source::types::SourceResult<purge_source::types::KeyInfo> {
+        if self.hidden(key) {
+            return Err(self.error.clone());
+        }
+        self.inner.fixture.key_info(key)
+    }
+    fn subkeys(&self, key: &str) -> purge_source::types::SourceResult<Vec<String>> {
+        if self.hidden(key) {
+            return Err(self.error.clone());
+        }
+        self.inner.fixture.subkeys(key)
+    }
+    fn values(
+        &self,
+        key: &str,
+    ) -> purge_source::types::SourceResult<Vec<purge_source::types::RegValue>> {
+        if self.hidden(key) {
+            return Err(self.error.clone());
+        }
+        self.inner.fixture.values(key)
+    }
+    fn value(&self, key: &str, name: &str) -> purge_source::types::SourceResult<RegData> {
+        if self.hidden(key) {
+            return Err(self.error.clone());
+        }
+        self.inner.fixture.value(key, name)
+    }
+    fn loaded_user_sids(&self) -> purge_source::types::SourceResult<Vec<String>> {
+        self.inner.fixture.loaded_user_sids()
+    }
+    fn current_control_set(&self) -> purge_source::types::SourceResult<u32> {
+        self.inner.fixture.current_control_set()
+    }
+}
+
+impl Machine for Vanishing {
+    fn sources(&self) -> pipeline::Sources<'_> {
+        pipeline::Sources {
+            reg: self,
+            fs: &self.inner.fixture,
+            sys: &self.inner.fixture,
+        }
+    }
+    fn run_uninstall(
+        &self,
+        request: RunRequest<'_>,
+    ) -> Result<pipeline::Uninstalled, PipelineError> {
+        self.inner.run_uninstall(request)
+    }
+    fn read_fingerprint(&self, program: &ProgramId) -> Result<Option<Fingerprint>, ErrorObject> {
+        self.inner.read_fingerprint(program)
+    }
+    fn write_fingerprint(
+        &self,
+        program: &ProgramId,
+        fingerprint: &Fingerprint,
+    ) -> Result<(), ErrorObject> {
+        self.inner.write_fingerprint(program, fingerprint)
+    }
+    fn records(&self) -> Option<Box<dyn RecordStore + '_>> {
+        self.inner.records()
+    }
+}
+
+#[test]
+fn a_program_uninstalled_while_it_is_recorded_keeps_the_record_it_had() {
+    let store = Arc::new(MemStore::default());
+    let machine = Vanishing {
+        inner: TestMachine::new(machine_fixture(), &store),
+        key: broker_id().key_path(),
+        gone: std::sync::atomic::AtomicBool::new(false),
+        error: purge_source::types::SourceError::NotFound,
+    };
+    // Its harvest starts, then its uninstaller removes it.
+    let settings = Settings::default();
+    let records = machine.records().unwrap();
+    let mut progress = |program: &ProgramRef, _: u64, _: u64| {
+        if program.program_id == broker_id() {
+            machine.gone.store(true, Ordering::SeqCst);
+        }
+        true
+    };
+    let result = run_refresh(
+        &machine,
+        &*records,
+        &RefreshParams::default(),
+        Run {
+            user_sid: ME,
+            settings: &settings,
+            limits: Limits::STORE,
+            now: now(),
+            cancelled: &|| false,
+            progress: &mut progress,
+        },
+    )
+    .unwrap();
+    assert_eq!(result.recorded, 2, "{result:?}");
+    assert_eq!(result.failed.len(), 1, "{result:?}");
+    assert_eq!(result.failed[0].program.program_id, broker_id());
+    assert!(
+        result.failed[0].reason.contains("changed while"),
+        "{result:?}"
+    );
+    assert!(
+        !store.names().contains(&record_name(&broker_id())),
+        "no thin record"
+    );
+    assert_consistent(&store);
+}
+
+#[test]
+fn the_runs_own_warnings_reach_the_client() {
+    let store = Arc::new(MemStore::default());
+    // The 32-bit Uninstall key cannot be read: the inventory, and so the run, warns.
+    let machine = Vanishing {
+        inner: TestMachine::new(machine_fixture(), &store),
+        key: r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall".into(),
+        gone: std::sync::atomic::AtomicBool::new(true),
+        error: purge_source::types::SourceError::AccessDenied,
+    };
+    let sources = machine.sources();
+    let inventory = pipeline::inventory(sources);
+    let alone = pipeline::harvest_many(
+        sources,
+        &inventory,
+        &[],
+        purge_identity::kbdata::Kb::shipped(),
+        &Settings::default(),
+        &mut |_| std::ops::ControlFlow::Continue(()),
+    );
+    assert!(!alone.warnings.is_empty(), "the run warns");
+    let result = refresh_as(&machine, ME, now());
+    assert_eq!(result.recorded, 3, "{result:?}");
+    let messages: Vec<&str> = result.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(messages, alone.warnings, "{result:?}");
+    assert!(result.warnings.iter().all(|w| w.code == REFRESH_WARNING));
+}
+
+// ---------------------------------------------------------------------------------------------------
 // Through the broker
 // ---------------------------------------------------------------------------------------------------
 
@@ -779,11 +1129,19 @@ struct Broker {
 
 impl Broker {
     fn start(machine: Arc<TestMachine>) -> Broker {
+        Broker::start_as(machine, ME)
+    }
+
+    /// A broker whose checked client is the account `sid`.
+    fn start_as(machine: Arc<TestMachine>, sid: &str) -> Broker {
         let net = crate::testkit::MemNet::default();
         let wiring = Wiring {
             link: net.link(),
             handler: Flow::new(machine),
-            expected: expected(),
+            expected: purge_win::pipe::ExpectedPeer {
+                user_sid: sid.to_owned(),
+                ..expected()
+            },
             parent: Arc::new(FakeParent::default()),
             consent: Arc::new(Arc::new(ScriptedConsent::default())),
             host: Arc::new(FakeHost),
@@ -1046,6 +1404,78 @@ fn a_stale_record_whose_root_now_belongs_to_another_program_gives_blocked_rows()
         "blocked because another program owns them: {found:#?}"
     );
     assert_eq!(result["counts"]["likely"], 0, "{reply}");
+}
+
+/// A record holds the recording account's hive and profile leftovers (M4-PREHARVEST review,
+/// finding 1): another account is never given it, neither to scan nor as stored, while the account
+/// it was made for still is.
+#[test]
+fn a_record_made_for_another_account_is_gone_to_this_one() {
+    let store = Arc::new(MemStore::default());
+    // ME records the broker app, which is then removed outside Purge.
+    refresh_all(&TestMachine::new(machine_fixture(), &store));
+    let mut fx = fixture_as(OTHER_SID);
+    fx.remove_key(&broker_id().key_path());
+    let removed = TestMachine::new(fx, &store);
+    let broker = Broker::start_as(removed.clone(), OTHER_SID);
+    let c = broker.client();
+    let stored = ask(
+        &c,
+        2,
+        "leftovers.stored",
+        json!({ "program_ids": [broker_id(), medium_id()] }),
+    );
+    assert_eq!(stored["result"]["stored"], json!([]), "{stored}");
+    let reply = ask(
+        &c,
+        3,
+        "leftovers.scan",
+        json!({ "program_id": broker_id() }),
+    );
+    assert_eq!(reply["error"]["data"]["kind"], "gone", "{reply}");
+    assert_eq!(reply["error"]["data"]["id"], "program", "{reply}");
+
+    // ME still is given it.
+    let mine = Broker::start_as(removed, ME);
+    let c = mine.client();
+    let stored = ask(
+        &c,
+        2,
+        "leftovers.stored",
+        json!({ "program_ids": [broker_id()] }),
+    );
+    assert_eq!(
+        stored["result"]["stored"].as_array().unwrap().len(),
+        1,
+        "{stored}"
+    );
+    let reply = ask(
+        &c,
+        3,
+        "leftovers.scan",
+        json!({ "program_id": broker_id() }),
+    );
+    assert_eq!(reply["result"]["mode"], "external", "{reply}");
+
+    // A record with no account at all is given to nobody.
+    let mut fp = removed_record(&store);
+    fp.user_sid.clear();
+    store.put(&broker_id(), fp.clone());
+    assert!(!is_record_of(&fp, ME));
+    let reply = ask(
+        &c,
+        4,
+        "leftovers.scan",
+        json!({ "program_id": broker_id() }),
+    );
+    assert_eq!(reply["error"]["data"]["kind"], "gone", "{reply}");
+}
+
+/// The broker app's record in `store`.
+fn removed_record(store: &MemStore) -> Fingerprint {
+    store.files.lock().unwrap()[&record_name(&broker_id())]
+        .0
+        .clone()
 }
 
 // ---------------------------------------------------------------------------------------------------

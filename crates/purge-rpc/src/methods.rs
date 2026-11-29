@@ -1599,6 +1599,10 @@ pub struct RefreshResult {
     pub removed: u32,
     /// Whether a `$/cancel` stopped the run; every file written before it is whole.
     pub cancelled: bool,
+    /// What the run as a whole met (the shared reference walk passing its memory cap, so that each
+    /// program was walked on its own; the inventory; the baseline). Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
 }
 
 /// `fingerprints.state`: how many of the broker's programs have a record.

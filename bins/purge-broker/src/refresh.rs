@@ -27,10 +27,13 @@
 //! # The index
 //!
 //! `fp\index.json` beside the fingerprints holds per stored file its program, a gate hash
-//! ([`gate`]: the Uninstall key's values and time, the `unins*.dat` beside its uninstaller, its
-//! Windows Installer package, the fingerprint schema and this broker's version), the record's size,
-//! and since when its program has been missing from the inventory. A program whose gate is unchanged
-//! and whose record is still there (and passes the store's check) is not harvested again. The index is
+//! ([`gate`]: the caller's account, the Uninstall key's values and time, the modified time of the
+//! install and uninstaller folders and the `unins*.dat` in them, its Windows Installer package, the
+//! fingerprint schema and this broker's version), the record's size, when it was recorded, and since
+//! when its program has been missing from the inventory. A program whose gate is unchanged, whose
+//! record is younger than [`RECORD_MAX_AGE_DAYS`] and is still there (and passes the store's check)
+//! is not harvested again. A program whose gate changes while it is harvested (uninstalled during the
+//! run) keeps its old record and is recorded on the next run. The index is
 //! advisory: a damaged or missing one makes every program look changed, never unchanged, and it is
 //! rewritten whole (temporary name, rename) at the end of every run, a cancelled one included.
 //!
@@ -40,8 +43,18 @@
 //! [`Limits::max_records`] files or [`Limits::max_store_bytes`], a program without a record yet is
 //! not recorded (failed: the store is full), while replacing an existing record stays allowed. A
 //! record whose program has been missing from the inventory for [`PRUNE_AFTER_DAYS`] days is
-//! removed; until then it is the proof an external scan needs. Records the refresh did not write
+//! removed; until then it is the proof an external scan needs. Presence is judged against the whole
+//! inventory (every loaded hive), and a record of a program in another user's hive never starts its
+//! absence in the caller's run: that user's own run judges it. Records the refresh did not write
 //! (`prepare`'s) join the index on first sight, with their size read through the checked handle.
+//!
+//! # Whose record
+//!
+//! A record is per program, but what it holds is per user: the recording account's SID, hive and
+//! profile leftovers, which the scan treats as the account the program is cleaned for. A client is
+//! only ever given a record made for its own account ([`record_for`]): another account's is `gone`
+//! to it. The caller's account is part of the gate, so a refresh by another account records the
+//! program again, for itself.
 //!
 //! # The store
 //!
@@ -61,7 +74,7 @@ use purge_model::{FileTime, Fingerprint, FingerprintSchema, InventoryEntry, Prog
 use purge_rpc::error::{ErrorData, ErrorObject, NOT_AVAILABLE_YET};
 use purge_rpc::methods::{
     FingerprintState, ProgramRef, Progress, RefreshFailure, RefreshParams, RefreshResult,
-    ServerNotification,
+    ServerNotification, Warning,
 };
 use serde_json::{Value, json};
 
@@ -70,6 +83,10 @@ use crate::uninstall::{Flow, FlowHandler, Machine};
 
 /// A record whose program has been missing from the inventory this long is removed.
 pub const PRUNE_AFTER_DAYS: u64 = 90;
+
+/// A record this old is made again whatever its gate says: what the gate does not see (files moved
+/// inside the same folder, a service or App Paths entry added later) reaches the record this late.
+pub const RECORD_MAX_AGE_DAYS: u64 = 30;
 
 /// The longest index the broker reads.
 const MAX_INDEX_BYTES: u64 = 4 << 20;
@@ -83,8 +100,11 @@ pub const INDEX_NAME: &str = "index.json";
 /// The schema of the index.
 const INDEX_SCHEMA: &str = "purge.fpindex/0";
 
+/// The code of a warning of the run as a whole (`RefreshResult::warnings`).
+pub const REFRESH_WARNING: &str = "refresh_run";
+
 /// The version of [`gate`]: a change of what it covers makes every record look changed once.
-const GATE_VERSION: &str = "gate/1";
+const GATE_VERSION: &str = "gate/2";
 
 /// A temporary index file this much older than now belongs to no run in progress.
 const INDEX_TEMP_STALE: Duration = Duration::from_secs(10 * 60);
@@ -339,15 +359,18 @@ impl Index {
 // The gate
 // ---------------------------------------------------------------------------------------------------
 
-/// The gate hash of `entry` (M4 plan, package 6): SHA-256 over the gate version, the fingerprint
-/// schema, this broker's version, the Uninstall key's last write time and every value (name, type,
-/// data), the name, size and time of each `unins*.dat` in the uninstaller's folder and the install
-/// location, and the Windows Installer package's path, size and time. What cannot be read hashes as
-/// such, so a key that turns readable or unreadable changes the gate.
+/// The gate hash of `entry` for the account `user_sid` (M4 plan, package 6): SHA-256 over the gate
+/// version, the fingerprint schema, this broker's version, the account, the Uninstall key's last
+/// write time and every value (name, type, data), the modified time of the uninstaller's folder and
+/// the install location and the name, size and time of each `unins*.dat` in them (a folder of
+/// Windows itself, `MsiExec.exe`'s, is left out: it changes with every update and holds no
+/// `unins*.dat`), and the Windows Installer package's path, size and time. What cannot be read
+/// hashes as such, so a key that turns readable or unreadable changes the gate.
 pub(crate) fn gate(
     sources: Sources<'_>,
     entry: &InventoryEntry,
     env: &BTreeMap<String, String>,
+    user_sid: &str,
 ) -> String {
     let mut text = String::new();
     let mut line = |s: &str| {
@@ -358,6 +381,7 @@ pub(crate) fn gate(
     line(FingerprintSchema::ID);
     line(env!("CARGO_PKG_VERSION"));
     line(&entry.program_id.to_string());
+    line(&format!("user {}", user_sid.to_ascii_uppercase()));
     match sources.reg.key_info(&entry.key_path) {
         Ok(info) => line(&format!("key {}", info.lwt.0)),
         Err(e) => line(&format!("key ! {e}")),
@@ -392,7 +416,18 @@ pub(crate) fn gate(
     if let Some(location) = entry.install_location.as_deref().filter(|l| !l.is_empty()) {
         dirs.insert(location.trim_end_matches('\\').to_ascii_lowercase());
     }
+    let windows = windows_dir(env);
+    dirs.retain(|dir| {
+        !(dir == &windows
+            || dir
+                .strip_prefix(windows.as_str())
+                .is_some_and(|rest| rest.starts_with('\\')))
+    });
     for dir in &dirs {
+        match sources.fs.metadata(dir) {
+            Ok(meta) => line(&format!("folder {dir} {:?}", meta.times.modified)),
+            Err(e) => line(&format!("folder {dir} ! {e}")),
+        }
         match sources.fs.list_dir(dir) {
             Ok(mut items) => {
                 items.retain(|item| {
@@ -420,6 +455,54 @@ pub(crate) fn gate(
         }
     }
     purge_exec::journal::sha256_bytes(text.as_bytes()).to_string()
+}
+
+/// The Windows folder of `env` (`SystemRoot`, else `windir`, else `C:\Windows`), lower case and
+/// without a trailing separator.
+fn windows_dir(env: &BTreeMap<String, String>) -> String {
+    let get = |name: &str| {
+        env.iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_empty() && !v.contains('%'))
+            .map(|(_, v)| v.clone())
+    };
+    get("SystemRoot")
+        .or_else(|| get("windir"))
+        .unwrap_or_else(|| r"C:\Windows".to_owned())
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// Whether a record made at `recorded` is still young enough at `now` to be kept when its gate is
+/// unchanged ([`RECORD_MAX_AGE_DAYS`]); one from the future (a clock set back) is not.
+fn young(recorded: Option<FileTime>, now: FileTime) -> bool {
+    recorded.is_some_and(|t| t.0 <= now.0 && now.0 - t.0 < days(RECORD_MAX_AGE_DAYS))
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Whose record
+// ---------------------------------------------------------------------------------------------------
+
+/// Whether `fingerprint` was made for the account `user_sid`: the account the scan cleans it for
+/// (its `user_sid`) is the client's. A record with no account, or another account's, is not.
+pub(crate) fn is_record_of(fingerprint: &Fingerprint, user_sid: &str) -> bool {
+    !fingerprint.user_sid.is_empty() && fingerprint.user_sid.eq_ignore_ascii_case(user_sid)
+}
+
+/// The stored record of `program` for the client `user_sid` (`leftovers.scan {program_id}`,
+/// `leftovers.stored`): `None` when there is none, or when it was made for another account (its
+/// hive and profile would be scanned as the client's own; F5, I7).
+///
+/// # Errors
+///
+/// When the store refuses the record.
+pub(crate) fn record_for(
+    machine: &dyn Machine,
+    program: &ProgramId,
+    user_sid: &str,
+) -> Result<Option<Fingerprint>, ErrorObject> {
+    Ok(machine
+        .read_fingerprint(program)?
+        .filter(|fingerprint| is_record_of(fingerprint, user_sid)))
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -500,9 +583,12 @@ pub(crate) fn run_refresh(
     let env = sources.sys.env().unwrap_or_default();
     let machine_env = sources.sys.machine_env().unwrap_or_default();
     let eligible = eligible(&inventory.doc.entries, user_sid);
-    let by_name: BTreeMap<String, &InventoryEntry> = eligible
+    // Presence is judged against the whole inventory: a program another user has is present.
+    let by_name: BTreeMap<String, &InventoryEntry> = inventory
+        .doc
+        .entries
         .iter()
-        .map(|entry| (record_name(&entry.program_id), *entry))
+        .map(|entry| (record_name(&entry.program_id), entry))
         .collect();
 
     // The index follows the store: files that are gone leave it, files it does not know join it.
@@ -520,7 +606,9 @@ pub(crate) fn run_refresh(
             );
         }
     }
-    // Presence: a record of a listed program is present; any other starts (or keeps) its absence.
+    // Presence: a record of a listed program is present; any other starts (or keeps) its absence,
+    // unless it is known to be of a program in another user's hive, whose hive may just not be
+    // loaded now: that user's own run judges it.
     for (name, entry) in &mut index.files {
         match by_name.get(name) {
             Some(program) => {
@@ -528,7 +616,13 @@ pub(crate) fn run_refresh(
                 entry.absent_since = None;
             }
             None => {
-                entry.absent_since.get_or_insert(now);
+                let others = entry
+                    .program_id
+                    .as_ref()
+                    .is_some_and(|p| !crate::session::program_hive_allowed(p, user_sid));
+                if !others {
+                    entry.absent_since.get_or_insert(now);
+                }
             }
         }
     }
@@ -579,19 +673,22 @@ pub(crate) fn run_refresh(
     let mut unchanged = 0u32;
     let mut gates: BTreeMap<ProgramId, String> = BTreeMap::new();
     let mut to_harvest: Vec<ProgramId> = Vec::new();
-    for entry in &targets {
-        // A machine-scope entry is read with the machine environment only (as `prepare` resolves
-        // its commands); a per-user one with the user's.
+    // A machine-scope entry is read with the machine environment only (as `prepare` resolves its
+    // commands); a per-user one with the user's.
+    let gate_of = |entry: &InventoryEntry| {
         let command_env = if entry.hive_sid.is_none() {
             &machine_env
         } else {
             &env
         };
-        let gate = gate(sources, entry, command_env);
+        gate(sources, entry, command_env, user_sid)
+    };
+    for entry in &targets {
+        let gate = gate_of(entry);
         let current = index
             .files
             .get(&record_name(&entry.program_id))
-            .is_some_and(|e| e.gate.as_deref() == Some(gate.as_str()));
+            .is_some_and(|e| e.gate.as_deref() == Some(gate.as_str()) && young(e.recorded, now));
         if current {
             unchanged += 1;
         } else {
@@ -600,6 +697,8 @@ pub(crate) fn run_refresh(
         gates.insert(entry.program_id.clone(), gate);
     }
 
+    let entries: BTreeMap<&ProgramId, &InventoryEntry> =
+        targets.iter().map(|e| (&e.program_id, *e)).collect();
     let names: BTreeMap<&ProgramId, &str> = targets
         .iter()
         .map(|e| (&e.program_id, e.display_name.as_str()))
@@ -613,7 +712,7 @@ pub(crate) fn run_refresh(
     let mut recorded = 0u32;
     let mut was_cancelled = false;
     let total = to_harvest.len() as u64;
-    {
+    let many = {
         let _background = Background::enter();
         pipeline::harvest_many(
             sources,
@@ -637,7 +736,28 @@ pub(crate) fn run_refresh(
                         was_cancelled = true;
                         return ControlFlow::Break(());
                     }
+                    // A program that changed while it was harvested (uninstalled during the run)
+                    // keeps the record it had: the harvest may have read it half gone.
+                    let before = gates.get(program);
+                    let after = entries.get(program).map(|entry| gate_of(entry));
+                    if result.is_ok() && (before.is_none() || before != after.as_ref()) {
+                        failed.push(RefreshFailure {
+                            program: program_ref(program),
+                            reason: "It changed while it was being recorded; it is recorded on \
+                                     the next run."
+                                .into(),
+                        });
+                        return ControlFlow::Continue(());
+                    }
                     match result {
+                        // A record no client of this account would be given (`record_for`) is
+                        // not written over the one there is.
+                        Ok(harvested) if !is_record_of(&harvested.report.fingerprint, user_sid) => {
+                            failed.push(RefreshFailure {
+                                program: program_ref(program),
+                                reason: "It was read for another account than this one.".into(),
+                            });
+                        }
                         Ok(harvested) => match store_one(
                             machine,
                             &mut index,
@@ -661,15 +781,25 @@ pub(crate) fn run_refresh(
                     ControlFlow::Continue(())
                 }
             },
-        );
-    }
+        )
+    };
     records.write_index(&index.to_bytes())?;
+    // What the run as a whole met (the shared walk passing its cap, the inventory, the baseline).
+    let warnings = many
+        .warnings
+        .into_iter()
+        .map(|message| Warning {
+            code: REFRESH_WARNING.to_owned(),
+            message,
+        })
+        .collect();
     Ok(RefreshResult {
         recorded,
         unchanged,
         failed,
         removed,
         cancelled: was_cancelled,
+        warnings,
     })
 }
 
