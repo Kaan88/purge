@@ -114,6 +114,7 @@ fn settings_from(facts: ProcessFacts) -> Settings {
         check_shipped_dir: true,
         volume_rule,
         local_build: None,
+        other_profiles: false,
     }
 }
 

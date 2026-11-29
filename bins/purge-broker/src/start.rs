@@ -139,6 +139,8 @@ impl<S> Started<S> {
             check_shipped_dir: true,
             volume_rule: VolumeRule::On(self.system_volume.clone()),
             local_build: None,
+            // Per scan, from `leftovers.scan` (`scan::scan_settings`).
+            other_profiles: false,
         }
     }
 }

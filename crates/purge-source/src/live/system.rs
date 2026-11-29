@@ -40,10 +40,13 @@ use super::registry::LiveRegistry;
 use crate::fixture::expand_env;
 use crate::registry::{RegistrySource, control_set_name};
 use crate::sysobj::{MsiTables, TaskInfo};
-use crate::system::SystemSource;
+use crate::system::{
+    HIVE_FILE, HIVE_FILE_OWNERS, HiveAccess, HiveKeyReader, HiveScope, ProfileHive, RawKey,
+    SystemSource, is_profile_sid, snapshot_hive,
+};
 use crate::types::{
     KnownFolder, MsiContextState, MsiProduct, MsiProductState, PackageInfo, PackageSignatureKind,
-    ProcessInfo, ProfileInfo, REG_EXPAND_SZ, REG_SZ, SourceResult,
+    ProcessInfo, ProfileInfo, REG_EXPAND_SZ, REG_SZ, RegData, RegValue, SourceError, SourceResult,
 };
 
 const NT_CV: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -410,7 +413,95 @@ fn path_string(p: std::path::PathBuf) -> String {
         .unwrap_or_else(|os| os.to_string_lossy().into_owned())
 }
 
+/// An offline hive as a [`HiveKeyReader`] (M4-PROFILES): `purge_win::offreg`, default caps.
+struct OfflineReader<'a>(&'a purge_win::offreg::OfflineHive);
+
+impl HiveKeyReader for OfflineReader<'_> {
+    fn read(&self, path: &str, data_budget: usize) -> SourceResult<Option<RawKey>> {
+        let caps = purge_win::offreg::ReadCaps {
+            max_total: data_budget,
+            ..purge_win::offreg::ReadCaps::default()
+        };
+        let key = self.0.read_key(path, caps).map_err(map_offreg)?;
+        Ok(key.map(|key| RawKey {
+            subkeys: key.subkeys,
+            subkeys_complete: key.subkeys_complete,
+            values: key
+                .values
+                .into_iter()
+                .map(|v| RegValue {
+                    name: v.name,
+                    data: match v.data {
+                        Some(bytes) => RegData::new(v.kind, bytes),
+                        None => RegData::unknown(v.kind, v.len),
+                    },
+                })
+                .collect(),
+            values_complete: key.values_complete,
+            // Recognised from the values (`SymbolicLinkValue`, `REG_LINK`).
+            link: None,
+        }))
+    }
+}
+
+/// An offreg error in the source's words. A refusal of the hive file before it was opened says why
+/// (as an invalid path), a reparse point or a path that resolves elsewhere as
+/// [`SourceError::ReparsePoint`].
+fn map_offreg(e: purge_win::offreg::OffregError) -> SourceError {
+    use purge_win::offreg::{HiveRefusal, OffregError};
+    match e {
+        OffregError::Open(code) | OffregError::Read { error: code, .. } => map_win32(code),
+        OffregError::Unavailable(code) => SourceError::Other(code.code()),
+        OffregError::Refused(HiveRefusal::ReparsePoint | HiveRefusal::Elsewhere(_)) => {
+            SourceError::ReparsePoint
+        }
+        OffregError::Refused(why) => SourceError::InvalidPath(format!("hive file refused: {why}")),
+    }
+}
+
 impl SystemSource for LiveSystem {
+    fn profile_hive(&self, profile: &ProfileInfo) -> SourceResult<ProfileHive<'_>> {
+        let sid = profile.sid.trim();
+        if !is_profile_sid(sid) {
+            return Err(SourceError::InvalidPath(format!(
+                "{sid} is not the SID of a user profile"
+            )));
+        }
+        let loaded = purge_win::reg::loaded_user_sids()
+            .map_err(map_win32)?
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(sid));
+        if loaded {
+            return Ok(ProfileHive {
+                sid: sid.to_owned(),
+                access: HiveAccess::Loaded,
+                reg: Box::new(HiveScope::new(sid, &self.registry)),
+                truncated: false,
+                uninstall_truncated: false,
+            });
+        }
+        let dir = profile.path.trim().trim_end_matches('\\');
+        if dir.is_empty() {
+            return Err(SourceError::NotFound);
+        }
+        let file = std::path::PathBuf::from(format!(r"{dir}\{HIVE_FILE}"));
+        let owners: Vec<&str> = std::iter::once(sid).chain(HIVE_FILE_OWNERS).collect();
+        let hive = purge_win::offreg::OfflineHive::open_profile_hive(&file, &owners)
+            .map_err(map_offreg)?;
+        // Read what the readers need, then close the file at once: a user who logs on while it is
+        // open could not have the hive loaded.
+        let snap = snapshot_hive(sid, &OfflineReader(&hive));
+        drop(hive);
+        let snap = snap?;
+        Ok(ProfileHive {
+            sid: sid.to_owned(),
+            access: HiveAccess::Offline,
+            truncated: snap.truncated(),
+            uninstall_truncated: snap.uninstall_truncated(),
+            reg: Box::new(snap),
+        })
+    }
+
     fn os_info(&self) -> SourceResult<OsInfo> {
         let v = os::os_version().map_err(map_win32)?;
         Ok(OsInfo {
@@ -790,5 +881,56 @@ mod tests {
     #[test]
     fn now_is_after_2025() {
         assert!(LiveSystem::new().now() > FileTime::from_unix_secs(1_735_689_600));
+    }
+
+    /// M4-PROFILES: a hive file read through offreg into a snapshot (a copy of the default user hive,
+    /// owned by whoever runs the test): `Software` is captured, Windows' own subtree is not, and the
+    /// snapshot answers nothing outside its hive. The copy is unchanged afterwards.
+    #[test]
+    fn an_offline_hive_snapshot_reads_through_offreg() {
+        use crate::registry::RegistrySource;
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let dir = std::env::temp_dir().join(format!("purge-profile-hive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(HIVE_FILE);
+        std::fs::copy(format!(r"{drive}\Users\Default\NTUSER.DAT"), &file).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let handle = purge_win::secure::open_for_security(&file).unwrap();
+        let owner = purge_win::secure::handle_security(&handle)
+            .unwrap()
+            .owner
+            .unwrap();
+        drop(handle);
+        let hive = purge_win::offreg::OfflineHive::open_profile_hive(&file, &[&owner]).unwrap();
+        let snap = snapshot_hive(SID, &OfflineReader(&hive)).unwrap();
+        drop(hive);
+        assert!(snap.key_count() > 1);
+        assert!(snap.subkeys(&format!(r"HKU\{SID}\Software")).is_ok());
+        assert_eq!(
+            snap.values(&format!(r"HKU\{SID}\Software\Microsoft\Windows")),
+            Err(SourceError::NotCaptured)
+        );
+        assert!(matches!(
+            snap.key_info(r"HKLM\SOFTWARE"),
+            Err(SourceError::InvalidPath(_))
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A name in `ProfileList` that is no user's SID is refused before anything is opened.
+    #[test]
+    fn a_profile_hive_needs_a_user_sid() {
+        for sid in ["S-1-5-18", "S-1-5-21-1-2-3-1001.bak", ".DEFAULT"] {
+            let profile = ProfileInfo {
+                sid: sid.to_owned(),
+                path: r"C:\Windows\System32\config\systemprofile".to_owned(),
+            };
+            assert!(matches!(
+                LiveSystem::new().profile_hive(&profile),
+                Err(SourceError::InvalidPath(_))
+            ));
+        }
     }
 }

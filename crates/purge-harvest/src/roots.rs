@@ -50,10 +50,13 @@ use purge_guard::canon::{GuardEnv, ProfileEnv, canon_path};
 use purge_guard::deny::DenyList;
 use purge_guard::prefix;
 use purge_inventory::kind;
-use purge_model::{InventoryDoc, InventoryEntry, Root, RootKind, RootSource, SourceTrust};
+use purge_model::{
+    InstallScope, InstallerKind, InventoryDoc, InventoryEntry, ProgramId, RawFlags, Root, RootKind,
+    RootSource, SourceTrust, View, WritableBy,
+};
 use purge_source::filesystem::FileSystemSource;
 use purge_source::registry::RegistrySource;
-use purge_source::system::SystemSource;
+use purge_source::system::{HIVE_UNINSTALL, ProfileHive, SystemSource, is_profile_sid};
 use purge_source::types::{KnownFolder, SourceError};
 use purge_win::env::{EnvMap, expand_with};
 
@@ -430,12 +433,60 @@ impl RootEnv {
         entry: &InventoryEntry,
         inventory: &InventoryDoc,
     ) -> (Self, Vec<String>) {
-        let (guard, warnings) = guard_env(reg, sys);
+        let profiles = ProfileEntries::read(sys);
+        Self::from_sources_with(reg, sys, entry, inventory, &profiles)
+    }
+
+    /// [`RootEnv::from_sources`] with the other profiles' programs already read
+    /// ([`ProfileEntries::read`]), so that the harvests of one engine call read every other user's
+    /// hive once, not once per harvest (`SharedIndexes::other_profiles`).
+    pub fn from_sources_with(
+        reg: &dyn RegistrySource,
+        sys: &dyn SystemSource,
+        entry: &InventoryEntry,
+        inventory: &InventoryDoc,
+        profiles: &ProfileEntries,
+    ) -> (Self, Vec<String>) {
+        let (guard, mut warnings) = guard_env(reg, sys);
         let env = env_map(&sys.env().unwrap_or_default());
         let mut this = Self::new(&guard);
         this.add_other_entries(entry, &inventory.entries, &env);
+        // M4-PROFILES (a): the programs of every other profile, also of a user who is not logged on.
+        warnings.extend(profiles.warnings.iter().cloned());
+        this.add_other_profile_entries(&profiles.not_in(&inventory.entries), &env);
         this.add_services(reg, &env);
         (this, warnings)
+    }
+
+    /// Adds the paths of other users' programs ([`OtherProfiles::entries`]). Unlike
+    /// [`RootEnv::add_other_entries`] none is skipped for sharing the target's `UninstallString`:
+    /// another user's registration of the same command is that user's install, not the target seen
+    /// through another view.
+    pub fn add_other_profile_entries(&mut self, entries: &[InventoryEntry], env: &EnvMap) {
+        for other in entries {
+            let app = other.display_name.as_str();
+            if let Some(dir) = other
+                .install_location
+                .as_deref()
+                .and_then(|l| clean_value(l, env))
+            {
+                self.add_other_dir(app, &dir);
+            }
+            if let Some(exe) = other
+                .uninstall_string
+                .as_deref()
+                .and_then(|c| command_exe(c, env, &self.guard))
+            {
+                self.add_other_file(app, OtherAnchorKind::Uninstaller, &exe);
+            }
+            if let Some(icon) = other
+                .display_icon
+                .as_deref()
+                .and_then(|i| clean_value(icon_file(i), env))
+            {
+                self.add_other_file(app, OtherAnchorKind::DisplayIcon, &icon);
+            }
+        }
     }
 
     /// Adds the paths of every entry that is another app than `entry`.
@@ -961,6 +1012,280 @@ pub(crate) mod tests_support {
             msi: None,
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Other profiles (M4-PROFILES)
+// ---------------------------------------------------------------------------------------------------------
+
+/// One other user's profile and the read-only view of its hive (docs/M4_PLAN.md package 14).
+pub struct OtherProfile<'a> {
+    /// The profile's SID.
+    pub sid: String,
+    /// The name shown for the user: the profile folder's name, or the SID when the profile has no
+    /// folder name.
+    pub user: String,
+    /// The profile directory as `ProfileList` gives it (not canonicalised).
+    pub root: String,
+    /// The hive, when it could be read.
+    pub hive: Option<ProfileHive<'a>>,
+}
+
+/// The other profiles of the machine and what their hives register (docs/M4_PLAN.md F5, package 14).
+///
+/// "Other" is every `ProfileList` entry of a user account ([`is_profile_sid`]) that is not the
+/// interactive user's; with no interactive SID every profile is another's (an app of the interactive
+/// user is then protected from its own cleanup, which only keeps more). Each hive is reached through
+/// [`SystemSource::profile_hive`]: live under `HKU\<SID>` when that user is logged on, otherwise a
+/// read-only snapshot of the hive file. A hive that cannot be read is named in
+/// [`OtherProfiles::warnings`]; one that does not exist (a stale `ProfileList` entry) is not.
+pub struct OtherProfiles<'a> {
+    /// The profiles, in `ProfileList` order.
+    pub profiles: Vec<OtherProfile<'a>>,
+    /// Every Uninstall entry of every other profile's hive, its paths expanded with that profile's own
+    /// variables ([`profile_env`]) and its display name `<name> (installed for <user>)`, so a blocker
+    /// names both. They protect, nothing else: they are never offered for uninstall and never put in
+    /// the inventory.
+    pub entries: Vec<InventoryEntry>,
+    /// What could not be read, one line per user (`inventory: ...`).
+    pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for OtherProfiles<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtherProfiles")
+            .field("profiles", &self.profiles.len())
+            .field("entries", &self.entries.len())
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
+/// What the harvest needs of the other profiles: their programs and the warnings of reading them, with
+/// the hives already closed ([`OtherProfiles::read`] without the views). Read once per engine call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileEntries {
+    /// [`OtherProfiles::entries`].
+    pub entries: Vec<InventoryEntry>,
+    /// [`OtherProfiles::warnings`].
+    pub warnings: Vec<String>,
+}
+
+impl ProfileEntries {
+    /// The other profiles of `sys` for its interactive user (every profile when that is unknown).
+    pub fn read(sys: &dyn SystemSource) -> Self {
+        let user_sid = sys.user_sid().ok();
+        let profiles = OtherProfiles::read(sys, user_sid.as_deref());
+        ProfileEntries {
+            entries: profiles.entries,
+            warnings: profiles.warnings,
+        }
+    }
+
+    /// The entries without those `inventory` lists already ([`OtherProfiles::entries_not_in`]).
+    pub fn not_in(&self, inventory: &[InventoryEntry]) -> Vec<InventoryEntry> {
+        not_in(&self.entries, inventory)
+    }
+}
+
+/// `entries` without those whose program id `inventory` lists.
+fn not_in(entries: &[InventoryEntry], inventory: &[InventoryEntry]) -> Vec<InventoryEntry> {
+    entries
+        .iter()
+        .filter(|e| !inventory.iter().any(|i| i.program_id == e.program_id))
+        .cloned()
+        .collect()
+}
+
+/// The name shown for the user of the profile at `root` (its folder name), or `sid`.
+pub fn profile_user(root: &str, sid: &str) -> String {
+    prefix::leaf(root.trim().trim_end_matches('\\'))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(sid)
+        .to_owned()
+}
+
+/// The variables of the profile at `root` over the machine's own: `USERPROFILE`, `APPDATA`,
+/// `LOCALAPPDATA`, `TEMP`/`TMP`, `HOMEDRIVE`/`HOMEPATH` and `USERNAME` at the Windows default layout
+/// (as `guard_env` lays out every profile but the interactive user's). Names upper-cased.
+pub fn profile_env(
+    machine: &BTreeMap<String, String>,
+    root: &str,
+    user: &str,
+) -> BTreeMap<String, String> {
+    let root = root.trim().trim_end_matches('\\');
+    let mut env = machine.clone();
+    let mut set = |name: &str, value: String| {
+        env.insert(name.to_owned(), value);
+    };
+    set("USERPROFILE", root.to_owned());
+    set("APPDATA", format!(r"{root}\AppData\Roaming"));
+    set("LOCALAPPDATA", format!(r"{root}\AppData\Local"));
+    set("TEMP", format!(r"{root}\AppData\Local\Temp"));
+    set("TMP", format!(r"{root}\AppData\Local\Temp"));
+    if root.len() >= 2 && root.as_bytes()[1] == b':' {
+        set("HOMEDRIVE", root[..2].to_owned());
+        set("HOMEPATH", root[2..].to_owned());
+    }
+    set("USERNAME", user.to_owned());
+    env
+}
+
+impl<'a> OtherProfiles<'a> {
+    /// Reads the other profiles of `sys` (see the type). `interactive_sid` is the user the app is
+    /// cleaned for.
+    pub fn read(sys: &'a dyn SystemSource, interactive_sid: Option<&str>) -> Self {
+        let mut this = OtherProfiles {
+            profiles: Vec::new(),
+            entries: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let listed = match sys.profiles() {
+            Ok(list) => list,
+            Err(SourceError::NotCaptured) => return this,
+            Err(e) => {
+                this.warnings.push(format!(
+                    "inventory: the profile list could not be read ({e}); programs installed only \
+                     for other users are not known to this scan"
+                ));
+                return this;
+            }
+        };
+        let machine = sys.machine_env().unwrap_or_default();
+        for profile in listed {
+            let sid = profile.sid.trim();
+            if !is_profile_sid(sid)
+                || interactive_sid.is_some_and(|me| me.trim().eq_ignore_ascii_case(sid))
+                || this
+                    .profiles
+                    .iter()
+                    .any(|p| p.sid.eq_ignore_ascii_case(sid))
+            {
+                continue;
+            }
+            let user = profile_user(&profile.path, sid);
+            let hive = match sys.profile_hive(&profile) {
+                Ok(hive) => Some(hive),
+                // No hive file (a stale entry), or a source that knows nothing of other profiles.
+                Err(SourceError::NotFound | SourceError::NotCaptured) => None,
+                Err(e) => {
+                    this.warnings.push(format!(
+                        "inventory: the registry of user {user} could not be read ({e}); programs \
+                         installed only for {user} are not known to this scan and do not protect \
+                         their files"
+                    ));
+                    None
+                }
+            };
+            if let Some(hive) = &hive {
+                if hive.uninstall_truncated {
+                    this.warnings.push(format!(
+                        "inventory: the list of installed programs in the registry of user {user} is \
+                         larger than Purge reads at once; programs installed only for {user} may be \
+                         missing from this scan and then do not protect their files"
+                    ));
+                } else if hive.truncated {
+                    // The Uninstall capture was whole: only report-only rows are missing.
+                    this.warnings.push(format!(
+                        "inventory: the registry of user {user} is larger than Purge reads at once; \
+                         some leftover registry entries of {user} may not be listed in this scan"
+                    ));
+                }
+                let env = profile_env(&machine, &profile.path, &user);
+                let (entries, warnings) = hive_entries(hive.reg.as_ref(), sid, &user, &env);
+                this.entries.extend(entries);
+                this.warnings.extend(warnings);
+            }
+            this.profiles.push(OtherProfile {
+                sid: sid.to_owned(),
+                user,
+                root: profile.path.clone(),
+                hive,
+            });
+        }
+        this
+    }
+
+    /// [`OtherProfiles::entries`] without those `inventory` lists already (a loaded hive's entries are
+    /// in the inventory, which reads every loaded user hive).
+    pub fn entries_not_in(&self, inventory: &[InventoryEntry]) -> Vec<InventoryEntry> {
+        not_in(&self.entries, inventory)
+    }
+}
+
+/// The Uninstall entries of one other profile's hive, as [`OtherProfiles::entries`] holds them.
+fn hive_entries(
+    hive: &dyn RegistrySource,
+    sid: &str,
+    user: &str,
+    env: &BTreeMap<String, String>,
+) -> (Vec<InventoryEntry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+    let root = format!(r"HKU\{sid}\{HIVE_UNINSTALL}");
+    let names = match hive.subkeys(&root) {
+        Ok(names) => names,
+        Err(SourceError::NotFound) => return (entries, warnings),
+        Err(e) => {
+            warnings.push(format!(
+                "inventory: the programs installed for user {user} could not be listed ({e}); \
+                 they do not protect their files"
+            ));
+            return (entries, warnings);
+        }
+    };
+    let text = |values: &[purge_source::types::RegValue], name: &str| {
+        values
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name))
+            .and_then(|v| v.data.string())
+            .map(|s| prefix::expand_env(s.trim(), env))
+            .filter(|s| !s.trim().is_empty())
+    };
+    for name in names {
+        let Ok(program_id) = ProgramId::user(sid, View::K64, name.clone()) else {
+            continue;
+        };
+        let key = program_id.key_path();
+        let values = match hive.values(&key) {
+            Ok(values) => values,
+            Err(e) => {
+                warnings.push(format!(
+                    "inventory: the program {name} installed for user {user} could not be read \
+                     ({e}); it does not protect its files"
+                ));
+                continue;
+            }
+        };
+        let display = text(&values, "DisplayName").unwrap_or_else(|| name.clone());
+        entries.push(InventoryEntry {
+            key_path: key,
+            hive_sid: Some(sid.to_owned()),
+            view: View::K64,
+            display_name: format!("{} (installed for {user})", display.trim()),
+            publisher: text(&values, "Publisher"),
+            scope: InstallScope::User,
+            writable_by: WritableBy::User,
+            install_location: text(&values, "InstallLocation"),
+            uninstall_string: text(&values, "UninstallString"),
+            quiet_uninstall_string: text(&values, "QuietUninstallString"),
+            display_icon: text(&values, "DisplayIcon"),
+            program_id,
+            version: None,
+            flags: RawFlags {
+                has_display_name: true,
+                ..RawFlags::default()
+            },
+            installer_kind: InstallerKind::Unknown,
+            product_code: None,
+            upgrade_code: None,
+            inno_app_id: None,
+            install_time_evidence: Vec::new(),
+            msi: None,
+        });
+    }
+    (entries, warnings)
 }
 
 #[cfg(test)]
@@ -1502,5 +1827,334 @@ mod tests {
         msi.uninstall_string = Some(r"MsiExec.exe /X{11111111-2222-3333-4444-555555555555}".into());
         let set = collect(&f, &msi, &InnoRootFacts::default(), &vars, &env);
         assert!(set.roots.is_empty() && set.rejected.is_empty(), "{set:?}");
+    }
+
+    /// M4-PROFILES (a): the programs of another user who is not logged on (an offline hive) protect
+    /// their files in the harvest, also with the target's own `UninstallString`; their paths are
+    /// expanded with that user's variables, not the interactive user's; a loaded hive's entries come
+    /// from the inventory alone; a hive that cannot be read is a warning naming the user; a stale
+    /// profile without a hive says nothing.
+    #[test]
+    fn other_profiles_protect_their_programs() {
+        const BOB: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+        const CAROL: &str = "S-1-5-21-1000000000-2000000000-3000000000-1003";
+        const DAVE: &str = "S-1-5-21-1000000000-2000000000-3000000000-1004";
+        const ERIN: &str = "S-1-5-21-1000000000-2000000000-3000000000-1005";
+        let mut f = machine();
+        let facts = f.system_mut();
+        let profiles = facts.profiles.get_or_insert_with(Vec::new);
+        for (sid, path) in [
+            (BOB, r"C:\Users\bob"),
+            (CAROL, r"C:\Users\carol"),
+            (DAVE, r"C:\Users\dave"),
+            (ERIN, r"C:\Users\erin"),
+            ("S-1-5-18", r"C:\Windows\System32\config\systemprofile"),
+        ] {
+            profiles.push(purge_source::types::ProfileInfo {
+                sid: sid.into(),
+                path: path.into(),
+            });
+        }
+        let uninstall = |sid: &str, key: &str| format!(r"HKU\{sid}\{HIVE_UNINSTALL}\{key}");
+        let sz = purge_source::types::RegData::from_sz;
+        let expand = purge_source::types::RegData::from_expand_sz;
+        // Bob is not logged on: his hive is a file. One program in his profile, one that shares the
+        // target's directory and uninstaller.
+        let mut bob = Fixture::new();
+        bob.set_value(&uninstall(BOB, "Tool"), "DisplayName", sz("Bob Tool"));
+        bob.set_value(
+            &uninstall(BOB, "Tool"),
+            "InstallLocation",
+            expand(r"%LOCALAPPDATA%\Programs\Tool"),
+        );
+        bob.set_value(&uninstall(BOB, "Shared"), "DisplayName", sz("Shared App"));
+        bob.set_value(
+            &uninstall(BOB, "Shared"),
+            "InstallLocation",
+            sz(r"C:\Program Files\Shared App"),
+        );
+        bob.set_value(
+            &uninstall(BOB, "Shared"),
+            "UninstallString",
+            sz(r#""C:\Program Files\Shared App\unins000.exe""#),
+        );
+        f.set_offline_profile_hive(BOB, bob);
+        // Carol is logged on: her hive is HKU\<Carol>, which the inventory reads.
+        f.set_value(&uninstall(CAROL, "Note"), "DisplayName", sz("Carol Note"));
+        // Dave's hive file is refused; Erin has none.
+        f.set_profile_hive_error(DAVE, SourceError::ReparsePoint);
+
+        let mut target = entry("Shared App", "Shared App");
+        target.uninstall_string = Some(r#""C:\Program Files\Shared App\unins000.exe""#.into());
+        let mut carol = entry("Note", "Carol Note");
+        carol.program_id = ProgramId::user(CAROL, View::K64, "Note").unwrap();
+        let inventory = InventoryDoc {
+            schema: Default::default(),
+            entries: vec![target.clone(), carol],
+            msi_only: Vec::new(),
+        };
+        let (env, warnings) = RootEnv::from_sources(&f, &f, &target, &inventory);
+        let dirs: Vec<(&str, &str)> = env
+            .other_dirs()
+            .iter()
+            .map(|a| (a.app.as_str(), a.path.as_str()))
+            .collect();
+        assert!(
+            dirs.contains(&(
+                "Bob Tool (installed for bob)",
+                r"C:\Users\bob\AppData\Local\Programs\Tool"
+            )),
+            "{dirs:?}"
+        );
+        assert!(
+            dirs.contains(&(
+                "Shared App (installed for bob)",
+                r"C:\Program Files\Shared App"
+            )),
+            "{dirs:?}"
+        );
+        assert!(
+            env.other_files()
+                .iter()
+                .any(|a| a.app == "Shared App (installed for bob)"
+                    && a.kind == OtherAnchorKind::Uninstaller),
+            "{:?}",
+            env.other_files()
+        );
+        // The shared directory is no root of the target any more.
+        assert!(
+            validate_root(
+                r"C:\Program Files\Shared App",
+                RootSource::ArpInstallLocation,
+                &env
+            )
+            .is_err()
+        );
+        // Carol's entry is not read a second time from her hive.
+        assert!(
+            !dirs.iter().any(|(app, _)| app.contains("carol")),
+            "{dirs:?}"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("inventory: the registry of user dave could not be read"),
+            "{warnings:?}"
+        );
+
+        // The reader itself: Carol's loaded hive is read live, Bob's offline.
+        let others = OtherProfiles::read(&f, Some(SID));
+        let users: Vec<(&str, Option<purge_source::system::HiveAccess>)> = others
+            .profiles
+            .iter()
+            .map(|p| (p.user.as_str(), p.hive.as_ref().map(|h| h.access)))
+            .collect();
+        use purge_source::system::HiveAccess::{Loaded, Offline};
+        assert_eq!(
+            users,
+            [
+                ("bob", Some(Offline)),
+                ("carol", Some(Loaded)),
+                ("dave", None),
+                ("erin", None)
+            ]
+        );
+        assert_eq!(others.entries.len(), 3);
+        assert_eq!(others.entries_not_in(&inventory.entries).len(), 2);
+        // Without an interactive SID every profile is another's.
+        assert_eq!(OtherProfiles::read(&f, None).profiles.len(), 5);
+    }
+
+    /// The system facts of a fixture, counting the calls to `profile_hive`.
+    struct CountingSys<'a> {
+        inner: &'a Fixture,
+        hives: std::sync::atomic::AtomicUsize,
+        /// Overrides the `(truncated, uninstall_truncated)` flags of every hive it hands out.
+        flags: Option<(bool, bool)>,
+    }
+
+    impl SystemSource for CountingSys<'_> {
+        fn os_info(&self) -> purge_source::types::SourceResult<purge_model::OsInfo> {
+            self.inner.os_info()
+        }
+        fn user_sid(&self) -> purge_source::types::SourceResult<String> {
+            self.inner.user_sid()
+        }
+        fn elevated(&self) -> bool {
+            self.inner.elevated()
+        }
+        fn profiles(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::ProfileInfo>> {
+            self.inner.profiles()
+        }
+        fn known_folders(
+            &self,
+        ) -> purge_source::types::SourceResult<BTreeMap<KnownFolder, String>> {
+            self.inner.known_folders()
+        }
+        fn env(&self) -> purge_source::types::SourceResult<BTreeMap<String, String>> {
+            self.inner.env()
+        }
+        fn machine_env(&self) -> purge_source::types::SourceResult<BTreeMap<String, String>> {
+            self.inner.machine_env()
+        }
+        fn processes(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::ProcessInfo>> {
+            self.inner.processes()
+        }
+        fn msi_products(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::MsiProduct>> {
+            self.inner.msi_products()
+        }
+        fn msi_product_state_all(
+            &self,
+            code: &str,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::MsiContextState>> {
+            self.inner.msi_product_state_all(code)
+        }
+        fn packages(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::PackageInfo>> {
+            self.inner.packages()
+        }
+        fn msi_tables(
+            &self,
+            local_package: &str,
+        ) -> purge_source::types::SourceResult<purge_source::sysobj::MsiTables> {
+            self.inner.msi_tables(local_package)
+        }
+        fn tasks(&self) -> purge_source::types::SourceResult<Vec<purge_source::sysobj::TaskInfo>> {
+            self.inner.tasks()
+        }
+        fn now(&self) -> purge_model::FileTime {
+            self.inner.now()
+        }
+        fn profile_hive(
+            &self,
+            profile: &purge_source::types::ProfileInfo,
+        ) -> purge_source::types::SourceResult<purge_source::system::ProfileHive<'_>> {
+            self.hives.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut hive = self.inner.profile_hive(profile)?;
+            if let Some((truncated, uninstall_truncated)) = self.flags {
+                hive.truncated = truncated;
+                hive.uninstall_truncated = uninstall_truncated;
+            }
+            Ok(hive)
+        }
+    }
+
+    /// F4: the harvests of one engine call (one `SharedIndexes`) open another user's hive once, not
+    /// once per program, and each harvest still knows that user's programs.
+    #[test]
+    fn a_cut_hive_warns_by_what_was_cut() {
+        const BOB: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+        let mut f = machine();
+        f.system_mut().profiles.get_or_insert_with(Vec::new).push(
+            purge_source::types::ProfileInfo {
+                sid: BOB.into(),
+                path: r"C:\Users\bob".into(),
+            },
+        );
+        let mut bob = Fixture::new();
+        bob.add_key(&format!(r"HKU\{BOB}\{HIVE_UNINSTALL}\Tool"));
+        f.set_offline_profile_hive(BOB, bob);
+        let warnings = |flags| {
+            let sys = CountingSys {
+                inner: &f,
+                hives: std::sync::atomic::AtomicUsize::new(0),
+                flags: Some(flags),
+            };
+            OtherProfiles::read(&sys, Some(SID)).warnings
+        };
+        // Whole: nothing to say.
+        let whole = warnings((false, false));
+        assert!(whole.is_empty(), "{whole:?}");
+        // Only report-only rows were cut: no claim about protection.
+        let report = warnings((true, false));
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(
+            report[0].contains("some leftover registry entries of bob"),
+            "{report:?}"
+        );
+        assert!(!report[0].contains("protect"), "{report:?}");
+        // The Uninstall capture was cut: programs may be missing and then do not protect.
+        let uninstall = warnings((true, true));
+        assert_eq!(uninstall.len(), 1, "{uninstall:?}");
+        assert!(
+            uninstall[0].contains("programs installed only for bob may be missing")
+                && uninstall[0].contains("do not protect their files"),
+            "{uninstall:?}"
+        );
+    }
+
+    #[test]
+    fn the_harvests_of_one_call_read_other_profiles_once() {
+        const BOB: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+        let mut f = machine();
+        f.system_mut().profiles.get_or_insert_with(Vec::new).push(
+            purge_source::types::ProfileInfo {
+                sid: BOB.into(),
+                path: r"C:\Users\bob".into(),
+            },
+        );
+        let mut bob = Fixture::new();
+        let key = format!(r"HKU\{BOB}\{HIVE_UNINSTALL}\Tool");
+        bob.set_value(
+            &key,
+            "DisplayName",
+            purge_source::types::RegData::from_sz("Bob Tool"),
+        );
+        bob.set_value(
+            &key,
+            "InstallLocation",
+            purge_source::types::RegData::from_sz(r"C:\Users\bob\AppData\Local\Programs\Tool"),
+        );
+        f.set_offline_profile_hive(BOB, bob);
+        let sys = CountingSys {
+            inner: &f,
+            hives: std::sync::atomic::AtomicUsize::new(0),
+            flags: None,
+        };
+        let sources = crate::harvest::Sources {
+            reg: &f,
+            fs: &f,
+            sys: &sys,
+        };
+        let firefox = entry("Mozilla Firefox", "Mozilla Firefox");
+        let thunderbird = entry("Mozilla Thunderbird", "Mozilla Thunderbird");
+        let inventory = InventoryDoc {
+            schema: Default::default(),
+            entries: vec![firefox.clone(), thunderbird.clone()],
+            msi_only: Vec::new(),
+        };
+        let shared = crate::harvest::SharedIndexes::new(sources, &inventory, None);
+        let opts = crate::harvest::HarvestOpts {
+            table_cache: None,
+            shared: Some(&shared),
+        };
+        let kb = purge_identity::kbdata::Kb::shipped();
+        for app in [&firefox, &thunderbird] {
+            let report = crate::harvest::harvest_report_with(
+                app,
+                &inventory,
+                sources,
+                purge_index::baseline_view::BaselineView::empty(),
+                kb,
+                &opts,
+            );
+            assert!(report.fingerprint.app.display_name.starts_with("Mozilla"));
+        }
+        assert_eq!(
+            sys.hives.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "bob's hive is opened once for both harvests"
+        );
+        assert_eq!(shared.other_profiles().entries.len(), 1);
+        assert_eq!(
+            shared.other_profiles().entries[0].display_name,
+            "Bob Tool (installed for bob)"
+        );
     }
 }

@@ -22,6 +22,19 @@
 //!
 //! Errors are Win32 codes as `offreg.dll` returns them; a file that is not a hive fails in
 //! [`OfflineHive::open`] (typically `ERROR_BADDB` or `ERROR_REGISTRY_CORRUPT`).
+//!
+//! # Another user's hive (M4-PROFILES)
+//!
+//! [`OfflineHive::open_profile_hive`] opens the `NTUSER.DAT` of a profile whose user is not logged on,
+//! for the protection of that user's installs and the report-only rows of F5 (docs/M4_PLAN.md
+//! package 14). It is the read-only open of [`OfflineHive::open`] on **one** handle that is checked
+//! before `offreg.dll` sees it: the file itself is not a reparse point (`FILE_FLAG_OPEN_REPARSE_POINT`,
+//! so a link is opened as the link and refused), not a directory, has exactly one name (no hard link
+//! elsewhere), its final path is the path asked for (no junction or link on the way, no other volume),
+//! and its owner is one of the SIDs the caller allows (the profile's own, SYSTEM, Administrators). The
+//! file is never copied, never mounted into the live registry, and no privilege is enabled: a hive the
+//! caller cannot read fails with its access error. [`OfflineHive::read_key`] reads one key: its subkeys
+//! with their last-write times and its values **with** their data, within [`ReadCaps`].
 #![cfg(feature = "read")]
 
 use std::ffi::c_void;
@@ -29,11 +42,13 @@ use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
 
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    OPEN_EXISTING, READ_CONTROL,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::core::{PCSTR, PCWSTR, PWSTR};
@@ -121,7 +136,82 @@ pub enum OffregError {
         /// The code `offreg.dll` returned.
         error: Win32Error,
     },
+    /// [`OfflineHive::open_profile_hive`] refused the file before `offreg.dll` was given it.
+    #[error("hive file refused: {0}")]
+    Refused(HiveRefusal),
 }
+
+/// Why [`OfflineHive::open_profile_hive`] would not open a file as a profile's hive.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HiveRefusal {
+    /// The file is a reparse point (a symbolic link, a mount point, a cloud placeholder...).
+    #[error("it is a reparse point")]
+    ReparsePoint,
+    /// The path names a directory.
+    #[error("it is a directory")]
+    Directory,
+    /// The file has more than one name, so it is not only this profile's.
+    #[error("it has {0} hard links")]
+    HardLinked(u32),
+    /// The file's final path is not the path asked for: a junction or link on the way, or another
+    /// volume.
+    #[error("it resolves to `{0}`")]
+    Elsewhere(String),
+    /// The owner is not one of the allowed SIDs (`None`: the descriptor names no owner).
+    #[error("its owner is {0:?}")]
+    Owner(Option<String>),
+}
+
+/// One value of a key read by [`OfflineHive::read_key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineValue {
+    /// The value name (the default value has the empty name).
+    pub name: String,
+    /// Its `REG_*` type.
+    pub kind: u32,
+    /// The data length in bytes, as the hive stores it.
+    pub len: u32,
+    /// The data; `None` when it is longer than [`ReadCaps::max_data`].
+    pub data: Option<Vec<u8>>,
+}
+
+/// One key read by [`OfflineHive::read_key`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OfflineKey {
+    /// The direct subkeys in stored order, each with its last-write time (FILETIME ticks).
+    pub subkeys: Vec<(String, u64)>,
+    /// Every subkey was listed (false: [`ReadCaps::max_children`] cut the listing).
+    pub subkeys_complete: bool,
+    /// The values in stored order.
+    pub values: Vec<OfflineValue>,
+    /// Every value was listed (false: [`ReadCaps::max_children`] cut the listing).
+    pub values_complete: bool,
+}
+
+/// Caps of one [`OfflineHive::read_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCaps {
+    /// Most subkeys and most values listed.
+    pub max_children: usize,
+    /// Longest value data read, in bytes; longer data is left out ([`OfflineValue::data`] `None`).
+    pub max_data: usize,
+    /// Most value data read for the whole key, in bytes; a value that no longer fits is left out
+    /// ([`OfflineValue::data`] `None`).
+    pub max_total: usize,
+}
+
+impl Default for ReadCaps {
+    fn default() -> Self {
+        ReadCaps {
+            max_children: 5_000,
+            max_data: 64 * 1024,
+            max_total: usize::MAX,
+        }
+    }
+}
+
+/// `ERROR_FILE_NOT_FOUND`: `OROpenKey` of a key that does not exist.
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 /// `ORHKEY`.
 type OrHkey = *mut c_void;
@@ -229,6 +319,8 @@ impl Drop for SubKey {
 pub struct OfflineHive {
     api: &'static Api,
     hive: OrHkey,
+    /// The hive file; null once closed ([`OfflineHive::open_profile_hive`] closes it right after the
+    /// parse, so the file is not held while the hive is read).
     file: HANDLE,
 }
 
@@ -248,7 +340,9 @@ impl Drop for OfflineHive {
         // once, the hive before the file it reads.
         unsafe {
             (self.api.close_hive)(self.hive);
-            CloseHandle(self.file);
+            if !self.file.is_null() {
+                CloseHandle(self.file);
+            }
         }
     }
 }
@@ -285,6 +379,130 @@ impl OfflineHive {
             return Err(OffregError::Open(Win32Error(rc)));
         }
         Ok(OfflineHive { api, hive, file })
+    }
+
+    /// Opens the hive file of a profile whose user is not logged on (module documentation, "Another
+    /// user's hive"). One handle (`GENERIC_READ | READ_CONTROL`, `FILE_SHARE_READ`,
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`) is opened and checked, and only then handed to
+    /// `OROpenHiveByHandle`: not a reparse point, not a directory, one link, its final path equal to
+    /// `path` (compared without regard to case), and an owner in `owners` (SID strings, compared
+    /// without regard to case). A refusal is [`OffregError::Refused`]; a file that cannot be opened
+    /// (missing, a loaded hive the system holds, no access) is [`OffregError::Open`]. No privilege is
+    /// enabled for the open.
+    pub fn open_profile_hive(path: &Path, owners: &[&str]) -> Result<OfflineHive, OffregError> {
+        use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
+
+        let api = api()?;
+        let name = wide(path.as_os_str());
+        // SAFETY: NUL-terminated path; no security attributes or template. The final component is
+        // opened itself, never through a reparse point.
+        let raw = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | READ_CONTROL,
+                FILE_SHARE_READ,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(OffregError::Open(Win32Error::last()));
+        }
+        // SAFETY: `raw` is a freshly opened handle owned by nobody else; the `FileHandle` closes it
+        // on every early return.
+        let handle = crate::fs::FileHandle(unsafe { OwnedHandle::from_raw_handle(raw) });
+        check_profile_hive(&handle, path, owners)?;
+        let file = handle.0.into_raw_handle();
+        let mut hive: OrHkey = ptr::null_mut();
+        // SAFETY: `file` is an open handle with read access; `hive` receives the root handle.
+        let rc = unsafe { (api.open_hive_by_handle)(file, &mut hive) };
+        if rc != 0 {
+            // SAFETY: `file` came from `CreateFileW` and is closed once.
+            unsafe { CloseHandle(file) };
+            return Err(OffregError::Open(Win32Error(rc)));
+        }
+        // M4-PROFILES (Fable review F3): offreg has parsed the file into memory, so the handle is
+        // closed at once. Holding it (share-read) while the hive is read would keep a user who logs on
+        // meanwhile from having the hive loaded.
+        // SAFETY: `file` came from `CreateFileW` and is closed once; the hive no longer uses it.
+        unsafe { CloseHandle(file) };
+        Ok(OfflineHive {
+            api,
+            hive,
+            file: ptr::null_mut(),
+        })
+    }
+
+    /// Reads the key at `path` (relative to the hive root, `\`-separated; empty for the root): its
+    /// subkeys with their last-write times and its values with their data, within `caps`. Opens the
+    /// key one segment at a time from the root. `Ok(None)` when the key does not exist.
+    pub fn read_key(&self, path: &str, caps: ReadCaps) -> Result<Option<OfflineKey>, OffregError> {
+        let mut opened: Vec<SubKey> = Vec::new();
+        let mut so_far = String::new();
+        for segment in path.split('\\').filter(|s| !s.is_empty()) {
+            if !so_far.is_empty() {
+                so_far.push('\\');
+            }
+            so_far.push_str(segment);
+            let parent = opened.last().map_or(self.hive, |k| k.key);
+            let wname = wide(segment);
+            let mut sub: OrHkey = ptr::null_mut();
+            // SAFETY: `parent` is an open handle of this hive; NUL-terminated name of one subkey.
+            let rc = unsafe { (self.api.open_key)(parent, wname.as_ptr(), &mut sub) };
+            match rc {
+                0 => opened.push(SubKey {
+                    api: self.api,
+                    key: sub,
+                }),
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                code => return Err(read_error(&so_far, Win32Error(code))),
+            }
+        }
+        let key = opened.last().map_or(self.hive, |k| k.key);
+        let mut out = OfflineKey {
+            subkeys_complete: true,
+            values_complete: true,
+            ..OfflineKey::default()
+        };
+        let mut names = Names::default();
+        let mut index = 0;
+        while let Some(child) = names
+            .key_with_time(self.api, key, index)
+            .map_err(|e| read_error(path, e))?
+        {
+            if out.subkeys.len() >= caps.max_children {
+                out.subkeys_complete = false;
+                break;
+            }
+            out.subkeys.push(child);
+            index += 1;
+        }
+        let mut index = 0;
+        let mut total_left = caps.max_total;
+        while let Some((name, kind)) = names
+            .value(self.api, key, index)
+            .map_err(|e| read_error(path, e))?
+        {
+            if out.values.len() >= caps.max_children {
+                out.values_complete = false;
+                break;
+            }
+            let (data, len) = value_data(self.api, key, index, caps.max_data.min(total_left))
+                .map_err(|e| read_error(path, e))?;
+            if let Some(bytes) = &data {
+                total_left = total_left.saturating_sub(bytes.len());
+            }
+            out.values.push(OfflineValue {
+                name,
+                kind,
+                len,
+                data,
+            });
+            index += 1;
+        }
+        Ok(Some(out))
     }
 
     /// Walks the hive depth-first (pre-order): each key is passed to `visit` as [`HiveItem::Key`], then
@@ -388,6 +606,87 @@ fn read_error(path: &str, error: Win32Error) -> OffregError {
     }
 }
 
+/// The checks of [`OfflineHive::open_profile_hive`] on its one handle.
+fn check_profile_hive(
+    handle: &crate::fs::FileHandle,
+    path: &Path,
+    owners: &[&str],
+) -> Result<(), OffregError> {
+    let refused = |r: HiveRefusal| Err(OffregError::Refused(r));
+    let meta = handle.metadata().map_err(OffregError::Open)?;
+    if meta.is_reparse_point() || handle.reparse_tag().map_err(OffregError::Open)? != 0 {
+        return refused(HiveRefusal::ReparsePoint);
+    }
+    if meta.is_dir {
+        return refused(HiveRefusal::Directory);
+    }
+    if meta.n_links != 1 {
+        return refused(HiveRefusal::HardLinked(meta.n_links));
+    }
+    let final_path = handle.final_path().map_err(OffregError::Open)?;
+    let shown = final_path.strip_prefix(r"\\?\").unwrap_or(&final_path);
+    let asked = path.to_string_lossy();
+    let asked = asked.strip_prefix(r"\\?\").unwrap_or(&asked);
+    if shown.to_lowercase() != asked.trim_end_matches('\\').to_lowercase() {
+        return refused(HiveRefusal::Elsewhere(shown.to_owned()));
+    }
+    let owner = crate::secure::handle_security(handle)
+        .map_err(OffregError::Open)?
+        .owner;
+    let allowed = owner
+        .as_deref()
+        .is_some_and(|o| owners.iter().any(|a| a.eq_ignore_ascii_case(o)));
+    if !allowed {
+        return refused(HiveRefusal::Owner(owner));
+    }
+    Ok(())
+}
+
+/// The data of value `index` of `key` and its length in bytes; the data is `None` when it is longer
+/// than `max_data`. `OREnumValue` answers `ERROR_MORE_DATA` with the size it needs, so the buffer
+/// grows to that size once (twice if the value grew in between) and never past `max_data`.
+fn value_data(
+    api: &Api,
+    key: OrHkey,
+    index: u32,
+    max_data: usize,
+) -> Result<(Option<Vec<u8>>, u32), Win32Error> {
+    // Value names are at most 16,383 characters.
+    let mut name = vec![0u16; 16_384];
+    let mut data = vec![0u8; max_data.clamp(1, 4096)];
+    for _ in 0..4 {
+        let mut name_len = name.len() as u32;
+        let mut kind = 0u32;
+        let mut data_len = data.len() as u32;
+        // SAFETY: `key` is an open handle; the name buffer holds `name_len` characters and the data
+        // buffer `data_len` bytes.
+        let rc = unsafe {
+            (api.enum_value)(
+                key,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        match rc {
+            0 if data_len as usize <= max_data => {
+                data.truncate(data_len as usize);
+                return Ok((Some(data), data_len));
+            }
+            0 => return Ok((None, data_len)),
+            ERROR_MORE_DATA if data_len as usize > max_data => return Ok((None, data_len)),
+            ERROR_MORE_DATA if data_len as usize > data.len() => {
+                data.resize(data_len as usize, 0);
+            }
+            code => return Err(Win32Error(code)),
+        }
+    }
+    Err(Win32Error(ERROR_MORE_DATA))
+}
+
 /// Reused name buffers for `OREnumKey` / `OREnumValue` (key names are at most 255 characters, value
 /// names at most 16,383; both grow on `ERROR_MORE_DATA`).
 struct Names {
@@ -424,6 +723,48 @@ impl Names {
             };
             match rc {
                 0 => return Ok(Some(String::from_utf16_lossy(&self.key[..len as usize]))),
+                ERROR_NO_MORE_ITEMS => return Ok(None),
+                ERROR_MORE_DATA if self.key.len() < 1 << 16 => {
+                    let n = self.key.len() * 2;
+                    self.key.resize(n, 0);
+                }
+                code => return Err(Win32Error(code)),
+            }
+        }
+    }
+
+    /// Name and last-write time (FILETIME ticks) of subkey `index` of `key`, `None` past the last.
+    fn key_with_time(
+        &mut self,
+        api: &Api,
+        key: OrHkey,
+        index: u32,
+    ) -> Result<Option<(String, u64)>, Win32Error> {
+        loop {
+            let mut len = self.key.len() as u32;
+            let mut ft = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            // SAFETY: `key` is an open handle; the buffer holds `len` characters; the class is not
+            // asked for; `ft` receives the subkey's last-write time.
+            let rc = unsafe {
+                (api.enum_key)(
+                    key,
+                    index,
+                    self.key.as_mut_ptr(),
+                    &mut len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    (&mut ft as *mut FILETIME).cast(),
+                )
+            };
+            match rc {
+                0 => {
+                    let name = String::from_utf16_lossy(&self.key[..len as usize]);
+                    let time = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+                    return Ok(Some((name, time)));
+                }
                 ERROR_NO_MORE_ITEMS => return Ok(None),
                 ERROR_MORE_DATA if self.key.len() < 1 << 16 => {
                     let n = self.key.len() * 2;
@@ -608,5 +949,192 @@ mod tests {
             std::fs::remove_file(&p).ok();
             assert!(matches!(r, Err(OffregError::Open(_))), "{tag}: {r:?}");
         }
+    }
+
+    /// A fresh directory in the temp directory for one test.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "purge-offreg-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        d
+    }
+
+    /// A copy of the default user hive as `<dir>\NTUSER.DAT`, and the owner the copy got.
+    fn hive_copy(dir: &Path) -> (PathBuf, String) {
+        let path = dir.join("NTUSER.DAT");
+        std::fs::copy(default_hive(), &path).expect("copy the default hive");
+        let handle = crate::secure::open_for_security(&path).expect("open the copy");
+        let owner = crate::secure::handle_security(&handle)
+            .expect("read its owner")
+            .owner
+            .expect("an owner");
+        (path, owner)
+    }
+
+    /// M4-PROFILES: a copy owned as allowed opens and reads; the same file with an owner that is not
+    /// allowed, through a junction, through a second hard link, or as a symbolic link is refused before
+    /// offreg sees it; a directory is refused.
+    #[test]
+    fn a_profile_hive_opens_only_when_its_checks_pass() {
+        let dir = temp_dir("profile");
+        let (path, owner) = hive_copy(&dir);
+
+        let hive = OfflineHive::open_profile_hive(&path, &["S-1-5-18", &owner]).expect("opens");
+        // F3: the file is not held while the hive is read: a writer (a logon loading the hive) can
+        // open it now, and the hive still reads.
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the hive file is not held open");
+        drop(writer);
+        let key = hive
+            .read_key(
+                r"Software\Microsoft\Windows\CurrentVersion",
+                ReadCaps::default(),
+            )
+            .expect("reads")
+            .expect("the key exists");
+        assert!(key.subkeys_complete && key.values_complete);
+        assert!(!key.subkeys.is_empty());
+        assert!(key.subkeys.iter().all(|(_, time)| *time > 0));
+        assert_eq!(
+            hive.read_key(r"Software\No Such Vendor\Product", ReadCaps::default()),
+            Ok(None)
+        );
+        let root = hive
+            .read_key("", ReadCaps::default())
+            .unwrap()
+            .expect("root");
+        assert!(
+            root.subkeys
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("Software"))
+        );
+        drop(hive);
+
+        // The owner is not one of the allowed SIDs.
+        match OfflineHive::open_profile_hive(&path, &["S-1-5-18"]) {
+            Err(OffregError::Refused(HiveRefusal::Owner(Some(o)))) => {
+                assert!(o.eq_ignore_ascii_case(&owner))
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Through a directory junction: the final path is elsewhere.
+        let junction = dir.join("via");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&dir)
+            .output()
+            .expect("mklink");
+        assert!(made.status.success(), "{made:?}");
+        match OfflineHive::open_profile_hive(&junction.join("NTUSER.DAT"), &[&owner]) {
+            Err(OffregError::Refused(HiveRefusal::Elsewhere(_))) => {}
+            other => panic!("{other:?}"),
+        }
+
+        // A second name for the file.
+        let second = dir.join("second.dat");
+        std::fs::hard_link(&path, &second).expect("hard link");
+        match OfflineHive::open_profile_hive(&path, &[&owner]) {
+            Err(OffregError::Refused(HiveRefusal::HardLinked(2))) => {}
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_file(&second).unwrap();
+
+        // A symbolic link to the hive, when this account may create one.
+        let link = dir.join("link.dat");
+        if std::os::windows::fs::symlink_file(&path, &link).is_ok() {
+            match OfflineHive::open_profile_hive(&link, &[&owner]) {
+                Err(OffregError::Refused(HiveRefusal::ReparsePoint)) => {}
+                other => panic!("{other:?}"),
+            }
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // A directory.
+        assert!(matches!(
+            OfflineHive::open_profile_hive(&dir, &[&owner]),
+            Err(OffregError::Open(_)) | Err(OffregError::Refused(HiveRefusal::Directory))
+        ));
+
+        std::fs::remove_dir(&junction).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Value data is read within the cap; longer data is left out with its length.
+    #[test]
+    fn read_key_caps() {
+        let dir = temp_dir("caps");
+        let (path, owner) = hive_copy(&dir);
+        let hive = OfflineHive::open_profile_hive(&path, &[&owner]).expect("opens");
+        let full = hive
+            .read_key("", ReadCaps::default())
+            .unwrap()
+            .expect("root");
+        let cut = hive
+            .read_key(
+                "",
+                ReadCaps {
+                    max_children: 1,
+                    max_data: 0,
+                    max_total: 0,
+                },
+            )
+            .unwrap()
+            .expect("root");
+        assert_eq!(cut.subkeys.len(), 1.min(full.subkeys.len()));
+        assert_eq!(cut.subkeys_complete, full.subkeys.len() <= 1);
+        // Somewhere below Software a value with data: read whole by default, left out at cap 0.
+        let env = hive
+            .read_key("Environment", ReadCaps::default())
+            .unwrap()
+            .or_else(|| {
+                hive.read_key(r"Control Panel\Desktop", ReadCaps::default())
+                    .unwrap()
+            })
+            .expect("a key with values");
+        let with_data = env.values.iter().find(|v| v.len > 0).expect("a value");
+        assert_eq!(
+            with_data.data.as_ref().map(Vec::len),
+            Some(with_data.len as usize)
+        );
+        let path = if hive
+            .read_key("Environment", ReadCaps::default())
+            .unwrap()
+            .is_some()
+        {
+            "Environment"
+        } else {
+            r"Control Panel\Desktop"
+        };
+        let none = hive
+            .read_key(
+                path,
+                ReadCaps {
+                    max_children: 5_000,
+                    max_data: 0,
+                    max_total: usize::MAX,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let cut_value = none
+            .values
+            .iter()
+            .find(|v| v.name == with_data.name)
+            .unwrap();
+        assert_eq!(
+            (cut_value.data.as_ref(), cut_value.len),
+            (None, with_data.len)
+        );
+        drop(hive);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

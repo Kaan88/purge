@@ -492,6 +492,12 @@ impl SystemSource for MeteredSystem<'_> {
     fn now(&self) -> FileTime {
         self.meter.time(Op::System, none, || self.inner.now())
     }
+
+    fn profile_hive(&self, profile: &ProfileInfo) -> SourceResult<crate::system::ProfileHive<'_>> {
+        // The view itself is not metered: its reads are another user's, outside the scan's counts.
+        self.meter
+            .time(Op::System, none, || self.inner.profile_hive(profile))
+    }
 }
 
 #[cfg(test)]

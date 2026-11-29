@@ -1980,3 +1980,291 @@ fn a_scan_result_names_the_app() {
     c.close();
     b.exit(SECS);
 }
+
+// ---------------------------------------------------------------------------------------------------
+// M4-PROFILES: other users' programs and leftovers (docs/M4_PLAN.md F5, package 14)
+// ---------------------------------------------------------------------------------------------------
+
+/// Bob, a second user of the test machine (`SID2` of the test worlds).
+const SID2: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+/// Bob's own data folder of the broker app.
+const BOB_DATA: &str = r"C:\Users\bob\AppData\Local\Purge Test App";
+
+/// The app fixture with a second user, Bob, who is not logged on: his hive is a file holding a
+/// per-user registration whose directory is the broker app's, and the app's settings key; his profile
+/// holds the app's data folder.
+fn two_user_fixture(hive_error: Option<purge_source::types::SourceError>) -> Fixture {
+    let mut fx = app_fixture();
+    fx.system_mut()
+        .profiles
+        .get_or_insert_with(Vec::new)
+        .push(purge_source::types::ProfileInfo {
+            sid: SID2.to_owned(),
+            path: r"C:\Users\bob".to_owned(),
+        });
+    let mut bob = Fixture::new();
+    let shared =
+        format!(r"HKU\{SID2}\Software\Microsoft\Windows\CurrentVersion\Uninstall\BobShared");
+    bob.set_value(&shared, "DisplayName", RegData::from_sz("Shared Tool"));
+    bob.set_value(&shared, "InstallLocation", RegData::from_sz(BROKER_DIR));
+    bob.set_value(
+        &format!(r"HKU\{SID2}\Software\Purge Tests\{BROKER_NAME}"),
+        "Cache",
+        RegData::from_sz(BOB_DATA),
+    );
+    match hive_error {
+        Some(error) => fx.set_profile_hive_error(SID2, error),
+        None => fx.set_offline_profile_hive(SID2, bob),
+    }
+    fx.add_file(&format!(r"{BOB_DATA}\cache.dat"), 2048);
+    fx
+}
+
+/// Uninstalls the broker app and scans its leftovers, with or without other users' rows.
+fn scan_after_uninstall(b: &Broker, c: &crate::testkit::Client, other_profiles: bool) -> Value {
+    let prepare = prepared(c, 2, &[broker_id()]);
+    let session = prepare["result"]["programs"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run = run_approved(b, c, 3, &session, true);
+    assert_eq!(run["result"]["outcome"], "Success", "{run}");
+    ask(
+        c,
+        4,
+        "leftovers.scan",
+        json!({ "session_id": session, "other_profiles": other_profiles }),
+    )
+}
+
+/// Every row of the scan.
+fn all_rows(c: &crate::testkit::Client, scan_id: &str) -> Vec<Value> {
+    let page = ask(
+        c,
+        5,
+        "scan.candidates",
+        json!({ "scan_id": scan_id, "offset": 0, "limit": 500 }),
+    );
+    page["result"]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no rows in {page}"))
+        .clone()
+}
+
+fn codes(row: &Value) -> Vec<String> {
+    row["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Whether `candidate` is the broker app's directory or lies in it.
+fn in_broker_dir(candidate: &Candidate) -> bool {
+    match &candidate.target {
+        purge_model::Target::Path { path } => {
+            let p = path.to_ascii_lowercase();
+            let dir = BROKER_DIR.to_ascii_lowercase();
+            p == dir || p.starts_with(&format!(r"{dir}\"))
+        }
+        _ => false,
+    }
+}
+
+/// I11 (package 14 (a)): a directory another user's per-user install shares, while that user is not
+/// logged on, is kept: nothing in it can be selected and nothing is ticked. Without Bob the same
+/// directory is offered (the test has teeth). Without the flag there is no other user's row.
+#[test]
+fn another_users_install_keeps_a_shared_root_without_the_flag() {
+    // Control: one user, the app's directory is offered.
+    let mut alone = Broker::start(FixtureMachine::new(app_fixture()));
+    let c = alone.client();
+    let scan = scan_after_uninstall(&alone, &c, false);
+    assert_eq!(scan["result"]["mode"], "post", "{scan}");
+    let offered = alone
+        .scan()
+        .scan
+        .doc
+        .items
+        .iter()
+        .filter(|candidate| in_broker_dir(candidate))
+        .any(|candidate| {
+            candidate
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.band != Band::Blocked)
+        });
+    assert!(offered, "the control offers the app's directory");
+    let root_of = |scan: &crate::scan::Scan| {
+        scan.fingerprint
+            .roots
+            .iter()
+            .any(|r| r.path.eq_ignore_ascii_case(BROKER_DIR))
+    };
+    assert!(root_of(&alone.scan().scan), "the control harvests the root");
+    c.close();
+    alone.exit(SECS);
+
+    let mut b = Broker::start(FixtureMachine::new(two_user_fixture(None)));
+    let c = b.client();
+    let scan = scan_after_uninstall(&b, &c, false);
+    let scan_id = scan["result"]["scan_id"].as_str().unwrap().to_owned();
+    let slot = b.scan();
+    let in_dir: Vec<&Candidate> = slot
+        .scan
+        .doc
+        .items
+        .iter()
+        .filter(|c| in_broker_dir(c))
+        .collect();
+    // The harvest refused the shared directory as a root (another user's install is in it), so
+    // nothing offers it whole; whatever is found in it is kept.
+    assert!(!root_of(&slot.scan), "{:?}", slot.scan.fingerprint.roots);
+    for candidate in in_dir {
+        let d = candidate.decision.as_ref().expect("decided");
+        assert_eq!(
+            (d.band, d.preselected),
+            (Band::Blocked, false),
+            "{:?}",
+            candidate.target
+        );
+        assert!(
+            candidate.blockers.iter().any(|blocker| matches!(
+                blocker,
+                purge_model::Blocker::InsideOtherApp { app }
+                    | purge_model::Blocker::ContainsOtherApp { app }
+                    | purge_model::Blocker::ReferencedByOtherApp { app }
+                    if app == "Shared Tool (installed for bob)"
+            )),
+            "{:?}: {:?}",
+            candidate.target,
+            candidate.blockers
+        );
+    }
+    let rows = all_rows(&c, &scan_id);
+    assert!(
+        rows.iter()
+            .all(|row| !codes(row).iter().any(|code| code == "OtherProfile")),
+        "{rows:?}"
+    );
+    assert!(
+        !slot.scan.doc.items.iter().any(|candidate| candidate
+            .blockers
+            .iter()
+            .any(|b| matches!(b, purge_model::Blocker::OtherProfile { .. }))),
+        "no other user's row without the flag"
+    );
+    c.close();
+    b.exit(SECS);
+}
+
+/// F5 and I7 (package 14 (b)): with the flag, Bob's folder and key of the app are rows marked
+/// `OtherProfile` and `ReportOnly`, Blocked and never ticked; `plan.create` with one of their ids is
+/// refused.
+#[test]
+fn other_users_rows_are_shown_and_never_planned() {
+    // Carol is logged on: her hive is loaded, her folder is in her profile.
+    const SID3: &str = "S-1-5-21-1000000000-2000000000-3000000000-1003";
+    const CAROL_DATA: &str = r"C:\Users\carol\AppData\Roaming\Purge Test App";
+    let mut fx = two_user_fixture(None);
+    fx.system_mut()
+        .profiles
+        .get_or_insert_with(Vec::new)
+        .push(purge_source::types::ProfileInfo {
+            sid: SID3.to_owned(),
+            path: r"C:\Users\carol".to_owned(),
+        });
+    fx.set_value(
+        &format!(r"HKU\{SID3}\Software\Purge Tests\{BROKER_NAME}"),
+        "Cache",
+        RegData::from_sz(CAROL_DATA),
+    );
+    fx.add_file(&format!(r"{CAROL_DATA}\settings.json"), 100);
+    let mut b = Broker::start(FixtureMachine::new(fx));
+    let c = b.client();
+    let scan = scan_after_uninstall(&b, &c, true);
+    let scan_id = scan["result"]["scan_id"].as_str().unwrap().to_owned();
+    let rows = all_rows(&c, &scan_id);
+    let theirs: Vec<&Value> = rows
+        .iter()
+        .filter(|row| codes(row).iter().any(|code| code == "OtherProfile"))
+        .collect();
+    let names: Vec<&str> = theirs
+        .iter()
+        .map(|row| row["display_name"].as_str().unwrap())
+        .collect();
+    for folder in [BOB_DATA, CAROL_DATA] {
+        assert!(
+            names.iter().any(|n| n.eq_ignore_ascii_case(folder)),
+            "{folder}: {names:?} in {rows:?}"
+        );
+    }
+    for row in &theirs {
+        let codes = codes(row);
+        assert!(codes.iter().any(|c| c == "ReportOnly"), "{row}");
+        assert_eq!(
+            codes.iter().filter(|c| *c == "OtherProfile").count(),
+            1,
+            "{row}"
+        );
+        assert_eq!(row["band"], "Blocked", "{row}");
+        assert_eq!(row["preselected"], false, "{row}");
+        let name = row["display_name"].as_str().unwrap().to_ascii_lowercase();
+        assert!(
+            name.starts_with(r"c:\users\bob\")
+                || name.starts_with(r"c:\users\carol\")
+                || name.starts_with(&format!(r"hku\{}\", SID2.to_ascii_lowercase()))
+                || name.starts_with(&format!(r"hku\{}\", SID3.to_ascii_lowercase())),
+            "{row}"
+        );
+        let id = row["candidate_id"].as_str().unwrap();
+        let reply = create_selected(&c, 6, &scan_id, &[id]);
+        assert_eq!(kind(&reply), "plan_refused", "{reply}");
+        assert_eq!(refusal_ids(&reply), vec![id.to_owned()], "{reply}");
+    }
+    // The scan's own rows of the interactive user are not marked.
+    assert!(
+        rows.iter()
+            .any(|row| !codes(row).iter().any(|c| c == "OtherProfile")),
+        "{rows:?}"
+    );
+    c.close();
+    b.exit(SECS);
+}
+
+/// A hive that cannot be read is a scan warning naming the user, and the scan goes on.
+#[test]
+fn an_unreadable_hive_is_a_warning_naming_the_user() {
+    let mut b = Broker::start(FixtureMachine::new(two_user_fixture(Some(
+        purge_source::types::SourceError::AccessDenied,
+    ))));
+    let c = b.client();
+    let scan = scan_after_uninstall(&b, &c, true);
+    let warnings = scan["result"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["code"] == "inventory"
+            && w["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("user bob") && m.contains("could not be read"))),
+        "{scan}"
+    );
+    // Bob's folder is still found and marked; his keys are not known.
+    let scan_id = scan["result"]["scan_id"].as_str().unwrap().to_owned();
+    let rows = all_rows(&c, &scan_id);
+    assert!(
+        rows.iter().any(|row| row["display_name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(BOB_DATA))),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().all(|row| {
+            let name = row["display_name"].as_str().unwrap().to_ascii_lowercase();
+            !name.starts_with(r"c:\users\bob\") || codes(row).iter().any(|c| c == "OtherProfile")
+        }),
+        "{rows:?}"
+    );
+    c.close();
+    b.exit(SECS);
+}

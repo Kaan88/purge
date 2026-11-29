@@ -195,6 +195,8 @@ pub(crate) fn handle<H: FlowHandler>(
     params: LeftoversScanParams,
 ) -> Result<Value, ErrorObject> {
     ctx.mark(TimingName::ScanStart);
+    // M4-PROFILES: other users' leftovers are listed only when asked for (F5), as report-only rows.
+    let other_profiles = params.other_profiles();
     let machine = flow.machine();
     let (fingerprint, mode, session, scanned) = match params {
         LeftoversScanParams::Session(params) => {
@@ -204,9 +206,9 @@ pub(crate) fn handle<H: FlowHandler>(
             // A session with no uninstaller is a forced removal the user chose (F1): there is no
             // uninstall to verify. A runnable session's forced scan is the old one, unchanged.
             let scanned = if session.runnable() {
-                engine_scan(ctx, machine, &fingerprint, mode)?
+                engine_scan(ctx, machine, &fingerprint, mode, other_profiles)?
             } else {
-                engine_scan_without_uninstaller(ctx, machine, &fingerprint)?
+                engine_scan_without_uninstaller(ctx, machine, &fingerprint, other_profiles)?
             };
             (fingerprint, mode, Some(params.session_id), scanned)
         }
@@ -219,11 +221,17 @@ pub(crate) fn handle<H: FlowHandler>(
             let fingerprint =
                 crate::refresh::record_for(machine, &params.program_id, ctx.user_sid())?
                     .ok_or_else(|| gone(IdKind::Program))?;
-            let scanned = engine_scan(ctx, machine, &fingerprint, ScanMode::External)?;
+            let scanned = engine_scan(
+                ctx,
+                machine,
+                &fingerprint,
+                ScanMode::External,
+                other_profiles,
+            )?;
             (fingerprint, ScanMode::External, None, scanned)
         }
         LeftoversScanParams::Path(params) => {
-            let (fingerprint, scanned) = folder_scan(ctx, machine, &params)?;
+            let (fingerprint, scanned) = folder_scan(ctx, machine, &params, other_profiles)?;
             (fingerprint, ScanMode::Forced, None, scanned)
         }
     };
@@ -277,12 +285,26 @@ pub(crate) fn handle<H: FlowHandler>(
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
 
+/// The engine settings of one scan: the broker's own, with the client's `other_profiles` choice
+/// (M4-PROFILES, F5). The choice only adds report-only rows marked `OtherProfile`; other users'
+/// programs protect their files whatever it is.
+pub(crate) fn scan_settings(
+    settings: &pipeline::Settings,
+    other_profiles: bool,
+) -> pipeline::Settings {
+    pipeline::Settings {
+        other_profiles,
+        ..settings.clone()
+    }
+}
+
 /// Runs the engine's scan of `fingerprint` in `mode`, with `scan.progress` lines.
 fn engine_scan<H: FlowHandler>(
     ctx: &Ctx<'_, H>,
     machine: &dyn crate::uninstall::Machine,
     fingerprint: &Fingerprint,
     mode: ScanMode,
+    other_profiles: bool,
 ) -> Result<pipeline::Scanned, ErrorObject> {
     if ctx.cancelled() {
         return Err(ErrorObject::runtime("the request was cancelled"));
@@ -297,7 +319,7 @@ fn engine_scan<H: FlowHandler>(
         fingerprint,
         mode,
         None,
-        ctx.settings(),
+        &scan_settings(ctx.settings(), other_profiles),
         &mut |line| progress.line(line),
     )
     .map_err(|e| ErrorObject::runtime(e.to_string()))
@@ -309,6 +331,7 @@ fn engine_scan_without_uninstaller<H: FlowHandler>(
     ctx: &Ctx<'_, H>,
     machine: &dyn crate::uninstall::Machine,
     fingerprint: &Fingerprint,
+    other_profiles: bool,
 ) -> Result<pipeline::Scanned, ErrorObject> {
     if ctx.cancelled() {
         return Err(ErrorObject::runtime("the request was cancelled"));
@@ -322,7 +345,7 @@ fn engine_scan_without_uninstaller<H: FlowHandler>(
         machine.sources(),
         fingerprint,
         None,
-        ctx.settings(),
+        &scan_settings(ctx.settings(), other_profiles),
         &mut |line| progress.line(line),
     )
     .map_err(|e| ErrorObject::runtime(e.to_string()))
@@ -336,6 +359,7 @@ fn folder_scan<H: FlowHandler>(
     ctx: &Ctx<'_, H>,
     machine: &dyn crate::uninstall::Machine,
     params: &ScanPathParams,
+    other_profiles: bool,
 ) -> Result<(Fingerprint, pipeline::Scanned), ErrorObject> {
     let sources = machine.sources();
     let folder = pipeline::check_folder(sources, ctx.settings(), params.path.as_str())
@@ -353,7 +377,7 @@ fn folder_scan<H: FlowHandler>(
         &folder,
         None,
         Kb::shipped(),
-        ctx.settings(),
+        &scan_settings(ctx.settings(), other_profiles),
         &mut |line| progress.line(line),
     )
     .map_err(|e| ErrorObject::runtime(e.to_string()))?;

@@ -290,6 +290,8 @@ pub struct SharedIndexes<'a> {
     sources: Sources<'a>,
     inventory: &'a InventoryDoc,
     table_cache: Option<&'a dyn TableCache>,
+    /// M4-PROFILES: the other profiles' programs, read once for every harvest of the call.
+    other_profiles: OnceCell<crate::roots::ProfileEntries>,
     ownership: OnceCell<OwnershipIndex>,
     sysobj: OnceCell<sysobj_index::SysObjectIndex>,
     /// The one reference walk the harvests of this call share ([`SharedIndexes::with_shared_walk`]);
@@ -310,6 +312,7 @@ impl<'a> SharedIndexes<'a> {
             sources,
             inventory,
             table_cache,
+            other_profiles: OnceCell::new(),
             ownership: OnceCell::new(),
             sysobj: OnceCell::new(),
             walk: None,
@@ -389,6 +392,13 @@ impl<'a> SharedIndexes<'a> {
     /// The MSI table cache.
     pub fn table_cache(&self) -> Option<&'a dyn TableCache> {
         self.table_cache
+    }
+
+    /// The other profiles' programs (M4-PROFILES), read on the first call: every other user's hive is
+    /// opened once per engine call, however many programs it harvests.
+    pub fn other_profiles(&self) -> &crate::roots::ProfileEntries {
+        self.other_profiles
+            .get_or_init(|| crate::roots::ProfileEntries::read(self.sources.sys))
     }
 
     /// The ownership index, built on the first call.
@@ -677,7 +687,8 @@ fn harvest_report_shared(
         BTreeMap::new()
     });
     let env = env_map(&env_vars);
-    let (root_env, root_warnings) = RootEnv::from_sources(reg, sys, entry, inventory);
+    let (root_env, root_warnings) =
+        RootEnv::from_sources_with(reg, sys, entry, inventory, shared.other_profiles());
     warnings.extend(root_warnings);
     let guard = root_env.guard();
 

@@ -189,6 +189,11 @@ pub struct Settings {
     /// The background build of the local baseline that this engine process started
     /// ([`baseline::start_local_build`]); `None` when it started none.
     pub local_build: Option<LocalBuild>,
+    /// M4-PROFILES (F5): a scan also lists the app's folders and `Software` keys in every other user's
+    /// profile, as report-only rows that are never removed (`purge_scan::other_profiles`). Off by
+    /// default; the broker sets it from `leftovers.scan`'s `other_profiles`. The protection of other
+    /// users' programs does not depend on it.
+    pub other_profiles: bool,
 }
 
 /// Where the directories an elevated engine trusts must lie ([`Settings::volume_rule`]).
@@ -2960,7 +2965,21 @@ fn run_scan_threads<'scope, 'env>(
     }
     exclude.extend(fp.co_removed.iter().map(|c| &c.app.program_id));
     let base_deny = DenyList::compile(&guard);
-    let others = other_apps(&inv.doc.entries, &exclude, &env_map, &guard, &base_deny);
+    let mut others = other_apps(&inv.doc.entries, &exclude, &env_map, &guard, &base_deny);
+    // M4-PROFILES (a): the programs of every other profile protect their files too, also those of a
+    // user who is not logged on (the inventory reads the loaded hives only).
+    let profiles = purge_harvest::roots::OtherProfiles::read(
+        sources.sys,
+        Some(fp.user_sid.as_str()).filter(|sid| !sid.trim().is_empty()),
+    );
+    warnings.extend(profiles.warnings.iter().cloned());
+    others.extend(other_apps(
+        &profiles.entries_not_in(&inv.doc.entries),
+        &exclude,
+        &env_map,
+        &guard,
+        &base_deny,
+    ));
     guard.other_app_roots = others
         .iter()
         .flat_map(|app| {
@@ -3067,6 +3086,30 @@ fn run_scan_threads<'scope, 'env>(
             found_by[position] = Some(found);
         }
     }
+    // M4-PROFILES (b): with the flag, the app's folders and keys in the other users' profiles, by
+    // the same attribution, as report-only rows marked `OtherProfile`. After the catalog, so the
+    // catalog's documents stay as they were.
+    let in_other_profiles = if settings.other_profiles {
+        let views: Vec<purge_scan::other_profiles::ProfileView<'_>> = profiles
+            .profiles
+            .iter()
+            .map(|p| purge_scan::other_profiles::ProfileView {
+                sid: &p.sid,
+                user: &p.user,
+                hive: p.hive.as_ref().map(|h| h.reg.as_ref()),
+            })
+            .collect();
+        ext.at_scanner(u32::try_from(scanners.len() + 1).unwrap_or(u32::MAX));
+        let found = purge_scan::other_profiles::scan(&ctx, &app, &views);
+        step.done(&format!(
+            "scan: {} item(s) in {} other user profile(s)",
+            found.len(),
+            views.len()
+        ));
+        found
+    } else {
+        Vec::new()
+    };
     let mut candidates = Vec::new();
     let mut per_scanner = Vec::new();
     for (scanner, found) in scanners.iter().zip(found_by) {
@@ -3107,6 +3150,7 @@ fn run_scan_threads<'scope, 'env>(
             ext.ownership.unreadable().len()
         ));
     }
+    candidates.extend(in_other_profiles);
     // M4-KB-MATCH: the packs add rows only where no scanner has one, and their protective rules
     // mark or block the candidates of every scanner.
     purge_scan::x_kb::settle(&ctx, &mut candidates);
@@ -3121,7 +3165,7 @@ fn run_scan_threads<'scope, 'env>(
             "scan: the deny-list could not be built ({why}); every target is Blocked"
         ));
     }
-    let user_sid = Some(fp.user_sid.as_str()).filter(|s| !s.is_empty());
+    let user_sid = Some(fp.user_sid.trim()).filter(|s| !s.is_empty());
     let baseline_trust = BaselineTrust::for_policy(
         ctx.absence_trust(),
         fp.harvest_trust(
@@ -3771,6 +3815,70 @@ mod tests {
                 r"C:\Program Files\Probe\uninst.exe",
             )
             .key(&format!(r"HKU\{SID}\Software"))
+    }
+
+    /// M4-PROFILES (a), Fable review F6: the scan's own protection, apart from the harvest's. The
+    /// fingerprint is harvested before Bob (not logged on) registered a program in Probe's directory;
+    /// the scan then knows Bob's program from his hive and keeps every item in that directory, naming
+    /// it. Without Bob nothing names him (removing the scan's reading of other profiles fails this).
+    #[test]
+    fn a_scan_protects_another_users_install_the_harvest_never_saw() {
+        const BOB: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+        let probe = r"C:\Program Files\Probe";
+        let alone = probe_machine()
+            .profile(SID, r"C:\Users\tester")
+            .profile(BOB, r"C:\Users\bob")
+            .build();
+        let sources = Sources {
+            reg: &alone,
+            fs: &alone,
+            sys: &alone,
+        };
+        let settings = Settings::default();
+        let fp = harvest(sources, "Probe", Kb::shipped(), &settings, &mut |_| {})
+            .unwrap()
+            .report
+            .fingerprint;
+        let in_probe = |c: &&Candidate| match &c.target {
+            Target::Path { path } => prefix::is_same(path, probe) || prefix::is_inside(path, probe),
+            _ => false,
+        };
+        let band = |c: &Candidate| c.decision.as_ref().expect("decided").band;
+        let names_bob = |c: &Candidate| {
+            c.blockers.iter().any(|b| {
+                matches!(
+                    b,
+                    purge_model::Blocker::InsideOtherApp { app }
+                        | purge_model::Blocker::ContainsOtherApp { app }
+                        if app == "Probe (installed for bob)"
+                )
+            })
+        };
+        let scanned = scan(sources, &fp, ScanMode::Forced, None, &settings, &mut |_| {}).unwrap();
+        let control: Vec<&Candidate> = scanned.built.scan.items.iter().filter(in_probe).collect();
+        assert!(!control.is_empty(), "the control has Probe's directory");
+        assert!(control.iter().all(|c| !names_bob(c)), "{control:#?}");
+
+        let mut with_bob = alone.clone();
+        let mut hive = Fixture::new();
+        let key = format!(r"HKU\{BOB}\Software\Microsoft\Windows\CurrentVersion\Uninstall\Probe");
+        hive.set_value(&key, "DisplayName", RegData::from_sz("Probe"));
+        hive.set_value(&key, "InstallLocation", RegData::from_sz(probe));
+        with_bob.set_offline_profile_hive(BOB, hive);
+        let sources = Sources {
+            reg: &with_bob,
+            fs: &with_bob,
+            sys: &with_bob,
+        };
+        let scanned = scan(sources, &fp, ScanMode::Forced, None, &settings, &mut |_| {}).unwrap();
+        let kept: Vec<&Candidate> = scanned.built.scan.items.iter().filter(in_probe).collect();
+        // Bob's root is one of the other apps' now: the directory is either not offered at all or
+        // kept naming him. Without the scan's own reading of other profiles it would come back as
+        // in the control, naming nobody.
+        for c in kept {
+            assert_eq!(band(c), purge_model::Band::Blocked, "{:?}", c.target);
+            assert!(names_bob(c), "{:?}: {:?}", c.target, c.blockers);
+        }
     }
 
     /// The scan makes the reference walk once and builds the MSI ownership index once (C-SCANEXT): the

@@ -48,6 +48,8 @@ fn map_offreg(e: OffregError) -> SourceError {
                 SourceError::Other(w.0)
             }
         }
+        // Only `open_profile_hive` refuses a file; the default hive is opened with `open`.
+        OffregError::Refused(why) => SourceError::InvalidPath(format!("hive file refused: {why}")),
     }
 }
 
