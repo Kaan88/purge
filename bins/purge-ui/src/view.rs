@@ -108,6 +108,9 @@ pub struct Dropdowns {
     /// UI-FULLFROST: what the backdrop covers.
     pub covers: Dropdown<usize>,
     pub restore: Dropdown<usize>,
+    /// M4-SETTINGS: where the restore-point box starts, and scan or ask.
+    pub pref_restore: Dropdown<usize>,
+    pub after: Dropdown<usize>,
 }
 
 pub const DD_SORT: Id = Id("SortButton", 0);
@@ -119,7 +122,12 @@ pub const DD_BACKDROP: Id = Id("BackdropChoice", 0);
 // UI-FULLFROST.
 pub const DD_COVERS: Id = Id("BackdropCoversChoice", 0);
 pub const DD_RESTORE: Id = Id("RestorePointBox", 0);
-pub const DD_ALL: [Id; 8] = [
+// M4-SETTINGS.
+pub const DD_PREF_RESTORE: Id = Id("PrefRestorePoint", 0);
+pub const DD_AFTER: Id = Id("PrefAfterUninstall", 0);
+pub const DD_ALL: [Id; 10] = [
+    DD_PREF_RESTORE,
+    DD_AFTER,
     DD_SORT,
     DD_THEME,
     DD_DESIGN,
@@ -152,6 +160,11 @@ impl Dropdowns {
             backdrop: of(titles::<Backdrop>()),
             covers: of(titles::<Covers>()),
             restore: of(RESTORE_MODES.iter().map(|s| s.to_string()).collect()),
+            pref_restore: of(RESTORE_MODES.iter().map(|s| s.to_string()).collect()),
+            after: of(crate::screens::AFTER_TITLES
+                .iter()
+                .map(|s| s.to_string())
+                .collect()),
         }
     }
 
@@ -165,6 +178,8 @@ impl Dropdowns {
             DD_BACKDROP => Some(&mut self.backdrop),
             DD_COVERS => Some(&mut self.covers),
             DD_RESTORE => Some(&mut self.restore),
+            DD_PREF_RESTORE => Some(&mut self.pref_restore),
+            DD_AFTER => Some(&mut self.after),
             _ => None,
         }
     }
@@ -180,6 +195,8 @@ impl Dropdowns {
             (DD_BACKDROP, &self.backdrop),
             (DD_COVERS, &self.covers),
             (DD_RESTORE, &self.restore),
+            (DD_PREF_RESTORE, &self.pref_restore),
+            (DD_AFTER, &self.after),
         ]
         .into_iter()
         .find(|(_, d)| d.is_open())
@@ -201,6 +218,14 @@ impl Dropdowns {
         set(&mut self.backdrop, Choice::index(m.prefs.backdrop));
         set(&mut self.covers, m.prefs.glass.covers.index());
         set(&mut self.restore, m.flow_restore_index());
+        set(
+            &mut self.pref_restore,
+            crate::prefs::restore_index(m.prefs.restore_point),
+        );
+        set(
+            &mut self.after,
+            crate::prefs::after_index(m.prefs.after_uninstall),
+        );
     }
 }
 

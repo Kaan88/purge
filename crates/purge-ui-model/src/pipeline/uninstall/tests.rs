@@ -880,3 +880,163 @@ fn record_phases_read_plainly() {
         assert_eq!(record_phase_text(phase), text, "{phase:?}");
     }
 }
+
+// ---- M4-SETTINGS: where a run's choices start (docs/M4_PLAN.md F7) ----------------------------------
+
+fn with_start(start: StartValues) -> UninstallController {
+    let mut c = UninstallController::new();
+    c.set_start_values(start);
+    c
+}
+
+fn broker_rig() -> Rig {
+    Rig::new(
+        Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+        Medium::new(),
+    )
+}
+
+fn asking() -> StartValues {
+    StartValues {
+        after_uninstall: AfterUninstall::Ask,
+        ..StartValues::default()
+    }
+}
+
+#[test]
+fn the_start_values_reach_the_confirm_dialog_and_the_next_run_starts_from_them_again() {
+    let start = StartValues {
+        quiet: false,
+        restore_point: RestorePoint::Always,
+        after_uninstall: AfterUninstall::Scan,
+    };
+    let mut rig = broker_rig();
+    let mut c = with_start(start);
+    assert_eq!(c.restore_point(), RestorePoint::Always, "before any run");
+    begin(&mut rig, &mut c);
+    let confirmation = rig.next_confirmation();
+    assert!(confirmation.quiet_available && !confirmation.quiet);
+    assert_eq!(confirmation.command, COMMAND);
+    assert_eq!(confirmation.restore_point, RestorePoint::Always);
+
+    // This run's own answer wins, all the way to the Leftovers page.
+    answer(&mut rig, &mut c, true, RestorePoint::Off);
+    assert!(rig.broker.run_quiet);
+    assert_eq!(rig.broker.run_restore_point, Some(RestorePoint::Off));
+    let outcome = c.completed_outcome().expect("an outcome");
+    assert_eq!(outcome.restore_point, RestorePoint::Off);
+
+    // The next run starts from the setting again.
+    begin(&mut rig, &mut c);
+    let confirmation = rig.next_confirmation();
+    assert!(!confirmation.quiet);
+    assert_eq!(confirmation.restore_point, RestorePoint::Always);
+}
+
+#[test]
+fn a_change_of_the_setting_leaves_the_run_on_the_page_as_it_is() {
+    let mut rig = broker_rig();
+    let mut c = UninstallController::new();
+    begin(&mut rig, &mut c);
+    rig.next_confirmation();
+    c.set_start_values(StartValues {
+        restore_point: RestorePoint::Off,
+        ..StartValues::default()
+    });
+    assert_eq!(c.restore_point(), RestorePoint::HighRisk);
+}
+
+#[test]
+fn ask_sends_no_scan_until_the_user_asks() {
+    let mut rig = broker_rig();
+    let mut c = with_start(asking());
+    run_through(&mut rig, &mut c);
+
+    assert_eq!(rig.broker.run_calls, 1);
+    assert_eq!(rig.broker.scan_calls, 0, "nothing scans by itself");
+    assert!(c.is_asking() && !c.is_busy() && c.completed_outcome().is_none());
+    assert!(c.has_broker(), "the session waits");
+    assert_eq!(c.state_of(UninstallStep::Run), StepState::Done);
+    assert_eq!(c.state_of(UninstallStep::CheckGone), StepState::Done);
+    assert_eq!(c.state_of(UninstallStep::FindLeftovers), StepState::Pending);
+    assert!(single(&c).can_find);
+    assert_eq!(rig.ended.len(), 1, "the program left the list as ever");
+    // Nothing else that would re-read the program starts.
+    assert!(c.recheck().is_empty() && c.is_asking());
+
+    let requests = c.find();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [PipelineRequest::Scan { forced: false, .. }]
+        ),
+        "{requests:?}"
+    );
+    rig.pump(&mut c, requests);
+    assert_eq!(rig.broker.scan_calls, 1);
+    assert!(!c.is_asking());
+    assert!(c.notices().is_empty(), "{:?}", c.notices());
+    assert_eq!(c.completed_outcome().map(|o| o.mode), Some(ScanMode::Post));
+    assert!(c.find().is_empty(), "once");
+}
+
+#[test]
+fn ask_keeps_the_forced_mode_on_the_medium_route() {
+    let mut rig = Rig::new(
+        Broker::new(prepared_for(Route::Medium, Some(QUIET))),
+        Medium::with(route_of(Route::Medium, COMMAND, Some(QUIET))),
+    );
+    let mut c = with_start(asking());
+    run_through(&mut rig, &mut c);
+    assert_eq!(rig.broker.observed_calls, 1);
+    assert_eq!(rig.broker.scan_calls, 0);
+    assert!(c.is_asking());
+    let requests = c.find();
+    rig.pump(&mut c, requests);
+    assert_eq!(rig.broker.scan_calls, 1);
+    assert!(!rig.broker.scan_forced);
+}
+
+#[test]
+fn ask_with_parts_left_scans_forced_when_asked() {
+    let mut rig = broker_rig();
+    rig.broker.run = run_result(0, "Success", false, false);
+    let mut c = with_start(asking());
+    run_through(&mut rig, &mut c);
+    assert_eq!(rig.broker.scan_calls, 0);
+    let requests = c.find();
+    rig.pump(&mut c, requests);
+    assert!(rig.broker.scan_forced);
+}
+
+#[test]
+fn a_session_that_ends_while_the_scan_waits_says_so_and_offers_no_second_uninstall() {
+    let mut rig = broker_rig();
+    let mut c = with_start(asking());
+    run_through(&mut rig, &mut c);
+    c.on_broker_ended();
+    assert!(!c.is_asking() && c.find().is_empty());
+    let notice = single(&c);
+    assert!(!notice.can_find && !notice.can_start_over && !notice.can_retry);
+    assert_eq!(notice.message, strings::ENDED_BEFORE_LEFTOVERS);
+    assert_eq!(rig.broker.scan_calls, 0);
+}
+
+/// Where a run has no restore-point box, the setting only ever adds one.
+#[test]
+fn without_a_box_the_setting_adds_a_restore_point_and_never_takes_one_away() {
+    for (set, without) in [
+        (RestorePoint::Off, RestorePoint::HighRisk),
+        (RestorePoint::HighRisk, RestorePoint::HighRisk),
+        (RestorePoint::Always, RestorePoint::Always),
+    ] {
+        let start = StartValues {
+            restore_point: set,
+            ..StartValues::default()
+        };
+        assert_eq!(start.restore_point_without_box(), without);
+        let mut page = crate::pipeline::UninstallPage::new();
+        page.set_start_values(start);
+        assert_eq!(page.force_controller().restore_point(), without);
+    }
+}

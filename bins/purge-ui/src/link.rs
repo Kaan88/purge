@@ -538,6 +538,11 @@ impl Link {
             model.settings.facts.engine = Some(s.hello.hello.version.clone());
             model.settings.facts.policy = Some(s.hello.hello.policy_version.clone());
         }
+        // M4 F7: the sample engine's hello too (the About line says "sample data" then), never
+        // the stand-in's after a failure.
+        if !matches!(self.mode, Mode::Fallback(_)) {
+            model.settings.facts.baseline = Some(crate::screens::baseline_line(&s.hello.hello));
+        }
         let pr = &mut model.programs;
         let r = pr.page.set_engine(EngineState {
             live,
@@ -760,6 +765,7 @@ impl Link {
 
     /// A request of the removed-program check.
     fn check(&mut self, model: &mut Model, check: RemovedRequest) {
+        let other_profiles = model.prefs.scan_other_profiles();
         let pr = &mut model.programs;
         let broker_call = |link: &mut Link, call: PipeCall, what: Pending| -> bool {
             let Some(session) = link.broker.session(Owner::Removed).cloned() else {
@@ -789,7 +795,7 @@ impl Link {
             RemovedRequest::ScanStored { program_id } => {
                 let call = PipeCall::LeftoversScan(LeftoversScanParams::Stored(ScanStoredParams {
                     program_id,
-                    other_profiles: false,
+                    other_profiles,
                 }));
                 if !broker_call(self, call, Pending::CheckScan) {
                     let r = pr.page.on_check_scan(Err(no_session()));

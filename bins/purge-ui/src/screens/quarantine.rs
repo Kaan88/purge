@@ -2,7 +2,8 @@
 //! `purge-ui-model`'s `VaultModel` (UI-PAGES2): a card per volume with its use against its cap,
 //! the cleanups that hold something with their days-left rings, and a pane with the selected
 //! cleanup's actions ("Put back…", "Delete now…" with its choice, "Choose items…") and, once read,
-//! its quarantined items, each with its own "Delete now…".
+//! its quarantined items, each with its own "Delete now…". The header also has "Empty
+//! quarantine…" (docs/M4_PLAN.md F7): everything held, in one request the broker asks about.
 
 use mdshared_ui::gfx::{Face, Rect, Rgb};
 use mdshared_ui::glyph;
@@ -61,13 +62,23 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 
     let y = content.y + 38.0;
     let review = page.review_button();
-    let list = [(
-        id("ReviewButton"),
-        text::REVIEW_AND_DELETE,
-        Style::Standard,
-        Some(glyph::DELETE),
-        review.enabled,
-    )];
+    let can_empty = page.can_empty();
+    let list = [
+        (
+            id("ReviewButton"),
+            text::REVIEW_AND_DELETE,
+            Style::Standard,
+            Some(glyph::DELETE),
+            review.enabled,
+        ),
+        (
+            id("EmptyQuarantineButton"),
+            text::EMPTY_QUARANTINE,
+            Style::Standard,
+            None,
+            can_empty,
+        ),
+    ];
     let bx = ui.buttons_right(right, y - BUTTON_H / 2.0, &list);
     if let Some(tip) = review.tooltip
         && let Some(c) = ui

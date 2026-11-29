@@ -46,6 +46,53 @@ impl UninstallStep {
     ];
 }
 
+/// What happens once the uninstaller has run and the broker has checked (docs/M4_PLAN.md F7,
+/// "After uninstalling").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AfterUninstall {
+    /// The leftover scan starts at once.
+    #[default]
+    Scan,
+    /// The page shows the uninstall's result with "Find leftovers"; no scan is asked for until the
+    /// user does.
+    Ask,
+}
+
+/// Where a run's choices start (docs/M4_PLAN.md F7): the Settings page's values. Each is only a
+/// start; the confirm dialog and the page change it for the run on screen, and the next run starts
+/// from these again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartValues {
+    /// The quiet switch, for a program that has a quiet command.
+    pub quiet: bool,
+    /// The restore-point box.
+    pub restore_point: RestorePoint,
+    /// Scan at once, or ask first.
+    pub after_uninstall: AfterUninstall,
+}
+
+impl Default for StartValues {
+    fn default() -> Self {
+        Self {
+            quiet: true,
+            restore_point: RestorePoint::HighRisk,
+            after_uninstall: AfterUninstall::Scan,
+        }
+    }
+}
+
+impl StartValues {
+    /// The restore point of a cleanup that has no box to change it in (a forced removal, a scan of
+    /// a program removed outside Purge): the setting may add a restore point there ("Always"),
+    /// never take the default one away.
+    pub fn restore_point_without_box(&self) -> RestorePoint {
+        match self.restore_point {
+            RestorePoint::Always => RestorePoint::Always,
+            RestorePoint::Off | RestorePoint::HighRisk => RestorePoint::HighRisk,
+        }
+    }
+}
+
 /// How one step of the stepper stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StepState {
@@ -86,6 +133,9 @@ pub struct UninstallNotice {
     /// The bar offers "Force remove…": the program has no uninstaller that can run (M4 F1). It
     /// opens the force-remove dialog, whose tick box the user still has to tick.
     pub can_force_remove: bool,
+    /// The bar offers "Find leftovers": the uninstaller has run and the scan waits for the user
+    /// ([`AfterUninstall::Ask`]). Such a bar cannot be closed: it holds the only such button.
+    pub can_find: bool,
 }
 
 impl UninstallNotice {
@@ -100,6 +150,7 @@ impl UninstallNotice {
             can_force: false,
             can_start_over: false,
             can_force_remove: false,
+            can_find: false,
         }
     }
 
@@ -383,6 +434,9 @@ pub struct UninstallController {
     prepared: Option<Prepared>,
     retry: RetryStage,
     force: bool,
+    start: StartValues,
+    /// [`AfterUninstall::Ask`]: the scan the user has not asked for yet, with its forced mode.
+    asking: Option<bool>,
     busy: bool,
     has_broker: bool,
     detached: bool,
@@ -421,6 +475,8 @@ impl UninstallController {
             prepared: None,
             retry: RetryStage::None,
             force: false,
+            start: StartValues::default(),
+            asking: None,
             busy: false,
             has_broker: false,
             detached: false,
@@ -492,6 +548,25 @@ impl UninstallController {
     /// The restore-point choice carried to the leftovers page's `plan.execute`.
     pub fn restore_point(&self) -> RestorePoint {
         self.restore_point
+    }
+
+    /// Where the next run's choices start.
+    pub fn start_values(&self) -> StartValues {
+        self.start
+    }
+
+    /// Takes the Settings page's start values. A run on the page keeps its own choices; with none
+    /// yet, the page's restore-point box shows the new start.
+    pub fn set_start_values(&mut self, start: StartValues) {
+        self.start = start;
+        if self.target.is_none() {
+            self.restore_point = start.restore_point;
+        }
+    }
+
+    /// True while the uninstaller has run and the scan waits for "Find leftovers".
+    pub fn is_asking(&self) -> bool {
+        self.asking.is_some()
     }
 
     /// Every bar of this run, newest last; an [`NoticeKind::Error`] one blocks the run.
@@ -606,7 +681,8 @@ impl UninstallController {
 
     /// The safety-net choices of the page before the confirmation is answered.
     pub fn set_choice(&mut self, quiet: bool, restore_point: RestorePoint) {
-        if self.quiet_available {
+        // Once the uninstaller has run, only the cleanup's choice is left to change.
+        if self.quiet_available && self.asking.is_none() {
             self.quiet = quiet;
         }
         self.restore_point = restore_point;
@@ -619,7 +695,9 @@ impl UninstallController {
         if self.waiting == Some(Waiting::Confirm) {
             return self.answer(UninstallAnswer::recheck(self.quiet, self.restore_point));
         }
-        if self.target.is_none() || self.prepared.is_none() || self.busy {
+        // After the uninstaller has run there is nothing left to check before it, and a new record
+        // would lose the scan that waits for the user.
+        if self.target.is_none() || self.prepared.is_none() || self.busy || self.asking.is_some() {
             return vec![];
         }
         self.busy = true;
@@ -629,6 +707,23 @@ impl UninstallController {
         self.set_step(UninstallStep::Record, StepState::Pending, None);
         let mut out = vec![];
         self.gather(&mut out);
+        out
+    }
+
+    /// "Find leftovers" ([`AfterUninstall::Ask`]): the scan the run would have made at once.
+    pub fn find(&mut self) -> Vec<PipelineRequest> {
+        if self.busy {
+            return vec![];
+        }
+        let Some(forced) = self.asking.take() else {
+            return vec![];
+        };
+        self.busy = true;
+        self.notices.retain(|n| !n.can_find);
+        self.clear_errors();
+        self.stage_rerun();
+        let mut out = vec![];
+        self.find_leftovers(forced, &mut out);
         out
     }
 
@@ -684,6 +779,19 @@ impl UninstallController {
     /// was still possible) gets a bar that offers "Start over".
     pub fn on_broker_ended(&mut self) {
         let had = std::mem::take(&mut self.has_broker);
+        if had && let Some(forced) = self.asking.take() {
+            // The scan that waited went with the session. A program that is gone cannot be run
+            // through again, so only one with parts left is offered "Start over".
+            self.notices.retain(|n| !n.can_find);
+            let mut notice = UninstallNotice::new(
+                NoticeKind::Error,
+                strings::BROKER_ENDED_TITLE,
+                strings::ENDED_BEFORE_LEFTOVERS,
+            );
+            notice.can_start_over = forced;
+            self.add_notice(notice);
+            return;
+        }
         if had && !self.busy && self.target.is_some() && self.completed.is_none() {
             self.retry = RetryStage::None;
             self.notices.retain(|n| !n.can_retry && !n.can_force);
@@ -963,7 +1071,7 @@ impl UninstallController {
         if result.outcome == RunOutcome::SuccessReboot || result.exit_code == Some(3010) {
             self.add_notice(restart_notice());
         }
-        self.find_leftovers(!gone, &mut out);
+        self.after_run(!gone, &mut out);
         out
     }
 
@@ -1042,7 +1150,7 @@ impl UninstallController {
         if run.outcome == RunOutcome::SuccessReboot {
             self.add_notice(restart_notice());
         }
-        self.find_leftovers(!gone, &mut out);
+        self.after_run(!gone, &mut out);
         out
     }
 
@@ -1174,7 +1282,7 @@ impl UninstallController {
 
     fn finish_prepare(&mut self, out: &mut Vec<PipelineRequest>) {
         self.quiet_available = self.quiet_command.as_deref().is_some_and(|q| !q.is_empty());
-        self.quiet = self.quiet_available;
+        self.quiet = self.quiet_available && self.start.quiet;
         let medium = self
             .prepared
             .as_ref()
@@ -1294,6 +1402,31 @@ impl UninstallController {
                 strings::STILL_INSTALLED_TITLE,
                 strings::STILL_INSTALLED_MESSAGE,
             ));
+        }
+    }
+
+    /// The uninstaller ran and was checked: scan now, or wait for "Find leftovers".
+    fn after_run(&mut self, forced: bool, out: &mut Vec<PipelineRequest>) {
+        match self.start.after_uninstall {
+            AfterUninstall::Scan => self.find_leftovers(forced, out),
+            AfterUninstall::Ask => {
+                self.force = forced;
+                self.asking = Some(forced);
+                self.set_step(
+                    UninstallStep::FindLeftovers,
+                    StepState::Pending,
+                    Some(strings::WAITS_FOR_FIND.into()),
+                );
+                self.current_step = UninstallStep::FindLeftovers;
+                let mut notice = UninstallNotice::new(
+                    NoticeKind::Info,
+                    strings::ASK_TITLE,
+                    strings::ASK_MESSAGE,
+                );
+                notice.can_find = true;
+                self.add_notice(notice);
+                self.end();
+            }
         }
     }
 
@@ -1429,6 +1562,8 @@ impl UninstallController {
         self.target = Some(target);
         self.prepared = None;
         self.force = false;
+        self.asking = None;
+        self.restore_point = self.start.restore_point;
         self.retry = RetryStage::None;
         self.waiting = None;
         self.active_step = None;

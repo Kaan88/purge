@@ -9,6 +9,13 @@
 //! "Uninstalling": its state line, "Record now" with the run's progress and Cancel, the run's bar
 //! and the programs it could not record ([`records_card`]).
 //!
+//! M4-SETTINGS (docs/M4_PLAN.md F7) adds the choices that work: where a run's quiet switch and
+//! restore-point box start (`PrefQuietSwitch`, `PrefRestorePoint`), scan or ask after the
+//! uninstaller (`PrefAfterUninstall`), the weak matches' start (`PrefWeakSwitch`), other
+//! profiles once the broker serves them (`PrefOtherProfilesSwitch`,
+//! [`crate::prefs::OTHER_PROFILES_SERVED`]), and the About card's baseline line
+//! (`AboutBaselineText`).
+//!
 //! Every choice applies at once, to the whole window, and is saved (`prefs`). Nothing here
 //! pretends: a row whose subject this version does not let the user change says so and stays as
 //! it is (DECISIONS 2026-11-24, "nothing on screen may pretend").
@@ -24,6 +31,7 @@ use mdshared_ui::toggle::TOGGLE_W;
 use crate::look::{Choice, Design, Preset};
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Role, Style, Ui, grow, id};
+use crate::view::{DD_AFTER, DD_PREF_RESTORE};
 use crate::view::{DD_BACKDROP, DD_DESIGN, DD_PRESET, DD_THEME, DD_TRANSITION, View};
 // UI-FULLFROST.
 use crate::view::DD_COVERS;
@@ -38,10 +46,14 @@ const PREVIEW_H: f32 = 132.0;
 const SWATCH: f32 = 26.0;
 /// The About card: the version line, the credit line and the third-party notices link.
 const ABOUT_H: f32 = 104.0;
+/// M4-SETTINGS: the About card's baseline line, when `engine.hello` answered.
+const BASELINE_H: f32 = 22.0;
 
 /// What a row holds at its right.
 enum Control {
     Dropdown(Id),
+    /// M4-SETTINGS: a switch, and its position.
+    Switch(Id, bool),
     /// A switch the user cannot turn: what it says is a fact of this version.
     Locked(Id, bool),
     Button(Id, &'static str),
@@ -115,17 +127,7 @@ fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
             .chain(glass_rows(m))
             .collect(),
         ),
-        (
-            "Uninstalling",
-            vec![
-                row(
-                    "Ask before every uninstall",
-                    "Always on: nothing reaches the pipeline without the confirmation.",
-                    Control::Locked(id("ConfirmEach"), true),
-                ),
-                row("What Purge ticks for you", "", Control::Facts(TICKS)),
-            ],
-        ),
+        ("Uninstalling", uninstalling_rows(m)),
         (
             "Quarantine",
             vec![row(
@@ -160,7 +162,7 @@ fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
 fn control_room(ui: &mut Ui, row: &Row, w: f32) -> f32 {
     let control_w = match &row.control {
         Control::Dropdown(_) | Control::Covers(_) | Control::Strength(..) => DD_W.min(w * 0.4),
-        Control::Locked(..) => TOGGLE_W,
+        Control::Locked(..) | Control::Switch(..) => TOGGLE_W,
         Control::Button(_, label) => ui.button_w(label, None),
         Control::Facts(_) => 0.0,
     };
@@ -231,6 +233,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         0.0
     };
     let records_h = records_height(ui, m, w);
+    let baseline = m.settings.facts.baseline.as_deref();
+    let about_h = ABOUT_H + baseline.map_or(0.0, |_| BASELINE_H);
     let total: f32 = heights
         .iter()
         .map(|hs| LABEL_H + hs.iter().sum::<f32>() + GAP)
@@ -240,7 +244,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         + GAP
         + PREVIEW_H
         + LABEL_H
-        + ABOUT_H
+        + about_h
         + 8.0
         + exp_h
         + 24.0;
@@ -300,7 +304,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 
     section_label(ui, left, y, w, "About");
     y += LABEL_H;
-    let about = Rect::new(left, y, w, ABOUT_H);
+    let about = Rect::new(left, y, w, about_h);
     ui.card(about);
     let line = about_line(m);
     let line = ui.p.elide(Face::Ui, 14.0, &line, w - 36.0);
@@ -325,13 +329,27 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         pal.muted,
         w - 36.0,
     );
+    if let Some(whole) = baseline {
+        let shown = ui.p.elide(Face::Ui, 12.0, whole, w - 36.0);
+        ui.text(
+            id("AboutBaselineText"),
+            Face::Ui,
+            12.0,
+            about.x + 18.0,
+            about.y + 70.0,
+            &shown,
+            pal.muted,
+            w - 36.0,
+        );
+        ui.say_whole(whole);
+    }
     ui.link(
         id("ThirdPartyNoticesLink"),
         about.x + 18.0,
-        about.y + 66.0,
+        about.y + about_h - ABOUT_H + 66.0,
         "Third-party notices",
     );
-    y += ABOUT_H + 8.0;
+    y += about_h + 8.0;
 
     if v.dev {
         let area = Rect::new(left, y, w, exp_h - 8.0);
@@ -416,6 +434,78 @@ pub fn about_line(m: &Model) -> String {
         parts.push("sample data".to_string());
     }
     parts.join(" \u{b7} ")
+}
+
+/// M4-SETTINGS: what `engine.hello` says of the Windows baseline, as the About card says it.
+pub fn baseline_line(hello: &purge_rpc::EngineHello) -> String {
+    use purge_model::BaselineTrust;
+    use purge_rpc::BaselineBuild;
+    let what = match hello.baseline.baseline_trust {
+        BaselineTrust::Exact => "one made for exactly this Windows",
+        BaselineTrust::Merged => "this PC's own, with one of a near Windows",
+        BaselineTrust::Local => "this PC's own",
+        BaselineTrust::None => "none for this Windows",
+    };
+    let building = matches!(
+        hello.baseline.baseline_build,
+        BaselineBuild::Checking | BaselineBuild::Building { .. }
+    );
+    let more = if building {
+        ". This PC's own was being made when Purge started."
+    } else {
+        ""
+    };
+    format!("Windows baseline: {what}{more}")
+}
+
+/// The titles of "After uninstalling", in its drop-down's order.
+pub const AFTER_TITLES: [&str; 2] = ["Scan for leftovers", "Ask"];
+
+/// The "Uninstalling" card: the rule that cannot be changed, the choices a run starts from, and
+/// what Purge ticks.
+fn uninstalling_rows(m: &Model) -> Vec<Row> {
+    let row = |title, detail: &str, control| Row {
+        title,
+        detail: detail.to_string(),
+        control,
+    };
+    let p = &m.prefs;
+    let mut rows = vec![
+        row(
+            "Ask before every uninstall",
+            "Always on: nothing reaches the pipeline without the confirmation.",
+            Control::Locked(id("ConfirmEach"), true),
+        ),
+        row(
+            "Prefer quiet uninstall",
+            "Where the confirmation's quiet switch starts, for a program that has a quiet command.",
+            Control::Switch(id("PrefQuietSwitch"), p.prefer_quiet),
+        ),
+        row(
+            "Restore point",
+            "Where the confirmation's restore-point choice starts. A forced removal and a program removed outside Purge have no choice of their own: \"Always\" applies to them, \"Off\" does not.",
+            Control::Dropdown(DD_PREF_RESTORE),
+        ),
+        row(
+            "After uninstalling",
+            "Scan for leftovers at once, or show the result first with \"Find leftovers\".",
+            Control::Dropdown(DD_AFTER),
+        ),
+        row(
+            "Show weak matches",
+            "Whether a leftover list starts with the weak matches shown. They are never ticked for you.",
+            Control::Switch(id("PrefWeakSwitch"), p.show_weak),
+        ),
+    ];
+    if crate::prefs::OTHER_PROFILES_SERVED {
+        rows.push(row(
+            "Include other user profiles",
+            "Also list what other users of this PC have of the program. Listed only: nothing of theirs can be moved.",
+            Control::Switch(id("PrefOtherProfilesSwitch"), p.other_profiles),
+        ));
+    }
+    rows.push(row("What Purge ticks for you", "", Control::Facts(TICKS)));
+    rows
 }
 
 /// The name over a group of settings. The soft look sets it small and in capitals.
@@ -672,11 +762,15 @@ fn setting(ui: &mut Ui, v: &View, r: Rect, row: &Row) {
                 DD_DESIGN => &v.dds.design,
                 DD_PRESET => &v.dds.preset,
                 DD_BACKDROP => &v.dds.backdrop,
+                DD_PREF_RESTORE => &v.dds.pref_restore,
+                DD_AFTER => &v.dds.after,
                 _ => &v.dds.transition,
             };
             ui.dropdown(*did, field, dd, row.title);
         }
-        Control::Locked(sid, on) => ui.switch(*sid, cx, r.cy(), *on, row.title),
+        Control::Switch(sid, on) | Control::Locked(sid, on) => {
+            ui.switch(*sid, cx, r.cy(), *on, row.title);
+        }
         Control::Button(bid, label) => {
             let b = Rect::new(cx, r.cy() - BUTTON_H / 2.0, control_w, BUTTON_H);
             ui.button(*bid, b, label, Style::Standard, None, true);
