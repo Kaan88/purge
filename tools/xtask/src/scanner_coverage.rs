@@ -235,6 +235,7 @@ pub fn expand(spec: &RootSpec) -> Option<Vec<String>> {
             ("%USERPROFILE%", &[r"C:\Users\*"]),
             ("%APPDATA%", &[r"C:\Users\*\AppData\Roaming"]),
             ("%LOCALAPPDATA%", &[r"C:\Users\*\AppData\Local"]),
+            ("%WINDIR%", &[r"C:\Windows"]),
         ],
     };
     bases.iter().find_map(|(prefix, expansions)| {

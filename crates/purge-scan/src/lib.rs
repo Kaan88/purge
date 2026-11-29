@@ -42,3 +42,9 @@ pub mod sys_burndeps;
 pub mod sys_firewall;
 pub mod sys_service;
 pub mod sys_task;
+// M4.
+pub mod fs_danglinglinks;
+pub mod fs_dotfiles;
+pub mod fs_installericons;
+pub mod fs_prefetch;
+pub mod fs_temp;

@@ -18,9 +18,11 @@ use crate::{
     reg_diag, reg_env, reg_instfolders, reg_privacy, reg_run, reg_shareddlls, reg_software,
     sys_appx, sys_burndeps, sys_firewall, sys_service, sys_task,
 };
+// M4.
+use crate::{fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp};
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 33] = [
+pub const SCANNER_IDS: [&str; 38] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -56,6 +58,12 @@ pub const SCANNER_IDS: [&str; 33] = [
     reg_instfolders::ID,
     reg_privacy::ID,
     reg_diag::ID,
+    // M4.
+    fs_prefetch::ID,
+    fs_temp::ID,
+    fs_dotfiles::ID,
+    fs_danglinglinks::ID,
+    fs_installericons::ID,
 ];
 
 /// Every scanner of this milestone, in catalog order: files, application keys, classes, packages (M1a),
@@ -97,6 +105,12 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         Box::new(reg_instfolders::RegInstFolders),
         Box::new(reg_privacy::RegPrivacy),
         Box::new(reg_diag::RegDiag),
+        // M4.
+        Box::new(fs_prefetch::FsPrefetch),
+        Box::new(fs_temp::FsTemp),
+        Box::new(fs_dotfiles::FsDotfiles::default()),
+        Box::new(fs_danglinglinks::FsDanglingLinks),
+        Box::new(fs_installericons::FsInstallerIcons),
     ]
 }
 
@@ -192,6 +206,15 @@ mod tests {
         "REG-DIAG",
     ];
 
+    /// The M4 scanners appended so far, in the order of docs/M4_PLAN.md §3.3.
+    const M4: [&str; 5] = [
+        "FS-PREFETCH",
+        "FS-TEMP",
+        "FS-DOTFILES",
+        "FS-DANGLINGLINKS",
+        "FS-INSTALLERICONS",
+    ];
+
     /// The validated block of the catalog: the M1a and M1b scanners, which passed their corpus gates.
     /// This number changes only at a corpus gate (docs/M4_PLAN.md §6, "Lifting I5"), together with the
     /// policy's `UNVALIDATED_SCANNERS`.
@@ -216,10 +239,11 @@ mod tests {
         }
     }
 
-    /// The M1a nineteen first, unchanged, then the fourteen M1b scanners in the design's order.
+    /// The M1a nineteen first, unchanged, then the fourteen M1b scanners in the design's order, then
+    /// the M4 scanners.
     #[test]
     fn catalog_lists_exactly_the_m1b_scanners() {
-        let expected: Vec<&str> = M1A.iter().chain(&M1B).copied().collect();
+        let expected: Vec<&str> = M1A.iter().chain(&M1B).chain(&M4).copied().collect();
         let ids: Vec<&str> = all_scanners().iter().map(|s| s.id()).collect();
         assert_eq!(ids, expected);
         assert_eq!(SCANNER_IDS.as_slice(), expected.as_slice());

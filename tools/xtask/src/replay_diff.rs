@@ -285,9 +285,9 @@ pub fn is_promotion(before: &Item, after: &Item) -> bool {
     band_rank(&after.band) > band_rank(&before.band) || (after.preselected && !before.preselected)
 }
 
-/// The M1b scanners: the catalog after the M1a nineteen.
+/// The M1b scanners: the fourteen of the catalog after the M1a nineteen (the M4 scanners follow them).
 fn m1b_scanners() -> &'static [&'static str] {
-    &purge_scan::catalog::SCANNER_IDS[19..]
+    &purge_scan::catalog::SCANNER_IDS[19..33]
 }
 
 /// The path a target names (files and directories only).

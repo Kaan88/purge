@@ -101,7 +101,8 @@ pub struct RootSpec {
 
 impl RootSpec {
     /// The tokens a filesystem pattern may start with. `%PROFILES%` is the profiles directory
-    /// (`C:\Users`); the last three name the folder of every profile.
+    /// (`C:\Users`); `%USERPROFILE%`, `%APPDATA%` and `%LOCALAPPDATA%` name the folder of every
+    /// profile; `%WINDIR%` is the Windows directory.
     pub const FS_TOKENS: &'static [&'static str] = &[
         "%ProgramFiles%",
         "%ProgramData%",
@@ -109,6 +110,8 @@ impl RootSpec {
         "%USERPROFILE%",
         "%APPDATA%",
         "%LOCALAPPDATA%",
+        // M4 (FS-PREFETCH, FS-INSTALLERICONS).
+        "%WINDIR%",
     ];
 
     /// The prefixes a registry pattern may start with.
