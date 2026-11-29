@@ -2007,6 +2007,9 @@ fn cargo_tree(root: &Path, args: &[&str], edges: &str) -> Result<String> {
 fn cargo_tree_for(root: &Path, args: &[&str], edges: &str, target: &str) -> Result<String> {
     let output = crate::cargo()
         .arg("tree")
+        // The output is parsed: no colour codes, whatever CARGO_TERM_COLOR says (the release
+        // workflow sets it to `always`, and the codes would become part of names and features).
+        .args(["--color", "never"])
         .args(args)
         .args(["-e", edges, "--target", target, "--prefix", "none"])
         .current_dir(root)
