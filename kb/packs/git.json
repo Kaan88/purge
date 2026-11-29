@@ -1,0 +1,20 @@
+{
+  "id": "git",
+  "version": 1,
+  "title": "Git for Windows",
+  "match": [
+    { "program": "Git", "arp_name": "Git", "publisher": ["The Git Development Community"] }
+  ],
+  "vendor_aliases": [],
+  "leftovers": [],
+  "parent_if_empty": [],
+  "protect": [],
+  "user_data": [
+    "%USERPROFILE%\\.bash_history",
+    "%USERPROFILE%\\.minttyrc",
+    "%USERPROFILE%\\.lesshst",
+    "%USERPROFILE%\\.viminfo"
+  ],
+  "file_assoc": [],
+  "max_weight": 4
+}

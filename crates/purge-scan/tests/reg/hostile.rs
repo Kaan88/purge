@@ -92,6 +92,11 @@ const OTHER_SCANNERS: [&str; 16] = [
     "FS-INSTALLERICONS",
 ];
 
+/// The M4 knowledge-pack matcher (M4-KB-MATCH). It offers files, folders, keys and values, but only
+/// what a pack of the scan names: this table's worlds give it no pack, so it offers nothing here
+/// (`tests/kb` holds its hostile cases).
+const KB_SCANNERS: [&str; 1] = ["X-KB"];
+
 const TOOLS: &str = r"C:\Users\tester\tools";
 const TOOL: &str = r"C:\Users\tester\my tool.exe";
 
@@ -586,6 +591,7 @@ fn every_scanner_of_the_catalog_is_in_the_table() {
         .chain(M1B_REGISTRY_SCANNERS)
         .chain(M4_REGISTRY_SCANNERS)
         .chain(OTHER_SCANNERS)
+        .chain(KB_SCANNERS)
         .collect();
     catalog.sort_unstable();
     table.sort_unstable();
@@ -624,6 +630,7 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
                         }
                     } else if !M1B_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
                         && !M4_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
+                        && !KB_SCANNERS.contains(&c.scanner.as_str())
                     {
                         failures.push(format!(
                             "{} offers a registry target but is not a registry scanner",

@@ -2920,7 +2920,19 @@ fn run_scan_threads<'scope, 'env>(
     });
     // The one reference walk of the scan needs the fingerprint and the matcher only: it starts now
     // and runs beside the inventory and the baseline load; `ScanExt::build_ahead` takes its hits.
-    let app = AppIdentityView::from_fingerprint(fp, &env);
+    // M4-KB-MATCH: the knowledge packs compiled into this build (the only ones there are, I6). The
+    // aliases of those that apply join the identity (validated scanners match on it with full
+    // evidence, so shipped packs carry none until that evidence is a suggestion: Fable review F2);
+    // X-KB and its pass over every candidate read the set through `ScanExt::packs`.
+    let packs = match purge_kb::PackSet::shipped() {
+        Ok(set) => Some(set),
+        Err(e) => {
+            warnings.push(format!("scan: no knowledge pack is used ({e})"));
+            None
+        }
+    };
+    let app =
+        purge_scan::x_kb::with_pack_aliases(AppIdentityView::from_fingerprint(fp, &env), packs, fp);
     let walk_ahead = ScanExt::walk_ahead(threads, sources.reg, fp, &app);
     let env_map: EnvMap = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let (mut guard, guard_warnings) = guard_env(sources.reg, sources.sys);
@@ -3014,6 +3026,9 @@ fn run_scan_threads<'scope, 'env>(
     // still reading; then the walk is waited for, and the scanners that read its hits run. The
     // candidates, the faults and the warnings are put together in catalog order, as when every
     // scanner runs in that order.
+    if let Some(set) = packs {
+        ext.set_packs(set);
+    }
     let scanners = all_scanners();
     let mut found_by: Vec<Option<Vec<Candidate>>> = scanners.iter().map(|_| None).collect();
     // One pass over the scanners that do not read the walk, one over those that do (a test may
@@ -3092,6 +3107,9 @@ fn run_scan_threads<'scope, 'env>(
             ext.ownership.unreadable().len()
         ));
     }
+    // M4-KB-MATCH: the packs add rows only where no scanner has one, and their protective rules
+    // mark or block the candidates of every scanner.
+    purge_scan::x_kb::settle(&ctx, &mut candidates);
     // Display only: the readable name and the program of every service, task and firewall rule
     // candidate (M3-ENGINE-OUT). Outside the plan hash and the plan itself.
     attach_object_display(&mut candidates, &ext.sysobj, &env);
@@ -5927,5 +5945,68 @@ mod tests {
             check_folder(sources(&fx), &settings, r"C:\Users\tester\Tools\Mine").is_ok(),
             "a folder of the user's own profile outside the known folders"
         );
+    }
+
+    /// M4-KB-MATCH: the scan hands the compiled-in packs to X-KB. An app the Firefox pack applies to
+    /// gets the pack's delete-if-empty row for the update folder that no other scanner offers (no
+    /// install hash was harvested, so nothing names a folder inside it), with the pack's why-line
+    /// facts, unticked; an app it does not apply to gets nothing from the pack.
+    #[test]
+    fn the_scan_hands_the_shipped_packs_to_x_kb() {
+        const UPDATES: &str =
+            r"C:\ProgramData\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38\updates";
+        let fixture = probe_machine()
+            .dir(UPDATES)
+            .file(&format!(r"{UPDATES}\Other\x.bin"), 10)
+            .build();
+        let sources = Sources {
+            reg: &fixture,
+            fs: &fixture,
+            sys: &fixture,
+        };
+        let settings = Settings::default();
+        let harvested = harvest(sources, "Probe", Kb::shipped(), &settings, &mut |_| {}).unwrap();
+        let probe = harvested.report.fingerprint;
+        let mut firefox = probe.clone();
+        firefox.app.display_name = "Mozilla Firefox (x64 en-US)".into();
+        firefox.identity.vendors = vec!["Mozilla".into()];
+        let kb_rows = |fp: &Fingerprint| {
+            let scanned =
+                scan(sources, fp, ScanMode::Forced, None, &settings, &mut |_| {}).unwrap();
+            let rows: Vec<Candidate> = scanned
+                .candidates
+                .iter()
+                .filter(|c| c.scanner == purge_scan::x_kb::ID)
+                .cloned()
+                .collect();
+            for c in &rows {
+                assert!(
+                    scanned
+                        .built
+                        .plan
+                        .items
+                        .iter()
+                        .filter(|i| i.target == c.target)
+                        .all(|i| !i.preselected && i.band != purge_model::Band::Safe),
+                    "{c:#?}"
+                );
+            }
+            rows
+        };
+        let rows = kb_rows(&firefox);
+        let updates = rows
+            .iter()
+            .find(|c| matches!(&c.target, Target::Path { path } if path.eq_ignore_ascii_case(UPDATES)))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(updates.action, purge_model::Action::RemoveDirIfEmpty);
+        assert_eq!(updates.origin, purge_model::Origin::Signature);
+        let kr = updates
+            .evidence
+            .iter()
+            .find(|e| e.kind == purge_model::EvidenceKind::KnowledgeRule)
+            .expect("the knowledge rule");
+        assert_eq!(kr.detail.get("pack"), Some("mozilla-firefox"));
+        assert_eq!(kr.detail.get("pack_version"), Some("2"));
+        assert!(kb_rows(&probe).is_empty());
     }
 }

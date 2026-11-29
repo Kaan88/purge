@@ -2794,6 +2794,39 @@ impl CandidateBuilder<'_> {
         )
     }
 
+    /// `KnowledgeRule` (M4, I6): a rule of the knowledge pack `pack` at `version` names the target.
+    /// The row's tier (B) and scope rules hold whatever the pack says; its weight is the pack's
+    /// `max_weight`, never more than the row's (4). The trust is that of the app's own record, which
+    /// the pack's `match` was held against ([`app_trust`]). The candidate becomes a signature's
+    /// ([`Origin::Signature`]: at most Likely, ENGINE_PLAN.md §5.8.2). X-KB states it, no other
+    /// scanner. Refused for an empty pack id and a weight of 0.
+    pub fn knowledge_rule(&mut self, pack: &str, version: u32, max_weight: u8) -> bool {
+        let pack = pack.trim();
+        if pack.is_empty() || max_weight == 0 {
+            return false;
+        }
+        let Some(mut evidence) = self.scope().and_then(|scope| {
+            Evidence::new(
+                EvidenceKind::KnowledgeRule,
+                scope,
+                app_trust(self.ctx.fp),
+                format!("kb:{pack}"),
+            )
+        }) else {
+            return false;
+        };
+        let weight = i8::try_from(max_weight).unwrap_or(i8::MAX);
+        evidence.weight = evidence.weight.min(weight);
+        let detail = Facts::new()
+            .with(purge_policy::explain::KB_PACK_KEY, pack)
+            .with(
+                purge_policy::explain::KB_PACK_VERSION_KEY,
+                version.to_string(),
+            );
+        self.candidate.origin = Origin::Signature;
+        self.push_evidence(evidence.with_detail(detail))
+    }
+
     /// One of the negative rows (`ExecutablesPresent`, `ManyFiles`, `GenericName`, `NameFuzzy`,
     /// `ModifiedAfterUninstall`), with `detail` for the explanation. Refuses every other kind.
     pub fn negative(&mut self, kind: EvidenceKind, detail: Facts) -> bool {
@@ -3714,6 +3747,13 @@ mod tests {
                 Action::Quarantine,
                 |b, _| b.negative(EvidenceKind::ModifiedAfterUninstall, Facts::new()),
             ),
+            // M4 (M4-KB-MATCH): X-KB's constructor.
+            (
+                EvidenceKind::KnowledgeRule,
+                path(r"C:\ProgramData\Vendor\App"),
+                Action::Quarantine,
+                |b, _| b.knowledge_rule("vendor-app", 2, 4),
+            ),
         ];
         let mut seen = Vec::new();
         for (kind, target, action, add) in rows {
@@ -3745,8 +3785,6 @@ mod tests {
                     | EvidenceKind::OwnedSystemObject
                     // Made by the advice mapping of `purge-model`, never by a scanner.
                     | EvidenceKind::Ai
-                    // M4: stated by X-KB (M4-KB-MATCH), which brings its constructor and test.
-                    | EvidenceKind::KnowledgeRule
             );
             assert_eq!(seen.contains(&kind), expected, "{kind:?}");
         }

@@ -2331,6 +2331,7 @@ dependencies = [
  "purge-guard",
  "purge-identity",
  "purge-index",
+ "purge-kb",
  "purge-model",
  "purge-policy",
  "purge-source",

@@ -17,7 +17,7 @@
 //!
 //! `programs.icons` ([`icons`], M3-ICONS) and `uninstall.route` / `uninstall.run_user`
 //! ([`uninstall`], M3-RUNNER) are served here from the inventory the server already keeps;
-//! `kb.list` ([`kb`], M4) is a stub until package M4-KB-MATCH. They can also be replaced or wrapped through [`Extension`]: a server built with one or more extensions
+//! `kb.list` ([`kb`], M4) from the knowledge packs compiled in. They can also be replaced or wrapped through [`Extension`]: a server built with one or more extensions
 //! offers every decoded request to them first.
 
 pub mod icons;

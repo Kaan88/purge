@@ -45,6 +45,24 @@ pub const KB_PACK_KEY: &str = "pack";
 /// Detail key of [`EvidenceKind::KnowledgeRule`] evidence holding the pack's version (`<n>`).
 pub const KB_PACK_VERSION_KEY: &str = "pack_version";
 
+/// The start of the rule name of the hard blocker a knowledge pack's `protect` rule gives
+/// (`Blocker::DenyListed { rule: "pack:<pack id>" }`, M4-KB-MATCH, `purge_scan::x_kb`). No rule of the
+/// guard's deny list is spelled so (those are `fs.*`, `reg.*`, `kb.*`).
+pub const KB_PROTECT_RULE_PREFIX: &str = "pack:";
+
+/// Whether a knowledge pack found or marked `candidate`, for the `KbPack` row mark (docs/M4_PLAN.md
+/// §3.1): it carries `KnowledgeRule` evidence, or a pack's `protect` rule blocks it.
+#[must_use]
+pub fn is_kb_pack_item(candidate: &Candidate) -> bool {
+    candidate
+        .evidence
+        .iter()
+        .any(|e| e.kind == EvidenceKind::KnowledgeRule)
+        || candidate.blockers.iter().any(|b| {
+            matches!(b, Blocker::DenyListed { rule } if rule.starts_with(KB_PROTECT_RULE_PREFIX))
+        })
+}
+
 /// Detail key naming the scanner a piece of evidence came from when `purge-plan` merged it into a
 /// candidate listed under another scanner. The same string as `purge_plan::decide::SCANNER_KEY` (a test
 /// there holds them equal); `purge-policy` cannot depend on `purge-plan`, so it is spelled here too. The
@@ -320,6 +338,11 @@ pub fn blocker_line(blocker: &Blocker) -> String {
     use Blocker::*;
     let s = |text: &str| text.to_owned();
     match blocker {
+        // M4-KB-MATCH: a knowledge pack's `protect` rule.
+        DenyListed { rule } if rule.starts_with(KB_PROTECT_RULE_PREFIX) => {
+            let pack = clean_name(&rule[KB_PROTECT_RULE_PREFIX.len()..]);
+            format!("Kept: knowledge pack {pack} protects this location")
+        }
         DenyListed { rule } => format!("Kept: protected location (rule {})", clean_name(rule)),
         StructuralContainer => s("Kept: other software lives inside this container"),
         WindowsBaseline => s("Kept: part of a clean Windows installation"),
@@ -686,6 +709,71 @@ mod tests {
             "Not ticked: this kind of leftover is new in this version"
         );
         assert!(note_line(Note::KnowledgeRuleOnly).starts_with("Not ticked: "));
+    }
+
+    /// A key candidate with `evidence` and `blockers`.
+    fn candidate(evidence: Vec<Evidence>, blockers: Vec<Blocker>) -> Candidate {
+        use purge_model::{
+            Action, AppRef, CandidateId, Category, Harm, Origin, ProgramId, Reversibility, Target,
+            View,
+        };
+        Candidate {
+            id: CandidateId("c".into()),
+            target: Target::RegKey {
+                path: r"HKLM\SOFTWARE\App".into(),
+            },
+            action: Action::DeleteKey,
+            owner: AppRef {
+                program_id: ProgramId::machine(View::K64, "App").unwrap(),
+                display_name: "App".into(),
+            },
+            origin: Origin::Scanner,
+            scanner: "TEST".into(),
+            category: Category::Registration,
+            evidence,
+            blockers,
+            harm: Harm::Low,
+            reversibility: Reversibility::Full,
+            children: Vec::new(),
+            size_bytes: None,
+            child_count: None,
+            decision: None,
+            item_fp: None,
+            object_fp: None,
+            display_name: None,
+            owner_program: None,
+        }
+    }
+
+    /// M4-KB-MATCH: the line of a pack's `protect` rule, and which candidates carry the `KbPack` mark.
+    #[test]
+    fn kb_pack_lines_and_marks() {
+        let protect = |pack: &str| Blocker::DenyListed {
+            rule: format!("{KB_PROTECT_RULE_PREFIX}{pack}"),
+        };
+        assert_eq!(
+            blocker_line(&protect("mozilla-firefox")),
+            "Kept: knowledge pack mozilla-firefox protects this location"
+        );
+        assert!(blocker_line(&protect("x\r\n")).starts_with("Kept: knowledge pack x"));
+        assert!(!blocker_line(&protect(&"y\n".repeat(400))).contains('\n'));
+        // A rule of the guard keeps its own line.
+        assert_eq!(
+            blocker_line(&Blocker::DenyListed {
+                rule: "kb.mozilla-vendor-key".into()
+            }),
+            "Kept: protected location (rule kb.mozilla-vendor-key)"
+        );
+        let mut c = candidate(vec![ev(EvidenceKind::InsideInstallRoot)], vec![]);
+        assert!(!is_kb_pack_item(&c));
+        c.blockers.push(Blocker::DenyListed {
+            rule: "fs.windir".into(),
+        });
+        assert!(!is_kb_pack_item(&c));
+        c.blockers.push(protect("git"));
+        assert!(is_kb_pack_item(&c));
+        let kr = candidate(vec![ev(EvidenceKind::KnowledgeRule)], vec![]);
+        assert!(is_kb_pack_item(&kr));
     }
 
     #[test]

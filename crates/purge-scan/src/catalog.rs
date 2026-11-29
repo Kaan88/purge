@@ -24,11 +24,11 @@ use crate::{
 // M4.
 use crate::{
     fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp, reg_activesetup,
-    reg_browserext, reg_nmh, reg_officeaddin,
+    reg_browserext, reg_nmh, reg_officeaddin, x_kb,
 };
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 46] = [
+pub const SCANNER_IDS: [&str; 47] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -78,6 +78,7 @@ pub const SCANNER_IDS: [&str; 46] = [
     fs_dotfiles::ID,
     fs_danglinglinks::ID,
     fs_installericons::ID,
+    x_kb::ID,
 ];
 
 /// Every scanner of this milestone, in catalog order: files, application keys, classes, packages (M1a),
@@ -134,6 +135,7 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         Box::new(fs_dotfiles::FsDotfiles::default()),
         Box::new(fs_danglinglinks::FsDanglingLinks),
         Box::new(fs_installericons::FsInstallerIcons),
+        Box::new(x_kb::XKb),
     ]
 }
 
@@ -232,7 +234,7 @@ mod tests {
     ];
 
     /// The M4 scanners landed so far, in the order of docs/M4_PLAN.md §3.3.
-    const M4: [&str; 13] = [
+    const M4: [&str; 14] = [
         "REG-EXEKEYED",
         "REG-NOTIFY",
         "REG-ACTIVESETUP",
@@ -246,6 +248,7 @@ mod tests {
         "FS-DOTFILES",
         "FS-DANGLINGLINKS",
         "FS-INSTALLERICONS",
+        "X-KB",
     ];
 
     /// The validated block of the catalog: the M1a and M1b scanners, which passed their corpus gates.
@@ -362,8 +365,9 @@ mod tests {
             } else {
                 RootSpecKind::Reg
             };
+            // M4: an `X-` scanner (X-KB) reads files and keys alike.
             assert!(
-                meta.captured_roots.iter().all(|r| r.kind == kind),
+                meta.id.starts_with("X-") || meta.captured_roots.iter().all(|r| r.kind == kind),
                 "{}",
                 meta.id
             );

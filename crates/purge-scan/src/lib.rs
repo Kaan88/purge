@@ -56,3 +56,4 @@ pub mod reg_activesetup;
 pub mod reg_browserext;
 pub mod reg_nmh;
 pub mod reg_officeaddin;
+pub mod x_kb;

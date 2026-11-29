@@ -1,0 +1,20 @@
+{
+  "id": "vscode",
+  "version": 1,
+  "title": "Visual Studio Code",
+  "match": [
+    { "program": "Microsoft Visual Studio Code", "arp_name": "Microsoft Visual Studio Code", "publisher": ["Microsoft Corporation"] },
+    { "program": "Microsoft Visual Studio Code", "arp_name": "Microsoft Visual Studio Code (User)", "publisher": ["Microsoft Corporation"] }
+  ],
+  "vendor_aliases": [],
+  "leftovers": [],
+  "parent_if_empty": [],
+  "protect": [],
+  "user_data": [
+    "%APPDATA%\\Code\\User",
+    "%APPDATA%\\Code\\Backups",
+    "%USERPROFILE%\\.vscode"
+  ],
+  "file_assoc": [],
+  "max_weight": 4
+}

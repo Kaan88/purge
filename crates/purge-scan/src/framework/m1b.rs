@@ -46,6 +46,7 @@ use purge_index::ownership::{
 };
 use purge_index::refscan::{LateMatcher, RefHit};
 use purge_index::sysobj::{self, ProgramRef, SERVICES_KEY, SysObjectIndex};
+use purge_kb::PackSet;
 use purge_model::object::TaskAction;
 use purge_model::{
     Blocker, Candidate, EvidenceKind, Facts, Fingerprint, Hive, InventoryEntry, ManifestKind,
@@ -104,6 +105,9 @@ pub struct ScanExt {
     force_chosen: bool,
     /// The `Unknown` answers A sites got during the scanner run, for the residue (design §7).
     residue: Mutex<ResidueLog>,
+    /// The knowledge packs of the scan (M4-KB-MATCH, [`ScanExt::set_packs`]): X-KB's rules and the
+    /// protective pass `x_kb::settle`. Unset means no pack is used.
+    packs: OnceLock<&'static PackSet>,
 }
 
 /// The per-run log of `Unknown` absence answers: the site that asked, the key, and why.
@@ -250,6 +254,9 @@ impl ScanExt {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .collect = false;
+            // M4-KB-MATCH: the shared context never uses packs.
+            static NO_PACKS: OnceLock<PackSet> = OnceLock::new();
+            ext.set_packs(NO_PACKS.get_or_init(PackSet::default));
             ext
         })
     }
@@ -271,7 +278,21 @@ impl ScanExt {
                 collect: true,
                 ..ResidueLog::default()
             }),
+            packs: OnceLock::new(),
         }
+    }
+
+    /// Hands the scan the knowledge packs it uses (M4-KB-MATCH): the compiled-in set, which is the
+    /// only kind of [`PackSet`] there is (`purge_kb::PackSet::shipped`, I6). Once per scan: `false`,
+    /// and nothing changed, when packs were set already. The shared [`ScanExt::none`] holds an empty
+    /// set from the start, so no caller can give it packs.
+    pub fn set_packs(&self, packs: &'static PackSet) -> bool {
+        self.packs.set(packs).is_ok()
+    }
+
+    /// The knowledge packs of the scan; `None` when none was set or the set is empty.
+    pub fn packs(&self) -> Option<&'static PackSet> {
+        self.packs.get().copied().filter(|set| !set.is_empty())
     }
 
     /// The same data with `hits`, the result of a complete reference walk run for the app `app`

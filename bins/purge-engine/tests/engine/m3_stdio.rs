@@ -584,10 +584,10 @@ fn engine_hello_is_the_medium_hello() {
     assert!(result.get("baseline_trust").is_some());
 }
 
-/// M4-RPC: `kb.list` is on the table and answers "not available yet" until M4-KB-MATCH; the M4
-/// broker methods are `-32601` here.
+/// M4-RPC, M4-KB-MATCH: `kb.list` answers the compiled-in packs (one row per file of `kb/packs`); the
+/// M4 broker methods are `-32601` here.
 #[test]
-fn the_m4_stubs_answer_not_available_yet_and_broker_methods_are_not_found() {
+fn kb_list_answers_the_shipped_packs_and_broker_methods_are_not_found() {
     let fx = machine();
     let store = scratch("m4-stub-store");
     let (lines, _) = run_requests(
@@ -600,14 +600,31 @@ fn the_m4_stubs_answer_not_available_yet_and_broker_methods_are_not_found() {
             json!({"jsonrpc": "2.0", "id": 3, "method": "fingerprints.state"}),
         ],
     );
-    let kb = &response(&lines, 1)["error"];
-    assert_eq!(kb["code"], -32000, "{kb}");
-    assert_eq!(kb["data"]["kind"], "runtime", "{kb}");
-    let message = kb["data"]["message"].as_str().unwrap();
+    let kb = &response(&lines, 1)["result"];
+    let packs = kb["packs"].as_array().unwrap_or_else(|| panic!("{kb}"));
+    let ids: Vec<&str> = packs.iter().filter_map(|p| p["id"].as_str()).collect();
+    let shipped: Vec<String> = purge_kb::PackSet::shipped()
+        .expect("the shipped packs load")
+        .packs()
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    assert_eq!(ids, shipped, "{kb}");
     assert!(
-        message.contains(purge_rpc::error::NOT_AVAILABLE_YET),
-        "{message}"
+        ids.contains(&"mozilla-firefox") && ids.contains(&"vscode"),
+        "{kb}"
     );
+    for pack in packs {
+        assert!(pack["version"].as_u64().is_some_and(|v| v >= 1), "{pack}");
+        assert!(
+            pack["title"].as_str().is_some_and(|t| !t.is_empty()),
+            "{pack}"
+        );
+        assert!(
+            pack["programs"].as_array().is_some_and(|p| !p.is_empty()),
+            "{pack}"
+        );
+    }
     for id in [2, 3] {
         assert_eq!(response(&lines, id)["error"]["code"], -32601, "{id}");
     }
