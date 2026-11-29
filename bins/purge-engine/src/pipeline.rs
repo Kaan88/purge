@@ -1801,7 +1801,34 @@ pub fn scan(
     settings: &Settings,
     progress: Progress<'_>,
 ) -> Result<Scanned, PipelineError> {
-    scan_in(sources, fp, mode, app_id, settings, None, progress)
+    scan_in(sources, fp, mode, false, app_id, settings, None, progress)
+}
+
+/// [`scan`] in [`ScanMode::Forced`] of a program the user chose to force remove because it has no
+/// uninstaller to run (M4 F1: no command, or its file is gone). There is no uninstall to verify, so
+/// the install root does not wait for verify-gone ([`ScanExt::with_force_chosen`]); every other
+/// blocker, and the forced rules (nothing Safe or preselected), stay.
+///
+/// # Errors
+///
+/// As [`scan`].
+pub fn scan_without_uninstaller(
+    sources: Sources<'_>,
+    fp: &Fingerprint,
+    app_id: Option<&str>,
+    settings: &Settings,
+    progress: Progress<'_>,
+) -> Result<Scanned, PipelineError> {
+    scan_in(
+        sources,
+        fp,
+        ScanMode::Forced,
+        true,
+        app_id,
+        settings,
+        None,
+        progress,
+    )
 }
 
 /// [`scan`] with the baseline view `baseline` ([`PipelineBaseline::injected`]) in place of the one the
@@ -1824,6 +1851,7 @@ pub fn scan_with_view(
         sources,
         fp,
         mode,
+        false,
         app_id,
         settings,
         Some(baseline),
@@ -1831,11 +1859,14 @@ pub fn scan_with_view(
     )
 }
 
-/// [`scan`]; `injected`: the view to work with instead of the loaded one.
+/// [`scan`]; `force_chosen`: see [`scan_without_uninstaller`]; `injected`: the view to work with
+/// instead of the loaded one.
+#[allow(clippy::too_many_arguments)]
 fn scan_in(
     sources: Sources<'_>,
     fp: &Fingerprint,
     mode: ScanMode,
+    force_chosen: bool,
     app_id: Option<&str>,
     settings: &Settings,
     injected: Option<&PipelineBaseline>,
@@ -1887,6 +1918,7 @@ fn scan_in(
         sources,
         fp,
         mode,
+        force_chosen,
         Some(verify),
         &app_id,
         settings,
@@ -2394,6 +2426,7 @@ pub fn scan_folder(
         sources,
         &fp,
         ScanMode::Forced,
+        true,
         None,
         &app_id,
         settings,
@@ -2596,12 +2629,15 @@ fn in_catalog_order() -> bool {
     }
 }
 
-/// The part of [`scan`] and [`scan_path`] after the mode is settled.
+/// The part of [`scan`] and [`scan_path`] after the mode is settled. `force_chosen`: the user chose
+/// this forced scan instead of an uninstall ([`ScanExt::with_force_chosen`]); only with
+/// [`ScanMode::Forced`].
 #[allow(clippy::too_many_arguments)]
 fn run_scan(
     sources: Sources<'_>,
     fp: &Fingerprint,
     mode: ScanMode,
+    force_chosen: bool,
     verify_gone: Option<VerifyGone>,
     app_id: &str,
     settings: &Settings,
@@ -2617,6 +2653,7 @@ fn run_scan(
             sources,
             fp,
             mode,
+            force_chosen,
             verify_gone,
             app_id,
             settings,
@@ -2634,6 +2671,7 @@ fn run_scan_threads<'scope, 'env>(
     sources: Sources<'env>,
     fp: &'env Fingerprint,
     mode: ScanMode,
+    force_chosen: bool,
     verify_gone: Option<VerifyGone>,
     app_id: &str,
     settings: &Settings,
@@ -2724,6 +2762,11 @@ fn run_scan_threads<'scope, 'env>(
         OwnershipLimits::default(),
         walk_ahead,
     );
+    let ext = if force_chosen && mode == ScanMode::Forced {
+        ext.with_force_chosen()
+    } else {
+        ext
+    };
     cache.report(cache_kind, settings);
     let ctx = ScanCtx {
         reg: sources.reg,

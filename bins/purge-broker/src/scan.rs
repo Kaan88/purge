@@ -201,7 +201,13 @@ pub(crate) fn handle<H: FlowHandler>(
             let session = ctx.tables().sessions.get(params.session_id)?;
             let mode = session_mode(&session, params.forced);
             let fingerprint = session.fingerprint();
-            let scanned = engine_scan(ctx, machine, &fingerprint, mode)?;
+            // A session with no uninstaller is a forced removal the user chose (F1): there is no
+            // uninstall to verify. A runnable session's forced scan is the old one, unchanged.
+            let scanned = if session.runnable() {
+                engine_scan(ctx, machine, &fingerprint, mode)?
+            } else {
+                engine_scan_without_uninstaller(ctx, machine, &fingerprint)?
+            };
             (fingerprint, mode, Some(params.session_id), scanned)
         }
         LeftoversScanParams::Stored(params) => {
@@ -289,6 +295,31 @@ fn engine_scan<H: FlowHandler>(
         machine.sources(),
         fingerprint,
         mode,
+        None,
+        ctx.settings(),
+        &mut |line| progress.line(line),
+    )
+    .map_err(|e| ErrorObject::runtime(e.to_string()))
+}
+
+/// [`engine_scan`] of a session with no uninstaller ([`pipeline::scan_without_uninstaller`]): always
+/// `forced`, and its install root does not wait for verify-gone.
+fn engine_scan_without_uninstaller<H: FlowHandler>(
+    ctx: &Ctx<'_, H>,
+    machine: &dyn crate::uninstall::Machine,
+    fingerprint: &Fingerprint,
+) -> Result<pipeline::Scanned, ErrorObject> {
+    if ctx.cancelled() {
+        return Err(ErrorObject::runtime("the request was cancelled"));
+    }
+    let mut progress = ScanProgress {
+        ctx,
+        done: 0,
+        failed: false,
+    };
+    pipeline::scan_without_uninstaller(
+        machine.sources(),
+        fingerprint,
         None,
         ctx.settings(),
         &mut |line| progress.line(line),

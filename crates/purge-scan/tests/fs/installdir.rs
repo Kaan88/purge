@@ -383,3 +383,77 @@ fn inferred_root_directory_record_does_not_cover_undeclared_files() {
             .is_empty()
     );
 }
+
+/// FS-INSTALLDIR over `world` in `mode`, with the scan marked as a forced removal the user chose
+/// (M4 F1/F2) when `chosen`.
+fn scan_in_mode(
+    world: &World,
+    mode: purge_model::ScanMode,
+    chosen: bool,
+) -> Vec<purge_model::Candidate> {
+    use purge_scan::framework::{AppIdentityView, ScanCtx, ScanExt, Scanner};
+    let ext = ScanExt::new(Default::default(), Default::default());
+    let ext = if chosen { ext.with_force_chosen() } else { ext };
+    let ctx = ScanCtx {
+        mode,
+        ext: &ext,
+        ..world.ctx()
+    };
+    let app = AppIdentityView::from_fingerprint(&world.fp, &world.env);
+    FsInstallDir.scan(&ctx, &app)
+}
+
+/// M4 F1/F2: a forced removal the user chose has no uninstall to verify, so the root does not wait
+/// for verify-gone; every other scan still does.
+#[test]
+fn a_chosen_forced_removal_does_not_wait_for_verify_gone() {
+    use purge_model::ScanMode;
+    let mut world = World::new(git_leftovers().build(), git_fp());
+    world.verify_gone = Some(purge_model::VerifyGone::new(false, false, false));
+    let chosen = scan_in_mode(&world, ScanMode::Forced, true);
+    assert!(by_path(&chosen, GIT).blockers.is_empty(), "{chosen:#?}");
+
+    // A post scan, an external scan and a forced scan after an uninstall (failed or unverified)
+    // still need verify-gone, with or without the mark (it holds in forced mode only).
+    for (mode, chosen) in [
+        (ScanMode::Post, false),
+        (ScanMode::Post, true),
+        (ScanMode::External, false),
+        (ScanMode::External, true),
+        (ScanMode::Forced, false),
+    ] {
+        let found = scan_in_mode(&world, mode, chosen);
+        assert_eq!(
+            by_path(&found, GIT).blockers,
+            [Blocker::NotGone],
+            "{mode:?} chosen={chosen}"
+        );
+    }
+    world.verify_gone = None;
+    let found = scan_in_mode(&world, ScanMode::Post, false);
+    assert_eq!(by_path(&found, GIT).blockers, [Blocker::NotGone]);
+}
+
+/// A process running from the folder still blocks the root of a chosen forced removal, and so does
+/// a process list that cannot be read.
+#[test]
+fn a_chosen_forced_removal_is_still_blocked_by_a_running_process() {
+    use purge_model::ScanMode;
+    let fixture = git_leftovers()
+        .process(process(
+            "git-daemon.exe",
+            Some(r"C:\Program Files\Git\mingw64\bin\git-daemon.exe"),
+        ))
+        .build();
+    let world = World::new(fixture, git_fp());
+    let root = by_path(&scan_in_mode(&world, ScanMode::Forced, true), GIT).clone();
+    assert!(root.blockers.contains(&Blocker::InUse), "{root:#?}");
+    assert!(root.blockers.contains(&Blocker::NotGone), "{root:#?}");
+
+    let fixture = git_leftovers()
+        .with(|f| f.system_mut().processes = None)
+        .build();
+    let world = World::new(fixture, git_fp());
+    let found = scan_in_mode(&world, ScanMode::Forced, true);
+    assert_eq!(by_path(&found, GIT).blockers, [Blocker::NotGone]);
+}

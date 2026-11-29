@@ -421,6 +421,24 @@ fn a_session_without_an_uninstaller_scans_forced_with_nothing_ticked() {
         "the key is a row the client can tick"
     );
 
+    // The install folder: no uninstall to verify, so it does not wait for verify-gone; unticked.
+    let dir = Target::Path {
+        path: ORPHAN_DIR.to_owned(),
+    };
+    let rows = targets(&slot.scan, &dir);
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert!(
+        !rows[0].blockers.contains(&purge_model::Blocker::NotGone),
+        "{:#?}",
+        rows[0]
+    );
+    let decision = rows[0].decision.as_ref().expect("decided");
+    assert!(
+        !decision.preselected && decision.band != Band::Safe && decision.band != Band::Blocked,
+        "{:#?}",
+        rows[0]
+    );
+
     let scan_id = scan["result"]["scan_id"].as_str().unwrap();
     assert_preselected_plan_is_empty(&c, 4, scan_id);
     c.close();
@@ -516,32 +534,73 @@ fn a_folder_scan_is_forced_with_nothing_ticked_and_the_folder_once() {
 
     let scan_id = result["scan_id"].as_str().unwrap();
     assert_preselected_plan_is_empty(&c, 3, scan_id);
-    // The folder row is Blocked today: FS-INSTALLDIR adds `NotGone` to an install root unless
-    // verify-gone passed, and a folder scan has no uninstall to verify. Whether a user-chosen forced
-    // removal may lift that is an open question for the M4 review (hand-back of M4-FORCE-ENGINE).
+    // The folder row can be ticked by the user: a folder scan has no uninstall to verify, so the
+    // install root does not wait for verify-gone (`ScanCtx::force_chosen`). It is still unticked.
     let folder_row = scan.doc.items.iter().find(|c| c.target == folder).unwrap();
     assert!(
-        folder_row.blockers.contains(&purge_model::Blocker::NotGone),
+        !folder_row.blockers.contains(&purge_model::Blocker::NotGone),
         "{folder_row:#?}"
     );
-    // The client may plan a row it ticks itself, as for any scan.
-    let item = scan
-        .doc
-        .items
-        .iter()
-        .find(|c| {
-            c.decision
-                .as_ref()
-                .is_some_and(|d| d.band != purge_model::Band::Blocked)
-        })
-        .unwrap_or_else(|| panic!("{:#?}", scan.doc.items))
-        .id
-        .0
-        .clone();
+    let decision = folder_row.decision.as_ref().unwrap();
+    assert_ne!(decision.band, Band::Blocked, "{folder_row:#?}");
+    assert_ne!(decision.band, Band::Safe, "{folder_row:#?}");
+    assert!(!decision.preselected, "{folder_row:#?}");
+    // The client may plan the folder row it ticks itself, as for any scan.
+    let item = folder_row.id.0.clone();
     let planned = crate::flow_tests::create_selected(&c, 4, scan_id, &[&item]);
     assert!(planned["result"]["plan_id"].is_string(), "{planned}");
     assert_eq!(planned["result"]["counts"]["preselected"], 0, "{planned}");
     assert_eq!(b.machine.stored_ids(), stored_before);
+    c.close();
+    b.exit(SECS);
+}
+
+/// A process running from the folder still blocks its row (`InUse`, `NotGone`): a forced removal
+/// lifts only the wait for verify-gone.
+#[test]
+fn a_folder_row_is_blocked_while_a_process_runs_from_it() {
+    let mut fx = force_fixture();
+    fx.system_mut()
+        .processes
+        .get_or_insert_with(Vec::new)
+        .push(purge_source::types::ProcessInfo {
+            pid: 4242,
+            ppid: None,
+            name: "tool.exe".to_owned(),
+            path: Some(format!(r"{PORTABLE}\tool.exe")),
+            start: None,
+            session: Some(1),
+            cmd: None,
+        });
+    let mut b = Broker::start_with_settings(FixtureMachine::new(fx), force_settings());
+    let c = b.client();
+    let (reply, _) = scan_folder(&c, 2, PORTABLE);
+    assert_eq!(reply["result"]["mode"], "forced", "{reply}");
+    let folder = Target::Path {
+        path: PORTABLE.to_owned(),
+    };
+    let slot = b.scan();
+    let row = slot
+        .scan
+        .doc
+        .items
+        .iter()
+        .find(|c| c.target == folder)
+        .unwrap();
+    assert!(
+        row.blockers.contains(&purge_model::Blocker::InUse),
+        "{row:#?}"
+    );
+    assert!(
+        row.blockers.contains(&purge_model::Blocker::NotGone),
+        "{row:#?}"
+    );
+    assert_eq!(
+        row.decision.as_ref().unwrap().band,
+        Band::Blocked,
+        "{row:#?}"
+    );
+    drop(slot);
     c.close();
     b.exit(SECS);
 }

@@ -98,6 +98,10 @@ pub struct ScanExt {
     /// The registry targets under a Classes root that got `MsiPackageUnreadable` (folded spelling), for
     /// the count in the scan's warnings.
     unknown_ownership: Mutex<BTreeSet<String>>,
+    /// Whether the user chose this forced scan instead of an uninstall: a folder scan, or a program
+    /// with no uninstaller to run (M4 F1/F2, [`ScanExt::force_chosen`]). Only then is there no
+    /// uninstall to verify, and an install root is offered without verify-gone.
+    force_chosen: bool,
     /// The `Unknown` answers A sites got during the scanner run, for the residue (design §7).
     residue: Mutex<ResidueLog>,
 }
@@ -262,6 +266,7 @@ impl ScanExt {
             faults: Mutex::new(Vec::new()),
             warnings: Mutex::new(Vec::new()),
             unknown_ownership: Mutex::new(BTreeSet::new()),
+            force_chosen: false,
             residue: Mutex::new(ResidueLog {
                 collect: true,
                 ..ResidueLog::default()
@@ -298,6 +303,20 @@ impl ScanExt {
             arrived: OnceLock::new(),
         });
         self
+    }
+
+    /// The same data for a forced scan the user chose instead of an uninstall: a folder scan, or a
+    /// program with no uninstaller (M4 F1/F2). [`ScanCtx::force_chosen`] holds only in
+    /// [`ScanMode::Forced`](purge_model::ScanMode::Forced), whatever this says.
+    #[must_use]
+    pub fn with_force_chosen(mut self) -> ScanExt {
+        self.force_chosen = true;
+        self
+    }
+
+    /// Whether [`ScanExt::with_force_chosen`] was called.
+    pub fn force_chosen(&self) -> bool {
+        self.force_chosen
     }
 
     /// Says which scanner runs next: its place in the catalog order. A caller that runs the
