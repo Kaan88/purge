@@ -16,7 +16,9 @@
 # (act_fs::tests::{a_recorded_owner_the_token_cannot_assign_falls_back_to_the_default_owner,
 # a_recreated_directory_has_its_recorded_times_attributes_and_whole_descriptor,
 # nested_delete_child_then_empty_parent_and_undo_parent_first}, gate::tests::a_directory_whose_delete_is_denied_is_locked_not_failed).
-# Run purge-exec unelevated (CI) to judge it.
+# Run purge-exec unelevated (CI) to judge it. Checked 2026-11-29 at ecef4a7: the lib test exe built here (--no-run),
+# copied to the PC and run unelevated passes all four (507 of 508; the one other failure reads the crate's source
+# from the laptop path, fault::tests::every_literal_point_in_the_crate_is_declared, and is an artefact of moving the exe).
 #   tools/laptop/lt.sh . build --release -p purge-ui
 #   tools/laptop/lt.sh E:/purge-ui-wt/m4 test --release -p purge-scan
 #   tools/laptop/lt.sh E:/purge-ui-wt/m4 --fetch Purge.exe purge-engine.exe purge-broker.exe
