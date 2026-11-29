@@ -71,8 +71,14 @@ const M4_REGISTRY_SCANNERS: [&str; 8] = [
     "COM-MEDIA",
 ];
 
+/// The M4-SCAN-X scanners that can offer a registry target: SYS-DEFENDER and SYS-NETWORK (report-only),
+/// X-SQUIRREL (electron-builder's `appId` key), X-SYSTIDY (empty skeleton keys). `tests/scanx` holds
+/// their hostile entries.
+const M4_X_REGISTRY_SCANNERS: [&str; 4] =
+    ["SYS-DEFENDER", "SYS-NETWORK", "X-SQUIRREL", "X-SYSTIDY"];
+
 /// The scanners that offer files, folders, shortcuts, packages and system objects only.
-const OTHER_SCANNERS: [&str; 16] = [
+const OTHER_SCANNERS: [&str; 17] = [
     "FS-INSTALLDIR",
     "FS-UNINSTALLER",
     "FS-APPDATA",
@@ -90,6 +96,8 @@ const OTHER_SCANNERS: [&str; 16] = [
     "FS-DOTFILES",
     "FS-DANGLINGLINKS",
     "FS-INSTALLERICONS",
+    // M4 (M4-SCAN-X).
+    "X-CLICKONCE",
 ];
 
 /// The M4 knowledge-pack matcher (M4-KB-MATCH). It offers files, folders, keys and values, but only
@@ -590,6 +598,7 @@ fn every_scanner_of_the_catalog_is_in_the_table() {
         .into_iter()
         .chain(M1B_REGISTRY_SCANNERS)
         .chain(M4_REGISTRY_SCANNERS)
+        .chain(M4_X_REGISTRY_SCANNERS)
         .chain(OTHER_SCANNERS)
         .chain(KB_SCANNERS)
         .collect();
@@ -631,6 +640,7 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
                     } else if !M1B_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
                         && !M4_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
                         && !KB_SCANNERS.contains(&c.scanner.as_str())
+                        && !M4_X_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
                     {
                         failures.push(format!(
                             "{} offers a registry target but is not a registry scanner",

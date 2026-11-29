@@ -57,3 +57,8 @@ pub mod reg_browserext;
 pub mod reg_nmh;
 pub mod reg_officeaddin;
 pub mod x_kb;
+pub mod sys_defender;
+pub mod sys_network;
+pub mod x_clickonce;
+pub mod x_squirrel;
+pub mod x_systidy;

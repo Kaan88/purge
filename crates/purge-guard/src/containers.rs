@@ -143,6 +143,20 @@ pub const M4_VALUE_CONTAINERS: &[&str] = &[
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers",
     r"HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications",
     r"HKU\*\SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore",
+    // M4-SCAN-X. SYS-DEFENDER: Microsoft Defender's exclusion lists, the user's own and those set by
+    // policy; each exclusion is a value.
+    r"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths",
+    r"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Processes",
+    r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths",
+    r"HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Processes",
+    // SYS-NETWORK: the network profiles and signatures, the NRPT rules (local and set by policy) and
+    // the network adapters' driver instances, one key per entry.
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles",
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Signatures\Managed",
+    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Signatures\Unmanaged",
+    r"HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig",
+    r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig",
+    r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}",
 ];
 
 /// Every value container the guard enforces: [`VALUE_CONTAINERS`], then [`M1B_VALUE_CONTAINERS`], then
