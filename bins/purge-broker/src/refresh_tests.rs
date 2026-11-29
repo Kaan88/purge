@@ -1620,6 +1620,22 @@ fn a_store_that_is_not_admin_only_is_refused_before_anything_is_read() {
             .values()
             .all(|b| !b.starts_with(b"{\"schema\":\"purge.fpindex"))
     );
+    // Exactly one folder was moved aside (the refused refresh and the refused state read together
+    // set aside one store, not two), and no new store appeared in the old one's place.
+    let moved_aside: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("Purge.rejected-"))
+        .collect();
+    assert_eq!(
+        moved_aside.len(),
+        1,
+        "exactly one folder moved aside: {moved_aside:?}"
+    );
+    assert!(
+        !data_root.exists(),
+        "no new store appeared in the place of the refused one"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
