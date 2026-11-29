@@ -11,12 +11,25 @@
 //!   `no_command` / `file_missing`) is always `forced`. The client may ask for `forced` in any case.
 //! - A scan from a stored fingerprint is `external`: verify-gone is checked afresh, and the policy
 //!   applies the forced-mode rules when it fails, so a program still installed is never Safe. The id
-//!   of a folder scan ([`ProgramId::is_folder`]) never has a stored fingerprint: it is `gone`.
+//!   of a folder scan ([`ProgramId::is_folder`]) or of a scan by name ([`pipeline::is_removed_id`])
+//!   never has a stored fingerprint: it is `gone`.
 //! - A scan of a folder (`{path}`, M4 F2) is always `forced`. The folder is refused by
 //!   [`pipeline::check_folder`] before anything in it is read, with the reason code of
 //!   [`PathRefusal`] in the error's `refused`; an accepted folder is harvested from its own files
 //!   (VersionInfo and signers) as a synthetic entry and scanned. Its scan has no uninstall session and
 //!   writes nothing into the fingerprint store; `plan.create` takes it like a stored-fingerprint scan.
+//!
+//! - A scan by name (`{removed}`, M4-EXT-NOFP) of a program removed outside Purge that Purge never
+//!   recorded is always `forced`. Its row comes from the medium engine's stored list, a file the user
+//!   can write, so nothing in it is trusted: [`pipeline::check_removed`] refuses, before anything is
+//!   scanned, an id the broker's own inventory still lists or whose Uninstall key is there, a name an
+//!   installed program has, and an `install_location` that [`pipeline::check_folder`] refuses (the very
+//!   checks of a folder scan; a folder that is simply gone is left out). The row then becomes a
+//!   synthetic per-user entry ([`pipeline::is_removed_id`]) whose every root and fact is
+//!   `UserWritable` (Rule T), scanned `forced` ([`pipeline::scan_removed`]); nothing is written into the
+//!   fingerprint store. When the broker does hold a record of the program after all, that record is
+//!   scanned instead and the row's texts are not used, still `forced`: the client asked for a by-name
+//!   scan, and a mode is never raised past what it asked for.
 //!
 //! Every `forced` scan is checked once more before it is kept: a candidate that is Safe or
 //! preselected refuses the whole scan ([`check_forced`]), so a regression in the policy cannot reach
@@ -46,8 +59,8 @@ use purge_policy::explain;
 use purge_rpc::error::{ErrorData, ErrorObject, IdKind, Refusal};
 use purge_rpc::methods::{
     BandCounts, CandidateRef, CandidateRow, CandidatesPage, CandidatesParams, ExplainParams,
-    Explanation, ItemKind, LeftoversScanParams, PathRefusal, ScanPathParams, ScanResult,
-    UninstallSessionId, Warning, row_mark,
+    Explanation, ItemKind, LeftoversScanParams, PathRefusal, ScanPathParams, ScanRemovedParams,
+    ScanResult, UninstallSessionId, Warning, row_mark,
 };
 use purge_rpc::timing::TimingName;
 use serde_json::Value;
@@ -211,8 +224,9 @@ pub(crate) fn handle<H: FlowHandler>(
             (fingerprint, mode, Some(params.session_id), scanned)
         }
         LeftoversScanParams::Stored(params) => {
-            // A folder scan never writes a fingerprint, so its id never has a stored one.
-            if params.program_id.is_folder() {
+            // A folder scan or a scan by name never writes a fingerprint, so its id never has a
+            // stored one.
+            if params.program_id.is_folder() || pipeline::is_removed_id(&params.program_id) {
                 return Err(gone(IdKind::Program));
             }
             // Only a record made for the client's own account (`refresh::record_for`).
@@ -224,6 +238,10 @@ pub(crate) fn handle<H: FlowHandler>(
         }
         LeftoversScanParams::Path(params) => {
             let (fingerprint, scanned) = folder_scan(ctx, machine, &params)?;
+            (fingerprint, ScanMode::Forced, None, scanned)
+        }
+        LeftoversScanParams::Removed(params) => {
+            let (fingerprint, scanned) = removed_scan(ctx, machine, &params)?;
             (fingerprint, ScanMode::Forced, None, scanned)
         }
     };
@@ -363,6 +381,72 @@ fn folder_scan<H: FlowHandler>(
         ));
     }
     Ok((scan.fingerprint, scan.scanned))
+}
+
+/// `leftovers.scan {removed}` (M4-EXT-NOFP): a program removed outside Purge, by what the medium
+/// engine's stored list knew of it. A record the broker holds for the program (made for this account)
+/// is scanned instead, `forced`, and the row's texts are not used. Otherwise the row is checked by
+/// [`pipeline::check_removed`] before anything is scanned, then scanned by name, `forced`, with every
+/// root and fact `UserWritable` ([`pipeline::scan_removed`]). Nothing is written into the fingerprint
+/// store. A refusal is a `runtime` error whose `refused` names the reason code.
+fn removed_scan<H: FlowHandler>(
+    ctx: &Ctx<'_, H>,
+    machine: &dyn crate::uninstall::Machine,
+    params: &ScanRemovedParams,
+) -> Result<(Fingerprint, pipeline::Scanned), ErrorObject> {
+    let removed = &params.removed;
+    if let Some(record) = crate::refresh::record_for(machine, &removed.program_id, ctx.user_sid())?
+    {
+        let scanned = engine_scan(ctx, machine, &record, ScanMode::Forced)?;
+        return Ok((record, scanned));
+    }
+    let sources = machine.sources();
+    let row = pipeline::RemovedRow {
+        program_id: removed.program_id.clone(),
+        display_name: removed.display_name.as_str().to_owned(),
+        publisher: removed.publisher.as_ref().map(|p| p.as_str().to_owned()),
+        install_location: removed
+            .install_location
+            .as_ref()
+            .map(|l| l.as_str().to_owned()),
+    };
+    let checked = pipeline::check_removed(sources, ctx.settings(), &row)
+        .map_err(|why| ErrorObject::path_refused(why.message(), removed_refusal(&why)))?;
+    if ctx.cancelled() {
+        return Err(ErrorObject::runtime("the request was cancelled"));
+    }
+    let mut progress = ScanProgress {
+        ctx,
+        done: 0,
+        failed: false,
+    };
+    let scan = pipeline::scan_removed(
+        sources,
+        &checked,
+        Kb::shipped(),
+        ctx.settings(),
+        &mut |line| progress.line(line),
+    )
+    .map_err(|e| ErrorObject::runtime(e.to_string()))?;
+    if !pipeline::is_removed_id(&scan.fingerprint.app.program_id) {
+        return Err(ErrorObject::runtime(
+            "a scan by name did not carry its synthetic id; the scan is not served",
+        ));
+    }
+    Ok((scan.fingerprint, scan.scanned))
+}
+
+/// The wire's reason code of a by-name refusal: a program that is installed or has the name of one
+/// is `other_app`, a refused folder has its own code, a row that names no program `not_canonical`.
+pub(crate) fn removed_refusal(why: &pipeline::RemovedRefusal) -> PathRefusal {
+    match why {
+        pipeline::RemovedRefusal::Installed { name }
+        | pipeline::RemovedRefusal::SameName { name } => {
+            PathRefusal::OtherApp { name: name.clone() }
+        }
+        pipeline::RemovedRefusal::BadRow { .. } => PathRefusal::NotCanonical,
+        pipeline::RemovedRefusal::Folder(why) => path_refusal(why),
+    }
 }
 
 /// The wire's reason code of a folder refusal.

@@ -61,6 +61,8 @@ pub mod uninstall;
 pub mod wire;
 
 #[cfg(test)]
+mod byname_tests;
+#[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
 mod force_tests;

@@ -225,7 +225,7 @@ pub(crate) fn force_fixture() -> Fixture {
     fx
 }
 
-fn force_settings() -> Settings {
+pub(crate) fn force_settings() -> Settings {
     Settings {
         purge_dirs: vec![PURGE_DIR.to_owned()],
         ..shipped_settings()
@@ -241,7 +241,7 @@ fn start() -> Broker {
 // ---------------------------------------------------------------------------------------------------
 
 /// Sends one request and answers its response with the number of notifications sent before it.
-fn ask_counting(
+pub(crate) fn ask_counting(
     c: &crate::testkit::Client,
     id: u64,
     method: &str,
@@ -266,7 +266,7 @@ fn scan_folder(c: &crate::testkit::Client, id: u64, path: &str) -> (Value, usize
 
 /// I4 over a whole scan document: no candidate (top-level or absorbed) is Safe or preselected, and
 /// no row the client is served carries a tick.
-fn assert_nothing_ticked(scan: &crate::scan::Scan) {
+pub(crate) fn assert_nothing_ticked(scan: &crate::scan::Scan) {
     assert_eq!(scan.mode, ScanMode::Forced);
     assert_eq!(scan.counts.preselected, 0);
     assert_eq!(scan.counts.safe, 0);
@@ -297,7 +297,7 @@ fn has_tier_a(scan: &crate::scan::Scan) -> bool {
         .any(|c| c.evidence.iter().any(|e| e.tier == Tier::A && e.weight > 0))
 }
 
-fn targets<'a>(scan: &'a crate::scan::Scan, wanted: &Target) -> Vec<&'a Candidate> {
+pub(crate) fn targets<'a>(scan: &'a crate::scan::Scan, wanted: &Target) -> Vec<&'a Candidate> {
     scan.doc
         .items
         .iter()
@@ -307,7 +307,7 @@ fn targets<'a>(scan: &'a crate::scan::Scan, wanted: &Target) -> Vec<&'a Candidat
 }
 
 /// `plan.create` with the preselected form makes no plan of a forced scan: nothing is preselected.
-fn assert_preselected_plan_is_empty(c: &crate::testkit::Client, id: u64, scan_id: &str) {
+pub(crate) fn assert_preselected_plan_is_empty(c: &crate::testkit::Client, id: u64, scan_id: &str) {
     let reply = ask(
         c,
         id,
