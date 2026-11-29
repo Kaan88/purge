@@ -1510,10 +1510,33 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
 
 /// Every file under `dir`, with its bytes.
 fn tree(dir: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let (out, denied) = tree_readable(dir);
+    assert!(denied.is_empty(), "unreadable: {denied:?}");
+    out
+}
+
+/// Every file under `dir` this process can read, with its bytes, and the directories it may not
+/// list. A store directory the check set aside gets the admin-only descriptor, so an unelevated
+/// test process cannot list it (an elevated one can).
+fn tree_readable(
+    dir: &std::path::Path,
+) -> (
+    BTreeMap<std::path::PathBuf, Vec<u8>>,
+    Vec<std::path::PathBuf>,
+) {
     let mut out = BTreeMap::new();
+    let mut denied = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(here) = stack.pop() {
-        for item in std::fs::read_dir(&here).unwrap() {
+        let listing = match std::fs::read_dir(&here) {
+            Ok(listing) => listing,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                denied.push(here);
+                continue;
+            }
+            Err(e) => panic!("{}: {e}", here.display()),
+        };
+        for item in listing {
             let item = item.unwrap();
             let kind = item.file_type().unwrap();
             if kind.is_dir() {
@@ -1523,7 +1546,7 @@ fn tree(dir: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
             }
         }
     }
-    out
+    (out, denied)
 }
 
 /// Runs a refresh over the live store at `data_root` with a machine that counts its harvests'
@@ -1574,11 +1597,23 @@ fn a_store_that_is_not_admin_only_is_refused_before_anything_is_read() {
     );
     assert_eq!(work, 0, "nothing harvested or written");
     // The planted file was neither read into a record nor replaced: whatever the check did with
-    // the failing directory (set it aside), the bytes are the planted ones.
-    let files = tree(&root);
+    // the failing directory (set it aside), the bytes are the planted ones. Unelevated, the
+    // directory set aside (the data root, renamed to `Purge.rejected-<time>` beside it) has the
+    // admin-only descriptor and cannot be listed: then nothing else is unreadable, and the planted
+    // file is no longer at its old path.
+    let (files, denied) = tree_readable(&root);
+    let planted_seen = files.values().any(|b| b == b"{\"planted\":true}");
+    let set_aside_unreadable = !denied.is_empty()
+        && denied.iter().all(|d| {
+            d.parent() == Some(root.as_path())
+                && d.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("Purge.rejected-"))
+        })
+        && !planted.exists();
     assert!(
-        files.values().any(|b| b == b"{\"planted\":true}"),
-        "{files:?}"
+        planted_seen || set_aside_unreadable,
+        "{files:?}, unreadable {denied:?}"
     );
     assert!(
         files
