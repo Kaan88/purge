@@ -61,8 +61,14 @@ const M1B_REGISTRY_SCANNERS: [&str; 9] = [
 /// registrations); `tests/exekeyed` and `tests/m4com` hold their hostile entries.
 const M4_REGISTRY_SCANNERS: [&str; 4] = ["REG-EXEKEYED", "REG-NOTIFY", "CLS-AUTOPLAY", "COM-MEDIA"];
 
+/// The M4-SCAN-X scanners that can offer a registry target: SYS-DEFENDER and SYS-NETWORK (report-only),
+/// X-SQUIRREL (electron-builder's `appId` key), X-SYSTIDY (empty skeleton keys). `tests/scanx` holds
+/// their hostile entries.
+const M4_X_REGISTRY_SCANNERS: [&str; 4] =
+    ["SYS-DEFENDER", "SYS-NETWORK", "X-SQUIRREL", "X-SYSTIDY"];
+
 /// The scanners that offer files, folders, shortcuts, packages and system objects only.
-const OTHER_SCANNERS: [&str; 16] = [
+const OTHER_SCANNERS: [&str; 17] = [
     "FS-INSTALLDIR",
     "FS-UNINSTALLER",
     "FS-APPDATA",
@@ -80,6 +86,8 @@ const OTHER_SCANNERS: [&str; 16] = [
     "FS-DOTFILES",
     "FS-DANGLINGLINKS",
     "FS-INSTALLERICONS",
+    // M4 (M4-SCAN-X).
+    "X-CLICKONCE",
 ];
 
 const TOOLS: &str = r"C:\Users\tester\tools";
@@ -575,6 +583,7 @@ fn every_scanner_of_the_catalog_is_in_the_table() {
         .into_iter()
         .chain(M1B_REGISTRY_SCANNERS)
         .chain(M4_REGISTRY_SCANNERS)
+        .chain(M4_X_REGISTRY_SCANNERS)
         .chain(OTHER_SCANNERS)
         .collect();
     catalog.sort_unstable();
@@ -614,6 +623,7 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
                         }
                     } else if !M1B_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
                         && !M4_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
+                        && !M4_X_REGISTRY_SCANNERS.contains(&c.scanner.as_str())
                     {
                         failures.push(format!(
                             "{} offers a registry target but is not a registry scanner",
