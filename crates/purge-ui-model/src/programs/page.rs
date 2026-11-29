@@ -804,6 +804,18 @@ impl ProgramsModel {
 
     // ---- the removed-program check ----------------------------------------------------------------
 
+    /// A recording run ended (M4 F3, `crate::records`): it writes and removes records, so the
+    /// removed rows not being checked are probed again.
+    pub fn reprobe_removed(&mut self) -> Vec<ProgramsRequest> {
+        self.removed.reprobe();
+        if let Some(group) = &self.group {
+            self.removed
+                .classify(group.shown().iter().map(|p| &p.program_id));
+            self.render_removed();
+        }
+        self.take()
+    }
+
     /// "Check for leftovers" (or "Stop") on a removed row.
     pub fn check_removed(&mut self, program_id: &ProgramId) -> Vec<ProgramsRequest> {
         if self.removed.is_busy() {

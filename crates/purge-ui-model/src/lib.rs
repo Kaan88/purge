@@ -10,6 +10,7 @@ pub mod leftovers;
 pub mod local_time;
 pub mod pipeline;
 pub mod programs;
+pub mod records;
 pub mod registry_label;
 pub mod vault;
 
