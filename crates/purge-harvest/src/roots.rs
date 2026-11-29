@@ -1179,11 +1179,17 @@ impl<'a> OtherProfiles<'a> {
                 }
             };
             if let Some(hive) = &hive {
-                if hive.truncated {
+                if hive.uninstall_truncated {
+                    this.warnings.push(format!(
+                        "inventory: the list of installed programs in the registry of user {user} is \
+                         larger than Purge reads at once; programs installed only for {user} may be \
+                         missing from this scan and then do not protect their files"
+                    ));
+                } else if hive.truncated {
+                    // The Uninstall capture was whole: only report-only rows are missing.
                     this.warnings.push(format!(
                         "inventory: the registry of user {user} is larger than Purge reads at once; \
-                         programs installed only for {user} may be missing from this scan and then \
-                         do not protect their files"
+                         some leftover registry entries of {user} may not be listed in this scan"
                     ));
                 }
                 let env = profile_env(&machine, &profile.path, &user);
@@ -1962,6 +1968,8 @@ mod tests {
     struct CountingSys<'a> {
         inner: &'a Fixture,
         hives: std::sync::atomic::AtomicUsize,
+        /// Overrides the `(truncated, uninstall_truncated)` flags of every hive it hands out.
+        flags: Option<(bool, bool)>,
     }
 
     impl SystemSource for CountingSys<'_> {
@@ -2028,12 +2036,59 @@ mod tests {
             profile: &purge_source::types::ProfileInfo,
         ) -> purge_source::types::SourceResult<purge_source::system::ProfileHive<'_>> {
             self.hives.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner.profile_hive(profile)
+            let mut hive = self.inner.profile_hive(profile)?;
+            if let Some((truncated, uninstall_truncated)) = self.flags {
+                hive.truncated = truncated;
+                hive.uninstall_truncated = uninstall_truncated;
+            }
+            Ok(hive)
         }
     }
 
     /// F4: the harvests of one engine call (one `SharedIndexes`) open another user's hive once, not
     /// once per program, and each harvest still knows that user's programs.
+    #[test]
+    fn a_cut_hive_warns_by_what_was_cut() {
+        const BOB: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+        let mut f = machine();
+        f.system_mut().profiles.get_or_insert_with(Vec::new).push(
+            purge_source::types::ProfileInfo {
+                sid: BOB.into(),
+                path: r"C:\Users\bob".into(),
+            },
+        );
+        let mut bob = Fixture::new();
+        bob.add_key(&format!(r"HKU\{BOB}\{HIVE_UNINSTALL}\Tool"));
+        f.set_offline_profile_hive(BOB, bob);
+        let warnings = |flags| {
+            let sys = CountingSys {
+                inner: &f,
+                hives: std::sync::atomic::AtomicUsize::new(0),
+                flags: Some(flags),
+            };
+            OtherProfiles::read(&sys, Some(SID)).warnings
+        };
+        // Whole: nothing to say.
+        let whole = warnings((false, false));
+        assert!(whole.is_empty(), "{whole:?}");
+        // Only report-only rows were cut: no claim about protection.
+        let report = warnings((true, false));
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert!(
+            report[0].contains("some leftover registry entries of bob"),
+            "{report:?}"
+        );
+        assert!(!report[0].contains("protect"), "{report:?}");
+        // The Uninstall capture was cut: programs may be missing and then do not protect.
+        let uninstall = warnings((true, true));
+        assert_eq!(uninstall.len(), 1, "{uninstall:?}");
+        assert!(
+            uninstall[0].contains("programs installed only for bob may be missing")
+                && uninstall[0].contains("do not protect their files"),
+            "{uninstall:?}"
+        );
+    }
+
     #[test]
     fn the_harvests_of_one_call_read_other_profiles_once() {
         const BOB: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
@@ -2060,6 +2115,7 @@ mod tests {
         let sys = CountingSys {
             inner: &f,
             hives: std::sync::atomic::AtomicUsize::new(0),
+            flags: None,
         };
         let sources = crate::harvest::Sources {
             reg: &f,

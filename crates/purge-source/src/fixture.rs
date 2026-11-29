@@ -1576,6 +1576,7 @@ impl SystemSource for Fixture {
                     sid: sid.to_owned(),
                     access: HiveAccess::Offline,
                     truncated: snap.truncated(),
+                    uninstall_truncated: snap.uninstall_truncated(),
                     reg: Box::new(snap),
                 })
             }
@@ -1589,6 +1590,7 @@ impl SystemSource for Fixture {
                     access: HiveAccess::Loaded,
                     reg: Box::new(HiveScope::new(sid, self)),
                     truncated: false,
+                    uninstall_truncated: false,
                 })
             }
             None => Err(SourceError::NotFound),

@@ -745,7 +745,12 @@ pub fn other_profile_blocker(
                     };
                     if prefix::is_same_or_inside(path, &dir) {
                         let depth = prefix::depth(&dir);
-                        if owner.is_none_or(|(_, deepest)| depth > deepest) {
+                        // The deepest profile owns the path; on a tie the cleaned user's own entry wins
+                        // (a second ProfileList entry on the same folder must not take it over).
+                        if owner.is_none_or(|(held, deepest)| {
+                            depth > deepest
+                                || (depth == deepest && mine(&profile.sid) && !mine(held))
+                        }) {
                             owner = Some((profile.sid.as_str(), depth));
                         }
                     }
@@ -2458,6 +2463,29 @@ mod tests {
             other_profile_blocker(&path(r"C:\Users\bob\nested\x"), &nested, Some(SID)),
             Some(bob.clone())
         );
+        // N1: a second ProfileList entry on the cleaned user's own folder, listed before or after
+        // the own entry, does not take the folder over.
+        let own = env.profiles[0].clone();
+        for before in [true, false] {
+            let mut dup = env.clone();
+            let mut twin = own.clone();
+            twin.sid = SID2.into();
+            if before {
+                dup.profiles.insert(0, twin);
+            } else {
+                dup.profiles.push(twin);
+            }
+            for target in [
+                path(r"C:\Users\tester\AppData\Local\App"),
+                path(r"C:\Users\tester\Documents"),
+            ] {
+                assert_eq!(
+                    other_profile_blocker(&target, &dup, Some(SID)),
+                    None,
+                    "twin before own: {before}: {target:?}"
+                );
+            }
+        }
         // A user account without a profile folder is named by its SID.
         assert_eq!(
             other_profile_blocker(

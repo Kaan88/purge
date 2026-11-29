@@ -111,6 +111,9 @@ pub struct ProfileHive<'a> {
     /// An offline hive's snapshot stopped at its caps ([`SnapshotCaps`]): some keys or value data of
     /// the hive are not captured. Always `false` for a loaded hive.
     pub truncated: bool,
+    /// The cut reached the per-user Uninstall capture ([`HiveSnapshot::uninstall_truncated`]): that
+    /// user's programs may be missing. Implies `truncated`.
+    pub uninstall_truncated: bool,
 }
 
 impl std::fmt::Debug for ProfileHive<'_> {
@@ -367,8 +370,11 @@ pub struct HiveSnapshot {
     sid: String,
     /// Keys by their folded path relative to the hive root.
     keys: BTreeMap<String, SnapKey>,
-    /// [`SNAPSHOT_MAX_KEYS`] cut the capture.
+    /// A cap cut the capture somewhere (the report-only part or the Uninstall part).
     truncated: bool,
+    /// A cap cut the per-user Uninstall capture itself: some programs, or some of their values, are
+    /// missing, and what they protect is not known.
+    uninstall_truncated: bool,
 }
 
 /// Case-folds a relative key path the way every source compares names.
@@ -410,6 +416,12 @@ impl HiveSnapshot {
     /// Whether [`SNAPSHOT_MAX_KEYS`] cut the capture.
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Whether the cut reached the per-user Uninstall capture (which protects files), not only the
+    /// report-only part of the hive. Implies [`truncated`](Self::truncated).
+    pub fn uninstall_truncated(&self) -> bool {
+        self.uninstall_truncated
     }
 
     fn insert(
@@ -540,13 +552,16 @@ pub fn snapshot_hive_with(
         sid: sid.to_owned(),
         keys: BTreeMap::new(),
         truncated: false,
+        uninstall_truncated: false,
     };
     let mut bytes_left = caps.max_bytes;
     // Takes the value data of `key` off the budget; a value left out for it truncates the snapshot.
-    fn spend(key: &RawKey, snap: &mut HiveSnapshot, left: &mut usize) {
+    // `uninstall`: the key is part of the Uninstall capture, so the cut also counts as that one.
+    fn spend(key: &RawKey, snap: &mut HiveSnapshot, left: &mut usize, uninstall: bool) {
         for v in &key.values {
             if v.data.data_unknown && v.data.len > 0 {
                 snap.truncated = true;
+                snap.uninstall_truncated |= uninstall;
             }
             *left = left.saturating_sub(v.data.bytes.len());
         }
@@ -583,7 +598,7 @@ pub fn snapshot_hive_with(
         let key = reader.read(&path, if last { bytes_left } else { 0 })?;
         if last {
             if let Some(key) = key {
-                spend(&key, &mut snap, &mut bytes_left);
+                spend(&key, &mut snap, &mut bytes_left, true);
                 let link = snap.insert(&path, lwt, &key, true, true).is_some();
                 if !link {
                     uninstall = Some((path, key));
@@ -598,11 +613,12 @@ pub fn snapshot_hive_with(
         for (name, lwt) in &key.subkeys {
             if snap.keys.len() >= caps.max_keys || bytes_left == 0 {
                 snap.truncated = true;
+                snap.uninstall_truncated = true;
                 break;
             }
             let entry_path = join_rel(path, name);
             if let Some(entry) = reader.read(&entry_path, bytes_left)? {
-                spend(&entry, &mut snap, &mut bytes_left);
+                spend(&entry, &mut snap, &mut bytes_left, true);
                 snap.insert(&entry_path, *lwt, &entry, true, true);
             }
         }
@@ -619,7 +635,7 @@ pub fn snapshot_hive_with(
         let Some(key) = reader.read(&path, bytes_left)? else {
             continue;
         };
-        spend(&key, &mut snap, &mut bytes_left);
+        spend(&key, &mut snap, &mut bytes_left, false);
         let link = snap.insert(&path, lwt, &key, true, true).is_some();
         if link || depth >= SNAPSHOT_SOFTWARE_DEPTH {
             continue;
@@ -887,6 +903,8 @@ mod tests {
         )
         .unwrap();
         assert!(cut.truncated());
+        // N2: the Uninstall capture was whole, only report-only keys were cut.
+        assert!(!cut.uninstall_truncated());
         let entry = bob(&format!(r"{UNINSTALL_KEY}\BobApp"));
         assert_eq!(
             cut.value(&entry, "DisplayName")
@@ -910,7 +928,69 @@ mod tests {
         )
         .unwrap();
         assert!(tiny.truncated());
+        // The byte cap hit the Uninstall entry's own values.
+        assert!(tiny.uninstall_truncated());
         let data = tiny.value(&entry, "InstallLocation").unwrap();
         assert!(data.data_unknown, "{data:?}");
+    }
+
+    /// N3: a value left out for the byte cap truncates the snapshot by itself: here the budget is
+    /// not used up (2 of 6 bytes are left) and no key cap is near, so only the left-out value says
+    /// so; and in the Uninstall key it is the Uninstall capture that was cut. In `Software` it only
+    /// cuts the report-only part.
+    #[test]
+    fn a_value_left_out_for_the_byte_cap_truncates_without_the_budget_running_out() {
+        let long = RegData::from_sz("a value that does not fit");
+        let caps = SnapshotCaps {
+            max_keys: SNAPSHOT_MAX_KEYS,
+            max_bytes: 6,
+        };
+        let mut in_uninstall = Fixture::new();
+        let entry = bob(&format!(r"{UNINSTALL_KEY}\App"));
+        in_uninstall.set_value(&entry, "A", RegData::from_sz("x"));
+        in_uninstall.set_value(&entry, "Z", long.clone());
+        let reader = SourceHiveReader {
+            reg: &in_uninstall,
+            sid: BOB,
+        };
+        let snap = snapshot_hive_with(BOB, &reader, caps).unwrap();
+        assert!(snap.value(&entry, "Z").unwrap().data_unknown);
+        assert!(snap.truncated() && snap.uninstall_truncated());
+
+        let mut in_software = Fixture::new();
+        in_software.add_key(&bob(&format!(r"{UNINSTALL_KEY}\App")));
+        in_software.set_value(&bob(r"Software\Vendor"), "A", RegData::from_sz("x"));
+        in_software.set_value(&bob(r"Software\Vendor"), "Z", long);
+        let reader = SourceHiveReader {
+            reg: &in_software,
+            sid: BOB,
+        };
+        let snap = snapshot_hive_with(BOB, &reader, caps).unwrap();
+        assert!(
+            snap.value(&bob(r"Software\Vendor"), "Z")
+                .unwrap()
+                .data_unknown
+        );
+        assert!(snap.truncated() && !snap.uninstall_truncated());
+    }
+
+    /// N2: the key cap reached inside the Uninstall key cuts the Uninstall capture itself.
+    #[test]
+    fn the_key_cap_inside_the_uninstall_key_says_the_programs_were_cut() {
+        let mut hive = Fixture::new();
+        for i in 0..20 {
+            hive.add_key(&bob(&format!(r"{UNINSTALL_KEY}\App{i:02}")));
+        }
+        let reader = SourceHiveReader {
+            reg: &hive,
+            sid: BOB,
+        };
+        let caps = SnapshotCaps {
+            max_keys: 8,
+            max_bytes: SNAPSHOT_MAX_BYTES,
+        };
+        let snap = snapshot_hive_with(BOB, &reader, caps).unwrap();
+        assert!(snap.key_count() < 20, "{}", snap.key_count());
+        assert!(snap.truncated() && snap.uninstall_truncated());
     }
 }

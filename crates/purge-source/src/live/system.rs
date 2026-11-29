@@ -477,6 +477,7 @@ impl SystemSource for LiveSystem {
                 access: HiveAccess::Loaded,
                 reg: Box::new(HiveScope::new(sid, &self.registry)),
                 truncated: false,
+                uninstall_truncated: false,
             });
         }
         let dir = profile.path.trim().trim_end_matches('\\');
@@ -496,6 +497,7 @@ impl SystemSource for LiveSystem {
             sid: sid.to_owned(),
             access: HiveAccess::Offline,
             truncated: snap.truncated(),
+            uninstall_truncated: snap.uninstall_truncated(),
             reg: Box::new(snap),
         })
     }
