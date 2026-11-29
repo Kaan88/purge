@@ -193,7 +193,9 @@ fn expansions(template: &Template, vocab: &[String], rng: &mut Rng) -> Vec<Strin
             .iter()
             .flat_map(|prefix| options.iter().map(move |o| format!(r"{prefix}\{o}")))
             .collect();
-        assert!(out.len() < 200_000, "expansion blew up for {template}");
+        // The vocabulary grows with the guard's value containers; every combination is still checked.
+        // The largest now is two `{guid}` segments and a `*` (about 370,000).
+        assert!(out.len() < 1_000_000, "expansion blew up for {template}");
     }
     out
 }
