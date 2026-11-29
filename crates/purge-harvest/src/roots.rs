@@ -433,15 +433,27 @@ impl RootEnv {
         entry: &InventoryEntry,
         inventory: &InventoryDoc,
     ) -> (Self, Vec<String>) {
+        let profiles = ProfileEntries::read(sys);
+        Self::from_sources_with(reg, sys, entry, inventory, &profiles)
+    }
+
+    /// [`RootEnv::from_sources`] with the other profiles' programs already read
+    /// ([`ProfileEntries::read`]), so that the harvests of one engine call read every other user's
+    /// hive once, not once per harvest (`SharedIndexes::other_profiles`).
+    pub fn from_sources_with(
+        reg: &dyn RegistrySource,
+        sys: &dyn SystemSource,
+        entry: &InventoryEntry,
+        inventory: &InventoryDoc,
+        profiles: &ProfileEntries,
+    ) -> (Self, Vec<String>) {
         let (guard, mut warnings) = guard_env(reg, sys);
         let env = env_map(&sys.env().unwrap_or_default());
         let mut this = Self::new(&guard);
         this.add_other_entries(entry, &inventory.entries, &env);
         // M4-PROFILES (a): the programs of every other profile, also of a user who is not logged on.
-        let user_sid = sys.user_sid().ok();
-        let profiles = OtherProfiles::read(sys, user_sid.as_deref());
         warnings.extend(profiles.warnings.iter().cloned());
-        this.add_other_profile_entries(&profiles.entries_not_in(&inventory.entries), &env);
+        this.add_other_profile_entries(&profiles.not_in(&inventory.entries), &env);
         this.add_services(reg, &env);
         (this, warnings)
     }
@@ -1049,6 +1061,42 @@ impl std::fmt::Debug for OtherProfiles<'_> {
     }
 }
 
+/// What the harvest needs of the other profiles: their programs and the warnings of reading them, with
+/// the hives already closed ([`OtherProfiles::read`] without the views). Read once per engine call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileEntries {
+    /// [`OtherProfiles::entries`].
+    pub entries: Vec<InventoryEntry>,
+    /// [`OtherProfiles::warnings`].
+    pub warnings: Vec<String>,
+}
+
+impl ProfileEntries {
+    /// The other profiles of `sys` for its interactive user (every profile when that is unknown).
+    pub fn read(sys: &dyn SystemSource) -> Self {
+        let user_sid = sys.user_sid().ok();
+        let profiles = OtherProfiles::read(sys, user_sid.as_deref());
+        ProfileEntries {
+            entries: profiles.entries,
+            warnings: profiles.warnings,
+        }
+    }
+
+    /// The entries without those `inventory` lists already ([`OtherProfiles::entries_not_in`]).
+    pub fn not_in(&self, inventory: &[InventoryEntry]) -> Vec<InventoryEntry> {
+        not_in(&self.entries, inventory)
+    }
+}
+
+/// `entries` without those whose program id `inventory` lists.
+fn not_in(entries: &[InventoryEntry], inventory: &[InventoryEntry]) -> Vec<InventoryEntry> {
+    entries
+        .iter()
+        .filter(|e| !inventory.iter().any(|i| i.program_id == e.program_id))
+        .cloned()
+        .collect()
+}
+
 /// The name shown for the user of the profile at `root` (its folder name), or `sid`.
 pub fn profile_user(root: &str, sid: &str) -> String {
     prefix::leaf(root.trim().trim_end_matches('\\'))
@@ -1131,6 +1179,13 @@ impl<'a> OtherProfiles<'a> {
                 }
             };
             if let Some(hive) = &hive {
+                if hive.truncated {
+                    this.warnings.push(format!(
+                        "inventory: the registry of user {user} is larger than Purge reads at once; \
+                         programs installed only for {user} may be missing from this scan and then \
+                         do not protect their files"
+                    ));
+                }
                 let env = profile_env(&machine, &profile.path, &user);
                 let (entries, warnings) = hive_entries(hive.reg.as_ref(), sid, &user, &env);
                 this.entries.extend(entries);
@@ -1149,11 +1204,7 @@ impl<'a> OtherProfiles<'a> {
     /// [`OtherProfiles::entries`] without those `inventory` lists already (a loaded hive's entries are
     /// in the inventory, which reads every loaded user hive).
     pub fn entries_not_in(&self, inventory: &[InventoryEntry]) -> Vec<InventoryEntry> {
-        self.entries
-            .iter()
-            .filter(|e| !inventory.iter().any(|i| i.program_id == e.program_id))
-            .cloned()
-            .collect()
+        not_in(&self.entries, inventory)
     }
 }
 
@@ -1905,5 +1956,149 @@ mod tests {
         assert_eq!(others.entries_not_in(&inventory.entries).len(), 2);
         // Without an interactive SID every profile is another's.
         assert_eq!(OtherProfiles::read(&f, None).profiles.len(), 5);
+    }
+
+    /// The system facts of a fixture, counting the calls to `profile_hive`.
+    struct CountingSys<'a> {
+        inner: &'a Fixture,
+        hives: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SystemSource for CountingSys<'_> {
+        fn os_info(&self) -> purge_source::types::SourceResult<purge_model::OsInfo> {
+            self.inner.os_info()
+        }
+        fn user_sid(&self) -> purge_source::types::SourceResult<String> {
+            self.inner.user_sid()
+        }
+        fn elevated(&self) -> bool {
+            self.inner.elevated()
+        }
+        fn profiles(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::ProfileInfo>> {
+            self.inner.profiles()
+        }
+        fn known_folders(
+            &self,
+        ) -> purge_source::types::SourceResult<BTreeMap<KnownFolder, String>> {
+            self.inner.known_folders()
+        }
+        fn env(&self) -> purge_source::types::SourceResult<BTreeMap<String, String>> {
+            self.inner.env()
+        }
+        fn machine_env(&self) -> purge_source::types::SourceResult<BTreeMap<String, String>> {
+            self.inner.machine_env()
+        }
+        fn processes(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::ProcessInfo>> {
+            self.inner.processes()
+        }
+        fn msi_products(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::MsiProduct>> {
+            self.inner.msi_products()
+        }
+        fn msi_product_state_all(
+            &self,
+            code: &str,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::MsiContextState>> {
+            self.inner.msi_product_state_all(code)
+        }
+        fn packages(
+            &self,
+        ) -> purge_source::types::SourceResult<Vec<purge_source::types::PackageInfo>> {
+            self.inner.packages()
+        }
+        fn msi_tables(
+            &self,
+            local_package: &str,
+        ) -> purge_source::types::SourceResult<purge_source::sysobj::MsiTables> {
+            self.inner.msi_tables(local_package)
+        }
+        fn tasks(&self) -> purge_source::types::SourceResult<Vec<purge_source::sysobj::TaskInfo>> {
+            self.inner.tasks()
+        }
+        fn now(&self) -> purge_model::FileTime {
+            self.inner.now()
+        }
+        fn profile_hive(
+            &self,
+            profile: &purge_source::types::ProfileInfo,
+        ) -> purge_source::types::SourceResult<purge_source::system::ProfileHive<'_>> {
+            self.hives.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.profile_hive(profile)
+        }
+    }
+
+    /// F4: the harvests of one engine call (one `SharedIndexes`) open another user's hive once, not
+    /// once per program, and each harvest still knows that user's programs.
+    #[test]
+    fn the_harvests_of_one_call_read_other_profiles_once() {
+        const BOB: &str = "S-1-5-21-1000000000-2000000000-3000000000-1002";
+        let mut f = machine();
+        f.system_mut().profiles.get_or_insert_with(Vec::new).push(
+            purge_source::types::ProfileInfo {
+                sid: BOB.into(),
+                path: r"C:\Users\bob".into(),
+            },
+        );
+        let mut bob = Fixture::new();
+        let key = format!(r"HKU\{BOB}\{HIVE_UNINSTALL}\Tool");
+        bob.set_value(
+            &key,
+            "DisplayName",
+            purge_source::types::RegData::from_sz("Bob Tool"),
+        );
+        bob.set_value(
+            &key,
+            "InstallLocation",
+            purge_source::types::RegData::from_sz(r"C:\Users\bob\AppData\Local\Programs\Tool"),
+        );
+        f.set_offline_profile_hive(BOB, bob);
+        let sys = CountingSys {
+            inner: &f,
+            hives: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let sources = crate::harvest::Sources {
+            reg: &f,
+            fs: &f,
+            sys: &sys,
+        };
+        let firefox = entry("Mozilla Firefox", "Mozilla Firefox");
+        let thunderbird = entry("Mozilla Thunderbird", "Mozilla Thunderbird");
+        let inventory = InventoryDoc {
+            schema: Default::default(),
+            entries: vec![firefox.clone(), thunderbird.clone()],
+            msi_only: Vec::new(),
+        };
+        let shared = crate::harvest::SharedIndexes::new(sources, &inventory, None);
+        let opts = crate::harvest::HarvestOpts {
+            table_cache: None,
+            shared: Some(&shared),
+        };
+        let kb = purge_identity::kbdata::Kb::shipped();
+        for app in [&firefox, &thunderbird] {
+            let report = crate::harvest::harvest_report_with(
+                app,
+                &inventory,
+                sources,
+                purge_index::baseline_view::BaselineView::empty(),
+                kb,
+                &opts,
+            );
+            assert!(report.fingerprint.app.display_name.starts_with("Mozilla"));
+        }
+        assert_eq!(
+            sys.hives.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "bob's hive is opened once for both harvests"
+        );
+        assert_eq!(shared.other_profiles().entries.len(), 1);
+        assert_eq!(
+            shared.other_profiles().entries[0].display_name,
+            "Bob Tool (installed for bob)"
+        );
     }
 }

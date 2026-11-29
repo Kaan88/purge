@@ -195,6 +195,9 @@ pub struct ReadCaps {
     pub max_children: usize,
     /// Longest value data read, in bytes; longer data is left out ([`OfflineValue::data`] `None`).
     pub max_data: usize,
+    /// Most value data read for the whole key, in bytes; a value that no longer fits is left out
+    /// ([`OfflineValue::data`] `None`).
+    pub max_total: usize,
 }
 
 impl Default for ReadCaps {
@@ -202,6 +205,7 @@ impl Default for ReadCaps {
         ReadCaps {
             max_children: 5_000,
             max_data: 64 * 1024,
+            max_total: usize::MAX,
         }
     }
 }
@@ -315,6 +319,8 @@ impl Drop for SubKey {
 pub struct OfflineHive {
     api: &'static Api,
     hive: OrHkey,
+    /// The hive file; null once closed ([`OfflineHive::open_profile_hive`] closes it right after the
+    /// parse, so the file is not held while the hive is read).
     file: HANDLE,
 }
 
@@ -334,7 +340,9 @@ impl Drop for OfflineHive {
         // once, the hive before the file it reads.
         unsafe {
             (self.api.close_hive)(self.hive);
-            CloseHandle(self.file);
+            if !self.file.is_null() {
+                CloseHandle(self.file);
+            }
         }
     }
 }
@@ -415,7 +423,16 @@ impl OfflineHive {
             unsafe { CloseHandle(file) };
             return Err(OffregError::Open(Win32Error(rc)));
         }
-        Ok(OfflineHive { api, hive, file })
+        // M4-PROFILES (Fable review F3): offreg has parsed the file into memory, so the handle is
+        // closed at once. Holding it (share-read) while the hive is read would keep a user who logs on
+        // meanwhile from having the hive loaded.
+        // SAFETY: `file` came from `CreateFileW` and is closed once; the hive no longer uses it.
+        unsafe { CloseHandle(file) };
+        Ok(OfflineHive {
+            api,
+            hive,
+            file: ptr::null_mut(),
+        })
     }
 
     /// Reads the key at `path` (relative to the hive root, `\`-separated; empty for the root): its
@@ -463,6 +480,7 @@ impl OfflineHive {
             index += 1;
         }
         let mut index = 0;
+        let mut total_left = caps.max_total;
         while let Some((name, kind)) = names
             .value(self.api, key, index)
             .map_err(|e| read_error(path, e))?
@@ -471,8 +489,11 @@ impl OfflineHive {
                 out.values_complete = false;
                 break;
             }
-            let (data, len) =
-                value_data(self.api, key, index, caps.max_data).map_err(|e| read_error(path, e))?;
+            let (data, len) = value_data(self.api, key, index, caps.max_data.min(total_left))
+                .map_err(|e| read_error(path, e))?;
+            if let Some(bytes) = &data {
+                total_left = total_left.saturating_sub(bytes.len());
+            }
             out.values.push(OfflineValue {
                 name,
                 kind,
@@ -963,6 +984,14 @@ mod tests {
         let (path, owner) = hive_copy(&dir);
 
         let hive = OfflineHive::open_profile_hive(&path, &["S-1-5-18", &owner]).expect("opens");
+        // F3: the file is not held while the hive is read: a writer (a logon loading the hive) can
+        // open it now, and the hive still reads.
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("the hive file is not held open");
+        drop(writer);
         let key = hive
             .read_key(
                 r"Software\Microsoft\Windows\CurrentVersion",
@@ -1055,6 +1084,7 @@ mod tests {
                 ReadCaps {
                     max_children: 1,
                     max_data: 0,
+                    max_total: 0,
                 },
             )
             .unwrap()
@@ -1090,6 +1120,7 @@ mod tests {
                 ReadCaps {
                     max_children: 5_000,
                     max_data: 0,
+                    max_total: usize::MAX,
                 },
             )
             .unwrap()

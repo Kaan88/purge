@@ -45,7 +45,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use purge_guard::canon::{GuardEnv, canon_key, canon_target};
+use purge_guard::canon::{CanonError, GuardEnv, canon_key, canon_path, canon_target};
 use purge_guard::deny::{DenyList, Exemptions, ObjectGuardFacts};
 use purge_guard::{containers, prefix};
 use purge_model::{
@@ -692,73 +692,86 @@ pub fn guard_and_policy(mut candidate: Candidate, ctx: &DecideCtx<'_>) -> Candid
     candidate
 }
 
-/// Whether `sid` names a user account (local or domain `S-1-5-21-…`, Entra ID `S-1-12-1-…`): the
-/// accounts whose hives and profiles hold a person's own files. The policy's Rule T reads the same
-/// classes (`purge_policy::band::TargetScope::of_hive`).
-fn is_user_account_sid(sid: &str) -> bool {
-    ["S-1-5-21-", "S-1-12-1-"].iter().any(|p| {
-        sid.len() > p.len()
-            && sid
-                .get(..p.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(p))
-    })
-}
-
 /// The backstop of M4-PROFILES (docs/M4_PLAN.md package 14, "Left to this package by M4-POLICY"):
-/// `OtherProfile` for a canonical target that lies in another user's place, so that no producer can
-/// put one in a plan by leaving the mark off.
+/// `OtherProfile` for a canonical target that lies in another account's place, so that no producer
+/// can put one in a plan by leaving the mark off.
 ///
-/// With `user_sid` (the user the app is cleaned for) known:
+/// "Another account" is every account but the one the app is cleaned for (`user_sid`), service
+/// accounts included:
 ///
-/// - a key or value in the hive `HKU\<SID>` or `HKU\<SID>_Classes` of another user account;
-/// - a path inside another user account's profile of `env` (its root, roaming or local application
-///   data). When profiles nest, the deepest one that holds the path decides, so the cleaned user's
-///   own profile inside another stays theirs.
+/// - a key or value in a hive `HKU\<SID>` or `HKU\<SID>_Classes` whose SID is not `user_sid`
+///   (`HKU\.DEFAULT` too);
+/// - a path inside a profile of `env` that is not `user_sid`'s (its root, roaming or local
+///   application data). The profile directories are canonicalised here, as the deny-list
+///   canonicalises its facts, so `C:/Users/bob\` is `C:\Users\bob`. When profiles nest, the deepest
+///   one that holds the path decides, so the cleaned user's own profile inside another stays theirs.
+///   Another account's directory that does not canonicalise (other than a UNC path, which holds no
+///   local path) blocks every path: where its files are is unknown.
 ///
-/// The user is named by the profile folder's name, or by the SID. Service accounts (`S-1-5-18/19/20`,
-/// `.DEFAULT`) are not users here: their hives and profiles are guarded by the deny-list and Rule T.
-/// `None` without a `user_sid`, and for services, tasks, firewall rules and packages.
+/// **Fail closed:** with no usable `user_sid` (`None`, or blank) every profile and every user hive is
+/// another's. The user is named by the profile folder's name, or by the SID. `None` for a target
+/// outside every profile and hive, and for services, tasks, firewall rules and packages.
 #[must_use]
 pub fn other_profile_blocker(
     target: &Target,
     env: &GuardEnv,
     user_sid: Option<&str>,
 ) -> Option<Blocker> {
-    let me = user_sid.map(str::trim).filter(|s| !s.is_empty())?;
+    let me = user_sid.map(str::trim).filter(|s| !s.is_empty());
+    let mine = |sid: &str| me.is_some_and(|me| me.eq_ignore_ascii_case(sid.trim()));
     let user = |sid: &str| {
         env.profile(sid)
-            .and_then(|p| prefix::leaf(p.root.trim_end_matches(prefix::SEP)))
-            .map(str::trim)
+            .and_then(|p| canon_path(&p.root, &GuardEnv::default(), None).ok())
+            .and_then(|root| prefix::leaf(&root.path).map(|name| name.trim().to_owned()))
             .filter(|name| !name.is_empty())
-            .unwrap_or(sid)
-            .to_owned()
+            .unwrap_or_else(|| sid.to_owned())
     };
-    let other = |sid: &str| is_user_account_sid(sid) && !sid.eq_ignore_ascii_case(me);
+    let mark = |sid: &str| Blocker::OtherProfile { user: user(sid) };
     match target {
         Target::Path { path } => {
-            let (owner, _) = env
-                .profiles
-                .iter()
-                .flat_map(|p| {
-                    [&p.root, &p.appdata, &p.local_appdata]
-                        .into_iter()
-                        .filter(|dir| !dir.trim().is_empty())
-                        .map(move |dir| (p, dir))
-                })
-                .filter(|(_, dir)| prefix::is_same_or_inside(path, dir))
-                .max_by_key(|(_, dir)| prefix::depth(dir))?;
-            other(&owner.sid).then(|| Blocker::OtherProfile {
-                user: user(&owner.sid),
-            })
+            let bare = GuardEnv::default();
+            let mut owner: Option<(&str, usize)> = None;
+            for profile in &env.profiles {
+                for dir in [&profile.root, &profile.appdata, &profile.local_appdata] {
+                    if dir.trim().is_empty() {
+                        continue;
+                    }
+                    let dir = match canon_path(dir, &bare, None) {
+                        Ok(canon) => canon.path,
+                        // A UNC folder holds no local path.
+                        Err(CanonError::Unc) => continue,
+                        Err(_) if mine(&profile.sid) => continue,
+                        Err(_) => return Some(mark(&profile.sid)),
+                    };
+                    if prefix::is_same_or_inside(path, &dir) {
+                        let depth = prefix::depth(&dir);
+                        if owner.is_none_or(|(_, deepest)| depth > deepest) {
+                            owner = Some((profile.sid.as_str(), depth));
+                        }
+                    }
+                }
+            }
+            let (sid, _) = owner?;
+            (!mine(sid)).then(|| mark(sid))
         }
         Target::RegKey { path }
         | Target::RegValue { path, .. }
         | Target::RegValueChanged { path, .. }
-        | Target::RegMultiSzSegment { path, .. } => {
-            let key = canon_key(path, None, env, user_sid).ok()?;
-            let sid = key.hive.sid()?;
-            other(sid).then(|| Blocker::OtherProfile { user: user(sid) })
-        }
+        | Target::RegMultiSzSegment { path, .. } => match canon_key(path, None, env, me) {
+            Ok(key) => {
+                let sid = key.hive.sid()?;
+                (!mine(sid)).then(|| mark(sid))
+            }
+            // A user hive spelled so that it does not canonicalise: whose it is is unknown.
+            Err(_) => {
+                let mut segments = path.split('\\').filter(|s| !s.is_empty());
+                let in_hku = segments
+                    .next()
+                    .is_some_and(|root| root.eq_ignore_ascii_case("HKU"));
+                let sid = segments.next().unwrap_or_default();
+                (in_hku && !mine(sid)).then(|| mark(sid))
+            }
+        },
         Target::Service { .. }
         | Target::Task { .. }
         | Target::FirewallRule { .. }
@@ -2418,8 +2431,6 @@ mod tests {
         for target in [
             key(&format!(r"HKU\{SID}\Software\Vendor\App")),
             key(r"HKLM\SOFTWARE\Vendor\App"),
-            key(r"HKU\S-1-5-18\Software\Vendor\App"),
-            key(r"HKU\.DEFAULT\Software\Vendor\App"),
             path(r"C:\Users\tester\AppData\Local\App"),
             path(r"C:\Program Files\App"),
             path(r"C:\Users\bobby\App"),
@@ -2458,10 +2469,124 @@ mod tests {
                 user: "S-1-5-21-9-9-9-1009".into()
             })
         );
-        // Without a user nothing is another's (the plan is then machine scope throughout).
-        assert_eq!(
-            other_profile_blocker(&path(r"C:\Users\bob\App"), deny.env(), None),
-            None
+        // F2: a service account's hive and profile are another account's too.
+        let mut services = env.clone();
+        services.profiles.push(purge_guard::canon::ProfileEnv {
+            sid: "S-1-5-82-1-2-3-4-5".into(),
+            root: r"C:\Users\DefaultAppPool".into(),
+            appdata: r"C:\Users\DefaultAppPool\AppData\Roaming".into(),
+            local_appdata: r"C:\Users\DefaultAppPool\AppData\Local".into(),
+            known_folders: Vec::new(),
+            user_content_folders: Vec::new(),
+        });
+        services.loaded_sids.push("S-1-5-82-1-2-3-4-5".into());
+        for (target, user) in [
+            (
+                key(r"HKU\S-1-5-82-1-2-3-4-5\Software\Vendor\App"),
+                "DefaultAppPool",
+            ),
+            (
+                path(r"C:\Users\DefaultAppPool\AppData\Roaming\App"),
+                "DefaultAppPool",
+            ),
+            (key(r"HKU\S-1-5-19\Software\Vendor\App"), "S-1-5-19"),
+            (key(r"HKU\.DEFAULT\Software\Vendor\App"), ".DEFAULT"),
+        ] {
+            assert_eq!(
+                other_profile_blocker(&target, &services, Some(SID)),
+                Some(Blocker::OtherProfile { user: user.into() }),
+                "{target:?}"
+            );
+        }
+        let service_deny = DenyList::compile(&services);
+        let service_ctx = DecideCtx {
+            user_sid: Some(SID),
+            long_names_resolved: true,
+            ..DecideCtx::new(
+                &service_deny,
+                ScanMode::Post,
+                VerifyGone::new(true, true, true),
+            )
+        };
+        for c in [
+            owned_key("s", r"HKU\S-1-5-82-1-2-3-4-5\Software\Vendor\App"),
+            owned_path("a", r"C:\Users\DefaultAppPool\AppData\Roaming\App"),
+        ] {
+            let d = one(c, &service_ctx).decision.expect("decided");
+            assert_eq!((d.band, d.preselected), (Band::Blocked, false));
+        }
+        // F2, fail closed: with no usable user every profile and user hive is another's, the
+        // cleaned user's own included.
+        for nobody in [None, Some(""), Some("  ")] {
+            for target in [
+                path(r"C:\Users\bob\AppData\Roaming\App"),
+                key(&format!(r"HKU\{SID2}\Software\Vendor\App")),
+                path(r"C:\Users\tester\AppData\Local\App"),
+            ] {
+                assert!(
+                    other_profile_blocker(&target, deny.env(), nobody).is_some(),
+                    "{nobody:?} {target:?}"
+                );
+            }
+            let blind = DecideCtx {
+                user_sid: nobody,
+                long_names_resolved: true,
+                ..DecideCtx::new(&deny, ScanMode::Post, VerifyGone::new(true, true, true))
+            };
+            for c in [
+                owned_path("p", r"C:\Users\bob\AppData\Roaming\App"),
+                owned_key("k", &format!(r"HKU\{SID2}\Software\Vendor\App")),
+            ] {
+                let d = one(c, &blind).decision.expect("decided");
+                assert_eq!(
+                    (d.band, d.preselected),
+                    (Band::Blocked, false),
+                    "{nobody:?}"
+                );
+            }
+            assert_eq!(
+                other_profile_blocker(&path(r"C:\Program Files\App"), deny.env(), nobody),
+                None
+            );
+        }
+        // F1: the profile directories are compared canonical, however the facts spell them.
+        for (root, appdata) in [
+            (r"C:/Users/bob", r"C:/Users/bob/AppData/Roaming"),
+            (r"c:\users\BOB\", r"c:\users\BOB\appdata\roaming\"),
+            (r"C:\\Users\\bob\\", r"C:\Users\\bob\AppData\\Roaming"),
+        ] {
+            let mut spelled = GuardEnv::sample();
+            spelled.profiles.push(purge_guard::canon::ProfileEnv {
+                sid: SID2.into(),
+                root: root.into(),
+                appdata: appdata.into(),
+                local_appdata: String::new(),
+                known_folders: Vec::new(),
+                user_content_folders: Vec::new(),
+            });
+            spelled.loaded_sids.push(SID2.into());
+            let deny = DenyList::compile(&spelled);
+            let ctx = DecideCtx {
+                user_sid: Some(SID),
+                long_names_resolved: true,
+                ..DecideCtx::new(&deny, ScanMode::Post, VerifyGone::new(true, true, true))
+            };
+            let out = one(owned_path("p", r"C:\Users\bob\AppData\Roaming\App"), &ctx);
+            assert!(
+                out.blockers
+                    .iter()
+                    .any(|b| matches!(b, Blocker::OtherProfile { .. })),
+                "{root:?}: {:?}",
+                out.blockers
+            );
+            let d = out.decision.expect("decided");
+            assert_eq!((d.band, d.preselected), (Band::Blocked, false), "{root:?}");
+        }
+        // Another account's directory that does not canonicalise blocks every path.
+        let mut broken = env.clone();
+        broken.profiles[1].root = r"Users\bob".into();
+        assert!(
+            other_profile_blocker(&path(r"C:\Program Files\App"), &broken, Some(SID)).is_some()
         );
         // Through the whole decision, the backstop and a producer's mark are one blocker.
         let mut marked = owned_path("m", r"C:\Users\bob\AppData\Roaming\App");

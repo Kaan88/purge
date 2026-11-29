@@ -417,11 +417,12 @@ fn path_string(p: std::path::PathBuf) -> String {
 struct OfflineReader<'a>(&'a purge_win::offreg::OfflineHive);
 
 impl HiveKeyReader for OfflineReader<'_> {
-    fn read(&self, path: &str) -> SourceResult<Option<RawKey>> {
-        let key = self
-            .0
-            .read_key(path, purge_win::offreg::ReadCaps::default())
-            .map_err(map_offreg)?;
+    fn read(&self, path: &str, data_budget: usize) -> SourceResult<Option<RawKey>> {
+        let caps = purge_win::offreg::ReadCaps {
+            max_total: data_budget,
+            ..purge_win::offreg::ReadCaps::default()
+        };
+        let key = self.0.read_key(path, caps).map_err(map_offreg)?;
         Ok(key.map(|key| RawKey {
             subkeys: key.subkeys,
             subkeys_complete: key.subkeys_complete,
@@ -475,6 +476,7 @@ impl SystemSource for LiveSystem {
                 sid: sid.to_owned(),
                 access: HiveAccess::Loaded,
                 reg: Box::new(HiveScope::new(sid, &self.registry)),
+                truncated: false,
             });
         }
         let dir = profile.path.trim().trim_end_matches('\\');
@@ -489,10 +491,12 @@ impl SystemSource for LiveSystem {
         // open could not have the hive loaded.
         let snap = snapshot_hive(sid, &OfflineReader(&hive));
         drop(hive);
+        let snap = snap?;
         Ok(ProfileHive {
             sid: sid.to_owned(),
             access: HiveAccess::Offline,
-            reg: Box::new(snap?),
+            truncated: snap.truncated(),
+            reg: Box::new(snap),
         })
     }
 

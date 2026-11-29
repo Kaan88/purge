@@ -1571,10 +1571,12 @@ impl SystemSource for Fixture {
                     reg: hive.as_ref(),
                     sid,
                 };
+                let snap = snapshot_hive(sid, &reader)?;
                 Ok(ProfileHive {
                     sid: sid.to_owned(),
                     access: HiveAccess::Offline,
-                    reg: Box::new(snapshot_hive(sid, &reader)?),
+                    truncated: snap.truncated(),
+                    reg: Box::new(snap),
                 })
             }
             None if self
@@ -1586,6 +1588,7 @@ impl SystemSource for Fixture {
                     sid: sid.to_owned(),
                     access: HiveAccess::Loaded,
                     reg: Box::new(HiveScope::new(sid, self)),
+                    truncated: false,
                 })
             }
             None => Err(SourceError::NotFound),

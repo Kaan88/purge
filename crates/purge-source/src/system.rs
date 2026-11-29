@@ -108,6 +108,9 @@ pub struct ProfileHive<'a> {
     pub access: HiveAccess,
     /// The view.
     pub reg: Box<dyn RegistrySource + 'a>,
+    /// An offline hive's snapshot stopped at its caps ([`SnapshotCaps`]): some keys or value data of
+    /// the hive are not captured. Always `false` for a loaded hive.
+    pub truncated: bool,
 }
 
 impl std::fmt::Debug for ProfileHive<'_> {
@@ -241,8 +244,9 @@ pub struct RawKey {
 /// Reads one key of a hive by its path relative to the hive root (`""` is the root). `Ok(None)`: the
 /// key does not exist.
 pub trait HiveKeyReader {
-    /// The key at `path`.
-    fn read(&self, path: &str) -> SourceResult<Option<RawKey>>;
+    /// The key at `path`, with at most `data_budget` bytes of value data in all: the data of a value
+    /// that does not fit is left out ([`RegData::unknown`] with its length), its name and type kept.
+    fn read(&self, path: &str, data_budget: usize) -> SourceResult<Option<RawKey>>;
 }
 
 /// A [`HiveKeyReader`] over the keys `HKU\<sid>\…` of a registry source (a fixture's offline hive, or
@@ -255,7 +259,7 @@ pub struct SourceHiveReader<'a> {
 }
 
 impl HiveKeyReader for SourceHiveReader<'_> {
-    fn read(&self, path: &str) -> SourceResult<Option<RawKey>> {
+    fn read(&self, path: &str, data_budget: usize) -> SourceResult<Option<RawKey>> {
         let key = if path.is_empty() {
             hive_root(self.sid)
         } else {
@@ -274,10 +278,28 @@ impl HiveKeyReader for SourceHiveReader<'_> {
                 .map_or(0, |info| info.lwt.0);
             subkeys.push((name, lwt));
         }
+        let mut left = data_budget;
+        let values = self
+            .reg
+            .values(&key)?
+            .into_iter()
+            .map(|v| {
+                let len = v.data.bytes.len();
+                if len <= left {
+                    left -= len;
+                    v
+                } else {
+                    RegValue {
+                        data: RegData::unknown(v.data.ty, v.data.len),
+                        name: v.name,
+                    }
+                }
+            })
+            .collect();
         Ok(Some(RawKey {
             subkeys,
             subkeys_complete: true,
-            values: self.reg.values(&key)?,
+            values,
             values_complete: true,
             link: info.is_link.then(|| info.link_target.unwrap_or_default()),
         }))
@@ -286,6 +308,27 @@ impl HiveKeyReader for SourceHiveReader<'_> {
 
 /// Most keys one [`snapshot_hive`] holds; a hive with more leaves the rest uncaptured.
 pub const SNAPSHOT_MAX_KEYS: usize = 20_000;
+
+/// Most bytes of value data one [`snapshot_hive`] holds in all.
+pub const SNAPSHOT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// The caps of one [`snapshot_hive_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotCaps {
+    /// Most keys held.
+    pub max_keys: usize,
+    /// Most bytes of value data held in all.
+    pub max_bytes: usize,
+}
+
+impl Default for SnapshotCaps {
+    fn default() -> Self {
+        SnapshotCaps {
+            max_keys: SNAPSHOT_MAX_KEYS,
+            max_bytes: SNAPSHOT_MAX_BYTES,
+        }
+    }
+}
 
 /// Levels below `Software` that [`snapshot_hive`] reads (`Software\<Vendor>\<Product>\…`, four deep).
 pub const SNAPSHOT_SOFTWARE_DEPTH: usize = 4;
@@ -369,13 +412,20 @@ impl HiveSnapshot {
         self.truncated
     }
 
-    fn insert(&mut self, path: &str, lwt: u64, key: &RawKey, listing: bool) -> Option<String> {
+    fn insert(
+        &mut self,
+        path: &str,
+        lwt: u64,
+        key: &RawKey,
+        listing: bool,
+        values: bool,
+    ) -> Option<String> {
         let link_target = key.link.clone().or_else(|| link_target_of(&key.values));
         let snap = SnapKey {
             lwt,
             subkeys: (listing && key.subkeys_complete)
                 .then(|| key.subkeys.iter().map(|(n, _)| n.clone()).collect()),
-            values: (listing && key.values_complete).then(|| key.values.clone()),
+            values: (values && key.values_complete).then(|| key.values.clone()),
             n_values: u32::try_from(key.values.len()).unwrap_or(u32::MAX),
             n_subkeys: u32::try_from(key.subkeys.len()).unwrap_or(u32::MAX),
             link_target: link_target.clone(),
@@ -467,38 +517,110 @@ impl RegistrySource for HiveSnapshot {
     }
 }
 
-/// Reads the parts of a profile hive the M4-PROFILES readers need into memory (see [`HiveSnapshot`]).
+/// [`snapshot_hive_with`] at the default caps.
+pub fn snapshot_hive(sid: &str, reader: &dyn HiveKeyReader) -> SourceResult<HiveSnapshot> {
+    snapshot_hive_with(sid, reader, SnapshotCaps::default())
+}
+
+/// Reads the parts of a profile hive the M4-PROFILES readers need into memory (see [`HiveSnapshot`]),
+/// within `caps`, in the order of what they protect: first the per-user Uninstall key with every
+/// entry's values (the programs that protect their files), then `Software` breadth-first with values
+/// (the report-only rows). The root's listing is kept, its values are not; the keys on the way to
+/// Uninstall are passed through for the link check only. A cap that stops the capture sets
+/// [`HiveSnapshot::truncated`], and so does a value whose data was left out for the byte cap.
 /// Links are recorded and not descended into. A read error anywhere fails the whole snapshot: the
 /// caller reports the hive as unreadable rather than act on a part of it. A hive without a root is
 /// [`SourceError::NotFound`].
-pub fn snapshot_hive(sid: &str, reader: &dyn HiveKeyReader) -> SourceResult<HiveSnapshot> {
+pub fn snapshot_hive_with(
+    sid: &str,
+    reader: &dyn HiveKeyReader,
+    caps: SnapshotCaps,
+) -> SourceResult<HiveSnapshot> {
     let mut snap = HiveSnapshot {
         sid: sid.to_owned(),
         keys: BTreeMap::new(),
         truncated: false,
     };
-    let root = reader.read("")?.ok_or(SourceError::NotFound)?;
+    let mut bytes_left = caps.max_bytes;
+    // Takes the value data of `key` off the budget; a value left out for it truncates the snapshot.
+    fn spend(key: &RawKey, snap: &mut HiveSnapshot, left: &mut usize) {
+        for v in &key.values {
+            if v.data.data_unknown && v.data.len > 0 {
+                snap.truncated = true;
+            }
+            *left = left.saturating_sub(v.data.bytes.len());
+        }
+    }
     let time_of = |key: &RawKey, name: &str| {
         key.subkeys
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(n, t)| (n.clone(), *t))
     };
-    let software = time_of(&root, "Software");
-    snap.insert("", 0, &root, true);
+    let root = reader.read("", 0)?.ok_or(SourceError::NotFound)?;
+    snap.insert("", 0, &root, true, false);
+    let Some(software) = time_of(&root, "Software") else {
+        return Ok(snap);
+    };
 
-    // `Software`, breadth-first, without Windows' own subtrees.
+    // 1. The per-user Uninstall key: its ancestors are passed through (link check only), then the
+    // key and each entry with its values.
+    let mut uninstall: Option<(String, RawKey)> = None;
+    let mut parent = software.0.clone();
+    let mut parent_key = reader.read(&parent, 0)?;
+    for name in HIVE_UNINSTALL.split('\\').skip(1) {
+        let Some(above) = parent_key.take() else {
+            break;
+        };
+        if above.link.is_some() || link_target_of(&above.values).is_some() {
+            break;
+        }
+        let Some((spelled, lwt)) = time_of(&above, name) else {
+            break;
+        };
+        let path = join_rel(&parent, &spelled);
+        let last = path.eq_ignore_ascii_case(HIVE_UNINSTALL);
+        let key = reader.read(&path, if last { bytes_left } else { 0 })?;
+        if last {
+            if let Some(key) = key {
+                spend(&key, &mut snap, &mut bytes_left);
+                let link = snap.insert(&path, lwt, &key, true, true).is_some();
+                if !link {
+                    uninstall = Some((path, key));
+                }
+            }
+            break;
+        }
+        parent = path;
+        parent_key = key;
+    }
+    if let Some((path, key)) = &uninstall {
+        for (name, lwt) in &key.subkeys {
+            if snap.keys.len() >= caps.max_keys || bytes_left == 0 {
+                snap.truncated = true;
+                break;
+            }
+            let entry_path = join_rel(path, name);
+            if let Some(entry) = reader.read(&entry_path, bytes_left)? {
+                spend(&entry, &mut snap, &mut bytes_left);
+                snap.insert(&entry_path, *lwt, &entry, true, true);
+            }
+        }
+    }
+
+    // 2. `Software`, breadth-first, without Windows' own subtrees.
     let mut queue: std::collections::VecDeque<(String, u64, usize)> =
-        software.into_iter().map(|(n, t)| (n, t, 0)).collect();
+        std::iter::once((software.0, software.1, 0)).collect();
     while let Some((path, lwt, depth)) = queue.pop_front() {
-        if snap.keys.len() >= SNAPSHOT_MAX_KEYS {
+        if snap.keys.len() >= caps.max_keys || bytes_left == 0 {
             snap.truncated = true;
             break;
         }
-        let Some(key) = reader.read(&path)? else {
+        let Some(key) = reader.read(&path, bytes_left)? else {
             continue;
         };
-        let link = snap.insert(&path, lwt, &key, true).is_some();
+        spend(&key, &mut snap, &mut bytes_left);
+        let link = snap.insert(&path, lwt, &key, true, true).is_some();
         if link || depth >= SNAPSHOT_SOFTWARE_DEPTH {
             continue;
         }
@@ -518,47 +640,6 @@ pub fn snapshot_hive(sid: &str, reader: &dyn HiveKeyReader) -> SourceResult<Hive
                 continue;
             }
             queue.push_back((join_rel(&path, name), *time, depth + 1));
-        }
-    }
-
-    // The per-user Uninstall key: its ancestors are passed through (link check only), then the key
-    // and each entry with its values.
-    let mut parent = "Software".to_owned();
-    let mut parent_key = match reader.read(&parent)? {
-        Some(k) => k,
-        None => return Ok(snap),
-    };
-    for name in HIVE_UNINSTALL.split('\\').skip(1) {
-        let Some((spelled, lwt)) = time_of(&parent_key, name) else {
-            return Ok(snap);
-        };
-        let path = join_rel(&parent, &spelled);
-        let Some(key) = reader.read(&path)? else {
-            return Ok(snap);
-        };
-        let last = path.eq_ignore_ascii_case(HIVE_UNINSTALL);
-        let already = snap.keys.contains_key(&fold_rel(&path));
-        let link = if already {
-            snap.keys
-                .get(&fold_rel(&path))
-                .is_some_and(|k| k.link_target.is_some())
-        } else {
-            snap.insert(&path, lwt, &key, last).is_some()
-        };
-        if link {
-            return Ok(snap);
-        }
-        parent = path;
-        parent_key = key;
-    }
-    for (name, lwt) in &parent_key.subkeys {
-        if snap.keys.len() >= SNAPSHOT_MAX_KEYS {
-            snap.truncated = true;
-            break;
-        }
-        let path = join_rel(&parent, name);
-        if let Some(entry) = reader.read(&path)? {
-            snap.insert(&path, *lwt, &entry, true);
         }
     }
     Ok(snap)
@@ -779,5 +860,57 @@ mod tests {
             fx.profile_hive(&profile("S-1-5-18")),
             Err(SourceError::InvalidPath(_))
         ));
+    }
+
+    /// F5: the Uninstall entries are captured before `Software`, so a cap keeps them and leaves the
+    /// rest uncaptured (never "absent"), and the snapshot says it was cut; the byte cap leaves a
+    /// value's data out and says so too.
+    #[test]
+    fn a_capped_snapshot_keeps_the_uninstall_entries_and_says_so() {
+        let mut hive = bob_hive();
+        for i in 0..50 {
+            hive.add_key(&bob(&format!(r"Software\Vendor{i:02}\Product")));
+        }
+        let reader = SourceHiveReader {
+            reg: &hive,
+            sid: BOB,
+        };
+        let full = snapshot_hive(BOB, &reader).unwrap();
+        assert!(!full.truncated());
+        let cut = snapshot_hive_with(
+            BOB,
+            &reader,
+            SnapshotCaps {
+                max_keys: 8,
+                max_bytes: SNAPSHOT_MAX_BYTES,
+            },
+        )
+        .unwrap();
+        assert!(cut.truncated());
+        let entry = bob(&format!(r"{UNINSTALL_KEY}\BobApp"));
+        assert_eq!(
+            cut.value(&entry, "DisplayName")
+                .unwrap()
+                .string()
+                .as_deref(),
+            Some("Bob App")
+        );
+        assert_eq!(
+            cut.key_info(&bob(r"Software\Vendor49\Product")).map(|_| ()),
+            Err(SourceError::NotCaptured)
+        );
+        // A byte cap of a few bytes: the entry is still there, its long value's data is not.
+        let tiny = snapshot_hive_with(
+            BOB,
+            &reader,
+            SnapshotCaps {
+                max_keys: SNAPSHOT_MAX_KEYS,
+                max_bytes: 4,
+            },
+        )
+        .unwrap();
+        assert!(tiny.truncated());
+        let data = tiny.value(&entry, "InstallLocation").unwrap();
+        assert!(data.data_unknown, "{data:?}");
     }
 }

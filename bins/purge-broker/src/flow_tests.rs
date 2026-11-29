@@ -2087,6 +2087,13 @@ fn another_users_install_keeps_a_shared_root_without_the_flag() {
                 .is_some_and(|d| d.band != Band::Blocked)
         });
     assert!(offered, "the control offers the app's directory");
+    let root_of = |scan: &crate::scan::Scan| {
+        scan.fingerprint
+            .roots
+            .iter()
+            .any(|r| r.path.eq_ignore_ascii_case(BROKER_DIR))
+    };
+    assert!(root_of(&alone.scan().scan), "the control harvests the root");
     c.close();
     alone.exit(SECS);
 
@@ -2095,7 +2102,17 @@ fn another_users_install_keeps_a_shared_root_without_the_flag() {
     let scan = scan_after_uninstall(&b, &c, false);
     let scan_id = scan["result"]["scan_id"].as_str().unwrap().to_owned();
     let slot = b.scan();
-    for candidate in slot.scan.doc.items.iter().filter(|c| in_broker_dir(c)) {
+    let in_dir: Vec<&Candidate> = slot
+        .scan
+        .doc
+        .items
+        .iter()
+        .filter(|c| in_broker_dir(c))
+        .collect();
+    // The harvest refused the shared directory as a root (another user's install is in it), so
+    // nothing offers it whole; whatever is found in it is kept.
+    assert!(!root_of(&slot.scan), "{:?}", slot.scan.fingerprint.roots);
+    for candidate in in_dir {
         let d = candidate.decision.as_ref().expect("decided");
         assert_eq!(
             (d.band, d.preselected),
@@ -2226,6 +2243,12 @@ fn an_unreadable_hive_is_a_warning_naming_the_user() {
     // Bob's folder is still found and marked; his keys are not known.
     let scan_id = scan["result"]["scan_id"].as_str().unwrap().to_owned();
     let rows = all_rows(&c, &scan_id);
+    assert!(
+        rows.iter().any(|row| row["display_name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(BOB_DATA))),
+        "{rows:?}"
+    );
     assert!(
         rows.iter().all(|row| {
             let name = row["display_name"].as_str().unwrap().to_ascii_lowercase();
