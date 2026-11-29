@@ -2698,6 +2698,29 @@ pub fn harvest_many(
     settings: &Settings,
     each: &mut dyn FnMut(ManyStep<'_>) -> std::ops::ControlFlow<()>,
 ) -> ManyHarvested {
+    harvest_many_capped(
+        sources,
+        inventory,
+        programs,
+        kb,
+        settings,
+        purge_index::refscan::MAX_HELD_WALK_BYTES,
+        each,
+    )
+}
+
+/// [`harvest_many`] with a shared walk that may hold at most `walk_cap` bytes of value names and
+/// data (tests give a small one to go over it: each harvest then walks on its own, started ahead
+/// as [`harvest`] starts it, and the run warns).
+pub fn harvest_many_capped(
+    sources: Sources<'_>,
+    inventory: &Inventory,
+    programs: &[ProgramId],
+    kb: &Kb,
+    settings: &Settings,
+    walk_cap: usize,
+    each: &mut dyn FnMut(ManyStep<'_>) -> std::ops::ControlFlow<()>,
+) -> ManyHarvested {
     let mut warnings: Vec<String> = inventory
         .warnings
         .iter()
@@ -2709,7 +2732,8 @@ pub fn harvest_many(
     let baseline = baseline_for(sources, settings, &mut warnings, &mut step);
     let (cache, cache_kind) = table_cache(sources, settings);
     let cache = CountingCache::new(cache.as_ref());
-    let shared = SharedIndexes::new(sources, &inventory.doc, Some(&cache)).with_shared_walk();
+    let shared =
+        SharedIndexes::new(sources, &inventory.doc, Some(&cache)).with_shared_walk_cap(walk_cap);
     let opts = HarvestOpts {
         table_cache: Some(&cache),
         shared: Some(&shared),
@@ -2759,7 +2783,8 @@ pub fn harvest_many(
     let held = shared.held_walk_bytes();
     if held == Some(None) {
         warnings.push(
-            "harvest: the shared reference walk passed its memory cap; each program was walked on              its own"
+            "harvest: the shared reference walk passed its memory cap; each program was walked on \
+             its own"
                 .to_owned(),
         );
     }

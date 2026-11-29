@@ -51,7 +51,13 @@ impl RegistrySource for Counting<'_> {
     }
 }
 
-/// `n` apps under `Program Files`, each referred to by a value of its own vendor key.
+/// The folder of the per-user app of [`machine`].
+const USER_DIR: &str = r"C:\Users\tester\AppData\Local\UserApp";
+/// The Uninstall key below a user's hive.
+const USER_UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// `n` apps under `Program Files`, each referred to by a value of its own vendor key, and one
+/// per-user app in the user's hive ([`user_app`]).
 fn machine(n: usize) -> Fixture {
     let mut b = Fixture::builder()
         .os("Professional", 26340, 9882)
@@ -68,6 +74,29 @@ fn machine(n: usize) -> Fixture {
         .volume(r"C:\", Some(0x1234_5678), true, "NTFS")
         .sz(PROBE, "Tool", r"C:\Tools\other.exe")
         .key(&format!(r"HKU\{SID}\Software"));
+    let user_dir = USER_DIR;
+    let user_key = format!(r"HKU\{SID}\{USER_UNINSTALL}\UserApp");
+    b = b
+        .dir(user_dir)
+        .file(&format!(r"{user_dir}\userapp.exe"), 10)
+        .file(&format!(r"{user_dir}\uninst.exe"), 10)
+        .sz(&user_key, "DisplayName", "User App")
+        .sz(&user_key, "InstallLocation", user_dir)
+        .sz(
+            &user_key,
+            "DisplayIcon",
+            &format!(r"{user_dir}\userapp.exe"),
+        )
+        .sz(
+            &user_key,
+            "UninstallString",
+            &format!(r"{user_dir}\uninst.exe"),
+        )
+        .sz(
+            &format!(r"HKU\{SID}\Software\UserVendor"),
+            "Last",
+            &format!(r"{user_dir}\userapp.exe"),
+        );
     for i in 0..n {
         let dir = format!(r"C:\Program Files\App{i}");
         let key = format!(r"{UNINSTALL}\App{i}");
@@ -95,6 +124,66 @@ fn machine(n: usize) -> Fixture {
 
 fn id(i: usize) -> ProgramId {
     ProgramId::machine(View::K64, format!("App{i}")).unwrap()
+}
+
+/// The per-user app of [`machine`].
+fn user_app() -> ProgramId {
+    ProgramId::user(SID, View::K64, "UserApp").unwrap()
+}
+
+/// Harvests `programs` with a shared walk of at most `cap` bytes, and each of them alone, and
+/// checks that each is the harvest of its own; the run and the reads of [`PROBE`] it made.
+fn many_matches_alone(
+    fixture: &Fixture,
+    programs: &[ProgramId],
+    cap: usize,
+) -> (pipeline::ManyHarvested, usize) {
+    let counting = Counting {
+        inner: fixture,
+        reads: AtomicUsize::new(0),
+    };
+    let sources = Sources {
+        reg: &counting,
+        fs: fixture,
+        sys: fixture,
+    };
+    let settings = Settings::default();
+    let inventory = pipeline::inventory(sources);
+    let mut harvested = Vec::new();
+    let many = pipeline::harvest_many_capped(
+        sources,
+        &inventory,
+        programs,
+        Kb::shipped(),
+        &settings,
+        cap,
+        &mut |step| {
+            if let ManyStep::Done { program, result } = step {
+                harvested.push((program.clone(), result.expect("harvest")));
+            }
+            ControlFlow::Continue(())
+        },
+    );
+    let reads = counting.reads.load(Ordering::SeqCst);
+    assert_eq!(harvested.len(), programs.len());
+    for (program, many_harvest) in &harvested {
+        let alone = pipeline::harvest(
+            sources,
+            &program.to_string(),
+            Kb::shipped(),
+            &settings,
+            &mut |_| {},
+        )
+        .unwrap();
+        let (a, b) = (&many_harvest.report.fingerprint, &alone.report.fingerprint);
+        assert!(
+            !a.ref_snapshot.is_empty(),
+            "{program}: the snapshot has hits"
+        );
+        assert_eq!(a.ref_snapshot, b.ref_snapshot, "{program}");
+        assert_eq!(comparable(a), comparable(b), "{program}");
+    }
+    (many, reads)
 }
 
 /// What may differ between two harvests of the same machine: the moment they ran.
@@ -182,6 +271,42 @@ fn n_harvests_share_one_reference_walk_and_match_their_own_harvests() {
         assert_eq!(comparable(a), comparable(b), "{program}");
         assert_eq!(many_harvest.warnings, alone.warnings, "{program}");
     }
+}
+
+/// A per-user app in the caller's hive has the scope of the machine's apps: it shares their walk.
+/// Over the walk's cap (M4-PREHARVEST review) every harvest walks on its own and is still the
+/// harvest of its own, and the run says so.
+#[test]
+fn a_per_user_app_shares_the_walk_and_over_the_cap_each_walks_alone() {
+    const N: usize = 3;
+    let fixture = machine(N);
+    let mut programs: Vec<ProgramId> = (0..N).map(id).collect();
+    programs.insert(1, user_app());
+
+    let (many, reads) = many_matches_alone(&fixture, &programs, 512 << 20);
+    assert_eq!(reads, 1, "one walk for the machine's apps and the user's");
+    assert_eq!(many.shared_walks, 1);
+    assert!(many.held_bytes.is_some_and(|b| b > 0), "{many:?}");
+    assert!(
+        !many.warnings.iter().any(|w| w.contains("memory cap")),
+        "{many:?}"
+    );
+
+    let (many, reads) = many_matches_alone(&fixture, &programs, 0);
+    // Each harvest walked on its own (the held walk may have read the probe before it stopped).
+    assert!(
+        (programs.len()..=programs.len() + 1).contains(&reads),
+        "{reads} reads for {} programs",
+        programs.len()
+    );
+    assert_eq!(many.shared_walks, 1);
+    assert_eq!(many.held_bytes, None);
+    assert!(
+        many.warnings
+            .iter()
+            .any(|w| w.contains("passed its memory cap; each program was walked on its own")),
+        "{many:?}"
+    );
 }
 
 #[test]

@@ -1484,8 +1484,11 @@ fn scan_with_threads(
     walk.out.scan
 }
 
-/// The most value names and data a [`hold_walk`] keeps by default: the cap of a [`scan_late`].
-pub const MAX_HELD_WALK_BYTES: usize = MAX_HELD_BYTES;
+/// The most value names and data a [`hold_walk`] keeps by default: 512 MiB, more than the cap of a
+/// [`scan_late`] ([`MAX_HELD_BYTES`]). A held walk is a one-off of `fingerprints.refresh` in a
+/// 64-bit broker, and a real machine's walk comes close to the smaller cap (186.8 MB of 192 MiB on
+/// the test laptop, M4-PREHARVEST); over it every harvest of the run walks on its own.
+pub const MAX_HELD_WALK_BYTES: usize = 512 * 1024 * 1024;
 
 /// What a [`hold_walk`] may hold, and whether it went over.
 struct HoldCap {

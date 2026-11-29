@@ -295,6 +295,8 @@ pub struct SharedIndexes<'a> {
     /// The one reference walk the harvests of this call share ([`SharedIndexes::with_shared_walk`]);
     /// `None` when every harvest walks for itself.
     walk: Option<OnceCell<Option<HeldWalk>>>,
+    /// What the shared walk may hold ([`SharedIndexes::with_shared_walk_cap`]).
+    walk_cap: usize,
 }
 
 impl<'a> SharedIndexes<'a> {
@@ -311,6 +313,7 @@ impl<'a> SharedIndexes<'a> {
             ownership: OnceCell::new(),
             sysobj: OnceCell::new(),
             walk: None,
+            walk_cap: refscan::MAX_HELD_WALK_BYTES,
         }
     }
 
@@ -319,15 +322,42 @@ impl<'a> SharedIndexes<'a> {
     /// holds what it read ([`refscan::hold_walk`]); every later harvest whose snapshot has the same
     /// scope tests its matcher against that walk instead of walking again. The snapshot is the one
     /// its own walk would give ([`refscan::HeldWalk::scan`]). A harvest whose scope differs (another
-    /// user's hive), or every harvest when the walk passes its memory cap, walks for itself.
-    pub fn with_shared_walk(mut self) -> Self {
+    /// user's hive), or every harvest when the walk passes its memory cap
+    /// ([`refscan::MAX_HELD_WALK_BYTES`]), walks for itself, with its walk started ahead as a
+    /// harvest of its own starts it.
+    pub fn with_shared_walk(self) -> Self {
+        self.with_shared_walk_cap(refscan::MAX_HELD_WALK_BYTES)
+    }
+
+    /// [`SharedIndexes::with_shared_walk`] with a walk that may hold at most `cap` bytes of value
+    /// names and data (tests give a small one to go over it).
+    pub fn with_shared_walk_cap(mut self, cap: usize) -> Self {
         self.walk = Some(OnceCell::new());
+        self.walk_cap = cap;
         self
     }
 
     /// Whether the harvests share one reference walk ([`SharedIndexes::with_shared_walk`]).
     pub fn shares_walk(&self) -> bool {
         self.walk.is_some()
+    }
+
+    /// Whether a harvest whose reference scan reads the hives of `sids` ([`walk_sids`]) will take
+    /// its snapshot from the shared walk: the walk is shared and either not made yet (this harvest
+    /// makes it) or made for the scope of `sids`. `false` when the walk passed its cap or was made
+    /// for another scope: the harvest then starts its own walk ahead ([`EarlyWalk::start`]), as a
+    /// harvest of its own does, instead of walking only once it has its anchors.
+    pub fn takes_shared_walk(&self, sids: &[String]) -> bool {
+        let Some(walk) = self.walk.as_ref() else {
+            return false;
+        };
+        match walk.get() {
+            None => true,
+            Some(None) => false,
+            Some(Some(held)) => {
+                *held.scope() == refsnap::scope_for_sids(self.sources.reg, sids, &mut Vec::new())
+            }
+        }
     }
 
     /// The shared walk for a snapshot over `scope`: made on the first call (whatever its scope), then
@@ -342,7 +372,7 @@ impl<'a> SharedIndexes<'a> {
                     self.sources.reg,
                     scope,
                     &RefScanOptions::default(),
-                    refscan::MAX_HELD_WALK_BYTES,
+                    self.walk_cap,
                 )
             })
             .as_ref()?;
@@ -493,11 +523,13 @@ pub fn harvest_report_with(
     }
     std::thread::scope(|scope| {
         // The walk of the reference scan (step 7) starts now and is given its matcher in step 7,
-        // unless the harvests of this call share one walk (`SharedIndexes::held_walk`).
-        let early = if shared.shares_walk() {
+        // unless this harvest takes its snapshot from the walk the harvests of this call share
+        // (`SharedIndexes::held_walk`).
+        let sids = walk_sids(sources.sys, entry);
+        let early = if shared.takes_shared_walk(&sids) {
             None
         } else {
-            EarlyWalk::start(scope, sources.reg, &walk_sids(sources.sys, entry))
+            EarlyWalk::start(scope, sources.reg, &sids)
         };
         harvest_report_threads(
             entry, inventory, sources, baseline, kb, shared, scope, early,
@@ -1399,6 +1431,46 @@ mod tests {
             assert_eq!(ahead.refsnap_complete, plain.refsnap_complete, "{sids:?}");
         }
         std::thread::scope(|threads| drop(EarlyWalk::start(threads, &f, &users)));
+    }
+
+    /// The walk the harvests of one call share is given only to snapshots of the scope it was
+    /// made for (M4-PREHARVEST review): a harvest of another scope walks for itself and starts its
+    /// walk ahead. A walk over its cap is given to none, and every harvest starts its walk ahead
+    /// again, as a harvest of its own does.
+    #[test]
+    fn the_shared_walk_is_only_for_its_own_scope_and_never_over_its_cap() {
+        let f = vscode_machine();
+        let doc = inventory_of(&f);
+        let mine = vec![SID.to_owned()];
+        let theirs = vec![SID.to_owned(), "S-1-5-21-9-9-9-9999".to_owned()];
+        let scope = |sids: &[String]| refsnap::scope_for_sids(&f, sids, &mut Vec::new());
+        assert_ne!(scope(&mine), scope(&theirs));
+
+        // Not shared: no walk is given, and each harvest starts its own ahead.
+        let plain = SharedIndexes::new(Sources::of(&f), &doc, None);
+        assert!(plain.held_walk(&scope(&mine)).is_none());
+        assert!(!plain.takes_shared_walk(&mine));
+
+        // Made for the first scope asked; given for that scope only, whatever the order.
+        for (first, second) in [(&mine, &theirs), (&theirs, &mine)] {
+            let shared = SharedIndexes::new(Sources::of(&f), &doc, None).with_shared_walk();
+            assert!(shared.takes_shared_walk(first), "nothing made yet");
+            assert!(shared.takes_shared_walk(second), "nothing made yet");
+            let held = shared.held_walk(&scope(first)).expect("made");
+            assert_eq!(*held.scope(), scope(first));
+            assert!(shared.held_walk(&scope(second)).is_none(), "another scope");
+            assert!(shared.held_walk(&scope(first)).is_some(), "still there");
+            assert!(shared.takes_shared_walk(first));
+            assert!(!shared.takes_shared_walk(second), "walks ahead for itself");
+            assert!(matches!(shared.held_walk_bytes(), Some(Some(b)) if b > 0));
+        }
+
+        // Over the cap: given to none, and every harvest walks ahead again.
+        let over = SharedIndexes::new(Sources::of(&f), &doc, None).with_shared_walk_cap(0);
+        assert!(over.held_walk(&scope(&mine)).is_none());
+        assert_eq!(over.held_walk_bytes(), Some(None));
+        assert!(!over.takes_shared_walk(&mine));
+        assert!(!over.takes_shared_walk(&theirs));
     }
 
     #[test]
