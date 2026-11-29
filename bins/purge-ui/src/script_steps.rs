@@ -1933,6 +1933,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(bold_steps());
     s.extend(force_steps());
     s.extend(records_steps());
+    s.extend(settings_steps());
     s
 }
 
@@ -3350,10 +3351,11 @@ fn records_into_view(app: &mut PurgeApp) {
     let v = &mut app.view;
     let to = match app.ctls.iter().find(|c| c.id == id("CardRecords")) {
         Some(c) => v.page_scroll.target() + (c.rect.y - v.page_area.y) - 12.0,
-        None => 520.0,
+        None => 840.0,
     };
-    v.page_scroll
-        .jump_to(to.max(0.0), v.page_content, v.page_area.h);
+    // The content height may still be another page's: the page clamps when it draws.
+    let content = v.page_content.max(to + v.page_area.h);
+    v.page_scroll.jump_to(to.max(0.0), content, v.page_area.h);
 }
 
 /// The text of the one-time bar, as `bar_texts` has it (a bar without a title).
@@ -3701,6 +3703,310 @@ fn records_steps() -> Vec<Step> {
                 Ok(format!("{}: {sub}", l.program_name()))
             },
             settle: 4500,
+        },
+    ]
+}
+
+// ---- M4-SETTINGS: the switches that work (docs/M4_PLAN.md F7) -------------------------------------
+
+/// Scrolls the Settings page so the "Uninstalling" card is at the top, from where the last frame
+/// drew its first row.
+fn uninstalling_into_view(app: &mut PurgeApp) {
+    let v = &mut app.view;
+    if let Some(c) = app.ctls.iter().find(|c| c.id == id("ConfirmEach")) {
+        let to = v.page_scroll.target() + (c.rect.y - v.page_area.y) - 24.0;
+        v.page_scroll
+            .jump_to(to.max(0.0), v.page_content, v.page_area.h);
+    }
+}
+
+/// Chooses the drop-down `field`'s next entry by keyboard.
+fn next_choice(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, field: Id) {
+    app.focus.focus(field);
+    app.press_key(cx, KeyName::Enter, NONE);
+    app.press_key(cx, KeyName::Down, NONE);
+    app.press_key(cx, KeyName::Enter, NONE);
+}
+
+/// "End it" when the question before another page's session is open.
+fn end_the_other_session(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    if app.model.flow.takeover.is_some() {
+        app.click(cx, id("TakeoverEndButton"));
+    } else if app.model.flow.elevation.showing().is_some() {
+        app.click(cx, id("DialogPrimaryButton"));
+    }
+}
+
+/// The "Find leftovers" button of the Uninstall page's bar, as the last frame drew it.
+fn find_button(app: &PurgeApp) -> Option<Id> {
+    app.ctls
+        .iter()
+        .find(|c| c.id.0 == "BarButton" && c.label == "Find leftovers")
+        .map(|c| c.id)
+}
+
+fn settings_steps() -> Vec<Step> {
+    use purge_rpc::methods::RestorePoint;
+    use purge_ui_model::pipeline::AfterUninstall;
+    vec![
+        Step {
+            name: "prefs-open",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('6'), CTRL);
+                let v = &mut app.view;
+                v.page_scroll.jump_to(0.0, v.page_content, v.page_area.h);
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "on Settings")?;
+                has(app, "ConfirmEach")?;
+                Ok("Settings from the top".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "prefs-rows",
+            act: |app, _| uninstalling_into_view(app),
+            check: |app| {
+                for name in [
+                    "PrefQuietSwitch",
+                    "PrefRestorePoint",
+                    "PrefAfterUninstall",
+                    "PrefWeakSwitch",
+                ] {
+                    has(app, name)?;
+                }
+                // While the broker does not serve other profiles the row is absent.
+                want(
+                    app.ctl(id("PrefOtherProfilesSwitch")).is_some()
+                        == crate::prefs::OTHER_PROFILES_SERVED,
+                    "PrefOtherProfilesSwitch shows only once it is served",
+                )?;
+                let p = app.model.prefs;
+                want(
+                    p.prefer_quiet
+                        && p.restore_point == RestorePoint::HighRisk
+                        && p.after_uninstall == AfterUninstall::Scan
+                        && !p.show_weak,
+                    "the walk starts from the defaults",
+                )?;
+                Ok("the rows, at their defaults".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "prefs-quiet-off",
+            act: |app, cx| {
+                app.click(cx, id("PrefQuietSwitch"));
+            },
+            check: |app| {
+                want(!app.model.prefs.prefer_quiet, "quiet starts off now")?;
+                Ok("PrefQuietSwitch off".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "prefs-restore-always",
+            act: |app, cx| next_choice(app, cx, id("PrefRestorePoint")),
+            check: |app| {
+                let rp = app.model.prefs.restore_point;
+                want(rp == RestorePoint::Always, format!("{rp:?}"))?;
+                Ok("PrefRestorePoint: Always".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "prefs-after-ask",
+            act: |app, cx| next_choice(app, cx, id("PrefAfterUninstall")),
+            check: |app| {
+                let after = app.model.prefs.after_uninstall;
+                want(after == AfterUninstall::Ask, format!("{after:?}"))?;
+                Ok("PrefAfterUninstall: Ask".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "prefs-weak-on",
+            act: |app, cx| {
+                app.click(cx, id("PrefWeakSwitch"));
+            },
+            check: |app| {
+                want(app.model.prefs.show_weak, "weak matches start shown")?;
+                Ok("PrefWeakSwitch on".to_string())
+            },
+            settle: 600,
+        },
+        // An uninstall under these settings: the first listed program with a quiet command.
+        Step {
+            name: "prefs-pick-a-program",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.click(cx, id("TabApps"));
+                refocus(app, cx);
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                want(!app.model.programs.rows.is_empty(), "programs are listed")?;
+                Ok(format!("{} rows", app.model.programs.rows.len()))
+            },
+            settle: 700,
+        },
+        Step {
+            name: "prefs-uninstall",
+            act: |app, cx| {
+                let pr = &app.model.programs;
+                let row = pr
+                    .rows
+                    .iter()
+                    .position(|&n| pr.all[n].quiet && !pr.all[n].removed)
+                    .unwrap_or(0);
+                click_row(app, cx, row);
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_some() || app.model.flow.takeover.is_some(),
+                    format!("asked: {:?}", bar_texts(app)),
+                )?;
+                Ok("started".to_string())
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "prefs-confirm-starts-from-them",
+            act: end_the_other_session,
+            check: |app| {
+                let c = app.model.flow.confirm.as_ref().ok_or("no confirmation")?;
+                want(c.dialog.quiet_enabled, "the program has a quiet command")?;
+                want(!c.quiet_on, "the quiet switch starts off")?;
+                want(
+                    c.restore_point == RestorePoint::Always,
+                    format!("the restore point starts at {:?}", c.restore_point),
+                )?;
+                Ok(c.dialog.title.clone())
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "prefs-ask-waits",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                let page = &app.model.flow.page;
+                want(
+                    page.controller().is_asking() && !page.is_busy(),
+                    format!("waiting for Find leftovers: {:?}", bar_texts(app)),
+                )?;
+                want(page.controller().completed_outcome().is_none(), "no scan")?;
+                want(find_button(app).is_some(), "the bar offers Find leftovers")?;
+                Ok(bar_texts(app).join(" | "))
+            },
+            settle: 5000,
+        },
+        Step {
+            name: "prefs-find-leftovers",
+            act: |app, cx| {
+                if let Some(b) = find_button(app) {
+                    app.click(cx, b);
+                }
+            },
+            check: |app| {
+                let l = &app.model.flow.leftovers;
+                want(
+                    l.phase() == LeftoversPhase::Review,
+                    format!("the review is there, is {:?}", l.phase()),
+                )?;
+                want(l.show_weak(), "the weak matches start shown")?;
+                want(
+                    l.restore_point() == RestorePoint::Always,
+                    "the cleanup asks for a restore point",
+                )?;
+                Ok(l.program_name().to_string())
+            },
+            settle: 4500,
+        },
+        Step {
+            name: "prefs-weak-changed-on-the-page",
+            act: |app, _| app.model.flow.leftovers.toggle_weak(),
+            check: |app| {
+                want(!app.model.flow.leftovers.show_weak(), "hidden again")?;
+                want(app.model.prefs.show_weak, "the setting is as it was")?;
+                Ok("the page's own button wins for this scan".to_string())
+            },
+            settle: 400,
+        },
+        // The About card's baseline line.
+        Step {
+            name: "prefs-about-baseline",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('6'), CTRL);
+                let v = &mut app.view;
+                v.page_scroll
+                    .jump_to(v.page_content, v.page_content, v.page_area.h);
+            },
+            check: |app| {
+                let line = label_of(app, "AboutBaselineText");
+                want(
+                    line == "Windows baseline: one made for exactly this Windows",
+                    format!("AboutBaselineText says {line:?}"),
+                )?;
+                Ok(line)
+            },
+            settle: 900,
+        },
+        // "Empty quarantine…": the sample broker lists, and refuses the purge.
+        Step {
+            name: "prefs-empty-quarantine",
+            act: |app, cx| {
+                app.click(cx, id("NavVault"));
+            },
+            check: |app| {
+                want(app.model.page == Page::Quarantine, "on Quarantine")?;
+                want(
+                    enabled(app, "EmptyQuarantineButton"),
+                    "something is held: Empty quarantine is offered",
+                )?;
+                Ok(label_of(app, "EmptyQuarantineButton"))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "prefs-empty-quarantine-asks",
+            act: |app, cx| {
+                app.click(cx, id("EmptyQuarantineButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.quarantine.page.busy() || app.model.flow.takeover.is_some(),
+                    "it asks for the administrator part",
+                )?;
+                Ok("asked".to_string())
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "prefs-empty-quarantine-refused",
+            act: end_the_other_session,
+            check: |app| {
+                let q = &app.model.quarantine.page;
+                let error = q.action_error().unwrap_or_default();
+                want(
+                    error.contains("Sample data"),
+                    format!(
+                        "the error says {error:?}; busy {}, waiting {:?}, info {:?}, asks {:?}, explains {:?}",
+                        q.busy(),
+                        q.waiting(),
+                        q.action_info(),
+                        app.model.flow.takeover,
+                        app.model.flow.elevation.showing(),
+                    ),
+                )?;
+                want(q.batches().len() == 6, "nothing was deleted")?;
+                Ok(error.to_string())
+            },
+            settle: 1500,
         },
     ]
 }

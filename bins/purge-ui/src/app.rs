@@ -47,6 +47,7 @@ use crate::view::{
 use crate::winplace::Placer;
 // UI-FULLFROST.
 use crate::view::DD_COVERS;
+use crate::view::{DD_AFTER, DD_PREF_RESTORE};
 
 const LIST: Id = Id("ProgramList", 0);
 const SEARCH: Id = Id("SearchBox", 0);
@@ -339,7 +340,26 @@ impl PurgeApp {
         if prefs.glass.strength != old.glass.strength {
             s.glass.strength = prefs.glass.strength;
         }
+        // M4-SETTINGS.
+        if prefs.prefer_quiet != old.prefer_quiet {
+            s.prefer_quiet = prefs.prefer_quiet;
+        }
+        if prefs.restore_point != old.restore_point {
+            s.restore_point = prefs.restore_point;
+        }
+        if prefs.after_uninstall != old.after_uninstall {
+            s.after_uninstall = prefs.after_uninstall;
+        }
+        if prefs.show_weak != old.show_weak {
+            s.show_weak = prefs.show_weak;
+        }
+        if prefs.other_profiles != old.other_profiles {
+            s.other_profiles = prefs.other_profiles;
+        }
         self.model.prefs = prefs;
+        if prefs.start_values() != old.start_values() {
+            self.model.flow.page.set_start_values(prefs.start_values());
+        }
         self.store.save(&self.saved);
         if looks {
             self.retheme(cx);
@@ -1013,6 +1033,28 @@ impl PurgeApp {
                 "Purge sends nothing and has nothing to send: there is no switch.",
             ),
             "OpenQuarantine" => self.go(Page::Quarantine),
+            // M4-SETTINGS: the switches.
+            "PrefQuietSwitch" => {
+                let p = Prefs {
+                    prefer_quiet: !self.model.prefs.prefer_quiet,
+                    ..self.model.prefs
+                };
+                self.set_prefs(cx, p);
+            }
+            "PrefWeakSwitch" => {
+                let p = Prefs {
+                    show_weak: !self.model.prefs.show_weak,
+                    ..self.model.prefs
+                };
+                self.set_prefs(cx, p);
+            }
+            "PrefOtherProfilesSwitch" => {
+                let p = Prefs {
+                    other_profiles: !self.model.prefs.other_profiles,
+                    ..self.model.prefs
+                };
+                self.set_prefs(cx, p);
+            }
             // M4-EXT-UI: the records card.
             "RecordNowButton" => {
                 let r = self.model.records.page.record_now();
@@ -1052,6 +1094,21 @@ impl PurgeApp {
             // UI-FULLFROST.
             DD_COVERS => self.set_covers(cx, crate::look::Covers::at(i)),
             DD_RESTORE => self.model.flow_restore_point(i.min(2)),
+            // M4-SETTINGS.
+            DD_PREF_RESTORE => {
+                let p = Prefs {
+                    restore_point: crate::prefs::restore_at(i),
+                    ..self.model.prefs
+                };
+                self.set_prefs(cx, p);
+            }
+            DD_AFTER => {
+                let p = Prefs {
+                    after_uninstall: crate::prefs::after_at(i),
+                    ..self.model.prefs
+                };
+                self.set_prefs(cx, p);
+            }
             _ => {}
         }
         cx.request_redraw_all();
@@ -2365,6 +2422,12 @@ impl PurgeApp {
                     let r = q.page.delete_item_now(id);
                     q.take(r);
                 }
+            }
+            // M4-SETTINGS: everything the quarantine holds, through the broker's purge dialogs.
+            "EmptyQuarantineButton" => {
+                q.flyout = None;
+                let r = q.page.empty_all();
+                q.take(r);
             }
             "ReviewButton" | "BarReview" => {
                 let r = q.page.review_expired();

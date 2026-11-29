@@ -25,8 +25,8 @@ use purge_client::{Answer, Broker, ClientError};
 use purge_model::ProgramId;
 use purge_rpc::methods::{
     CandidateRef, ConsentShown, LeftoversScanParams, NonEmpty, ObservedParams, PipeCall,
-    ProgramParams, ProgramsParams, Progress, RestorePoint, RunParams, RunUserParams,
-    ScanPathParams, ScanSessionParams, StdioCall,
+    ProgramParams, ProgramsParams, Progress, RunParams, RunUserParams, ScanPathParams,
+    ScanSessionParams, StdioCall,
 };
 use purge_ui_model::CallError;
 use purge_ui_model::broker_link::BrokerLaunch;
@@ -407,6 +407,9 @@ impl Link {
         let with = request.broker.is_some();
         match model.flow.leftovers.try_show(request) {
             Ok(shown) => {
+                // M4 F7: each scan starts with the setting's weak matches; the page's own button
+                // changes them from there, and showing them ticks nothing.
+                model.flow.leftovers.set_show_weak(model.prefs.show_weak);
                 // `with` means `from` holds the session (the requests check it), so the page
                 // holds none of its own: the hub keeps one session.
                 if with {
@@ -437,7 +440,8 @@ impl Link {
             session_id: None,
             scan_id: outcome.scan.scan_id,
             mode: outcome.scan.mode,
-            restore_point: RestorePoint::HighRisk,
+            // No box to change it in: the setting can only add a restore point here.
+            restore_point: model.prefs.start_values().restore_point_without_box(),
             quiet: false,
             broker: self.broker.session(Owner::Removed).is_some().then_some(()),
         };
@@ -529,7 +533,7 @@ impl Link {
                     PipeCall::LeftoversScan(LeftoversScanParams::Session(ScanSessionParams {
                         session_id,
                         forced,
-                        other_profiles: false,
+                        other_profiles: model.prefs.scan_other_profiles(),
                     }));
                 if self.broker_call(Owner::Pipeline, call, Call::Scan) {
                     return;
@@ -540,7 +544,7 @@ impl Link {
             PipelineRequest::ScanPath { path } => {
                 let call = PipeCall::LeftoversScan(LeftoversScanParams::Path(ScanPathParams {
                     path,
-                    other_profiles: false,
+                    other_profiles: model.prefs.scan_other_profiles(),
                 }));
                 if self.broker_call(Owner::Pipeline, call, Call::Scan) {
                     return;
@@ -589,6 +593,7 @@ impl Link {
         let folder = model
             .forced_on_leftovers()
             .and_then(|f| f.folder().cloned());
+        let other_profiles = model.prefs.scan_other_profiles();
         let l = &mut model.flow.leftovers;
         let (pipe, what) = match call {
             LeftoversCall::Scan(LeftoversScanParams::Stored(p))
@@ -603,11 +608,19 @@ impl Link {
                 };
                 let params = LeftoversScanParams::Path(ScanPathParams {
                     path,
-                    other_profiles: false,
+                    other_profiles,
                 });
                 (PipeCall::LeftoversScan(params), Call::LeftoversScan)
             }
-            LeftoversCall::Scan(p) => (PipeCall::LeftoversScan(p), Call::LeftoversScan),
+            LeftoversCall::Scan(mut p) => {
+                // A re-scan asks as the first scan did.
+                match &mut p {
+                    LeftoversScanParams::Session(s) => s.other_profiles = other_profiles,
+                    LeftoversScanParams::Stored(s) => s.other_profiles = other_profiles,
+                    LeftoversScanParams::Path(s) => s.other_profiles = other_profiles,
+                }
+                (PipeCall::LeftoversScan(p), Call::LeftoversScan)
+            }
             LeftoversCall::Candidates(p) => (PipeCall::ScanCandidates(p), Call::Candidates),
             LeftoversCall::Explain(p) => {
                 let id = p.candidate_id;
@@ -808,6 +821,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use mdshared_ui::keys::Mods;
+    use purge_rpc::methods::RestorePoint;
     use purge_ui_model::leftovers::LeftoversPhase;
     use purge_ui_model::pipeline::page::ConfirmButton;
 
@@ -1036,6 +1050,122 @@ mod tests {
                 .any(|b| b.title == purge_ui_model::pipeline::strings::BROKER_ENDED_TITLE),
             "and says so"
         );
+    }
+
+    // ---- M4-SETTINGS ----
+
+    /// `name` selected, with the settings `prefs` in force, up to the confirm dialog.
+    fn at_confirmation(name: &str, prefs: Prefs) -> (Link, Model) {
+        let (mut link, mut model) = started(name);
+        model.prefs = prefs;
+        model.flow.page.set_start_values(prefs.start_values());
+        assert!(model.ask_uninstall().is_ok());
+        until(&mut link, &mut model, "the explanation", |m| {
+            m.flow.elevation.showing().is_some()
+        });
+        model.flow_elevation(true);
+        until(&mut link, &mut model, "the confirmation", |m| {
+            m.flow.confirm.is_some()
+        });
+        (link, model)
+    }
+
+    #[test]
+    fn the_start_values_reach_the_confirm_dialog_and_the_leftovers_page() {
+        let prefs = Prefs {
+            prefer_quiet: false,
+            restore_point: RestorePoint::Always,
+            show_weak: true,
+            ..Prefs::default()
+        };
+        let (mut link, mut model) = at_confirmation("firefox", prefs);
+        let c = model.flow.confirm.as_ref().unwrap();
+        assert!(c.dialog.quiet_enabled && !c.quiet_on, "quiet starts off");
+        assert_eq!(c.restore_point, RestorePoint::Always);
+        assert_eq!(model.flow_restore_index(), 2);
+        model.flow_confirm(ConfirmButton::Uninstall);
+        until(&mut link, &mut model, "the review", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Review
+        });
+        assert_eq!(model.flow.leftovers.restore_point(), RestorePoint::Always);
+        assert!(model.flow.leftovers.show_weak());
+        // The page's own button still changes it.
+        model.flow.leftovers.toggle_weak();
+        assert!(!model.flow.leftovers.show_weak());
+    }
+
+    #[test]
+    fn the_start_values_are_changed_for_one_run_only() {
+        let prefs = Prefs {
+            prefer_quiet: false,
+            restore_point: RestorePoint::Off,
+            ..Prefs::default()
+        };
+        let (mut link, mut model) = at_confirmation("firefox", prefs);
+        // Overridden in this run's dialog.
+        model.flow_quiet();
+        model.flow_restore_point(2);
+        model.flow_confirm(ConfirmButton::Uninstall);
+        until(&mut link, &mut model, "the review", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Review
+        });
+        assert!(model.flow.page.controller().quiet());
+        assert_eq!(model.flow.leftovers.restore_point(), RestorePoint::Always);
+        assert!(!model.flow.leftovers.show_weak(), "the default");
+        // The next run starts from the setting again.
+        model.programs.set_query("7-zip");
+        model.programs.click(0, Mods::default());
+        model.page = Page::Programs;
+        assert!(model.ask_uninstall().is_ok());
+        until(
+            &mut link,
+            &mut model,
+            "the takeover or the confirmation",
+            |m| m.flow.confirm.is_some() || m.flow.takeover.is_some(),
+        );
+        if model.flow.takeover.is_some() {
+            model.flow_takeover(true);
+            until(&mut link, &mut model, "the confirmation", |m| {
+                m.flow.confirm.is_some()
+            });
+        }
+        let c = model.flow.confirm.as_ref().unwrap();
+        assert!(!c.quiet_on);
+        assert_eq!(c.restore_point, RestorePoint::Off);
+    }
+
+    #[test]
+    fn ask_waits_for_find_leftovers_and_then_shows_the_review() {
+        let prefs = Prefs {
+            after_uninstall: purge_ui_model::pipeline::AfterUninstall::Ask,
+            ..Prefs::default()
+        };
+        let (mut link, mut model) = at_confirmation("firefox", prefs);
+        model.flow_confirm(ConfirmButton::Uninstall);
+        until(&mut link, &mut model, "the question", |m| {
+            m.flow.page.controller().is_asking()
+        });
+        assert!(!model.flow.page.is_busy());
+        assert_eq!(model.flow.leftovers.phase(), LeftoversPhase::Empty);
+        assert!(
+            model.flow.page.holds_broker_work(),
+            "the session waits for the scan"
+        );
+        let bars = model.flow_bars();
+        let (k, action) = bars
+            .iter()
+            .enumerate()
+            .find_map(|(k, b)| {
+                b.buttons
+                    .iter()
+                    .find(|b| b.action == purge_ui_model::pipeline::page::BarAction::FindLeftovers)
+                    .map(|b| (k, b.action))
+            })
+            .expect("the Find leftovers button");
+        model.flow_bar(k, action);
+        until(&mut link, &mut model, "the review", |m| {
+            m.flow.leftovers.phase() == LeftoversPhase::Review
+        });
     }
 
     #[test]

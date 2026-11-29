@@ -138,6 +138,14 @@ What the rig relies on (UI-RIG, 2026-11-25):
   with a record keeps `RemovedCheck` "Check for leftovers"; one without has no button and says Purge did not record
   it. Leftovers: an external scan's mode line is "External scan" and its bar reads "Removed outside Purge. This
   list comes from what Purge recorded of it before it was removed." (the wire has no record date yet).
+- **Settings that work (M4-SETTINGS, docs/M4_PLAN.md F7).** Settings, under "Uninstalling": `PrefQuietSwitch`
+  (Toggle, "Prefer quiet uninstall"), `PrefRestorePoint` (ComboBox: "Off", "High-risk changes only (default)",
+  "Always"), `PrefAfterUninstall` (ComboBox: "Scan for leftovers", "Ask"), `PrefWeakSwitch` (Toggle, "Show weak
+  matches"); `PrefOtherProfilesSwitch` is absent until the broker serves `other_profiles` (M4-PROFILES,
+  `prefs::OTHER_PROFILES_SERVED`). About: `AboutBaselineText` ("Windows baseline: …"). With "Ask" the Uninstall
+  page, once the uninstaller has run, shows the bar "The uninstaller has finished. …" with a `BarButton_n` "Find
+  leftovers" and no close button. Quarantine: `EmptyQuarantineButton` "Empty quarantine…" (disabled while nothing
+  is held); its confirmation is the broker's own purge dialog.
 - **Still owed by UI-PAGES** (the probe's BLOCKED lines): the broker consent wait page
   (`WaitingTitleText` "Confirm ... in the Purge security prompt." and `WaitingCodeText`; today
   `WaitingTitleText` is the leftovers scan wait), the first-elevation dialog, the cancelled / error /

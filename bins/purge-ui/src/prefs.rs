@@ -13,12 +13,19 @@
 //!
 //! Deliberately not here: anything the engine or the broker decides (what is ticked, how long the
 //! quarantine keeps things). Those are facts of the version, stated on the Settings page.
+//!
+//! M4-SETTINGS (docs/M4_PLAN.md F7) adds where a run's choices start: the quiet switch, the
+//! restore-point box, scan-or-ask after the uninstaller, the weak matches and other profiles.
+//! This file is the user's to write, so nothing in it is more than a start value of a choice the
+//! window offers anyway, and it reaches the broker only through the typed request fields.
 
 use std::path::PathBuf;
 
 use mdshared_app::backdrop::Backdrop;
 use mdshared_app::settings;
 use mdshared_ui::window_state::WindowState;
+use purge_rpc::methods::RestorePoint;
+use purge_ui_model::pipeline::{AfterUninstall, StartValues};
 
 use crate::look::{Choice, Design, Preset, ThemeChoice, Transition};
 
@@ -28,6 +35,72 @@ pub const VERSION: u32 = 1;
 const SECTION: &str = "purge-ui";
 /// The key of the window's place.
 const WINDOW: &str = "window";
+
+/// "Include other user profiles" (M4 F5): false until the broker serves
+/// `leftovers.scan {other_profiles}` (package M4-PROFILES). While it is false the Settings page
+/// has no such row and every scan is sent without it, whatever the file says: a control whose
+/// engine side is not merged is absent (docs/M4_PLAN.md §3.4).
+pub const OTHER_PROFILES_SERVED: bool = false;
+
+/// The restore point's words in the file, in the box's order.
+const RESTORE_POINTS: [(RestorePoint, &str); 3] = [
+    (RestorePoint::Off, "off"),
+    (RestorePoint::HighRisk, "high_risk"),
+    (RestorePoint::Always, "always"),
+];
+
+/// The restore point at `i` of its drop-down (Off, high-risk only, always).
+pub fn restore_at(i: usize) -> RestorePoint {
+    RESTORE_POINTS
+        .get(i)
+        .map_or(RestorePoint::HighRisk, |(p, _)| *p)
+}
+
+/// Where `point` is in its drop-down.
+pub fn restore_index(point: RestorePoint) -> usize {
+    RESTORE_POINTS
+        .iter()
+        .position(|(p, _)| *p == point)
+        .unwrap_or(1)
+}
+
+/// The "After uninstalling" choice at `i` of its drop-down.
+pub fn after_at(i: usize) -> AfterUninstall {
+    if i == 1 {
+        AfterUninstall::Ask
+    } else {
+        AfterUninstall::Scan
+    }
+}
+
+/// Where `after` is in its drop-down.
+pub fn after_index(after: AfterUninstall) -> usize {
+    match after {
+        AfterUninstall::Scan => 0,
+        AfterUninstall::Ask => 1,
+    }
+}
+
+/// `after`'s word in the file.
+fn after_name(after: AfterUninstall) -> &'static str {
+    match after {
+        AfterUninstall::Scan => "scan",
+        AfterUninstall::Ask => "ask",
+    }
+}
+
+/// `on` or `off`; `None` for anything else.
+fn parse_switch(v: &str) -> Option<bool> {
+    match v {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn switch_name(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
 
 /// What the user chose on the Settings page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,6 +117,16 @@ pub struct Prefs {
     /// M4-EXT-UI: the Programs page's one-time bar about recording was answered ("Record now"
     /// or its close), so it never shows again (`records_bar=seen`). Not a choice on the page.
     pub records_bar_seen: bool,
+    /// M4 F7, "Prefer quiet uninstall": where the confirm dialog's quiet switch starts.
+    pub prefer_quiet: bool,
+    /// Where the restore-point box starts.
+    pub restore_point: RestorePoint,
+    /// "After uninstalling": scan for leftovers, or ask.
+    pub after_uninstall: AfterUninstall,
+    /// Whether the Leftovers page starts with the weak matches shown.
+    pub show_weak: bool,
+    /// "Include other user profiles" ([`OTHER_PROFILES_SERVED`]).
+    pub other_profiles: bool,
 }
 
 impl Default for Prefs {
@@ -57,11 +140,30 @@ impl Default for Prefs {
             // UI-FULLFROST.
             glass: crate::glass::GlassPrefs::default(),
             records_bar_seen: false,
+            prefer_quiet: true,
+            restore_point: RestorePoint::HighRisk,
+            after_uninstall: AfterUninstall::Scan,
+            show_weak: false,
+            other_profiles: false,
         }
     }
 }
 
 impl Prefs {
+    /// Where the Uninstall page's choices start.
+    pub fn start_values(&self) -> StartValues {
+        StartValues {
+            quiet: self.prefer_quiet,
+            restore_point: self.restore_point,
+            after_uninstall: self.after_uninstall,
+        }
+    }
+
+    /// What a scan request's `other_profiles` says.
+    pub fn scan_other_profiles(&self) -> bool {
+        OTHER_PROFILES_SERVED && self.other_profiles
+    }
+
     /// Reads the text of a settings file; defaults for whatever it lacks.
     pub fn parse(text: &str) -> Prefs {
         let mut p = Prefs::default();
@@ -78,6 +180,22 @@ impl Prefs {
                 "theme" => p.theme = ThemeChoice::parse(&v).unwrap_or(p.theme),
                 "backdrop" => p.backdrop = Backdrop::parse(&v).unwrap_or(p.backdrop),
                 "records_bar" => p.records_bar_seen = v == "seen",
+                // A value that is not one of the words is passed over: the default stays.
+                "quiet" => p.prefer_quiet = parse_switch(&v).unwrap_or(p.prefer_quiet),
+                "restore_point" => {
+                    if let Some((point, _)) = RESTORE_POINTS.iter().find(|(_, n)| *n == v) {
+                        p.restore_point = *point;
+                    }
+                }
+                "after_uninstall" => match v.as_str() {
+                    "scan" => p.after_uninstall = AfterUninstall::Scan,
+                    "ask" => p.after_uninstall = AfterUninstall::Ask,
+                    _ => {}
+                },
+                "weak_matches" => p.show_weak = parse_switch(&v).unwrap_or(p.show_weak),
+                "other_profiles" => {
+                    p.other_profiles = parse_switch(&v).unwrap_or(p.other_profiles);
+                }
                 _ => {}
             }
         }
@@ -99,6 +217,15 @@ impl Prefs {
         w.line("colour", self.preset.name());
         w.line("backdrop", self.backdrop.key());
         w.line("theme", self.theme.name());
+        w.line("quiet", switch_name(self.prefer_quiet));
+        let restore = RESTORE_POINTS
+            .iter()
+            .find(|(p, _)| *p == self.restore_point)
+            .map_or("high_risk", |(_, n)| n);
+        w.line("restore_point", restore);
+        w.line("after_uninstall", after_name(self.after_uninstall));
+        w.line("weak_matches", switch_name(self.show_weak));
+        w.line("other_profiles", switch_name(self.other_profiles));
         if let Some(state) = window {
             w.line(WINDOW, &state.to_setting());
         }
@@ -430,6 +557,114 @@ mod tests {
         assert_eq!(third.load(), Prefs::default());
         assert_eq!(third.window(), Some(state()), "kept by a prefs save");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- M4-SETTINGS ----
+
+    #[test]
+    fn each_start_value_round_trips_through_the_file() {
+        let d = Prefs::default();
+        assert_eq!(
+            (
+                d.prefer_quiet,
+                d.restore_point,
+                d.after_uninstall,
+                d.show_weak,
+                d.other_profiles
+            ),
+            (
+                true,
+                RestorePoint::HighRisk,
+                AfterUninstall::Scan,
+                false,
+                false
+            ),
+        );
+        assert_eq!(d.start_values(), StartValues::default());
+        let cases = [
+            (
+                Prefs {
+                    prefer_quiet: false,
+                    ..d
+                },
+                "quiet=off\n",
+            ),
+            (
+                Prefs {
+                    restore_point: RestorePoint::Off,
+                    ..d
+                },
+                "restore_point=off\n",
+            ),
+            (
+                Prefs {
+                    restore_point: RestorePoint::Always,
+                    ..d
+                },
+                "restore_point=always\n",
+            ),
+            (
+                Prefs {
+                    after_uninstall: AfterUninstall::Ask,
+                    ..d
+                },
+                "after_uninstall=ask\n",
+            ),
+            (
+                Prefs {
+                    show_weak: true,
+                    ..d
+                },
+                "weak_matches=on\n",
+            ),
+            (
+                Prefs {
+                    other_profiles: true,
+                    ..d
+                },
+                "other_profiles=on\n",
+            ),
+        ];
+        let dir = std::env::temp_dir().join(format!("purge-ui-start-{}", std::process::id()));
+        let path = dir.join("ui-settings.ini");
+        for (prefs, line) in cases {
+            assert!(prefs.text().contains(line), "{line}: {}", prefs.text());
+            assert_eq!(Prefs::parse(&prefs.text()), prefs, "{line}");
+            Store::at(path.clone()).save(&prefs);
+            assert_eq!(Store::at(path.clone()).load(), prefs, "{line}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_start_value_is_the_default() {
+        for key in [
+            "quiet",
+            "restore_point",
+            "after_uninstall",
+            "weak_matches",
+            "other_profiles",
+        ] {
+            for bad in ["", "maybe", "OFF ASK", "1", "\u{0}"] {
+                let text = format!("[purge-ui]\nversion=1\n{key}={bad}\n");
+                assert_eq!(Prefs::parse(&text), Prefs::default(), "{key}={bad:?}");
+            }
+        }
+        // A file from before these keys keeps the defaults.
+        assert_eq!(
+            Prefs::parse("[purge-ui]\nversion=1\ndesign=bold\n"),
+            Prefs::default()
+        );
+    }
+
+    #[test]
+    fn other_profiles_reach_no_scan_while_the_broker_does_not_serve_them() {
+        let p = Prefs {
+            other_profiles: true,
+            ..Prefs::default()
+        };
+        assert_eq!(p.scan_other_profiles(), OTHER_PROFILES_SERVED);
+        assert!(!Prefs::default().scan_other_profiles());
     }
 
     // ---- UI-FULLFROST ----

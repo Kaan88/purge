@@ -13,6 +13,10 @@
 //! confirmation. With "Also delete its registry backups" ticked (DECISIONS 2026-11-24) the page also
 //! asks for the cleanup's backups and sends their ids along; the broker asks for them in a prompt
 //! of their own.
+//!
+//! "Empty quarantine…" (docs/M4_PLAN.md F7) is those two calls for everything: the broker's listing
+//! with what is not due yet, files and backups, and one `quarantine.purge` of every id in it. The
+//! broker's prompts are the confirmation, and only what is approved there is deleted.
 
 mod batch;
 mod rows;
@@ -87,6 +91,7 @@ enum Next {
         only: Option<ExpiryId>,
         also_backups: bool,
     },
+    EmptyAll,
 }
 
 /// What a `quarantine.expiring` was asked for.
@@ -95,6 +100,7 @@ enum Listing {
     Review,
     ShowItems(Target),
     DeleteNow { target: Target, also_backups: bool },
+    EmptyAll,
 }
 
 /// What a `quarantine.purge` was sent for.
@@ -105,6 +111,7 @@ enum Deleting {
         target: Target,
         only: Option<ExpiryId>,
     },
+    EmptyAll,
 }
 
 /// What a broker call waits for, so an answer that does not match is ignored.
@@ -368,6 +375,22 @@ impl VaultModel {
         self.with_broker(Next::Review)
     }
 
+    /// Whether "Empty quarantine…" works: something is held and nothing else runs.
+    pub fn can_empty(&self) -> bool {
+        !self.busy() && !self.batches.is_empty()
+    }
+
+    /// "Empty quarantine…": the broker's listing of everything it holds, then one
+    /// `quarantine.purge` of every id in it, asked for in the broker's own dialogs. An empty
+    /// quarantine starts nothing.
+    pub fn empty_all(&mut self) -> Vec<VaultCall> {
+        if !self.can_empty() {
+            return Vec::new();
+        }
+        self.begin(text::READING_ALL);
+        self.with_broker(Next::EmptyAll)
+    }
+
     /// "Choose items…": asks the broker which quarantined items the cleanup still holds and lists
     /// them, each with its "Delete now". Reading changes nothing and shows no security prompt.
     pub fn show_items(&mut self, session: &SessionId) -> Vec<VaultCall> {
@@ -525,6 +548,19 @@ impl VaultModel {
                 }
             }
             (Listing::Review, Err(e)) => self.review_failed(e),
+            (Listing::EmptyAll, Ok(list)) => {
+                // Every id of the listing made now: files and backups, due or not.
+                let ids: Vec<ExpiryId> = list.items.iter().map(|i| i.expiry_id).collect();
+                match NonEmpty::new(ids) {
+                    None => {
+                        self.action_info = Some(text::NOTHING_HELD_TO_DELETE.into());
+                        self.end();
+                        self.load()
+                    }
+                    Some(ids) => self.purge(Deleting::EmptyAll, ids),
+                }
+            }
+            (Listing::EmptyAll, Err(e)) => self.delete_failed(e),
             (Listing::ShowItems(target), Ok(list)) => {
                 let held = quarantined(&list, &target.session);
                 if held.is_empty() {
@@ -610,7 +646,7 @@ impl VaultModel {
             Err(e) => {
                 return match deleting {
                     Deleting::Review => self.review_failed(e),
-                    Deleting::DeleteNow { .. } => self.delete_failed(e),
+                    Deleting::DeleteNow { .. } | Deleting::EmptyAll => self.delete_failed(e),
                 };
             }
         };
@@ -664,6 +700,24 @@ impl VaultModel {
                     _ => {}
                 }
                 // A completed delete ends the broker; the next click starts a new one.
+                calls.extend(self.drop_broker());
+            }
+            Deleting::EmptyAll => {
+                let backups = result.purged_backups.min(result.purged);
+                self.result_title = Some(if result.purged == 0 {
+                    text::NOTHING_DELETED.into()
+                } else {
+                    format!("{} deleted for good", text::items(result.purged))
+                });
+                let mut notes = Vec::new();
+                if backups > 0 {
+                    notes.push(text::ALL_BACKUPS_GIVEN_UP.to_owned());
+                }
+                if result.kept > 0 {
+                    notes.push(text::kept(result.kept));
+                }
+                self.action_info = (!notes.is_empty()).then(|| notes.join(" "));
+                self.close_items();
                 calls.extend(self.drop_broker());
             }
         }
@@ -778,6 +832,13 @@ impl VaultModel {
             Next::Review => {
                 self.pending = Some(Pending::Expiring(Listing::Review));
                 vec![VaultCall::Expiring(ExpiringParams::default())]
+            }
+            Next::EmptyAll => {
+                self.pending = Some(Pending::Expiring(Listing::EmptyAll));
+                vec![VaultCall::Expiring(ExpiringParams {
+                    include_not_due: true,
+                    include_backups_not_due: true,
+                })]
             }
             Next::ShowItems(target) => {
                 self.pending = Some(Pending::Expiring(Listing::ShowItems(target)));

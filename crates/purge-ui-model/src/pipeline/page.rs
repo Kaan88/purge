@@ -14,8 +14,8 @@ use super::force::{ForceController, ForceTarget};
 use super::queue::UninstallQueue;
 use super::strings;
 use super::uninstall::{
-    PipelineRequest, StepState, UninstallAnswer, UninstallConfirmation, UninstallController,
-    UninstallNotice, UninstallOutcome, UninstallStep,
+    PipelineRequest, StartValues, StepState, UninstallAnswer, UninstallConfirmation,
+    UninstallController, UninstallNotice, UninstallOutcome, UninstallStep,
 };
 use super::{CallError, LaunchResult, LaunchState, NoticeKind, UninstallTarget};
 use crate::casefold::{fold, to_upper_invariant};
@@ -76,6 +76,8 @@ pub enum BarAction {
     /// "Force remove…" on the bar of a program whose uninstaller cannot run: the window opens the
     /// force-remove dialog for [`UninstallPage::target`] (M4 F1).
     ForceRemove,
+    /// "Find leftovers" on the bar of a run that asks first: [`UninstallPage::find`] (M4 F7).
+    FindLeftovers,
 }
 
 /// One button of a bar.
@@ -573,6 +575,22 @@ impl UninstallPage {
         self.after(requests, env)
     }
 
+    /// Where the next run's choices start (the Settings page, M4 F7).
+    pub fn set_start_values(&mut self, start: StartValues) {
+        self.controller.set_start_values(start);
+        self.force
+            .set_restore_point(start.restore_point_without_box());
+    }
+
+    /// A bar's "Find leftovers". Waits while a removed program's check has the broker.
+    pub fn find(&mut self, env: PageEnv) -> Vec<PageRequest> {
+        if env.check_running || self.forcing {
+            return vec![];
+        }
+        let requests = self.controller.find();
+        self.after(requests, env)
+    }
+
     /// The quiet switch.
     pub fn set_quiet(&mut self, quiet: bool) {
         let restore = self.controller.restore_point();
@@ -956,7 +974,10 @@ impl UninstallPage {
             steps: self.steps(),
             running: self.running_card(env),
             quiet_row: c.quiet_available(),
-            quiet_enabled: c.quiet_available() && !c.is_busy() && !env.check_running,
+            quiet_enabled: c.quiet_available()
+                && !c.is_busy()
+                && !c.is_asking()
+                && !env.check_running,
             quiet_on: c.quiet(),
             quiet_note: if c.command().is_none() {
                 strings::QUIET_NOTE_UNKNOWN
@@ -970,7 +991,9 @@ impl UninstallPage {
             choices_tooltip: hint,
             bars: self.bars(env),
             next: self.next_card(env),
-            footer: if !has_target {
+            footer: if c.is_asking() {
+                strings::FOOTER_ASK
+            } else if !has_target {
                 c.guide_text()
             } else if c.current_step() == UninstallStep::Ready {
                 strings::FOOTER_READY
@@ -1073,7 +1096,7 @@ impl UninstallPage {
             quiet_enabled: false,
             quiet_on: false,
             quiet_note: strings::FORCE_QUIET_NOTE,
-            restore_point: RestorePoint::HighRisk,
+            restore_point: self.force.restore_point(),
             restore_enabled: false,
             choices_tooltip: env.check_running.then_some(strings::CHECK_RUNNING_HINT),
             bars,
@@ -1088,7 +1111,8 @@ impl UninstallPage {
 
     fn running_card(&self, env: PageEnv) -> Option<RunningCard> {
         let running = self.controller.running();
-        if running.is_empty() {
+        // Once the uninstaller has run, what ran before it says nothing.
+        if running.is_empty() || self.controller.is_asking() {
             return None;
         }
         let names = distinct_names(running.iter().map(|p| p.name.as_str()));
@@ -1197,6 +1221,12 @@ fn notice_bar(notice: &UninstallNotice, env: PageEnv) -> Bar {
         tooltip: env.check_running.then_some(strings::CHECK_RUNNING_HINT),
     };
     let mut buttons = vec![];
+    if notice.can_find {
+        buttons.push(button(
+            BarAction::FindLeftovers,
+            strings::ACTION_FIND_LEFTOVERS,
+        ));
+    }
     if notice.can_force_remove {
         buttons.push(button(BarAction::ForceRemove, strings::ACTION_FORCE_REMOVE));
     }
@@ -1222,7 +1252,11 @@ fn notice_bar(notice: &UninstallNotice, env: PageEnv) -> Bar {
         title: notice.title.clone(),
         message: notice.message.clone(),
         buttons,
-        close: BarClose::Hide,
+        close: if notice.can_find {
+            BarClose::No
+        } else {
+            BarClose::Hide
+        },
     }
 }
 

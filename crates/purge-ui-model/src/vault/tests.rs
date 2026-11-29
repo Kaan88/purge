@@ -1039,3 +1039,65 @@ fn the_rows_and_bars_say_what_the_vault_holds() {
     );
     assert_eq!(model.review_button().tooltip, Some(text::REVIEW_NOTHING));
 }
+
+// ---- M4-SETTINGS: "Empty quarantine…" (docs/M4_PLAN.md F7) ------------------------------------------
+
+#[test]
+fn empty_quarantine_sends_one_purge_with_every_id_the_broker_lists() {
+    let broker = Broker::listing(held_with_backups()).purging(purged(6, 0, 3, Outcome::Complete));
+    let mut rig = Rig::git(broker);
+    let mut model = rig.loaded();
+    assert!(model.can_empty());
+
+    rig.act(&mut model, VaultModel::empty_all);
+
+    assert_eq!(rig.launches, 1);
+    let broker = &rig.brokers[0];
+    // One listing, with what is not due, files and backups; then one purge of all of it.
+    assert_eq!(broker.expiring_calls, 1);
+    assert_eq!(broker.backup_listings, 1);
+    let every: Vec<ExpiryId> = held_with_backups()
+        .items
+        .iter()
+        .map(|i| i.expiry_id)
+        .collect();
+    assert_eq!(broker.purge_calls, [every]);
+    assert_eq!(broker.foreground, 1, "the broker's dialog comes forward");
+    assert_eq!(model.result_title(), Some("6 items deleted for good"));
+    assert_eq!(model.action_info(), Some(text::ALL_BACKUPS_GIVEN_UP));
+    assert!(broker.disposed && !model.busy());
+    assert_eq!(rig.reads, 2, "the list is read again");
+}
+
+#[test]
+fn empty_quarantine_sends_nothing_when_the_vault_is_empty() {
+    let empty = HistoryIndex {
+        sessions: Vec::new(),
+        ..git_index()
+    };
+    let mut rig = Rig::new(empty, vec![Broker::new()]);
+    let mut model = rig.loaded();
+    assert!(!model.can_empty());
+    rig.act(&mut model, VaultModel::empty_all);
+    assert_eq!(rig.launches, 0, "not even a prompt");
+
+    // Held in the index, nothing in the broker's listing: a note, and no purge.
+    let mut rig = Rig::git(Broker::new());
+    let mut model = rig.loaded();
+    rig.act(&mut model, VaultModel::empty_all);
+    assert!(rig.brokers[0].purge_calls.is_empty());
+    assert_eq!(model.action_info(), Some(text::NOTHING_HELD_TO_DELETE));
+    assert!(!model.busy());
+}
+
+#[test]
+fn a_declined_empty_quarantine_deletes_nothing() {
+    let broker =
+        Broker::listing(held_with_backups()).failing(rpc(ErrorData::ConsentDeclined, "declined"));
+    let mut rig = Rig::git(broker);
+    let mut model = rig.loaded();
+    rig.act(&mut model, VaultModel::empty_all);
+    assert_eq!(rig.brokers[0].purge_calls.len(), 1);
+    assert_eq!(model.action_info(), Some(text::DELETE_DECLINED));
+    assert!(model.result_title().is_none() && !model.busy());
+}

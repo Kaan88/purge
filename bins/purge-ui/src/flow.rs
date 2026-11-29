@@ -308,6 +308,9 @@ impl Model {
     pub fn flow_restore_index(&self) -> usize {
         let rp = match &self.flow.confirm {
             Some(c) => c.restore_point,
+            None if self.flow.page.is_forcing() => {
+                self.flow.page.force_controller().restore_point()
+            }
             None => self.flow.page.controller().restore_point(),
         };
         match rp {
@@ -348,6 +351,7 @@ impl Model {
             BarAction::StartOver => p.start_over(env),
             BarAction::ShowHeld => p.show_held(env),
             BarAction::ShowHanded => p.show_handed(),
+            BarAction::FindLeftovers => p.find(env),
             BarAction::ForceRemove => return,
         };
         self.flow.hidden.clear();

@@ -21,6 +21,15 @@ pub const CONFIRM_RESTORE: &str = "Confirm putting it back in the Purge security
 pub const READING_EXPIRED: &str = "Reading what has expired…";
 /// Waiting line of "Choose items…" and a whole cleanup's "Delete now".
 pub const READING_HELD: &str = "Reading what this cleanup holds…";
+/// The button that deletes everything held (M4 F7).
+pub const EMPTY_QUARANTINE: &str = "Empty quarantine…";
+/// Waiting line of "Empty quarantine…".
+pub const READING_ALL: &str = "Reading what the quarantine holds…";
+/// "Empty quarantine…" found nothing the broker would delete.
+pub const NOTHING_HELD_TO_DELETE: &str = "The quarantine holds nothing that can be deleted now. A cleanup that is being put back or recovered is left alone.";
+/// The note of an emptying that took registry backups.
+pub const ALL_BACKUPS_GIVEN_UP: &str =
+    "The registry changes of the deleted backups can no longer be undone.";
 /// Waiting line of every purge.
 pub const CONFIRM_DELETE: &str = "Confirm the delete in the Purge security prompt.";
 /// The waiting bar's second line.

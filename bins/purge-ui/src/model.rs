@@ -809,6 +809,9 @@ pub struct Facts {
     pub version: &'static str,
     pub engine: Option<String>,
     pub policy: Option<String>,
+    /// M4 F7: what `engine.hello` says of the Windows baseline, as the About card's second
+    /// line; `None` before it answered and after an engine failure.
+    pub baseline: Option<String>,
 }
 
 // ---- the whole model -------------------------------------------------------------------------
@@ -873,11 +876,13 @@ pub const SAMPLE_BAR: &str = "Sample data, nothing on this PC changes";
 
 impl Model {
     pub fn new(prefs: Prefs, programs: Programs, sample: bool) -> Model {
+        let mut flow = crate::flow::Flow::new();
+        flow.page.set_start_values(prefs.start_values());
         Model {
             prefs,
             page: Page::Programs,
             programs,
-            flow: crate::flow::Flow::new(),
+            flow,
             history: History::new(crate::clock::now),
             quarantine: Quarantine::new(crate::clock::now),
             settings: Settings {
@@ -886,6 +891,7 @@ impl Model {
                     version: env!("CARGO_PKG_VERSION"),
                     engine: None,
                     policy: None,
+                    baseline: None,
                 },
             },
             records: Records::new(crate::clock::now, |_| false, prefs.records_bar_seen),

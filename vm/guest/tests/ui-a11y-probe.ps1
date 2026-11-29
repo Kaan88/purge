@@ -241,6 +241,19 @@ try {
     Check 'ui-undo: the restore consent wait ("Confirm putting it back ...") in WaitingTitleText' ([bool]$uw) "title='$(Get-E2eName $uw)'"
     $ut = (Wait-E2eElement { Find-E2eById $win 'UndoTitleText' } 15).el
     Check 'ui-wait-undone: UndoTitleText and UndoDetailText are texts' ((Get-Type $ut) -eq 'Text' -and (Get-E2eName (Find-E2eById $win 'UndoDetailText'))) "title='$(Get-E2eName $ut)'"
+
+    # ---- M4 F7 (M4-SETTINGS): the Settings choices and "Empty quarantine...". Their effects are walked by
+    # `--sample --script`; nothing here changes a setting (the probe runs on the user's own settings file).
+    $null = Invoke-E2eElement (Find-E2eById $win 'NavSettings'); Start-Sleep -Milliseconds 1200
+    $el = Wait-Id $win 'PrefQuietSwitch' 5
+    Check 'M4: PrefQuietSwitch a toggle' ([bool]$el -and (Test-Pattern $el 'Toggle')) (Describe $el)
+    # A row scrolled out of the page declares nothing, so what the others show depends on the window's size.
+    foreach ($id in 'PrefRestorePoint', 'PrefAfterUninstall', 'PrefWeakSwitch') {
+        Add-Result 'INFO' "M4: $id (when in view)" (Describe (Find-E2eById $win $id))
+    }
+    $null = Invoke-E2eElement (Find-E2eById $win 'NavVault'); Start-Sleep -Milliseconds 1200
+    $eq = Wait-Id $win 'EmptyQuarantineButton' 5
+    Check 'M4: EmptyQuarantineButton a Button with Invoke' ((Get-Type $eq) -eq 'Button' -and (Test-Pattern $eq 'Invoke')) (Describe $eq)
 } catch {
     Add-Result 'FAIL' 'probe' $_.Exception.Message
 } finally {

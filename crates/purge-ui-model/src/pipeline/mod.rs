@@ -30,8 +30,8 @@ pub use removed::{
     StoredScanOutcome,
 };
 pub use uninstall::{
-    ForcedRemoval, PipelineRequest, StepState, UninstallAnswer, UninstallConfirmation,
-    UninstallController, UninstallNotice, UninstallOutcome, UninstallStep,
+    AfterUninstall, ForcedRemoval, PipelineRequest, StartValues, StepState, UninstallAnswer,
+    UninstallConfirmation, UninstallController, UninstallNotice, UninstallOutcome, UninstallStep,
 };
 
 /// What the Uninstall click asked for: one program (the queue runs one after the other).

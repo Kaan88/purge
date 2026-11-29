@@ -310,6 +310,20 @@ pub const ACTION_TRY_AGAIN: &str = "Try again";
 pub const ACTION_RETRY: &str = "Retry";
 /// Bar action: start over.
 pub const ACTION_START_OVER: &str = "Start over";
+/// Bar action: the scan the user is asked about (M4 F7).
+pub const ACTION_FIND_LEFTOVERS: &str = "Find leftovers";
+/// The title of the bar that waits for "Find leftovers".
+pub const ASK_TITLE: &str = "The uninstaller has finished.";
+/// Its message.
+pub const ASK_MESSAGE: &str = "Purge has not looked for leftovers yet: you chose to be asked. Choose Find leftovers within ten minutes, before the administrator part ends; another uninstall started first drops this one's leftovers.";
+/// The Find leftovers step's line while it waits.
+pub const WAITS_FOR_FIND: &str = "Waiting for you: choose Find leftovers.";
+/// The footer while it waits.
+pub const FOOTER_ASK: &str =
+    "Nothing has been moved. Purge looks for leftovers when you choose Find leftovers.";
+/// The administrator part ended while the scan waited for the user.
+pub const ENDED_BEFORE_LEFTOVERS: &str =
+    "The administrator part ended before the leftovers were looked for. Nothing was moved.";
 /// Bar action: show the held or handed scan.
 pub const ACTION_SHOW_LEFTOVERS: &str = "Show leftovers";
 

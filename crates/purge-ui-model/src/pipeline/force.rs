@@ -312,6 +312,8 @@ pub struct ForceController {
     linked: bool,
     detached: bool,
     waiting: Option<Waiting>,
+    // The restore point its cleanup asks for (M4 F7); `None`: only for high-risk changes.
+    restore_point: Option<RestorePoint>,
 }
 
 impl ForceController {
@@ -321,6 +323,16 @@ impl ForceController {
     }
 
     // ---- state ------------------------------------------------------------------------------------
+
+    /// The restore point its cleanup asks for.
+    pub fn restore_point(&self) -> RestorePoint {
+        self.restore_point.unwrap_or(RestorePoint::HighRisk)
+    }
+
+    /// Takes the setting's restore point (a forced removal has no box of its own).
+    pub fn set_restore_point(&mut self, restore_point: RestorePoint) {
+        self.restore_point = Some(restore_point);
+    }
 
     /// What it removes; `None` before the first [`Self::begin`].
     pub fn target(&self) -> Option<&ForceTarget> {
@@ -638,7 +650,7 @@ impl ForceController {
             // answer said, so it never starts a tick.
             mode: ScanMode::Forced,
             quiet: false,
-            restore_point: RestorePoint::HighRisk,
+            restore_point: self.restore_point(),
             serial: self.serial,
             forced_removal: Some(target.removal()),
         };
