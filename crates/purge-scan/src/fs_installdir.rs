@@ -6,7 +6,9 @@
 //! - **An InstallRoot that still exists** is offered whole (quarantine the directory). The evidence is
 //!   `InsideInstallRoot`; the candidate is `NotGone` unless the uninstall was observed and passed
 //!   verify-gone, and also when a running process has its image inside the root (or the process list
-//!   cannot be read). Another app's uninstaller or icon inside the root gives `ContainsOtherApp` through
+//!   cannot be read). In a forced scan the user chose instead of an uninstall (a folder, a program
+//!   with no uninstaller: `ScanCtx::force_chosen`) there is no uninstall to verify, and only the
+//!   running-process part applies. Another app's uninstaller or icon inside the root gives `ContainsOtherApp` through
 //!   the common blockers. A file created or written after the uninstall ended gives the
 //!   `ModifiedAfterUninstall` negative and the `UnmatchedChildren` soft blocker: something is still
 //!   writing there.
@@ -111,7 +113,13 @@ fn whole_root(
     if !b.inside_install_root() {
         return false;
     }
-    b.require_verify_gone().common_blockers();
+    // A forced scan the user chose (a folder, a program with no uninstaller) has no uninstall to
+    // verify: the root does not wait for verify-gone there, but a process running from it still
+    // blocks it (`live_blockers`) and forced mode keeps it unticked and below Safe.
+    if !ctx.force_chosen() {
+        b.require_verify_gone();
+    }
+    b.common_blockers();
     live_blockers(ctx, &mut b, &root.path, processes);
     if meta.is_reparse_point() {
         // The directory the installer named is now a link to somewhere else: nothing behind it is

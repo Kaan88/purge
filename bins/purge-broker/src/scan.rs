@@ -3,13 +3,24 @@
 //!
 //! # The mode
 //!
-//! A scan of an uninstall session is `post` when the broker's uninstaller ran **and** verify-gone
-//! passed; otherwise it is `forced` ([`purge_model::ScanMode::Forced`]). The client may ask for
-//! `forced` in any case; it can never raise the mode. A scan from a stored fingerprint is `external`:
-//! verify-gone is checked afresh, and the policy applies the forced-mode rules when it fails, so a
-//! program still installed is never Safe. A scan of a folder (`{path}`, M4 F2) is always `forced`;
-//! until package M4-FORCE-ENGINE fills its arm it answers that it is not available yet, before it
-//! reads anything.
+//! The broker decides the mode; a client can only lower it (I4, docs/M4_PLAN.md §5).
+//!
+//! - A scan of an uninstall session is `post` when the session has an uninstaller, the broker's
+//!   uninstaller ran **and** verify-gone passed; otherwise it is `forced`
+//!   ([`purge_model::ScanMode::Forced`]). A session prepared without an uninstaller (M4 F1,
+//!   `no_command` / `file_missing`) is always `forced`. The client may ask for `forced` in any case.
+//! - A scan from a stored fingerprint is `external`: verify-gone is checked afresh, and the policy
+//!   applies the forced-mode rules when it fails, so a program still installed is never Safe. The id
+//!   of a folder scan ([`ProgramId::is_folder`]) never has a stored fingerprint: it is `gone`.
+//! - A scan of a folder (`{path}`, M4 F2) is always `forced`. The folder is refused by
+//!   [`pipeline::check_folder`] before anything in it is read, with the reason code of
+//!   [`PathRefusal`] in the error's `refused`; an accepted folder is harvested from its own files
+//!   (VersionInfo and signers) as a synthetic entry and scanned. Its scan has no uninstall session and
+//!   writes nothing into the fingerprint store; `plan.create` takes it like a stored-fingerprint scan.
+//!
+//! Every `forced` scan is checked once more before it is kept: a candidate that is Safe or
+//! preselected refuses the whole scan ([`check_forced`]), so a regression in the policy cannot reach
+//! a client as a tick.
 //!
 //! # Row marks
 //!
@@ -27,14 +38,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use purge_engine::pipeline;
+use purge_identity::kbdata::Kb;
 use purge_model::{
     Action, Band, BaselineTrust, Candidate, CandidateId, Fingerprint, ProgramId, ScanMode, Target,
 };
 use purge_policy::explain;
-use purge_rpc::error::{ErrorData, ErrorObject, IdKind, NOT_AVAILABLE_YET, Refusal};
+use purge_rpc::error::{ErrorData, ErrorObject, IdKind, Refusal};
 use purge_rpc::methods::{
     BandCounts, CandidateRef, CandidateRow, CandidatesPage, CandidatesParams, ExplainParams,
-    Explanation, ItemKind, LeftoversScanParams, ScanResult, UninstallSessionId, Warning, row_mark,
+    Explanation, ItemKind, LeftoversScanParams, PathRefusal, ScanPathParams, ScanResult,
+    UninstallSessionId, Warning, row_mark,
 };
 use purge_rpc::timing::TimingName;
 use serde_json::Value;
@@ -162,7 +175,20 @@ impl<H: FlowHandler> ScanProgress<'_, H> {
     }
 }
 
-/// `leftovers.scan`: from a session after an uninstall, or from a stored fingerprint.
+/// The mode of a scan of an uninstall session (I4): `post` only when the session has an uninstaller,
+/// it ran and reported success, the broker's verify-gone passed, and the client did not ask for
+/// `forced`. Anything else is `forced`: the client can lower the mode, never raise it.
+pub(crate) fn session_mode(session: &crate::uninstall::Session, client_forced: bool) -> ScanMode {
+    let ran_ok = session.runnable() && session.ran() && session.uninstaller_ok();
+    let verified = session.verify_gone().is_some_and(|v| v.is_passed());
+    if client_forced || !ran_ok || !verified {
+        ScanMode::Forced
+    } else {
+        ScanMode::Post
+    }
+}
+
+/// `leftovers.scan`: from a session after an uninstall, from a stored fingerprint, or of a folder.
 pub(crate) fn handle<H: FlowHandler>(
     flow: &Flow,
     ctx: &Ctx<'_, H>,
@@ -170,31 +196,35 @@ pub(crate) fn handle<H: FlowHandler>(
 ) -> Result<Value, ErrorObject> {
     ctx.mark(TimingName::ScanStart);
     let machine = flow.machine();
-    let (fingerprint, mode, session) = match params {
+    let (fingerprint, mode, session, scanned) = match params {
         LeftoversScanParams::Session(params) => {
             let session = ctx.tables().sessions.get(params.session_id)?;
-            let verify = session.verify_gone();
-            let ran_ok = session.ran() && session.uninstaller_ok();
-            let mode = if params.forced || !ran_ok || !verify.is_some_and(|v| v.is_passed()) {
-                ScanMode::Forced
+            let mode = session_mode(&session, params.forced);
+            let fingerprint = session.fingerprint();
+            // A session with no uninstaller is a forced removal the user chose (F1): there is no
+            // uninstall to verify. A runnable session's forced scan is the old one, unchanged.
+            let scanned = if session.runnable() {
+                engine_scan(ctx, machine, &fingerprint, mode)?
             } else {
-                ScanMode::Post
+                engine_scan_without_uninstaller(ctx, machine, &fingerprint)?
             };
-            (session.fingerprint(), mode, Some(params.session_id))
+            (fingerprint, mode, Some(params.session_id), scanned)
         }
         LeftoversScanParams::Stored(params) => {
+            // A folder scan never writes a fingerprint, so its id never has a stored one.
+            if params.program_id.is_folder() {
+                return Err(gone(IdKind::Program));
+            }
             // Only a record made for the client's own account (`refresh::record_for`).
             let fingerprint =
                 crate::refresh::record_for(machine, &params.program_id, ctx.user_sid())?
                     .ok_or_else(|| gone(IdKind::Program))?;
-            (fingerprint, ScanMode::External, None)
+            let scanned = engine_scan(ctx, machine, &fingerprint, ScanMode::External)?;
+            (fingerprint, ScanMode::External, None, scanned)
         }
-        // M4-FORCE-ENGINE: canonicalise, refuse by `validate_root` with a `PathRefusal`, harvest the
-        // folder as `pipeline::scan_path` does, scan `Forced`. Until then nothing is read.
-        LeftoversScanParams::Path(_) => {
-            return Err(ErrorObject::runtime(format!(
-                "leftovers.scan of a folder is {NOT_AVAILABLE_YET}"
-            )));
+        LeftoversScanParams::Path(params) => {
+            let (fingerprint, scanned) = folder_scan(ctx, machine, &params)?;
+            (fingerprint, ScanMode::Forced, None, scanned)
         }
     };
     if ctx.cancelled() {
@@ -205,26 +235,8 @@ pub(crate) fn handle<H: FlowHandler>(
         .iter()
         .map(|root| root.path.clone())
         .collect();
-    let scanned = {
-        let mut progress = ScanProgress {
-            ctx,
-            done: 0,
-            failed: false,
-        };
-        pipeline::scan(
-            machine.sources(),
-            &fingerprint,
-            mode,
-            None,
-            ctx.settings(),
-            &mut |line| progress.line(line),
-        )
-        .map_err(|e| ErrorObject::runtime(e.to_string()))?
-    };
-    if ctx.cancelled() {
-        return Err(ErrorObject::runtime("the request was cancelled"));
-    }
     check_unique(&scanned.built.scan)?;
+    check_forced(&scanned.built.scan, mode)?;
     let counts = band_counts(&scanned.built.scan);
     let warnings: Vec<Warning> = scanned
         .warnings
@@ -263,6 +275,136 @@ pub(crate) fn handle<H: FlowHandler>(
         app_name: Some(app_name),
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
+}
+
+/// Runs the engine's scan of `fingerprint` in `mode`, with `scan.progress` lines.
+fn engine_scan<H: FlowHandler>(
+    ctx: &Ctx<'_, H>,
+    machine: &dyn crate::uninstall::Machine,
+    fingerprint: &Fingerprint,
+    mode: ScanMode,
+) -> Result<pipeline::Scanned, ErrorObject> {
+    if ctx.cancelled() {
+        return Err(ErrorObject::runtime("the request was cancelled"));
+    }
+    let mut progress = ScanProgress {
+        ctx,
+        done: 0,
+        failed: false,
+    };
+    pipeline::scan(
+        machine.sources(),
+        fingerprint,
+        mode,
+        None,
+        ctx.settings(),
+        &mut |line| progress.line(line),
+    )
+    .map_err(|e| ErrorObject::runtime(e.to_string()))
+}
+
+/// [`engine_scan`] of a session with no uninstaller ([`pipeline::scan_without_uninstaller`]): always
+/// `forced`, and its install root does not wait for verify-gone.
+fn engine_scan_without_uninstaller<H: FlowHandler>(
+    ctx: &Ctx<'_, H>,
+    machine: &dyn crate::uninstall::Machine,
+    fingerprint: &Fingerprint,
+) -> Result<pipeline::Scanned, ErrorObject> {
+    if ctx.cancelled() {
+        return Err(ErrorObject::runtime("the request was cancelled"));
+    }
+    let mut progress = ScanProgress {
+        ctx,
+        done: 0,
+        failed: false,
+    };
+    pipeline::scan_without_uninstaller(
+        machine.sources(),
+        fingerprint,
+        None,
+        ctx.settings(),
+        &mut |line| progress.line(line),
+    )
+    .map_err(|e| ErrorObject::runtime(e.to_string()))
+}
+
+/// `leftovers.scan {path}` (M4 F2): the folder is checked by the broker's own rules before anything
+/// in it is read ([`pipeline::check_folder`]: spelling, protected places, other programs, reparse
+/// points), then harvested from its own files and scanned `forced`. Nothing is written into the
+/// fingerprint store. A refusal is a `runtime` error whose `refused` names the reason code.
+fn folder_scan<H: FlowHandler>(
+    ctx: &Ctx<'_, H>,
+    machine: &dyn crate::uninstall::Machine,
+    params: &ScanPathParams,
+) -> Result<(Fingerprint, pipeline::Scanned), ErrorObject> {
+    let sources = machine.sources();
+    let folder = pipeline::check_folder(sources, ctx.settings(), params.path.as_str())
+        .map_err(|why| ErrorObject::path_refused(why.message(), path_refusal(&why)))?;
+    if ctx.cancelled() {
+        return Err(ErrorObject::runtime("the request was cancelled"));
+    }
+    let mut progress = ScanProgress {
+        ctx,
+        done: 0,
+        failed: false,
+    };
+    let scan = pipeline::scan_folder(
+        sources,
+        &folder,
+        None,
+        Kb::shipped(),
+        ctx.settings(),
+        &mut |line| progress.line(line),
+    )
+    .map_err(|e| ErrorObject::runtime(e.to_string()))?;
+    if !scan.fingerprint.app.program_id.is_folder() {
+        return Err(ErrorObject::runtime(
+            "a folder scan did not carry a folder id; the scan is not served",
+        ));
+    }
+    Ok((scan.fingerprint, scan.scanned))
+}
+
+/// The wire's reason code of a folder refusal.
+pub(crate) fn path_refusal(why: &pipeline::FolderRefusal) -> PathRefusal {
+    match why {
+        pipeline::FolderRefusal::DenyListed { .. } => PathRefusal::DenyListed,
+        pipeline::FolderRefusal::OtherApp { name, .. } => {
+            PathRefusal::OtherApp { name: name.clone() }
+        }
+        pipeline::FolderRefusal::KnownFolder { .. } => PathRefusal::KnownFolder,
+        pipeline::FolderRefusal::NotAFolder { .. } => PathRefusal::NotAFolder,
+        pipeline::FolderRefusal::NotCanonical { .. } => PathRefusal::NotCanonical,
+    }
+}
+
+/// Refuses a `forced` scan with a Safe or preselected candidate (I4): the policy's forced-mode rule
+/// already makes that impossible; this keeps a regression there from reaching a client as a tick.
+/// Any other mode passes.
+pub(crate) fn check_forced(
+    doc: &purge_plan::emit::ScanDoc,
+    mode: ScanMode,
+) -> Result<(), ErrorObject> {
+    if mode != ScanMode::Forced {
+        return Ok(());
+    }
+    let ticked = doc.items.iter().chain(&doc.absorbed).find(|candidate| {
+        candidate
+            .decision
+            .as_ref()
+            .is_some_and(|d| d.band == Band::Safe || d.preselected)
+    });
+    match ticked {
+        None => Ok(()),
+        Some(candidate) => Err(ErrorData::PlanRefused {
+            refusals: vec![Refusal {
+                candidate_id: CandidateRef::try_from(&candidate.id).ok(),
+                reason: "a forced scan offered this item as Safe or ticked; the scan is not served"
+                    .into(),
+            }],
+        }
+        .into()),
+    }
 }
 
 /// Refuses a scan document that cannot be served: every id has the wire form, and no two candidates
@@ -503,6 +645,46 @@ mod tests {
                 explanation: "test".into(),
             }),
         }
+    }
+
+    fn doc(items: Vec<Candidate>) -> purge_plan::emit::ScanDoc {
+        purge_plan::emit::ScanDoc {
+            schema: purge_plan::emit::ScanSchema,
+            app: "test".into(),
+            tool: purge_model::Tool::Purge,
+            mode: ScanMode::Forced,
+            policy_version: "test".into(),
+            plan_hash: String::new(),
+            items,
+            absorbed: Vec::new(),
+        }
+    }
+
+    /// I4 at the broker: a forced scan with a Safe or a preselected candidate is not served, whatever
+    /// the policy said; the same document in another mode, or without such a candidate, passes.
+    #[test]
+    fn a_forced_scan_with_a_tick_is_not_served() {
+        let mut safe = candidate(Action::DeleteValue);
+        safe.decision = Some(Decision {
+            band: Band::Safe,
+            preselected: false,
+            score: 10,
+            explanation: "test".into(),
+        });
+        let mut ticked = candidate(Action::DeleteValue);
+        ticked.decision = Some(Decision {
+            band: Band::Likely,
+            preselected: true,
+            score: 6,
+            explanation: "test".into(),
+        });
+        for bad in [safe, ticked] {
+            let doc = doc(vec![bad]);
+            let refused = check_forced(&doc, ScanMode::Forced).expect_err("refused");
+            assert!(format!("{refused:?}").contains("not served"), "{refused:?}");
+            assert!(check_forced(&doc, ScanMode::Post).is_ok());
+        }
+        assert!(check_forced(&doc(vec![candidate(Action::DeleteValue)]), ScanMode::Forced).is_ok());
     }
 
     /// A report-only candidate carries the `ReportOnly` row mark, so the client never offers it a

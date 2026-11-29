@@ -241,7 +241,7 @@ fn scan_path_is_forced_and_refuses_other_apps_and_system_dirs() {
     );
     assert_eq!(ran.exit, Exit::Ok, "{}", ran.err);
     assert!(
-        ran.err.contains("minimal M1a implementation"),
+        ran.err.contains("a folder scan runs in forced mode"),
         "{}",
         ran.err
     );

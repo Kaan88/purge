@@ -525,6 +525,15 @@ impl Rig {
     }
 
     fn start_with(timings: crate::timing::Timings, expiry: Arc<dyn ExpirySource>) -> Rig {
+        Rig::start_on(timings, expiry, app_fixture())
+    }
+
+    /// A broker over the machine `fixture`.
+    fn start_on(
+        timings: crate::timing::Timings,
+        expiry: Arc<dyn ExpirySource>,
+        fixture: purge_source::fixture::Fixture,
+    ) -> Rig {
         let net = MemNet::default();
         let clock = Arc::new(FakeClock::default());
         let parent = Arc::new(FakeParent::default());
@@ -536,7 +545,7 @@ impl Rig {
         let scans = Arc::new(Mutex::new(Vec::new()));
         let seeds = Arc::new(Mutex::new(Vec::new()));
         let vanish = Arc::new(Mutex::new(Vec::new()));
-        let machine = Arc::new(FixtureMachine::new(app_fixture()));
+        let machine = Arc::new(FixtureMachine::new(fixture));
         let handler = Wrapped {
             inner: BrokerHandler::new(
                 crate::uninstall::Flow::new(machine),
@@ -1582,6 +1591,53 @@ fn a_run_spends_every_scan_of_the_program() {
         planned_from_fresh["result"]["plan_id"].is_string(),
         "{planned_from_fresh}"
     );
+    c.close();
+    rig.exit(SECS);
+}
+
+/// M3-R2 S2 for folder scans (M4-FORCE-ENGINE): a folder scan has no uninstall session, so the
+/// program id is what ties two scans of one folder together. A run of a plan from one spends the
+/// other: it describes the folder before the run. A fresh folder scan afterwards can be planned.
+/// The broker stays up only while some uninstall session is open, so the test opens one.
+#[test]
+fn a_run_spends_every_folder_scan_of_the_same_folder() {
+    let mut rig = Rig::start_on(
+        crate::timing::Timings::default(),
+        Arc::new(NoExpiry),
+        crate::force_tests::force_fixture(),
+    );
+    let c = rig.client();
+    // An uninstall session keeps the broker serving after the run (a completed change with no
+    // session left ends it, `lifetime`); a folder scan has none of its own.
+    let kept = crate::flow_tests::prepared(&c, 20, &[crate::flow_tests::broker_id()]);
+    assert!(
+        kept["result"]["programs"][0]["session_id"].is_string(),
+        "{kept}"
+    );
+    let folder = crate::force_tests::PORTABLE;
+    let first = ask(&c, 2, "leftovers.scan", json!({ "path": folder }));
+    let first_id = first["result"]["scan_id"].as_str().unwrap().to_owned();
+    let item = first_selectable(&rig.scan().scan).id.0.clone();
+    let second = ask(&c, 3, "leftovers.scan", json!({ "path": folder }));
+    let second_id = second["result"]["scan_id"].as_str().unwrap().to_owned();
+    assert_ne!(first_id, second_id);
+    let plan = created_id(&create_selected(&c, 4, &first_id, &[&item]));
+    let (reply, _) = execute_answering(&rig, &c, 5, &plan, "off", Answer::Approved);
+    assert_eq!(reply["result"]["outcome"], "complete", "{reply}");
+
+    let refused = create_selected(&c, 6, &second_id, &[&item]);
+    assert_eq!(kind(&refused), "plan_refused", "{refused}");
+    assert!(
+        refused["error"]["data"]["refusals"][0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("already uninstalled"),
+        "{refused}"
+    );
+    let fresh = ask(&c, 7, "leftovers.scan", json!({ "path": folder }));
+    let fresh_id = fresh["result"]["scan_id"].as_str().unwrap().to_owned();
+    let fresh_item = first_selectable(&rig.scan().scan).id.0.clone();
+    assert!(create_selected(&c, 8, &fresh_id, &[&fresh_item])["result"]["plan_id"].is_string());
     c.close();
     rig.exit(SECS);
 }

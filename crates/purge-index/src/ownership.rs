@@ -695,6 +695,37 @@ impl OwnershipIndex {
         ix
     }
 
+    /// The component clients only (the first half of [`OwnershipIndex::build_with_limits`], the same
+    /// reader): the products and every component registered under [`USERDATA`] with its clients and key
+    /// paths. MSI rows, SharedDLLs, `Installer\Folders` and Burn are not read, so only the component
+    /// lookups ([`OwnershipIndex::file_owners`], [`OwnershipIndex::dir_components`],
+    /// [`OwnershipIndex::dir_owners`], [`OwnershipIndex::installed`]) answer. For a check that must
+    /// know which folders Windows Installer products own before a scan builds the full index
+    /// (`check_folder` of a forced folder scan, M4 F2).
+    pub fn build_components(inp: &OwnershipInput, limits: OwnershipLimits) -> OwnershipIndex {
+        let mut ix = OwnershipIndex::default();
+        let threads = if inp.threads == 0 {
+            DEFAULT_THREADS
+        } else {
+            inp.threads
+        };
+        let env = match inp.reg.current_control_set() {
+            Ok(n) => GuardEnv {
+                current_control_set: n,
+                ..GuardEnv::default()
+            },
+            Err(e) => {
+                ix.stats.errors.push(format!("current control set: {e}"));
+                GuardEnv::default()
+            }
+        };
+        ix.collect_products(inp);
+        ix.read_components(inp, threads, &env, limits);
+        ix.stats.products = u32::try_from(ix.products.len()).unwrap_or(u32::MAX);
+        ix.stats.components = u32::try_from(ix.components.len()).unwrap_or(u32::MAX);
+        ix
+    }
+
     fn collect_products(&mut self, inp: &OwnershipInput) {
         for input in product_inputs(inp) {
             let code = input.code;
@@ -1233,6 +1264,30 @@ impl OwnershipIndex {
             for &comp in list {
                 self.push_owner(&mut out, comp, false);
             }
+        }
+        out
+    }
+
+    /// The components whose file key path lies directly in `dir` (canonical), not below it, and the
+    /// components whose key path is the directory `dir` itself: what makes `dir` a product's own
+    /// folder.
+    pub fn dir_owners(&self, dir: &str) -> Vec<ComponentOwner<'_>> {
+        debug_assert_canonical_path(dir);
+        let k = key_of(dir);
+        let lo = format!("{k}\\");
+        let hi = format!("{k}]");
+        let mut out = Vec::new();
+        for (path, list) in self.files.range(lo.clone()..hi) {
+            if path[lo.len()..].contains('\\') {
+                continue;
+            }
+            for &(comp, kp) in list {
+                let shared = self.components[comp as usize].key_paths[kp as usize].shared_dll;
+                self.push_owner(&mut out, comp, shared);
+            }
+        }
+        for &comp in self.dirs.get(&k).into_iter().flatten() {
+            self.push_owner(&mut out, comp, false);
         }
         out
     }

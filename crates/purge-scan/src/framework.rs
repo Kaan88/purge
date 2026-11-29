@@ -458,6 +458,15 @@ impl<'a> ScanCtx<'a> {
         self.verify_gone.is_some_and(|v| v.is_passed())
     }
 
+    /// Whether this is a forced scan the user chose instead of an uninstall: a folder scan, or a
+    /// program with no uninstaller (M4 F1/F2, [`ScanExt::with_force_chosen`]). There is then no
+    /// uninstall to verify, so an install root does not wait for verify-gone (FS-INSTALLDIR); every
+    /// other blocker stays, and forced mode keeps the row from being Safe or preselected. A forced
+    /// scan after an uninstall that failed or was not verified is not one.
+    pub fn force_chosen(&self) -> bool {
+        self.mode == ScanMode::Forced && self.ext.force_chosen()
+    }
+
     /// The validated **InstallRoot** `path` is, or lies under; the deepest one when roots nest.
     /// Inferred roots and referenced data directories never qualify (§5.2 "Root kinds").
     pub fn inside_install_root(&self, path: &str) -> Option<&'a Root> {

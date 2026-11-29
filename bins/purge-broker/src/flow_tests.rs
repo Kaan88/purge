@@ -40,13 +40,13 @@ use crate::uninstall::{Flow, Machine, RunRequest};
 // The fixture machine
 // ---------------------------------------------------------------------------------------------------
 
-const UNINSTALL: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+pub(crate) const UNINSTALL: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 const BROKER_KEY: &str = "Purge Test App_is1";
-const BROKER_NAME: &str = "Purge Test App";
-const BROKER_DIR: &str = r"C:\Program Files\Purge Test App";
+pub(crate) const BROKER_NAME: &str = "Purge Test App";
+pub(crate) const BROKER_DIR: &str = r"C:\Program Files\Purge Test App";
 const MEDIUM_KEY: &str = "Purge Medium App_is1";
 const MEDIUM_NAME: &str = "Purge Medium App";
-const MEDIUM_DIR: &str = r"C:\Users\tester\AppData\Local\Purge Medium App";
+pub(crate) const MEDIUM_DIR: &str = r"C:\Users\tester\AppData\Local\Purge Medium App";
 const DATA_DIR: &str = r"C:\Users\tester\AppData\Local\Purge Test App";
 
 /// A machine with the two apps and the broker app's leftover data.
@@ -142,9 +142,9 @@ pub(crate) fn medium_id() -> ProgramId {
 /// What the scripted uninstaller reports.
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptedRun {
-    outcome: RunOutcome,
-    exit_code: Option<u32>,
-    verify: VerifyGone,
+    pub(crate) outcome: RunOutcome,
+    pub(crate) exit_code: Option<u32>,
+    pub(crate) verify: VerifyGone,
 }
 
 impl Default for ScriptedRun {
@@ -189,7 +189,7 @@ impl FixtureMachine {
         *self.verify.lock().unwrap() = Some(verify);
     }
 
-    fn runs(&self) -> Vec<String> {
+    pub(crate) fn runs(&self) -> Vec<String> {
         self.runs.lock().unwrap().clone()
     }
 
@@ -199,6 +199,11 @@ impl FixtureMachine {
             .unwrap()
             .get(&program.to_string())
             .cloned()
+    }
+
+    /// The program ids with a stored fingerprint, sorted.
+    pub(crate) fn stored_ids(&self) -> Vec<String> {
+        self.stored.lock().unwrap().keys().cloned().collect()
     }
 
     pub(crate) fn refuse_unstorable(&self, refusals: Vec<Refusal>) {
@@ -359,7 +364,7 @@ impl Handler for RecordingFlow {
 
 /// The engine settings of the real broker: the shipped baselines, unread directory rules (a fixture
 /// knows nothing of the volume the files are on).
-fn shipped_settings() -> Settings {
+pub(crate) fn shipped_settings() -> Settings {
     Settings {
         baseline_dir: Some(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -371,19 +376,19 @@ fn shipped_settings() -> Settings {
 }
 
 /// One broker in a thread over the in-memory transport.
-struct Broker {
+pub(crate) struct Broker {
     net: crate::testkit::MemNet,
     build: Arc<FakeBuild>,
-    consent: Arc<ScriptedConsent>,
+    pub(crate) consent: Arc<ScriptedConsent>,
     parent: Arc<FakeParent>,
-    machine: Arc<FixtureMachine>,
+    pub(crate) machine: Arc<FixtureMachine>,
     plans: Arc<Mutex<Vec<Arc<crate::plan::Plan>>>>,
-    scans: Arc<Mutex<Vec<Arc<crate::session::ScanSlot<crate::scan::Scan>>>>>,
+    pub(crate) scans: Arc<Mutex<Vec<Arc<crate::session::ScanSlot<crate::scan::Scan>>>>>,
     join: Option<JoinHandle<Exit>>,
 }
 
 impl Broker {
-    fn start(machine: FixtureMachine) -> Broker {
+    pub(crate) fn start(machine: FixtureMachine) -> Broker {
         Broker::start_all(
             machine,
             BaselineBuild::None {
@@ -397,7 +402,7 @@ impl Broker {
         Broker::start_all(machine, build_state, Settings::default())
     }
 
-    fn start_with_settings(machine: FixtureMachine, settings: Settings) -> Broker {
+    pub(crate) fn start_with_settings(machine: FixtureMachine, settings: Settings) -> Broker {
         Broker::start_all(
             machine,
             BaselineBuild::None {
@@ -449,7 +454,7 @@ impl Broker {
         }
     }
 
-    fn client(&self) -> crate::testkit::Client {
+    pub(crate) fn client(&self) -> crate::testkit::Client {
         let c = self.net.connect(Ok(()));
         c.send_line(HELLO);
         let hello = c.reply();
@@ -457,7 +462,7 @@ impl Broker {
         c
     }
 
-    fn exit(&mut self, timeout: Duration) -> Exit {
+    pub(crate) fn exit(&mut self, timeout: Duration) -> Exit {
         let join = self.join.take().expect("the broker was running");
         let deadline = std::time::Instant::now() + timeout;
         while !join.is_finished() {
@@ -474,7 +479,7 @@ impl Broker {
         self.plans.lock().unwrap().last().cloned().expect("a plan")
     }
 
-    fn scan(&self) -> Arc<crate::session::ScanSlot<crate::scan::Scan>> {
+    pub(crate) fn scan(&self) -> Arc<crate::session::ScanSlot<crate::scan::Scan>> {
         self.scans.lock().unwrap().last().cloned().expect("a scan")
     }
 }
@@ -695,7 +700,7 @@ fn dialog_text(pages: &[Page]) -> String {
 }
 
 /// The reply with `id`, skipping notifications.
-fn reply_to(c: &crate::testkit::Client, id: u64) -> Value {
+pub(crate) fn reply_to(c: &crate::testkit::Client, id: u64) -> Value {
     loop {
         let line = c.recv(LONG).expect("an answer");
         if line.get("id").and_then(Value::as_u64) == Some(id) {
@@ -705,7 +710,7 @@ fn reply_to(c: &crate::testkit::Client, id: u64) -> Value {
 }
 
 /// Sends `uninstall.run`, waits for the broker's dialog, answers it and returns the reply.
-fn run_answering(
+pub(crate) fn run_answering(
     b: &Broker,
     c: &crate::testkit::Client,
     id: u64,
@@ -723,7 +728,7 @@ fn run_answering(
     reply_to(c, id)
 }
 
-fn run_approved(
+pub(crate) fn run_approved(
     b: &Broker,
     c: &crate::testkit::Client,
     id: u64,
@@ -1909,8 +1914,8 @@ fn assert_not_available_yet(reply: &Value) {
     );
 }
 
-/// `fingerprints.refresh`, `fingerprints.state` and the folder form of `leftovers.scan` are on the
-/// wire and answer "not available yet" until M4-PREHARVEST and M4-FORCE-ENGINE. A refresh that names
+/// `fingerprints.refresh` and `fingerprints.state` are on the wire and answer "not available yet"
+/// until M4-PREHARVEST; the folder form of `leftovers.scan` is M4-FORCE-ENGINE's (`force_tests`). A refresh that names
 /// another account's program is `gone` before it reaches its arm, like every request with ids.
 #[test]
 fn the_m4_stub_arms_answer_not_available_yet() {
@@ -1930,8 +1935,12 @@ fn the_m4_stub_arms_answer_not_available_yet() {
         "leftovers.scan",
         json!({ "path": r"C:\Program Files\Purge Test App" }),
     );
-    assert_not_available_yet(&path);
-    assert_eq!(path["error"]["data"].get("refused"), None, "{path}");
+    // M4-FORCE-ENGINE filled the folder arm: an installed program's folder is refused by reason.
+    assert_eq!(path["error"]["data"]["kind"], "runtime", "{path}");
+    assert_eq!(
+        path["error"]["data"]["refused"]["code"], "other_app",
+        "{path}"
+    );
     let other = ask(
         &c,
         6,

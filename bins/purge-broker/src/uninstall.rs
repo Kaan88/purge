@@ -27,6 +27,14 @@
 //! checked through, never by path, so a user-writable or planted `fp`, or a link at a fingerprint's
 //! name, is refused and renamed aside instead of followed.
 //!
+//! # No uninstaller (M4 F1)
+//!
+//! An entry with no uninstall command, or whose every command names a program file that is absent, is
+//! still prepared: harvested and its fingerprint stored like any other, with `Prepared.uninstaller`
+//! `no_command` or `file_missing`, an empty `command` and no quiet command. Its session holds no
+//! command at all, so `uninstall.run` and `uninstall.observed` of it are refused ("nothing to run")
+//! before anything else, and its `leftovers.scan` is `forced` whatever the client sends.
+//!
 //! # Refusals
 //!
 //! A program id is looked up in the broker's own inventory only; one that is not there is `gone`
@@ -53,7 +61,7 @@ use purge_rpc::methods::PipeCall;
 use purge_rpc::methods::{
     CoProduct, FingerprintSummary, ObservedParams, ObservedResult, PrepareResult, Prepared,
     ProgramsParams, Progress, Route, RunParams, RunResult, RunningProcess, ServerNotification,
-    StoredResult,
+    StoredResult, UninstallerState,
 };
 use purge_rpc::table::CallSet;
 use purge_rpc::timing::TimingName;
@@ -419,6 +427,9 @@ pub struct Session {
     pub display_name: String,
     /// Where its uninstaller belongs (broker or medium).
     pub route: Route,
+    /// Whether it has an uninstaller to run (M4 F1). When it has none, `commands` is empty, `run` and
+    /// `observed` are refused and every scan of the session is `forced`.
+    pub uninstaller: UninstallerState,
     /// The commands `prepare` resolved and reported.
     pub commands: UninstallCommands,
     /// The ProductCode when `prepare` found it per-machine only ([`pipeline::machine_only_product`]):
@@ -457,6 +468,12 @@ impl Session {
             .iter()
             .map(|root| root.path.clone())
             .collect()
+    }
+
+    /// Whether the session has an uninstaller to run. A session without one (M4 F1, a forced
+    /// removal) never runs anything and always scans `forced`.
+    pub fn runnable(&self) -> bool {
+        self.uninstaller.is_present()
     }
 
     /// Whether the uninstaller ran.
@@ -636,19 +653,38 @@ fn prepare<H: FlowHandler>(
         } else {
             &env
         };
-        let commands = pipeline::uninstall_commands(entry, command_env);
-        let command = commands
-            .command_line()
-            .or_else(|| commands.quiet_command_line())
-            .ok_or_else(|| {
-                ErrorObject::runtime(format!("{} has no uninstall command", entry.display_name))
-            })?;
-        let quiet_command = commands.quiet_command_line();
-        let signer = signer_of(sources, &commands);
+        let resolved = pipeline::uninstall_commands(entry, command_env);
         let running = running_under(
             &sources.sys.processes().unwrap_or_default(),
-            &pipeline::running_roots(entry, &commands, &pipeline::windows_dir()),
+            &pipeline::running_roots(entry, &resolved, &pipeline::windows_dir()),
         );
+        // M4 F1: an entry with no command, or whose commands name files that are gone, is prepared
+        // for a forced removal. Its session keeps no command, so nothing can ever be started from it.
+        let uninstaller = match pipeline::uninstaller_presence(&resolved, sources.fs) {
+            pipeline::UninstallerPresence::Present => UninstallerState::Present,
+            pipeline::UninstallerPresence::NoCommand => UninstallerState::NoCommand,
+            pipeline::UninstallerPresence::FileMissing => UninstallerState::FileMissing,
+        };
+        let commands = if uninstaller.is_present() {
+            resolved
+        } else {
+            UninstallCommands::default()
+        };
+        let command = match commands
+            .command_line()
+            .or_else(|| commands.quiet_command_line())
+        {
+            Some(command) => command,
+            None if !uninstaller.is_present() => String::new(),
+            None => {
+                return Err(ErrorObject::runtime(format!(
+                    "{} has no uninstall command",
+                    entry.display_name
+                )));
+            }
+        };
+        let quiet_command = commands.quiet_command_line();
+        let signer = signer_of(sources, &commands);
 
         let window_start = crate::purge::system_now();
         let harvested = {
@@ -685,6 +721,7 @@ fn prepare<H: FlowHandler>(
             program: program.clone(),
             display_name: entry.display_name.clone(),
             route,
+            uninstaller,
             commands,
             machine_product: pipeline::machine_only_product(entry, sources.reg, sources.sys),
             window_start,
@@ -700,9 +737,7 @@ fn prepare<H: FlowHandler>(
             command,
             quiet_command,
             signer,
-            // M4-FORCE-ENGINE reports `no_command` and `file_missing`; until then an entry without
-            // a command still fails above, as before M4.
-            uninstaller: purge_rpc::methods::UninstallerState::Present,
+            uninstaller,
             co_products,
             running,
             fingerprint_summary: summary,
@@ -832,6 +867,7 @@ fn run<H: FlowHandler>(
     params: &RunParams,
 ) -> Result<Value, ErrorObject> {
     let session = ctx.tables().sessions.get(params.session_id)?;
+    refuse_without_uninstaller(&session)?;
     if session.route != Route::Broker {
         return Err(ErrorObject::server(ErrorData::WrongRoute {
             route: session.route,
@@ -929,6 +965,24 @@ fn run<H: FlowHandler>(
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
 
+/// The refusal of `uninstall.run` and `uninstall.observed` for a session prepared without an
+/// uninstaller (M4 F1): there is nothing to run and nothing that ran, so neither may change the
+/// session (an observation could otherwise record a window and raise its scan to `post`). Checked
+/// first, before the route, the dialog or the machine.
+fn refuse_without_uninstaller(session: &Session) -> Result<(), ErrorObject> {
+    if session.runnable() {
+        return Ok(());
+    }
+    let why = match session.uninstaller {
+        UninstallerState::FileMissing => "its uninstaller is missing",
+        _ => "no uninstaller is registered",
+    };
+    Err(ErrorObject::runtime(format!(
+        "{}: nothing to run ({why}); scan for leftovers in the forced mode instead",
+        session.display_name
+    )))
+}
+
 /// Whether `command` may still start: anything but `msiexec` always may; `msiexec` only when the
 /// session's ProductCode is still per-machine only (the route accepts no other msiexec form).
 fn msiexec_still_machine_only(
@@ -966,6 +1020,7 @@ fn observed<H: FlowHandler>(
     params: &ObservedParams,
 ) -> Result<Value, ErrorObject> {
     let session = ctx.tables().sessions.get(params.session_id)?;
+    refuse_without_uninstaller(&session)?;
     if session.route != Route::Medium {
         return Err(ErrorObject::server(ErrorData::WrongRoute {
             route: session.route,
@@ -1084,6 +1139,7 @@ mod tests {
             program,
             display_name: "App".into(),
             route: Route::Medium,
+            uninstaller: UninstallerState::Present,
             commands: UninstallCommands::default(),
             machine_product: None,
             window_start: FileTime(0),

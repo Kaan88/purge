@@ -18,10 +18,14 @@
 //!   (nothing is Safe or preselected) and the scan reports a warning.
 //! - `external` and `forced`: verify-gone is checked afresh against the current machine (without a
 //!   ProductCode, which the fingerprint does not keep). `forced` never yields Safe.
-//! - `scan --path` ([`scan_path`]) is a **minimal M1a implementation** of the portable-app path: the
-//!   directory becomes the `InstallLocation` of a synthetic inventory entry whose name and publisher come
-//!   from the version resources and signers of the executables directly inside it; that entry is
-//!   harvested like any other and scanned in `forced` mode, so nothing is ever Safe.
+//! - A folder scan (`scan --path`, [`scan_path`]; the broker's `leftovers.scan {path}`, M4 F2) first
+//!   passes [`check_folder`] (spelling, protected places, other programs, reparse points), then the
+//!   directory becomes the `InstallLocation` of a synthetic inventory entry ([`ProgramId::folder`])
+//!   whose name and publisher come from the version resources and signers of the executables directly
+//!   inside it; that entry is harvested like any other and scanned in `forced` mode
+//!   ([`scan_folder`]), so nothing is ever Safe or preselected.
+//! - Every `forced` scan also offers the program's own Uninstall key, unticked
+//!   ([`OwnUninstallKey`]): M4 F1's "Remove entry".
 //!
 //! # What the scan context is built from
 //!
@@ -64,13 +68,14 @@ use purge_harvest::harvest::{
 };
 use purge_harvest::refsnap::EarlyWalk;
 use purge_harvest::refsnap::HarvestCtx;
-use purge_harvest::roots::guard_env;
+use purge_harvest::roots::{RootEnv, RootRejection, guard_env, validate_root};
 use purge_identity::kbdata::Kb;
 use purge_index::baseline::{Baseline, RecordCounts};
 use purge_index::baseline_view::BaselineView;
 use purge_index::matcher::AnchorSet;
 use purge_index::ownership::{
-    CacheKey, DiskTableCache, MemTableCache, OwnershipLimits, TableCache,
+    CacheKey, ComponentOwner, DiskTableCache, MemTableCache, OwnershipIndex, OwnershipInput,
+    OwnershipLimits, PERMANENT_CLIENT, TableCache, unpack_guid,
 };
 use purge_index::sysobj::{ProgramRef, SysObjectIndex};
 use purge_inventory::arp::Inventory;
@@ -79,8 +84,8 @@ use purge_inventory::runner::{ProcessHost, RunError, RunOptions, RunReport, RunR
 use purge_inventory::verify_gone::{self, VerifyTarget};
 use purge_model::{
     AnchorKind, AnchorRef, BaselineTrust, Candidate, Fingerprint, InstallScope, InstallerKind,
-    InventoryDoc, InventoryEntry, MsiContext, OsInfo, ProgramId, RawFlags, ResidueDoc, ScanMode,
-    ScanWarning, Target, VerifyGone, View, WritableBy,
+    InventoryDoc, InventoryEntry, MsiContext, OsInfo, ProgramId, RawFlags, ResidueDoc, RootSource,
+    ScanMode, ScanWarning, Target, VerifyGone, View, WritableBy,
 };
 use purge_plan::decide::{DecideCtx, Limits, M1bDecide, bundle_known, colliding_ids};
 use purge_plan::emit::{Built, build};
@@ -112,8 +117,9 @@ pub type Progress<'a> = &'a mut dyn FnMut(&str);
 /// minutes.
 const TIME_ZONE_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
 
-/// Prefix of the key name of the synthetic inventory entry [`scan_path`] builds.
-pub const PATH_KEY_PREFIX: &str = "purge-path:";
+/// Prefix of the key name of the synthetic inventory entry [`scan_path`] builds
+/// ([`ProgramId::FOLDER_PREFIX`]).
+pub const PATH_KEY_PREFIX: &str = ProgramId::FOLDER_PREFIX;
 
 // ---------------------------------------------------------------------------------------------------------
 // Errors and settings
@@ -759,6 +765,90 @@ impl UninstallCommands {
     pub fn quiet_command_line(&self) -> Option<String> {
         self.quiet.as_ref().map(QuietCommand::to_command_line)
     }
+}
+
+/// Whether an entry's own uninstaller can run (M4 F1): what `uninstall.prepare` reports as its
+/// `uninstaller`, decided from the commands [`uninstall_commands`] resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallerPresence {
+    /// A command whose program is there, or cannot be told to be missing.
+    Present,
+    /// The entry registers no uninstall command (neither `UninstallString` nor a quiet one).
+    NoCommand,
+    /// Every command names a program file the file system says is absent.
+    FileMissing,
+}
+
+/// [`UninstallerPresence`] of `commands`. A program file counts as missing only when the source
+/// answers that it is absent: a path it cannot read, or one that is not absolute, stays `Present`,
+/// and the run reports what happens then. A command is missing only when every file `CreateProcessW`
+/// could start for its command line ([`program_candidates`]) is absent.
+pub fn uninstaller_presence(
+    commands: &UninstallCommands,
+    fs: &dyn FileSystemSource,
+) -> UninstallerPresence {
+    let named: Vec<&QuietCommand> = [commands.command.as_ref(), commands.quiet.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if named.is_empty() {
+        UninstallerPresence::NoCommand
+    } else if named.iter().all(|command| {
+        program_candidates(&command.to_command_line())
+            .iter()
+            .all(|file| not_a_program(file, fs))
+    }) {
+        UninstallerPresence::FileMissing
+    } else {
+        UninstallerPresence::Present
+    }
+}
+
+/// Whether the source proves `file` cannot be started: it is absent, or it is a folder
+/// (`CreateProcessW` does not start a directory, so a prefix of an unquoted line that names one,
+/// `C:\Program Files\App` of `C:\Program Files\App Two\gone /S`, is no program). A present path
+/// whose metadata cannot be read stays a program.
+fn not_a_program(file: &str, fs: &dyn FileSystemSource) -> bool {
+    match fs.exists(file) {
+        ExistsState::Absent => true,
+        ExistsState::Present => fs.metadata(file).is_ok_and(|meta| meta.is_dir()),
+        ExistsState::Unknown => false,
+    }
+}
+
+/// The files `CreateProcessW` may start for `line` when it is given no application name, as the
+/// runner starts every uninstaller (`ProcessHost::spawn_in_job` passes the command line verbatim):
+///
+/// - a quoted program is the text between the quotes;
+/// - an unquoted one is tried at every blank, shortest first (`C:\Program Files\App\uninstall /S`
+///   tries `C:\Program`, then `C:\Program Files\App\uninstall`, then the whole line);
+/// - a name whose last segment has no extension is tried with `.exe` appended, and as written.
+///
+/// A superset is harmless here: [`uninstaller_presence`] calls a command missing only when every
+/// candidate is absent.
+fn program_candidates(line: &str) -> Vec<String> {
+    let line = line.trim_start();
+    let mut names: Vec<&str> = Vec::new();
+    if let Some(rest) = line.strip_prefix('"') {
+        names.push(rest.split('"').next().unwrap_or(rest));
+    } else {
+        for (i, c) in line.char_indices() {
+            if c == ' ' || c == '\t' {
+                names.push(&line[..i]);
+            }
+        }
+        names.push(line.trim_end());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for name in names.into_iter().map(str::trim).filter(|n| !n.is_empty()) {
+        let leaf = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        if !leaf.contains('.') {
+            out.push(format!("{name}.exe"));
+        }
+        out.push(name.to_owned());
+    }
+    out.dedup();
+    out
 }
 
 /// Resolves both commands of `entry` and expands `%NAME%` references with `env` (the interactive
@@ -1761,7 +1851,34 @@ pub fn scan(
     settings: &Settings,
     progress: Progress<'_>,
 ) -> Result<Scanned, PipelineError> {
-    scan_in(sources, fp, mode, app_id, settings, None, progress)
+    scan_in(sources, fp, mode, false, app_id, settings, None, progress)
+}
+
+/// [`scan`] in [`ScanMode::Forced`] of a program the user chose to force remove because it has no
+/// uninstaller to run (M4 F1: no command, or its file is gone). There is no uninstall to verify, so
+/// the install root does not wait for verify-gone ([`ScanExt::with_force_chosen`]); every other
+/// blocker, and the forced rules (nothing Safe or preselected), stay.
+///
+/// # Errors
+///
+/// As [`scan`].
+pub fn scan_without_uninstaller(
+    sources: Sources<'_>,
+    fp: &Fingerprint,
+    app_id: Option<&str>,
+    settings: &Settings,
+    progress: Progress<'_>,
+) -> Result<Scanned, PipelineError> {
+    scan_in(
+        sources,
+        fp,
+        ScanMode::Forced,
+        true,
+        app_id,
+        settings,
+        None,
+        progress,
+    )
 }
 
 /// [`scan`] with the baseline view `baseline` ([`PipelineBaseline::injected`]) in place of the one the
@@ -1784,6 +1901,7 @@ pub fn scan_with_view(
         sources,
         fp,
         mode,
+        false,
         app_id,
         settings,
         Some(baseline),
@@ -1791,11 +1909,14 @@ pub fn scan_with_view(
     )
 }
 
-/// [`scan`]; `injected`: the view to work with instead of the loaded one.
+/// [`scan`]; `force_chosen`: see [`scan_without_uninstaller`]; `injected`: the view to work with
+/// instead of the loaded one.
+#[allow(clippy::too_many_arguments)]
 fn scan_in(
     sources: Sources<'_>,
     fp: &Fingerprint,
     mode: ScanMode,
+    force_chosen: bool,
     app_id: Option<&str>,
     settings: &Settings,
     injected: Option<&PipelineBaseline>,
@@ -1847,6 +1968,7 @@ fn scan_in(
         sources,
         fp,
         mode,
+        force_chosen,
         Some(verify),
         &app_id,
         settings,
@@ -1856,13 +1978,18 @@ fn scan_in(
     )
 }
 
-/// Scans a portable app's directory in `forced` mode (`scan --path`; minimal M1a implementation, see the
-/// module documentation). `app_id` defaults to the directory's name, lowercased.
+/// Scans a portable app's directory in `forced` mode (`scan --path`, see the module documentation).
+/// `app_id` defaults to the directory's name, lowercased.
+///
+/// The CLI is lenient about the spelling: quotes and a trailing separator are dropped and an 8.3 name
+/// is resolved to its long form first. What is scanned is then held to every rule of
+/// [`check_folder`], exactly as the broker's `leftovers.scan {path}` is.
 ///
 /// # Errors
 ///
-/// [`PipelineError::Precondition`] when the path is not an existing directory, does not canonicalise, or
-/// is refused as a root (a system location, another installed app's directory, …).
+/// [`PipelineError::Precondition`] when [`check_folder`] refuses the folder (a missing path or a
+/// file, a link, a system or user folder, another installed app's directory, …), or when the harvest
+/// cannot make it a root.
 pub fn scan_path(
     sources: Sources<'_>,
     dir: &str,
@@ -1871,36 +1998,628 @@ pub fn scan_path(
     settings: &Settings,
     progress: Progress<'_>,
 ) -> Result<Scanned, PipelineError> {
-    let mut warnings = Vec::new();
     let (guard, _) = guard_env(sources.reg, sources.sys);
     let raw = dir.trim().trim_matches('"').trim_end_matches('\\');
     let long = sources.fs.long_path(raw).unwrap_or_else(|_| raw.to_owned());
-    let canon = canon_path(&long, &guard, None)
-        .map_err(|e| PipelineError::Precondition(format!("--path {dir:?}: {}", e.code())))?;
+    let spelled = canon_path(&long, &guard, None)
+        .map(|c| c.path)
+        .unwrap_or(long);
+    let folder = check_folder(sources, settings, &spelled)
+        .map_err(|why| PipelineError::Precondition(format!("--path {dir:?}: {why}")))?;
+    scan_folder(sources, &folder, app_id, kb, settings, progress).map(|scan| scan.scanned)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Folder scans (M4 F2): the checks, the identity and the forced scan
+// ---------------------------------------------------------------------------------------------------------
+
+/// Why a folder cannot be force removed (docs/M4_PLAN.md §3.1 `PathRefusal`). Decided by
+/// [`check_folder`] before anything in the folder is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderRefusal {
+    /// A place the guard protects: a volume root, a Windows or `Program Files` directory, Purge's own
+    /// directories, or a folder that holds one of them. `why` names the rule or the place.
+    DenyListed {
+        /// The guard rule or the protected place.
+        why: String,
+    },
+    /// The folder is, holds or lies inside a directory of an installed program, or of a Windows
+    /// Installer component whose clients are not installed.
+    OtherApp {
+        /// That program's display name; for a component no installed product holds, the product
+        /// Windows Installer still lists it for (`product {GUID}`) or the component.
+        name: String,
+        /// Its directory or file the folder collides with.
+        path: String,
+        /// `false` for a component no installed product holds (a stale or permanent client): the
+        /// folder is refused all the same, but there is nothing to uninstall.
+        installed: bool,
+    },
+    /// A known folder of a user (Documents, Desktop, Downloads, AppData, the profile itself, a cloud
+    /// sync root), a folder inside one of the user-content folders or a sync root, a folder that
+    /// holds a known folder, or a folder of another user's profile.
+    KnownFolder {
+        /// The rule or the known folder.
+        why: String,
+    },
+    /// Not a plain directory: missing, a file, unreadable, or it or a folder above it is a reparse
+    /// point (a junction, a symbolic link, a mount point, a cloud placeholder).
+    NotAFolder {
+        /// What was found.
+        why: String,
+    },
+    /// The path does not name itself: it does not canonicalise, or its canonical or on-disk long form
+    /// is spelled differently (an 8.3 name, `..`, a doubled separator, a trailing dot or space).
+    NotCanonical {
+        /// What differs.
+        why: String,
+    },
+}
+
+impl FolderRefusal {
+    /// The reason code of the wire (`purge_rpc::methods::PathRefusal`).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::DenyListed { .. } => "deny_listed",
+            Self::OtherApp { .. } => "other_app",
+            Self::KnownFolder { .. } => "known_folder",
+            Self::NotAFolder { .. } => "not_a_folder",
+            Self::NotCanonical { .. } => "not_canonical",
+        }
+    }
+
+    /// The sentence for the user (the Force remove dialog's `ForcePathError`, docs/M4_PLAN.md F2).
+    pub fn message(&self) -> String {
+        match self {
+            Self::DenyListed { .. } => {
+                "This is a Windows folder or a folder Purge protects, so it cannot be force removed."
+                    .into()
+            }
+            Self::OtherApp {
+                name,
+                installed: true,
+                ..
+            } => format!("This folder belongs to {name}, which is installed. Use Uninstall."),
+            Self::OtherApp {
+                name,
+                installed: false,
+                ..
+            } => format!(
+                "Windows Installer still lists a component of {name} in this folder, so it \
+                 cannot be force removed."
+            ),
+            Self::KnownFolder { .. } => {
+                "This is a user's own folder (a profile, Documents, Desktop, Downloads, AppData or a \
+                 OneDrive folder), holds one, lies inside Documents, Desktop, Downloads or a OneDrive \
+                 folder, or lies in another user's profile, so it cannot be force removed."
+                    .into()
+            }
+            Self::NotAFolder { .. } => {
+                "This is not a folder Purge can force remove: it is missing, a file, or a link to \
+                 another place."
+                    .into()
+            }
+            Self::NotCanonical { .. } => {
+                "Type the folder's full name as it is on disk (no short 8.3 names, no \"..\")."
+                    .into()
+            }
+        }
+    }
+}
+
+impl fmt::Display for FolderRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DenyListed { why } => write!(f, "deny_listed ({why})"),
+            Self::OtherApp { name, path, .. } => write!(f, "other_app ({name}: {path})"),
+            Self::KnownFolder { why } => write!(f, "known_folder ({why})"),
+            Self::NotAFolder { why } => write!(f, "not_a_folder ({why})"),
+            Self::NotCanonical { why } => write!(f, "not_canonical ({why})"),
+        }
+    }
+}
+
+impl std::error::Error for FolderRefusal {}
+
+/// A folder [`check_folder`] accepted: canonical, a plain directory with no reparse point on the way,
+/// and nobody else's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedFolder {
+    path: String,
+    leaf: String,
+}
+
+impl CheckedFolder {
+    /// The canonical path, without a trailing separator.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+/// The rule ids of the guard that name a user's own folder rather than a system place.
+fn is_known_folder_rule(rule: &str) -> bool {
+    matches!(
+        rule,
+        "root.user-content" | "fs.known-folder" | "fs.profile-root" | "fs.sync-root"
+    )
+}
+
+/// A guard rule as a refusal: a user's own folder or a system place.
+fn rule_refusal(rule: String) -> FolderRefusal {
+    if is_known_folder_rule(&rule) {
+        FolderRefusal::KnownFolder { why: rule }
+    } else {
+        FolderRefusal::DenyListed { why: rule }
+    }
+}
+
+/// Decides whether `dir` may be force removed as a folder (M4 F2, docs/M4_PLAN.md §3.1 and I1/I2),
+/// before anything in it is read. Every rule refuses; none can be overridden by the caller.
+///
+/// 1. **Spelling** (`not_canonical`): `dir` must canonicalise ([`canon_path`]) to itself, ignoring
+///    case and one trailing separator; no segment may look like an 8.3 name; and its on-disk long form
+///    must be the same path. So `..`, `.`, a doubled separator, a trailing dot or space, a stream, a
+///    device name or a short name never reaches the other rules.
+/// 2. **Protected places** (`deny_listed` or `known_folder`): a volume root; anything the guard's
+///    root rules refuse ([`DenyList::root_rejection`], with Purge's own directories of `settings`
+///    added); and, checked here as well, a folder that is or holds the Windows directory, a
+///    `Program Files` directory, `ProgramData`, the profiles directory or a Purge directory, or lies
+///    inside the Windows directory, a folder Windows puts under `Program Files`
+///    (`WINDOWS_PROGRAM_FILES`: `Windows Defender`, `WindowsApps`, ...) or a Purge directory. A user's
+///    known folder, its profile, a sync root or a folder that holds one of them, anything inside
+///    Desktop, Documents, Downloads (the guard's user-content rule) or a sync root, and anything below
+///    the profiles directory that is not inside the served user's own profile (another user's, or
+///    `Public`), is `known_folder`.
+/// 3. **Other programs** (`other_app`): a folder that is, holds or lies inside the directory of any
+///    entry of a fresh inventory (its `InstallLocation`, or the folder of its uninstaller, icon or a
+///    service image outside Windows), by [`validate_root`] and the inside test here; and the same for
+///    the key paths Windows Installer registers for the components of any product (`msi_components`).
+///    An entry whose key name is the folder's own id's ([`ProgramId::folder`] of the folder's name as
+///    it is on disk), ignoring case as the registry does, is a collision and refuses the folder as
+///    that program's.
+/// 4. **The file system** (`not_a_folder`): the folder and every folder above it (below the drive)
+///    must exist and be no reparse point, read with [`FileSystemSource::metadata`] (which does not
+///    follow one), and the folder must be a directory. A junction or link anywhere on the way,
+///    whatever it leads to, is refused: what is scanned is the place the name names.
+///
+/// The executor's guard checks every target again at plan time and before each item (I1); this is the
+/// front door, not the only one.
+///
+/// # Errors
+///
+/// The first [`FolderRefusal`] that applies.
+pub fn check_folder(
+    sources: Sources<'_>,
+    settings: &Settings,
+    dir: &str,
+) -> Result<CheckedFolder, FolderRefusal> {
+    let (mut guard, _) = guard_env(sources.reg, sources.sys);
+    let mut ignored = Vec::new();
+    guard.purge_dirs = canonical_dirs(&settings.purge_dirs, &guard, &mut ignored);
+
+    // 1. The spelling.
+    let input = match dir.strip_suffix('\\') {
+        Some(rest) if rest.len() > 2 => rest,
+        _ => dir,
+    };
+    let canon = canon_path(input, &guard, None).map_err(|e| FolderRefusal::NotCanonical {
+        why: format!("canon.{}: {e}", e.code()),
+    })?;
+    if prefix::fold(&canon.path) != prefix::fold(input) {
+        return Err(FolderRefusal::NotCanonical {
+            why: format!("it is spelled {}", canon.path),
+        });
+    }
     if canon.needs_long_name {
-        return Err(PipelineError::Precondition(format!(
-            "--path {dir:?}: the 8.3 name could not be resolved"
-        )));
+        return Err(FolderRefusal::NotCanonical {
+            why: "a segment looks like an 8.3 short name".into(),
+        });
     }
     let path = canon.path;
-    match sources.fs.metadata(&path) {
-        Ok(meta) if meta.is_dir() && !meta.is_reparse_point() => {}
-        Ok(_) => {
-            return Err(PipelineError::Precondition(format!(
-                "--path {path}: not a plain directory"
-            )));
+    if prefix::depth(&path) < 2 {
+        return Err(FolderRefusal::DenyListed {
+            why: "a volume root".into(),
+        });
+    }
+
+    // 2. Protected places.
+    if let Some(rule) = DenyList::compile(&guard).root_rejection(&path, true) {
+        return Err(rule_refusal(rule));
+    }
+    let me = sources.sys.user_sid().ok();
+    protected_places(&path, &guard, me.as_deref())?;
+
+    // 3. Other programs. The folder's id is made from its name as it is on disk (`long_path`), so a
+    // name typed in another case gives the same id; rule 4 refuses a long form that differs otherwise.
+    let long = sources.fs.long_path(&path);
+    let typed_leaf = prefix::leaf(&path).unwrap_or_default();
+    let leaf = long
+        .as_deref()
+        .ok()
+        .and_then(|l| prefix::leaf(l.trim_end_matches('\\')))
+        .filter(|l| prefix::eq_ci(l, typed_leaf))
+        .unwrap_or(typed_leaf)
+        .to_owned();
+    other_programs(sources, &guard, &path, &leaf)?;
+
+    // 4. The file system.
+    match long {
+        Ok(long) => {
+            let long = long.trim_end_matches('\\');
+            if prefix::fold(long) != prefix::fold(&path) {
+                return Err(FolderRefusal::NotCanonical {
+                    why: format!("on disk it is {long}"),
+                });
+            }
+        }
+        Err(SourceError::NotFound) => {
+            return Err(FolderRefusal::NotAFolder {
+                why: "it does not exist".into(),
+            });
         }
         Err(e) => {
-            return Err(PipelineError::Precondition(format!(
-                "--path {path}: cannot be read ({e})"
-            )));
+            return Err(FolderRefusal::NotAFolder {
+                why: format!("its long name cannot be read ({e})"),
+            });
         }
     }
-    let leaf = prefix::leaf(&path).unwrap_or("app").to_owned();
+    let mut chain: Vec<&str> = prefix::ancestors(&path)
+        .filter(|a| prefix::depth(a) >= 2)
+        .collect();
+    chain.reverse();
+    chain.push(&path);
+    for at in chain {
+        let meta = match sources.fs.metadata(at) {
+            Ok(meta) => meta,
+            Err(SourceError::NotFound) => {
+                return Err(FolderRefusal::NotAFolder {
+                    why: format!("{at} does not exist"),
+                });
+            }
+            Err(e) => {
+                return Err(FolderRefusal::NotAFolder {
+                    why: format!("{at} cannot be read ({e})"),
+                });
+            }
+        };
+        if meta.is_reparse_point() {
+            return Err(FolderRefusal::NotAFolder {
+                why: format!("{at} is a junction, link or other reparse point"),
+            });
+        }
+        if !meta.is_dir() {
+            return Err(FolderRefusal::NotAFolder {
+                why: format!("{at} is a file"),
+            });
+        }
+    }
+    Ok(CheckedFolder { path, leaf })
+}
 
+/// The folders Windows installs directly under each `Program Files` directory (Windows 11). A folder
+/// that is or lies inside one is refused as Windows' own (`deny_listed`).
+const WINDOWS_PROGRAM_FILES: [&str; 16] = [
+    "Internet Explorer",
+    "Microsoft Update Health Tools",
+    "ModifiableWindowsApps",
+    "Uninstall Information",
+    "Windows Defender",
+    "Windows Defender Advanced Threat Protection",
+    "Windows Mail",
+    "Windows Media Player",
+    "Windows Multimedia Platform",
+    "Windows NT",
+    "Windows Photo Viewer",
+    "Windows Portable Devices",
+    "Windows Security",
+    "Windows Sidebar",
+    "WindowsApps",
+    "WindowsPowerShell",
+];
+
+/// Rule 2 of [`check_folder`] beyond the guard's own root rules: the system and user places by
+/// containment, both ways, so that a folder holding `Program Files` or a sync root is refused without
+/// relying on how the deny list annotates its rules. `me`: the SID of the user the broker serves.
+fn protected_places(path: &str, guard: &GuardEnv, me: Option<&str>) -> Result<(), FolderRefusal> {
+    let canonical = |place: &str| {
+        let place = place.trim().trim_end_matches('\\');
+        (!place.is_empty())
+            .then(|| canon_path(place, guard, None).ok())
+            .flatten()
+            .map(|c| c.path)
+    };
+    // `path` is, or holds, `place`.
+    let holds = |place: &str| canonical(place).is_some_and(|p| prefix::is_same_or_inside(&p, path));
+    // `path` is, or lies inside, `place`.
+    let inside =
+        |place: &str| canonical(place).is_some_and(|p| prefix::is_same_or_inside(path, &p));
+    let system = [
+        Some(guard.windir.as_str()),
+        Some(guard.program_files.as_str()),
+        guard.program_files_x86.as_deref(),
+        Some(guard.program_data.as_str()),
+        Some(guard.profiles_dir.as_str()),
+    ];
+    for place in system.into_iter().flatten() {
+        if holds(place) {
+            return Err(FolderRefusal::DenyListed {
+                why: format!("is or holds {place}"),
+            });
+        }
+    }
+    if inside(&guard.windir) {
+        return Err(FolderRefusal::DenyListed {
+            why: format!("inside {}", guard.windir),
+        });
+    }
+    // The folders Windows itself puts under `Program Files`: no Uninstall entry names them, and Windows
+    // Installer does not register their files.
+    for pf in [
+        Some(guard.program_files.as_str()),
+        guard.program_files_x86.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for name in WINDOWS_PROGRAM_FILES {
+            let place = format!(r"{}\{name}", pf.trim_end_matches('\\'));
+            if inside(&place) {
+                return Err(FolderRefusal::DenyListed {
+                    why: format!("a part of Windows ({place})"),
+                });
+            }
+        }
+    }
+    // A folder of another user's profile (or of a shared one, `Public`) is never the interactive
+    // user's to force remove: only their own profile is open below the profiles directory.
+    let own_profile = me.and_then(|sid| {
+        guard
+            .profiles
+            .iter()
+            .find(|p| prefix::eq_ci(p.sid.trim(), sid.trim()))
+    });
+    if !own_profile.is_some_and(|p| inside(&p.root)) {
+        if let Some(other) = guard.profiles.iter().find(|p| inside(&p.root)) {
+            return Err(FolderRefusal::KnownFolder {
+                why: format!("inside another user's profile ({})", other.root),
+            });
+        }
+        if inside(&guard.profiles_dir) {
+            return Err(FolderRefusal::KnownFolder {
+                why: format!(
+                    "inside {} but not inside the user's own profile",
+                    guard.profiles_dir
+                ),
+            });
+        }
+    }
+    for dir in &guard.purge_dirs {
+        if holds(dir) || inside(dir) {
+            return Err(FolderRefusal::DenyListed {
+                why: format!("a Purge directory ({dir})"),
+            });
+        }
+    }
+    for root in &guard.sync_roots {
+        if holds(root) || inside(root) {
+            return Err(FolderRefusal::KnownFolder {
+                why: format!("a cloud sync root ({root})"),
+            });
+        }
+    }
+    for profile in &guard.profiles {
+        let known = [&profile.root, &profile.appdata, &profile.local_appdata]
+            .into_iter()
+            .chain(&profile.known_folders)
+            .chain(&profile.user_content_folders);
+        for place in known {
+            if holds(place) {
+                return Err(FolderRefusal::KnownFolder {
+                    why: format!("is or holds the known folder {place}"),
+                });
+            }
+        }
+        for place in &profile.user_content_folders {
+            if inside(place) {
+                return Err(FolderRefusal::KnownFolder {
+                    why: format!("inside {place}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rule 3 of [`check_folder`]: the folder against every entry of a fresh inventory.
+fn other_programs(
+    sources: Sources<'_>,
+    guard: &GuardEnv,
+    path: &str,
+    leaf: &str,
+) -> Result<(), FolderRefusal> {
+    let own = ProgramId::folder(leaf).map_err(|e| FolderRefusal::NotCanonical {
+        why: format!("the folder's name makes no id ({e})"),
+    })?;
+    let inv = inventory(sources);
+    // Registry key names ignore case: `Uninstall\purge-path:Collide` is the key of `C:\Tools\collide`.
+    if let Some(entry) = inv
+        .doc
+        .entries
+        .iter()
+        .find(|e| prefix::eq_ci(e.program_id.key_name(), own.key_name()))
+    {
+        return Err(FolderRefusal::OtherApp {
+            name: entry.display_name.clone(),
+            path: entry.key_path.clone(),
+            installed: true,
+        });
+    }
+    let env = sources.sys.env().unwrap_or_default();
+    let env_map: EnvMap = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut roots = RootEnv::new(guard);
+    // No entry has the folder's id (refused above) and the folder's own entry has no command, so every
+    // entry of the inventory is another app here.
+    let own_entry = synthetic_entry(path, leaf, &DirFacts::default())
+        .map_err(|e| FolderRefusal::NotCanonical { why: e.to_string() })?;
+    roots.add_other_entries(&own_entry, &inv.doc.entries, &env_map);
+    roots.add_services(sources.reg, &env_map);
+    let refused = |name: &str, at: &str| FolderRefusal::OtherApp {
+        name: name.to_owned(),
+        path: at.to_owned(),
+        installed: true,
+    };
+    match validate_root(path, RootSource::ArpInstallLocation, &roots) {
+        Ok(_) => {}
+        Err(RootRejection::HoldsOtherApp { app, path: at })
+        | Err(RootRejection::ParentOfOtherAnchor { app, path: at, .. }) => {
+            return Err(refused(&app, &at));
+        }
+        Err(RootRejection::NotCanonical(code)) => {
+            return Err(FolderRefusal::NotCanonical {
+                why: format!("canon.{code}"),
+            });
+        }
+        Err(RootRejection::ShortName) => {
+            return Err(FolderRefusal::NotCanonical {
+                why: "an 8.3 short name".into(),
+            });
+        }
+        Err(RootRejection::Denied(rule)) => return Err(rule_refusal(rule)),
+        Err(other) => {
+            return Err(FolderRefusal::DenyListed {
+                why: other.to_string(),
+            });
+        }
+    }
+    if let Some(other) = roots
+        .other_dirs()
+        .iter()
+        .find(|o| prefix::is_same_or_inside(path, &o.path))
+    {
+        return Err(refused(&other.app, &other.path));
+    }
+    // The folder of another app's uninstaller, icon or service image is that app's, whatever its
+    // `InstallLocation` says (outside Windows: a host in System32 says nothing about who owns it).
+    if let Some(other) = roots.other_files().iter().find(|o| {
+        !prefix::is_same_or_inside(&o.path, &guard.windir)
+            && prefix::parent(&o.path)
+                .filter(|dir| prefix::depth(dir) >= 2)
+                .is_some_and(|dir| prefix::is_same_or_inside(path, dir))
+    }) {
+        return Err(refused(&other.app, &other.path));
+    }
+    msi_components(sources, &inv, &roots, path)
+}
+
+/// The Windows Installer part of rule 3 of [`check_folder`]: an MSI product need not name its folder
+/// in its Uninstall entry (no `InstallLocation`, an `MsiExec.exe /X{...}` uninstaller, an icon under
+/// `C:\Windows\Installer`), but Windows Installer registers the key path of every component it
+/// installed. The folder is another product's when it is or holds a component's key path (a file or a
+/// directory), or lies inside a directory that directly holds one (or is one), unless that directory is
+/// inside Windows or could never be an app's root (`Program Files`, `ProgramData`, a profile's
+/// `AppData`: the guard's root rules). Every client counts, a stale or permanent one too, as in the
+/// scan's own MSI blockers. The components are read with the ownership index's own reader
+/// ([`OwnershipIndex::build_components`]); the scan builds the full index again.
+fn msi_components(
+    sources: Sources<'_>,
+    inv: &Inventory,
+    roots: &RootEnv,
+    path: &str,
+) -> Result<(), FolderRefusal> {
+    let ix = OwnershipIndex::build_components(
+        &OwnershipInput {
+            reg: sources.reg,
+            fs: sources.fs,
+            sys: sources.sys,
+            products: &inv.doc.entries,
+            msi_only: &inv.doc.msi_only,
+            cache: None,
+            threads: 0,
+        },
+        OwnershipLimits::default(),
+    );
+    let refused = |owner: &ComponentOwner<'_>, at: &str| {
+        let installed = owner
+            .clients
+            .iter()
+            .find_map(|client| ix.installed(client))
+            .map(|product| {
+                if product.name.trim().is_empty() {
+                    product.product_code.clone()
+                } else {
+                    product.name.clone()
+                }
+            });
+        // No installed client: the product Windows Installer still lists it for, or (a permanent
+        // client only) the component itself.
+        let stale = || {
+            owner
+                .clients
+                .iter()
+                .filter(|client| client.as_str() != PERMANENT_CLIENT)
+                .find_map(|client| unpack_guid(client))
+                .map(|code| format!("product {code}"))
+                .unwrap_or_else(|| {
+                    format!(
+                        "a product it keeps for good (component {})",
+                        owner.component_id
+                    )
+                })
+        };
+        FolderRefusal::OtherApp {
+            installed: installed.is_some(),
+            name: installed.unwrap_or_else(stale),
+            path: at.to_owned(),
+        }
+    };
+    if let Some(owner) = ix.dir_components(path).first() {
+        return Err(refused(owner, path));
+    }
+    let guard = roots.guard();
+    for dir in prefix::ancestors(path).filter(|a| {
+        prefix::depth(a) >= 2
+            && !prefix::is_same_or_inside(a, &guard.windir)
+            && roots.deny().root_rejection(a, true).is_none()
+    }) {
+        if let Some(owner) = ix.dir_owners(dir).first() {
+            return Err(refused(owner, dir));
+        }
+    }
+    Ok(())
+}
+
+/// A folder scan: the fingerprint the broker's plan is bound to, and the scan.
+#[derive(Debug, Clone)]
+pub struct FolderScan {
+    /// The harvest of the folder's synthetic entry. Never written to the fingerprint store.
+    pub fingerprint: Fingerprint,
+    /// The forced scan.
+    pub scanned: Scanned,
+}
+
+/// Harvests the folder [`check_folder`] accepted and scans it in `forced` mode (M4 F2): the folder
+/// becomes the `InstallLocation` of a synthetic inventory entry ([`ProgramId::folder`]) whose name and
+/// publisher come from the version resources and signers of the executables directly inside it
+/// (ENGINE_PLAN.md §4.1 "Portable / forced"); that entry is harvested like any other, with no
+/// baseline view, and scanned with [`ScanMode::Forced`], so nothing is Safe or preselected. `app_id`
+/// defaults to the folder's name, lowercased.
+///
+/// # Errors
+///
+/// [`PipelineError::Precondition`] when the harvest cannot make the folder a root.
+pub fn scan_folder(
+    sources: Sources<'_>,
+    folder: &CheckedFolder,
+    app_id: Option<&str>,
+    kb: &Kb,
+    settings: &Settings,
+    progress: Progress<'_>,
+) -> Result<FolderScan, PipelineError> {
+    let mut warnings = Vec::new();
+    let path = folder.path();
     progress("scan --path: reading the executables' version resources and signers");
-    let facts = DirFacts::read(sources, &path);
-    let entry = synthetic_entry(&path, &leaf, &facts)?;
+    let facts = DirFacts::read(sources, path);
+    let entry = synthetic_entry(path, &folder.leaf, &facts)?;
     let inv = inventory(sources);
     warnings.extend(inv.warnings.iter().map(|w| format!("inventory: {w}")));
     let (cache, cache_kind) = table_cache(sources, settings);
@@ -1924,25 +2643,83 @@ pub fn scan_path(
     }
     let mut fp = report.fingerprint;
     fp.warnings.push(
-        "scan --path: minimal M1a implementation; identity from version resources and signers, forced mode"
+        "scan --path: a folder scan; identity from version resources and signers, forced mode"
             .into(),
     );
     warnings.push(
-        "scan --path: minimal M1a implementation (forced mode, nothing is Safe or preselected)"
-            .into(),
+        "scan --path: a folder scan runs in forced mode: nothing is Safe or preselected".into(),
     );
-    let app_id = app_id.map_or_else(|| leaf.to_lowercase(), str::to_owned);
-    run_scan(
+    let app_id = app_id.map_or_else(|| folder.leaf.to_lowercase(), str::to_owned);
+    let scanned = run_scan(
         sources,
         &fp,
         ScanMode::Forced,
+        true,
         None,
         &app_id,
         settings,
         None,
         warnings,
         progress,
-    )
+    )?;
+    Ok(FolderScan {
+        fingerprint: fp,
+        scanned,
+    })
+}
+
+/// The id of [`OwnUninstallKey`]'s candidates (`Candidate::scanner`).
+pub const OWN_UNINSTALL_KEY: &str = "X-OWNARP";
+
+/// The program's own Uninstall key as a candidate of a `forced` scan (docs/M4_PLAN.md F1: "Remove
+/// entry" is not a feature of its own). Only when the key exists, never for a folder scan (its id has
+/// no key), `DeleteKey` with `UninstallerArtifact` and the common blockers. The forced-mode rule of the
+/// policy keeps it from Safe and from the preselection, so it is always an unticked row the user may
+/// tick; its removal is backed up and undoable like any other key. While Windows Installer still lists
+/// one of the program's products it is `MsiProductStillRegistered` (Protected): that registration is
+/// Windows Installer's to remove.
+///
+/// It reads one named key (no walk) and is run through [`ScanCtx::run`] like a catalog scanner, so the
+/// framework's sealing applies to it too.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OwnUninstallKey;
+
+impl purge_scan::framework::Scanner for OwnUninstallKey {
+    fn id(&self) -> &'static str {
+        OWN_UNINSTALL_KEY
+    }
+
+    fn captured_roots(&self) -> &[purge_scan::framework::RootSpec] {
+        &[]
+    }
+
+    fn scan(&self, ctx: &ScanCtx<'_>, _app: &AppIdentityView) -> Vec<Candidate> {
+        let program = &ctx.fp.app.program_id;
+        if ctx.mode != ScanMode::Forced || program.is_folder() {
+            return Vec::new();
+        }
+        let key = program.key_path();
+        if ctx.reg.key_info(&key).is_err() {
+            return Vec::new();
+        }
+        let mut builder = ctx.candidate(
+            OWN_UNINSTALL_KEY,
+            Target::RegKey { path: key },
+            purge_model::Action::DeleteKey,
+            purge_model::Category::Registration,
+        );
+        builder.uninstaller_artifact("Uninstall key");
+        builder.common_blockers();
+        if ctx
+            .fp
+            .msi
+            .iter()
+            .any(|msi| ctx.product_known(&msi.product_code) != Some(false))
+        {
+            builder.blocker(purge_model::Blocker::MsiProductStillRegistered);
+        }
+        vec![builder.build()]
+    }
 }
 
 /// What the executables directly inside a directory say about their product.
@@ -2022,7 +2799,7 @@ fn synthetic_entry(
     leaf: &str,
     facts: &DirFacts,
 ) -> Result<InventoryEntry, PipelineError> {
-    let program_id = ProgramId::machine(View::K64, format!("{PATH_KEY_PREFIX}{leaf}"))
+    let program_id = ProgramId::folder(leaf)
         .map_err(|e| PipelineError::Precondition(format!("--path {path}: {e}")))?;
     let display_name = facts
         .product
@@ -2080,12 +2857,15 @@ fn in_catalog_order() -> bool {
     }
 }
 
-/// The part of [`scan`] and [`scan_path`] after the mode is settled.
+/// The part of [`scan`] and [`scan_path`] after the mode is settled. `force_chosen`: the user chose
+/// this forced scan instead of an uninstall ([`ScanExt::with_force_chosen`]); only with
+/// [`ScanMode::Forced`].
 #[allow(clippy::too_many_arguments)]
 fn run_scan(
     sources: Sources<'_>,
     fp: &Fingerprint,
     mode: ScanMode,
+    force_chosen: bool,
     verify_gone: Option<VerifyGone>,
     app_id: &str,
     settings: &Settings,
@@ -2101,6 +2881,7 @@ fn run_scan(
             sources,
             fp,
             mode,
+            force_chosen,
             verify_gone,
             app_id,
             settings,
@@ -2118,6 +2899,7 @@ fn run_scan_threads<'scope, 'env>(
     sources: Sources<'env>,
     fp: &'env Fingerprint,
     mode: ScanMode,
+    force_chosen: bool,
     verify_gone: Option<VerifyGone>,
     app_id: &str,
     settings: &Settings,
@@ -2158,7 +2940,12 @@ fn run_scan_threads<'scope, 'env>(
     // Other apps, from a fresh inventory.
     let inv = inventory(sources);
     warnings.extend(inv.warnings.iter().map(|w| format!("inventory: {w}")));
-    let mut exclude: Vec<&ProgramId> = vec![&fp.app.program_id];
+    // A folder scan's id names no entry of the inventory (`check_folder` refuses a folder whose id a
+    // real Uninstall key has), so no entry is left out for it: every one stays another app.
+    let mut exclude: Vec<&ProgramId> = Vec::new();
+    if !fp.app.program_id.is_folder() {
+        exclude.push(&fp.app.program_id);
+    }
     exclude.extend(fp.co_removed.iter().map(|c| &c.app.program_id));
     let base_deny = DenyList::compile(&guard);
     let others = other_apps(&inv.doc.entries, &exclude, &env_map, &guard, &base_deny);
@@ -2203,6 +2990,11 @@ fn run_scan_threads<'scope, 'env>(
         OwnershipLimits::default(),
         walk_ahead,
     );
+    let ext = if force_chosen && mode == ScanMode::Forced {
+        ext.with_force_chosen()
+    } else {
+        ext
+    };
     cache.report(cache_kind, settings);
     let ctx = ScanCtx {
         reg: sources.reg,
@@ -2265,6 +3057,21 @@ fn run_scan_threads<'scope, 'env>(
     for (scanner, found) in scanners.iter().zip(found_by) {
         let found = found.unwrap_or_default();
         per_scanner.push((scanner.id(), found.len()));
+        candidates.extend(found);
+    }
+    // M4 F1 "Remove entry": in a forced scan, after the catalog, the program's own Uninstall key. Not a
+    // catalog scanner (the M4 catalog order is fixed, docs/M4_PLAN.md §3.3) and only in this mode, so
+    // the post and external documents stay as they were.
+    if mode == ScanMode::Forced {
+        let own = OwnUninstallKey;
+        ext.at_scanner(u32::try_from(scanners.len()).unwrap_or(u32::MAX));
+        let found = ctx.run(&own, &app);
+        step.done(&format!(
+            "scan: {} {} candidate(s)",
+            OWN_UNINSTALL_KEY,
+            found.len()
+        ));
+        // `per_scanner` stays the catalog's, one entry per catalog scanner.
         candidates.extend(found);
     }
     warnings.extend(
@@ -4526,6 +5333,51 @@ mod tests {
         assert!(!uninstaller_name("firefox.exe"));
     }
 
+    /// M4 F1: no command is `NoCommand`; a program file the source says is absent is `FileMissing`
+    /// only when every command names one; a present, unreadable or relative one stays `Present`.
+    #[test]
+    fn an_uninstaller_is_missing_only_when_the_source_says_it_is_absent() {
+        let mut fx = Fixture::builder().build();
+        fx.add_file(r"C:\App\unins000.exe", 1);
+        let command = |exe: &str| QuietCommand {
+            exe: exe.to_owned(),
+            args: String::new(),
+            generated: false,
+            kind: InstallerKind::Unknown,
+        };
+        let commands = |interactive: Option<&str>, quiet: Option<&str>| UninstallCommands {
+            command: interactive.map(command),
+            quiet: quiet.map(command),
+        };
+        let presence = |c: UninstallCommands| uninstaller_presence(&c, &fx);
+        assert_eq!(
+            presence(commands(None, None)),
+            UninstallerPresence::NoCommand
+        );
+        assert_eq!(
+            presence(commands(Some(r"C:\App\gone.exe"), None)),
+            UninstallerPresence::FileMissing
+        );
+        assert_eq!(
+            presence(commands(
+                Some(r"C:\App\gone.exe"),
+                Some(r"C:\App\gone2.exe")
+            )),
+            UninstallerPresence::FileMissing
+        );
+        assert_eq!(
+            presence(commands(
+                Some(r"C:\App\gone.exe"),
+                Some(r"C:\App\unins000.exe")
+            )),
+            UninstallerPresence::Present
+        );
+        assert_eq!(
+            presence(commands(Some("unins000.exe"), None)),
+            UninstallerPresence::Present
+        );
+    }
+
     #[test]
     fn purge_dirs_that_do_not_canonicalise_are_dropped() {
         let guard = GuardEnv::sample();
@@ -4613,6 +5465,467 @@ mod tests {
         assert!(
             warnings[0].contains("Professional-1.2.tsv.gz"),
             "{warnings:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------------
+    // M4-FORCE-ENGINE fix round (Fable review of e70aad1)
+    // -----------------------------------------------------------------------------------------------
+
+    use purge_model::Blocker;
+
+    const VENDOR_B: &str = r"C:\Program Files\VendorB";
+    const VENDOR_C: &str = r"C:\Program Files\VendorC";
+    const THREE: &str = "{11111111-2222-3333-4444-555555555555}";
+    const THREE_COMPONENT: &str = "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}";
+    const FOUR: &str = "{66666666-7777-8888-9999-000000000000}";
+    const FOUR_COMPONENT: &str = "{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}";
+    const ARP: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+
+    /// An installed per-machine MSI product `code` named `name` whose Uninstall entry names no folder
+    /// (no `InstallLocation`, `MsiExec.exe /X`, an icon under `C:\Windows\Installer`), with one
+    /// component keyed on `key_file`.
+    fn msi_product(
+        builder: purge_source::fixture::FixtureBuilder,
+        code: &str,
+        name: &str,
+        component: &str,
+        key_file: &str,
+    ) -> purge_source::fixture::FixtureBuilder {
+        let key = format!(r"{ARP}\{code}");
+        let components = format!(
+            r"{}\S-1-5-18\Components\{}",
+            purge_index::ownership::USERDATA,
+            purge_index::ownership::pack_guid(component).unwrap()
+        );
+        builder
+            .sz(&key, "DisplayName", name)
+            .sz(&key, "UninstallString", &format!("MsiExec.exe /X{code}"))
+            .sz(
+                &key,
+                "DisplayIcon",
+                &format!(r"C:\Windows\Installer\{code}\icon.ico"),
+            )
+            .dword(&key, "WindowsInstaller", 1)
+            .sz(
+                &components,
+                &purge_index::ownership::pack_guid(code).unwrap(),
+                key_file,
+            )
+            .file(key_file, 10)
+    }
+
+    /// A machine with an orphan entry (no uninstall command) whose folder `VendorB` also holds the
+    /// files of the MSI product Three, and an MSI product Four in `VendorC\Four` that no Uninstall
+    /// entry names a folder of.
+    fn vendor_machine() -> Fixture {
+        let orphan = format!(r"{ARP}\VendorB Suite");
+        let builder = Fixture::builder()
+            .os("Professional", 26340, 9882)
+            .user_sid(SID)
+            .env("SYSTEMDRIVE", "C:")
+            .env("WINDIR", r"C:\Windows")
+            .env("PROGRAMFILES", r"C:\Program Files")
+            .env("PROGRAMDATA", r"C:\ProgramData")
+            .sz(
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+                "ProfilesDirectory",
+                r"C:\Users",
+            )
+            .volume(r"C:\", Some(0x1234_5678), true, "NTFS")
+            .dir(VENDOR_B)
+            .file(&format!(r"{VENDOR_B}\suite.exe"), 10)
+            .file(&format!(r"{VENDOR_B}\Three\three.dll"), 10)
+            .sz(&orphan, "DisplayName", "VendorB Suite")
+            .sz(&orphan, "InstallLocation", VENDOR_B)
+            .dir(&format!(r"{VENDOR_C}\Four\bin"))
+            .dir(r"C:\Program Files\VendorD")
+            .key(&format!(r"HKU\{SID}\Software"));
+        let builder = msi_product(
+            builder,
+            THREE,
+            "Three",
+            THREE_COMPONENT,
+            &format!(r"{VENDOR_B}\Three\three.exe"),
+        );
+        let builder = msi_product(
+            builder,
+            FOUR,
+            "Four",
+            FOUR_COMPONENT,
+            &format!(r"{VENDOR_C}\Four\four.exe"),
+        );
+        let mut fx = builder.build();
+        for (code, name) in [(THREE, "Three"), (FOUR, "Four")] {
+            fx.add_msi_product(purge_source::types::MsiProduct {
+                code: code.to_owned(),
+                context: MsiContext::Machine,
+                user_sid: None,
+                name: Some(name.to_owned()),
+                version: None,
+                publisher: None,
+                install_location: None,
+                local_package: None,
+                install_date: None,
+            });
+        }
+        fx
+    }
+
+    fn sources(fx: &Fixture) -> Sources<'_> {
+        Sources {
+            reg: fx,
+            fs: fx,
+            sys: fx,
+        }
+    }
+
+    fn root_row<'a>(scanned: &'a Scanned, root: &str) -> &'a Candidate {
+        scanned
+            .candidates
+            .iter()
+            .find(|c| {
+                c.scanner == "FS-INSTALLDIR"
+                    && matches!(&c.target, Target::Path { path } if prefix::is_same(path, root))
+            })
+            .unwrap_or_else(|| panic!("no FS-INSTALLDIR row for {root}: {:#?}", scanned.candidates))
+    }
+
+    /// Finding 1 (scan): an orphan whose folder holds another product's Windows Installer component
+    /// is scanned without verify-gone, and the root is still kept: the component's owner blocks it.
+    #[test]
+    fn an_orphan_root_holding_an_msi_products_component_stays_blocked() {
+        let fx = vendor_machine();
+        let settings = Settings::default();
+        let fp = harvest(
+            sources(&fx),
+            "VendorB Suite",
+            Kb::shipped(),
+            &settings,
+            &mut |_| {},
+        )
+        .unwrap()
+        .report
+        .fingerprint;
+        let scanned =
+            scan_without_uninstaller(sources(&fx), &fp, None, &settings, &mut |_| {}).unwrap();
+        let row = root_row(&scanned, VENDOR_B);
+        assert!(!row.blockers.contains(&Blocker::NotGone), "{row:#?}");
+        assert!(
+            row.blockers
+                .iter()
+                .any(|b| matches!(b, Blocker::OwnedByInstalledMsi { .. })),
+            "{row:#?}"
+        );
+    }
+
+    /// Fable review of 46b08ce: registry key names ignore case, so an Uninstall key whose name is
+    /// a folder's id in another case (`purge-path:COLLIDE`, folder `Collide` on disk) is that
+    /// folder's other app. The folder is typed as it is on disk, so only the case-insensitive
+    /// compare of the key names can refuse it.
+    #[test]
+    fn check_folder_refuses_a_folder_whose_id_an_uninstall_key_has_in_another_case() {
+        let mut fx = vendor_machine();
+        fx.set_value(
+            &format!(r"{ARP}\purge-path:COLLIDE"),
+            "DisplayName",
+            RegData::from_sz("Collider"),
+        );
+        fx.add_dir(r"C:\Tools\Collide");
+        let settings = Settings::default();
+        match check_folder(sources(&fx), &settings, r"C:\Tools\Collide") {
+            Err(refusal @ FolderRefusal::OtherApp { .. }) => {
+                assert_eq!(refusal.code(), "other_app");
+                let FolderRefusal::OtherApp { name, .. } = refusal else {
+                    unreachable!()
+                };
+                assert_eq!(name, "Collider");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Finding 1 (front door): the folder of an MSI product that names no folder in its Uninstall
+    /// entry is that product's: the folder holding the component's key path, a folder inside it and
+    /// one that holds it. A folder no product owns is still accepted.
+    #[test]
+    fn check_folder_refuses_a_folder_windows_installer_registers_components_in() {
+        let fx = vendor_machine();
+        let settings = Settings::default();
+        for dir in [
+            format!(r"{VENDOR_C}\Four"),
+            format!(r"{VENDOR_C}\Four\bin"),
+            VENDOR_C.to_owned(),
+        ] {
+            match check_folder(sources(&fx), &settings, &dir) {
+                Err(FolderRefusal::OtherApp { name, .. }) => assert_eq!(name, "Four", "{dir}"),
+                other => panic!("{dir}: {other:?}"),
+            }
+        }
+        assert!(check_folder(sources(&fx), &settings, r"C:\Program Files\VendorD").is_ok());
+    }
+
+    /// Fable review of 46b08ce (note): a folder holding the key path of a component whose only
+    /// client is not installed (a stale one) is still refused, but the sentence does not call the
+    /// product installed nor send the user to Uninstall.
+    #[test]
+    fn check_folder_refuses_a_stale_components_folder_without_calling_it_installed() {
+        const GONE: &str = "{EEEEEEEE-1111-2222-3333-444444444444}";
+        let mut fx = vendor_machine();
+        fx.set_value(
+            &format!(
+                r"{}\S-1-5-18\Components\{}",
+                purge_index::ownership::USERDATA,
+                purge_index::ownership::pack_guid("{EEEEEEEE-5555-6666-7777-888888888888}")
+                    .unwrap()
+            ),
+            &purge_index::ownership::pack_guid(GONE).unwrap(),
+            RegData::from_sz(r"C:\Program Files\VendorE\five.exe"),
+        );
+        fx.add_file(r"C:\Program Files\VendorE\five.exe", 10);
+        let refusal = check_folder(
+            sources(&fx),
+            &Settings::default(),
+            r"C:\Program Files\VendorE",
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code(), "other_app", "{refusal}");
+        assert!(
+            matches!(
+                &refusal,
+                FolderRefusal::OtherApp {
+                    installed: false,
+                    ..
+                }
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.message(),
+            format!(
+                "Windows Installer still lists a component of product {GONE} in this folder, so \
+                 it cannot be force removed."
+            )
+        );
+        // An installed product's folder keeps the sentence that sends the user to Uninstall.
+        let four = check_folder(
+            sources(&fx),
+            &Settings::default(),
+            &format!(r"{VENDOR_C}\Four"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            four.message(),
+            "This folder belongs to Four, which is installed. Use Uninstall."
+        );
+    }
+
+    /// Finding 2: the forced scan of a program with a runnable uninstaller is not a chosen forced
+    /// removal: its install root still waits for verify-gone. Only `scan_without_uninstaller` lifts it.
+    #[test]
+    fn a_forced_scan_of_a_runnable_program_keeps_not_gone_on_its_root() {
+        let fixture = probe_machine().build();
+        let settings = Settings::default();
+        let fp = harvest(
+            sources(&fixture),
+            "Probe",
+            Kb::shipped(),
+            &settings,
+            &mut |_| {},
+        )
+        .unwrap()
+        .report
+        .fingerprint;
+        let root = r"C:\Program Files\Probe";
+        for mode in [ScanMode::Forced, ScanMode::External] {
+            let scanned = scan(sources(&fixture), &fp, mode, None, &settings, &mut |_| {}).unwrap();
+            let row = root_row(&scanned, root);
+            assert!(
+                row.blockers.contains(&Blocker::NotGone),
+                "{mode:?}: {row:#?}"
+            );
+        }
+        let chosen =
+            scan_without_uninstaller(sources(&fixture), &fp, None, &settings, &mut |_| {}).unwrap();
+        let row = root_row(&chosen, root);
+        assert!(!row.blockers.contains(&Blocker::NotGone), "{row:#?}");
+    }
+
+    /// Finding 2: X-OWNARP is `MsiProductStillRegistered` while Windows Installer lists one of the
+    /// program's products, and not once it lists none.
+    #[test]
+    fn the_own_uninstall_key_is_kept_while_its_msi_product_is_registered() {
+        let settings = Settings::default();
+        for (state, kept) in [
+            (MsiProductState::Default, true),
+            (MsiProductState::Unknown, false),
+        ] {
+            let mut fixture = probe_machine().build();
+            fixture.set_msi_state(THREE, MsiContext::Machine, state);
+            let mut fp = harvest(
+                sources(&fixture),
+                "Probe",
+                Kb::shipped(),
+                &settings,
+                &mut |_| {},
+            )
+            .unwrap()
+            .report
+            .fingerprint;
+            fp.msi.push(purge_model::MsiFacts {
+                product_code: THREE.to_owned(),
+                packed_code: purge_index::ownership::pack_guid(THREE).unwrap(),
+                upgrade_code: None,
+                context: MsiContext::Machine,
+                user_sid: None,
+                local_package: None,
+                package_readable: false,
+                components: Vec::new(),
+                registry_rows: Vec::new(),
+                services: Vec::new(),
+                source_dirs: Vec::new(),
+                custom_actions: 0,
+                unresolved_rows: 0,
+            });
+            let scanned = scan(
+                sources(&fixture),
+                &fp,
+                ScanMode::Forced,
+                None,
+                &settings,
+                &mut |_| {},
+            )
+            .unwrap();
+            let row = scanned
+                .candidates
+                .iter()
+                .find(|c| c.scanner == OWN_UNINSTALL_KEY)
+                .expect("the forced scan offers the Uninstall key");
+            assert_eq!(
+                row.blockers.contains(&Blocker::MsiProductStillRegistered),
+                kept,
+                "{state:?}: {row:#?}"
+            );
+        }
+    }
+
+    /// Finding 4: a command whose program has no extension, or an unquoted path with blanks, is
+    /// judged by what `CreateProcessW` starts (`.exe` appended, the line tried at every blank).
+    #[test]
+    fn an_uninstaller_without_an_extension_is_present_when_its_exe_is() {
+        let mut fx = Fixture::builder().build();
+        fx.add_file(r"C:\App\uninstall.exe", 1);
+        fx.add_file(r"C:\Program Files\App\uninstall.exe", 1);
+        let split = |line: &str| {
+            let split = purge_win::cmdline::split(line).unwrap();
+            UninstallCommands {
+                command: Some(QuietCommand {
+                    exe: split.exe,
+                    args: split.args,
+                    generated: false,
+                    kind: InstallerKind::Unknown,
+                }),
+                quiet: None,
+            }
+        };
+        for line in [
+            r#""C:\App\uninstall""#,
+            r"C:\App\uninstall /S",
+            r"C:\Program Files\App\uninstall /S",
+            r#""C:\Program Files\App\uninstall" /S"#,
+        ] {
+            assert_eq!(
+                uninstaller_presence(&split(line), &fx),
+                UninstallerPresence::Present,
+                "{line}"
+            );
+        }
+        for line in [r#""C:\App\gone""#, r"C:\Program Files\App\gone /S"] {
+            assert_eq!(
+                uninstaller_presence(&split(line), &fx),
+                UninstallerPresence::FileMissing,
+                "{line}"
+            );
+        }
+        assert_eq!(
+            program_candidates(r"C:\Program Files\App\uninstall /S"),
+            [
+                r"C:\Program.exe",
+                r"C:\Program",
+                r"C:\Program Files\App\uninstall.exe",
+                r"C:\Program Files\App\uninstall",
+                r"C:\Program Files\App\uninstall /S.exe",
+                r"C:\Program Files\App\uninstall /S",
+            ]
+        );
+    }
+
+    /// Fable review of 46b08ce: a prefix of an unquoted line that names an existing folder is no
+    /// program (`CreateProcessW` does not start a directory), so it does not make a missing
+    /// uninstaller `Present`; a prefix that is a file (`C:\Program.exe`) still does.
+    #[test]
+    fn a_folder_prefix_of_an_unquoted_line_is_not_its_program() {
+        let line = r"C:\Program Files\App Two\gone /S";
+        let split = purge_win::cmdline::split(line).unwrap();
+        let commands = UninstallCommands {
+            command: Some(QuietCommand {
+                exe: split.exe,
+                args: split.args,
+                generated: false,
+                kind: InstallerKind::Unknown,
+            }),
+            quiet: None,
+        };
+        let mut fx = Fixture::builder().build();
+        fx.add_dir(r"C:\Program Files\App");
+        fx.add_dir(r"C:\Program Files\App Two");
+        assert!(program_candidates(line).contains(&r"C:\Program Files\App".to_owned()));
+        assert_eq!(
+            uninstaller_presence(&commands, &fx),
+            UninstallerPresence::FileMissing
+        );
+        fx.add_file(r"C:\Program.exe", 1);
+        assert_eq!(
+            uninstaller_presence(&commands, &fx),
+            UninstallerPresence::Present
+        );
+    }
+
+    /// Finding 3 and the lesser notes, at the engine's front door: the id of a folder typed in
+    /// another case is made from its name on disk; Windows' own folders under Program Files and
+    /// another user's profile are refused.
+    #[test]
+    fn check_folder_takes_the_on_disk_name_and_refuses_windows_and_other_profiles() {
+        let mut fx = vendor_machine();
+        fx.add_dir(r"C:\Tools\Portable Tool");
+        fx.add_dir(r"C:\Program Files\Windows Defender\Offline");
+        fx.add_dir(r"C:\Users\other\Stuff");
+        fx.system_mut().profiles = Some(vec![
+            purge_source::types::ProfileInfo {
+                sid: SID.to_owned(),
+                path: r"C:\Users\tester".to_owned(),
+            },
+            purge_source::types::ProfileInfo {
+                sid: "S-1-5-21-9-9-9-1002".to_owned(),
+                path: r"C:\Users\other".to_owned(),
+            },
+        ]);
+        fx.add_dir(r"C:\Users\tester\Tools\Mine");
+        let settings = Settings::default();
+        let checked = check_folder(sources(&fx), &settings, r"C:\Tools\portable tool").unwrap();
+        assert_eq!(checked.leaf, "Portable Tool");
+        for (dir, code) in [
+            (r"C:\Program Files\Windows Defender", "deny_listed"),
+            (r"C:\Program Files\Windows Defender\Offline", "deny_listed"),
+            (r"C:\Users\other\Stuff", "known_folder"),
+        ] {
+            let refusal = check_folder(sources(&fx), &settings, dir).unwrap_err();
+            assert_eq!(refusal.code(), code, "{dir}: {refusal}");
+        }
+        assert!(check_folder(sources(&fx), &settings, r"C:\Users\Public\Stuff").is_err());
+        assert!(
+            check_folder(sources(&fx), &settings, r"C:\Users\tester\Tools\Mine").is_ok(),
+            "a folder of the user's own profile outside the known folders"
         );
     }
 }
