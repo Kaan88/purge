@@ -169,7 +169,8 @@ const SAMPLE_WALK_PROGRAMS: usize = 3;
 
 /// The broker's warning when the shared reference walk passed its memory cap (`purge-engine`'s
 /// `harvest_many`).
-const SAMPLE_WALK_WARNING: &str = "harvest: the shared reference walk passed its memory cap; each                                    program was walked on its own";
+const SAMPLE_WALK_WARNING: &str =
+    "harvest: the shared reference walk passed its memory cap; each program was walked on its own";
 
 /// Now, as a `FILETIME`.
 fn file_time_now() -> purge_model::FileTime {
