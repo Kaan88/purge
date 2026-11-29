@@ -540,6 +540,18 @@ pub struct Fixture {
     pub(crate) snap_stats: Option<SnapStats>,
     /// Offline hive files by [`package_key`] of their path (the S2 local source).
     offline_hives: BTreeMap<String, HiveFixture>,
+    /// M4-PROFILES: other profiles' hives that are not loaded, by folded SID: a fixture holding the
+    /// hive's keys as `HKU\<SID>\...`, or the error opening it gives. Not part of the JSON form.
+    profile_hives: BTreeMap<String, ProfileHiveFixture>,
+}
+
+/// An offline profile hive of a fixture ([`Fixture::set_offline_profile_hive`]).
+#[derive(Debug, Clone)]
+enum ProfileHiveFixture {
+    /// The hive's keys, read through [`crate::system::snapshot_hive`] as the live source reads a file.
+    Hive(std::sync::Arc<Fixture>),
+    /// The open fails with this error (a refused file, access denied, a corrupt hive).
+    Fails(SourceError),
 }
 
 impl Default for Fixture {
@@ -579,7 +591,25 @@ impl Fixture {
             overlay_dir: None,
             snap_stats: None,
             offline_hives: BTreeMap::new(),
+            profile_hives: BTreeMap::new(),
         }
+    }
+
+    /// M4-PROFILES: makes `sid` a profile whose user is not logged on, with the hive file `hive`: a
+    /// fixture whose keys are spelled `HKU\<sid>\...` as if the hive were loaded. The profile itself
+    /// is listed with [`FixtureBuilder::profile`]; `sid` must not be a loaded hive of this fixture.
+    pub fn set_offline_profile_hive(&mut self, sid: &str, hive: Fixture) {
+        self.profile_hives.insert(
+            fold(sid),
+            ProfileHiveFixture::Hive(std::sync::Arc::new(hive)),
+        );
+    }
+
+    /// M4-PROFILES: the hive file of the not logged-on profile `sid` cannot be opened, with `error`
+    /// (a refused reparse point, a wrong owner, access denied).
+    pub fn set_profile_hive_error(&mut self, sid: &str, error: SourceError) {
+        self.profile_hives
+            .insert(fold(sid), ProfileHiveFixture::Fails(error));
     }
 
     /// Places an offline hive file at `path` (not in the filesystem tree: only
@@ -1520,6 +1550,46 @@ impl SystemSource for Fixture {
 
     fn now(&self) -> FileTime {
         self.system.now.unwrap_or(FileTime(0))
+    }
+
+    /// A hive set with [`Fixture::set_offline_profile_hive`] is read through
+    /// [`crate::system::snapshot_hive`], as the live source reads a hive file; one that
+    /// [`Fixture::set_profile_hive_error`] made fail fails; otherwise a SID loaded under `HKU` is
+    /// that hive of this fixture, and any other profile has no hive (`NotFound`).
+    fn profile_hive(&self, profile: &ProfileInfo) -> SourceResult<crate::system::ProfileHive<'_>> {
+        use crate::system::{HiveAccess, HiveScope, ProfileHive, SourceHiveReader, snapshot_hive};
+        let sid = profile.sid.trim();
+        if !crate::system::is_profile_sid(sid) {
+            return Err(SourceError::InvalidPath(format!(
+                "{sid} is not the SID of a user profile"
+            )));
+        }
+        match self.profile_hives.get(&fold(sid)) {
+            Some(ProfileHiveFixture::Fails(e)) => Err(e.clone()),
+            Some(ProfileHiveFixture::Hive(hive)) => {
+                let reader = SourceHiveReader {
+                    reg: hive.as_ref(),
+                    sid,
+                };
+                Ok(ProfileHive {
+                    sid: sid.to_owned(),
+                    access: HiveAccess::Offline,
+                    reg: Box::new(snapshot_hive(sid, &reader)?),
+                })
+            }
+            None if self
+                .loaded_user_sids()?
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(sid)) =>
+            {
+                Ok(ProfileHive {
+                    sid: sid.to_owned(),
+                    access: HiveAccess::Loaded,
+                    reg: Box::new(HiveScope::new(sid, self)),
+                })
+            }
+            None => Err(SourceError::NotFound),
+        }
     }
 }
 
