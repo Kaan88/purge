@@ -1,0 +1,17 @@
+{
+  "id": "notepad-plus-plus",
+  "version": 1,
+  "title": "Notepad++",
+  "match": [
+    { "program": "Notepad++", "arp_name": "Notepad++ (*)", "publisher": ["Notepad++ Team"] }
+  ],
+  "vendor_aliases": [],
+  "leftovers": [],
+  "parent_if_empty": [],
+  "protect": [],
+  "user_data": [
+    "%APPDATA%\\Notepad++\\backup"
+  ],
+  "file_assoc": [],
+  "max_weight": 4
+}

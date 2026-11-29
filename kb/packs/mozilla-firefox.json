@@ -1,0 +1,26 @@
+{
+  "id": "mozilla-firefox",
+  "version": 1,
+  "title": "Mozilla Firefox",
+  "match": [
+    { "program": "Mozilla Firefox", "arp_name": "Mozilla Firefox (*)", "publisher": ["Mozilla", "Mozilla Corporation"] },
+    { "program": "Mozilla Firefox", "arp_name": "Mozilla Firefox ESR (*)", "publisher": ["Mozilla", "Mozilla Corporation"] }
+  ],
+  "vendor_aliases": [],
+  "leftovers": [
+    { "at": "%PROGRAMDATA%\\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38\\updates\\{install_hash}" }
+  ],
+  "parent_if_empty": [
+    "%PROGRAMDATA%\\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38\\updates",
+    "%PROGRAMDATA%\\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38"
+  ],
+  "protect": [
+    "%APPDATA%\\Mozilla\\Firefox\\profiles.ini",
+    "%APPDATA%\\Mozilla\\Firefox\\installs.ini"
+  ],
+  "user_data": [
+    "%APPDATA%\\Mozilla\\Firefox\\Profiles"
+  ],
+  "file_assoc": [],
+  "max_weight": 4
+}
