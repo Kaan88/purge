@@ -199,7 +199,7 @@ fn a_break_stops_the_run_and_an_unknown_program_fails_alone() {
         Kb::shipped(),
         &Settings::default(),
         &mut |step| match step {
-            ManyStep::Start { index, .. } if index == 3 => ControlFlow::Break(()),
+            ManyStep::Start { index: 3, .. } => ControlFlow::Break(()),
             ManyStep::Start { .. } => ControlFlow::Continue(()),
             ManyStep::Done { program, result } => {
                 done.push((program.clone(), result.is_ok()));

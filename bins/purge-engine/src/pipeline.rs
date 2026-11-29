@@ -2661,8 +2661,8 @@ pub enum ManyStep<'a> {
     Done {
         /// The program.
         program: &'a ProgramId,
-        /// Its harvest.
-        result: Result<Harvested, PipelineError>,
+        /// Its harvest (boxed: a harvest is large, a step is small).
+        result: Result<Box<Harvested>, PipelineError>,
     },
 }
 
@@ -2745,10 +2745,10 @@ pub fn harvest_many(
                     report.fingerprint.warnings.push(w.clone());
                     own.push(w);
                 }
-                Harvested {
+                Box::new(Harvested {
                     report,
                     warnings: own,
-                }
+                })
             });
         if each(ManyStep::Done { program, result }).is_break() {
             stopped = true;
