@@ -9,22 +9,23 @@
 //! M1a ships the seventeen scanners of §11.1 plus SYS-APPX in its minimal form (APPX-MIN, decision of
 //! 2026-11-12). M1b appends the fourteen COM, system-object, Burn, MSI, privacy and diagnostics
 //! scanners (M1B-SCAN-INTEG), after the M1a ones and in the design's order. The M4 scanners follow
-//! under `// M4.`, in the order of docs/M4_PLAN.md §3.3 (REG-EXEKEYED and REG-NOTIFY first); every one
-//! of them is in `purge_policy::band::UNVALIDATED_SCANNERS` until its corpus gate.
+//! under `// M4.`, in the order of docs/M4_PLAN.md §3.3; every one of them is in
+//! `purge_policy::band::UNVALIDATED_SCANNERS` until its corpus gate.
 
 use crate::framework::{RootSpec, Scanner};
 use crate::{
-    cls_assoc, cls_aumid, cls_fileexts, cls_progid, cls_protocol, cls_regapps, cls_toasts,
-    cls_verbs, com_class, com_interface, com_shellex, fs_appdata, fs_installdir, fs_pkgcache,
-    fs_shortcuts, fs_uninstaller, fs_vendorparent, fs_wer, ref_any, reg_apppaths, reg_arp_msi,
-    reg_diag, reg_env, reg_exekeyed, reg_instfolders, reg_notify, reg_privacy, reg_run,
-    reg_shareddlls, reg_software, sys_appx, sys_burndeps, sys_firewall, sys_service, sys_task,
+    cls_assoc, cls_aumid, cls_autoplay, cls_fileexts, cls_progid, cls_protocol, cls_regapps,
+    cls_toasts, cls_verbs, com_class, com_interface, com_media, com_shellex, fs_appdata,
+    fs_installdir, fs_pkgcache, fs_shortcuts, fs_uninstaller, fs_vendorparent, fs_wer, ref_any,
+    reg_apppaths, reg_arp_msi, reg_diag, reg_env, reg_exekeyed, reg_instfolders, reg_notify,
+    reg_privacy, reg_run, reg_shareddlls, reg_software, sys_appx, sys_burndeps, sys_firewall,
+    sys_service, sys_task,
 };
 // M4.
 use crate::{fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp};
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 40] = [
+pub const SCANNER_IDS: [&str; 42] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -63,6 +64,8 @@ pub const SCANNER_IDS: [&str; 40] = [
     // M4.
     reg_exekeyed::ID,
     reg_notify::ID,
+    cls_autoplay::ID,
+    com_media::ID,
     fs_prefetch::ID,
     fs_temp::ID,
     fs_dotfiles::ID,
@@ -113,6 +116,8 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         // M4.
         Box::new(reg_exekeyed::RegExeKeyed),
         Box::new(reg_notify::RegNotify),
+        Box::new(cls_autoplay::ClsAutoplay),
+        Box::new(com_media::ComMedia),
         Box::new(fs_prefetch::FsPrefetch),
         Box::new(fs_temp::FsTemp),
         Box::new(fs_dotfiles::FsDotfiles::default()),
@@ -216,9 +221,11 @@ mod tests {
     ];
 
     /// The M4 scanners landed so far, in the order of docs/M4_PLAN.md §3.3.
-    const M4: [&str; 7] = [
+    const M4: [&str; 9] = [
         "REG-EXEKEYED",
         "REG-NOTIFY",
+        "CLS-AUTOPLAY",
+        "COM-MEDIA",
         "FS-PREFETCH",
         "FS-TEMP",
         "FS-DOTFILES",

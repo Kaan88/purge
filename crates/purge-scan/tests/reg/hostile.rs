@@ -57,8 +57,9 @@ const M1B_REGISTRY_SCANNERS: [&str; 9] = [
 
 /// The M4 scanners that offer registry keys and values (unvalidated, I5: never Safe, never ticked).
 /// Like the M1b ones they read places this table does not plant into (IE feature control, the game
-/// bar's records, notification settings); `tests/exekeyed` holds their hostile entries.
-const M4_REGISTRY_SCANNERS: [&str; 2] = ["REG-EXEKEYED", "REG-NOTIFY"];
+/// bar's records, notification settings, AutoPlay handlers, DirectShow and Media Foundation
+/// registrations); `tests/exekeyed` and `tests/m4com` hold their hostile entries.
+const M4_REGISTRY_SCANNERS: [&str; 4] = ["REG-EXEKEYED", "REG-NOTIFY", "CLS-AUTOPLAY", "COM-MEDIA"];
 
 /// The scanners that offer files, folders, shortcuts, packages and system objects only.
 const OTHER_SCANNERS: [&str; 16] = [

@@ -21,8 +21,10 @@
 //! [`M4_VALUE_CONTAINERS`] holds the containers of the M4 scanners (docs/M4_PLAN.md §3.3), the third
 //! table of [`all_value_containers`]. Besides keys whose single values are read (every
 //! `FeatureControl\FEATURE_*` key), it lists the lists an M4 scanner takes single entries from
-//! (`Low Rights\ElevationPolicy`, `GameConfigStore\Children`, `Notifications\Settings`, ...), as the M1a
-//! table already does for `MediaPlayer\ShimInclusionList`: each is shared by every program that has an
+//! (`Low Rights\ElevationPolicy`, `GameConfigStore\Children`, `Notifications\Settings`,
+//! `AutoplayHandlers\Handlers`, `CLSID\{cat}\Instance`, `MediaFoundation\Transforms`, `SyncRootManager`,
+//! ...), as the M1a table already does for `MediaPlayer\ShimInclusionList`: each is shared by every
+//! program that has an
 //! entry there, so it is never deleted as a key.
 
 use purge_model::{Blocker, Target};
@@ -100,6 +102,21 @@ pub const M4_VALUE_CONTAINERS: &[&str] = &[
     // REG-NOTIFY: the per-app notification settings and push-channel backups.
     r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings",
     r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\PushNotifications\Backup",
+    // M4-SCAN-COM. CLS-AUTOPLAY: the AutoPlay handler list (one key per handler), the event list and
+    // each event, whose values are named after handlers (both views, HKLM and every user).
+    r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\Handlers",
+    r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\EventHandlers",
+    r"*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\EventHandlers\*",
+    // COM-MEDIA: a DirectShow category's instance list, the Media Foundation transform list, its
+    // category list and each category (both views of the machine's and every user's Classes).
+    r"*\SOFTWARE\Classes\CLSID\*\Instance",
+    r"*\SOFTWARE\Classes\MediaFoundation\Transforms",
+    r"*\SOFTWARE\Classes\MediaFoundation\Transforms\Categories",
+    r"*\SOFTWARE\Classes\MediaFoundation\Transforms\Categories\*",
+    // COM-SHELLEX (its M4 places): the property handlers of the extensions (both views) and the sync
+    // root registrations, one key per registration.
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers",
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager",
 ];
 
 /// Every value container the guard enforces: [`VALUE_CONTAINERS`], then [`M1B_VALUE_CONTAINERS`], then
@@ -112,7 +129,8 @@ pub fn all_value_containers() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
-/// The entry of [`VALUE_CONTAINERS`], [`M1B_VALUE_CONTAINERS`] or [`M4_VALUE_CONTAINERS`] that names `key_path`, if any. The key
+/// The entry of [`VALUE_CONTAINERS`], [`M1B_VALUE_CONTAINERS`] or [`M4_VALUE_CONTAINERS`] that names
+/// `key_path`, if any. The key
 /// is canonicalised first; one that does not canonicalise is not a container (the deny-list refuses it
 /// anyway).
 pub fn value_container(key_path: &str, env: &GuardEnv) -> Option<&'static str> {
@@ -287,6 +305,63 @@ mod tests {
         let value = Target::RegValue {
             path: format!(r"HKLM\{ie}\Main\FeatureControl\FEATURE_BROWSER_EMULATION"),
             name: "app.exe".into(),
+        };
+        assert_eq!(check(&value, &env), None);
+    }
+
+    /// M4-SCAN-COM (I2): the AutoPlay, DirectShow, Media Foundation, property handler and sync root
+    /// lists are structural as keys, in both views and every user's Classes; their entries and their
+    /// neighbours pass.
+    #[test]
+    fn m4_com_containers_are_blocked_as_keys_and_their_entries_pass() {
+        let env = GuardEnv::sample();
+        let cv = r"SOFTWARE\Microsoft\Windows\CurrentVersion";
+        let cv32 = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion";
+        let ap = r"Explorer\AutoplayHandlers";
+        let cat = "{083863F1-70DE-11D0-BD40-00A0C911CE86}";
+        let x = "{A0A0A0A0-0000-4000-8000-0000000000A1}";
+        let mf = r"MediaFoundation\Transforms";
+        let blocked = [
+            format!(r"HKLM\{cv}\{ap}\Handlers"),
+            format!(r"HKLM\{cv32}\{ap}\Handlers"),
+            format!(r"HKU\{SID}\{cv}\{ap}\Handlers"),
+            format!(r"HKLM\{cv}\{ap}\EventHandlers"),
+            format!(r"HKLM\{cv}\{ap}\EventHandlers\PlayMusicFilesOnArrival"),
+            format!(r"HKU\{SID}\{cv}\{ap}\EventHandlers\HandleCDBurningOnArrival"),
+            format!(r"HKLM\SOFTWARE\Classes\CLSID\{cat}\Instance"),
+            format!(r"HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\{cat}\Instance"),
+            format!(r"HKU\{SID}_Classes\CLSID\{cat}\Instance"),
+            format!(r"HKLM\SOFTWARE\Classes\{mf}"),
+            format!(r"HKLM\SOFTWARE\Classes\WOW6432Node\{mf}"),
+            format!(r"HKLM\SOFTWARE\Classes\{mf}\Categories"),
+            format!(r"HKLM\SOFTWARE\Classes\{mf}\Categories\{cat}"),
+            format!(r"HKLM\{cv}\PropertySystem\PropertyHandlers"),
+            format!(r"HKLM\{cv32}\PropertySystem\PropertyHandlers"),
+            format!(r"HKLM\{cv}\Explorer\SyncRootManager"),
+        ];
+        for path in &blocked {
+            assert_eq!(
+                check(&key(path), &env),
+                Some(Blocker::StructuralContainer),
+                "{path}"
+            );
+        }
+        let allowed = [
+            format!(r"HKLM\{cv}\{ap}\Handlers\AppPlayOnArrival"),
+            format!(r"HKLM\SOFTWARE\Classes\CLSID\{cat}\Instance\{x}"),
+            format!(r"HKLM\SOFTWARE\Classes\CLSID\{cat}"),
+            format!(r"HKLM\SOFTWARE\Classes\CLSID\{x}"),
+            format!(r"HKLM\SOFTWARE\Classes\{mf}\{x}"),
+            format!(r"HKLM\SOFTWARE\Classes\{mf}\Categories\{cat}\{x}"),
+            format!(r"HKLM\{cv}\PropertySystem\PropertyHandlers\.appdoc"),
+            format!(r"HKLM\{cv}\Explorer\SyncRootManager\App!{SID}!Account"),
+        ];
+        for path in &allowed {
+            assert_eq!(check(&key(path), &env), None, "{path}");
+        }
+        let value = Target::RegValue {
+            path: format!(r"HKLM\{cv}\{ap}\EventHandlers\PlayMusicFilesOnArrival"),
+            name: "AppPlayOnArrival".into(),
         };
         assert_eq!(check(&value, &env), None);
     }
