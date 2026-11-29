@@ -15,8 +15,15 @@
 //! C-PATHSTORES, the shell-extension lists (`Shell Extensions\Approved` and `Cached`,
 //! `ShellExecuteHooks`, `SharedTaskScheduler`) and the MSI `UpgradeCodes` and `Components` keys. The
 //! guard treats them as structural ([`value_container`], [`check`]). `purge-scan` and
-//! `xtask scanner-coverage` require the catalog's containers to equal [`all_value_containers`], the two
+//! `xtask scanner-coverage` require the catalog's containers to equal [`all_value_containers`], the
 //! tables in order (M1B-SCAN-INTEG).
+//!
+//! [`M4_VALUE_CONTAINERS`] holds the containers of the M4 scanners (docs/M4_PLAN.md §3.3), the third
+//! table of [`all_value_containers`]. Besides keys whose single values are read (every
+//! `FeatureControl\FEATURE_*` key), it lists the lists an M4 scanner takes single entries from
+//! (`Low Rights\ElevationPolicy`, `GameConfigStore\Children`, `Notifications\Settings`, ...), as the M1a
+//! table already does for `MediaPlayer\ShimInclusionList`: each is shared by every program that has an
+//! entry there, so it is never deleted as a key.
 
 use purge_model::{Blocker, Target};
 
@@ -73,12 +80,39 @@ pub const M1B_VALUE_CONTAINERS: &[&str] = &[
     r"HKLM\SOFTWARE\Classes\Installer\UpgradeCodes\*",
 ];
 
-/// Every value container the guard enforces: [`VALUE_CONTAINERS`], then [`M1B_VALUE_CONTAINERS`].
+/// The value containers of the M4 scanners (docs/M4_PLAN.md §3.3; M4-SCAN-REG1 created the table, the
+/// later M4 scanner packages append to it). Same syntax as [`VALUE_CONTAINERS`].
+pub const M4_VALUE_CONTAINERS: &[&str] = &[
+    // REG-EXEKEYED: Internet Explorer's feature control list and each of its `FEATURE_*` keys, whose
+    // values are named after programs (both views, HKLM and every user).
+    r"*\SOFTWARE\Microsoft\Internet Explorer\Main\FeatureControl",
+    r"*\SOFTWARE\Microsoft\Internet Explorer\Main\FeatureControl\*",
+    // REG-EXEKEYED: the protected-mode policy lists, one `{GUID}` entry per program.
+    r"*\SOFTWARE\Microsoft\Internet Explorer\Low Rights\ElevationPolicy",
+    r"*\SOFTWARE\Microsoft\Internet Explorer\Low Rights\DragDrop",
+    // REG-EXEKEYED: the game bar's per-program records.
+    r"HKU\*\System\GameConfigStore\Children",
+    // REG-EXEKEYED: DirectInput's per-program keys (the machine's, and the one in each user hive).
+    // A user hive's `System\CurrentControlSet` is a plain key, which the pattern syntax's
+    // `CurrentControlSet` (any `ControlSet00N`) does not match: `*` stands for it there.
+    r"HKLM\SYSTEM\CurrentControlSet\Control\MediaProperties\PrivateProperties\DirectInput",
+    r"HKU\*\System\*\Control\MediaProperties\PrivateProperties\DirectInput",
+    // REG-NOTIFY: the per-app notification settings and push-channel backups.
+    r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings",
+    r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\PushNotifications\Backup",
+];
+
+/// Every value container the guard enforces: [`VALUE_CONTAINERS`], then [`M1B_VALUE_CONTAINERS`], then
+/// [`M4_VALUE_CONTAINERS`].
 pub fn all_value_containers() -> impl Iterator<Item = &'static str> {
-    VALUE_CONTAINERS.iter().chain(M1B_VALUE_CONTAINERS).copied()
+    VALUE_CONTAINERS
+        .iter()
+        .chain(M1B_VALUE_CONTAINERS)
+        .chain(M4_VALUE_CONTAINERS)
+        .copied()
 }
 
-/// The entry of [`VALUE_CONTAINERS`] or [`M1B_VALUE_CONTAINERS`] that names `key_path`, if any. The key
+/// The entry of [`VALUE_CONTAINERS`], [`M1B_VALUE_CONTAINERS`] or [`M4_VALUE_CONTAINERS`] that names `key_path`, if any. The key
 /// is canonicalised first; one that does not canonicalise is not a container (the deny-list refuses it
 /// anyway).
 pub fn value_container(key_path: &str, env: &GuardEnv) -> Option<&'static str> {
@@ -197,6 +231,64 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// M4-SCAN-REG1 (I2): the M4 lists are structural as keys, in both views, in every user hive and
+    /// whatever the control set is called; their entries, single values in them and their neighbours
+    /// pass.
+    #[test]
+    fn m4_containers_are_blocked_as_keys_and_their_entries_pass() {
+        let env = GuardEnv::sample();
+        let ie = r"Software\Microsoft\Internet Explorer";
+        let ie32 = r"SOFTWARE\WOW6432Node\Microsoft\Internet Explorer";
+        let cv = r"Software\Microsoft\Windows\CurrentVersion";
+        let di = r"Control\MediaProperties\PrivateProperties\DirectInput";
+        let blocked = [
+            format!(r"HKLM\{ie}\Main\FeatureControl"),
+            format!(r"HKLM\{ie32}\Main\FeatureControl"),
+            format!(r"HKU\{SID}\{ie}\Main\FeatureControl"),
+            format!(r"HKLM\{ie}\Main\FeatureControl\FEATURE_BROWSER_EMULATION"),
+            format!(r"HKLM\{ie32}\Main\FeatureControl\FEATURE_BROWSER_EMULATION"),
+            format!(r"HKU\{SID}\{ie}\Main\FeatureControl\FEATURE_GPU_RENDERING"),
+            format!(r"HKLM\{ie}\Low Rights\ElevationPolicy"),
+            format!(r"HKLM\{ie32}\Low Rights\DragDrop"),
+            format!(r"HKU\{SID}\{ie}\Low Rights\DragDrop"),
+            format!(r"HKU\{SID}\System\GameConfigStore\Children"),
+            format!(r"HKLM\SYSTEM\CurrentControlSet\{di}"),
+            format!(r"HKLM\SYSTEM\ControlSet001\{di}"),
+            format!(r"HKU\{SID}\System\CurrentControlSet\{di}"),
+            format!(r"HKU\{SID}\{cv}\Notifications\Settings"),
+            format!(r"HKU\{SID}\{cv}\PushNotifications\Backup"),
+        ];
+        for path in &blocked {
+            assert_eq!(
+                check(&key(path), &env),
+                Some(Blocker::StructuralContainer),
+                "{path}"
+            );
+        }
+        let allowed = [
+            format!(
+                r"HKLM\{ie}\Low Rights\ElevationPolicy\{{00000000-0000-0000-0000-000000000001}}"
+            ),
+            format!(
+                r"HKU\{SID}\System\GameConfigStore\Children\00659a73-0947-45b7-a047-53a5a1de9b68"
+            ),
+            format!(r"HKU\{SID}\System\GameConfigStore\Parents"),
+            format!(r"HKU\{SID}\{cv}\Notifications\Settings\Vendor.App"),
+            format!(r"HKU\{SID}\{cv}\PushNotifications\Backup\Vendor.App"),
+            format!(r"HKU\{SID}\{cv}\Notifications"),
+            format!(r"HKU\{SID}\System\CurrentControlSet\{di}\APP.EXE5F3A2B1C00012345"),
+            format!(r"HKLM\{ie}\Main"),
+        ];
+        for path in &allowed {
+            assert_eq!(check(&key(path), &env), None, "{path}");
+        }
+        let value = Target::RegValue {
+            path: format!(r"HKLM\{ie}\Main\FeatureControl\FEATURE_BROWSER_EMULATION"),
+            name: "app.exe".into(),
+        };
+        assert_eq!(check(&value, &env), None);
     }
 
     #[test]
