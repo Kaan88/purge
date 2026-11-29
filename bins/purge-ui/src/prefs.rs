@@ -41,6 +41,9 @@ pub struct Prefs {
     /// UI-FULLFROST: where the backdrop shows and how strongly (`backdrop_covers`,
     /// `backdrop_strength`; `glass::Glass`).
     pub glass: crate::glass::GlassPrefs,
+    /// M4-EXT-UI: the Programs page's one-time bar about recording was answered ("Record now"
+    /// or its close), so it never shows again (`records_bar=seen`). Not a choice on the page.
+    pub records_bar_seen: bool,
 }
 
 impl Default for Prefs {
@@ -53,6 +56,7 @@ impl Default for Prefs {
             backdrop: Backdrop::Acrylic,
             // UI-FULLFROST.
             glass: crate::glass::GlassPrefs::default(),
+            records_bar_seen: false,
         }
     }
 }
@@ -73,6 +77,7 @@ impl Prefs {
                 "colour" => p.preset = Preset::parse(&v).unwrap_or(p.preset),
                 "theme" => p.theme = ThemeChoice::parse(&v).unwrap_or(p.theme),
                 "backdrop" => p.backdrop = Backdrop::parse(&v).unwrap_or(p.backdrop),
+                "records_bar" => p.records_bar_seen = v == "seen",
                 _ => {}
             }
         }
@@ -99,6 +104,9 @@ impl Prefs {
         }
         // UI-FULLFROST.
         self.glass.write(&mut w);
+        if self.records_bar_seen {
+            w.line("records_bar", "seen");
+        }
         w.finish()
     }
 }
@@ -425,6 +433,20 @@ mod tests {
     }
 
     // ---- UI-FULLFROST ----
+
+    #[test]
+    fn the_records_bar_answer_round_trips_and_is_unanswered_when_missing() {
+        assert!(!Prefs::default().records_bar_seen);
+        assert!(!Prefs::parse("[purge-ui]\nversion=1\n").records_bar_seen);
+        assert!(!Prefs::parse("[purge-ui]\nrecords_bar=maybe\n").records_bar_seen);
+        let seen = Prefs {
+            records_bar_seen: true,
+            ..Prefs::default()
+        };
+        assert!(seen.text().contains("records_bar=seen"));
+        assert_eq!(Prefs::parse(&seen.text()), seen);
+        assert!(!Prefs::default().text().contains("records_bar"));
+    }
 
     #[test]
     fn the_backdrop_keys_round_trip_and_default_when_missing() {

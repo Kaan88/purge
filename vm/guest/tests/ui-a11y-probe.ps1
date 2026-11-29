@@ -146,6 +146,9 @@ try {
     Check 'M4: ForceFolderButton "Force remove a folder..." a Button with Invoke' ((Get-Type $ff) -eq 'Button' -and (Test-Pattern $ff 'Invoke')) (Describe $ff)
     $fr = Find-E2eById $win 'DForceRemoveButton'
     Add-Result 'INFO' 'M4: DForceRemoveButton "Force remove..." beside DUninstallButton' (Describe $fr)
+    # M4 F3 (M4-EXT-UI): the one-time bar about recording and its button. The card and its run are walked by `--sample --script`.
+    $rb = Find-E2eById $win 'BarButton_1'
+    Add-Result 'INFO' 'M4: BarButton_1 "Record now" on the one-time records bar (gone once answered)' (Describe $rb)
     $info = Find-E2eById $win 'InfoBarHost'
     Blocked 'm3-clean: InfoBarHost on Programs (the page''s notices)' ([bool]$info) 'UI-PAGES (Programs bars: engine missing, scan notices)' (Describe $info)
 

@@ -187,6 +187,25 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             Some(id("NoticeDismiss")),
         ) + 8.0;
     }
+    // M4-EXT-UI (F3): the one-time bar about recording, until "Record now" or its close.
+    if matches!(
+        m.mode,
+        crate::model::Mode::Sample | crate::model::Mode::Live
+    ) && let Some(bar) = m.records.page.programs_bar()
+    {
+        let k = u32::from(pr.view.notice.is_some());
+        let record = purge_ui_model::records::text::RECORD_NOW;
+        top = super::model_bars::bar(
+            ui,
+            Id("InfoBarHost", k),
+            left,
+            top,
+            right - left,
+            &bar,
+            Some(Id("BarClose", 1)),
+            &[(Id("BarButton", 1), record)],
+        ) + 8.0;
+    }
     if let Some(group) = &pr.view.removed {
         top = removed_group(ui, group, left, top, right - left) + 8.0;
     }

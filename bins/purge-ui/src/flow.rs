@@ -429,6 +429,13 @@ impl Model {
         if let Some(shown) = self.forced_on_leftovers() {
             force_bars(&mut bars, shown);
         }
+        // M4-EXT-UI: a scan from Purge's record of a program removed outside it says so.
+        if self.flow.leftovers.phase() == purge_ui_model::leftovers::LeftoversPhase::Review
+            && let Some(bar) =
+                purge_ui_model::records::external_bar(self.flow.leftovers.scan().map(|s| s.mode))
+        {
+            bars.push(bar);
+        }
         bars.retain(|b| {
             !(b.closable
                 && self

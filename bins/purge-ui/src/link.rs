@@ -129,6 +129,8 @@ pub enum Owner {
     History,
     /// The Quarantine page (purge).
     Vault,
+    /// The Settings page's records card (`fingerprints.refresh`, M4-EXT-UI).
+    Records,
 }
 
 impl Owner {
@@ -141,6 +143,7 @@ impl Owner {
             Owner::Leftovers => Page::Leftovers,
             Owner::History => Page::History,
             Owner::Vault => Page::Quarantine,
+            Owner::Records => Page::Settings,
         }
         .title()
     }
