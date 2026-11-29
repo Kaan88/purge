@@ -28,6 +28,8 @@ pub mod fs_shortcuts;
 pub mod fs_uninstaller;
 pub mod fs_vendorparent;
 pub mod fs_wer;
+// M4-PROFILES: other users' leftovers, shown only (not a catalog scanner).
+pub mod other_profiles;
 pub mod ref_any;
 pub mod reg_apppaths;
 pub mod reg_arp_msi;

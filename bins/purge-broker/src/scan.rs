@@ -169,6 +169,8 @@ pub(crate) fn handle<H: FlowHandler>(
     params: LeftoversScanParams,
 ) -> Result<Value, ErrorObject> {
     ctx.mark(TimingName::ScanStart);
+    // M4-PROFILES: other users' leftovers are listed only when asked for (F5), as report-only rows.
+    let other_profiles = params.other_profiles();
     let machine = flow.machine();
     let (fingerprint, mode, session) = match params {
         LeftoversScanParams::Session(params) => {
@@ -215,7 +217,7 @@ pub(crate) fn handle<H: FlowHandler>(
             &fingerprint,
             mode,
             None,
-            ctx.settings(),
+            &scan_settings(ctx.settings(), other_profiles),
             &mut |line| progress.line(line),
         )
         .map_err(|e| ErrorObject::runtime(e.to_string()))?
@@ -262,6 +264,19 @@ pub(crate) fn handle<H: FlowHandler>(
         app_name: Some(app_name),
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
+}
+
+/// The engine settings of one scan: the broker's own, with the client's `other_profiles` choice
+/// (M4-PROFILES, F5). The choice only adds report-only rows marked `OtherProfile`; other users'
+/// programs protect their files whatever it is.
+pub(crate) fn scan_settings(
+    settings: &pipeline::Settings,
+    other_profiles: bool,
+) -> pipeline::Settings {
+    pipeline::Settings {
+        other_profiles,
+        ..settings.clone()
+    }
 }
 
 /// Refuses a scan document that cannot be served: every id has the wire form, and no two candidates

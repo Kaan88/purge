@@ -183,6 +183,11 @@ pub struct Settings {
     /// The background build of the local baseline that this engine process started
     /// ([`baseline::start_local_build`]); `None` when it started none.
     pub local_build: Option<LocalBuild>,
+    /// M4-PROFILES (F5): a scan also lists the app's folders and `Software` keys in every other user's
+    /// profile, as report-only rows that are never removed (`purge_scan::other_profiles`). Off by
+    /// default; the broker sets it from `leftovers.scan`'s `other_profiles`. The protection of other
+    /// users' programs does not depend on it.
+    pub other_profiles: bool,
 }
 
 /// Where the directories an elevated engine trusts must lie ([`Settings::volume_rule`]).
@@ -2161,7 +2166,21 @@ fn run_scan_threads<'scope, 'env>(
     let mut exclude: Vec<&ProgramId> = vec![&fp.app.program_id];
     exclude.extend(fp.co_removed.iter().map(|c| &c.app.program_id));
     let base_deny = DenyList::compile(&guard);
-    let others = other_apps(&inv.doc.entries, &exclude, &env_map, &guard, &base_deny);
+    let mut others = other_apps(&inv.doc.entries, &exclude, &env_map, &guard, &base_deny);
+    // M4-PROFILES (a): the programs of every other profile protect their files too, also those of a
+    // user who is not logged on (the inventory reads the loaded hives only).
+    let profiles = purge_harvest::roots::OtherProfiles::read(
+        sources.sys,
+        Some(fp.user_sid.as_str()).filter(|sid| !sid.trim().is_empty()),
+    );
+    warnings.extend(profiles.warnings.iter().cloned());
+    others.extend(other_apps(
+        &profiles.entries_not_in(&inv.doc.entries),
+        &exclude,
+        &env_map,
+        &guard,
+        &base_deny,
+    ));
     guard.other_app_roots = others
         .iter()
         .flat_map(|app| {
@@ -2260,6 +2279,30 @@ fn run_scan_threads<'scope, 'env>(
             found_by[position] = Some(found);
         }
     }
+    // M4-PROFILES (b): with the flag, the app's folders and keys in the other users' profiles, by
+    // the same attribution, as report-only rows marked `OtherProfile`. After the catalog, so the
+    // catalog's documents stay as they were.
+    let in_other_profiles = if settings.other_profiles {
+        let views: Vec<purge_scan::other_profiles::ProfileView<'_>> = profiles
+            .profiles
+            .iter()
+            .map(|p| purge_scan::other_profiles::ProfileView {
+                sid: &p.sid,
+                user: &p.user,
+                hive: p.hive.as_ref().map(|h| h.reg.as_ref()),
+            })
+            .collect();
+        ext.at_scanner(u32::try_from(scanners.len() + 1).unwrap_or(u32::MAX));
+        let found = purge_scan::other_profiles::scan(&ctx, &app, &views);
+        step.done(&format!(
+            "scan: {} item(s) in {} other user profile(s)",
+            found.len(),
+            views.len()
+        ));
+        found
+    } else {
+        Vec::new()
+    };
     let mut candidates = Vec::new();
     let mut per_scanner = Vec::new();
     for (scanner, found) in scanners.iter().zip(found_by) {
@@ -2285,6 +2328,7 @@ fn run_scan_threads<'scope, 'env>(
             ext.ownership.unreadable().len()
         ));
     }
+    candidates.extend(in_other_profiles);
     // Display only: the readable name and the program of every service, task and firewall rule
     // candidate (M3-ENGINE-OUT). Outside the plan hash and the plan itself.
     attach_object_display(&mut candidates, &ext.sysobj, &env);
