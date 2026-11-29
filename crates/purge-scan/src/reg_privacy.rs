@@ -34,9 +34,9 @@
 //! would be decoded with somebody else's profile and could name that user's own install of the same
 //! app.
 //!
-//! Known limit: only UserAssist names are expanded from a known-folder GUID (C-PATHSTORES). A
-//! FeatureUsage name in that form (`{FOLDERID_ProgramFilesX64}\App\app.exe`) is not a path to the
-//! framework and is not offered.
+//! Known limit of the M1b places: only UserAssist names are expanded from a known-folder GUID
+//! (C-PATHSTORES). A FeatureUsage name in that form (`{FOLDERID_ProgramFilesX64}\App\app.exe`) is not a
+//! path to the framework; the M4 places below read it.
 //!
 //! # What a candidate says
 //!
@@ -66,10 +66,38 @@
 //! (`ScanCtx::in_baseline`: which slots the profile had before the install is unknown), so below
 //! Exact a slot is listed Blocked, never offered (BL-GATE S1).
 //!
+//! # M4 places (M4-SCAN-REG2)
+//!
+//! New in M4, and stamped [`NewLocation::RegPrivacy`] (I5: shown, at most Likely, never ticked until
+//! the corpus gate). The M1b candidates above are not changed by them: a value the M1b rule takes is
+//! never looked at again here.
+//!
+//! - **FeatureUsage by AUMID or known folder.** A value of the four FeatureUsage stores that the M1b
+//!   rule leaves (its name is no full path of the app) is the app's when its name is, exactly, one of
+//!   the fingerprint's AUMIDs (`ChainedRef` to the AUMID, Tier B: the harvest's word), or a
+//!   known-folder path (`{FOLDERID_...}\rest`) that decodes to a plain path at or under an InstallRoot
+//!   or in the exe set (`ChainedRef` to the path, Tier A). In a hive other than the interactive user's
+//!   only the folders that are the same for every user are decoded.
+//! - **`Search\JumplistData`** (`HKU\<SID>\Software\Microsoft\Windows\CurrentVersion\Search\JumplistData`):
+//!   one value per program whose jump list Windows keeps, named by its AUMID, its full path or a
+//!   known-folder path. The same rules; a full path must be plain (no `%`, `.`/`..` segment, device or
+//!   short name).
+//!
+//! A packaged AUMID (`<family>!<app>`) is offered only when no package of that family is installed for
+//! anybody, as REG-NOTIFY does; a package list that cannot be read offers none. Another app with the
+//! AUMID among its anchors blocks the value (`ReferencedByOtherApp`); one whose root or records hold
+//! the program of a path blocks it too, and so does another product's MSI component on it. A program
+//! that outlived the uninstall without the installer's log naming it is not the app's
+//! (`ScanCtx::survived_unproven`). Every candidate is `Target::RegValue`, `Action::DeleteValue`,
+//! `Category::Privacy`, with the baseline, existed-before and other-app blockers. No machine key is
+//! read for them, so no machine target comes of a user's hive (Rule T has nothing to lower).
+//!
 //! # Reads
 //!
-//! At most [`MAX_USER_KEY_READS`] key reads per user hive, plus one for the machine's `Layers`
-//! (M1B_DESIGN.json `budgets`: "REG-PRIVACY at most 24 keys per loaded user"). The fixed stores take
+//! At most [`MAX_USER_KEY_READS`] key reads per user hive for the M1b stores, plus one for the
+//! machine's `Layers` (M1B_DESIGN.json `budgets`: "REG-PRIVACY at most 24 keys per loaded user"), plus
+//! [`M4_USER_KEY_READS`] per user hive for the M4 places (the `JumplistData` listing; FeatureUsage is
+//! read once for both). The fixed stores take
 //! at most 11 (MuiCache twice when its Classes spelling is missing, and the UserAssist listing); the
 //! rest, at least 13, is for UserAssist `Count` keys. Windows 10 and 11 keep 9 UserAssist GUIDs per
 //! user, so all of them are read; a `Count` key beyond the budget is not read, with a warning. A GUID
@@ -83,11 +111,12 @@
 
 use purge_guard::canon::canon_path;
 use purge_guard::prefix;
-use purge_model::{Action, Blocker, Candidate, Category, RootKind, Target};
+use purge_model::{Action, AnchorKind, Blocker, Candidate, Category, RootKind, Target, Tier};
 use purge_source::types::{RegValue, SourceError};
 
 use crate::com_class::warn_unread;
-use crate::framework::{AppIdentityView, PathStore, RootSpec, ScanCtx, Scanner};
+use crate::framework::{AppIdentityView, NewLocation, PathStore, RootSpec, ScanCtx, Scanner};
+use crate::reg_exekeyed::{MAX_NAME_LEN, plain_path};
 
 /// The scanner's catalog id.
 pub const ID: &str = "REG-PRIVACY";
@@ -95,6 +124,13 @@ pub const ID: &str = "REG-PRIVACY";
 /// Most key reads (`values()`, `subkeys()`) in one user hive (M1B_DESIGN.json `budgets`): 11 for the
 /// fixed stores at most, and room for every UserAssist `Count` key Windows keeps (9) with some to spare.
 pub const MAX_USER_KEY_READS: usize = 24;
+
+/// Key reads in one user hive for the M4 places, beyond [`MAX_USER_KEY_READS`]: the one `values()` of
+/// `Search\JumplistData`.
+pub const M4_USER_KEY_READS: usize = 1;
+
+/// `Search\JumplistData` below a user's `Software` (an M4 place).
+const USER_JUMPLIST: &str = r"Software\Microsoft\Windows\CurrentVersion\Search\JumplistData";
 
 /// The machine's `AppCompatFlags\Layers`.
 const MACHINE_LAYERS: &str =
@@ -158,10 +194,16 @@ const ROOTS: &[RootSpec] = &[
         r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\UFH\SHC",
         Some(0),
     ),
+    // M4.
+    RootSpec::reg(
+        r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Search\JumplistData",
+        Some(0),
+    ),
 ];
 
-/// The stores as the guard spells them (`purge_guard::containers::M1B_VALUE_CONTAINERS`). `UFH\SHC` is
-/// not one: its values are numbered slots, judged by what they hold.
+/// The stores as the guard spells them: the M1b ones in `purge_guard::containers::M1B_VALUE_CONTAINERS`,
+/// the last (`JumplistData`, M4) in `M4_VALUE_CONTAINERS`. `UFH\SHC` is not one: its values are
+/// numbered slots, judged by what they hold.
 const VALUE_CONTAINERS: &[&str] = &[
     r"*\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers",
     r"HKU\*\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store",
@@ -172,6 +214,8 @@ const VALUE_CONTAINERS: &[&str] = &[
     r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppLaunch",
     r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched",
     r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\ShowJumpView",
+    // M4.
+    r"HKU\*\SOFTWARE\Microsoft\Windows\CurrentVersion\Search\JumplistData",
 ];
 
 /// The `KNOWNFOLDERID`s of folders that are the same for every user (`KnownFolders.h`). A UserAssist
@@ -221,6 +265,7 @@ impl Scanner for RegPrivacy {
             ctx,
             out: Vec::new(),
             seen: Vec::new(),
+            families: None,
         };
         // The machine's compatibility settings. They are no user's: a name that needs a profile's
         // environment to be a path is not decoded there either.
@@ -331,6 +376,9 @@ struct Scan<'s, 'c> {
     out: Vec<Candidate>,
     /// The values offered so far: canonical key (folded) and folded name.
     seen: Vec<(String, String)>,
+    /// The families of the installed packages, read on first need (M4 places); `None` inside when they
+    /// cannot be listed.
+    families: Option<Option<Vec<String>>>,
 }
 
 impl Scan<'_, '_> {
@@ -424,11 +472,26 @@ impl Scan<'_, '_> {
                 self.store_values(&key, PathStore::UserAssist, &values, at_home);
             }
         }
+        // M4: `Search\JumplistData`, outside the M1b budget ([`M4_USER_KEY_READS`]).
+        let jumplist = format!(r"{user}\{USER_JUMPLIST}");
+        if let Some(values) = read_values(ctx, &jumplist) {
+            for value in &values {
+                self.m4_value(&jumplist, value, at_home, true);
+            }
+        }
     }
 
     fn store_values(&mut self, key: &str, store: PathStore, values: &[RegValue], at_home: bool) {
         for value in values {
             self.store_value(key, store, value, at_home);
+        }
+    }
+
+    /// One value of a path-keyed store: the M1b rule, then, for a FeatureUsage value the M1b rule
+    /// leaves, the M4 one.
+    fn store_value(&mut self, key: &str, store: PathStore, value: &RegValue, at_home: bool) {
+        if !self.m1b_value(key, store, value, at_home) && store == PathStore::FeatureUsage {
+            self.m4_value(key, value, at_home, false);
         }
     }
 
@@ -446,23 +509,24 @@ impl Scan<'_, '_> {
         true
     }
 
-    /// The candidate for one value of a path-keyed store, if its name is a path of the app.
-    /// `at_home`: the value is in the interactive user's hive.
-    fn store_value(&mut self, key: &str, store: PathStore, value: &RegValue, at_home: bool) {
+    /// The candidate for one value of a path-keyed store, if its name is a path of the app (the M1b
+    /// rule). `at_home`: the value is in the interactive user's hive. Returns whether the name is a
+    /// path of the app by that rule, whether or not a candidate came of it.
+    fn m1b_value(&mut self, key: &str, store: PathStore, value: &RegValue, at_home: bool) -> bool {
         let ctx = self.ctx;
         if ctx.path_keyed_store(key) != Some(store) {
-            return;
+            return false;
         }
         if !at_home && profile_dependent(store, &value.name) {
-            return;
+            return false;
         }
         let Some(path) = ctx.path_from_value_name(store, &value.name) else {
-            return;
+            return false;
         };
         let own = ctx.inside_install_root(&path).is_some()
             || ctx.fp.exes.iter().any(|e| prefix::is_same(&e.path, &path));
         if !own {
-            return;
+            return false;
         }
         let machine = !key
             .get(..4)
@@ -484,7 +548,7 @@ impl Scan<'_, '_> {
         );
         b = b.path_named_value(store, missing);
         if !b.has_positive_evidence() {
-            return;
+            return true;
         }
         if machine {
             b.cap_at_tier_b("the machine's compatibility layers are settings, not traces");
@@ -496,9 +560,10 @@ impl Scan<'_, '_> {
             .existed_before_blocker()
             .other_app_blockers();
         if !self.first_time(key, &value.name) {
-            return;
+            return true;
         }
         self.out.push(b.build());
+        true
     }
 
     /// The candidate for one slot of `UFH\SHC`, if every string in it is the app's.
@@ -560,6 +625,161 @@ impl Scan<'_, '_> {
         }
         self.out.push(b.build());
     }
+}
+
+/// How a value of an M4 place is the app's.
+enum M4Match {
+    /// Its name is this AUMID of the fingerprint.
+    Aumid(String),
+    /// Its name is this canonical path of one of the app's programs.
+    Path(String),
+}
+
+impl Scan<'_, '_> {
+    /// The candidate for one value of an M4 place (FeatureUsage by AUMID or known folder,
+    /// `Search\JumplistData`), if its name is the app's. `full_path`: a plain full path counts too
+    /// (`JumplistData`; in FeatureUsage the M1b rule has read that form already).
+    fn m4_value(&mut self, key: &str, value: &RegValue, at_home: bool, full_path: bool) {
+        let ctx = self.ctx;
+        let Some(how) = self.m4_match(&value.name, at_home, full_path) else {
+            return;
+        };
+        let target = Target::RegValue {
+            path: key.to_owned(),
+            name: value.name.clone(),
+        };
+        let mut b = ctx.candidate(ID, target, Action::DeleteValue, Category::Privacy);
+        b.new_location(NewLocation::RegPrivacy);
+        let added = match &how {
+            M4Match::Aumid(aumid) => b.chained_ref(Tier::B, aumid),
+            M4Match::Path(path) => b.chained_ref(Tier::A, path),
+        };
+        if !added {
+            return;
+        }
+        match &how {
+            M4Match::Aumid(aumid) => {
+                if let Some(blocker) = ctx.other_apps.anchor_blocker(AnchorKind::Aumid, aumid) {
+                    b.blocker(blocker);
+                }
+            }
+            M4Match::Path(path) => {
+                for blocker in file_blockers(ctx, path) {
+                    b.blocker(blocker);
+                }
+            }
+        }
+        b.baseline_blocker()
+            .existed_before_blocker()
+            .other_app_blockers();
+        if !self.first_time(key, &value.name) {
+            return;
+        }
+        self.out.push(b.build());
+    }
+
+    /// How the value name `name` of an M4 place is the app's, if it is.
+    fn m4_match(&mut self, name: &str, at_home: bool, full_path: bool) -> Option<M4Match> {
+        let ctx = self.ctx;
+        if name.is_empty()
+            || name.chars().count() > MAX_NAME_LEN
+            || name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        if let Some(aumid) = ctx
+            .fp
+            .anchors
+            .aumids
+            .iter()
+            .find(|a| plain_aumid(a) && prefix::eq_ci(a, name))
+        {
+            // A packaged app's AUMID: its usage is its own while the package is there for anybody.
+            if let Some((family, _)) = aumid.split_once('!')
+                && !self.family_gone(family)
+            {
+                return None;
+            }
+            return Some(M4Match::Aumid(aumid.clone()));
+        }
+        let path = if name.starts_with('{') {
+            known_folder_path(ctx, name, at_home)?
+        } else if full_path {
+            plain_path(ctx, name)?
+        } else {
+            return None;
+        };
+        own_program(ctx, &path).then_some(M4Match::Path(path))
+    }
+
+    /// Whether no package of `family` is installed for anybody; `false` when the packages cannot be
+    /// listed (one warning per scan).
+    fn family_gone(&mut self, family: &str) -> bool {
+        let ctx = self.ctx;
+        let families = self
+            .families
+            .get_or_insert_with(|| match ctx.sys.packages() {
+                Ok(packages) => Some(packages.into_iter().map(|p| p.family).collect()),
+                Err(e) => {
+                    ctx.ext.warn(
+                        ID,
+                        format!(
+                            "the installed packages could not be listed ({e}); no packaged app's \
+                             FeatureUsage or JumplistData value is offered"
+                        ),
+                    );
+                    None
+                }
+            });
+        families
+            .as_ref()
+            .is_some_and(|families| !families.iter().any(|f| prefix::eq_ci(f, family)))
+    }
+}
+
+/// Whether `aumid` can be one value name standing for one app: not empty, no blank around it, at most
+/// [`MAX_NAME_LEN`] characters, no separator and no control character.
+fn plain_aumid(aumid: &str) -> bool {
+    !aumid.is_empty()
+        && aumid.trim() == aumid
+        && aumid.chars().count() <= MAX_NAME_LEN
+        && !aumid.contains(prefix::SEP)
+        && !aumid.chars().any(char::is_control)
+}
+
+/// The canonical path a known-folder name (`{FOLDERID_...}\rest`) stands for, when it is a plain one:
+/// a known GUID the source can name, a `\` after it, no `%`, no `.`/`..` segment, nothing the guard
+/// resolves on the way. Outside the interactive user's hive (`at_home` false) only the folders that
+/// are the same for every user are decoded.
+fn known_folder_path(ctx: &ScanCtx<'_>, name: &str, at_home: bool) -> Option<String> {
+    let end = name.find('}')?;
+    let (guid, rest) = name.split_at(end + 1);
+    if !at_home
+        && !MACHINE_FOLDER_GUIDS
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(guid))
+    {
+        return None;
+    }
+    if !rest.starts_with(prefix::SEP)
+        || name.contains(['%', '/'])
+        || prefix::segments(rest).any(|s| s == "." || s == "..")
+    {
+        return None;
+    }
+    // The framework's known-folder decoder is UserAssist's, whose names are ROT13: the name is handed
+    // to it in that spelling (ROT13 is its own inverse, so it decodes back to `name`).
+    let path = ctx.path_from_value_name(PathStore::UserAssist, &rot13(name))?;
+    // Nothing resolved on the way: the canonical path still ends in the name's own segments.
+    let tail = prefix::fold(rest);
+    prefix::fold(&path).ends_with(&tail).then_some(path)
+}
+
+/// Whether `path` is the app's by its path: at or under an InstallRoot, or a file of the exe set, and
+/// not a file of the user's own that outlived the uninstall.
+fn own_program(ctx: &ScanCtx<'_>, path: &str) -> bool {
+    (ctx.inside_install_root(path).is_some() || ctx.is_app_file(path))
+        && !ctx.survived_unproven(path)
 }
 
 /// One string of a `UFH\SHC` record as a canonical full drive path; `None` when it is anything else
@@ -633,11 +853,14 @@ mod tests {
     #[test]
     fn roots_are_well_formed_and_the_stores_are_guard_containers() {
         assert!(ROOTS.iter().all(RootSpec::is_well_formed));
-        for container in VALUE_CONTAINERS {
-            assert!(
-                purge_guard::containers::M1B_VALUE_CONTAINERS.contains(container),
-                "{container}"
-            );
+        for (i, container) in VALUE_CONTAINERS.iter().enumerate() {
+            // The nine M1b stores, then `JumplistData` (M4).
+            let table = if i < 9 {
+                purge_guard::containers::M1B_VALUE_CONTAINERS
+            } else {
+                purge_guard::containers::M4_VALUE_CONTAINERS
+            };
+            assert!(table.contains(container), "{container}");
             let folded = container.to_ascii_lowercase();
             assert!(
                 ROOTS.iter().any(|r| {
@@ -647,8 +870,19 @@ mod tests {
                 "{container}"
             );
         }
-        // Every store of C-PATHSTORES but SharedDLLs and Installer\Folders.
-        assert_eq!(VALUE_CONTAINERS.len(), 9);
+        // Every store of C-PATHSTORES but SharedDLLs and Installer\Folders, and `JumplistData`.
+        assert_eq!(VALUE_CONTAINERS.len(), 10);
+    }
+
+    #[test]
+    fn plain_aumids() {
+        assert!(plain_aumid("Vendor.App"));
+        assert!(plain_aumid("Vendor.App_abcdefgh12345!App"));
+        assert!(!plain_aumid(""));
+        assert!(!plain_aumid(" Vendor.App"));
+        assert!(!plain_aumid(r"..\Vendor.App"));
+        assert!(!plain_aumid("Vendor.App\u{7}"));
+        assert!(!plain_aumid(&"a".repeat(MAX_NAME_LEN + 1)));
     }
 
     #[test]
