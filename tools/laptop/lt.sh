@@ -11,7 +11,12 @@
 # target dir (a shared one let parallel worktrees leak into each other's builds): E:\ or C:\purge-lt\t\<name>,
 # on whichever drive had more room when it was made (tools/laptop/lt-target.ps1). Run --clean when a worktree is
 # done; the laptop has little disk. Cargo's exit code is passed through. The ssh session there is elevated, so a
-# test that needs an unelevated process fails there (undo_tests::no_privilege_or_impersonation_outlives_a_request).
+# test that needs an unelevated process fails there (undo_tests::no_privilege_or_impersonation_outlives_a_request),
+# and so do four purge-exec ACL tests, because admin rights get past the denials they set up
+# (act_fs::tests::{a_recorded_owner_the_token_cannot_assign_falls_back_to_the_default_owner,
+# a_recreated_directory_has_its_recorded_times_attributes_and_whole_descriptor,
+# nested_delete_child_then_empty_parent_and_undo_parent_first}, gate::tests::a_directory_whose_delete_is_denied_is_locked_not_failed).
+# Run purge-exec unelevated (CI) to judge it.
 #   tools/laptop/lt.sh . build --release -p purge-ui
 #   tools/laptop/lt.sh E:/purge-ui-wt/m4 test --release -p purge-scan
 #   tools/laptop/lt.sh E:/purge-ui-wt/m4 --fetch Purge.exe purge-engine.exe purge-broker.exe
