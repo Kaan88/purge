@@ -94,6 +94,7 @@ impl Broker {
                             failed,
                             removed: 0,
                             cancelled: false,
+                            warnings: Vec::new(),
                         }))
                     }
                 }
@@ -237,6 +238,7 @@ fn many_failed_programs_are_listed_up_to_five_then_counted() {
         failed,
         removed: 3,
         cancelled: false,
+        warnings: Vec::new(),
     }));
     let lines = m.failed_lines();
     assert_eq!(lines.len(), MAX_FAILED_SHOWN + 1);
@@ -245,6 +247,83 @@ fn many_failed_programs_are_listed_up_to_five_then_counted() {
     assert_eq!(bar.title, "Nothing new to record.");
     assert!(bar.message.contains("8 could not be recorded"));
     assert!(bar.message.contains("3 old records"));
+}
+
+#[test]
+fn the_runs_own_warnings_are_listed_and_make_the_bar_a_warning() {
+    let mut m = model();
+    m.record_now();
+    m.on_launch(BrokerLaunch::started());
+    let walk = "harvest: the shared reference walk passed its memory cap; each program was walked \
+                on its own";
+    m.on_refreshed(Ok(RefreshResult {
+        recorded: 4,
+        unchanged: 1,
+        failed: vec![],
+        removed: 0,
+        cancelled: false,
+        warnings: vec![Warning {
+            code: "refresh_run".into(),
+            message: walk.into(),
+        }],
+    }));
+    assert_eq!(m.warning_lines(), vec![walk.to_owned()]);
+    assert_eq!(m.warnings().len(), 1);
+    let bar = m.notice().expect("a bar");
+    assert_eq!(bar.title, "Recorded 4 programs.");
+    assert_eq!(
+        bar.severity,
+        Severity::Warning,
+        "a run that warns is not a plain success"
+    );
+    assert!(m.failed_lines().is_empty());
+    assert_eq!(text::warnings_header(1), "Notes of the run (1)");
+
+    // A new run starts with none; seven are listed up to five, then counted.
+    m.on_state(Ok(FingerprintState {
+        programs: 5,
+        recorded: 4,
+        last: Some(NOV_28),
+    }));
+    m.record_now();
+    m.on_launch(BrokerLaunch::started());
+    assert!(
+        m.warning_lines().is_empty(),
+        "the last run's notes go with it"
+    );
+    m.on_refreshed(Ok(RefreshResult {
+        recorded: 0,
+        unchanged: 5,
+        failed: vec![],
+        removed: 0,
+        cancelled: false,
+        warnings: (0..7)
+            .map(|k| Warning {
+                code: "refresh_run".into(),
+                message: format!("note {k}"),
+            })
+            .collect(),
+    }));
+    let lines = m.warning_lines();
+    assert_eq!(lines.len(), MAX_FAILED_SHOWN + 1);
+    assert_eq!(lines.last().map(String::as_str), Some("and 2 more"));
+}
+
+#[test]
+fn a_run_without_warnings_is_a_success() {
+    let mut m = model();
+    m.record_now();
+    m.on_launch(BrokerLaunch::started());
+    m.on_refreshed(Ok(RefreshResult {
+        recorded: 2,
+        unchanged: 0,
+        failed: vec![],
+        removed: 0,
+        cancelled: false,
+        warnings: Vec::new(),
+    }));
+    assert_eq!(m.notice().map(|b| b.severity), Some(Severity::Success));
+    assert!(m.warning_lines().is_empty());
 }
 
 #[test]
@@ -300,6 +379,7 @@ fn a_result_that_says_cancelled_is_a_stop_too() {
         failed: vec![],
         removed: 0,
         cancelled: true,
+        warnings: Vec::new(),
     }));
     assert_eq!(calls, vec![RecordsCall::State]);
     assert_eq!(
@@ -409,6 +489,7 @@ fn answers_out_of_turn_change_nothing() {
             failed: vec![],
             removed: 0,
             cancelled: false,
+            warnings: Vec::new(),
         }))
         .is_empty()
     );

@@ -25,7 +25,7 @@
 
 use purge_model::{ProgramId, ScanMode};
 use purge_rpc::error::{ErrorData, NOT_AVAILABLE_YET};
-use purge_rpc::methods::{FingerprintState, Progress, RefreshFailure, RefreshResult};
+use purge_rpc::methods::{FingerprintState, Progress, RefreshFailure, RefreshResult, Warning};
 
 use crate::CallError;
 use crate::broker_link::BrokerLaunch;
@@ -142,6 +142,11 @@ pub mod text {
         format!("and {n} more")
     }
 
+    /// Over what the run as a whole met (`RefreshResult::warnings`).
+    pub fn warnings_header(n: usize) -> String {
+        format!("Notes of the run ({n})")
+    }
+
     /// The one-time bar on the Programs page.
     pub const PROGRAMS_BAR: &str = "Purge can find leftovers of a program removed outside it only if it recorded the program first.";
 }
@@ -206,6 +211,8 @@ pub struct RecordsModel {
     probed: Option<(u32, u32)>,
     step: Option<Step>,
     failed: Vec<RefreshFailure>,
+    /// What the last run as a whole met (`RefreshResult::warnings`).
+    warnings: Vec<Warning>,
     notice: Option<InfoBar<RecordsAction>>,
     /// The broker's words when it cannot record yet.
     unavailable: Option<String>,
@@ -219,6 +226,7 @@ impl std::fmt::Debug for RecordsModel {
             .field("state", &self.state)
             .field("probed", &self.probed)
             .field("failed", &self.failed.len())
+            .field("warnings", &self.warnings.len())
             .field("unavailable", &self.unavailable)
             .field("bar_seen", &self.bar_seen)
             .finish_non_exhaustive()
@@ -237,6 +245,7 @@ impl RecordsModel {
             probed: None,
             step: None,
             failed: Vec::new(),
+            warnings: Vec::new(),
             notice: None,
             unavailable: None,
             bar_seen,
@@ -331,6 +340,26 @@ impl RecordsModel {
         lines
     }
 
+    /// What the last run as a whole met (the broker's `refresh_run` warnings: the shared walk
+    /// passing its memory cap, the inventory, the baseline).
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
+    /// The run's warnings as the card lists them: at most [`MAX_FAILED_SHOWN`], then "and N more".
+    pub fn warning_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .warnings
+            .iter()
+            .take(MAX_FAILED_SHOWN)
+            .map(|w| w.message.clone())
+            .collect();
+        if self.warnings.len() > MAX_FAILED_SHOWN {
+            lines.push(text::failed_more(self.warnings.len() - MAX_FAILED_SHOWN));
+        }
+        lines
+    }
+
     /// The card's bar for the last run, if any.
     pub fn notice(&self) -> Option<&InfoBar<RecordsAction>> {
         self.notice.as_ref()
@@ -409,6 +438,7 @@ impl RecordsModel {
         if launch.started {
             self.phase = RecordsPhase::Recording;
             self.failed.clear();
+            self.warnings.clear();
             return vec![RecordsCall::Refresh];
         }
         self.phase = RecordsPhase::Idle;
@@ -466,11 +496,12 @@ impl RecordsModel {
         match result {
             Ok(r) if r.cancelled => {
                 self.failed = r.failed;
+                self.warnings = r.warnings;
                 self.notice = Some(stopped_bar());
                 self.read_state()
             }
             Ok(r) => {
-                let severity = if r.failed.is_empty() {
+                let severity = if r.failed.is_empty() && r.warnings.is_empty() {
                     Severity::Success
                 } else {
                     Severity::Warning
@@ -482,6 +513,7 @@ impl RecordsModel {
                     true,
                 ));
                 self.failed = r.failed;
+                self.warnings = r.warnings;
                 self.read_state()
             }
             Err(CallError::Cancelled) => {

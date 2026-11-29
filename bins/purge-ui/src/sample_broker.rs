@@ -162,6 +162,15 @@ fn sample_refresh_failure(name: &str) -> Option<&'static str> {
         .then_some("It could not be read: its registry entry changed while Purge read it.")
 }
 
+/// How many programs the sample's shared reference walk holds: a refresh over more passes the cap
+/// and warns as the broker does (M4-PREHARVEST-R2, `RefreshResult::warnings` with code
+/// `refresh_run`), so the records card shows a run's warnings on `--sample`.
+const SAMPLE_WALK_PROGRAMS: usize = 3;
+
+/// The broker's warning when the shared reference walk passed its memory cap (`purge-engine`'s
+/// `harvest_many`).
+const SAMPLE_WALK_WARNING: &str = "harvest: the shared reference walk passed its memory cap; each                                    program was walked on its own";
+
 /// Now, as a `FILETIME`.
 fn file_time_now() -> purge_model::FileTime {
     const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
@@ -533,6 +542,9 @@ impl SampleBroker {
         v["failed"] = json!(failed);
         v["removed"] = json!(0);
         v["cancelled"] = json!(false);
+        if total > SAMPLE_WALK_PROGRAMS {
+            v["warnings"] = json!([{"code": "refresh_run", "message": SAMPLE_WALK_WARNING}]);
+        }
         (false, steps, decode(v).map(Answer::Refresh))
     }
 
@@ -1176,6 +1188,7 @@ mod tests {
         };
         assert_eq!(done.recorded, 1);
         assert!(!done.cancelled);
+        assert!(done.warnings.is_empty(), "one program: the walk is shared");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].program_id, Some(pid()));
         assert!(lines[0].phase.contains("7-Zip"), "{}", lines[0].phase);
@@ -1233,6 +1246,10 @@ mod tests {
         assert_eq!(done.failed.len(), 1);
         assert!(done.failed[0].program.name.starts_with("{E7F8"));
         assert!(done.failed[0].reason.starts_with("It could not be read"));
+        // Four programs pass the sample walk's cap: the run warns as the broker does.
+        assert_eq!(done.warnings.len(), 1);
+        assert_eq!(done.warnings[0].code, "refresh_run");
+        assert!(done.warnings[0].message.contains("memory cap"));
 
         // A fresh session cancelled after its first program.
         let (tx, rx) = channel();

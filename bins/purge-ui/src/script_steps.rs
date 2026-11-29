@@ -3623,7 +3623,17 @@ fn records_steps() -> Vec<Step> {
                     failed.starts_with("{E7F8") && failed.contains("It could not be read"),
                     format!("RecordFailedText_1 says {failed:?}"),
                 )?;
-                Ok(format!("{state}; {failed}"))
+                // The sample's run passes its shared walk's cap and warns, as the broker does
+                // (M4-PREHARVEST-R2): the card lists the run's own warning.
+                let note = app
+                    .ctl(Id("RecordWarningText", 1))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    note.starts_with("harvest: the shared reference walk"),
+                    format!("RecordWarningText_1 says {note:?}"),
+                )?;
+                Ok(format!("{state}; {failed}; {note}"))
             },
             settle: 9000,
         },

@@ -131,7 +131,7 @@ What the rig relies on (UI-RIG, 2026-11-25):
   place with `RecordProgressText` (the broker's "Recording 37 of 151: <name>") and `RecordProgressBar` (Progress).
   The run's bar is `InfoBarHost` in the card ("Recorded 9 programs. …", "Recording stopped. …", "Not available
   yet. …"), closed by `RecordBarClose`; the programs it could not record are `RecordFailedText_n` ("<name>:
-  <reason>", at most five, then "and N more"). `RecordAutoSwitch` is absent until the broker records on its own
+  <reason>", at most five, then "and N more"), and what the run as a whole met (`RefreshResult.warnings`) is `RecordWarningText_n` under "Notes of the run (n)", listed the same way. `RecordAutoSwitch` is absent until the broker records on its own
   (M4-PREHARVEST step 2). Programs: the one-time bar `InfoBarHost_n` "Purge can find leftovers of a program removed
   outside it only if it recorded the program first." with `BarButton_1` "Record now" (opens Settings) and
   `BarClose_1`; once either is used it never shows again (`records_bar=seen` in `ui-settings.ini`). A removed row

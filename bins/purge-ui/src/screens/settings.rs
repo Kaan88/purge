@@ -717,6 +717,10 @@ fn records_height(ui: &mut Ui, m: &Model, w: f32) -> f32 {
     if !failed.is_empty() {
         h += RECORDS_LINE * (failed.len() + 1) as f32 + 8.0;
     }
+    let notes = r.warning_lines();
+    if !notes.is_empty() {
+        h += RECORDS_LINE * (notes.len() + 1) as f32 + 8.0;
+    }
     h + 6.0
 }
 
@@ -733,7 +737,7 @@ fn records_bar<A>(bar: &purge_ui_model::info_bar::InfoBar<A>) -> mdshared_ui::in
 /// The records card (`CardRecords`): `RecordStateText`, `RecordNowButton` or, while a run goes
 /// on, `RecordCancelButton` with `RecordProgressText` and `RecordProgressBar`; the run's bar
 /// (`InfoBarHost`, closed with `RecordBarClose`); and the programs it could not record
-/// (`RecordFailedText_n`). Nothing of it is declared once scrolled out of `view`.
+/// (`RecordFailedText_n`), then what the run as a whole met (`RecordWarningText_n`). Nothing of it is declared once scrolled out of `view`.
 fn records_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
     use purge_ui_model::records::{RecordsPhase, text};
     let pal = ui.pal;
@@ -848,6 +852,39 @@ fn records_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
             if seen(y, RECORDS_LINE) {
                 ui.text(
                     Id("RecordFailedText", k as u32 + 1),
+                    Face::Ui,
+                    12.0,
+                    x,
+                    y + 10.0,
+                    &shown,
+                    pal.muted,
+                    tw,
+                );
+                ui.say_whole(line);
+            }
+            y += RECORDS_LINE;
+        }
+        y += 8.0;
+    }
+
+    // What the run as a whole met (`RefreshResult::warnings`).
+    let notes = r.warning_lines();
+    if !notes.is_empty() {
+        ui.p.text(
+            Face::Semibold,
+            13.0,
+            x,
+            y + 10.0,
+            &text::warnings_header(r.warnings().len()),
+            pal.text,
+            tw,
+        );
+        y += RECORDS_LINE;
+        for (k, line) in notes.iter().enumerate() {
+            let shown = ui.p.elide(Face::Ui, 12.0, line, tw);
+            if seen(y, RECORDS_LINE) {
+                ui.text(
+                    Id("RecordWarningText", k as u32 + 1),
                     Face::Ui,
                     12.0,
                     x,
