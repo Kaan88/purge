@@ -2139,8 +2139,9 @@ fn run_scan_threads<'scope, 'env>(
     // The one reference walk of the scan needs the fingerprint and the matcher only: it starts now
     // and runs beside the inventory and the baseline load; `ScanExt::build_ahead` takes its hits.
     // M4-KB-MATCH: the knowledge packs compiled into this build (the only ones there are, I6). The
-    // aliases of those that apply join the identity; X-KB and its pass over every candidate read
-    // the set through `ScanExt::packs`.
+    // aliases of those that apply join the identity (validated scanners match on it with full
+    // evidence, so shipped packs carry none until that evidence is a suggestion: Fable review F2);
+    // X-KB and its pass over every candidate read the set through `ScanExt::packs`.
     let packs = match purge_kb::PackSet::shipped() {
         Ok(set) => Some(set),
         Err(e) => {
@@ -4537,7 +4538,7 @@ mod tests {
             .find(|e| e.kind == purge_model::EvidenceKind::KnowledgeRule)
             .expect("the knowledge rule");
         assert_eq!(kr.detail.get("pack"), Some("mozilla-firefox"));
-        assert_eq!(kr.detail.get("pack_version"), Some("1"));
+        assert_eq!(kr.detail.get("pack_version"), Some("2"));
         assert!(kb_rows(&probe).is_empty());
     }
 }

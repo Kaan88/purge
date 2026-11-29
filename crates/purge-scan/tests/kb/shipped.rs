@@ -69,11 +69,20 @@ fn every_shipped_place_is_under_a_declared_root() {
 
 /// No shipped pack uses what X-KB does not act on in M4: `file_assoc`, `{ver}` (the fingerprint
 /// records no version), or a `match` rule that can never hold (one naming only `Nsis`, which the
-/// fingerprint cannot show).
+/// fingerprint cannot show). Nor what X-KB acts on without the assurance it seems to give (Fable
+/// review F2, F3): `vendor_aliases`, which join the scan's identity and so the vendor matching of
+/// validated scanners (FS-APPDATA, REG-SOFTWARE) with full evidence, an uncapped raising path,
+/// until alias-derived evidence is stamped as a suggestion; and a `match` rule's `signer`, which is
+/// compared with the same vendor strings as `publisher` (a synonym of it), not with a signature.
 #[test]
 fn no_shipped_pack_uses_what_x_kb_ignores() {
     for pack in shipped().packs() {
         assert!(pack.file_assoc.is_empty(), "{}", pack.id);
+        assert!(
+            pack.vendor_aliases.is_empty(),
+            "{}: vendor_aliases are refused in shipped packs",
+            pack.id
+        );
         for t in pack
             .leftovers
             .iter()
@@ -89,6 +98,11 @@ fn no_shipped_pack_uses_what_x_kb_ignores() {
             );
         }
         for rule in &pack.r#match {
+            assert!(
+                rule.signer.is_empty(),
+                "{}: signer is a synonym of publisher, refused in shipped packs",
+                pack.id
+            );
             assert!(
                 rule.installer.is_empty()
                     || rule.installer.iter().any(|k| *k != InstallerKind::Nsis),

@@ -1,6 +1,6 @@
 {
   "id": "mozilla-firefox",
-  "version": 1,
+  "version": 2,
   "title": "Mozilla Firefox",
   "match": [
     { "program": "Mozilla Firefox", "arp_name": "Mozilla Firefox (*)", "publisher": ["Mozilla", "Mozilla Corporation"] },
@@ -14,12 +14,11 @@
     "%PROGRAMDATA%\\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38\\updates",
     "%PROGRAMDATA%\\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38"
   ],
-  "protect": [
+  "protect": [],
+  "user_data": [
+    "%APPDATA%\\Mozilla\\Firefox\\Profiles",
     "%APPDATA%\\Mozilla\\Firefox\\profiles.ini",
     "%APPDATA%\\Mozilla\\Firefox\\installs.ini"
-  ],
-  "user_data": [
-    "%APPDATA%\\Mozilla\\Firefox\\Profiles"
   ],
   "file_assoc": [],
   "max_weight": 4

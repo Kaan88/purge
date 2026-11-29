@@ -84,7 +84,9 @@ A location is a place token, then segments: `%LOCALAPPDATA%\Mozilla\updates\{ins
   characters, `max_weight` outside 1 to 4, more than 64 rules in a list, a ProgID prefix that is an
   extension or a Windows namespace (`CLSID`, `Microsoft.`, …).
 
-Protective rules are held to the form only, not to the deny list: they can only lower.
+Protective rules are held to the form only, not to the deny list: they never make a row Safe or ticked. (A Weak
+vendor-product folder row they mark as user data is shown Likely by the policy's product-data-folder rule, still
+unticked.)
 
 ## What X-KB does with a pack
 
@@ -96,7 +98,14 @@ Protective rules are held to the form only, not to the deny list: they can only 
 - `user_data`: a row at, inside, or containing the place (while it exists) becomes unticked user data.
 - `protect`: a row at or inside the place is Blocked ("Kept: knowledge pack <id> protects this location"); a
   row that contains it becomes unticked user data.
-- `vendor_aliases` join the scan's identity. `file_assoc` and `{ver}` are not used in M4.
+- `vendor_aliases` join the scan's identity, which validated scanners (FS-APPDATA, REG-SOFTWARE) match vendor
+  folders and keys on with full evidence: an uncapped raising path. **Shipped packs may not use aliases** until
+  alias-derived evidence is stamped as a suggestion (`crates/purge-scan/tests/kb/shipped.rs`).
+- `signer` is compared with the same vendor strings as `publisher`, not with a signature: for now it is a
+  synonym of `publisher` and gives no signer assurance, so **shipped packs may not use it** either.
+- When another scanner has any row on a target the pack names, the pack's row is dropped, whatever its action:
+  a pack quarantine row gives way to another scanner's delete-if-empty row there (errs safe).
+- `file_assoc` and `{ver}` are not used in M4.
 
 ## The shipped packs
 
@@ -106,7 +115,7 @@ examples (docs/M4_PLAN.md F6); nothing from Winapp2 or BleachBit.
 | Pack | Rule | Source |
 |---|---|---|
 | `mozilla-firefox` | leftover `%PROGRAMDATA%\Mozilla-1de4eec8-…\updates\{install_hash}`, its two parents delete-if-empty | `vm/truth/frozen/firefox` (`ProgramData\Mozilla-<guid>` is a leftover; `updates\308046B0AF4A39CB` inside it) |
-| | user data `%APPDATA%\Mozilla\Firefox\Profiles`; protect `profiles.ini`, `installs.ini` | `vm/truth/labels/firefox.json` (the profile store is user data); F6 |
+| | user data `%APPDATA%\Mozilla\Firefox\Profiles`, `profiles.ini`, `installs.ini` (v2: kept by default, removable with the profiles; v1 protected the two files, which left them naming deleted profiles when the user ticked the profiles) | `vm/truth/labels/firefox.json` (the profile store is user data); F6 |
 | `vscode`, `vscode-insiders` | user data `%APPDATA%\Code\User`, `Backups`, `%USERPROFILE%\.vscode` (the Insiders build: its own folders) | `vm/truth/labels/vscode.json` (`Roaming\Code`: settings, hot-exit backups; `~\.vscode`: extensions); F6 |
 | `notepad-plus-plus` | user data `%APPDATA%\Notepad++\backup` | `vm/truth/labels/npp.json` (`backup\` holds unsaved documents); F6 |
 | `git` | user data `~\.bash_history`, `.minttyrc`, `.lesshst`, `.viminfo` | `vm/truth/labels/git.json` (Git Bash and mintty dotfiles are user data) |

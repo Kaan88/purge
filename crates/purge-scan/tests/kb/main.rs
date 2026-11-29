@@ -7,7 +7,7 @@
 //!   `user_data` marks and `protect` blocks the rows of any scanner; a pack adds rows, it never
 //!   changes another scanner's;
 //! - `firefox`: the shipped Mozilla pack on a Firefox machine (only this install's update folder,
-//!   `profiles.ini` kept while a profile stays);
+//!   `profiles.ini` and `installs.ini` unticked user data, never Blocked);
 //! - `vscode`: the VS Code and VS Code Insiders packs never touch each other's folders;
 //! - `common`: the common test list of a scanner (§5.2);
 //! - `shipped`: every shipped pack passes the lint and names only places X-KB declares.

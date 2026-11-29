@@ -63,53 +63,63 @@ fn the_mozilla_rules_attribute_only_the_harvested_install_hashs_updates() {
     );
 }
 
-/// `profiles.ini` (and `installs.ini`) are kept while a profile directory stays: a row of any
-/// scanner on either is Blocked by the pack. The profiles are user data, and the whole profile
-/// store is the user's own choice (unticked user data), never the pack's. Stricter than "while a
-/// profile stays": the pack format has no condition, so the two files are kept whether or not a
-/// profile is left.
+/// `profiles.ini` and `installs.ini` are kept by default while a profile directory stays: a row of
+/// any scanner on either is unticked user data (never Safe, never ticked in any mode), as are the
+/// profiles and the whole profile store. They are not Blocked (Fable review F1): a user who ticks
+/// the profiles must be able to tick the two files that point at them too, or the next Firefox
+/// install reads a `profiles.ini` naming folders that are gone and loads no profile. With no
+/// profile directory left the two files are the same unticked user data, still the user's choice.
 #[test]
 fn profiles_ini_is_kept_while_a_profile_directory_stays() {
     let profile = format!(r"{}\Profiles\abcd1234.default-release", ff_roaming());
+    let ini = |file: &str| format!(r"{}\{file}", ff_roaming());
     let rows = || {
         vec![
-            safe_path(
-                "FS-APPDATA",
-                &format!(r"{}\profiles.ini", ff_roaming()),
-                Category::AppData,
-            ),
-            safe_path(
-                "FS-APPDATA",
-                &format!(r"{}\installs.ini", ff_roaming()),
-                Category::AppData,
-            ),
+            safe_path("FS-APPDATA", &ini("profiles.ini"), Category::AppData),
+            safe_path("FS-APPDATA", &ini("installs.ini"), Category::AppData),
             safe_path("FS-APPDATA", &ff_roaming(), Category::AppData),
             safe_path("FS-APPDATA", &profile, Category::AppData),
         ]
     };
+    let kept_unticked = |after: &[purge_model::Candidate], path: &str, what: &str| {
+        let c = at(after, path).unwrap_or_else(|| panic!("{what} {path}: {:#?}", spots(after)));
+        assert_eq!(c.category, Category::UserData, "{what} {path}");
+        assert!(c.blockers.contains(&Blocker::UserData), "{what} {path}");
+        assert!(
+            !c.blockers
+                .iter()
+                .any(|b| matches!(b, Blocker::DenyListed { .. })),
+            "{what} {path}: {c:#?}"
+        );
+        assert_eq!(band(c), Band::Likely, "{what} {path}: {c:#?}");
+        for (mode, verify_gone) in every_situation() {
+            let (band, ticked) = decided(c, mode, verify_gone);
+            assert_ne!(band, Band::Safe, "{what} {path} {mode:?}");
+            assert_ne!(band, Band::Blocked, "{what} {path} {mode:?}");
+            assert!(!ticked, "{what} {path} {mode:?}");
+        }
+    };
+
+    // A profile directory stays.
     let after = world().settled(rows());
-    for file in ["profiles.ini", "installs.ini"] {
-        let c = at(&after, &format!(r"{}\{file}", ff_roaming())).unwrap();
-        assert_eq!(band(c), Band::Blocked, "{file}: {c:#?}");
-        assert!(c.blockers.contains(&Blocker::DenyListed {
-            rule: "pack:mozilla-firefox".into()
-        }));
-    }
-    for path in [ff_roaming(), profile.clone()] {
-        let c = at(&after, &path).unwrap();
-        assert_eq!(c.category, Category::UserData, "{path}");
-        assert!(c.blockers.contains(&Blocker::UserData), "{path}");
-        assert_eq!(band(c), Band::Likely, "{path}");
+    for path in [
+        ini("profiles.ini"),
+        ini("installs.ini"),
+        ff_roaming(),
+        profile.clone(),
+    ] {
+        kept_unticked(&after, &path, "with a profile");
     }
 
-    // With no profile left the two files are still kept.
+    // No profile directory left: the two files are still unticked user data, not Blocked.
     let bare = machine()
-        .file(&format!(r"{}\profiles.ini", ff_roaming()), 100)
-        .file(&format!(r"{}\installs.ini", ff_roaming()), 100)
+        .file(&ini("profiles.ini"), 100)
+        .file(&ini("installs.ini"), 100)
         .build();
     let after = World::new(bare, firefox(), Some(shipped())).settled(rows());
-    let c = at(&after, &format!(r"{}\profiles.ini", ff_roaming())).unwrap();
-    assert_eq!(band(c), Band::Blocked);
+    for file in ["profiles.ini", "installs.ini"] {
+        kept_unticked(&after, &ini(file), "without a profile");
+    }
 }
 
 /// The whole catalog on the Firefox machine, as the pipeline runs it: one row on this install's

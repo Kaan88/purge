@@ -14,6 +14,10 @@
 //! executables), and its installer kind is the one the fingerprint shows ([`installer_kind`]). A
 //! pack that does not apply adds nothing, marks nothing and blocks nothing.
 //!
+//! `signer` is compared with the same vendor strings as `publisher`, not with a signature, so for
+//! now it is a synonym of `publisher` and gives no signer assurance; shipped packs may not use it
+//! (`tests/kb/shipped.rs`, Fable review F3).
+//!
 //! # What a pack adds (raising rules), and what it can never do
 //!
 //! - `leftovers`: a location that exists now becomes a candidate of X-KB with `KnowledgeRule`
@@ -22,15 +26,27 @@
 //!   directory or file is quarantined, a key deleted, a named value deleted.
 //! - `parent_if_empty`: a directory or key that exists now is offered `RemoveDirIfEmpty`, which
 //!   the executor carries out only when it is empty at its turn.
-//! - `vendor_aliases` feed the identity of the scan ([`with_pack_aliases`]).
+//! - `vendor_aliases` feed the identity of the scan ([`with_pack_aliases`]). That identity is what
+//!   validated scanners match vendor folders and keys on (FS-APPDATA, REG-SOFTWARE), with full
+//!   evidence that is not a suggestion, so an alias is an uncapped raising path. Shipped packs may
+//!   therefore not use aliases (`tests/kb/shipped.rs`, Fable review F2) until alias-derived evidence
+//!   is stamped as a suggestion; the code path stays for that.
 //! - `file_assoc` is not used in M4: the app's ProgIDs come from its fingerprint (CLS-PROGID), and
 //!   reading ProgIDs by prefix would mean listing a whole Classes root.
 //!
-//! Every raising candidate is suggestion-only three times over: `KnowledgeRule` is Tier B and a
-//! suggestion to the policy (`purge_policy::band::is_suggestion`), a `Signature` candidate is at most
-//! Likely, and X-KB is in `UNVALIDATED_SCANNERS` (I5). So no pack rule makes anything Safe or
-//! ticked, in any mode (I6). A pack only adds rows that **no other scanner** found ([`settle`]): the
-//! row of another scanner on the same target is left exactly as that scanner made it.
+//! Every candidate X-KB itself emits is suggestion-only three times over: `KnowledgeRule` is Tier B
+//! and a suggestion to the policy (`purge_policy::band::is_suggestion`), a `Signature` candidate is
+//! at most Likely, and X-KB is in `UNVALIDATED_SCANNERS` (I5). So no `leftovers` or
+//! `parent_if_empty` rule makes anything Safe or ticked, in any mode (I6), even a delete-if-empty
+//! container the rest of the plan empties (`EmptyAfterPlan`, `purge-plan/tests/m4_kb.rs`). This
+//! does not cover `vendor_aliases` (above). A pack only adds rows that **no other scanner** found
+//! ([`settle`]): the row of another scanner on the same target is left exactly as that scanner made
+//! it.
+//!
+//! The dedupe is by target, whatever the action: when another scanner has only a delete-if-empty
+//! row on a target the pack names as a leftover (quarantine), the pack's quarantine row is dropped
+//! and the delete-if-empty row stays. That errs safe: the folder is removed only if empty, never
+//! taken whole on the pack's word (Fable review F5).
 //!
 //! A location is only offered when it expands to a well-formed, canonical location (placeholders
 //! take only values of their own shape from the fingerprint, a wildcard only a single name read from
@@ -50,7 +66,10 @@
 //!   pack's.
 //!
 //! A delete-if-empty candidate that contains L is left alone (L keeps it from being empty). Protective
-//! rules only lower: they add blockers and make the category stricter, nothing else.
+//! rules add blockers and make the category stricter, nothing else; they never make a row Safe or
+//! ticked, but they can lift a row from Weak to Likely (Fable review F6): a Weak path row with
+//! `ProductSubfolderOfVendor` evidence that becomes user data meets the policy's product-data-folder
+//! rule (`purge_policy::band`, "the app's own data folder") and is shown Likely, still unticked.
 //!
 //! # Placeholders
 //!
@@ -189,7 +208,8 @@ pub fn installer_kind(fp: &Fingerprint) -> InstallerKind {
 
 /// `app` with the `vendor_aliases` of the packs that apply to `fp`'s app added to its identity
 /// (ENGINE_PLAN.md §5.9: a raising rule, from the compiled-in set only). Unchanged without packs or
-/// aliases.
+/// aliases. Validated scanners match on the result with full evidence, so shipped packs may not use
+/// aliases yet (see the module docs).
 pub fn with_pack_aliases(
     mut app: AppIdentityView,
     packs: Option<&PackSet>,
@@ -629,7 +649,8 @@ fn push_blocker(candidate: &mut Candidate, blocker: Blocker) {
 }
 
 /// The `UserData` soft blocker and category; the harm becomes at least the user-data harm of the
-/// action.
+/// action. Never Safe or ticked after this, but a Weak path row with `ProductSubfolderOfVendor`
+/// evidence is shown Likely by the policy's product-data-folder rule (see the module docs).
 fn mark_user_data(candidate: &mut Candidate) {
     push_blocker(candidate, Blocker::UserData);
     candidate.category = Category::UserData;
