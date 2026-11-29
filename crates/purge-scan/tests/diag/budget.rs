@@ -101,7 +101,10 @@ fn budget_key_opens_and_dir_lists() {
     let (opens, lists, files, found) = reads(&world, &RegDiag);
     assert_eq!(found, 2 * N, "candidates");
     assert_eq!((lists, files), (0, 0), "REG-DIAG reads no file");
-    let budget = 2 + 3 + 1 + 2 * N as u64 + N as u64;
+    // M4-SCAN-REG2 adds the M4 places' listings: `DiagnosedApplications` and the one user's audio
+    // records (both absent here); no publisher is named by a hit, so none is opened.
+    let m4 = 2;
+    let budget = 2 + 3 + 1 + 2 * N as u64 + N as u64 + m4;
     assert!(
         opens <= budget,
         "REG-DIAG: {opens} key opens (budget {budget})"

@@ -177,7 +177,8 @@ fn feature_usage_path_form_only() {
     ] {
         let key = feature_usage(SID, store);
         fx.set_value(&key, &exe, RegData::from_dword(4));
-        // AUMIDs, the app's own among them, are never matched here.
+        // AUMIDs, the app's own among them, are never matched by the M1b rule (the app's own is by the
+        // M4 place, below).
         fx.set_value(&key, "Vendor.App", RegData::from_dword(4));
         fx.set_value(&key, "Microsoft.Windows.Explorer", RegData::from_dword(9));
     }
@@ -189,7 +190,18 @@ fn feature_usage_path_form_only() {
     );
     let mut world = World::new(fx);
     world.fp.anchors.aumids = vec!["Vendor.App".into()];
-    let found = world.privacy();
+    // M4-SCAN-REG2: the app's AUMID is read by the M4 place of FeatureUsage (stamped, never Safe,
+    // `tests/reg2/privacy.rs`); the M1b candidates are the four path ones, as before.
+    let (m4, found): (Vec<_>, Vec<_>) = world.privacy().into_iter().partition(|c| {
+        c.evidence
+            .iter()
+            .any(|e| purge_scan::framework::NewLocation::of(e).is_some())
+    });
+    assert_eq!(m4.len(), 4, "{m4:#?}");
+    assert!(
+        m4.iter().all(|c| spot(c).ends_with("|Vendor.App")),
+        "{m4:#?}"
+    );
     assert_eq!(found.len(), 4, "{found:#?}");
     for store in [
         "AppBadgeUpdated",

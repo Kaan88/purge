@@ -1,12 +1,13 @@
 //! REG-PRIVACY: the key-open budget (M1B_DESIGN.json `budgets`: "REG-PRIVACY at most 24 keys per
-//! loaded user"), plus one read of the machine's `AppCompatFlags\Layers`. The shared walk is not used.
+//! loaded user"), plus one read of the machine's `AppCompatFlags\Layers`, plus `M4_USER_KEY_READS` per
+//! user for the M4 places (M4-SCAN-REG2: the `Search\JumplistData` listing). The shared walk is not used.
 //!
 //! What is counted: every `values()`, `subkeys()` and `key_info()` call of one scan. Apart from them the
 //! scan reads each offered value once more with `value()`: the framework's rule about what a value holds
 //! (`CandidateBuilder::build`), at most one per candidate.
 
 use purge_scan::framework::{AppIdentityView, Scanner};
-use purge_scan::reg_privacy::{MAX_USER_KEY_READS, RegPrivacy};
+use purge_scan::reg_privacy::{M4_USER_KEY_READS, MAX_USER_KEY_READS, RegPrivacy};
 use purge_source::fixture::Fixture;
 use purge_source::metered::{Meter, MeteredRegistry, Op};
 use purge_source::types::RegData;
@@ -115,7 +116,7 @@ fn budget_reads_every_user_assist_guid_windows_keeps() {
     const WINDOWS_GUIDS: usize = 9;
     const _: () = assert!(FIXED_READS + 1 + WINDOWS_GUIDS <= MAX_USER_KEY_READS);
     let users = USERS.len() as u64;
-    let budget = MAX_USER_KEY_READS as u64 * users + 1;
+    let budget = (MAX_USER_KEY_READS + M4_USER_KEY_READS) as u64 * users + 1;
     let (keys, _, found, warnings) = scan(busy(3, WINDOWS_GUIDS));
     assert!(keys <= budget, "{keys} key reads (budget {budget})");
     // Per user: 8 path-store values, one UserAssist entry per GUID, 1 UFH slot; once: the machine's
@@ -130,7 +131,7 @@ fn budget_reads_every_user_assist_guid_windows_keeps() {
 #[test]
 fn budget_key_opens() {
     let users = USERS.len() as u64;
-    let budget = MAX_USER_KEY_READS as u64 * users + 1;
+    let budget = (MAX_USER_KEY_READS + M4_USER_KEY_READS) as u64 * users + 1;
     let (keys, values, found) = reads(busy(200, 2));
     // Per user: 8 path-store values (MuiCache, PCA x2, Layers, FeatureUsage x4), 2 UserAssist entries,
     // 1 UFH slot; once: the machine's Layers value.
@@ -156,7 +157,7 @@ fn budget_key_opens() {
 #[test]
 fn budget_holds_with_many_user_assist_guids() {
     let users = USERS.len() as u64;
-    let budget = MAX_USER_KEY_READS as u64 * users + 1;
+    let budget = (MAX_USER_KEY_READS + M4_USER_KEY_READS) as u64 * users + 1;
     let (keys, _, found, warnings) = scan(busy(3, 40));
     assert!(keys <= budget, "{keys} key reads (budget {budget})");
     // Within the budget: every read left after the fixed stores is a `Count` key.
