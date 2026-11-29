@@ -17,16 +17,24 @@
 //! [`purge_client::sample_history`], and every call that would change the PC (`undo.run`,
 //! `journal.resume`, `journal.rollback`, `quarantine.purge`) answers
 //! [`purge_client::sample::NOT_LIVE`].
+//!
+//! **The records card (M4-EXT-UI, docs/M4_PLAN.md F3)** of the Settings page is wired here too, as
+//! [`Owner::Records`]: "Record now" launches the broker, sends `fingerprints.refresh` (its
+//! `refresh.progress` goes to the card, Cancel is its `$/cancel`), then `fingerprints.state`, and
+//! gives the broker back. With sample data it runs over the flow's sample session
+//! ([`crate::sample_broker`]), which answers both methods as the broker does. Before a run the
+//! card's line counts the listed programs the fingerprint-store probe finds a record of.
 
 use std::collections::HashMap;
 
 use purge_client::sample::NOT_LIVE;
 use purge_client::{Answer, CallId, ClientError, sample_history};
-use purge_rpc::methods::{NoParams, PipeCall, StdioCall};
+use purge_rpc::methods::{NoParams, PipeCall, RefreshParams, StdioCall};
 use purge_ui_model::CallError;
 use purge_ui_model::broker_link::BrokerLaunch;
 use purge_ui_model::history::HistoryCall;
 use purge_ui_model::pipeline::{LaunchResult, LaunchState};
+use purge_ui_model::records::RecordsCall;
 use purge_ui_model::vault::VaultCall;
 
 use super::{Link, Owner, call_error, failure, no_session};
@@ -44,6 +52,9 @@ enum Call {
     VaultUndo,
     VaultExpiring,
     VaultPurge,
+    /// M4-EXT-UI: the records card's two calls.
+    RecordsRefresh,
+    RecordsState,
 }
 
 /// The two pages' share of the link.
@@ -82,8 +93,14 @@ impl Link {
                     let r = model.quarantine.page.load();
                     model.quarantine.take(r);
                 }
+                // M4-EXT-UI: the card's line before a run, from the probe.
+                Page::Settings => records_count(model),
                 _ => {}
             }
+        }
+        for call in std::mem::take(&mut model.records.out) {
+            self.records_call(model, call);
+            busy = true;
         }
         for call in std::mem::take(&mut model.history.out) {
             self.history_call(model, call);
@@ -155,6 +172,61 @@ impl Link {
             VaultCall::Purge(p) => {
                 self.pages_broker_call(model, PipeCall::QuarantinePurge(p), Call::VaultPurge)
             }
+        }
+    }
+
+    /// A request of the records card (M4-EXT-UI).
+    fn records_call(&mut self, model: &mut Model, call: RecordsCall) {
+        let owner = Owner::Records;
+        match call {
+            RecordsCall::Launch => self.launch_for(model, owner, false),
+            RecordsCall::Refresh => self.records_broker_call(
+                model,
+                PipeCall::FingerprintsRefresh(RefreshParams::default()),
+                Call::RecordsRefresh,
+            ),
+            RecordsCall::State => self.records_broker_call(
+                model,
+                PipeCall::FingerprintsState(NoParams {}),
+                Call::RecordsState,
+            ),
+            RecordsCall::Cancel => {
+                let running = self
+                    .pages
+                    .pending
+                    .iter()
+                    .find(|(_, what)| **what == Call::RecordsRefresh)
+                    .map(|(id, _)| *id);
+                // The client answers the call as cancelled itself; the broker stops between two
+                // programs, and every record written before is whole.
+                if let (Some(id), Some(session)) = (running, self.broker.session(owner)) {
+                    session.cancel(id);
+                }
+            }
+            RecordsCall::CloseBroker => self.drop_broker(owner),
+        }
+    }
+
+    /// A records call over the card's session: the sample's or the real broker's; both answer
+    /// these methods themselves (a broker before M4-PREHARVEST with "not available yet").
+    fn records_broker_call(&mut self, model: &mut Model, call: PipeCall, what: Call) {
+        if let Some(reason) = self.mode.refusal() {
+            let answer = Err(ClientError::NotAvailable(reason.to_owned()));
+            return self.pages_answer(model, what, answer);
+        }
+        match self.broker.session(Owner::Records).cloned() {
+            Some(session) => {
+                let id = session.request(call);
+                self.pages.pending.insert(id, what);
+            }
+            None => self.pages_answer(
+                model,
+                what,
+                Err(ClientError::Link {
+                    reason: no_session().message().to_owned(),
+                    not_sent: true,
+                }),
+            ),
         }
     }
 
@@ -248,6 +320,7 @@ impl Link {
         match self.pages.pending.get(&call) {
             Some(Call::HistoryUndo) => model.history.page.on_progress(progress),
             Some(Call::VaultUndo) => model.quarantine.page.on_progress(progress),
+            Some(Call::RecordsRefresh) => model.records.page.on_progress(progress),
             Some(_) => {}
             None => return false,
         }
@@ -259,6 +332,7 @@ impl Link {
         match owner {
             Owner::History => model.history.page.on_broker_ended(),
             Owner::Vault => model.quarantine.page.on_broker_ended(),
+            Owner::Records => model.records.page.on_broker_ended(),
             _ => {}
         }
     }
@@ -287,6 +361,10 @@ impl Link {
             Owner::Vault => {
                 let r = model.quarantine.page.on_launch(launch);
                 model.quarantine.take(r);
+            }
+            Owner::Records => {
+                let r = model.records.page.on_launch(launch);
+                model.records.take(r);
             }
             _ => {}
         }
@@ -372,8 +450,41 @@ impl Link {
                 let r = q.page.on_purged(Err(failure(r)));
                 q.take(r);
             }
+            (Call::RecordsRefresh, r) => {
+                let answer = match r {
+                    Ok(Answer::Refresh(done)) => Ok(done),
+                    r => Err(failure(r)),
+                };
+                let r = model.records.page.on_refreshed(answer);
+                model.records.take(r);
+            }
+            (Call::RecordsState, r) => {
+                let answer = match r {
+                    Ok(Answer::FingerprintState(state)) => Ok(state),
+                    r => Err(failure(r)),
+                };
+                let r = model.records.page.on_state(answer);
+                model.records.take(r);
+                // The run wrote, and may have removed, records: the removed rows are probed again.
+                let r = model.programs.page.reprobe_removed();
+                model.programs.take(r);
+            }
         }
     }
+}
+
+/// The records card's line before a run: the listed programs the probe finds a record of, counted
+/// again when the list has changed.
+fn records_count(model: &mut Model) {
+    let listed = model.programs.all.len();
+    if !model.programs.loaded || model.records.counted == Some(listed) {
+        return;
+    }
+    model.records.counted = Some(listed);
+    model
+        .records
+        .page
+        .on_inventory(model.programs.all.iter().map(|p| &p.id));
 }
 
 fn no_engine() -> CallError {

@@ -351,7 +351,8 @@ pub const SUB_REVIEW: &str = "Review the list";
 pub const SUB_EMPTY: &str = "No scan yet";
 pub const MODE_POST: &str = "Post-uninstall scan";
 pub const MODE_FORCED: &str = "Forced scan";
-pub const MODE_STORED: &str = "Stored-fingerprint scan";
+/// The mode line of a scan from Purge's record of a program removed outside it (M4 F3).
+pub const MODE_STORED: &str = "External scan";
 
 pub fn review_subtitle(mode: &str, items: usize) -> String {
     format!("{mode} · {items} items")
@@ -395,6 +396,18 @@ pub fn bar_msi_kept(name: &str) -> String {
     format!(
         "Windows Installer still lists {name}; its registration is kept. Use Uninstall to remove it."
     )
+}
+
+/// The bar of a scan from Purge's record of a program removed outside it (M4 F3,
+/// `records::external_bar`).
+pub const BAR_EXTERNAL_TITLE: &str = "Removed outside Purge.";
+
+/// Its message: where the list comes from, with the record's date when it is known.
+pub fn bar_external_text(recorded_on: Option<&str>) -> String {
+    match recorded_on {
+        Some(day) => format!("This list comes from Purge's record of {day}."),
+        None => "This list comes from what Purge recorded of it before it was removed.".into(),
+    }
 }
 
 pub fn bar_held_title(name: &str) -> String {

@@ -7,6 +7,13 @@
 //! (`leftovers.scan {program_id}`). Such a scan is always mode `External`; the mode is passed on as it
 //! came. The scan goes to the Leftovers page through [`RemovedRequest::Completed`], as after an
 //! uninstall.
+//!
+//! **Records (M4 F3).** "Record now" on the Settings card (`crate::records`) records every installed
+//! program, so a program removed outside Purge afterwards has a record: its row says so and offers
+//! "Check for leftovers"; a row without one says that Purge did not record it, with no button (the
+//! scan by name is package M4-EXT-NOFP). A run can also remove old records, so after one the rows
+//! that are not being checked are probed again ([`RemovedLeftovers::reprobe`]); a row never offers
+//! a check the store has no record for, and so never a Windows prompt for nothing.
 
 use std::collections::{HashMap, HashSet};
 
@@ -257,6 +264,13 @@ impl RemovedLeftovers {
     /// The state of `program_id` without probing (`Record` when it was never probed).
     pub fn known_state(&self, program_id: &ProgramId) -> Option<RemovedCheckState> {
         self.states.get(program_id).copied()
+    }
+
+    /// Forgets what the probe said of every row that is not being checked, so each is probed again
+    /// when it is drawn next: after a recording run, which writes and removes records.
+    pub fn reprobe(&mut self) {
+        let active = self.active.as_ref().map(|(id, _)| id.clone());
+        self.states.retain(|id, _| Some(id) == active.as_ref());
     }
 
     /// Stops the running check (the broker's `$/cancel`); the program keeps its button.

@@ -1932,6 +1932,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(appearance_steps());
     s.extend(bold_steps());
     s.extend(force_steps());
+    s.extend(records_steps());
     s
 }
 
@@ -3327,6 +3328,369 @@ fn force_steps() -> Vec<Step> {
                 ))
             },
             settle: 5000,
+        },
+    ]
+}
+
+// ---- records (M4-EXT-UI, docs/M4_PLAN.md F3) ------------------------------------------------------
+
+/// The sample's programs with a made-up record, and how many the window lists.
+fn sample_counts(app: &PurgeApp) -> (usize, usize) {
+    let all = &app.model.programs.all;
+    let recorded = all
+        .iter()
+        .filter(|p| purge_client::sample::sample_has_record(&p.id))
+        .count();
+    (recorded, all.len())
+}
+
+/// Brings the records card into the Settings page's view, from where the last frame drew it (or
+/// a little way down when it was out of sight).
+fn records_into_view(app: &mut PurgeApp) {
+    let v = &mut app.view;
+    let to = match app.ctls.iter().find(|c| c.id == id("CardRecords")) {
+        Some(c) => v.page_scroll.target() + (c.rect.y - v.page_area.y) - 12.0,
+        None => 520.0,
+    };
+    v.page_scroll
+        .jump_to(to.max(0.0), v.page_content, v.page_area.h);
+}
+
+/// The text of the one-time bar, as `bar_texts` has it (a bar without a title).
+fn records_bar_shown(app: &PurgeApp) -> bool {
+    bar_texts(app)
+        .iter()
+        .any(|b| b == purge_ui_model::records::text::PROGRAMS_BAR)
+}
+
+fn records_steps() -> Vec<Step> {
+    use purge_ui_model::records::{RecordsPhase, text};
+    vec![
+        // The one-time bar on Programs, and the removed rows: one with a record, one without.
+        Step {
+            name: "records-bar-shows",
+            act: |app, cx| {
+                // The walk started with the bar answered (`PurgeApp::new`); a first run's bar.
+                app.model.records = crate::model::Records::new(
+                    crate::clock::now,
+                    purge_client::sample::sample_has_record,
+                    false,
+                );
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                want(
+                    records_bar_shown(app),
+                    format!("the one-time bar shows: {:?}", bar_texts(app)),
+                )?;
+                let button = app.ctl(Id("BarButton", 1)).ok_or("no BarButton_1")?;
+                want(
+                    button.label == "Record now" && !button.disabled,
+                    format!("its button is {:?}", button.label),
+                )?;
+                has_id(app, Id("BarClose", 1))?;
+                Ok(bar_texts(app).join(" | "))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "records-removed-rows",
+            act: nothing,
+            check: |app| {
+                let group = app
+                    .model
+                    .programs
+                    .view
+                    .removed
+                    .as_ref()
+                    .ok_or("the removed group")?;
+                let row = |name: &str| {
+                    group
+                        .rows
+                        .iter()
+                        .find(|r| r.name == name)
+                        .ok_or(format!("no removed row {name}"))
+                };
+                let notion = row("Notion")?;
+                want(
+                    notion.button_visible && notion.button_text == "Check for leftovers",
+                    "Notion has a record: Check for leftovers",
+                )?;
+                let slack = row("Slack")?;
+                want(!slack.button_visible, "Slack has no record: no button")?;
+                want(
+                    slack.detail == purge_ui_model::programs::strings::removed::NO_RECORD,
+                    format!("Slack's row says {:?}", slack.detail),
+                )?;
+                let checks = app.ctls.iter().filter(|c| c.id.0 == "RemovedCheck").count();
+                want(checks == 1, format!("{checks} RemovedCheck buttons, not 1"))?;
+                Ok(format!(
+                    "Notion: {}; Slack: {}",
+                    notion.detail, slack.detail
+                ))
+            },
+            settle: 300,
+        },
+        // The card before any run: the probe's count, Record now, no switch for what is not built.
+        Step {
+            name: "records-card",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('6'), CTRL);
+                records_into_view(app);
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "on Settings")?;
+                has(app, "CardRecords")?;
+                Ok("the records card".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "records-card-before-a-run",
+            act: |app, _| records_into_view(app),
+            check: |app| {
+                let (recorded, all) = sample_counts(app);
+                let state = label_of(app, "RecordStateText");
+                let want_state = text::state_line(recorded as u32, all as u32, None);
+                want(
+                    state == want_state,
+                    format!("RecordStateText says {state:?}, not {want_state:?}"),
+                )?;
+                want(enabled(app, "RecordNowButton"), "Record now is offered")?;
+                want(
+                    label_of(app, "RecordNowButton") == "Record now",
+                    "its label",
+                )?;
+                for absent in [
+                    "RecordCancelButton",
+                    "RecordProgressText",
+                    "RecordAutoSwitch",
+                ] {
+                    want(
+                        app.ctl(id(absent)).is_none(),
+                        format!("{absent} is not there"),
+                    )?;
+                }
+                want(
+                    app.model.records.page.programs_bar().is_some(),
+                    "a look at the card does not answer the bar",
+                )?;
+                Ok(state)
+            },
+            settle: 700,
+        },
+        // "Record now" on the bar: the bar is answered, the card shows the run. The forced
+        // folder review holds the administrator part, so the question before it ends comes first.
+        Step {
+            name: "records-back-to-the-bar",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                want(records_bar_shown(app), "the one-time bar is still there")?;
+                has_id(app, Id("BarButton", 1))?;
+                Ok("the bar waits".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "records-record-now-from-the-bar",
+            act: |app, cx| {
+                app.click(cx, Id("BarButton", 1));
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "the card's page shows")?;
+                want(
+                    app.model.records.page.programs_bar().is_none()
+                        && app.model.prefs.records_bar_seen,
+                    "the bar is answered, and saved so",
+                )?;
+                want(
+                    app.model.records.page.phase() != RecordsPhase::Idle,
+                    "the run started",
+                )?;
+                let asked = match &app.model.flow.takeover {
+                    Some(t) => format!("{:?} asks {:?}", t.asking, t.holder),
+                    None => "no question".to_string(),
+                };
+                Ok(asked)
+            },
+            settle: 900,
+        },
+        Step {
+            name: "records-takeover-or-start",
+            act: |app, cx| {
+                if app.model.flow.takeover.is_some() {
+                    app.click(cx, id("TakeoverEndButton"));
+                } else if app.model.flow.elevation.showing().is_some() {
+                    app.click(cx, id("DialogPrimaryButton"));
+                }
+            },
+            check: |app| {
+                want(app.model.flow.takeover.is_none(), "no question is open")?;
+                want(
+                    app.model.records.page.phase() == RecordsPhase::Recording,
+                    format!("recording, is {:?}", app.model.records.page.phase()),
+                )?;
+                let holder = app.link.as_ref().and_then(|l| l.broker.holder());
+                want(
+                    holder == Some(crate::link::Owner::Records),
+                    format!("the card holds the session, {holder:?} does"),
+                )?;
+                Ok("recording".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "records-progress",
+            act: |app, _| records_into_view(app),
+            check: |app| {
+                let (_, all) = sample_counts(app);
+                let p = label_of(app, "RecordProgressText");
+                want(
+                    p.starts_with("Recording ") && p.contains(&format!(" of {all}: ")),
+                    format!("RecordProgressText says {p:?}"),
+                )?;
+                want(enabled(app, "RecordCancelButton"), "Cancel is offered")?;
+                want(
+                    app.ctl(id("RecordNowButton")).is_none(),
+                    "Record now gives way to Cancel",
+                )?;
+                has(app, "RecordProgressBar")?;
+                Ok(p)
+            },
+            settle: 900,
+        },
+        Step {
+            name: "records-cancel",
+            act: |app, cx| {
+                app.click(cx, id("RecordCancelButton"));
+            },
+            check: |app| {
+                let r = &app.model.records.page;
+                want(r.phase() == RecordsPhase::Idle, format!("{:?}", r.phase()))?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| b.starts_with(text::STOPPED_TITLE)),
+                    format!("the card says it stopped: {bars:?}"),
+                )?;
+                let (_, all) = sample_counts(app);
+                let state = label_of(app, "RecordStateText");
+                want(
+                    state.contains(&format!(" of {all} programs recorded \u{b7} last on ")),
+                    format!("the broker's count with its date: {state:?}"),
+                )?;
+                want(enabled(app, "RecordNowButton"), "Record now again")?;
+                want(
+                    app.link.as_ref().and_then(|l| l.broker.holder()).is_none(),
+                    "the session was given back",
+                )?;
+                Ok(state)
+            },
+            settle: 1800,
+        },
+        // A whole run: the rest is recorded, the unnamed entry cannot be and is listed.
+        Step {
+            name: "records-whole-run",
+            act: |app, cx| {
+                records_into_view(app);
+                app.click(cx, id("RecordNowButton"));
+            },
+            check: |app| {
+                let r = &app.model.records.page;
+                want(r.phase() == RecordsPhase::Idle, format!("{:?}", r.phase()))?;
+                let (_, all) = sample_counts(app);
+                let state = label_of(app, "RecordStateText");
+                want(
+                    state.starts_with(&format!("{} of {all} programs recorded", all - 1)),
+                    format!("all but one recorded: {state:?}"),
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| {
+                        b.starts_with("Recorded ")
+                            && b.contains("1 could not be recorded; it is listed below.")
+                    }),
+                    format!("the card's bar: {bars:?}"),
+                )?;
+                let failed = app
+                    .ctl(Id("RecordFailedText", 1))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    failed.starts_with("{E7F8") && failed.contains("It could not be read"),
+                    format!("RecordFailedText_1 says {failed:?}"),
+                )?;
+                Ok(format!("{state}; {failed}"))
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "records-bar-closes",
+            act: |app, cx| {
+                records_into_view(app);
+                app.click(cx, id("RecordBarClose"));
+            },
+            check: |app| {
+                want(app.model.records.page.notice().is_none(), "the bar closed")?;
+                has_id(app, Id("RecordFailedText", 1))?;
+                Ok("closed; the failed program stays listed".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "records-bar-never-again",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                want(!records_bar_shown(app), "the one-time bar is gone")?;
+                want(app.ctl(Id("BarButton", 1)).is_none(), "and its button")?;
+                Ok(bar_texts(app).join(" | "))
+            },
+            settle: 700,
+        },
+        // A removed program with a record: its scan comes from the record, mode External, with
+        // the bar that says so. The sample engine changes nothing, so the row's button is drawn
+        // disabled; the walk asks the Programs model directly, as the button does.
+        Step {
+            name: "records-external-scan",
+            act: |app, _| {
+                let notion = purge_client::sample::sample_removed()[0].program_id.clone();
+                let pr = &mut app.model.programs;
+                let r = pr.page.check_removed(&notion);
+                pr.take(r);
+            },
+            check: |app| {
+                let l = &app.model.flow.leftovers;
+                want(
+                    l.phase() == LeftoversPhase::Review,
+                    format!("the review is there, is {:?}", l.phase()),
+                )?;
+                want(
+                    l.scan()
+                        .is_some_and(|s| s.mode == purge_model::ScanMode::External),
+                    "the scan is external",
+                )?;
+                let sub = l.subtitle();
+                want(
+                    sub.contains("External scan"),
+                    format!("the mode line is {sub:?}"),
+                )?;
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| {
+                        b.starts_with("Removed outside Purge.")
+                            && b.contains("This list comes from")
+                    }),
+                    format!("the external bar: {bars:?}"),
+                )?;
+                Ok(format!("{}: {sub}", l.program_name()))
+            },
+            settle: 4500,
         },
     ]
 }

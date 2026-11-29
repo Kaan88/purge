@@ -205,16 +205,27 @@ const FORCE_PATH: Id = screens::FORCE_PATH;
 impl PurgeApp {
     pub fn new(o: Options) -> PurgeApp {
         let sample = matches!(o.source, Source::Sample { .. });
-        // The fingerprint-store probe of the removed-program check; the sample has no records.
-        let programs = if sample {
-            Programs::new(crate::clock::programs(), |_| false)
+        // The fingerprint-store probe of the removed-program check and the records card (M4
+        // F3); the sample's made-up records stand in for the store under `--sample`.
+        let probe: std::rc::Rc<dyn Fn(&purge_model::ProgramId) -> bool> = if sample {
+            std::rc::Rc::new(purge_client::sample::sample_has_record)
         } else {
             let dir = purge_client::fingerprint::default_directory();
-            Programs::new(crate::clock::programs(), move |id| {
+            std::rc::Rc::new(move |id: &purge_model::ProgramId| {
                 purge_client::fingerprint::may_have_record(id, dir.as_deref())
             })
         };
+        let removed_probe = probe.clone();
+        let programs = Programs::new(crate::clock::programs(), move |id| removed_probe(id));
         let mut model = Model::new(o.prefs, programs, sample);
+        // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
+        // steps keep the layout they were written for; its records steps show it again
+        // (`script_steps::records_steps`).
+        model.records = crate::model::Records::new(
+            crate::clock::now,
+            move |id| probe(id),
+            o.prefs.records_bar_seen || o.script,
+        );
         model.page = o.page;
         let mut view = View::new();
         view.dev |= o.script;
@@ -880,6 +891,22 @@ impl PurgeApp {
             "NextButton" => self.model.flow_next(),
             "SkipButton" => self.model.flow_skip(),
             "RecheckButton" => self.model.flow_recheck(),
+            // M4-EXT-UI: the Programs page's one-time bar about recording.
+            "BarButton" if self.records_bar_shown() => {
+                if let Some(bar) = self.model.records.page.programs_bar()
+                    && let Some(action) = bar.action
+                {
+                    let r = self.model.records.page.programs_bar_action(action);
+                    self.model.records.take(r);
+                    // The card shows the run's progress.
+                    self.go(Page::Settings);
+                }
+                self.records_bar_answered();
+            }
+            "BarClose" if self.records_bar_shown() => {
+                self.model.records.page.close_programs_bar();
+                self.records_bar_answered();
+            }
             // The bars and groups act on what they showed (`Ctl::key`), never on a place.
             "BarButton" => {
                 if let Some(shown @ Key::BarButton { action, .. }) = self.key_of(id) {
@@ -986,6 +1013,17 @@ impl PurgeApp {
                 "Purge sends nothing and has nothing to send: there is no switch.",
             ),
             "OpenQuarantine" => self.go(Page::Quarantine),
+            // M4-EXT-UI: the records card.
+            "RecordNowButton" => {
+                let r = self.model.records.page.record_now();
+                self.model.records.take(r);
+                self.records_bar_answered();
+            }
+            "RecordCancelButton" => {
+                let r = self.model.records.page.cancel();
+                self.model.records.take(r);
+            }
+            "RecordBarClose" => self.model.records.page.close_notice(),
             "ThirdPartyNoticesLink" => self.open_notices(cx),
             "ColourSwatch" => self.set_preset(cx, Preset::at(n.saturating_sub(1))),
             "PreviewTransition" => self.view.preview_b = !self.view.preview_b,
@@ -2178,6 +2216,26 @@ fn screens_tab_index(name: &str) -> usize {
         .iter()
         .position(|n| *n == name)
         .unwrap_or(0)
+}
+
+// ---- M4-EXT-UI: the records card and its one-time bar -------------------------------------------
+
+impl PurgeApp {
+    /// The one-time bar was answered ("Record now" or its close): it is saved, so it never shows
+    /// again, also in a later run.
+    /// Whether a `BarButton` or `BarClose` is the one-time bar's: it is the only bar of the
+    /// Programs page that uses those ids (`screens::programs`).
+    fn records_bar_shown(&self) -> bool {
+        self.model.page == Page::Programs && self.model.records.page.programs_bar().is_some()
+    }
+
+    fn records_bar_answered(&mut self) {
+        if self.model.records.page.bar_seen() && !self.saved.records_bar_seen {
+            self.saved.records_bar_seen = true;
+            self.model.prefs.records_bar_seen = true;
+            self.store.save(&self.saved);
+        }
+    }
 }
 
 // ---- UI-PAGES2: what the History and Quarantine pages' controls do -----------------------------

@@ -5,6 +5,10 @@
 //! (`THIRD-PARTY-NOTICES.txt` beside Purge.exe), and the launch markers' expander in a
 //! development build.
 //!
+//! M4-EXT-UI adds the card `CardRecords`, "Programs Purge has recorded" (docs/M4_PLAN.md F3), under
+//! "Uninstalling": its state line, "Record now" with the run's progress and Cancel, the run's bar
+//! and the programs it could not record ([`records_card`]).
+//!
 //! Every choice applies at once, to the whole window, and is saved (`prefs`). Nothing here
 //! pretends: a row whose subject this version does not let the user change says so and stays as
 //! it is (DECISIONS 2026-11-24, "nothing on screen may pretend").
@@ -226,10 +230,14 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     } else {
         0.0
     };
+    let records_h = records_height(ui, m, w);
     let total: f32 = heights
         .iter()
         .map(|hs| LABEL_H + hs.iter().sum::<f32>() + GAP)
         .sum::<f32>()
+        + LABEL_H
+        + records_h
+        + GAP
         + PREVIEW_H
         + LABEL_H
         + ABOUT_H
@@ -278,6 +286,16 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             }
         }
         y += card.h + GAP;
+        // M4-EXT-UI: the records card follows the uninstalling rules.
+        if *title == "Uninstalling" {
+            section_label(ui, left, y, w, "Records");
+            y += LABEL_H;
+            let card = Rect::new(left, y, w, records_h);
+            if card.bottom() > view.y && card.y < view.bottom() {
+                records_card(ui, m, card, view);
+            }
+            y += records_h + GAP;
+        }
     }
 
     section_label(ui, left, y, w, "About");
@@ -672,6 +690,175 @@ fn setting(ui: &mut Ui, v: &View, r: Rect, row: &Row) {
         Control::Strength(value, off) => {
             let field = Rect::new(cx, r.cy() - 16.0, control_w, 32.0);
             strength_slider(ui, field, row.title, *value, *off || ui.hc);
+        }
+    }
+}
+
+// ---- M4-EXT-UI: "Programs Purge has recorded" ---------------------------------------------------
+
+/// The records card's title block: the title and the state line beside its button.
+const RECORDS_HEAD: f32 = 66.0;
+/// One line of the card's progress or of its failed programs.
+const RECORDS_LINE: f32 = 20.0;
+
+/// The height of the records card as [`records_card`] lays it out.
+fn records_height(ui: &mut Ui, m: &Model, w: f32) -> f32 {
+    use purge_ui_model::records::text;
+    let r = &m.records.page;
+    let tw = w - 36.0;
+    let mut h = RECORDS_HEAD + ui.p.paragraph_height(Face::Ui, 12.0, tw, text::CARD_DETAIL) + 12.0;
+    if r.progress_text().is_some() {
+        h += RECORDS_LINE + 14.0;
+    }
+    if let Some(bar) = r.notice() {
+        h += records_bar(bar).height(ui.p, tw) + 12.0;
+    }
+    let failed = r.failed_lines();
+    if !failed.is_empty() {
+        h += RECORDS_LINE * (failed.len() + 1) as f32 + 8.0;
+    }
+    h + 6.0
+}
+
+/// The toolkit's bar for the card's model bar, for its height (`model_bars::bar` draws it).
+fn records_bar<A>(bar: &purge_ui_model::info_bar::InfoBar<A>) -> mdshared_ui::infobar::InfoBar {
+    mdshared_ui::infobar::InfoBar::new(
+        mdshared_ui::infobar::Severity::Info,
+        bar.title.as_str(),
+        bar.message.as_str(),
+    )
+    .closable(bar.closable)
+}
+
+/// The records card (`CardRecords`): `RecordStateText`, `RecordNowButton` or, while a run goes
+/// on, `RecordCancelButton` with `RecordProgressText` and `RecordProgressBar`; the run's bar
+/// (`InfoBarHost`, closed with `RecordBarClose`); and the programs it could not record
+/// (`RecordFailedText_n`). Nothing of it is declared once scrolled out of `view`.
+fn records_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
+    use purge_ui_model::records::{RecordsPhase, text};
+    let pal = ui.pal;
+    let r = &m.records.page;
+    ui.card(card);
+    ui.reg(id("CardRecords"), card, Role::Text, text::CARD_TITLE, false);
+    let seen = |y: f32, h: f32| y + h > view.y + 8.0 && y < view.bottom() - 8.0;
+    let x = card.x + 18.0;
+    let tw = card.w - 36.0;
+
+    // The title, the state line and the button.
+    let running = matches!(r.phase(), RecordsPhase::Recording | RecordsPhase::Stopping);
+    let (bid, label, enabled) = if running {
+        (id("RecordCancelButton"), text::CANCEL, r.can_cancel())
+    } else {
+        (id("RecordNowButton"), text::RECORD_NOW, r.can_record())
+    };
+    let bw = ui.button_w(label, None);
+    let head_w = tw - bw - 20.0;
+    ui.p.text(
+        Face::Ui,
+        14.0,
+        x,
+        card.y + 24.0,
+        text::CARD_TITLE,
+        pal.text,
+        head_w,
+    );
+    let state = r.state_line(&m.records.clock);
+    let shown = ui.p.elide(Face::Ui, 13.0, &state, head_w);
+    if seen(card.y + 34.0, 20.0) {
+        ui.text(
+            id("RecordStateText"),
+            Face::Ui,
+            13.0,
+            x,
+            card.y + 46.0,
+            &shown,
+            pal.muted,
+            head_w,
+        );
+        ui.say_whole(&state);
+        let b = Rect::new(
+            card.right() - 18.0 - bw,
+            card.y + 35.0 - BUTTON_H / 2.0,
+            bw,
+            BUTTON_H,
+        );
+        ui.button(bid, b, label, Style::Standard, None, enabled);
+    }
+    let mut y = card.y + RECORDS_HEAD;
+    let h =
+        ui.p.paragraph(Face::Ui, 12.0, x, y, tw, text::CARD_DETAIL, pal.muted);
+    y += h + 12.0;
+
+    // The run's progress.
+    if let Some(progress) = r.progress_text() {
+        let line = ui.p.elide(Face::Ui, 13.0, &progress, tw);
+        if seen(y, RECORDS_LINE) {
+            ui.text(
+                id("RecordProgressText"),
+                Face::Ui,
+                13.0,
+                x,
+                y + 8.0,
+                &line,
+                pal.text,
+                tw,
+            );
+            ui.say_whole(&progress);
+        }
+        let track = Rect::new(x, y + RECORDS_LINE + 2.0, tw, 4.0);
+        ui.p.rbox(track, 2.0, pal.line);
+        let f = r.progress_fraction();
+        if let Some(f) = f {
+            let ink = if ui.hc { pal.text } else { pal.accent };
+            ui.p.rbox(Rect::new(track.x, track.y, track.w * f, track.h), 2.0, ink);
+        }
+        if seen(track.y, track.h) {
+            ui.reg(
+                id("RecordProgressBar"),
+                track,
+                Role::Progress(f),
+                "Recording progress",
+                false,
+            );
+        }
+        y += RECORDS_LINE + 14.0;
+    }
+
+    // The run's bar.
+    if let Some(bar) = r.notice() {
+        let close = seen(y, 40.0).then_some(id("RecordBarClose"));
+        y = super::model_bars::bar(ui, Id("InfoBarHost", 0), x, y, tw, bar, close, &[]) + 12.0;
+    }
+
+    // The programs the run could not record.
+    let failed = r.failed_lines();
+    if !failed.is_empty() {
+        ui.p.text(
+            Face::Semibold,
+            13.0,
+            x,
+            y + 10.0,
+            &text::failed_header(r.failed().len()),
+            pal.text,
+            tw,
+        );
+        y += RECORDS_LINE;
+        for (k, line) in failed.iter().enumerate() {
+            let shown = ui.p.elide(Face::Ui, 12.0, line, tw);
+            if seen(y, RECORDS_LINE) {
+                ui.text(
+                    Id("RecordFailedText", k as u32 + 1),
+                    Face::Ui,
+                    12.0,
+                    x,
+                    y + 10.0,
+                    &shown,
+                    pal.muted,
+                    tw,
+                );
+                ui.say_whole(line);
+            }
+            y += RECORDS_LINE;
         }
     }
 }

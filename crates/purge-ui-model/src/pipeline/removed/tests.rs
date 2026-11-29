@@ -466,3 +466,36 @@ fn a_failed_check_keeps_the_row() {
     assert!(group.contains(&git()));
     assert!(c.notice().is_some());
 }
+
+// ---- records (M4 F3) --------------------------------------------------------------------------------
+
+#[test]
+fn a_row_with_a_record_offers_the_check_and_one_without_says_it_has_none() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let slack = id("HKLM|64|Slack");
+    // The store as the probe sees it: Git recorded, Slack not.
+    let store = Rc::new(RefCell::new(vec![git()]));
+    let seen = store.clone();
+    let mut c = RemovedLeftovers::new(move |p: &ProgramId| seen.borrow().contains(p));
+    c.classify([&git(), &slack]);
+    assert_eq!(c.state_of(&git()), RemovedCheckState::Record);
+    assert_eq!(c.state_of(&slack), RemovedCheckState::NoRecord);
+    assert!(
+        c.check(&slack, "Slack").is_empty(),
+        "no prompt for no record"
+    );
+    assert_eq!(c.check(&git(), "Git"), vec![RemovedRequest::Launch]);
+
+    // A recording run removed Git's record and wrote one for Slack meanwhile: once probed again,
+    // the rows say so, except the one being checked, which the broker's answer decides.
+    *store.borrow_mut() = vec![slack.clone()];
+    c.reprobe();
+    assert_eq!(c.known_state(&slack), None, "forgotten, to be probed again");
+    assert_eq!(c.state_of(&slack), RemovedCheckState::Record);
+    assert_eq!(
+        c.known_state(&git()),
+        Some(RemovedCheckState::Starting),
+        "the running check keeps its state"
+    );
+}

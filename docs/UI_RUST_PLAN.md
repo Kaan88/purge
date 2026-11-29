@@ -123,6 +123,21 @@ What the rig relies on (UI-RIG, 2026-11-25):
   Leftovers page's forced bar reads "Nothing is ticked for you. You chose a forced removal, so nothing is ticked
   for you."; a program Windows Installer still lists gets a second bar "Windows Installer still lists <name>;
   its registration is kept. Use Uninstall to remove it.".
+- **Records and external scans (M4-EXT-UI, docs/M4_PLAN.md F3).** Settings: the card `CardRecords` (a Text named
+  "Programs Purge has recorded") under "Records", with `RecordStateText` ("142 of 151 programs recorded", from the
+  fingerprint-store probe before a run; "· last on 28 Nov" added from `fingerprints.state` after one; "Recording is
+  not available yet in this version." when the broker says so), `RecordNowButton` "Record now" (the
+  first-elevation explanation and the Windows prompt), and while a run goes on `RecordCancelButton` "Cancel" in its
+  place with `RecordProgressText` (the broker's "Recording 37 of 151: <name>") and `RecordProgressBar` (Progress).
+  The run's bar is `InfoBarHost` in the card ("Recorded 9 programs. …", "Recording stopped. …", "Not available
+  yet. …"), closed by `RecordBarClose`; the programs it could not record are `RecordFailedText_n` ("<name>:
+  <reason>", at most five, then "and N more"). `RecordAutoSwitch` is absent until the broker records on its own
+  (M4-PREHARVEST step 2). Programs: the one-time bar `InfoBarHost_n` "Purge can find leftovers of a program removed
+  outside it only if it recorded the program first." with `BarButton_1` "Record now" (opens Settings) and
+  `BarClose_1`; once either is used it never shows again (`records_bar=seen` in `ui-settings.ini`). A removed row
+  with a record keeps `RemovedCheck` "Check for leftovers"; one without has no button and says Purge did not record
+  it. Leftovers: an external scan's mode line is "External scan" and its bar reads "Removed outside Purge. This
+  list comes from what Purge recorded of it before it was removed." (the wire has no record date yet).
 - **Still owed by UI-PAGES** (the probe's BLOCKED lines): the broker consent wait page
   (`WaitingTitleText` "Confirm ... in the Purge security prompt." and `WaitingCodeText`; today
   `WaitingTitleText` is the leftovers scan wait), the first-elevation dialog, the cancelled / error /

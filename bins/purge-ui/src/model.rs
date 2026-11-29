@@ -35,6 +35,7 @@ use purge_ui_model::programs::{
 use purge_model::exec::session::{RetentionClass, SessionId};
 use purge_ui_model::history::{HistoryCall, HistoryModel};
 use purge_ui_model::local_time::Clock as LocalClock;
+use purge_ui_model::records::{RecordsCall, RecordsModel};
 use purge_ui_model::vault::{VaultCall, VaultModel};
 
 use crate::icons::AtlasIcon;
@@ -753,6 +754,45 @@ impl Quarantine {
     }
 }
 
+// ---- records (M4-EXT-UI, docs/M4_PLAN.md F3) ----------------------------------------------------
+
+/// The Settings card "Programs Purge has recorded" and the Programs page's one-time bar:
+/// `purge-ui-model`'s [`RecordsModel`], its requests waiting for `link`, and the clock its date is
+/// read with.
+pub struct Records {
+    pub page: RecordsModel,
+    pub out: Vec<RecordsCall>,
+    pub clock: LocalClock,
+    now: fn() -> LocalClock,
+    /// The programs list the card's line was last counted from (its length), so it is counted
+    /// again when the list changes.
+    pub counted: Option<usize>,
+}
+
+impl Records {
+    /// `probe` is the fingerprint-store probe (`purge_client::fingerprint`); `bar_seen` the saved
+    /// answer to the one-time bar.
+    pub fn new(
+        now: fn() -> LocalClock,
+        probe: impl Fn(&ProgramId) -> bool + 'static,
+        bar_seen: bool,
+    ) -> Records {
+        Records {
+            page: RecordsModel::new(probe, bar_seen),
+            out: Vec::new(),
+            clock: now(),
+            now,
+            counted: None,
+        }
+    }
+
+    /// Keeps the model's requests for `link`, and reads the clock again.
+    pub fn take(&mut self, calls: Vec<RecordsCall>) {
+        self.out.extend(calls);
+        self.clock = (self.now)();
+    }
+}
+
 // ---- settings --------------------------------------------------------------------------------
 
 /// What the Settings page shows besides the look (`prefs::Prefs`), which is saved; this is not.
@@ -785,6 +825,8 @@ pub struct Model {
     pub history: History,
     pub quarantine: Quarantine,
     pub settings: Settings,
+    /// M4-EXT-UI: the records card and the one-time bar.
+    pub records: Records,
     /// Where the window's data comes from (`link` sets it once the startup has answered).
     pub mode: Mode,
 }
@@ -846,6 +888,7 @@ impl Model {
                     policy: None,
                 },
             },
+            records: Records::new(crate::clock::now, |_| false, prefs.records_bar_seen),
             mode: if sample { Mode::Sample } else { Mode::Starting },
         }
     }

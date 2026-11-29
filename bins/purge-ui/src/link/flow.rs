@@ -197,6 +197,8 @@ impl Link {
             // UI-PAGES2: a restore, recovery or purge in flight keeps the session.
             Owner::History if model.history.page.busy() => Use::Busy,
             Owner::Vault if model.quarantine.page.busy() => Use::Busy,
+            // M4-EXT-UI: a recording run keeps the session until it has counted.
+            Owner::Records if model.records.page.is_busy() => Use::Busy,
             _ => Use::Idle,
         }
     }
@@ -307,7 +309,9 @@ impl Link {
                 model.flow.ltake(r);
             }
             // UI-PAGES2: the History and Quarantine pages (link/pages2.rs).
-            Owner::History | Owner::Vault => self.pages_launched(model, owner, answer),
+            Owner::History | Owner::Vault | Owner::Records => {
+                self.pages_launched(model, owner, answer)
+            }
         }
     }
 
