@@ -801,7 +801,14 @@ fn every_refused_folder_is_refused_by_its_code_before_any_scan() {
         assert!(!message.is_empty(), "{path}: {reply}");
         if *code == "other_app" {
             assert!(refused["name"].is_string(), "{path}: {reply}");
-            assert!(message.contains("which is installed"), "{path}: {reply}");
+            // The fixture registers Four's component but no Windows Installer product, so its
+            // client is not installed: refused all the same, without sending the user to Uninstall.
+            let sentence = if [FOUR_DIR, r"C:\Program Files\VendorC"].contains(path) {
+                "Windows Installer still lists a component of product "
+            } else {
+                "which is installed"
+            };
+            assert!(message.contains(sentence), "{path}: {reply}");
         }
     }
     assert!(

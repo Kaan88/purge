@@ -75,7 +75,7 @@ use purge_index::baseline_view::BaselineView;
 use purge_index::matcher::AnchorSet;
 use purge_index::ownership::{
     CacheKey, ComponentOwner, DiskTableCache, MemTableCache, OwnershipIndex, OwnershipInput,
-    OwnershipLimits, TableCache,
+    OwnershipLimits, PERMANENT_CLIENT, TableCache, unpack_guid,
 };
 use purge_index::sysobj::{ProgramRef, SysObjectIndex};
 use purge_inventory::arp::Inventory;
@@ -796,11 +796,23 @@ pub fn uninstaller_presence(
     } else if named.iter().all(|command| {
         program_candidates(&command.to_command_line())
             .iter()
-            .all(|file| fs.exists(file).is_absent())
+            .all(|file| not_a_program(file, fs))
     }) {
         UninstallerPresence::FileMissing
     } else {
         UninstallerPresence::Present
+    }
+}
+
+/// Whether the source proves `file` cannot be started: it is absent, or it is a folder
+/// (`CreateProcessW` does not start a directory, so a prefix of an unquoted line that names one,
+/// `C:\Program Files\App` of `C:\Program Files\App Two\gone /S`, is no program). A present path
+/// whose metadata cannot be read stays a program.
+fn not_a_program(file: &str, fs: &dyn FileSystemSource) -> bool {
+    match fs.exists(file) {
+        ExistsState::Absent => true,
+        ExistsState::Present => fs.metadata(file).is_ok_and(|meta| meta.is_dir()),
+        ExistsState::Unknown => false,
     }
 }
 
@@ -2011,12 +2023,17 @@ pub enum FolderRefusal {
         /// The guard rule or the protected place.
         why: String,
     },
-    /// The folder is, holds or lies inside a directory of an installed program.
+    /// The folder is, holds or lies inside a directory of an installed program, or of a Windows
+    /// Installer component whose clients are not installed.
     OtherApp {
-        /// That program's display name.
+        /// That program's display name; for a component no installed product holds, the product
+        /// Windows Installer still lists it for (`product {GUID}`) or the component.
         name: String,
         /// Its directory or file the folder collides with.
         path: String,
+        /// `false` for a component no installed product holds (a stale or permanent client): the
+        /// folder is refused all the same, but there is nothing to uninstall.
+        installed: bool,
     },
     /// A known folder of a user (Documents, Desktop, Downloads, AppData, the profile itself, a cloud
     /// sync root), a folder inside one of the user-content folders or a sync root, a folder that
@@ -2058,9 +2075,19 @@ impl FolderRefusal {
                 "This is a Windows folder or a folder Purge protects, so it cannot be force removed."
                     .into()
             }
-            Self::OtherApp { name, .. } => {
-                format!("This folder belongs to {name}, which is installed. Use Uninstall.")
-            }
+            Self::OtherApp {
+                name,
+                installed: true,
+                ..
+            } => format!("This folder belongs to {name}, which is installed. Use Uninstall."),
+            Self::OtherApp {
+                name,
+                installed: false,
+                ..
+            } => format!(
+                "Windows Installer still lists a component of {name} in this folder, so it \
+                 cannot be force removed."
+            ),
             Self::KnownFolder { .. } => {
                 "This is a user's own folder (a profile, Documents, Desktop, Downloads, AppData or a \
                  OneDrive folder), holds one, lies inside Documents, Desktop, Downloads or a OneDrive \
@@ -2084,7 +2111,7 @@ impl fmt::Display for FolderRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DenyListed { why } => write!(f, "deny_listed ({why})"),
-            Self::OtherApp { name, path } => write!(f, "other_app ({name}: {path})"),
+            Self::OtherApp { name, path, .. } => write!(f, "other_app ({name}: {path})"),
             Self::KnownFolder { why } => write!(f, "known_folder ({why})"),
             Self::NotAFolder { why } => write!(f, "not_a_folder ({why})"),
             Self::NotCanonical { why } => write!(f, "not_canonical ({why})"),
@@ -2424,6 +2451,7 @@ fn other_programs(
         return Err(FolderRefusal::OtherApp {
             name: entry.display_name.clone(),
             path: entry.key_path.clone(),
+            installed: true,
         });
     }
     let env = sources.sys.env().unwrap_or_default();
@@ -2438,6 +2466,7 @@ fn other_programs(
     let refused = |name: &str, at: &str| FolderRefusal::OtherApp {
         name: name.to_owned(),
         path: at.to_owned(),
+        installed: true,
     };
     match validate_root(path, RootSource::ArpInstallLocation, &roots) {
         Ok(_) => {}
@@ -2510,7 +2539,7 @@ fn msi_components(
         OwnershipLimits::default(),
     );
     let refused = |owner: &ComponentOwner<'_>, at: &str| {
-        let name = owner
+        let installed = owner
             .clients
             .iter()
             .find_map(|client| ix.installed(client))
@@ -2520,15 +2549,26 @@ fn msi_components(
                 } else {
                     product.name.clone()
                 }
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "a Windows Installer product (component {})",
-                    owner.component_id
-                )
             });
+        // No installed client: the product Windows Installer still lists it for, or (a permanent
+        // client only) the component itself.
+        let stale = || {
+            owner
+                .clients
+                .iter()
+                .filter(|client| client.as_str() != PERMANENT_CLIENT)
+                .find_map(|client| unpack_guid(client))
+                .map(|code| format!("product {code}"))
+                .unwrap_or_else(|| {
+                    format!(
+                        "a product it keeps for good (component {})",
+                        owner.component_id
+                    )
+                })
+        };
         FolderRefusal::OtherApp {
-            name,
+            installed: installed.is_some(),
+            name: installed.unwrap_or_else(stale),
             path: at.to_owned(),
         }
     };
@@ -5424,6 +5464,32 @@ mod tests {
         );
     }
 
+    /// Fable review of 46b08ce: registry key names ignore case, so an Uninstall key whose name is
+    /// a folder's id in another case (`purge-path:COLLIDE`, folder `Collide` on disk) is that
+    /// folder's other app. The folder is typed as it is on disk, so only the case-insensitive
+    /// compare of the key names can refuse it.
+    #[test]
+    fn check_folder_refuses_a_folder_whose_id_an_uninstall_key_has_in_another_case() {
+        let mut fx = vendor_machine();
+        fx.set_value(
+            &format!(r"{ARP}\purge-path:COLLIDE"),
+            "DisplayName",
+            RegData::from_sz("Collider"),
+        );
+        fx.add_dir(r"C:\Tools\Collide");
+        let settings = Settings::default();
+        match check_folder(sources(&fx), &settings, r"C:\Tools\Collide") {
+            Err(refusal @ FolderRefusal::OtherApp { .. }) => {
+                assert_eq!(refusal.code(), "other_app");
+                let FolderRefusal::OtherApp { name, .. } = refusal else {
+                    unreachable!()
+                };
+                assert_eq!(name, "Collider");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// Finding 1 (front door): the folder of an MSI product that names no folder in its Uninstall
     /// entry is that product's: the folder holding the component's key path, a folder inside it and
     /// one that holds it. A folder no product owns is still accepted.
@@ -5442,6 +5508,61 @@ mod tests {
             }
         }
         assert!(check_folder(sources(&fx), &settings, r"C:\Program Files\VendorD").is_ok());
+    }
+
+    /// Fable review of 46b08ce (note): a folder holding the key path of a component whose only
+    /// client is not installed (a stale one) is still refused, but the sentence does not call the
+    /// product installed nor send the user to Uninstall.
+    #[test]
+    fn check_folder_refuses_a_stale_components_folder_without_calling_it_installed() {
+        const GONE: &str = "{EEEEEEEE-1111-2222-3333-444444444444}";
+        let mut fx = vendor_machine();
+        fx.set_value(
+            &format!(
+                r"{}\S-1-5-18\Components\{}",
+                purge_index::ownership::USERDATA,
+                purge_index::ownership::pack_guid("{EEEEEEEE-5555-6666-7777-888888888888}")
+                    .unwrap()
+            ),
+            &purge_index::ownership::pack_guid(GONE).unwrap(),
+            RegData::from_sz(r"C:\Program Files\VendorE\five.exe"),
+        );
+        fx.add_file(r"C:\Program Files\VendorE\five.exe", 10);
+        let refusal = check_folder(
+            sources(&fx),
+            &Settings::default(),
+            r"C:\Program Files\VendorE",
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code(), "other_app", "{refusal}");
+        assert!(
+            matches!(
+                &refusal,
+                FolderRefusal::OtherApp {
+                    installed: false,
+                    ..
+                }
+            ),
+            "{refusal:?}"
+        );
+        assert_eq!(
+            refusal.message(),
+            format!(
+                "Windows Installer still lists a component of product {GONE} in this folder, so \
+                 it cannot be force removed."
+            )
+        );
+        // An installed product's folder keeps the sentence that sends the user to Uninstall.
+        let four = check_folder(
+            sources(&fx),
+            &Settings::default(),
+            &format!(r"{VENDOR_C}\Four"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            four.message(),
+            "This folder belongs to Four, which is installed. Use Uninstall."
+        );
     }
 
     /// Finding 2: the forced scan of a program with a runnable uninstaller is not a chosen forced
@@ -5581,6 +5702,37 @@ mod tests {
                 r"C:\Program Files\App\uninstall /S.exe",
                 r"C:\Program Files\App\uninstall /S",
             ]
+        );
+    }
+
+    /// Fable review of 46b08ce: a prefix of an unquoted line that names an existing folder is no
+    /// program (`CreateProcessW` does not start a directory), so it does not make a missing
+    /// uninstaller `Present`; a prefix that is a file (`C:\Program.exe`) still does.
+    #[test]
+    fn a_folder_prefix_of_an_unquoted_line_is_not_its_program() {
+        let line = r"C:\Program Files\App Two\gone /S";
+        let split = purge_win::cmdline::split(line).unwrap();
+        let commands = UninstallCommands {
+            command: Some(QuietCommand {
+                exe: split.exe,
+                args: split.args,
+                generated: false,
+                kind: InstallerKind::Unknown,
+            }),
+            quiet: None,
+        };
+        let mut fx = Fixture::builder().build();
+        fx.add_dir(r"C:\Program Files\App");
+        fx.add_dir(r"C:\Program Files\App Two");
+        assert!(program_candidates(line).contains(&r"C:\Program Files\App".to_owned()));
+        assert_eq!(
+            uninstaller_presence(&commands, &fx),
+            UninstallerPresence::FileMissing
+        );
+        fx.add_file(r"C:\Program.exe", 1);
+        assert_eq!(
+            uninstaller_presence(&commands, &fx),
+            UninstallerPresence::Present
         );
     }
 
