@@ -49,6 +49,9 @@ const PORTABLE_NAME: &str = "Portable Tool";
 const PURGE_DIR: &str = r"C:\Tools\Purge";
 const PROFILE: &str = r"C:\Users\tester";
 const ONEDRIVE: &str = r"C:\Users\tester\OneDrive";
+/// An MSI product known only by Windows Installer's component registration.
+const FOUR: &str = "{66666666-7777-8888-9999-000000000000}";
+const FOUR_DIR: &str = r"C:\Program Files\VendorC\Four";
 /// `IO_REPARSE_TAG_MOUNT_POINT` (a junction) and `IO_REPARSE_TAG_SYMLINK`.
 const JUNCTION: u32 = 0xA000_0003;
 const SYMLINK: u32 = 0xA000_000C;
@@ -176,6 +179,43 @@ pub(crate) fn force_fixture() -> Fixture {
     let collide = format!(r"{UNINSTALL}\purge-path:Collide");
     fx.set_value(&collide, "DisplayName", RegData::from_sz("Collider"));
     fx.add_dir(r"C:\Tools\Collide");
+
+    // An MSI product whose Uninstall entry names no folder: no InstallLocation, `MsiExec.exe /X`, an
+    // icon under `C:\Windows\Installer`. Only Windows Installer's component registration says that
+    // `C:\Program Files\VendorC\Four` is its folder.
+    let four = format!(r"{UNINSTALL}\{FOUR}");
+    fx.set_value(&four, "DisplayName", RegData::from_sz("Four"));
+    fx.set_value(
+        &four,
+        "UninstallString",
+        RegData::from_sz(&format!("MsiExec.exe /X{FOUR}")),
+    );
+    fx.set_value(
+        &four,
+        "DisplayIcon",
+        RegData::from_sz(&format!(r"C:\Windows\Installer\{FOUR}\four.ico")),
+    );
+    fx.set_value(
+        &format!(
+            r"{}\S-1-5-18\Components\{}",
+            purge_index::ownership::USERDATA,
+            purge_index::ownership::pack_guid("{BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}").unwrap()
+        ),
+        &purge_index::ownership::pack_guid(FOUR).unwrap(),
+        RegData::from_sz(&format!(r"{FOUR_DIR}\four.exe")),
+    );
+    fx.add_file(&format!(r"{FOUR_DIR}\four.exe"), 1);
+
+    // A folder Windows installs under Program Files, and another user's profile.
+    fx.add_dir(r"C:\Program Files\Windows Defender\Offline");
+    fx.add_dir(r"C:\Users\other\Stuff");
+    fx.system_mut()
+        .profiles
+        .get_or_insert_with(Vec::new)
+        .push(purge_source::types::ProfileInfo {
+            sid: "S-1-5-21-9-9-9-1002".to_owned(),
+            path: r"C:\Users\other".to_owned(),
+        });
 
     // Links: a junction and a symbolic link, and a folder reached through the junction.
     fx.add_dir(r"C:\Tools\SysLink\System32");
@@ -473,9 +513,72 @@ fn a_post_scan_offers_no_uninstall_key() {
     b.exit(SECS);
 }
 
+/// `forced: true` on a session whose uninstaller can run is not a forced removal the user chose
+/// instead of an uninstall: its install root still waits for verify-gone (`NotGone`), before the
+/// uninstaller ran and after a run that verify-gone did not pass. Only a session with no uninstaller,
+/// and a folder scan, lift it.
+#[test]
+fn a_runnable_sessions_forced_scan_keeps_not_gone_on_its_root() {
+    let mut b = start();
+    b.machine.script(crate::flow_tests::ScriptedRun {
+        outcome: purge_model::RunOutcome::Success,
+        exit_code: Some(0),
+        verify: purge_model::VerifyGone::new(false, true, false),
+    });
+    let c = b.client();
+    let reply = prepared(&c, 2, &[broker_id()]);
+    let session = reply["result"]["programs"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = Target::Path {
+        path: BROKER_DIR.to_owned(),
+    };
+    let check = |b: &Broker, when: &str| {
+        let slot = b.scan();
+        assert_nothing_ticked(&slot.scan);
+        let rows = targets(&slot.scan, &root);
+        assert!(!rows.is_empty(), "{when}: no row for the install root");
+        for row in rows {
+            assert!(
+                row.blockers.contains(&purge_model::Blocker::NotGone),
+                "{when}: {row:#?}"
+            );
+        }
+    };
+    let scan = scan_session(&c, 3, &session, true);
+    assert_eq!(scan["result"]["mode"], "forced", "{scan}");
+    check(&b, "never run");
+    let run = run_approved(&b, &c, 4, &session, true);
+    assert!(
+        run.get("result").is_some() || run.get("error").is_some(),
+        "{run}"
+    );
+    assert_eq!(b.machine.runs().len(), 1, "the uninstaller ran");
+    let scan = scan_session(&c, 5, &session, true);
+    assert_eq!(scan["result"]["mode"], "forced", "{scan}");
+    check(&b, "run, not verified gone");
+    c.close();
+    b.exit(SECS);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // F2: a folder
 // ---------------------------------------------------------------------------------------------------
+
+/// The folder's id is made from its name as it is on disk: the same folder typed in another case is
+/// the same program.
+#[test]
+fn a_folder_typed_in_another_case_has_its_on_disk_name_as_id() {
+    let mut b = start();
+    let c = b.client();
+    let (reply, _) = scan_folder(&c, 2, r"C:\Tools\portable tool");
+    assert_eq!(reply["result"]["mode"], "forced", "{reply}");
+    let program = b.scan().scan.program.clone();
+    assert_eq!(program, ProgramId::folder("Portable Tool").unwrap());
+    c.close();
+    b.exit(SECS);
+}
 
 #[test]
 fn a_folder_scan_is_forced_with_nothing_ticked_and_the_folder_once() {
@@ -658,6 +761,16 @@ fn every_refused_folder_is_refused_by_its_code_before_any_scan() {
         (r"C:\Apps\Loose", "other_app"),
         (r"C:\Apps\Loose\sub", "other_app"),
         (r"C:\Tools\Collide", "other_app"),
+        // The key name compares ignoring case, as the registry does.
+        (r"C:\Tools\collide", "other_app"),
+        // An MSI product's folder known only from Windows Installer's components: the folder, one
+        // inside it, one that holds it.
+        (FOUR_DIR, "other_app"),
+        (r"C:\Program Files\VendorC", "other_app"),
+        // Windows' own folders under Program Files; another user's profile.
+        (r"C:\Program Files\Windows Defender", "deny_listed"),
+        (r"C:\Program Files\Windows Defender\Offline", "deny_listed"),
+        (r"C:\Users\other\Stuff", "known_folder"),
         // not_a_folder: missing, a file, a junction, a symbolic link, a folder reached through a
         // junction (whatever it leads to: here a name that would be System32).
         (r"C:\Tools\Missing", "not_a_folder"),

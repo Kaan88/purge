@@ -142,9 +142,9 @@ pub(crate) fn medium_id() -> ProgramId {
 /// What the scripted uninstaller reports.
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptedRun {
-    outcome: RunOutcome,
-    exit_code: Option<u32>,
-    verify: VerifyGone,
+    pub(crate) outcome: RunOutcome,
+    pub(crate) exit_code: Option<u32>,
+    pub(crate) verify: VerifyGone,
 }
 
 impl Default for ScriptedRun {
