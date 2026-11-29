@@ -1122,7 +1122,10 @@ fn value_containers_m1a_entries_unchanged_in_place() {
     assert_eq!(&VALUE_CONTAINERS[..m1a.len()], &m1a[..]);
     let all: Vec<&str> = containers::all_value_containers().collect();
     assert_eq!(&all[..m1a.len()], &m1a[..]);
-    assert_eq!(&all[m1a.len()..], M1B_VALUE_CONTAINERS);
+    let m1b_end = m1a.len() + M1B_VALUE_CONTAINERS.len();
+    assert_eq!(&all[m1a.len()..m1b_end], M1B_VALUE_CONTAINERS);
+    // The M4 table follows, appended by the M4 scanner packages (M4-SCAN-REG1 created it).
+    assert_eq!(&all[m1b_end..], containers::M4_VALUE_CONTAINERS);
 }
 
 #[test]
