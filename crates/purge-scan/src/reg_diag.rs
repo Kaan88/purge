@@ -50,11 +50,44 @@
 //! another app's records name, blocks it (`InsideOtherApp`, `ReferencedByOtherApp`).
 //!
 //! The log keys are never candidates (guard rule `reg.eventlog-log`); neither is anything deeper than a
-//! source. `WINEVT\Publishers` and ETW providers are M4.
+//! source.
+//!
+//! # M4 places (M4-SCAN-REG2)
+//!
+//! New in M4, each candidate stamped [`NewLocation::RegDiag`] (I5: shown, at most Likely, never ticked
+//! until the corpus gate). The M1b places above are read as before and give what they gave.
+//!
+//! - **Event publishers**, `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers\{GUID}`. A
+//!   publisher is looked at when a hit of the reference walk is its `MessageFileName`,
+//!   `ResourceFileName` or `ParameterFileName` naming a file of the app by path. It is offered whole
+//!   (`DeleteKey`, `Category::Registration`) only when every file those values name (one plain path per
+//!   value: no `%NAME%`, no `;` list, no `.`/`..` segment) is in an InstallRoot or one of the app's
+//!   files, its only subkey is
+//!   `ChannelReferences`, and the clean Windows of this build does not have it. Evidence `ChainedRef`
+//!   to the file, Tier A, lowered to Tier B while a file is still there. The channels the publisher
+//!   wrote to (`WINEVT\Channels`) are not touched.
+//! - **Heap-leak records**, `HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications\<exe>`:
+//!   named after the exe alone, so only under REG-EXEKEYED's unique-name rule
+//!   (`reg_exekeyed::unique_exe_names_as`), an entry without subkeys, `ChainedRef` lowered to Tier B.
+//! - **Audio settings**, each user's
+//!   `Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore\<entry>`, whose
+//!   default value names the program on its volume (`...|\Device\HarddiskVolume3\Program
+//!   Files\App\app.exe%b{GUID}`). The path below the volume must be, plainly, that of an exe of the app
+//!   in an InstallRoot below its drive; which volume is which drive is not known here, so the evidence
+//!   is lowered to Tier B. `Category::AppData` (a setting of the user's), an entry without subkeys.
+//!
+//! The three lists are structural (`purge_guard::containers::M4_VALUE_CONTAINERS`) and never
+//! candidates. A program in another app's root, or that another app's records name, blocks the record
+//! (`InsideOtherApp`, `ReferencedByOtherApp`), and so does another product's MSI component on it.
 //!
 //! # Reads
 //!
-//! One `subkeys()` of each `Tracing` key; when a tracing key matched, one `subkeys()` of each of the three
+//! M4 places: one `subkeys()` of `DiagnosedApplications` (and, when it has entries, the three `App
+//! Paths` listings of the unique-name rule), one `subkeys()` of each user's audio list and one `value()`
+//! per entry; per publisher a hit names, one `values()` and one `subkeys()`; one `key_info()` per
+//! matched entry. A list with more than [`MAX_ENTRIES`] entries is not looked at (one warning).
+//!
+//! M1b places: one `subkeys()` of each `Tracing` key; when a tracing key matched, one `subkeys()` of each of the three
 //! `App Paths` keys and one `value()` per `App Paths\<stem>.exe` found; one `subkeys()` per log holding a
 //! source looked at; per source one `values()`. The common blockers add one `key_info()` per candidate.
 //!
@@ -75,8 +108,10 @@ use purge_model::{
 use purge_source::types::{RegValue, SourceError};
 
 use crate::com_class::warn_unread;
-use crate::framework::{AppIdentityView, RootSpec, ScanCtx, Scanner};
+use crate::framework::{AppIdentityView, NewLocation, RootSpec, ScanCtx, Scanner};
 use crate::fs_installdir::{clean_path, expand_env, has_extension, stem};
+use crate::reg_exekeyed::{is_guid, plain_name, plain_path, unique_exe_names_as};
+use crate::reg_privacy::user_sids;
 
 /// The scanner's catalog id.
 pub const ID: &str = "REG-DIAG";
@@ -119,6 +154,26 @@ const ROOTS: &[RootSpec] = &[
     // Both views: a root pattern never spells `WOW6432Node` (`RootSpec`).
     RootSpec::reg(r"HKLM\SOFTWARE\Microsoft\Tracing", Some(1)),
     RootSpec::reg(r"HKLM\SYSTEM\CurrentControlSet\Services\EventLog", Some(2)),
+    // M4.
+    RootSpec::reg(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers",
+        Some(2),
+    ),
+    RootSpec::reg(
+        r"HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications",
+        Some(1),
+    ),
+    RootSpec::reg(
+        r"HKU\*\SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore",
+        Some(1),
+    ),
+];
+
+/// The M4 lists as the guard spells them (`purge_guard::containers::M4_VALUE_CONTAINERS`).
+const VALUE_CONTAINERS: &[&str] = &[
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers",
+    r"HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications",
+    r"HKU\*\SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore",
 ];
 
 /// The REG-DIAG scanner.
@@ -138,10 +193,15 @@ impl Scanner for RegDiag {
         ROOTS
     }
 
+    fn value_containers(&self) -> &[&'static str] {
+        VALUE_CONTAINERS
+    }
+
     fn scan(&self, ctx: &ScanCtx<'_>, _app: &AppIdentityView) -> Vec<Candidate> {
         let mut out = Vec::new();
         tracing_keys(ctx, &mut out);
         event_sources(ctx, &mut out);
+        m4_places(ctx, &mut out);
         out
     }
 }
@@ -614,6 +674,332 @@ fn source_candidate(
     Some(b.build())
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// M4 places (M4-SCAN-REG2)
+// ---------------------------------------------------------------------------------------------------------
+
+/// The event publishers (M4).
+pub const PUBLISHERS_KEY: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Publishers";
+
+/// The values of a publisher that name its files.
+pub const PUBLISHER_FILE_VALUES: [&str; 3] =
+    ["MessageFileName", "ResourceFileName", "ParameterFileName"];
+
+/// The one subkey a publisher key may have.
+pub const PUBLISHER_CHANNELS: &str = "ChannelReferences";
+
+/// The heap-leak diagnosis list (M4).
+pub const HEAP_LEAK_KEY: &str =
+    r"HKLM\SOFTWARE\Microsoft\RADAR\HeapLeakDetection\DiagnosedApplications";
+
+/// Each user's per-program audio settings, below the user's hive (M4).
+pub const AUDIO_STORE: &str =
+    r"Software\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore";
+
+/// The most entries of one M4 list looked at; a longer list is not looked at at all.
+pub const MAX_ENTRIES: usize = 1024;
+
+/// The M4 places, each candidate stamped [`NewLocation::RegDiag`].
+fn m4_places(ctx: &ScanCtx<'_>, out: &mut Vec<Candidate>) {
+    publishers(ctx, out);
+    heap_leak(ctx, out);
+    audio_policy(ctx, out);
+}
+
+/// The entries of the list `key`, or `None` when it is absent, cannot be read (one warning) or has
+/// more than [`MAX_ENTRIES`] (one warning).
+fn m4_entries(ctx: &ScanCtx<'_>, key: &str) -> Option<Vec<String>> {
+    let names = match ctx.reg.subkeys(key) {
+        Ok(names) => names,
+        Err(SourceError::NotFound) => return None,
+        Err(e) => {
+            warn_unread(ctx, ID, key, &e);
+            return None;
+        }
+    };
+    if names.len() > MAX_ENTRIES {
+        ctx.ext.warn(
+            ID,
+            format!("{key}: more than {MAX_ENTRIES} entries; none of them is looked at"),
+        );
+        return None;
+    }
+    Some(names)
+}
+
+/// Whether the key `key` has no subkey; `false` (with a warning) when its facts cannot be read.
+fn has_no_subkey(ctx: &ScanCtx<'_>, key: &str) -> bool {
+    match ctx.reg.key_info(key) {
+        Ok(info) => info.n_subkeys == 0,
+        Err(e) => {
+            warn_unread(ctx, ID, key, &e);
+            false
+        }
+    }
+}
+
+/// The blockers a file named in a record gives the record: another app's root at or around it,
+/// another app's record of it, another product's MSI component on it.
+fn named_file_blockers(ctx: &ScanCtx<'_>, file: &str) -> Vec<Blocker> {
+    let mut out = ctx.msi_blockers(&Target::Path {
+        path: file.to_owned(),
+    });
+    for blocker in ctx.other_apps.path_blockers(file) {
+        if matches!(
+            blocker,
+            Blocker::InsideOtherApp { .. } | Blocker::ReferencedByOtherApp { .. }
+        ) && !out.contains(&blocker)
+        {
+            out.push(blocker);
+        }
+    }
+    out
+}
+
+/// `WINEVT\Publishers\{GUID}`: the publishers whose file values a hit of the reference walk names by
+/// path.
+fn publishers(ctx: &ScanCtx<'_>, out: &mut Vec<Candidate>) {
+    let depth = prefix::segments(PUBLISHERS_KEY).count();
+    let mut guids: Vec<String> = Vec::new();
+    for hit in ctx.ref_hits_under(PUBLISHERS_KEY) {
+        let file_value = PUBLISHER_FILE_VALUES
+            .iter()
+            .any(|v| prefix::eq_ci(v, &hit.value_name));
+        let by_path =
+            matches!(hit.anchor.kind, AnchorKind::Root | AnchorKind::Exe) && !hit.name_only;
+        if !file_value || !by_path || ctx.key_relation(&hit.key, PUBLISHERS_KEY) != Relation::Inside
+        {
+            continue;
+        }
+        let below: Vec<&str> = prefix::segments(&hit.key).skip(depth).collect();
+        let [guid] = below.as_slice() else {
+            continue;
+        };
+        if guid.starts_with('{') && is_guid(guid) && !guids.iter().any(|g| prefix::eq_ci(g, guid)) {
+            guids.push((*guid).to_owned());
+        }
+    }
+    for guid in guids {
+        out.extend(publisher_candidate(ctx, &guid));
+    }
+}
+
+/// The candidate for the publisher `guid`, or nothing: every file its file values name must be the
+/// app's, and its one subkey may be `ChannelReferences`.
+fn publisher_candidate(ctx: &ScanCtx<'_>, guid: &str) -> Option<Candidate> {
+    let key = format!(r"{PUBLISHERS_KEY}\{guid}");
+    let values = match ctx.reg.values(&key) {
+        Ok(values) => values,
+        Err(SourceError::NotFound) => return None,
+        Err(e) => {
+            warn_unread(ctx, ID, &key, &e);
+            return None;
+        }
+    };
+    let mut files: Vec<String> = Vec::new();
+    for value in &values {
+        if !PUBLISHER_FILE_VALUES
+            .iter()
+            .any(|v| prefix::eq_ci(v, &value.name))
+        {
+            continue;
+        }
+        if !value.data.is_complete() || value.data.has_text_after_nul() {
+            ctx.ext.warn(
+                ID,
+                format!(
+                    "{key}\\{}: not read in full; the publisher is not offered",
+                    value.name
+                ),
+            );
+            return None;
+        }
+        let text = value.data.string()?;
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        // One file per value; a list is not the shape Windows writes here. A file named through the
+        // environment would be named with the interactive user's (a machine key, I9), and a `.`/`..`
+        // segment is not how a publisher names its file: neither is offered.
+        if text.contains([';', '%'])
+            || prefix::segments(text).any(|s| s.trim() == "." || s.trim() == "..")
+        {
+            return None;
+        }
+        // Nothing resolved on the way: the canonical path is the text as written.
+        let file = plain_path(ctx, text)?;
+        if !files.iter().any(|f| prefix::is_same(f, &file)) {
+            files.push(file);
+        }
+    }
+    let own = |file: &str| ctx.inside_install_root(file).is_some() || ctx.is_app_file(file);
+    if files.is_empty() || !files.iter().all(|f| own(f)) {
+        return None;
+    }
+    match ctx.reg.subkeys(&key) {
+        Ok(names) if names.iter().all(|n| prefix::eq_ci(n, PUBLISHER_CHANNELS)) => {}
+        Ok(_) => return None,
+        Err(e) => {
+            warn_unread(ctx, ID, &key, &e);
+            return None;
+        }
+    }
+    let target = Target::RegKey { path: key };
+    if ctx.in_baseline(&target) {
+        return None;
+    }
+    let all_missing = files.iter().all(|f| ctx.fs.exists(f).is_absent());
+    let mut b = ctx.candidate(ID, target, Action::DeleteKey, Category::Registration);
+    b.new_location(NewLocation::RegDiag);
+    if !b.chained_ref(Tier::A, &files[0]) {
+        return None;
+    }
+    if !all_missing {
+        b.cap_at_tier_b("a file of this event publisher is still there");
+    }
+    for file in &files {
+        for blocker in named_file_blockers(ctx, file) {
+            b.blocker(blocker);
+        }
+    }
+    b.common_blockers();
+    Some(b.build())
+}
+
+/// `RADAR\HeapLeakDetection\DiagnosedApplications\<exe>`: by exe name, under the unique-name rule of
+/// REG-EXEKEYED.
+fn heap_leak(ctx: &ScanCtx<'_>, out: &mut Vec<Candidate>) {
+    let Some(entries) = m4_entries(ctx, HEAP_LEAK_KEY) else {
+        return;
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let names = unique_exe_names_as(ctx, ID);
+    for entry in entries {
+        let Some(exe) = names.iter().find(|n| prefix::eq_ci(&n.name, &entry)) else {
+            continue;
+        };
+        let key = format!(r"{HEAP_LEAK_KEY}\{entry}");
+        if !has_no_subkey(ctx, &key) {
+            continue;
+        }
+        let target = Target::RegKey { path: key };
+        if ctx.in_baseline(&target) {
+            continue;
+        }
+        let mut b = ctx.candidate(ID, target, Action::DeleteKey, Category::Registration);
+        b.new_location(NewLocation::RegDiag);
+        if !b.chained_ref(Tier::A, &exe.path) {
+            continue;
+        }
+        b.cap_at_tier_b("a heap-leak record is named after the app's exe, and the name is all");
+        b.common_blockers();
+        out.push(b.build());
+    }
+}
+
+/// The path, below its volume, of the program an audio record names: its default value is
+/// `<endpoint>|\Device\HarddiskVolume<N>\<path>%b<GUID>`, and this is `\<path>`. `None` for any other
+/// shape (a system sound, a path of another form).
+pub fn audio_program(text: &str) -> Option<&str> {
+    const VOLUME: &str = r"\Device\HarddiskVolume";
+    let (_, after) = text.split_once('|')?;
+    let program = after
+        .find("%b")
+        .map_or(after, |end| &after[..end])
+        .trim_end();
+    let head = program.get(..VOLUME.len())?;
+    if !head.eq_ignore_ascii_case(VOLUME) {
+        return None;
+    }
+    let rest = &program[VOLUME.len()..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let path = &rest[digits..];
+    (digits > 0 && path.starts_with(prefix::SEP) && path.len() > 1).then_some(path)
+}
+
+/// `HKU\<SID>\Software\...\Audio\PolicyConfig\PropertyStore\<entry>`: one record per program a user
+/// set the volume or device of. The record names the program on a volume (`\Device\HarddiskVolume3`),
+/// never by drive, so the path below the volume must be, exactly and plainly, the path of one of the
+/// app's programs below its drive; the volume itself is not checked (Tier B).
+fn audio_policy(ctx: &ScanCtx<'_>, out: &mut Vec<Candidate>) {
+    let programs: Vec<&str> = ctx
+        .fp
+        .exes
+        .iter()
+        .map(|e| e.path.as_str())
+        .filter(|path| {
+            prefix::leaf(path).is_some_and(|leaf| has_extension(leaf, &["exe"]))
+                && ctx.inside_install_root(path).is_some()
+                && path.get(1..3) == Some(r":\")
+                && !ctx.survived_unproven(path)
+        })
+        .collect();
+    if programs.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    for sid in user_sids(ctx) {
+        let list = format!(r"HKU\{sid}\{AUDIO_STORE}");
+        let Some(entries) = m4_entries(ctx, &list) else {
+            continue;
+        };
+        for entry in entries {
+            if !plain_name(&entry) {
+                continue;
+            }
+            let key = format!(r"{list}\{entry}");
+            let data = match ctx.reg.value(&key, "") {
+                Ok(data) => data,
+                Err(SourceError::NotFound) => continue,
+                Err(e) => {
+                    warn_unread(ctx, ID, &key, &e);
+                    continue;
+                }
+            };
+            if !data.is_complete() || data.has_text_after_nul() {
+                continue;
+            }
+            let Some(text) = data.string() else {
+                continue;
+            };
+            let Some(below) = audio_program(&text) else {
+                continue;
+            };
+            let Some(exe) = programs.iter().find(|exe| {
+                plain_path(ctx, &format!("{}{below}", &exe[..2]))
+                    .is_some_and(|path| prefix::is_same(&path, exe))
+            }) else {
+                continue;
+            };
+            if !has_no_subkey(ctx, &key) {
+                continue;
+            }
+            let target = Target::RegKey { path: key };
+            if ctx.in_baseline(&target) {
+                continue;
+            }
+            let mut b = ctx.candidate(ID, target, Action::DeleteKey, Category::AppData);
+            b.new_location(NewLocation::RegDiag);
+            if !b.chained_ref(Tier::A, exe) {
+                continue;
+            }
+            b.cap_at_tier_b("the audio record names the program on a volume, not on a drive");
+            for blocker in named_file_blockers(ctx, exe) {
+                b.blocker(blocker);
+            }
+            b.common_blockers();
+            let candidate = b.build();
+            if seen.insert(candidate.id.0.clone()) {
+                out.push(candidate);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +1007,32 @@ mod tests {
     #[test]
     fn roots_are_well_formed() {
         assert!(ROOTS.iter().all(RootSpec::is_well_formed));
+        for container in VALUE_CONTAINERS {
+            assert!(
+                purge_guard::containers::M4_VALUE_CONTAINERS.contains(container),
+                "{container}"
+            );
+            assert!(ROOTS.iter().any(|r| r.pattern == *container), "{container}");
+        }
+    }
+
+    #[test]
+    fn audio_records() {
+        let exe = r"{0.0.0.00000000}.{8c1f2a3b-0000-4000-8000-000000000001}|\Device\HarddiskVolume3\Program Files\App\app.exe%b{00000000-0000-0000-0000-000000000000}";
+        assert_eq!(audio_program(exe), Some(r"\Program Files\App\app.exe"));
+        let lower = r"x|\device\harddiskvolume12\App\app.exe";
+        assert_eq!(audio_program(lower), Some(r"\App\app.exe"));
+        for other in [
+            r"x|#%b{00000000-0000-0000-0000-000000000000}",
+            r"x|\Device\HarddiskVolume\App\app.exe%b{0}",
+            r"x|\Device\HarddiskVolume3%b{0}",
+            r"x|\Device\HarddiskVolume3\%b{0}",
+            r"x|C:\App\app.exe%b{0}",
+            r"\Device\HarddiskVolume3\App\app.exe",
+            "",
+        ] {
+            assert_eq!(audio_program(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -22,10 +22,13 @@ use crate::{
     sys_service, sys_task,
 };
 // M4.
-use crate::{fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp};
+use crate::{
+    fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp, reg_activesetup,
+    reg_browserext, reg_nmh, reg_officeaddin,
+};
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 42] = [
+pub const SCANNER_IDS: [&str; 46] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -64,6 +67,10 @@ pub const SCANNER_IDS: [&str; 42] = [
     // M4.
     reg_exekeyed::ID,
     reg_notify::ID,
+    reg_activesetup::ID,
+    reg_nmh::ID,
+    reg_officeaddin::ID,
+    reg_browserext::ID,
     cls_autoplay::ID,
     com_media::ID,
     fs_prefetch::ID,
@@ -116,6 +123,10 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         // M4.
         Box::new(reg_exekeyed::RegExeKeyed),
         Box::new(reg_notify::RegNotify),
+        Box::new(reg_activesetup::RegActiveSetup),
+        Box::new(reg_nmh::RegNmh),
+        Box::new(reg_officeaddin::RegOfficeAddin),
+        Box::new(reg_browserext::RegBrowserExt),
         Box::new(cls_autoplay::ClsAutoplay),
         Box::new(com_media::ComMedia),
         Box::new(fs_prefetch::FsPrefetch),
@@ -221,9 +232,13 @@ mod tests {
     ];
 
     /// The M4 scanners landed so far, in the order of docs/M4_PLAN.md §3.3.
-    const M4: [&str; 9] = [
+    const M4: [&str; 13] = [
         "REG-EXEKEYED",
         "REG-NOTIFY",
+        "REG-ACTIVESETUP",
+        "REG-NMH",
+        "REG-OFFICEADDIN",
+        "REG-BROWSEREXT",
         "CLS-AUTOPLAY",
         "COM-MEDIA",
         "FS-PREFETCH",

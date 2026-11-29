@@ -52,3 +52,7 @@ pub mod fs_dotfiles;
 pub mod fs_installericons;
 pub mod fs_prefetch;
 pub mod fs_temp;
+pub mod reg_activesetup;
+pub mod reg_browserext;
+pub mod reg_nmh;
+pub mod reg_officeaddin;

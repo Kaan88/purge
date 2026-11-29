@@ -259,10 +259,16 @@ pub struct ExeName {
 
 /// The app's exe names that name the app alone (see the module documentation), one per name.
 pub fn unique_exe_names(ctx: &ScanCtx<'_>) -> Vec<ExeName> {
+    unique_exe_names_as(ctx, ID)
+}
+
+/// [`unique_exe_names`] for another scanner that attributes by exe name (REG-DIAG's HeapLeakDetection,
+/// M4-SCAN-REG2): an `App Paths` listing that cannot be read is warned about under `scanner`.
+pub fn unique_exe_names_as(ctx: &ScanCtx<'_>, scanner: &'static str) -> Vec<ExeName> {
     let fp = ctx.fp;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<ExeName> = Vec::new();
-    let mut app_paths = AppPaths::new(ID);
+    let mut app_paths = AppPaths::new(scanner);
     for exe in &fp.exes {
         let Some(name) = prefix::leaf(&exe.path) else {
             continue;
