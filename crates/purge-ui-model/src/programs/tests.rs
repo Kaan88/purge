@@ -830,18 +830,16 @@ fn the_removed_group_shows_once_with_its_rows() {
         Some("Asks for administrator permission, then looks for what it left on the PC")
     );
 
-    // No record: no button.
+    // No record: "Look by name" (M4-EXT-NOFP).
     let mut none = ProgramsModel::new(clock(), LIVE, |_| false);
     none.on_list(Ok(entries()));
     none.on_changes(Some(changes()));
     assert!(none.view().removed.is_none(), "not before the first frame");
     none.on_first_frame();
     let r = &none.view().removed.expect("the group").rows[0];
-    assert!(!r.button_visible);
-    assert!(
-        r.detail
-            .starts_with("Removed outside Purge. Purge did not record")
-    );
+    assert!(r.button_visible && r.by_name);
+    assert_eq!(r.button_text, "Look by name");
+    assert_eq!(r.detail, "No record: Purge can only look by name");
 }
 
 #[test]

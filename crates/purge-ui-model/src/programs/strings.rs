@@ -244,8 +244,8 @@ pub mod details {
 
 /// The "removed outside Purge" rows.
 pub mod removed {
-    /// No record.
-    pub const NO_RECORD: &str = "Removed outside Purge. Purge did not record what this program installed, so it cannot tell which leftovers are its own.";
+    /// No record (docs/M4_PLAN.md F3): "Look by name" is offered.
+    pub const NO_RECORD: &str = "No record: Purge can only look by name";
     /// The prompt is up.
     pub const STARTING: &str =
         "Removed outside Purge. Purge is asking for administrator permission…";
@@ -265,6 +265,10 @@ pub mod removed {
 
     /// The button.
     pub const CHECK: &str = "Check for leftovers";
+    /// The button of a row without a record (M4-EXT-NOFP).
+    pub const BY_NAME: &str = "Look by name";
+    /// Its tooltip.
+    pub const BY_NAME_HINT: &str = "Asks for administrator permission, then looks for leftovers by the program's name. Nothing is ticked for you";
     /// The button while its check runs.
     pub const STOP: &str = "Stop";
     /// The button's tooltip while its check runs.

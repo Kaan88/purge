@@ -386,6 +386,9 @@ impl SampleBroker {
             PipeCall::LeftoversScan(LeftoversScanParams::Stored(p)) => {
                 self.scan_stored(&p.program_id)
             }
+            PipeCall::LeftoversScan(LeftoversScanParams::Removed(p)) => {
+                self.scan_by_name(&p.removed)
+            }
             PipeCall::LeftoversScan(p) => {
                 // The broker scans `forced` unless its own uninstaller ran (M4 F1: a forced
                 // removal's session never ran); the client can only lower the mode.
@@ -657,6 +660,115 @@ impl SampleBroker {
         (
             false,
             phases(&["Reading the folder", "Finding leftovers"]),
+            decode(v).map(Answer::Scan),
+        )
+    }
+
+    /// `leftovers.scan {removed}` ("Look by name", M4-EXT-NOFP): refused in the broker's words for
+    /// the name of an installed sample program and for a folder a folder scan refuses; otherwise a
+    /// forced scan with nothing ticked.
+    fn scan_by_name(
+        &self,
+        removed: &purge_rpc::methods::RemovedProgram,
+    ) -> (bool, Vec<Phase>, Result<Answer, ClientError>) {
+        let name = removed.display_name.as_str().to_owned();
+        if let Some(p) = self
+            .programs
+            .values()
+            .find(|p| p.name.to_lowercase() == name.to_lowercase())
+        {
+            let message = format!(
+                "A program named {} is installed, so Purge cannot tell its files from the \
+                 removed one's. Nothing was scanned.",
+                p.name
+            );
+            let why = PathRefusal::OtherApp {
+                name: p.name.clone(),
+            };
+            return (false, vec![], Err(runtime(&message, Some(why))));
+        }
+        let folder = removed
+            .install_location
+            .as_ref()
+            .map(|f| f.as_str().trim_end_matches('\\').to_owned());
+        if let Some(folder) = &folder
+            && let Some((message, why)) = sample_refusal(folder, self.programs.values())
+        {
+            let message = format!(
+                "Nothing was scanned: the folder Purge's list gives for this program cannot be \
+                 used. {message}"
+            );
+            return (false, vec![], Err(runtime(&message, Some(why))));
+        }
+        let vendor = removed
+            .publisher
+            .as_ref()
+            .map_or(name.clone(), |p| p.as_str().to_owned());
+        let mut rows = vec![
+            (
+                "Likely",
+                "folder",
+                "AppData",
+                format!(r"C:\Users\Sample\AppData\Roaming\{name}"),
+                Some(2_400_000),
+            ),
+            (
+                "Weak",
+                "registry_key",
+                "Registration",
+                format!(r"HKCU\Software\{vendor}\{name}"),
+                None,
+            ),
+        ];
+        if let Some(folder) = &folder {
+            rows.insert(
+                0,
+                (
+                    "Likely",
+                    "folder",
+                    "AppFiles",
+                    folder.clone(),
+                    Some(96_500_000),
+                ),
+            );
+        }
+        let items: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (band, kind, category, display, size))| {
+                json!({
+                    "candidate_id": format!("c-5a5c{:012x}", i + 1),
+                    "band": band,
+                    "kind": kind,
+                    "category": category,
+                    "display_name": display,
+                    "owner_program": name,
+                    "size_bytes": size,
+                    "warnings": [],
+                    "preselected": false,
+                })
+            })
+            .collect();
+        let count = |band: &str| items.iter().filter(|i| i["band"] == band).count();
+        let mut v = fixture("scan");
+        v["mode"] = json!("forced");
+        v["app_name"] = json!(name);
+        v["counts"] = json!({
+            "safe": 0, "likely": count("Likely"), "weak": count("Weak"), "blocked": 0,
+            "preselected": 0,
+        });
+        {
+            let mut s = self.lock();
+            s.items = items;
+            s.program = SampleProgram {
+                name,
+                location: folder.unwrap_or_default(),
+                ..SampleProgram::default()
+            };
+        }
+        (
+            false,
+            phases(&["Looking by name", "Finding leftovers"]),
             decode(v).map(Answer::Scan),
         )
     }

@@ -2,7 +2,7 @@
 //! and the wire client are `purge-client`'s (they touch the file system and a pipe).
 
 use purge_model::ScanMode;
-use purge_rpc::methods::{ProgramRef, ScanResult};
+use purge_rpc::methods::{RemovedRef, ScanResult};
 use serde_json::json;
 
 use super::*;
@@ -35,6 +35,7 @@ struct Script {
     calls: Vec<&'static str>,
     stored_asked: Vec<ProgramId>,
     scanned: Option<ProgramId>,
+    by_named: Option<RemovedProgram>,
     closed: usize,
     launches: usize,
     completed: Vec<StoredScanOutcome>,
@@ -54,6 +55,7 @@ impl Script {
             calls: vec![],
             stored_asked: vec![],
             scanned: None,
+            by_named: None,
             closed: 0,
             launches: 0,
             completed: vec![],
@@ -109,6 +111,28 @@ impl Script {
                         }
                     }
                 }
+                RemovedRequest::ScanByName { removed } => {
+                    self.calls.push("by_name");
+                    self.by_named = Some(removed);
+                    if self.link_dies_at_scan {
+                        c.on_scan(Err(CallError::link(
+                            "The administrator part closed the link.",
+                            false,
+                        )))
+                    } else if let Some(kind) = self.gone_at.filter(|k| *k == "refused") {
+                        c.on_scan(Err(rpc_error(json!({
+                            "kind": "runtime",
+                            "message": format!("{kind}: A program named Slack is installed."),
+                        }))))
+                    } else {
+                        c.on_scan_progress("scan");
+                        if self.hold_scan {
+                            vec![]
+                        } else {
+                            c.on_scan(Ok(scan_result(self.mode)))
+                        }
+                    }
+                }
                 RemovedRequest::Cancel => c.on_scan(Err(CallError::Cancelled)),
                 RemovedRequest::CloseBroker => {
                     self.closed += 1;
@@ -134,6 +158,14 @@ impl Script {
         let requests = c.check(program, name);
         if !requests.is_empty() {
             self.states.push(c.state_of(program));
+        }
+        self.pump(c, requests);
+    }
+
+    fn look_by_name(&mut self, c: &mut RemovedLeftovers, program: &RemovedRef) {
+        let requests = c.look_by_name(program);
+        if !requests.is_empty() {
+            self.states.push(c.state_of(&program.program_id));
         }
         self.pump(c, requests);
     }
@@ -386,13 +418,10 @@ fn the_stored_fixture_lists_what_the_broker_has() {
 
 // ---- the group: rows leave it once dealt with -------------------------------------------------------
 
-fn refs(names: &[&str]) -> Vec<ProgramRef> {
+fn refs(names: &[&str]) -> Vec<RemovedRef> {
     names
         .iter()
-        .map(|n| ProgramRef {
-            program_id: id(&format!("HKLM|64|{n}")),
-            name: (*n).to_owned(),
-        })
+        .map(|n| RemovedRef::named(id(&format!("HKLM|64|{n}")), *n))
         .collect()
 }
 
@@ -498,4 +527,179 @@ fn a_row_with_a_record_offers_the_check_and_one_without_says_it_has_none() {
         Some(RemovedCheckState::Starting),
         "the running check keeps its state"
     );
+}
+
+// ---- "Look by name" (M4-EXT-NOFP) -------------------------------------------------------------------
+
+fn slack() -> RemovedRef {
+    RemovedRef {
+        program_id: id("HKLM|64|Slack"),
+        name: "Slack".into(),
+        publisher: Some("Slack Technologies".into()),
+        install_location: Some(r"C:\Program Files\Slack\".into()),
+    }
+}
+
+#[test]
+fn a_program_without_a_record_looks_by_name_at_once_with_what_the_list_knew() {
+    let mut c = controller(false);
+    let mut s = Script::new(vec![]);
+    s.mode = "forced";
+    s.look_by_name(&mut c, &slack());
+
+    assert_eq!(s.launches, 1);
+    assert_eq!(
+        s.calls,
+        vec!["by_name"],
+        "no leftovers.stored: there is no record"
+    );
+    let sent = s.by_named.clone().expect("the scan by name");
+    assert_eq!(sent.program_id, id("HKLM|64|Slack"));
+    assert_eq!(sent.display_name.as_str(), "Slack");
+    assert_eq!(
+        sent.publisher.as_ref().map(|p| p.as_str()),
+        Some("Slack Technologies")
+    );
+    assert_eq!(
+        sent.install_location.as_ref().map(|l| l.as_str()),
+        Some(r"C:\Program Files\Slack\")
+    );
+    let done = s.completed.first().expect("the scan was handed over");
+    assert_eq!(done.scan.mode, ScanMode::Forced);
+    assert_eq!(
+        done.by_name.as_deref(),
+        Some(&sent),
+        "a re-scan asks the same"
+    );
+    assert!(s.states.contains(&RemovedCheckState::Starting));
+    assert!(s.states.contains(&RemovedCheckState::Scanning));
+    assert_eq!(c.state_of(&slack().program_id), RemovedCheckState::NoRecord);
+    assert!(!c.is_busy() && !c.is_by_name());
+}
+
+#[test]
+fn a_program_with_a_record_never_looks_by_name_and_keeps_the_record_path() {
+    let mut c = controller(true);
+    let mut s = Script::new(vec![git()]);
+    let git_row = RemovedRef::named(git(), "Git");
+    s.look_by_name(&mut c, &git_row);
+    assert_eq!(s.launches, 0, "no prompt: the row has a record");
+    assert!(s.calls.is_empty());
+
+    s.check(&mut c, &git(), "Git");
+    assert_eq!(
+        s.calls,
+        vec!["stored", "scan"],
+        "the stored fingerprint's path"
+    );
+    assert_eq!(s.by_named, None);
+    assert_eq!(s.completed[0].by_name, None);
+}
+
+#[test]
+fn no_record_without_a_button_press_never_starts_the_broker_by_the_check() {
+    // "Check for leftovers" of a row without a record still does nothing: only "Look by name" starts.
+    let mut c = controller(false);
+    let mut s = Script::new(vec![]);
+    s.check(&mut c, &slack().program_id, "Slack");
+    assert_eq!(s.launches, 0);
+}
+
+#[test]
+fn an_odd_or_overlong_name_is_never_cut_and_nothing_starts() {
+    for name in [
+        "n".repeat(257),
+        "Sl\u{202e}ack".to_owned(),
+        "Sl\u{200b}ack".to_owned(),
+        "Slack\\Teams".to_owned(),
+        "%APPDATA%".to_owned(),
+        String::new(),
+        "   ".to_owned(),
+    ] {
+        let mut c = controller(false);
+        let mut s = Script::new(vec![]);
+        let row = RemovedRef {
+            name: name.clone(),
+            ..slack()
+        };
+        s.look_by_name(&mut c, &row);
+        assert_eq!(s.launches, 0, "{name:?}");
+        assert!(s.calls.is_empty(), "{name:?}");
+        let notice = c.notice().expect("the bar says why");
+        assert_eq!(notice.kind, NoticeKind::Error, "{name:?}");
+        assert!(
+            notice.message.contains("Nothing was scanned or changed"),
+            "{name:?}: {notice:?}"
+        );
+        assert_eq!(c.state_of(&row.program_id), RemovedCheckState::NoRecord);
+    }
+    // A synthetic id or an overlong key name: the DTO refuses it, so the UI never sends it.
+    for key in ["purge-name:Slack", "purge-path:Slack"] {
+        let row = RemovedRef {
+            program_id: id(&format!("HKLM|64|{key}")),
+            ..slack()
+        };
+        assert!(by_name_params(&row).is_err(), "{key}");
+    }
+    let long = RemovedRef {
+        program_id: id(&format!("HKLM|64|{}", "k".repeat(256))),
+        ..slack()
+    };
+    assert!(by_name_params(&long).is_err());
+}
+
+#[test]
+fn white_space_at_the_ends_is_dropped_and_an_odd_publisher_or_folder_is_left_out() {
+    let row = RemovedRef {
+        program_id: id("HKLM|64|Slack"),
+        name: "  Slack ".into(),
+        publisher: Some("Slack\u{202e}Tech".into()),
+        install_location: Some(r"\\server\share\Slack".into()),
+    };
+    let sent = by_name_params(&row).expect("the name is usable");
+    assert_eq!(sent.display_name.as_str(), "Slack");
+    assert_eq!(sent.publisher, None, "an odd publisher is left out");
+    assert_eq!(sent.install_location, None, "a UNC folder is left out");
+    let quoted = RemovedRef {
+        install_location: Some(r#""C:\Program Files\Slack""#.into()),
+        ..slack()
+    };
+    assert_eq!(
+        by_name_params(&quoted)
+            .unwrap()
+            .install_location
+            .map(|l| l.as_str().to_owned()),
+        Some(r"C:\Program Files\Slack".to_owned())
+    );
+}
+
+#[test]
+fn a_refused_or_failed_scan_by_name_says_why_and_keeps_look_by_name() {
+    // The broker's refusal reaches the bar in its words; the row still offers "Look by name".
+    let mut c = controller(false);
+    let mut s = Script::new(vec![]);
+    s.gone_at = Some("refused");
+    s.look_by_name(&mut c, &slack());
+    assert!(s.completed.is_empty());
+    assert_eq!(s.closed, 1, "the broker is ended");
+    let notice = c.notice().expect("a bar");
+    assert!(notice.message.contains("Slack is installed"), "{notice:?}");
+    assert_eq!(c.state_of(&slack().program_id), RemovedCheckState::NoRecord);
+
+    // The link dies mid-scan.
+    let mut s = Script::new(vec![]);
+    s.link_dies_at_scan = true;
+    s.look_by_name(&mut c, &slack());
+    assert!(s.completed.is_empty());
+    assert_eq!(c.state_of(&slack().program_id), RemovedCheckState::NoRecord);
+
+    // Stopped mid-scan.
+    let mut s = Script::new(vec![]);
+    s.hold_scan = true;
+    s.look_by_name(&mut c, &slack());
+    assert!(c.is_by_name());
+    let requests = c.cancel();
+    s.pump(&mut c, requests);
+    assert!(!c.is_busy());
+    assert_eq!(c.state_of(&slack().program_id), RemovedCheckState::NoRecord);
 }

@@ -389,6 +389,7 @@ impl Link {
                     mode: outcome.mode,
                     restore_point: outcome.restore_point,
                     quiet: outcome.quiet,
+                    by_name: None,
                     broker: (with_broker && self.broker.session(Owner::Pipeline).is_some())
                         .then_some(()),
                 };
@@ -439,6 +440,7 @@ impl Link {
             mode: outcome.scan.mode,
             restore_point: RestorePoint::HighRisk,
             quiet: false,
+            by_name: outcome.by_name,
             broker: self.broker.session(Owner::Removed).is_some().then_some(()),
         };
         self.show(model, request, Owner::Removed, true);

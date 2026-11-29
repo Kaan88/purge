@@ -27,8 +27,8 @@ use purge_rpc::methods::{
     BaselineChanged, CandidateRef, CandidatesPage, CandidatesParams, ConfirmCode, ConsentShown,
     ExecResult, ExplainParams, Explanation, LeftoversScanParams, NonEmpty, OutcomeResult,
     PageLimit, PlanCreateParams, PlanCreated, PlanExecuteParams, PlanSelectedParams, Progress,
-    RestorePoint, ScanId, ScanResult, ScanSessionParams, ScanStoredParams, SessionParams,
-    UndoParams, UndoResult, UninstallSessionId,
+    RemovedProgram, RestorePoint, ScanId, ScanRemovedParams, ScanResult, ScanSessionParams,
+    ScanStoredParams, SessionParams, UndoParams, UndoResult, UninstallSessionId,
 };
 
 use crate::broker_link::{self, BrokerLaunch, CallError};
@@ -102,6 +102,9 @@ pub enum ScanTarget {
     Session(UninstallSessionId),
     /// A program removed outside Purge, from its stored fingerprint.
     Stored(ProgramId),
+    /// A program removed outside Purge with no record, by its name (M4-EXT-NOFP): a re-scan asks the
+    /// same `leftovers.scan {removed}` again, always forced.
+    ByName(RemovedProgram),
 }
 
 /// The scan the page shows: its id and the mode the broker scanned in.
@@ -132,6 +135,9 @@ pub struct LeftoversRequest<B = ()> {
     pub restore_point: RestorePoint,
     /// Whether the uninstaller ran in quiet mode.
     pub quiet: bool,
+    /// The program as "Look by name" sent it, for a scan by name (M4-EXT-NOFP): a re-scan asks the
+    /// same again. `None` otherwise.
+    pub by_name: Option<Box<RemovedProgram>>,
     /// The live broker link; `None` when the pipeline ended without one.
     pub broker: Option<B>,
 }
@@ -623,7 +629,10 @@ impl LeftoversModel {
     /// Empties the page to the ended panel: nothing of the scan stays, so nothing (a later
     /// `baseline.changed`, a re-scan's summary, a refusal) can offer it again over the dead link.
     fn end_on_dead_link(&mut self) {
-        let stored = matches!(self.target, Some(ScanTarget::Stored(_)));
+        let stored = matches!(
+            self.target,
+            Some(ScanTarget::Stored(_) | ScanTarget::ByName(_))
+        );
         self.pending = None;
         self.phase = LeftoversPhase::Empty;
         self.empty_reason = EmptyReason::Ended;
@@ -821,6 +830,7 @@ impl LeftoversModel {
             mode,
             restore_point,
             broker,
+            by_name,
             ..
         } = request;
         if broker.is_none() {
@@ -834,9 +844,10 @@ impl LeftoversModel {
         }
         *self = Self::new(options);
         self.restore_point = restore_point;
-        let target = Some(match session_id {
-            Some(session) => ScanTarget::Session(session),
-            None => ScanTarget::Stored(program_id),
+        let target = Some(match (session_id, by_name) {
+            (Some(session), _) => ScanTarget::Session(session),
+            (None, Some(removed)) => ScanTarget::ByName(*removed),
+            (None, None) => ScanTarget::Stored(program_id),
         });
         let calls = self.show_scan(scan_id, mode, program_name, target);
         Ok(Shown { broker, calls })
@@ -904,6 +915,10 @@ impl LeftoversModel {
             }),
             ScanTarget::Stored(program_id) => LeftoversScanParams::Stored(ScanStoredParams {
                 program_id: program_id.clone(),
+                other_profiles: false,
+            }),
+            ScanTarget::ByName(removed) => LeftoversScanParams::Removed(ScanRemovedParams {
+                removed: removed.clone(),
                 other_profiles: false,
             }),
         };

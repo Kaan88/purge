@@ -195,6 +195,24 @@ pub const REMOVED_PROMPT_CANCELLED_MESSAGE: &str =
 /// Bar: no record after an approved prompt.
 pub const NO_RECORD_MESSAGE: &str = "Nothing was scanned or changed.";
 
+/// Bar title: "Look by name" cannot start, the stored list's row is not usable (M4-EXT-NOFP).
+pub fn by_name_unusable_title(program_name: &str) -> String {
+    let name: String = program_name.chars().take(80).collect();
+    format!(
+        "Purge cannot look for {} by name.",
+        if name.trim().is_empty() {
+            "this program"
+        } else {
+            name.trim()
+        }
+    )
+}
+
+/// Bar message: why (the DTO's reason), and that nothing happened.
+pub fn by_name_unusable_message(why: &dyn std::fmt::Display) -> String {
+    format!("Its entry in Purge's list is not usable ({why}). Nothing was scanned or changed.")
+}
+
 /// Bar title: no record after an approved prompt.
 pub fn no_record_title(program_name: &str) -> String {
     format!(

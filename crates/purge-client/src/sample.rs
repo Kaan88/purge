@@ -20,7 +20,7 @@ use purge_model::BaselineTrust;
 use purge_model::{InstallerKind, InventoryDoc, InventoryEntry, ProgramId};
 use purge_rpc::methods::{
     ElevationType, InventoryChanges, KbList, KbPackInfo, MediumHello, ProgramDetails, ProgramPatch,
-    ProgramRef, ProgramRow, ProgramSize, StdioCall,
+    ProgramRow, ProgramSize, RemovedRef, StdioCall,
 };
 use purge_rpc::{BaselineBuild, BaselineStatus, EngineHello};
 
@@ -248,10 +248,21 @@ pub fn sample_has_record(id: &ProgramId) -> bool {
 }
 
 /// The sample's programs removed outside Purge, as `inventory.changes` lists them.
-pub fn sample_removed() -> Vec<ProgramRef> {
+pub fn sample_removed() -> Vec<RemovedRef> {
     vec![
-        removed(&format!("HKU:{SAMPLE_SID}|64|Notion"), "Notion"),
-        removed(&format!("HKU:{SAMPLE_SID}|64|slack"), "Slack"),
+        removed(
+            &format!("HKU:{SAMPLE_SID}|64|Notion"),
+            "Notion",
+            "Notion Labs, Inc.",
+            r"C:\Users\Sam\AppData\Local\Programs\Notion",
+        ),
+        // No record: the row offers "Look by name" (M4-EXT-NOFP).
+        removed(
+            &format!("HKU:{SAMPLE_SID}|64|slack"),
+            "Slack",
+            "Slack Technologies Inc.",
+            r"C:\Users\Sam\AppData\Local\slack",
+        ),
     ]
     .into_iter()
     .flatten()
@@ -290,10 +301,12 @@ pub fn sample_packs() -> KbList {
     }
 }
 
-fn removed(id: &str, name: &str) -> Option<ProgramRef> {
-    Some(ProgramRef {
+fn removed(id: &str, name: &str, publisher: &str, folder: &str) -> Option<RemovedRef> {
+    Some(RemovedRef {
         program_id: id.parse().ok()?,
         name: name.into(),
+        publisher: Some(publisher.into()),
+        install_location: Some(folder.into()),
     })
 }
 

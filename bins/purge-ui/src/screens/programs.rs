@@ -632,15 +632,21 @@ fn removed_group(ui: &mut Ui, group: &RemovedGroupView, x: f32, y: f32, w: f32) 
         );
         if row.button_visible {
             bx -= 8.0 + check_w;
+            // "Look by name" for a row without a record (M4-EXT-NOFP), else "Check for leftovers".
+            let button = if row.by_name {
+                Id("RemovedByNameButton", n)
+            } else {
+                Id("RemovedCheck", n)
+            };
             ui.button(
-                Id("RemovedCheck", n),
+                button,
                 Rect::new(bx, cy - BUTTON_H / 2.0, check_w, BUTTON_H),
                 row.button_text,
                 Style::Standard,
                 None,
                 row.can_check,
             );
-            ui.key(Id("RemovedCheck", n), Key::Program(row.program_id.clone()));
+            ui.key(button, Key::Program(row.program_id.clone()));
         }
         ry += row_h;
     }

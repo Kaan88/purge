@@ -27,7 +27,7 @@ use purge_model::ProgramId;
 use purge_rpc::error::ErrorObject;
 use purge_rpc::methods::{
     IconsParams, LeftoversScanParams, NoParams, NonEmpty, PipeCall, ProgramParams, ProgramsParams,
-    ScanStoredParams, StdioCall,
+    ScanRemovedParams, ScanStoredParams, StdioCall,
 };
 use purge_ui_model::CallError;
 use purge_ui_model::pipeline::{LaunchResult, LaunchState, RemovedRequest};
@@ -791,6 +791,18 @@ impl Link {
                     program_id,
                     other_profiles: false,
                 }));
+                if !broker_call(self, call, Pending::CheckScan) {
+                    let r = pr.page.on_check_scan(Err(no_session()));
+                    pr.take(r);
+                }
+            }
+            // "Look by name" (M4-EXT-NOFP): the broker scans it forced, nothing ticked.
+            RemovedRequest::ScanByName { removed } => {
+                let call =
+                    PipeCall::LeftoversScan(LeftoversScanParams::Removed(ScanRemovedParams {
+                        removed,
+                        other_profiles: false,
+                    }));
                 if !broker_call(self, call, Pending::CheckScan) {
                     let r = pr.page.on_check_scan(Err(no_session()));
                     pr.take(r);

@@ -3418,7 +3418,10 @@ fn records_steps() -> Vec<Step> {
                     "Notion has a record: Check for leftovers",
                 )?;
                 let slack = row("Slack")?;
-                want(!slack.button_visible, "Slack has no record: no button")?;
+                want(
+                    slack.button_visible && slack.button_text == "Look by name",
+                    "Slack has no record: Look by name",
+                )?;
                 want(
                     slack.detail == purge_ui_model::programs::strings::removed::NO_RECORD,
                     format!("Slack's row says {:?}", slack.detail),
@@ -3699,6 +3702,93 @@ fn records_steps() -> Vec<Step> {
                     format!("the external bar: {bars:?}"),
                 )?;
                 Ok(format!("{}: {sub}", l.program_name()))
+            },
+            settle: 4500,
+        },
+        // A removed program with no record: "Look by name". The sample broker scans it forced,
+        // nothing ticked, and the page reads as a forced scan. The walk asks the Programs model
+        // directly, as the button does (the sample engine changes nothing).
+        Step {
+            name: "records-by-name-row",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                let n = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedByNameButton")
+                    .count();
+                want(n == 1, format!("{n} RemovedByNameButton buttons, not 1"))?;
+                let hint = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "RemovedByNameButton")
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(hint == "Look by name", format!("its label is {hint:?}"))?;
+                Ok("Slack: Look by name".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "records-by-name-ask",
+            act: |app, _| {
+                let slack = purge_client::sample::sample_removed()[1].program_id.clone();
+                let pr = &mut app.model.programs;
+                let r = pr.page.look_by_name_removed(&slack);
+                pr.take(r);
+            },
+            // Notion's scan still holds the broker, so the launch asks to take it over first.
+            check: |app| {
+                has(app, "TakeoverEndButton")?;
+                want(
+                    app.model.programs.page.check_running(),
+                    "the look by name is waiting for the broker",
+                )?;
+                Ok("asks to take over the broker".to_string())
+            },
+            settle: 900,
+        },
+        Step {
+            name: "records-by-name-scan",
+            act: |app, cx| {
+                app.click(cx, id("TakeoverEndButton"));
+            },
+            check: |app| {
+                let l = &app.model.flow.leftovers;
+                want(
+                    l.phase() == LeftoversPhase::Review,
+                    format!("the review is there, is {:?}", l.phase()),
+                )?;
+                want(
+                    l.scan()
+                        .is_some_and(|s| s.mode == purge_model::ScanMode::Forced),
+                    format!(
+                        "the scan is forced, is {:?}; program {:?}; bars {:?}; page {:?}; running {}; ctls {:?}",
+                        l.scan().map(|s| s.mode),
+                        l.program_name(),
+                        bar_texts(app),
+                        app.model.page,
+                        app.model.programs.page.check_running(),
+                        app.ctls.iter().map(|c| c.id.0).collect::<Vec<_>>()
+                    ),
+                )?;
+                want(l.program_name() == "Slack", "it is Slack's")?;
+                want(!l.items().is_empty(), "it found something")?;
+                want(
+                    l.items().iter().all(|i| !i.preselected && !i.checked),
+                    "nothing is preselected or ticked",
+                )?;
+                want(
+                    l.items()
+                        .iter()
+                        .all(|i| i.wire_band != purge_model::Band::Safe),
+                    "no row is Safe",
+                )?;
+                want(l.selected_count() == 0, "nothing is selected")?;
+                Ok(format!("{}: {} rows", l.program_name(), l.items().len()))
             },
             settle: 4500,
         },

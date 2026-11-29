@@ -194,7 +194,9 @@ impl Broker {
                 self.scan_calls += 1;
                 let forced = match &params {
                     LeftoversScanParams::Session(p) => p.forced,
-                    LeftoversScanParams::Stored(_) | LeftoversScanParams::Path(_) => true,
+                    LeftoversScanParams::Stored(_)
+                    | LeftoversScanParams::Path(_)
+                    | LeftoversScanParams::Removed(_) => true,
                 };
                 self.scans.push(params);
                 model.on_scan(Ok(scan_result(forced)))
@@ -1293,6 +1295,7 @@ fn the_hand_off_shows_the_scan_it_was_given_and_the_plan_runs_to_the_result() {
         mode: ScanMode::Post,
         restore_point: RestorePoint::Always,
         quiet: false,
+        by_name: None,
         broker: Some("the S2 link"),
     };
     let mut broker = Broker::with_rows(vec![safe(1, true)]);
@@ -1342,6 +1345,7 @@ fn a_request_is_refused_while_a_change_runs_and_one_without_a_link_says_it_ended
         mode: ScanMode::External,
         restore_point: RestorePoint::HighRisk,
         quiet: true,
+        by_name: None,
         broker: Some(7_u8),
     };
     let refused = model.try_show(request.clone()).expect_err("refused");

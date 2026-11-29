@@ -363,6 +363,9 @@ pub struct RemovedRowView {
     pub button_text: &'static str,
     /// Whether the button shows.
     pub button_visible: bool,
+    /// The button is "Look by name" (`RemovedByNameButton`, M4-EXT-NOFP): the program has no record,
+    /// or its running check is one by name. Otherwise it is "Check for leftovers" (`RemovedCheck`).
+    pub by_name: bool,
     /// Whether the button can be clicked.
     pub can_check: bool,
     /// The button's tooltip.
@@ -840,6 +843,37 @@ impl ProgramsModel {
             .map(|p| p.name.clone())
             .unwrap_or_default();
         let requests = self.removed.check(program_id, &name);
+        self.forward(requests);
+        self.render_removed();
+        self.take()
+    }
+
+    /// "Look by name" (or "Stop") on a removed row without a record (M4-EXT-NOFP): a forced scan by
+    /// what the stored list knew of the program; nothing is ticked for the user.
+    pub fn look_by_name_removed(&mut self, program_id: &ProgramId) -> Vec<ProgramsRequest> {
+        if self.removed.is_busy() {
+            if self.removed.active_program() == Some(program_id) {
+                let requests = self.removed.cancel();
+                self.forward(requests);
+            }
+            self.render_removed();
+            return self.take();
+        }
+        if self.users.uninstall_busy {
+            return self.notice_now(strings::UNINSTALL_RUNNING);
+        }
+        if self.users.leftovers_changing {
+            return self.notice_now(strings::LEFTOVERS_CHANGING);
+        }
+        let Some(program) = self
+            .group
+            .as_ref()
+            .and_then(|g| g.shown().iter().find(|p| p.program_id == *program_id))
+            .cloned()
+        else {
+            return self.take();
+        };
+        let requests = self.removed.look_by_name(&program);
         self.forward(requests);
         self.render_removed();
         self.take()
@@ -1456,6 +1490,14 @@ impl ProgramsModel {
                     state,
                     RemovedCheckState::Checking | RemovedCheckState::Scanning
                 );
+                // "Look by name" for a row without a record, and for its own running check.
+                let by_name =
+                    state == RemovedCheckState::NoRecord || (mine && self.removed.is_by_name());
+                let idle = if by_name {
+                    RemovedCheckState::NoRecord
+                } else {
+                    RemovedCheckState::Record
+                };
                 RemovedRowView {
                     program_id: p.program_id.clone(),
                     name: p.name.clone(),
@@ -1467,16 +1509,23 @@ impl ProgramsModel {
                         RemovedCheckState::Scanning => s::scanning(progress),
                         RemovedCheckState::Record => s::RECORD.to_owned(),
                     },
-                    button_text: if running { s::STOP } else { s::CHECK },
-                    button_visible: state != RemovedCheckState::NoRecord,
+                    button_text: if running {
+                        s::STOP
+                    } else if by_name {
+                        s::BY_NAME
+                    } else {
+                        s::CHECK
+                    },
+                    button_visible: true,
+                    by_name,
                     can_check: running
-                        || (state == RemovedCheckState::Record
-                            && self.engine.can_change_pc
-                            && wait_hint.is_none()),
+                        || (state == idle && self.engine.can_change_pc && wait_hint.is_none()),
                     check_hint: Some(if running {
                         s::STOP_HINT
                     } else if !self.engine.can_change_pc {
                         self.uninstall_hint()
+                    } else if by_name {
+                        wait_hint.unwrap_or(s::BY_NAME_HINT)
                     } else {
                         wait_hint.unwrap_or(s::CHECK_HINT)
                     }),

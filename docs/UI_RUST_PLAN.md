@@ -135,8 +135,8 @@ What the rig relies on (UI-RIG, 2026-11-25):
   (M4-PREHARVEST step 2). Programs: the one-time bar `InfoBarHost_n` "Purge can find leftovers of a program removed
   outside it only if it recorded the program first." with `BarButton_1` "Record now" (opens Settings) and
   `BarClose_1`; once either is used it never shows again (`records_bar=seen` in `ui-settings.ini`). A removed row
-  with a record keeps `RemovedCheck` "Check for leftovers"; one without has no button and says Purge did not record
-  it. Leftovers: an external scan's mode line is "External scan" and its bar reads "Removed outside Purge. This
+  with a record keeps `RemovedCheck` "Check for leftovers"; one without has `RemovedByNameButton` "Look by name"
+  (M4-EXT-NOFP; its row says "No record: Purge can only look by name"). Leftovers: an external scan's mode line is "External scan" and its bar reads "Removed outside Purge. This
   list comes from what Purge recorded of it before it was removed." (the wire has no record date yet).
 - **Still owed by UI-PAGES** (the probe's BLOCKED lines): the broker consent wait page
   (`WaitingTitleText` "Confirm ... in the Purge security prompt." and `WaitingCodeText`; today

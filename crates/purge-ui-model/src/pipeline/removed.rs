@@ -10,15 +10,24 @@
 //!
 //! **Records (M4 F3).** "Record now" on the Settings card (`crate::records`) records every installed
 //! program, so a program removed outside Purge afterwards has a record: its row says so and offers
-//! "Check for leftovers"; a row without one says that Purge did not record it, with no button (the
-//! scan by name is package M4-EXT-NOFP). A run can also remove old records, so after one the rows
+//! "Check for leftovers"; a row without one says that Purge did not record it.
+//!
+//! **Look by name (M4-EXT-NOFP).** A row without a record offers "Look by name" instead: the click
+//! starts the elevated broker and sends `leftovers.scan {removed}` with what the medium engine's stored
+//! list knew of the program (its id, name, publisher and install folder), with no `leftovers.stored`
+//! first. The broker trusts none of it and always scans `forced`, so nothing is ticked; a name that is
+//! not of the wire's form ([`RemovedText`]) is never cut to fit: the row says so and nothing starts. A
+//! publisher or a folder that is not of the wire's form is left out (less to look at, never more). A
+//! row with a record never sends this form: its button stays "Check for leftovers", the stored
+//! fingerprint's path. A run can also remove old records, so after one the rows
 //! that are not being checked are probed again ([`RemovedLeftovers::reprobe`]); a row never offers
 //! a check the store has no record for, and so never a Windows prompt for nothing.
 
 use std::collections::{HashMap, HashSet};
 
 use purge_model::ProgramId;
-use purge_rpc::methods::{ProgramRef, ScanResult};
+use purge_rpc::error::ErrorData;
+use purge_rpc::methods::{FolderPath, RemovedProgram, RemovedRef, RemovedText, ScanResult};
 
 use super::strings;
 use super::{CallError, LaunchResult, LaunchState, NoticeKind};
@@ -28,7 +37,8 @@ use super::{CallError, LaunchResult, LaunchState, NoticeKind};
 pub enum RemovedCheckState {
     /// Purge may have stored its fingerprint: "Check for leftovers" is offered.
     Record,
-    /// Purge did not record what it installed: no button, no broker, no guess-based scan.
+    /// Purge did not record what it installed: no "Check for leftovers"; "Look by name" is offered
+    /// instead (a forced scan by name, nothing ticked).
     NoRecord,
     /// The Windows prompt for the administrator part is up (or the part is starting).
     Starting,
@@ -45,7 +55,7 @@ pub enum RemovedCheckState {
 /// cancelled or failed check keeps it.
 #[derive(Debug, Clone, Default)]
 pub struct RemovedGroup {
-    programs: Vec<ProgramRef>,
+    programs: Vec<RemovedRef>,
 }
 
 impl RemovedGroup {
@@ -53,7 +63,7 @@ impl RemovedGroup {
     pub const MAX_SHOWN: usize = 5;
 
     /// The group of an `inventory.changes` answer's `disappeared` list (a repeated id is one row).
-    pub fn new(disappeared: impl IntoIterator<Item = ProgramRef>) -> Self {
+    pub fn new(disappeared: impl IntoIterator<Item = RemovedRef>) -> Self {
         let mut seen = HashSet::new();
         Self {
             programs: disappeared
@@ -74,7 +84,7 @@ impl RemovedGroup {
     }
 
     /// The rows to show: the first [`Self::MAX_SHOWN`] still in the group.
-    pub fn shown(&self) -> &[ProgramRef] {
+    pub fn shown(&self) -> &[RemovedRef] {
         &self.programs[..self.programs.len().min(Self::MAX_SHOWN)]
     }
 
@@ -135,6 +145,9 @@ pub struct StoredScanOutcome {
     pub program_name: String,
     /// The scan.
     pub scan: ScanResult,
+    /// The program as "Look by name" sent it, for a scan by name (the Leftovers page's re-scan asks
+    /// the same again); `None` for a scan from the stored fingerprint.
+    pub by_name: Option<Box<RemovedProgram>>,
 }
 
 /// What [`RemovedLeftovers`] asks the UI to do.
@@ -153,6 +166,12 @@ pub enum RemovedRequest {
     ScanStored {
         /// The program.
         program_id: ProgramId,
+    },
+    /// `leftovers.scan {removed}` ("Look by name", M4-EXT-NOFP: always forced); feed `scan.progress`
+    /// to [`RemovedLeftovers::on_scan_progress`] and answer with [`RemovedLeftovers::on_scan`].
+    ScanByName {
+        /// The program, as the stored list knew it.
+        removed: RemovedProgram,
     },
     /// Stop the call in flight (the launch, or the broker's `$/cancel`); its answer comes back as
     /// [`CallError::Cancelled`].
@@ -183,6 +202,8 @@ pub struct RemovedLeftovers {
     stage: Option<Stage>,
     cancel_asked: bool,
     active: Option<(ProgramId, String)>,
+    /// The running check is "Look by name": the program as it is sent.
+    by_name: Option<RemovedProgram>,
     progress_text: Option<String>,
     notice: Option<RemovedNotice>,
     notice_serial: u64,
@@ -194,6 +215,7 @@ impl std::fmt::Debug for RemovedLeftovers {
             .field("states", &self.states)
             .field("stage", &self.stage)
             .field("active", &self.active)
+            .field("by_name", &self.by_name)
             .field("notice", &self.notice)
             .finish_non_exhaustive()
     }
@@ -209,10 +231,16 @@ impl RemovedLeftovers {
             stage: None,
             cancel_asked: false,
             active: None,
+            by_name: None,
             progress_text: None,
             notice: None,
             notice_serial: 0,
         }
+    }
+
+    /// Whether the running check is "Look by name".
+    pub fn is_by_name(&self) -> bool {
+        self.is_busy() && self.by_name.is_some()
     }
 
     /// The program being checked, while a check runs.
@@ -288,13 +316,54 @@ impl RemovedLeftovers {
         if self.is_busy() || self.state_of(program_id) == RemovedCheckState::NoRecord {
             return vec![];
         }
+        self.start(program_id, program_name, None)
+    }
+
+    /// "Look by name" (M4-EXT-NOFP): only for a program the probe says has no record; launch, then
+    /// `leftovers.scan {removed}` with what the stored list knew of it. A name that is not of the
+    /// wire's form is never cut to fit: the bar says so and nothing starts. One check at a time.
+    pub fn look_by_name(&mut self, program: &RemovedRef) -> Vec<RemovedRequest> {
+        let id = &program.program_id;
+        if self.is_busy() || self.state_of(id) != RemovedCheckState::NoRecord {
+            return vec![];
+        }
+        match by_name_params(program) {
+            Ok(removed) => self.start(id, &program.name, Some(removed)),
+            Err(why) => {
+                self.set_notice(RemovedNotice::new(
+                    NoticeKind::Error,
+                    strings::by_name_unusable_title(&program.name),
+                    why,
+                ));
+                vec![]
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        program_id: &ProgramId,
+        program_name: &str,
+        by_name: Option<RemovedProgram>,
+    ) -> Vec<RemovedRequest> {
         self.stage = Some(Stage::Launch);
         self.cancel_asked = false;
         self.active = Some((program_id.clone(), program_name.to_owned()));
+        self.by_name = by_name;
         self.progress_text = None;
         self.notice = None;
         self.set(program_id, RemovedCheckState::Starting);
         vec![RemovedRequest::Launch]
+    }
+
+    /// The state a row returns to when its check ends: `NoRecord` after "Look by name" (it still has
+    /// no record), `Record` otherwise.
+    fn idle(&self) -> RemovedCheckState {
+        if self.by_name.is_some() {
+            RemovedCheckState::NoRecord
+        } else {
+            RemovedCheckState::Record
+        }
     }
 
     /// The broker's start. With [`LaunchState::Started`] the UI holds the link.
@@ -311,13 +380,20 @@ impl RemovedLeftovers {
             Err(e) => LaunchResult::of(LaunchState::CannotStart, e.message()),
         };
         if launch.state != LaunchState::Started {
-            self.set(&id, RemovedCheckState::Record);
+            self.set(&id, self.idle());
             let mut out = self.launch_failed(&launch);
             out.extend(self.finish(false));
             return out;
         }
         if self.cancel_asked {
             return self.end_with_error(&id, &name, CallError::Cancelled, true);
+        }
+        // "Look by name": no record to ask about, the scan by name at once.
+        if let Some(removed) = self.by_name.clone() {
+            self.stage = Some(Stage::Scan);
+            self.set(&id, RemovedCheckState::Scanning);
+            self.progress_text = Some(strings::REMOVED_SCAN_STARTING.into());
+            return vec![RemovedRequest::ScanByName { removed }];
         }
         self.stage = Some(Stage::Stored);
         self.set(&id, RemovedCheckState::Checking);
@@ -362,11 +438,12 @@ impl RemovedLeftovers {
         match scan {
             Err(e) => self.end_with_error(&id, &name, e, true),
             Ok(scan) => {
-                self.set(&id, RemovedCheckState::Record);
+                self.set(&id, self.idle());
                 let mut out = vec![RemovedRequest::Completed(StoredScanOutcome {
                     program_id: id,
                     program_name: name,
                     scan,
+                    by_name: self.by_name.clone().map(Box::new),
                 })];
                 // The session went to the Leftovers page with the outcome: nothing to close.
                 out.extend(self.finish(false));
@@ -392,7 +469,7 @@ impl RemovedLeftovers {
     ) -> Vec<RemovedRequest> {
         match &error {
             CallError::Cancelled => {
-                self.set(id, RemovedCheckState::Record);
+                self.set(id, self.idle());
                 self.set_notice(RemovedNotice::new(
                     NoticeKind::Info,
                     strings::REMOVED_STOPPED_TITLE,
@@ -405,15 +482,23 @@ impl RemovedLeftovers {
                 self.set_notice(no_record_notice(name));
             }
             CallError::Rpc(e) => {
-                self.set(id, RemovedCheckState::Record);
+                self.set(id, self.idle());
+                // A runtime error's sentence is in its data (a refused scan by name says why there,
+                // in the user's words); the top-level message is only the kind.
+                let message = match &e.data {
+                    Some(ErrorData::Runtime { message, .. }) if !message.trim().is_empty() => {
+                        message.clone()
+                    }
+                    _ => e.message.clone(),
+                };
                 self.set_notice(RemovedNotice::new(
                     NoticeKind::Error,
                     strings::REFUSED_TITLE,
-                    e.message.clone(),
+                    message,
                 ));
             }
             CallError::Link { message: m, .. } => {
-                self.set(id, RemovedCheckState::Record);
+                self.set(id, self.idle());
                 self.set_notice(RemovedNotice::new(
                     NoticeKind::Error,
                     strings::BROKER_ENDED_TITLE,
@@ -421,7 +506,7 @@ impl RemovedLeftovers {
                 ));
             }
             CallError::Other(m) => {
-                self.set(id, RemovedCheckState::Record);
+                self.set(id, self.idle());
                 self.set_notice(RemovedNotice::new(
                     NoticeKind::Error,
                     strings::WENT_WRONG_TITLE,
@@ -476,6 +561,7 @@ impl RemovedLeftovers {
         self.stage = None;
         self.cancel_asked = false;
         self.active = None;
+        self.by_name = None;
         self.progress_text = None;
         if close {
             vec![RemovedRequest::CloseBroker]
@@ -500,6 +586,38 @@ impl RemovedLeftovers {
     fn set(&mut self, id: &ProgramId, state: RemovedCheckState) {
         self.states.insert(id.clone(), state);
     }
+}
+
+/// The wire form of "Look by name" for a row of the stored list. The texts are taken as they are,
+/// only white space at their ends dropped (the broker compares names that way too); a name that is
+/// still not of the wire's form is refused, never cut. A publisher or a folder that is not of it is
+/// left out: the scan then has less to go on, never more.
+pub fn by_name_params(program: &RemovedRef) -> Result<RemovedProgram, String> {
+    let display_name: RemovedText = program
+        .name
+        .trim()
+        .parse()
+        .map_err(|e| strings::by_name_unusable_message(&e))?;
+    let publisher = program
+        .publisher
+        .as_deref()
+        .and_then(|p| p.trim().parse::<RemovedText>().ok());
+    let install_location = program
+        .install_location
+        .as_deref()
+        .map(|l| l.trim().trim_matches('"').trim())
+        .and_then(|l| l.parse::<FolderPath>().ok());
+    let removed = RemovedProgram {
+        program_id: program.program_id.clone(),
+        display_name,
+        publisher,
+        install_location,
+    };
+    // The DTO's own reading decides, so the UI never sends what the broker would refuse as `-32602`
+    // (an overlong key name, one of Purge's synthetic ids).
+    serde_json::to_value(&removed)
+        .and_then(serde_json::from_value::<RemovedProgram>)
+        .map_err(|e| strings::by_name_unusable_message(&e))
 }
 
 /// The bar after an approved prompt that ended without a record (`leftovers.stored` did not list the

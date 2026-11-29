@@ -830,7 +830,7 @@ impl PurgeApp {
                 self.model.programs.sync();
             }
             // By the program the row showed (`Ctl::key`): Dismiss cannot be undone.
-            "RemovedCheck" | "RemovedDismiss" => {
+            "RemovedCheck" | "RemovedByNameButton" | "RemovedDismiss" => {
                 let shown = match self.key_of(id) {
                     Some(Key::Program(p)) => Some(p),
                     _ => None,
@@ -840,10 +840,10 @@ impl PurgeApp {
                 let row = rows
                     .and_then(|rows| rows.iter().find(|r| Some(&r.program_id) == shown.as_ref()));
                 if let Some(program_id) = row.map(|r| r.program_id.clone()) {
-                    let r = if id.0 == "RemovedCheck" {
-                        pr.page.check_removed(&program_id)
-                    } else {
-                        pr.page.dismiss_removed(&program_id)
+                    let r = match id.0 {
+                        "RemovedCheck" => pr.page.check_removed(&program_id),
+                        "RemovedByNameButton" => pr.page.look_by_name_removed(&program_id),
+                        _ => pr.page.dismiss_removed(&program_id),
                     };
                     pr.take(r);
                 }
