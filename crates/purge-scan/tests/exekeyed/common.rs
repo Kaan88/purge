@@ -335,7 +335,7 @@ fn c9_hostile_entries_give_nothing() {
         format!(r"{ROOT}\sub\.."),
         r"C:\PROGRA~1\App".to_owned(),
         format!(r"\\?\{ROOT}"),
-        format!(r"\\server\share\App"),
+        r"\\server\share\App".to_owned(),
         r"%ProgramFiles%\App".to_owned(),
         format!(r"{ROOT}\CON"),
         format!(r"{ROOT}/bin"),

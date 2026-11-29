@@ -280,7 +280,8 @@ fn by_path_places_never_match_a_bare_name() {
 /// value, a subkey, a text `Policy`) is not the shape of one program and is not offered.
 #[test]
 fn low_rights_entries_with_more_in_them_are_left_alone() {
-    let cases: [(&str, fn(&mut purge_source::fixture::Fixture, &str)); 4] = [
+    type Plant = fn(&mut purge_source::fixture::Fixture, &str);
+    let cases: [(&str, Plant); 4] = [
         ("clsid", |fx, key| {
             sz(fx, key, "CLSID", "{9BA05972-F6A8-11CF-A442-00A0C90A8F39}");
         }),
