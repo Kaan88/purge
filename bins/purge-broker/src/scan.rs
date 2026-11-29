@@ -412,6 +412,13 @@ fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
             message: explain::note_line(explain::Note::ScannerNotValidated).to_owned(),
         });
     }
+    // M4-KB-MATCH (F6): found by a knowledge pack, or kept by one.
+    if explain::is_kb_pack_item(candidate) {
+        warnings.push(Warning {
+            code: row_mark::KB_PACK.to_owned(),
+            message: "From a knowledge pack: Purge never ticks it for you.".to_owned(),
+        });
+    }
     warnings
 }
 
@@ -577,5 +584,37 @@ mod tests {
             codes(&both),
             ["CannotBackUp", row_mark::REPORT_ONLY, row_mark::NEW_SCANNER]
         );
+    }
+
+    /// M4-KB-MATCH (F6): an X-KB row carries the `KbPack` mark after `NewScanner`, and so does a row
+    /// a pack's `protect` rule keeps; another scanner's row does not.
+    #[test]
+    fn a_knowledge_pack_row_gets_the_kb_pack_mark() {
+        use purge_model::{Blocker, Evidence, EvidenceKind, Scope, SourceTrust};
+        let codes = |c: &Candidate| -> Vec<String> {
+            super::row(c).warnings.into_iter().map(|w| w.code).collect()
+        };
+        let mut found = candidate(Action::DeleteValue);
+        found.scanner = "X-KB".into();
+        found.evidence = vec![
+            Evidence::new(
+                EvidenceKind::KnowledgeRule,
+                Scope::Value,
+                SourceTrust::AdminOnly,
+                "kb:t",
+            )
+            .unwrap(),
+        ];
+        assert_eq!(codes(&found), [row_mark::NEW_SCANNER, row_mark::KB_PACK]);
+        let mut kept = candidate(Action::DeleteValue);
+        kept.blockers.push(Blocker::DenyListed {
+            rule: format!("{}git", explain::KB_PROTECT_RULE_PREFIX),
+        });
+        assert_eq!(codes(&kept), ["DenyListed", row_mark::KB_PACK]);
+        let mut guard = candidate(Action::DeleteValue);
+        guard.blockers.push(Blocker::DenyListed {
+            rule: "kb.mozilla-vendor-key".into(),
+        });
+        assert_eq!(codes(&guard), ["DenyListed"]);
     }
 }
