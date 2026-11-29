@@ -298,6 +298,16 @@ fn programs_list_sends_raw_rows_first_then_patches() {
     let stored: Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(stored["schema"], "purge.inventory-list/1");
     assert_eq!(stored["programs"].as_array().unwrap().len(), 5);
+    // M4-EXT-NOFP: each row keeps its publisher and InstallLocation for "Look by name" (the broker
+    // trusts neither).
+    let alpha = stored["programs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["program_id"] == "HKLM|64|Alpha")
+        .unwrap_or_else(|| panic!("Alpha is stored: {stored:#}"));
+    assert_eq!(alpha["publisher"], "Alpha Ltd", "{alpha}");
+    assert!(alpha["install_location"].is_string(), "{alpha}");
 }
 
 #[test]

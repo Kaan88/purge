@@ -39,7 +39,8 @@ use purge_rpc::frame::{FrameError, FrameReader, FrameWriter, RequestId, Response
 use purge_rpc::methods::{
     HistoryIndex, IconsParams, InventoryChanges, MediumHello, ProgramDetails, ProgramParams,
     ProgramPatch, ProgramRef, ProgramRow, ProgramSize, ProgramsBatch, ProgramsParams,
-    ProgramsPatch, RunUserParams, ServerNotification, SizeReady, Started, StdioCall, VolumeCap,
+    ProgramsPatch, RemovedRef, RunUserParams, ServerNotification, SizeReady, Started, StdioCall,
+    VolumeCap,
 };
 use purge_rpc::sets::{OUT_LIMIT, STDIO_IN_LIMIT, Transport};
 use purge_rpc::table::{self, CallSet, Dispatcher, Notify, Routed};
@@ -83,8 +84,10 @@ pub trait Extension: Send {
 struct StoredList {
     /// Always [`STORED_LIST_SCHEMA`].
     schema: String,
-    /// The programs as the last `programs.list` sent them.
-    programs: Vec<ProgramRef>,
+    /// The programs as the last `programs.list` sent them, with the publisher and install folder of
+    /// each (M4-EXT-NOFP: what "Look by name" hands the broker, which trusts none of it). A list
+    /// stored before those members existed still reads.
+    programs: Vec<RemovedRef>,
     /// Programs Purge has dealt with (`inventory.forget`): it uninstalled them, or the user checked or
     /// dismissed them. `inventory.changes` never lists them as gone. An id leaves the set when the
     /// program is installed again or the stored list no longer has it (see [`compare`]).
@@ -647,9 +650,20 @@ impl<'a> Server<'a> {
         Ok(Some(list))
     }
 
-    /// Writes the list for the next `inventory.changes`, keeping the handled set. A failure is not a
-    /// list failure: the file is display-only state.
-    fn store_list(&self, rows: &[ProgramRow]) {
+    /// Writes the list for the next `inventory.changes`, keeping the handled set. Each row keeps its
+    /// publisher and its entry's `InstallLocation`, as written. A failure is not a list failure: the
+    /// file is display-only state.
+    fn store_list(&mut self, rows: &[ProgramRow]) {
+        let locations: HashMap<ProgramId, String> = self
+            .inventory()
+            .entries
+            .iter()
+            .filter_map(|e| {
+                e.install_location
+                    .as_ref()
+                    .map(|l| (e.program_id.clone(), l.clone()))
+            })
+            .collect();
         let handled = self
             .read_stored()
             .ok()
@@ -660,9 +674,11 @@ impl<'a> Server<'a> {
             schema: STORED_LIST_SCHEMA.to_owned(),
             programs: rows
                 .iter()
-                .map(|row| ProgramRef {
+                .map(|row| RemovedRef {
                     program_id: row.program_id.clone(),
                     name: row.name.clone(),
+                    publisher: row.publisher.clone(),
+                    install_location: locations.get(&row.program_id).cloned(),
                 })
                 .collect(),
             handled,
@@ -1106,7 +1122,10 @@ mod tests {
     fn stored(programs: &[&str], handled: &[&str]) -> StoredList {
         StoredList {
             schema: STORED_LIST_SCHEMA.to_owned(),
-            programs: programs.iter().map(|k| program(k)).collect(),
+            programs: programs
+                .iter()
+                .map(|k| RemovedRef::named(id(k), *k))
+                .collect(),
             handled: handled.iter().map(|k| id(k)).collect(),
         }
     }

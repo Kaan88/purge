@@ -477,9 +477,11 @@ mod api_tests {
             put(
                 "stdio.inventory.changes.result",
                 v(InventoryChanges {
-                    disappeared: vec![ProgramRef {
+                    disappeared: vec![RemovedRef {
                         program_id: git(),
                         name: "Git".into(),
+                        publisher: Some("The Git Development Community".into()),
+                        install_location: Some(r"C:\Program Files\Git\".into()),
                     }],
                     appeared: vec![],
                 }),
@@ -584,6 +586,18 @@ mod api_tests {
                 v(LeftoversScanParams::Path(ScanPathParams {
                     path: "D:\\PortableApps\\Notepad2".parse().unwrap(),
                     other_profiles: true,
+                })),
+            );
+            put(
+                "pipe.leftovers.scan.params.removed",
+                v(LeftoversScanParams::Removed(ScanRemovedParams {
+                    removed: RemovedProgram {
+                        program_id: git(),
+                        display_name: "Git".parse().unwrap(),
+                        publisher: Some("The Git Development Community".parse().unwrap()),
+                        install_location: Some(r"C:\Program Files\Git".parse().unwrap()),
+                    },
+                    other_profiles: false,
                 })),
             );
             put(
@@ -1477,6 +1491,47 @@ mod api_tests {
         ));
         assert!(matches!(&stored, LeftoversScanParams::Stored(s) if s.program_id == git()));
         assert!(stored.other_profiles());
+        // M4-EXT-NOFP: the by-name form. The four forms decode apart, and an object that carries
+        // the members of two of them is none of them.
+        let removed = r#"{"program_id":"HKLM|64|Slack","display_name":"Slack"}"#;
+        for params in [
+            format!(r#"{{"removed":{removed},"session_id":{session_id}}}"#),
+            format!(r#"{{"removed":{removed},"program_id":{program}}}"#),
+            format!(r#"{{"removed":{removed},"path":{path}}}"#),
+            format!(r#"{{"removed":{removed},"forced":true}}"#),
+            format!(
+                r#"{{"removed":{removed},"session_id":{session_id},"program_id":{program},"path":{path}}}"#
+            ),
+            // The members of the program at the top, or a member it does not have.
+            r#"{"program_id":"HKLM|64|Slack","display_name":"Slack"}"#.to_owned(),
+            r#"{"removed":{"program_id":"HKLM|64|Slack","display_name":"Slack","path":"C:\\x"}}"#
+                .to_owned(),
+            r#"{"removed":{"program_id":"HKLM|64|Slack","display_name":"Slack","version":"1"}}"#
+                .to_owned(),
+            r#"{"removed":{"program_id":"HKLM|64|Slack"}}"#.to_owned(),
+            r#"{"removed":{"display_name":"Slack"}}"#.to_owned(),
+            r#"{"removed":null}"#.to_owned(),
+            r#"{"removed":"Slack"}"#.to_owned(),
+        ] {
+            assert!(
+                serde_json::from_str::<LeftoversScanParams>(&params).is_err(),
+                "{params}"
+            );
+        }
+        let by_name = read(format!(r#"{{"removed":{removed},"other_profiles":true}}"#));
+        assert!(by_name.other_profiles());
+        let LeftoversScanParams::Removed(by_name) = by_name else {
+            panic!("the removed form: {by_name:?}")
+        };
+        assert_eq!(by_name.removed.display_name.as_str(), "Slack");
+        assert_eq!(by_name.removed.publisher, None);
+        assert_eq!(by_name.removed.install_location, None);
+        // A `null` publisher or folder is an absent one; an empty one is refused (below).
+        let nulls = read(
+            r#"{"removed":{"program_id":"HKLM|64|Slack","display_name":"Slack","publisher":null,"install_location":null}}"#
+                .to_owned(),
+        );
+        assert!(matches!(&nulls, LeftoversScanParams::Removed(r) if r.removed.publisher.is_none()));
         // `other_profiles` false is written as before M4: the old forms are byte for byte the same.
         assert_eq!(
             v(LeftoversScanParams::Stored(ScanStoredParams {
@@ -1523,6 +1578,13 @@ mod api_tests {
     /// The one request whose sample holds a path, and the member that holds it.
     const PATH_STEM: &str = "pipe.leftovers.scan.params.path";
 
+    /// The one free-text type a broker request may hold (M4-EXT-NOFP, `leftovers.scan {removed}`):
+    /// a bounded string of a fixed form, allowed in the schema of `leftovers.scan` and nowhere else.
+    const TEXT_TYPE: &str = "RemovedText";
+
+    /// The request whose sample holds the by-name form.
+    const REMOVED_STEM: &str = "pipe.leftovers.scan.params.removed";
+
     fn walk(
         node: &Value,
         defs: &Map<String, Value>,
@@ -1548,7 +1610,7 @@ mod api_tests {
                 }
                 return;
             }
-            if name == PATH_TYPE {
+            if name == PATH_TYPE || name == TEXT_TYPE {
                 if def.get("type") != Some(&json!("string"))
                     || def.get("pattern").is_none()
                     || def.get("maxLength").is_none()
@@ -1651,6 +1713,14 @@ mod api_tests {
                     holds_path,
                     dto.type_name == "LeftoversScanParams",
                     "{} ({}): a path type outside leftovers.scan",
+                    dto.stem,
+                    dto.type_name
+                );
+                let holds_text = schema.to_string().contains(TEXT_TYPE);
+                assert_eq!(
+                    holds_text,
+                    dto.type_name == "LeftoversScanParams",
+                    "{} ({}): a free-text type outside leftovers.scan",
                     dto.stem,
                     dto.type_name
                 );
@@ -1807,7 +1877,12 @@ mod api_tests {
             positions(fixture, &mut Vec::new(), &mut objects, &mut strings);
             // The folder form of `leftovers.scan` holds its path at `path` (and only there): that
             // position takes what `FolderPath` takes, checked below, and nothing else.
-            let is_path = |at: &[Value]| dto.stem == PATH_STEM && at == [json!("path")];
+            // The by-name form holds a folder at `removed.install_location`, taken the same way.
+            let is_path = |at: &[Value]| {
+                (dto.stem == PATH_STEM && at == [json!("path")])
+                    || (dto.stem == REMOVED_STEM
+                        && at == [json!("removed"), json!("install_location")])
+            };
             for object in &objects {
                 for member in ["path", "target", "fingerprint", "scan", "plan", "document"] {
                     for extra in [json!(PATHS[0]), json!({"items": []}), Value::Null, json!(1)] {
@@ -1939,6 +2014,145 @@ mod api_tests {
             );
         }
         assert!(serde_json::from_value::<FolderPath>(json!(5)).is_err());
+    }
+
+    /// M4-EXT-NOFP: the name and publisher of `leftovers.scan {removed}` come from a file the user
+    /// can write. An overlong or odd one is refused by the DTO, never truncated or cleaned.
+    #[test]
+    fn a_removed_text_has_one_form_and_is_never_cut() {
+        for good in [
+            "Slack",
+            "Microsoft Corporation",
+            "Notepad++ (64-bit x64)",
+            "Halo: The Master Chief Collection",
+            "Ünïcode Ärger 日本語",
+            "a",
+        ] {
+            let text: RemovedText = good.parse().unwrap_or_else(|e| panic!("{good:?}: {e}"));
+            assert_eq!(text.as_str(), good);
+            assert_eq!(v(&text), json!(good));
+        }
+        let longest = "n".repeat(RemovedText::MAX_CHARS);
+        assert!(longest.parse::<RemovedText>().is_ok());
+        let wide = "日".repeat(RemovedText::MAX_CHARS);
+        assert!(wide.parse::<RemovedText>().is_ok(), "characters, not bytes");
+        let too_long = format!("{longest}n");
+        for bad in [
+            "",
+            " ",
+            " Slack",
+            "Slack ",
+            "Slack\t",
+            "\tSlack",
+            "Sl\nack",
+            "Sl\u{0}ack",
+            "Sl\u{7f}ack",
+            "Sl\u{85}ack",
+            "Sl\u{ad}ack",
+            "Sl\u{200b}ack",
+            "Sl\u{200d}ack",
+            "Sl\u{202e}ack",
+            "Sl\u{2066}ack",
+            "Sl\u{2028}ack",
+            "Sl\u{feff}ack",
+            "\u{feff}Slack",
+            "C:\\Windows",
+            "C:/Windows",
+            "..\\..\\Windows",
+            "%SystemRoot%",
+            "Slack*",
+            "Sl?ck",
+            "\"Slack\"",
+            "<Slack>",
+            "Slack|Teams",
+            "HKLM\\SOFTWARE",
+            too_long.as_str(),
+        ] {
+            assert!(bad.parse::<RemovedText>().is_err(), "{bad:?}");
+            assert!(
+                serde_json::from_value::<RemovedText>(json!(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(serde_json::from_value::<RemovedText>(json!(5)).is_err());
+        assert!(serde_json::from_value::<RemovedText>(Value::Null).is_err());
+
+        // The same through the whole form, in each member, and through the route.
+        let form = |name: &str, publisher: Value, folder: Value| {
+            json!({"removed": {
+                "program_id": "HKLM|64|Slack",
+                "display_name": name,
+                "publisher": publisher,
+                "install_location": folder,
+            }})
+        };
+        let ok = form(
+            "Slack",
+            json!("Slack Technologies"),
+            json!("C:\\Program Files\\Slack"),
+        );
+        assert!(serde_json::from_value::<LeftoversScanParams>(ok).is_ok());
+        let long_folder = format!("C:\\{}", "a".repeat(FolderPath::MAX_CHARS));
+        for bad in [
+            form("", Value::Null, Value::Null),
+            form(&too_long, Value::Null, Value::Null),
+            form("Slack", json!(""), Value::Null),
+            form("Slack", json!(too_long), Value::Null),
+            form("Slack", json!("Slack\u{202e}"), Value::Null),
+            form("Slack", Value::Null, json!("")),
+            form("Slack", Value::Null, json!("\\\\server\\share\\Slack")),
+            form("Slack", Value::Null, json!("\\\\?\\C:\\Windows")),
+            form("Slack", Value::Null, json!("C:/Windows")),
+            form("Slack", Value::Null, json!("Slack")),
+            form("Slack", Value::Null, json!(long_folder)),
+        ] {
+            assert!(
+                serde_json::from_value::<LeftoversScanParams>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"leftovers.scan","params":{}}}"#,
+            form(&too_long, Value::Null, Value::Null)
+        );
+        assert_eq!(routed::<PipeCall>(line.as_bytes()), Err(INVALID_PARAMS));
+    }
+
+    /// M4-EXT-NOFP: the id of `leftovers.scan {removed}` is bounded, has no odd character and is
+    /// never one of Purge's own synthetic ids.
+    #[test]
+    fn a_removed_programs_id_is_checked_by_the_dto() {
+        let with = |id: &str| {
+            serde_json::from_value::<LeftoversScanParams>(json!({"removed": {
+                "program_id": id, "display_name": "Slack",
+            }}))
+        };
+        let key = "k".repeat(REMOVED_KEY_NAME_MAX_CHARS);
+        for good in [
+            "HKLM|64|Slack".to_owned(),
+            "HKLM|32|{771FD6B0-FA20-440A-A002-3B3BAC16DC50}_is1".to_owned(),
+            "HKU:S-1-5-21-1-2-3-1001|64|slack".to_owned(),
+            "HKLM|64|Odd|Key*Name%".to_owned(),
+            format!("HKLM|64|{key}"),
+        ] {
+            assert!(with(&good).is_ok(), "{good}");
+        }
+        for bad in [
+            format!("HKLM|64|{key}k"),
+            "HKLM|64|purge-path:Notepad2".to_owned(),
+            "HKLM|64|PURGE-PATH:Notepad2".to_owned(),
+            "HKLM|64|purge-name:Slack".to_owned(),
+            "HKU:S-1-5-21-1-2-3-1001|64|Purge-Name:Slack".to_owned(),
+            "HKLM|64| Slack".to_owned(),
+            "HKLM|64|Slack ".to_owned(),
+            "HKLM|64|Sl\u{202e}ack".to_owned(),
+            "HKLM|64|Sl\u{200b}ack".to_owned(),
+            "HKLM|64|Sl\\ack".to_owned(),
+            "HKLM|64|".to_owned(),
+            "C:\\Windows".to_owned(),
+        ] {
+            assert!(with(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

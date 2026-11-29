@@ -19,6 +19,13 @@
 //!   ([`PathRefusal`]). No other request may hold one: the tests check that the type appears in the
 //!   schema of `leftovers.scan` alone.
 //!
+//! - **The one free text (M4-EXT-NOFP):** `leftovers.scan {removed}` ([`ScanRemovedParams`]) names a
+//!   program removed outside Purge with no record by what the medium engine's stored list knew of
+//!   it: an id, a name and a publisher ([`RemovedText`], bounded, with no path, wildcard or invisible
+//!   character; refused, never truncated) and an install folder ([`FolderPath`]). The broker trusts
+//!   none of it: everything built from it is `UserWritable` and the scan is `forced`. The tests check
+//!   that [`RemovedText`] appears in the schema of `leftovers.scan` alone.
+//!
 //! Result and notification types do not refuse unknown members, so a newer server can add one.
 //!
 //! [`dtos`] lists every type with a fixture under `crates/purge-rpc/fixtures/` and its JSON Schema, for
@@ -467,6 +474,165 @@ impl JsonSchema for FolderPath {
     }
 }
 
+/// Why a string is not a [`RemovedText`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemovedTextError(&'static str);
+
+impl fmt::Display for RemovedTextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RemovedTextError {}
+
+/// A name or a publisher of `leftovers.scan {removed}` (M4-EXT-NOFP): the one free text a broker
+/// request may hold. It comes from the medium engine's stored list, a file the user can write, so
+/// it is read only in a narrow form and **refused, never truncated**: at least one and at most
+/// [`RemovedText::MAX_CHARS`] characters, no white space at either end, no control character, no
+/// invisible or direction-changing format character (soft hyphen, zero-width characters, the bidi
+/// controls, the word joiner, the byte-order mark, the line and paragraph separators), and none of
+/// `\ / * ? " < > | %`, so no path, wildcard, pattern or environment reference can be spelled in
+/// it. The broker matches nothing with it directly: it becomes the display name or publisher of a
+/// synthetic entry whose every fact is `UserWritable`, scanned `forced`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RemovedText(String);
+
+impl RemovedText {
+    /// The longest text taken, in characters.
+    pub const MAX_CHARS: usize = 256;
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `c` may not appear in a [`RemovedText`].
+    fn refuses(c: char) -> bool {
+        c.is_control()
+            || matches!(
+                c,
+                '\\' | '/'
+                    | '*'
+                    | '?'
+                    | '"'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '%'
+                    | '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{FFF9}'..='\u{FFFB}'
+                    | '\u{FFFE}'
+                    | '\u{FFFF}'
+            )
+    }
+}
+
+impl fmt::Display for RemovedText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for RemovedText {
+    type Err = RemovedTextError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(RemovedTextError("the text is empty"));
+        }
+        if s.chars().count() > Self::MAX_CHARS {
+            return Err(RemovedTextError("the text is over 256 characters"));
+        }
+        if s.trim() != s {
+            return Err(RemovedTextError("the text starts or ends with white space"));
+        }
+        if s.chars().any(Self::refuses) {
+            return Err(RemovedTextError(
+                "the text holds a control or invisible character or one of \\ / * ? \" < > | %",
+            ));
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+impl Serialize for RemovedText {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RemovedText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = Cow::<str>::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for RemovedText {
+    fn schema_name() -> Cow<'static, str> {
+        "RemovedText".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f\\\\/*?\"<>|%\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\\ufffe\\uffff]([^\\u0000-\\u001f\\u007f-\\u009f\\\\/*?\"<>|%\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\\ufffe\\uffff]*[^\\s\\u0000-\\u001f\\u007f-\\u009f\\\\/*?\"<>|%\\u00ad\\u061c\\u180e\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\\ufffe\\uffff])?$",
+            "minLength": 1,
+            "maxLength": 256
+        })
+    }
+}
+
+/// The longest key name of the `program_id` of `leftovers.scan {removed}`, in characters (the
+/// registry's own limit for a key name is 255).
+pub const REMOVED_KEY_NAME_MAX_CHARS: usize = 255;
+
+/// Key-name prefixes that name no Uninstall key: Purge's own synthetic ids (a folder scan's,
+/// [`ProgramId::FOLDER_PREFIX`], and a by-name scan's, `purge-name:`). A `leftovers.scan {removed}`
+/// whose id has one is refused by the DTO.
+pub const SYNTHETIC_KEY_PREFIXES: [&str; 2] = [ProgramId::FOLDER_PREFIX, "purge-name:"];
+
+/// Reads the `program_id` of [`RemovedProgram`]: a [`ProgramId`] whose key name is at most
+/// [`REMOVED_KEY_NAME_MAX_CHARS`] characters, has no white space at either end, holds none of the
+/// characters [`RemovedText`] refuses but `/`, `*`, `?`, `"`, `<`, `>`, `|` and `%` are allowed here
+/// as a real Uninstall key may have them, and does not start with one of
+/// [`SYNTHETIC_KEY_PREFIXES`].
+fn removed_program_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ProgramId, D::Error> {
+    let id = ProgramId::deserialize(deserializer)?;
+    let key = id.key_name();
+    let odd = |c: char| {
+        c != '/' && !matches!(c, '*' | '?' | '"' | '<' | '>' | '|' | '%') && RemovedText::refuses(c)
+    };
+    if key.chars().count() > REMOVED_KEY_NAME_MAX_CHARS {
+        return Err(serde::de::Error::custom(
+            "the program id's key name is over 255 characters",
+        ));
+    }
+    if key.trim() != key || key.chars().any(odd) {
+        return Err(serde::de::Error::custom(
+            "the program id's key name has white space at an end or an invisible character",
+        ));
+    }
+    let synthetic = SYNTHETIC_KEY_PREFIXES.iter().any(|prefix| {
+        key.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    });
+    if synthetic {
+        return Err(serde::de::Error::custom(
+            "the program id is one of Purge's own synthetic ids",
+        ));
+    }
+    Ok(id)
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Shared enums and records.
 // ---------------------------------------------------------------------------------------------------
@@ -747,8 +913,48 @@ pub struct ScanPathParams {
     pub other_profiles: bool,
 }
 
-/// `leftovers.scan`: one of three forms. An object that carries the members of two of them
-/// (`session_id`, `program_id`, `path`) is none of them and is refused.
+/// A program removed outside Purge with no record, as the medium engine's stored list knew it
+/// (M4-EXT-NOFP, "Look by name"). Every member comes from a file the user can write: the broker
+/// trusts none of it. It refuses the id when its own inventory lists it (the program is not
+/// removed) and the name when an installed program has it, refuses `install_location` by the very
+/// checks of a folder scan, and scans the rest as a synthetic entry whose every root and fact is
+/// `UserWritable`, always `forced`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemovedProgram {
+    /// The program's id in the stored list. It is never turned into a path; the scan's own id is a
+    /// synthetic one made from it. Its key name is checked by the DTO (see
+    /// [`REMOVED_KEY_NAME_MAX_CHARS`], [`SYNTHETIC_KEY_PREFIXES`]).
+    #[serde(deserialize_with = "removed_program_id")]
+    pub program_id: ProgramId,
+    /// Its display name.
+    pub display_name: RemovedText,
+    /// Its publisher, when the list has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<RemovedText>,
+    /// Its install folder, when the list has one: refused exactly as `leftovers.scan {path}` is,
+    /// except that a folder that is not there any more is left out instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_location: Option<FolderPath>,
+}
+
+/// `leftovers.scan` of a program removed outside Purge with no record, by its name (M4-EXT-NOFP):
+/// `{removed: {program_id, display_name, publisher?, install_location?}, other_profiles?}`. Always
+/// `forced`. A refusal is a `runtime` error whose `refused` names the [`PathRefusal`]
+/// (`other_app` for a program that is installed or has the name of one).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRemovedParams {
+    /// The program, as the stored list knew it.
+    pub removed: RemovedProgram,
+    /// Also list what lies in other users' profiles, as report-only rows (M4 F5). Absent is
+    /// `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_profiles: bool,
+}
+
+/// `leftovers.scan`: one of four forms. An object that carries the members of two of them
+/// (`session_id`, `program_id`, `path`, `removed`) is none of them and is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum LeftoversScanParams {
@@ -758,6 +964,8 @@ pub enum LeftoversScanParams {
     Stored(ScanStoredParams),
     /// A folder, with no uninstall session (M4 F2).
     Path(ScanPathParams),
+    /// A program removed outside Purge with no record, by its name (M4-EXT-NOFP).
+    Removed(ScanRemovedParams),
 }
 
 impl LeftoversScanParams {
@@ -767,6 +975,7 @@ impl LeftoversScanParams {
             LeftoversScanParams::Session(p) => p.other_profiles,
             LeftoversScanParams::Stored(p) => p.other_profiles,
             LeftoversScanParams::Path(p) => p.other_profiles,
+            LeftoversScanParams::Removed(p) => p.other_profiles,
         }
     }
 }
@@ -1048,11 +1257,41 @@ pub struct ProgramSize {
     pub bytes: Option<u64>,
 }
 
+/// A program of `inventory.changes`' `disappeared` list, as the stored list knew it. The publisher and
+/// the install folder are what the medium engine stored with it (absent from a list stored before
+/// M4-EXT-NOFP); the UI hands them to `leftovers.scan {removed}` ("Look by name"), where the broker
+/// trusts none of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemovedRef {
+    /// The program.
+    pub program_id: ProgramId,
+    /// Its display name.
+    pub name: String,
+    /// `Publisher`, as the entry had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    /// `InstallLocation`, as the entry had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_location: Option<String>,
+}
+
+impl RemovedRef {
+    /// A row with only an id and a name (a list stored before the other members existed).
+    pub fn named(program_id: ProgramId, name: impl Into<String>) -> Self {
+        Self {
+            program_id,
+            name: name.into(),
+            publisher: None,
+            install_location: None,
+        }
+    }
+}
+
 /// `inventory.changes`, against the last list stored in `%LOCALAPPDATA%\Purge` (display only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct InventoryChanges {
     /// Programs in the stored list that are gone.
-    pub disappeared: Vec<ProgramRef>,
+    pub disappeared: Vec<RemovedRef>,
     /// Programs that are new.
     pub appeared: Vec<ProgramRef>,
 }
@@ -1977,6 +2216,11 @@ pub fn dtos() -> Vec<Dto> {
     // runtime error of a refused folder.
     out.push(Dto::of::<LeftoversScanParams>(
         "pipe.leftovers.scan.params.path".into(),
+        Direction::Request(Transport::Pipe),
+    ));
+    // M4-EXT-NOFP: the by-name form of `leftovers.scan`.
+    out.push(Dto::of::<LeftoversScanParams>(
+        "pipe.leftovers.scan.params.removed".into(),
         Direction::Request(Transport::Pipe),
     ));
     out.push(Dto::of::<PrepareResult>(

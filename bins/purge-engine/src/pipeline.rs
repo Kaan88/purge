@@ -8,7 +8,7 @@
 //! | inventory | [`inventory`] | (S1 list) |
 //! | harvest | [`harvest`] | 1 HARVEST |
 //! | uninstall | [`uninstall`] | 2 OBSERVE, 3 VERIFY-GONE |
-//! | scan | [`scan`], [`scan_path`] | 4 QUERY, 5 SCAN, 6 DECIDE, 7 PLAN |
+//! | scan | [`scan`], [`scan_path`], [`scan_folder`], [`scan_removed`] | 4 QUERY, 5 SCAN, 6 DECIDE, 7 PLAN |
 //!
 //! # Scan modes (§5.1, §5.8.3)
 //!
@@ -24,6 +24,10 @@
 //!   whose name and publisher come from the version resources and signers of the executables directly
 //!   inside it; that entry is harvested like any other and scanned in `forced` mode
 //!   ([`scan_folder`]), so nothing is ever Safe or preselected.
+//! - A scan by name (the broker's `leftovers.scan {removed}`, M4-EXT-NOFP) of a program removed outside
+//!   Purge that Purge never recorded: the medium engine's row is checked ([`check_removed`]: not
+//!   installed, no installed namesake, its folder by [`check_folder`]), becomes a synthetic per-user
+//!   entry whose every fact is `UserWritable`, and is scanned in `forced` mode ([`scan_removed`]).
 //! - Every `forced` scan also offers the program's own Uninstall key, unticked
 //!   ([`OwnUninstallKey`]): M4 F1's "Remove entry".
 //!
@@ -108,6 +112,13 @@ pub mod baseline;
 pub use baseline::{
     LocalBuild, LocalCacheSource, PipelineBaseline, SharedLocalCacheSource, local_cache,
     start_local_build,
+};
+
+pub mod removed;
+
+pub use removed::{
+    CheckedRemoved, REMOVED_KEY_PREFIX, RemovedRefusal, RemovedRow, RemovedScan, check_removed,
+    is_removed_id, scan_removed,
 };
 
 /// Receives one progress line at a time (the CLI writes them to stderr).
@@ -2695,7 +2706,9 @@ impl purge_scan::framework::Scanner for OwnUninstallKey {
 
     fn scan(&self, ctx: &ScanCtx<'_>, _app: &AppIdentityView) -> Vec<Candidate> {
         let program = &ctx.fp.app.program_id;
-        if ctx.mode != ScanMode::Forced || program.is_folder() {
+        // A folder scan's id and a by-name scan's id name no Uninstall key (and check_removed refuses a
+        // real key of that name).
+        if ctx.mode != ScanMode::Forced || program.is_folder() || is_removed_id(program) {
             return Vec::new();
         }
         let key = program.key_path();
@@ -2953,9 +2966,10 @@ fn run_scan_threads<'scope, 'env>(
     let inv = inventory(sources);
     warnings.extend(inv.warnings.iter().map(|w| format!("inventory: {w}")));
     // A folder scan's id names no entry of the inventory (`check_folder` refuses a folder whose id a
-    // real Uninstall key has), so no entry is left out for it: every one stays another app.
+    // real Uninstall key has), nor does a by-name scan's (`check_removed`), so no entry is left out
+    // for them: every one stays another app.
     let mut exclude: Vec<&ProgramId> = Vec::new();
-    if !fp.app.program_id.is_folder() {
+    if !fp.app.program_id.is_folder() && !is_removed_id(&fp.app.program_id) {
         exclude.push(&fp.app.program_id);
     }
     exclude.extend(fp.co_removed.iter().map(|c| &c.app.program_id));
