@@ -100,7 +100,7 @@
           }
         },
         "command": {
-          "description": "The command that will run.",
+          "description": "The command that will run; empty when `uninstaller` is not `present`.",
           "type": "string"
         },
         "fingerprint_summary": {
@@ -141,6 +141,10 @@
             "null"
           ],
           "default": null
+        },
+        "uninstaller": {
+          "description": "Whether its uninstaller can run (M4 F1). With `no_command` or `file_missing` the session is\nprepared for a forced removal only: `uninstall.run` and `uninstall.observed` of it are\nrefused (\"nothing to run\") and its `leftovers.scan` is `forced`. Absent is `present`.",
+          "$ref": "#/$defs/UninstallerState"
         },
         "warnings": {
           "description": "Warnings.",
@@ -321,6 +325,26 @@
     "UninstallSessionId": {
       "type": "string",
       "pattern": "^u-[0-9a-f]{16}$"
+    },
+    "UninstallerState": {
+      "description": "Whether a prepared program's own uninstaller can run (M4 F1).",
+      "oneOf": [
+        {
+          "description": "It has a command and its file is there: the default, and what a broker before M4 meant.",
+          "type": "string",
+          "const": "present"
+        },
+        {
+          "description": "The entry registers no uninstall command.",
+          "type": "string",
+          "const": "no_command"
+        },
+        {
+          "description": "The command names a file that is not there.",
+          "type": "string",
+          "const": "file_missing"
+        }
+      ]
     },
     "Warning": {
       "description": "A warning for the user. `code` is stable for the client to switch on; `message` is shown.",

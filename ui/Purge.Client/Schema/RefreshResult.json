@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RefreshResult",
+  "description": "`fingerprints.refresh`.",
+  "type": "object",
+  "properties": {
+    "cancelled": {
+      "description": "Whether a `$/cancel` stopped the run; every file written before it is whole.",
+      "type": "boolean"
+    },
+    "failed": {
+      "description": "Programs that could not be recorded.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RefreshFailure"
+      }
+    },
+    "recorded": {
+      "description": "Programs recorded (new or changed).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "removed": {
+      "description": "Records removed (programs gone from the inventory for long, or over the store's cap).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "unchanged": {
+      "description": "Programs whose record was still current.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "warnings": {
+      "description": "What the run as a whole met (the shared reference walk passing its memory cap, so that each\nprogram was walked on its own; the inventory; the baseline). Left out when empty.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Warning"
+      }
+    }
+  },
+  "required": [
+    "recorded",
+    "unchanged",
+    "failed",
+    "removed",
+    "cancelled"
+  ],
+  "$defs": {
+    "ProgramId": {
+      "description": "<hive tag>|<view>|<key name>, e.g. HKLM|64|Git_is1 or HKU:<sid>|64|{guid}",
+      "type": "string",
+      "pattern": "^(HKLM|HKU:[^|\\\\:]+)\\|(64|32)\\|[^\\\\]+$"
+    },
+    "ProgramRef": {
+      "description": "A program by id, with its display name.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Its display name.",
+          "type": "string"
+        },
+        "program_id": {
+          "description": "The program.",
+          "$ref": "#/$defs/ProgramId"
+        }
+      },
+      "required": [
+        "program_id",
+        "name"
+      ]
+    },
+    "RefreshFailure": {
+      "description": "A program `fingerprints.refresh` could not record.",
+      "type": "object",
+      "properties": {
+        "program": {
+          "description": "The program.",
+          "$ref": "#/$defs/ProgramRef"
+        },
+        "reason": {
+          "description": "Why, in words for the user.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "program",
+        "reason"
+      ]
+    },
+    "Warning": {
+      "description": "A warning for the user. `code` is stable for the client to switch on; `message` is shown.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "description": "A stable machine code, e.g. `baseline_inferred`.",
+          "type": "string"
+        },
+        "message": {
+          "description": "The text shown.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    }
+  }
+}

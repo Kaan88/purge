@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RefreshParams",
+  "description": "`fingerprints.refresh {program_ids?}` ⇢ `refresh.progress`: record the programs of the broker's\nown inventory (M4 F3). The ids only narrow the broker's own list: an id it does not list is not\nrecorded, and nothing else comes from the client. Absent records every program.",
+  "type": "object",
+  "properties": {
+    "program_ids": {
+      "description": "The programs to record, at least one; absent for all of them.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/ProgramId"
+      },
+      "minItems": 1
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ProgramId": {
+      "description": "<hive tag>|<view>|<key name>, e.g. HKLM|64|Git_is1 or HKU:<sid>|64|{guid}",
+      "type": "string",
+      "pattern": "^(HKLM|HKU:[^|\\\\:]+)\\|(64|32)\\|[^\\\\]+$"
+    }
+  }
+}
