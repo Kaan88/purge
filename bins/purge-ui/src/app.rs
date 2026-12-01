@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::a11y::{self, accesskit};
+use mdshared_ui::controls::number::Outcome as NumOutcome;
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::dropdown::Outcome as DdOutcome;
 use mdshared_ui::focus::Focus;
@@ -41,8 +42,8 @@ use crate::screens::{self, NAV, nav_id};
 use crate::script::Script;
 use crate::ui::{Ctl, Id, Key, Look, Role, SCOPE, Ui, id};
 use crate::view::{
-    DD_ALL, DD_BACKDROP, DD_DESIGN, DD_PRESET, DD_RESTORE, DD_SORT, DD_THEME, DD_TRANSITION,
-    EDIT_LABELS, Toast, View,
+    DD_ALL, DD_BACKDROP, DD_PRESET, DD_RESTORE, DD_SORT, DD_TRANSITION, EDIT_LABELS, LOOK_CHOICE,
+    THEME_CHOICE, Toast, View,
 };
 use crate::winplace::Placer;
 // UI-FULLFROST.
@@ -569,6 +570,10 @@ impl PurgeApp {
         // M4 F2: the folder field of a forced removal.
         let dragging = self.view.force_input.is_dragging();
         ended |= self.view.force_input.cancel() || dragging;
+        // The backdrop strength's number: its text field and a held step button.
+        let dragging = self.view.strength_input.is_dragging();
+        ended |= self.view.strength_input.cancel() || dragging;
+        ended |= self.view.strength_num.cancel_press();
         ended
     }
 
@@ -632,6 +637,150 @@ impl PurgeApp {
             }
             FieldOutcome::Edited => self.model.flow_force_edited(),
             _ => {}
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// Whether the backdrop strength's number takes the pointer and the keys now: drawn usable
+    /// on the Settings page, nothing open over it.
+    fn strength_live(&self) -> bool {
+        self.model.page == Page::Settings
+            && self.view.strength_field.is_some()
+            && !self.overlay()
+            && self.view.palette.is_none()
+            && self.view.dds.open().is_none()
+    }
+
+    /// What the number box's model answered: a new value applies at once, as the slider's does.
+    fn strength_outcome(&mut self, cx: &mut Cx<'_, ()>, o: NumOutcome) {
+        if let NumOutcome::Changed(v) = o {
+            self.set_strength(cx, v.round().clamp(0.0, 100.0) as u8);
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Commits typed text once the keyboard has left the number box, as the toolkit asks
+    /// (`NumberField::commit` on blur).
+    fn strength_blur(&mut self, cx: &mut Cx<'_, ()>) {
+        if !self.focus.is_focused(screens::STRENGTH_VALUE) && !self.view.strength_num.is_committed()
+        {
+            let o = self.view.strength_num.commit();
+            self.strength_outcome(cx, o);
+        }
+    }
+
+    /// Gives one event to the backdrop strength's number box: its step buttons, its number keys
+    /// (the arrows, Page Up and Down, Enter, Escape) and the wheel while it has the keyboard go
+    /// to the `NumberField`; the rest of the text editing to its `FieldInput` (AGENTS.md rule
+    /// 2), as [`Self::force_event`] does. True when it took the event.
+    fn strength_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        use mdshared_ui::controls::number::Hit;
+        let Some((r, area)) = self.view.strength_field else {
+            return false;
+        };
+        if !self.strength_live() {
+            let held = self.view.strength_num.cancel_press();
+            if self.view.strength_input.cancel() || held {
+                cx.request_redraw_all();
+            }
+            return false;
+        }
+        let focused = self.focus.is_focused(screens::STRENGTH_VALUE);
+        match event {
+            Event::PointerMove { x, y } => {
+                let hover = self.view.strength_num.hit(r, *x, *y);
+                if hover != self.view.strength_hover {
+                    self.view.strength_hover = hover;
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+            }
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } if self.view.strength_num.buttons_rect(r).contains(*x, *y) => {
+                self.pointer = (*x, *y);
+                self.close_dropdowns();
+                self.focus.pointer_used();
+                self.focus.focus(screens::STRENGTH_VALUE);
+                self.pressed = None;
+                let (_, o) = self.view.strength_num.press(r, *x, *y);
+                self.strength_outcome(cx, o);
+                return true;
+            }
+            Event::Release {
+                button: Button::Left,
+                ..
+            } if self.view.strength_num.held() != Hit::Outside => {
+                self.view.strength_num.release();
+                cx.request_redraw_all();
+                return true;
+            }
+            Event::Wheel { dy, .. }
+                if focused && r.contains(self.pointer.0, self.pointer.1) && *dy != 0.0 =>
+            {
+                let o = self.view.strength_num.wheel(dy.signum());
+                self.strength_outcome(cx, o);
+                return true;
+            }
+            Event::Key(k) if focused => {
+                let number_key = matches!(
+                    k.name,
+                    Some(
+                        KeyName::Up
+                            | KeyName::Down
+                            | KeyName::PageUp
+                            | KeyName::PageDown
+                            | KeyName::Enter
+                            | KeyName::Escape
+                    )
+                );
+                if number_key && !self.view.strength_input.menu_open() {
+                    let name = k.name.clone().unwrap_or(KeyName::Escape);
+                    match self
+                        .view
+                        .strength_num
+                        .key(&name, k.mods, None, false, k.repeat)
+                    {
+                        NumOutcome::Unused => {}
+                        o => {
+                            self.focus.key_used();
+                            self.strength_outcome(cx, o);
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let v = &mut self.view;
+        let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
+        let o = v
+            .strength_input
+            .event(cx, v.strength_num.field_mut(), gfx, area, focused, event);
+        if !o.taken() {
+            return false;
+        }
+        match event {
+            Event::PointerMove { x, y } => {
+                let cursor = v.strength_input.cursor_at(area, (*x, *y));
+                cx.set_cursor(cursor.unwrap_or(Cursor::Default));
+                self.pointer = (*x, *y);
+            }
+            Event::Press { x, y, .. } => {
+                self.pointer = (*x, *y);
+                self.close_dropdowns();
+                self.focus.pointer_used();
+                self.pressed = None;
+            }
+            Event::Key(_) => self.focus.key_used(),
+            _ => {}
+        }
+        if let FieldOutcome::Focus = o {
+            self.focus.focus(screens::STRENGTH_VALUE);
         }
         cx.request_redraw_all();
         true
@@ -1033,6 +1182,9 @@ impl PurgeApp {
                 "Purge sends nothing and has nothing to send: there is no switch.",
             ),
             "OpenQuarantine" => self.go(Page::Quarantine),
+            // The segmented rows of Theme and Look: option n (from 1) of the choice's list.
+            THEME_CHOICE if n > 0 => self.set_theme(cx, ThemeChoice::at(n - 1)),
+            LOOK_CHOICE if n > 0 => self.set_design(cx, Design::at(n - 1)),
             // M4-SETTINGS: the switches.
             "PrefQuietSwitch" => {
                 let p = Prefs {
@@ -1086,8 +1238,6 @@ impl PurgeApp {
                     self.model.programs.sort_menu(key);
                 }
             }
-            DD_THEME => self.set_theme(cx, ThemeChoice::at(i)),
-            DD_DESIGN => self.set_design(cx, Design::at(i)),
             DD_TRANSITION => self.set_transition(cx, Transition::at(i)),
             DD_PRESET => self.set_preset(cx, Preset::at(i)),
             DD_BACKDROP => self.set_backdrop(cx, Backdrop::at(i)),
@@ -1397,8 +1547,10 @@ impl PurgeApp {
         let mods = self.fake_mods.unwrap_or(cx.mods());
         match l.row_at(x, y) {
             Some(row) => {
-                // The box at the left adds or removes its row, like Ctrl+click.
-                let in_box = x < l.area.x + 34.0;
+                // The box at the left adds or removes its row, like Ctrl+click: the whole cell
+                // of the check column takes the press.
+                let cell = self.view.table.cell(l.rows().rect(l.area, row), 0);
+                let in_box = mdshared_ui::table::check_hit(cell, x, y);
                 if in_box && !mods.shift {
                     self.model.programs.sel.toggle(row);
                 } else {
@@ -1443,6 +1595,7 @@ impl PurgeApp {
                     | Role::Tab(_)
                     | Role::Expander(_)
                     | Role::Item(_)
+                    | Role::Segment { .. }
             )
         {
             self.activate(cx, over);
@@ -1670,6 +1823,23 @@ impl PurgeApp {
                         }
                     }
                 } else if press || (plain && name == KeyName::Char(' ')) {
+                    self.activate(cx, c.id);
+                }
+            }
+            Role::Segment { .. } => {
+                // A segmented row: the arrows, Home and End choose the option and take the
+                // keyboard there; Space and Enter choose the one the keyboard is on.
+                let same: Vec<Id> = self
+                    .ctls
+                    .iter()
+                    .filter(|o| o.id.0 == c.id.0 && matches!(o.role, Role::Segment { .. }))
+                    .map(|o| o.id)
+                    .collect();
+                let at = same.iter().position(|o| *o == c.id);
+                if plain && let Some(to) = segments::selector_key(at, same.len(), &name) {
+                    self.focus.focus(same[to]);
+                    self.activate(cx, same[to]);
+                } else if press {
                     self.activate(cx, c.id);
                 }
             }
@@ -2029,6 +2199,22 @@ impl PurgeApp {
             Role::Progress(f) => a11y::progress(label, &author, r, *f),
             // UI-FULLFROST.
             Role::Slider(v) => slider_node(label, &author, r, *v, c.disabled),
+            // The strength's number box: the same range, a spin button.
+            Role::Spin(v) => {
+                let mut n = slider_node(label, &author, r, *v, c.disabled);
+                n.set_role(accesskit::Role::SpinButton);
+                n
+            }
+            Role::Segment { on, .. } => {
+                let mut n = a11y::button(label, &author, r, c.disabled);
+                n.set_role(accesskit::Role::RadioButton);
+                n.set_toggled(if *on {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                });
+                n
+            }
             Role::Item(on) => {
                 let mut n = a11y::button(label, &author, r, c.disabled);
                 n.set_role(accesskit::Role::ListBoxOption);
@@ -2054,6 +2240,8 @@ impl PurgeApp {
             TabRow::new("Pages", "NavView"),
             TabRow::new("Show", "ProgramTabs"),
         ];
+        // The segmented rows' radio groups (Settings: Look, Theme), in the order declared.
+        let mut radios: Vec<TabRow> = Vec::new();
         for c in &self.ctls {
             let nid = a11y::id(&c.id.author());
             if !seen.insert(nid) {
@@ -2118,6 +2306,26 @@ impl PurgeApp {
             if focused == Some(c.id) {
                 focus = nid;
             }
+            if let Role::Segment { group, .. } = c.role {
+                // A segmented row: one radio group, named by the row's title, its
+                // AutomationId the options' name.
+                let at = match radios.iter().position(|g| g.author == c.id.0) {
+                    Some(at) => at,
+                    None => {
+                        top.push(a11y::id(c.id.0));
+                        radios.push(TabRow::new(group, c.id.0));
+                        radios.len() - 1
+                    }
+                };
+                let g = &mut radios[at];
+                node.set_position_in_set(g.tabs.len());
+                if overlay {
+                    node.set_hidden();
+                }
+                g.add(nid, c.rect);
+                tree.add(nid, node);
+                continue;
+            }
             if matches!(c.role, Role::Tab(_)) && !c.modal {
                 let row = &mut rows[usize::from(screens::programs_tab(c.id).is_some())];
                 node.set_position_in_set(row.tabs.len());
@@ -2162,6 +2370,19 @@ impl PurgeApp {
                 n.set_hidden();
             }
             tree.add(a11y::id(row.author), n);
+        }
+        for g in radios {
+            let mut n = accesskit::Node::new(accesskit::Role::RadioGroup);
+            n.set_label(g.label);
+            n.set_author_id(g.author);
+            n.set_bounds(a11y::bounds(g.rect));
+            n.set_orientation(accesskit::Orientation::Horizontal);
+            n.set_size_of_set(g.tabs.len());
+            n.set_children(g.tabs);
+            if overlay {
+                n.set_hidden();
+            }
+            tree.add(a11y::id(g.author), n);
         }
         if !inside.is_empty() {
             let what = if let Some(c) = &self.model.flow.confirm {
@@ -2481,6 +2702,23 @@ impl App for PurgeApp {
         if name == crate::view::FORCE_PATH_TIMER {
             return self.force_timer_fired(cx, name);
         }
+        if name == crate::view::STRENGTH_TIMER {
+            if !self.strength_live() {
+                let _ = self.view.strength_input.cancel();
+                return;
+            }
+            if let Some((_, area)) = self.view.strength_field {
+                let v = &mut self.view;
+                let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
+                if v.strength_input
+                    .timer_fired(cx, v.strength_num.field_mut(), gfx, area, name)
+                    .redraw()
+                {
+                    cx.request_redraw_all();
+                }
+            }
+            return;
+        }
         // The search field's input: a drag's edge scroll, its edit menu's delay. A field that
         // is covered or gone scrolls nothing: its drag ends instead (review N1).
         if !self.search_live() {
@@ -2524,7 +2762,10 @@ impl App for PurgeApp {
         };
         // The search field's input sees every event first, wherever it happened: a press
         // elsewhere is what ends its drag and closes its menu.
-        let taken = !blocked && (self.force_event(cx, &event) || self.search_event(cx, &event));
+        let taken = !blocked
+            && (self.force_event(cx, &event)
+                || self.strength_event(cx, &event)
+                || self.search_event(cx, &event));
         match event {
             _ if blocked || taken => {}
             Event::PointerMove { x, y } => self.pointer_move(cx, x, y),
@@ -2596,6 +2837,7 @@ impl App for PurgeApp {
             Event::Action(req) => self.request(cx, req),
             _ => {}
         }
+        self.strength_blur(cx);
         self.pump(cx);
         // An action (UIA, Narrator) or the link's answer may have changed the page or opened
         // something over it, with no event the field saw.
@@ -2820,7 +3062,7 @@ impl PurgeApp {
     /// The strength slider as the last frame declared it, if it can be used.
     fn strength_ctl(&self, id: Id) -> Option<Ctl> {
         self.ctl(id)
-            .filter(|c| matches!(c.role, Role::Slider(_)) && !c.disabled)
+            .filter(|c| matches!(c.role, Role::Slider(_) | Role::Spin(_)) && !c.disabled)
             .cloned()
     }
 
@@ -2832,7 +3074,11 @@ impl PurgeApp {
     /// With the slider's thumb in hand (pressed, or the press itself): the value under the
     /// pointer. False when no slider is held.
     fn slider_drag(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) -> bool {
-        let Some(c) = self.pressed.and_then(|id| self.strength_ctl(id)) else {
+        let Some(c) = self
+            .pressed
+            .and_then(|id| self.strength_ctl(id))
+            .filter(|c| matches!(c.role, Role::Slider(_)))
+        else {
             return false;
         };
         let v = self.strength_slider().value_at(c.rect, x, y);

@@ -43,7 +43,7 @@ pub const NAV: [(Page, &str); 6] = [
 
 pub use programs::FORCE_PATH;
 pub use programs::TAB_IDS as TAB_NAMES;
-pub use settings::{AFTER_TITLES, baseline_line, swatch_id};
+pub use settings::{AFTER_TITLES, STRENGTH_VALUE, baseline_line, swatch_id};
 
 /// The tab of the Programs page a control is, if it is one.
 pub fn programs_tab(id: Id) -> Option<crate::model::Tab> {
@@ -251,6 +251,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // overlay changed is not painted over them (review S2) and is closed by the app.
     if search_live(m, v) {
         v.search_input.draw_menu(ui.p, &pal, window);
+    }
+    // The backdrop strength's number box: its edit menu, the same way.
+    if m.page == Page::Settings && v.strength_field.is_some() {
+        v.strength_input.draw_menu(ui.p, &pal, window);
     }
 }
 

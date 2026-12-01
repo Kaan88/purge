@@ -77,6 +77,15 @@ pub enum Role {
     Item(bool),
     /// UI-FULLFROST: a slider, at its value (0 to 100). UIA RangeValue.
     Slider(f32),
+    /// One option of a segmented row, chosen or not: a radio button in a radio group named
+    /// `group` (the row's title), whose AutomationId is the option's id name.
+    Segment {
+        on: bool,
+        group: &'static str,
+    },
+    /// The backdrop strength's number box (toolkit `NumberField`), at its value (0 to 100): UIA
+    /// RangeValue, as the slider beside it.
+    Spin(f32),
 }
 
 /// What a row's control stands for, kept with the control when it is drawn (UI-REVIEW1 S7): a

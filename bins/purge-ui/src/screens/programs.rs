@@ -1,6 +1,6 @@
 //! The Programs page: the tabs and tools, the list and the details pane.
 
-use mdshared_ui::check::{TICK, Tick, draw_tick};
+use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
@@ -311,11 +311,11 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         &pal,
         &v.table,
         header,
-        hot.map(|k| HeaderHit::Title(k + 1)),
+        hot.map(|k| HeaderHit::Title(k + 2)),
         pressed,
     );
     for (k, key) in SORT_KEYS.into_iter().enumerate() {
-        let cell = v.table.cell(header, k + 1);
+        let cell = v.table.cell(header, k + 2);
         let sid = id(SORT_IDS[k]);
         let way = match (pr.sort == key, pr.descending) {
             (false, _) => "",
@@ -496,18 +496,19 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
     draw_row_fill(ui.p, &pal, body, hot, false, selected);
     let cell = |k: usize| v.table.cell(row, k);
 
-    // The box shows the selection, as a WinUI list with several selected shows it.
-    let t = cell(0);
-    let tick = Rect::new(t.x + 12.0, row.cy() - TICK / 2.0, TICK, TICK);
-    draw_tick(ui.p, &pal, tick, Tick::new(selected));
+    // The box shows the selection, as a WinUI list with several selected shows it: the
+    // toolkit's check column, its box centred on whole pixels (the whole cell takes the click,
+    // `PurgeApp::press_list`). The row's fill stays the rounded one above.
+    table::draw_check(ui.p, &pal, cell(0), Tick::new(selected));
+    let t = cell(1);
     let side = (row.h - 14.0).min(28.0);
     icon_tile(
         ui,
-        Rect::new(t.x + 40.0, row.cy() - side / 2.0, side, side),
+        Rect::new(t.x + 4.0, row.cy() - side / 2.0, side, side),
         g,
     );
 
-    let c = cell(1);
+    let c = cell(2);
     let x = c.x + table::CELL_PAD;
     let max = c.w - table::CELL_PAD * 2.0;
     let name = ui.p.elide(Face::Ui, 14.0, &g.name, max - 34.0);
@@ -528,7 +529,7 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
     ui.p.text(Face::Ui, 12.0, x, row.cy() + 9.0, &by, pal.muted, max);
 
     // The size and, under it, a bar of its share of the largest (none until it is measured).
-    let s = cell(2);
+    let s = cell(3);
     table::draw_cell_text(
         ui.p,
         Rect::new(s.x, s.y - 3.0, s.w, s.h),
@@ -546,8 +547,8 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
         );
     }
 
-    verdict(ui, cell(3), g);
-    table::draw_cell_text(ui.p, cell(4), Align::Left, &g.installed, pal.muted);
+    verdict(ui, cell(4), g);
+    table::draw_cell_text(ui.p, cell(5), Align::Left, &g.installed, pal.muted);
 }
 
 /// The program's own icon, or the tile with its first letter while it has none.

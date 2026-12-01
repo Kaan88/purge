@@ -273,6 +273,28 @@ pub fn steps() -> Vec<Step> {
             settle: 300,
         },
         Step {
+            // The toolkit's check column: a press anywhere in the box's cell adds or removes
+            // that row, as Ctrl+click does.
+            name: "check-column-toggles",
+            act: |app, cx| {
+                for row in [2, 6] {
+                    let l = &app.view.list;
+                    let cell = app.view.table.cell(l.rows().rect(l.area, row), 0);
+                    // Off the box itself, near the cell's edge: the whole cell is the target.
+                    app.click_at(cx, cell.x + 3.0, cell.y + 3.0);
+                }
+            },
+            check: |app| {
+                let got: Vec<usize> = app.model.programs.sel.iter().collect();
+                want(
+                    got == vec![2, 5, 7, 8],
+                    format!("the boxes of rows 2 and 6 gave {got:?}"),
+                )?;
+                Ok(format!("selection {got:?}"))
+            },
+            settle: 300,
+        },
+        Step {
             name: "arrows-space-ctrl-a",
             act: |app, cx| {
                 click_row(app, cx, 1);
@@ -1738,9 +1760,13 @@ pub fn steps() -> Vec<Step> {
             },
             check: |app| {
                 want(app.model.page == Page::Settings, "on Settings")?;
+                // Theme and Look are segmented rows: an option each (toolkit #154).
+                for (name, n) in [("ThemeChoice", ThemeChoice::ALL.len()), ("LookChoice", 2)] {
+                    for k in 1..=n {
+                        has_id(app, Id(name, k as u32))?;
+                    }
+                }
                 for name in [
-                    "ThemeChoice",
-                    "LookChoice",
                     "ColourChoice",
                     "TransitionChoice",
                     "BackdropChoice",
@@ -1839,33 +1865,65 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "settings-theme-by-keys",
             act: |app, cx| {
-                // The theme drop-down by keyboard: focus it, open it, go down to Dark, choose.
-                app.focus.focus(id("ThemeChoice"));
-                app.press_key(cx, KeyName::Enter, NONE);
-                app.note = format!("{}", app.view.dds.theme.is_open());
-                app.press_key(cx, KeyName::Down, NONE);
-                app.press_key(cx, KeyName::Down, NONE);
-                app.press_key(cx, KeyName::Enter, NONE);
+                // The theme's segmented row by keyboard: the keyboard on the chosen option,
+                // Home to the first ("Use Windows setting"), then End to Dark.
+                let on = app.model.prefs.theme.index() as u32 + 1;
+                app.focus.focus(Id("ThemeChoice", on));
+                app.press_key(cx, KeyName::Home, NONE);
+                app.note = format!("{:?}", app.model.prefs.theme);
+                app.press_key(cx, KeyName::End, NONE);
             },
             check: |app| {
-                want(app.note == "true", "Enter opened the menu")?;
+                want(app.note == "System", format!("Home chose {}", app.note))?;
+                want(
+                    app.focus.is_focused(Id("ThemeChoice", 3)),
+                    "the keyboard followed the choice",
+                )?;
+                let c = app.ctl(Id("ThemeChoice", 3)).ok_or("no Dark option")?;
+                want(
+                    c.role
+                        == Role::Segment {
+                            on: true,
+                            group: "Theme",
+                        }
+                        && c.label == "Dark"
+                        && c.focusable,
+                    format!("Dark says {:?} {:?}", c.label, c.role),
+                )?;
                 want(
                     app.model.prefs.theme == ThemeChoice::Dark,
                     format!("theme is {:?}", app.model.prefs.theme),
                 )?;
                 want(app.pal.dark, "the palette is dark")?;
-                Ok("drop-down by keys; dark".to_string())
+                Ok("segments by keys; dark".to_string())
             },
             settle: 800,
         },
         Step {
-            name: "settings-dropdown-by-mouse",
+            name: "settings-segments-by-mouse",
             act: |app, cx| {
-                app.click(cx, id("ThemeChoice"));
+                // Light by a click, then Dark again by a click; and the Look's row the same.
+                app.click(cx, Id("ThemeChoice", 2));
+                app.note = format!("{:?}", app.model.prefs.theme);
+                app.click(cx, Id("ThemeChoice", 3));
+                let was = app.model.prefs.design;
+                let other = Design::ALL.iter().position(|d| *d != was).unwrap_or(0);
+                app.click(cx, Id("LookChoice", other as u32 + 1));
+                app.note += &format!(" {:?}", app.model.prefs.design != was);
+                // The other look lays the page out anew: back by the setter, not a click on
+                // where the last frame put the option.
+                app.set_design(cx, was);
             },
             check: |app| {
-                want(app.view.dds.theme.is_open(), "a click opened the menu")?;
-                Ok("menu open".to_string())
+                want(
+                    app.note == "Light true",
+                    format!("the clicks gave {}", app.note),
+                )?;
+                want(
+                    app.model.prefs.theme == ThemeChoice::Dark && app.pal.dark,
+                    "back to dark",
+                )?;
+                Ok("segments by mouse".to_string())
             },
             settle: 600,
         },
@@ -1880,7 +1938,6 @@ pub fn steps() -> Vec<Step> {
                 app.press_key(cx, KeyName::Escape, NONE);
             },
             check: |app| {
-                want(!app.view.dds.theme.is_open(), "Esc closed the menu")?;
                 want(app.model.page == Page::Programs, "Ctrl+1 opened Programs")?;
                 let pr = &app.model.programs;
                 want(
@@ -2300,10 +2357,58 @@ fn appearance_steps() -> Vec<Step> {
             settle: 400,
         },
         Step {
+            // The number beside the slider (toolkit `NumberField`): its up button, the arrows
+            // and Page Up, typed text committed by Enter, and Escape putting typed text back.
+            name: "glass-strength-number",
+            act: |app, cx| {
+                let value = crate::screens::STRENGTH_VALUE;
+                if let Some(r) = app.ctl(value).map(|c| c.rect) {
+                    let up = app.view.strength_num.up_rect(r);
+                    app.click_at(cx, up.cx(), up.cy());
+                }
+                app.note = app.model.prefs.glass.strength.to_string();
+                app.focus.focus(value);
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::PageUp, NONE);
+                app.note += &format!(" {}", app.model.prefs.glass.strength);
+                app.press_key(cx, KeyName::Char('a'), CTRL);
+                app.type_text(cx, "33");
+                app.note += &format!(" {}", app.model.prefs.glass.strength);
+                app.press_key(cx, KeyName::Enter, NONE);
+                app.type_text(cx, "9");
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                want(
+                    app.note == "45 65 65",
+                    format!("up button, Down, Page Up, typing gave {}", app.note),
+                )?;
+                let s = app.model.prefs.glass.strength;
+                want(s == 33, format!("Enter committed {s}"))?;
+                want(
+                    app.view.strength_num.text() == "33",
+                    format!("Escape left {:?}", app.view.strength_num.text()),
+                )?;
+                let c = app
+                    .ctl(crate::screens::STRENGTH_VALUE)
+                    .ok_or("no strength number")?;
+                want(
+                    c.role == Role::Spin(33.0) && c.label == "Backdrop strength, percent",
+                    format!("the number says {:?} {:?}", c.label, c.role),
+                )?;
+                Ok("45, 65, typed 33".to_string())
+            },
+            settle: 500,
+        },
+        Step {
             name: "glass-waits-without-a-backdrop",
             act: |app, cx| app.set_backdrop(cx, Backdrop::Off),
             check: |app| {
-                for name in ["BackdropCoversChoice", "BackdropStrength"] {
+                for name in [
+                    "BackdropCoversChoice",
+                    "BackdropStrength",
+                    "BackdropStrengthValue",
+                ] {
                     let c = app.ctl(id(name)).ok_or(format!("no {name}"))?;
                     want(c.disabled && !c.focusable, format!("{name} still usable"))?;
                 }

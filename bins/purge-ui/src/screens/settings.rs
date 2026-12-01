@@ -28,11 +28,13 @@ use mdshared_ui::overlay::draw_keycaps;
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
+use crate::look::ThemeChoice;
 use crate::look::{Choice, Design, Preset};
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Role, Style, Ui, grow, id};
 use crate::view::{DD_AFTER, DD_PREF_RESTORE};
-use crate::view::{DD_BACKDROP, DD_DESIGN, DD_PRESET, DD_THEME, DD_TRANSITION, View};
+use crate::view::{DD_BACKDROP, DD_PRESET, DD_TRANSITION, LOOK_CHOICE, THEME_CHOICE, View};
+use mdshared_ui::segments::{self, SEGMENT_H};
 // UI-FULLFROST.
 use crate::view::DD_COVERS;
 use mdshared_ui::{dropdown, slider};
@@ -52,6 +54,9 @@ const BASELINE_H: f32 = 22.0;
 /// What a row holds at its right.
 enum Control {
     Dropdown(Id),
+    /// A segmented row (toolkit #154): its options' id name, their titles and the chosen one.
+    /// Each option is `Id(name, n)`, n from 1.
+    Segments(&'static str, Vec<&'static str>, usize),
     /// M4-SETTINGS: a switch, and its position.
     Switch(Id, bool),
     /// A switch the user cannot turn: what it says is a fact of this version.
@@ -92,6 +97,15 @@ fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
         detail: detail.to_string(),
         control,
     };
+    let titles = |all: Vec<&'static str>, at: usize| (all, at);
+    let (looks, look_at) = titles(
+        Design::ALL.iter().map(|d| d.title()).collect(),
+        m.prefs.design.index(),
+    );
+    let (themes, theme_at) = titles(
+        ThemeChoice::ALL.iter().map(|t| t.title()).collect(),
+        m.prefs.theme.index(),
+    );
     let motion = if animates {
         "How a page comes in. None, or Windows' animation effects off, means no motion."
     } else {
@@ -104,7 +118,7 @@ fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
                 row(
                     "Look",
                     "Standard is calm and roomy; Bold has an icon rail, a command field and rings.",
-                    Control::Dropdown(DD_DESIGN),
+                    Control::Segments(LOOK_CHOICE, looks, look_at),
                 ),
                 row(
                     "Colour",
@@ -114,7 +128,7 @@ fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
                 row(
                     "Theme",
                     "Light, dark, or follow Windows.",
-                    Control::Dropdown(DD_THEME),
+                    Control::Segments(THEME_CHOICE, themes, theme_at),
                 ),
                 row("Page transition", motion, Control::Dropdown(DD_TRANSITION)),
                 row(
@@ -161,9 +175,12 @@ fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
 /// The width the title and detail of a row with a control have.
 fn control_room(ui: &mut Ui, row: &Row, w: f32) -> f32 {
     let control_w = match &row.control {
-        Control::Dropdown(_) | Control::Covers(_) | Control::Strength(..) => DD_W.min(w * 0.4),
+        Control::Dropdown(_) | Control::Covers(_) => DD_W.min(w * 0.4),
+        // The slider and, beside it, its number (toolkit `NumberField`) with "%".
+        Control::Strength(..) => (DD_W + 60.0).min(w * 0.45),
         Control::Locked(..) | Control::Switch(..) => TOGGLE_W,
         Control::Button(_, label) => ui.button_w(label, None),
+        Control::Segments(_, labels, _) => segments::switch_width(ui.p, labels).min(w * 0.5),
         Control::Facts(_) => 0.0,
     };
     w - 36.0 - control_w - 20.0
@@ -254,6 +271,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         .page_scroll
         .offset(ui.cx.anim(), "settings-scroll", total, view.h);
 
+    // Set again below while the strength's number can be used (`strength_slider`).
+    v.strength_field = None;
     let old = ui.clip(view);
     let mut y = view.y + 6.0 - off;
     if keys_w > 0.0 {
@@ -726,7 +745,7 @@ fn markers(m: &Model, v: &View) -> Vec<String> {
     out
 }
 
-fn setting(ui: &mut Ui, v: &View, r: Rect, row: &Row) {
+fn setting(ui: &mut Ui, v: &mut View, r: Rect, row: &Row) {
     let pal = ui.pal;
     let x = r.x + 18.0;
     if let Control::Facts(lines) = &row.control {
@@ -758,8 +777,6 @@ fn setting(ui: &mut Ui, v: &View, r: Rect, row: &Row) {
         Control::Dropdown(did) => {
             let field = Rect::new(cx, r.cy() - DROPDOWN_H / 2.0, control_w, DROPDOWN_H);
             let dd = match *did {
-                DD_THEME => &v.dds.theme,
-                DD_DESIGN => &v.dds.design,
                 DD_PRESET => &v.dds.preset,
                 DD_BACKDROP => &v.dds.backdrop,
                 DD_PREF_RESTORE => &v.dds.pref_restore,
@@ -775,6 +792,10 @@ fn setting(ui: &mut Ui, v: &View, r: Rect, row: &Row) {
             let b = Rect::new(cx, r.cy() - BUTTON_H / 2.0, control_w, BUTTON_H);
             ui.button(*bid, b, label, Style::Standard, None, true);
         }
+        Control::Segments(name, labels, chosen) => {
+            let field = Rect::new(cx, r.cy() - SEGMENT_H / 2.0, control_w, SEGMENT_H);
+            segmented(ui, field, row.title, name, labels, *chosen);
+        }
         Control::Facts(_) => {}
         // UI-FULLFROST.
         Control::Covers(off) => {
@@ -783,7 +804,7 @@ fn setting(ui: &mut Ui, v: &View, r: Rect, row: &Row) {
         }
         Control::Strength(value, off) => {
             let field = Rect::new(cx, r.cy() - 16.0, control_w, 32.0);
-            strength_slider(ui, field, row.title, *value, *off || ui.hc);
+            strength_slider(ui, v, field, row.title, *value, *off || ui.hc);
         }
     }
 }
@@ -1050,19 +1071,34 @@ fn covers_dropdown(ui: &mut Ui, v: &View, field: Rect, title: &str, off: bool) {
     dropdown::draw_dropdown_animated(ui.p, &pal, ui.cx.anim(), DD_COVERS, field, dd, look);
 }
 
-/// The strength's slider in `field`, with its value at the right; drawn quiet and passed over
-/// while `off`. The toolkit's slider: the arrows move it by 5 %, Page Up and Down by 25 %.
-fn strength_slider(ui: &mut Ui, field: Rect, title: &str, value: u8, off: bool) {
+/// The id of the strength's number beside the slider.
+pub const STRENGTH_VALUE: Id = Id("BackdropStrengthValue", 0);
+/// The number box's width: "100" and the step buttons.
+const STRENGTH_NUM_W: f32 = 68.0;
+
+/// The strength's slider in `field`, then its number (the toolkit's `NumberField`, the same
+/// range and step: typed, stepped by its buttons, the arrows, Page Up and Down and the wheel)
+/// and "%"; drawn quiet and passed over while `off`. The slider: the arrows move it by 5 %, Page
+/// Up and Down by 25 %. The number's events are `PurgeApp::strength_event`.
+fn strength_slider(ui: &mut Ui, v: &mut View, field: Rect, title: &str, value: u8, off: bool) {
+    use mdshared_ui::controls::number;
     let pal = ui.pal;
-    let label_w = 44.0;
-    let r = Rect::new(field.x, field.y, field.w - label_w - 6.0, field.h);
-    let v = f32::from(value);
+    let pct_w = 16.0;
+    let num_h = number::HEIGHT.min(field.h);
+    let num = Rect::new(
+        field.right() - pct_w - STRENGTH_NUM_W,
+        field.cy() - num_h / 2.0,
+        STRENGTH_NUM_W,
+        num_h,
+    );
+    let r = Rect::new(field.x, field.y, num.x - 10.0 - field.x, field.h);
+    let fv = f32::from(value);
     if off {
-        ui.reg_disabled(STRENGTH, r, Role::Slider(v), title);
+        ui.reg_disabled(STRENGTH, r, Role::Slider(fv), title);
     } else {
-        ui.reg(STRENGTH, r, Role::Slider(v), title, true);
+        ui.reg(STRENGTH, r, Role::Slider(fv), title, true);
     }
-    let s = slider::Slider::new(0.0, 100.0, v).step(crate::glass::STEP);
+    let s = slider::Slider::new(0.0, 100.0, fv).step(crate::glass::STEP);
     let look = slider::Look {
         hot: !off && ui.hot(STRENGTH),
         pressed: !off && ui.down(STRENGTH),
@@ -1071,13 +1107,78 @@ fn strength_slider(ui: &mut Ui, field: Rect, title: &str, value: u8, off: bool) 
         buffered: None,
     };
     slider::draw_animated(ui.p, &pal, ui.cx.anim(), STRENGTH, r, &s, look);
-    let ink = if off { pal.faint } else { pal.text };
-    ui.p.text_right(
-        Face::Ui,
-        13.0,
-        field.right(),
-        field.cy(),
-        &format!("{value}%"),
-        ink,
+
+    // The number shows the value the rest of the window has, unless the keyboard is on it with
+    // typed text not yet committed (Enter or leaving it commits).
+    let focused = !off && ui.focus.is_focused(STRENGTH_VALUE) && ui.cx.focused();
+    let n = &mut v.strength_num;
+    if (!focused || n.is_committed()) && n.value() != f64::from(value) {
+        n.set_value(f64::from(value));
+    }
+    let label = format!("{title}, percent");
+    if off {
+        ui.reg_disabled(STRENGTH_VALUE, num, Role::Spin(f32::from(value)), &label);
+    } else {
+        ui.reg(
+            STRENGTH_VALUE,
+            num,
+            Role::Spin(f32::from(value)),
+            &label,
+            true,
+        );
+        v.strength_field = Some((num, v.strength_num.input_area(num, ui.p.scale)));
+    }
+    let look = number::Look {
+        focused,
+        disabled: off,
+        hovered: if off {
+            number::Hit::Outside
+        } else {
+            v.strength_hover
+        },
+        high_contrast: ui.hc,
+    };
+    number::draw_blinking(
+        ui.p,
+        &pal,
+        ui.cx.anim(),
+        "strength-caret",
+        v.blink,
+        num,
+        &mut v.strength_num,
+        look,
     );
+    let ink = if off { pal.faint } else { pal.text };
+    ui.p.text_right(Face::Ui, 13.0, field.right(), field.cy(), "%", ink);
+}
+
+/// A segmented row's options in `field` (toolkit `segments`, #154): drawn as the Programs page's
+/// tabs are, each option an `Id(name, n)` radio button of the group `title`. Only the chosen one
+/// is a Tab stop; the arrows, Home and End move the choice (`PurgeApp::key`).
+fn segmented(
+    ui: &mut Ui,
+    field: Rect,
+    title: &'static str,
+    name: &'static str,
+    labels: &[&'static str],
+    chosen: usize,
+) {
+    let pal = ui.pal;
+    let hovered = (0..labels.len()).find(|k| ui.hot(Id(name, *k as u32 + 1)));
+    let rects = segments::draw_segments_animated(
+        ui.p,
+        &pal,
+        ui.cx.anim(),
+        name,
+        field,
+        labels,
+        Some(chosen),
+        hovered,
+    );
+    for (k, (r, label)) in rects.iter().zip(labels).enumerate() {
+        let sid = Id(name, k as u32 + 1);
+        let on = k == chosen;
+        ui.reg(sid, *r, Role::Segment { on, group: title }, label, on);
+        ui.ring(sid, *r, 4.0);
+    }
 }

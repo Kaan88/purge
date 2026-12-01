@@ -5,17 +5,18 @@
 
 use std::time::{Duration, Instant};
 
+use mdshared_ui::controls::number::NumberField;
 use mdshared_ui::dropdown::Dropdown;
 use mdshared_ui::gfx::{Gfx, Rect};
 use mdshared_ui::palette::Palette as CommandPalette;
 use mdshared_ui::rows::Rows;
 use mdshared_ui::scroll::SmoothScroll;
-use mdshared_ui::table::{Align, Column, Table};
+use mdshared_ui::table::{self, Align, Column, Table};
 use mdshared_ui::textfield::{EditLabels, FieldArea, FieldInput, TextField};
 
 use mdshared_app::backdrop::Backdrop;
 
-use crate::look::{Choice, Covers, Design, Preset, ThemeChoice, Transition};
+use crate::look::{Choice, Covers, Design, Preset, Transition};
 use crate::model::{Model, Page, SortKey};
 use crate::transition::PageSwitch;
 use crate::ui::{Ctl, Id};
@@ -100,8 +101,6 @@ impl ListView {
 /// The drop-downs. Each holds indices; the model holds what they mean.
 pub struct Dropdowns {
     pub sort: Dropdown<usize>,
-    pub theme: Dropdown<usize>,
-    pub design: Dropdown<usize>,
     pub transition: Dropdown<usize>,
     pub preset: Dropdown<usize>,
     pub backdrop: Dropdown<usize>,
@@ -113,9 +112,15 @@ pub struct Dropdowns {
     pub after: Dropdown<usize>,
 }
 
+/// The id of the programs table's check column (the other columns' ids are the sort keys').
+pub const CHECK_COLUMN: u32 = 5;
+
 pub const DD_SORT: Id = Id("SortButton", 0);
-pub const DD_THEME: Id = Id("ThemeChoice", 0);
-pub const DD_DESIGN: Id = Id("LookChoice", 0);
+/// The segmented rows of Theme and Look: each option is `Id(name, n)`, n from 1 in
+/// [`crate::look::Choice::ALL`] order, in a radio group named by `name` (the AutomationId the
+/// drop-downs had).
+pub const THEME_CHOICE: &str = "ThemeChoice";
+pub const LOOK_CHOICE: &str = "LookChoice";
 pub const DD_TRANSITION: Id = Id("TransitionChoice", 0);
 pub const DD_PRESET: Id = Id("ColourChoice", 0);
 pub const DD_BACKDROP: Id = Id("BackdropChoice", 0);
@@ -125,12 +130,10 @@ pub const DD_RESTORE: Id = Id("RestorePointBox", 0);
 // M4-SETTINGS.
 pub const DD_PREF_RESTORE: Id = Id("PrefRestorePoint", 0);
 pub const DD_AFTER: Id = Id("PrefAfterUninstall", 0);
-pub const DD_ALL: [Id; 10] = [
+pub const DD_ALL: [Id; 8] = [
     DD_PREF_RESTORE,
     DD_AFTER,
     DD_SORT,
-    DD_THEME,
-    DD_DESIGN,
     DD_TRANSITION,
     DD_PRESET,
     DD_BACKDROP,
@@ -153,8 +156,6 @@ impl Dropdowns {
                 .iter()
                 .map(|s| format!("Sort: {}", s.title()))
                 .collect()),
-            theme: of(titles::<ThemeChoice>()),
-            design: of(titles::<Design>()),
             transition: of(titles::<Transition>()),
             preset: of(titles::<Preset>()),
             backdrop: of(titles::<Backdrop>()),
@@ -171,8 +172,6 @@ impl Dropdowns {
     pub fn get(&mut self, id: Id) -> Option<&mut Dropdown<usize>> {
         match id {
             DD_SORT => Some(&mut self.sort),
-            DD_THEME => Some(&mut self.theme),
-            DD_DESIGN => Some(&mut self.design),
             DD_TRANSITION => Some(&mut self.transition),
             DD_PRESET => Some(&mut self.preset),
             DD_BACKDROP => Some(&mut self.backdrop),
@@ -188,8 +187,6 @@ impl Dropdowns {
     pub fn open(&self) -> Option<Id> {
         [
             (DD_SORT, &self.sort),
-            (DD_THEME, &self.theme),
-            (DD_DESIGN, &self.design),
             (DD_TRANSITION, &self.transition),
             (DD_PRESET, &self.preset),
             (DD_BACKDROP, &self.backdrop),
@@ -211,8 +208,6 @@ impl Dropdowns {
             }
         };
         set(&mut self.sort, m.programs.sort.index());
-        set(&mut self.theme, m.prefs.theme.index());
-        set(&mut self.design, m.prefs.design.index());
         set(&mut self.transition, m.prefs.transition.index());
         set(&mut self.preset, m.prefs.preset.index());
         set(&mut self.backdrop, Choice::index(m.prefs.backdrop));
@@ -236,6 +231,8 @@ pub const SEARCH_TIMER: &str = "purge.search-field";
 pub const EDIT_LABELS: EditLabels = EditLabels::ENGLISH;
 /// The timer of the folder field of a forced removal (M4 F2), as [`SEARCH_TIMER`] is the search
 /// field's.
+/// The timer of the backdrop strength's number field, as [`SEARCH_TIMER`] is the search field's.
+pub const STRENGTH_TIMER: &str = "purge.strength-field";
 pub const FORCE_PATH_TIMER: &str = "purge.force-path-field";
 
 /// A short message at the bottom of the page that goes away by itself.
@@ -259,6 +256,14 @@ pub struct View {
     pub force_path: TextField,
     pub force_input: FieldInput,
     pub force_field: Option<FieldArea>,
+    /// The backdrop strength's number beside its slider (toolkit `NumberField`), its text
+    /// field's input (AGENTS.md rule 2), and its box with the field's area as last drawn while
+    /// it can be used (`None` otherwise).
+    pub strength_num: NumberField,
+    pub strength_input: FieldInput,
+    pub strength_field: Option<(Rect, FieldArea)>,
+    /// What of the number box the pointer is over.
+    pub strength_hover: mdshared_ui::controls::number::Hit,
     /// The fonts and glyph caches the pointer's hits on text are measured with outside a draw
     /// (the search field's and the palette's query box). Made on first use; shaping uses the
     /// thread's one font collection, the one the window draws with.
@@ -315,7 +320,9 @@ pub struct View {
 impl View {
     pub fn new() -> View {
         let table = Table::new(vec![
-            Column::new(0, "", 72.0).min(72.0).unsortable().fixed(),
+            // The selection's tick box (the toolkit's check column), then the program's icon.
+            table::check_column(CHECK_COLUMN),
+            Column::new(0, "", 36.0).min(36.0).unsortable().fixed(),
             Column::new(1, "Name", 220.0).min(160.0).flex(1.0),
             Column::new(2, "Size", 100.0).align(Align::Right).fixed(),
             Column::new(3, "Expected leftovers", 214.0).fixed(),
@@ -332,6 +339,18 @@ impl View {
                 .labels(EDIT_LABELS)
                 .timer_name(FORCE_PATH_TIMER),
             force_field: None,
+            strength_num: NumberField::new(
+                0.0,
+                100.0,
+                f64::from(crate::glass::STEP),
+                f64::from(crate::glass::STRENGTH_DEFAULT),
+            )
+            .page_steps(5),
+            strength_input: FieldInput::new()
+                .labels(EDIT_LABELS)
+                .timer_name(STRENGTH_TIMER),
+            strength_field: None,
+            strength_hover: Default::default(),
             search_area: Rect::default(),
             hit_gfx: None,
             blink: None,
