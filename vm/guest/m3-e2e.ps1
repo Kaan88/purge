@@ -233,7 +233,12 @@ function Set-E2eRigValue($Spec) {
 }
 
 # Services stopped for the run besides UsoSvc and W32Time (DECISIONS 2026-11-24, e2e-final6).
-$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc')
+# e2e-dc1 (DECISIONS 2026-12-01): with ScheduledDefrag disabled and BootOptimizeFunction off, the Optimize Drives service
+# (defragsvc, demand-start) still started mid-window, re-registered ScheduledDefrag from its own Dfrg\TaskSettings under a
+# new TaskCache GUID (undoing the task pause) and ran an optimisation (Dfrg\Statistics, DEFRAG.EXE-*.pf). Disabled, it
+# cannot be started by anyone. SysMain (the prefetcher) is what writes OptimalLayout, Prefetcher and Prefetch\Layout.ini
+# and asks for that boot optimisation: stopped with it. Both are restored by the next run's snapshot restore.
+$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc', 'defragsvc', 'SysMain')
 
 # Disables $E2eBackgroundTasks, stops their running instances, and stops the Update Orchestrator service (UsoSvc, set to
 # Disabled where Windows allows it: its startup type is protected on some builds, which is recorded, not fatal). Never
