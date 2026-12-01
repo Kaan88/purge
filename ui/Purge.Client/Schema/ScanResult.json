@@ -4,13 +4,6 @@
   "description": "`leftovers.scan`.",
   "type": "object",
   "properties": {
-    "app_name": {
-      "description": "The app's name as the broker's own fingerprint gives it: the Leftovers page's title, also of\na folder scan (M4 F2). Absent from a broker before M4.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "baseline_trust": {
       "description": "How far absence answers of the baseline view were trusted.",
       "$ref": "#/$defs/BaselineTrust"

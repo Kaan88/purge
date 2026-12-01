@@ -564,24 +564,6 @@
           "required": [
             "kind"
           ]
-        },
-        {
-          "description": "Hard (M4, docs/M4_PLAN.md §3.2, invariant I7). The target lies in another user's profile or\nregistry hive. Purge only shows such items, never removes them: that user can remove them by\nrunning Purge themselves.",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "OtherProfile"
-            },
-            "user": {
-              "description": "The other user's account name, or their SID when the name is not known.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "user"
-          ]
         }
       ]
     },

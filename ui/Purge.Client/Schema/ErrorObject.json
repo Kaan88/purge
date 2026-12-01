@@ -275,17 +275,6 @@
             "message": {
               "description": "What happened.",
               "type": "string"
-            },
-            "refused": {
-              "description": "For `leftovers.scan {path}`: why the broker refused the folder before it scanned (M4 F2).\nAbsent for every other runtime error.",
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/PathRefusal"
-                },
-                {
-                  "type": "null"
-                }
-              ]
             }
           },
           "required": [
@@ -332,81 +321,6 @@
           "description": "A program id.",
           "type": "string",
           "const": "program"
-        }
-      ]
-    },
-    "PathRefusal": {
-      "description": "Why the broker refused the folder of `leftovers.scan {path}`: the `refused` member of the\n`runtime` error it answers (M4 F2). Serialised as an object tagged by `\"code\"`.",
-      "oneOf": [
-        {
-          "description": "The folder is, holds or lies in a place the deny list protects (a Windows folder, a volume\nroot, `Program Files`, Purge's own directories).",
-          "type": "object",
-          "properties": {
-            "code": {
-              "type": "string",
-              "const": "deny_listed"
-            }
-          },
-          "required": [
-            "code"
-          ]
-        },
-        {
-          "description": "The folder is, holds or lies inside the root of a program that is installed.",
-          "type": "object",
-          "properties": {
-            "code": {
-              "type": "string",
-              "const": "other_app"
-            },
-            "name": {
-              "description": "That program's display name.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "code",
-            "name"
-          ]
-        },
-        {
-          "description": "The folder is a known folder of the user (Documents, Desktop, a sync root) or lies in one.",
-          "type": "object",
-          "properties": {
-            "code": {
-              "type": "string",
-              "const": "known_folder"
-            }
-          },
-          "required": [
-            "code"
-          ]
-        },
-        {
-          "description": "The path is not a folder (missing, a file, a link or another reparse point).",
-          "type": "object",
-          "properties": {
-            "code": {
-              "type": "string",
-              "const": "not_a_folder"
-            }
-          },
-          "required": [
-            "code"
-          ]
-        },
-        {
-          "description": "The path does not name itself: its canonical form differs (an 8.3 name, `..`, a trailing dot).",
-          "type": "object",
-          "properties": {
-            "code": {
-              "type": "string",
-              "const": "not_canonical"
-            }
-          },
-          "required": [
-            "code"
-          ]
         }
       ]
     },
