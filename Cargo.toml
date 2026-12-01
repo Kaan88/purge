@@ -83,6 +83,12 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+# Lints that rust-version 1.91 (from 1.85, for the toolkit's notify 9) turns on for code written
+# against 1.85: about a hundred sites, many in the engine, broker and executor crates. Rewriting
+# them is a style change to critical code with a review of its own (DECISIONS 2026-12-01).
+manual_is_multiple_of = "allow"
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
 
 [profile.release]
 lto = "thin"

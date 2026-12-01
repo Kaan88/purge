@@ -385,8 +385,10 @@ pub const BROKER_TOOLKIT: &[(&str, &str)] = &[
     ("miniz_oxide", "0.8.9"),
     ("zune-core", "0.5.3"),
     ("zune-jpeg", "0.5.15"),
-    ("notify", "8.2.1"),
-    ("notify-types", "2.1.0"),
+    ("notify", "9.0.0"),
+    ("notify-types", "2.3.1"),
+    // notify 9's own hash (toolkit f70174e).
+    ("xxhash-rust", "0.8.21"),
     ("walkdir", "2.5.1"),
     ("same-file", "1.0.6"),
     ("winapi-util", "0.1.11"),
@@ -402,11 +404,11 @@ const TOOLKIT_FEATURES: [&str; 2] = ["a11y", "host"];
 /// The toolkit's repository: where every `mdshared-*` crate comes from.
 const TOOLKIT_REPO: &str = "https://github.com/Kaan88/markdown-shared-rs";
 /// The revision the workspace's manifest names for it (`rev = "…"`).
-const TOOLKIT_REV: &str = "aff4312";
+const TOOLKIT_REV: &str = "f70174e";
 /// The commit that revision is locked to in `Cargo.lock`, in full: the toolkit code the elevated
 /// dialog is built from. A pin bump changes the two constants and is reviewed as what it is, a
 /// change of what runs elevated (review S9: any revision passed before).
-const TOOLKIT_COMMIT: &str = "aff4312c0a5ed7a9bf1179de0fa79ec1a0655e14";
+const TOOLKIT_COMMIT: &str = "f70174ed8a0f55d460ef7d67a79c60f7546e3472";
 
 /// The one directory of the broker's sources that may name the crates [`BROKER_FEATURE`] brings
 /// (rule 6), with its trailing `/`.
@@ -440,7 +442,14 @@ const TOOLKIT_NAMES: [(&str, &[&str]); 3] = [
 /// as (crate, module, the items): of `winit::window`, which has `Window` and its attributes, the set
 /// of title-bar buttons alone, by which the dialog leaves itself the close box and no minimise box
 /// (review S8). Each is written out as `crate::module::Item`; the module is never imported by itself.
-const TOOLKIT_PATHS: [(&str, &str, &[&str]); 1] = [("winit", "window", &["WindowButtons"])];
+///
+/// Of `mdshared_text::text`, the switch that makes DirectWrite the rasteriser for good
+/// (`set_directwrite_default`, toolkit `f70174e`): said by the dialog itself, so the caller's
+/// environment (`MDSHARED_DIRECTWRITE`, T7) does not choose how the elevated window draws.
+const TOOLKIT_PATHS: [(&str, &str, &[&str]); 2] = [
+    ("winit", "window", &["WindowButtons"]),
+    ("mdshared_text", "text", &["set_directwrite_default"]),
+];
 /// The items the dialog may name of a toolkit module that also holds what an elevated dialog must
 /// not reach: beside the system's colours and scale, `mdshared_ui::platform` has the file dialogs
 /// (rfd), the clipboard, `open_url`, `open_file`, `reveal_in_file_manager` and the recycle bin. Below
@@ -2462,12 +2471,12 @@ mod tests {
         );
         assert_eq!(
             parse_line(
-                "mdshared-ui v0.1.0 (https://github.com/Kaan88/markdown-shared-rs?rev=aff4312#aff4312c) a11y,host"
+                "mdshared-ui v0.1.0 (https://github.com/Kaan88/markdown-shared-rs?rev=f70174e#f70174ed) a11y,host"
             ),
             Some(TreeLine {
                 name: "mdshared-ui",
                 version: "0.1.0",
-                source: "(https://github.com/Kaan88/markdown-shared-rs?rev=aff4312#aff4312c)",
+                source: "(https://github.com/Kaan88/markdown-shared-rs?rev=f70174e#f70174ed)",
                 features: vec!["a11y", "host"]
             })
         );
@@ -2819,8 +2828,8 @@ mod tests {
                 "(https://github.com/Kaan88/markdown-shared-rs?rev=f45a71c#f45a71c0)",
             ),
             (
-                " (https://github.com/Kaan88/markdown-shared-rs?branch=main#aff4312c)",
-                "(https://github.com/Kaan88/markdown-shared-rs?branch=main#aff4312c)",
+                " (https://github.com/Kaan88/markdown-shared-rs?branch=main#f70174ed)",
+                "(https://github.com/Kaan88/markdown-shared-rs?branch=main#f70174ed)",
             ),
         ] {
             assert_eq!(
@@ -2883,7 +2892,7 @@ mod tests {
         assert_eq!(lock_violations(&clean), Vec::<String>::new());
         assert_eq!(lock_violations(""), Vec::<String>::new());
         // Another commit behind the same short revision, and a toolkit crate from a path.
-        let other = pinned.replace(TOOLKIT_COMMIT, "aff4312cffffffffffffffffffffffffffffffff");
+        let other = pinned.replace(TOOLKIT_COMMIT, "f70174edffffffffffffffffffffffffffffffff");
         let bad = format!(
             "{}{}",
             package("mdshared-ui", &other),
@@ -2894,7 +2903,7 @@ mod tests {
             [
                 format!(
                     "Cargo.lock has mdshared-ui from git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}\
-                     #aff4312cffffffffffffffffffffffffffffffff; the toolkit is locked to \
+                     #f70174edffffffffffffffffffffffffffffffff; the toolkit is locked to \
                      git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}#{TOOLKIT_COMMIT}"
                 ),
                 format!(
