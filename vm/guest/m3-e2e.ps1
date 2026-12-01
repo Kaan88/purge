@@ -241,7 +241,8 @@ function Set-E2eRigValue($Spec) {
 # new TaskCache GUID (undoing the task pause) and ran an optimisation (Dfrg\Statistics, DEFRAG.EXE-*.pf). Disabled, it
 # cannot be started by anyone. SysMain (the prefetcher) is what writes OptimalLayout, Prefetcher and Prefetch\Layout.ini
 # and asks for that boot optimisation: stopped with it. Both are restored by the next run's snapshot restore.
-$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc', 'defragsvc', 'SysMain')
+# e2e-dc3 (DECISIONS 2026-12-02): the Windows Search indexer wrote its gather database's WAL into execapp's window.
+$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc', 'defragsvc', 'SysMain', 'WSearch')
 
 # Disables $E2eBackgroundTasks, stops their running instances, and stops the Update Orchestrator service (UsoSvc, set to
 # Disabled where Windows allows it: its startup type is protected on some builds, which is recorded, not fatal). Never
@@ -881,7 +882,10 @@ switch ($Phase) {
             $rec.cli = [ordered]@{ plan = 'run\plan-purge.json'; items = $si.Count; preselected_n = $ids.Count; preselected_keys = $keys; plan_keys = $planKeys; safe_default_n = $safeDefault.Count }
             Set-StateValue $st 'cli' $rec.cli
             Write-JsonFile (New-E2eDeepScope @($items | ForEach-Object { $_.target })) (Join-Path $W 'deepscope.json') 12
-            $rec.settle = Wait-M2BootSettle -MaxSec 900 -MinUptimeSec 720
+            # e2e-dc3 (DECISIONS 2026-12-02): at 720 s the exec window still caught the maintenance start (~737 s: five
+            # TaskCache entries' LastWriteTime and DynamicInfo rewritten within 40 ms, one of them a task setup disabled), so
+            # the floor moves past the burst (730-810 s), as the 2026-11-28 row's revisit clause says.
+            $rec.settle = Wait-M2BootSettle -MaxSec 900 -MinUptimeSec 840
             $null = Invoke-M2Snap (Join-Path $W 'snap-a.tsv.gz')
             $null = Invoke-M2Deep @((Join-Path $W 'deepscope.json')) (Join-Path $AD 'deep-a.json')
             Set-StateValue $st 'sessions_before' @(Get-M2Sessions)
