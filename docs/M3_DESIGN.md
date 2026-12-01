@@ -846,7 +846,7 @@ Until the default changes (step 4) a toolkit build of the broker is for the rig 
   media-session modules, none of which the dialog names. So there is nothing to stop in the broker; a pin bump has
   to look again (`rg "env::var" crates/mdshared-ui/src crates/mdshared-text/src`). Looked again at `aff4312`: it adds no read of the environment. At `d789e8e`: the
   same; the reads it added are in tests, in `mdshared-app`'s AppImage runtime (Linux) and in its single-instance key
-  (`COMPUTERNAME`), which the dialog does not use. The crates under the toolkit
+  (`COMPUTERNAME`), which the dialog does not use. At `f70174e`: two new reads in a Windows build, `MDSHARED_BACKGROUND` (only by `host::Config::background_from_env`, which the broker does not call) and `MDSHARED_DIRECTWRITE` (`mdshared-text`, which rasteriser draws the glyphs of the same fixed font files); the broker sets that default itself (`set_directwrite_default(true)` in `window_config`), so the variable is never read in it. The crates under the toolkit
   (winit, softbuffer, AccessKit, parley and the rest) were not read for this.
 - The source rule of check-deps reads names. What the toolkit's own code does inside an allowed module (the host
   registering a drop target, the contrast watcher's hidden window) is the toolkit's, at the pinned commit.

@@ -116,6 +116,10 @@ pub struct ConsentApp<D: Desk> {
 /// broker's window thread (`service::UiThread::run`) and the preview harness both call it, so the
 /// preview's window and the planted-font test see what the broker's window does.
 pub fn window_config(size: (f32, f32), dark: bool, fonts: &FixedFonts) -> Config {
+    // The toolkit rasterises glyphs with DirectWrite from `f70174e` on, unless the environment
+    // (`MDSHARED_DIRECTWRITE`, the caller's, T7) says otherwise. Said here, the environment no
+    // longer counts: the elevated window draws the same way whoever started it.
+    mdshared_text::text::set_directwrite_default(true);
     Config::new(super::super::text::TITLE)
         .size(size.0, size.1)
         .min_size(WIDTH, MIN_HEIGHT)

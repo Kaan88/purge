@@ -31,7 +31,7 @@ exclude = ["vm"]
 [workspace.package]
 version = "0.2.0-beta.2"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.91"
 publish = false
 license = "MIT"
 
@@ -64,7 +64,7 @@ purge-exec = { path = "crates/purge-exec" }
 purge-kb = { path = "crates/purge-kb" }
 purge-rpc = { path = "crates/purge-rpc" }
 
-# The shared Rust UI toolkit (markdown-shared-rs), pinned to main aff4312 (TK-1 fixed font files; textfield::FieldInput,
+# The shared Rust UI toolkit (markdown-shared-rs), pinned to main f70174e (2026-12-01; before it aff4312: TK-1 fixed font files, textfield::FieldInput,
 # host::Event::PressLost, Palette::cancel). The approved mockup used main 294d330 (feat/anim
 # merged, DECISIONS 2026-11-25). Pin history: docs/UI_RUST_PLAN.md.
 mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "f70174e", features = ["host", "a11y"] }

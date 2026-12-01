@@ -29,7 +29,7 @@ pre-releases (`0.2.0-alpha.N`). Background: docs/UI_RUST_ASSESSMENT.md (mapping,
 | `crates/purge-ui-model` | UI-MODEL-A, UI-MODEL-B | View models: plain state machines, no I/O, no toolkit, `cargo test`able |
 
 The toolkit is a workspace dependency (`mdshared-ui` with `host`, `a11y`; `mdshared-app`) pinned to
-main `aff4312`. Before moving it, read `AGENTS.md` (the rules for using the toolkit) and the
+main `f70174e`. Before moving it, read `AGENTS.md` (the rules for using the toolkit) and the
 toolkit's `docs/CATALOGUE.md` at the new commit. No other new third-party crates without the
 coordinator's OK.
 
@@ -40,6 +40,7 @@ coordinator's OK.
 | `48eedb8` | 2026-11-28 (purge#11) | Nothing: no deprecation, no changed call |
 | `d789e8e` | 2026-11-28 | `TextField::press`, `drag`, `select_word_at` and `Palette::press`, `pointer_move` deprecated. The Programs search field is on `textfield::FieldInput` (host route: drag with edge scroll, double and triple click, Shift+click, the right-click and Shift+F10 edit menu in English); the palette on its pointer route (`pointer_press`, `pointer_motion`, `pointer_release`, `secondary_press`, `key_with_menu`, `text_deadline`/`tick_text`); `Focus(false)` and `Event::PressLost` let go of every held press (`PurgeApp::let_go`, with `Palette::cancel`) |
 | `aff4312` | 2026-11-28 | Nothing for `Purge.exe`: the move adds `mdshared_text::fixed_fonts` and `FixedFonts`, `Gfx::with_fonts`, `Face::weight` and `host::Config::fonts` (TOOLKIT_REQUESTS TK-1), all opt-in; `Gfx::new()` lays out as before (`Face::weight` is the same 600/400 it computed inline), no crate version changed in `Cargo.lock`, and nothing was deprecated. The broker's toolkit consent dialog draws with it |
+| `f70174e` | 2026-12-01 | No call changed and nothing Purge uses was deprecated. Glyphs are rasterised by DirectWrite by default (toolkit TS6): every text pixel of `Purge.exe` changes, positions and measuring do not; with `MDSHARED_DIRECTWRITE=0` the frames are pixel-identical to `aff4312`'s (settings and programs pages compared). The broker's consent window says `set_directwrite_default(true)` itself, so the caller's environment no longer chooses. `notify` 9 (the toolkit pins `=9.0.0`) needs Rust 1.91: the workspace's `rust-version` is 1.91. Taken from the toolkit: `controls::number::NumberField` (backdrop strength), `table::check_column`/`check_box`/`check_hit`/`draw_check` (the programs list), `segments` for Look and Theme. `settings::Form::inline` not taken (DECISIONS 2026-12-01) |
 
 At `d789e8e` the toolkit also has `Cx::set_backdrop_veil(Option<u8>)` and `frost::Frost::set_veil`
 (roadmap X11), one veil for the whole frosted chrome. Purge's `glass.rs` keeps its own keying: it
