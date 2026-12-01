@@ -207,6 +207,9 @@ $E2eBackgroundTasks = @(
     @{ path = '\Microsoft\Windows\WOF\'; name = 'WIM-Hash-Validation' }
     @{ path = '\Microsoft\Windows\Power Efficiency Diagnostics\'; name = 'AnalyzeSystem' }
     @{ path = '\Microsoft\Windows\Device Information\'; name = 'Device User' }
+    # e2e-dc2 (DECISIONS 2026-12-01, third entry): vscode's only collateral was this task's TaskCache LastWriteTime and
+    # DynamicInfo (it ran); it was also in e2e-dc1's npp and execapp bursts.
+    @{ path = '\Microsoft\Windows\AppID\'; name = 'VerifiedPublisherCertStoreCheck' }
 )
 
 # Automatic Maintenance off for the run (DECISIONS 2026-11-28): Schedule\Maintenance\MaintenanceDisabled = 1 (DWORD), set
