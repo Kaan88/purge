@@ -35,7 +35,8 @@
 //!    `ProductSubfolderOfVendor` about that path, without `GenericName`): shown, and by its category and
 //!    blocker never Safe; otherwise **Weak**.
 //! 5. **Caps.** A `Signature` candidate is at most Likely (no shipped-and-anchored knowledge rule exists,
-//!    up to and including M4). A `ProbeAgent` candidate needs engine Tier A for Safe like any other, and is never preselected.
+//!    up to and including M4). A `ProbeAgent` candidate (scanner `PROBE-AGENT`, in
+//!    [`UNVALIDATED_SCANNERS`] since `m6.1`) is at most Likely, and is never preselected.
 //! 6. **Mode rules.** `external`: Safe only if the supporting Tier A evidence is `AdminOnly` and the score
 //!    over admin-only evidence is still ≥ 8. `forced`, or verify-gone not passed
 //!    (`VerifyGone::is_passed`): Safe is shown as Likely.
