@@ -4870,9 +4870,7 @@ fn level_steps() -> Vec<Step> {
             name: "level-refusal-select",
             act: |app, cx| {
                 purge_client::sample::set_sample_level_refusal(Some(LevelRefusal::AboveShell));
-                // Not the watch steps' query: theirs then changes the search again, and the
-                // keyboard comes down from the field to the one row it finds.
-                select_found(app, cx, "obsid");
+                select_found(app, cx, "obsidian");
             },
             check: |app| selected_alone(app, "Obsidian"),
             settle: 700,
@@ -4943,6 +4941,12 @@ fn level_steps() -> Vec<Step> {
             act: |app, cx| {
                 purge_client::sample::set_sample_level_refusal(None);
                 app.press_key(cx, KeyName::Char('1'), CTRL);
+                // The list as the steps after expect it: nothing ticked, no selection and no
+                // cursor, so Down from the search field picks the first row it finds.
+                let pr = &mut app.model.programs;
+                let ticked: Vec<_> = pr.page.ticked().iter().cloned().collect();
+                let _ = pr.page.on_selection_changed(&[], &ticked);
+                pr.sel.reset();
             },
             check: |app| {
                 want(app.model.page == Page::Programs, "on Programs")?;
