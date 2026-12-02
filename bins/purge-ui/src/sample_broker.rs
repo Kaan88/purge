@@ -25,6 +25,13 @@
 //! program with a record is found by `leftovers.stored`, and its scan (`leftovers.scan
 //! {program_id}`) is `external`: only its install folder stays Safe and ticked.
 //!
+//! M5-UI made it watch (docs/M5_PLAN.md §1): `uninstall.run` and `uninstall.observed` carry a
+//! `trace` summary, `uninstall.watch` starts a watch for the medium route's sample
+//! ([`purge_client::sample::MEDIUM_SAMPLE`], a per-user NSIS install), and a watched run of an NSIS
+//! sample leaves what the watch saw among its leftovers, with the policy's evidence lines (the
+//! uninstaller's copy of itself in Temp, a folder it emptied). The medium sample is watched in
+//! full; [`GAPS_SAMPLE`]'s watch had gaps. With the Settings switch off nothing is watched.
+//!
 //! It is never used with the real engine: [`crate::link::BrokerHub`] makes one only for the
 //! sample source, in place of the launch (so no Windows prompt either).
 
@@ -36,10 +43,12 @@ use std::time::Duration;
 
 use purge_client::{Answer, Broker, CallId, ClientError, ClientEvent, RpcError, Sink};
 use purge_model::ProgramId;
+use purge_model::{TraceReason, TraceState, TraceSummary};
 use purge_rpc::EngineHello;
 use purge_rpc::error::ErrorData;
 use purge_rpc::methods::{
     LeftoversScanParams, NonEmpty, PathRefusal, PipeCall, PlanCreateParams, StoredResult,
+    WatchResult, WatchState,
 };
 use purge_rpc::table::CallSet;
 use serde::de::DeserializeOwned;
@@ -136,6 +145,40 @@ struct State {
     /// Whether the uninstaller of the last prepared session ran (`uninstall.run` or
     /// `uninstall.observed`): a session that never ran scans `forced`, as the broker does.
     ran: bool,
+    /// M5-UI: whether the run of the last prepared session was watched.
+    watched: bool,
+    /// M5-UI: the evidence lines of the leftovers the watch found, by candidate id.
+    traced: HashMap<String, Vec<String>>,
+}
+
+/// M5-UI: the sample whose watch had gaps (Windows dropped events), a machine-wide NSIS install.
+const GAPS_SAMPLE: &str = "VLC media player";
+
+/// M5-UI: how the watch of `program`'s run went, as the broker sums it up.
+fn sample_trace(program: &str, watched: bool) -> TraceSummary {
+    let summary = |state, lost, processes, changes| TraceSummary {
+        state,
+        reason: None,
+        lost,
+        processes,
+        changes,
+        foreign_children: 0,
+    };
+    if !watched {
+        TraceSummary::not_watched(TraceReason::SettingOff)
+    } else if program == GAPS_SAMPLE {
+        summary(TraceState::WatchedWithGaps, 37, 1, 12)
+    } else if program == purge_client::sample::MEDIUM_SAMPLE {
+        summary(TraceState::Watched, 0, 2, 46)
+    } else {
+        summary(TraceState::Watched, 0, 3, 214)
+    }
+}
+
+/// M5-UI: whether a watched run of `program` leaves what the watch saw among its leftovers (the
+/// NSIS samples whose watch the walk follows).
+fn leaves_traces(program: &str) -> bool {
+    program == GAPS_SAMPLE || program == purge_client::sample::MEDIUM_SAMPLE
 }
 
 /// One step of a sample call's progress: the phase text and, for a call over several programs,
@@ -282,6 +325,8 @@ impl SampleBroker {
                 current: HashSet::new(),
                 last: None,
                 ran: false,
+                watched: false,
+                traced: HashMap::new(),
             })),
             session: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
@@ -335,10 +380,15 @@ impl SampleBroker {
                 if program.name.contains("Firefox") && !FIREFOX_SEEN.swap(true, Ordering::Relaxed) {
                     item["running"] = json!([{ "pid": 4242, "name": "firefox.exe" }]);
                 }
+                // M5-UI: the medium sample runs at the user's level.
+                if purge_client::sample::sample_medium(&id) {
+                    item["route"] = json!("medium");
+                }
                 {
                     let mut s = self.lock();
                     s.program = program;
                     s.ran = false;
+                    s.watched = false;
                 }
                 (
                     false,
@@ -351,21 +401,49 @@ impl SampleBroker {
             {
                 (false, vec![], Err(runtime("nothing to run", None)))
             }
-            PipeCall::UninstallRun(_) => {
-                self.lock().ran = true;
-                (
-                    true,
-                    phases(&["Running its uninstaller", "Checking that it is gone"]),
-                    decode(fixture("run")).map(Answer::Run),
-                )
+            PipeCall::UninstallRun(p) => {
+                let name = {
+                    let mut s = self.lock();
+                    s.ran = true;
+                    s.watched = p.watch;
+                    s.program.name.clone()
+                };
+                let mut v = fixture("run");
+                v["trace"] = json!(sample_trace(&name, p.watch));
+                let steps: &[&'static str] = if p.watch {
+                    &[
+                        purge_rpc::methods::Progress::PHASE_WATCHING,
+                        "Running its uninstaller",
+                        "Checking that it is gone",
+                    ]
+                } else {
+                    &["Running its uninstaller", "Checking that it is gone"]
+                };
+                (true, phases(steps), decode(v).map(Answer::Run))
+            }
+            // M5-UI: the medium route's watch starts; it ends with `uninstall.observed`.
+            PipeCall::UninstallWatch(_) => {
+                self.lock().watched = true;
+                let started = WatchResult {
+                    state: WatchState::Watching,
+                    reason: None,
+                };
+                (false, vec![], Ok(Answer::Watch(started)))
             }
             PipeCall::UninstallObserved(_) => {
-                self.lock().ran = true;
-                (
-                    false,
-                    vec![],
-                    decode(fixture("observed")).map(Answer::Observed),
-                )
+                let (name, watched) = {
+                    let mut s = self.lock();
+                    s.ran = true;
+                    (s.program.name.clone(), s.watched)
+                };
+                // A run nobody asked to watch has no summary.
+                let mut v = fixture("observed");
+                v["trace"] = if watched {
+                    json!(sample_trace(&name, true))
+                } else {
+                    Value::Null
+                };
+                (false, vec![], decode(v).map(Answer::Observed))
             }
             PipeCall::LeftoversScan(LeftoversScanParams::Path(p)) => {
                 self.scan_folder(p.path.as_str())
@@ -395,6 +473,7 @@ impl SampleBroker {
                     _ => false,
                 };
                 let mut items = self.items();
+                items.extend(self.traced_items());
                 if forced {
                     // The forced mode: nothing Safe, nothing ticked.
                     for i in &mut items {
@@ -429,6 +508,15 @@ impl SampleBroker {
                 (false, vec![], decode(v).map(Answer::Candidates))
             }
             PipeCall::CandidateExplain(p) => {
+                let traced = self.lock().traced.get(&p.candidate_id.to_string()).cloned();
+                if let Some(lines) = traced {
+                    let v = json!({
+                        "candidate_id": p.candidate_id,
+                        "evidence": lines,
+                        "blockers": [],
+                    });
+                    return (false, vec![], decode(v).map(Answer::Explanation));
+                }
                 let name = self.lock().program.name.clone();
                 let v = json!({
                     "candidate_id": p.candidate_id,
@@ -662,6 +750,65 @@ impl SampleBroker {
     }
 
     /// The made-up leftovers of the last prepared program.
+    /// M5-UI: what a watched run of a traced sample left that only the watch saw: the
+    /// uninstaller's copy of itself in Temp, and a folder it emptied but kept. Likely and not
+    /// ticked (the trace tier cap); their evidence lines are the policy's. Empty for any other run.
+    fn traced_items(&self) -> Vec<Value> {
+        let mut s = self.lock();
+        s.traced.clear();
+        if !s.watched || !leaves_traces(&s.program.name) {
+            return Vec::new();
+        }
+        let short: String = s
+            .program
+            .name
+            .split_whitespace()
+            .next()
+            .unwrap_or("Sample")
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect();
+        let rows = [
+            (
+                "file",
+                "AppFiles",
+                r"C:\Users\Sample\AppData\Local\Temp\~nsu.tmp\Un_A.exe".to_owned(),
+                Some(61_440_u64),
+                vec![purge_model::TRACED_LINE.to_owned()],
+            ),
+            (
+                "folder",
+                "AppData",
+                format!(r"C:\Users\Sample\AppData\Local\{short}-updater"),
+                None,
+                vec![format!(
+                    "{}14 items{}",
+                    purge_model::TRACED_CLEARED_START,
+                    purge_model::TRACED_CLEARED_END
+                )],
+            ),
+        ];
+        let name = s.program.name.clone();
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, (kind, category, display, size, lines))| {
+                let id = format!("c-5a5a{:012x}", 0x10 + i);
+                s.traced.insert(id.clone(), lines);
+                json!({
+                    "candidate_id": id,
+                    "band": "Likely",
+                    "kind": kind,
+                    "category": category,
+                    "display_name": display,
+                    "owner_program": name,
+                    "size_bytes": size,
+                    "warnings": [],
+                    "preselected": false,
+                })
+            })
+            .collect()
+    }
+
     fn items(&self) -> Vec<Value> {
         let program = self.lock().program.clone();
         let name = if program.name.is_empty() {
