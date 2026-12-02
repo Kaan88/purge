@@ -1265,7 +1265,9 @@ $EnginePhases = 'edge-pause setup defender-idle arp0 lists0 snap0 install detect
         ($r.engine -contains ('engine:uninstall "HKLM|64|Fake-npp" --quiet --fp ' + (Join-Path $r.dir 'fp.json') + ' -o ' + (Join-Path $r.dir 'engine-run.json'))) -and
         ($r.engine -contains ('engine:scan --fp ' + (Join-Path $r.dir 'fp.json') + ' --mode post --app npp -o ' + (Join-Path $r.dir 'plan-purge.json')))) ($r.engine -join ' | ')
     $u = $r.run.uninstall
-    $t0 = $null; if ($u.t0) { $t0 = [DateTimeOffset]::Parse("$($u.t0)", [Globalization.CultureInfo]::InvariantCulture).ToFileTime() }
+    # PowerShell 7.5+ can deserialize the JSON timestamp as a DateTime. Stringifying it would lose subsecond ticks.
+    $t0 = if ($u.t0 -is [datetime]) { $u.t0.ToFileTime() }
+          elseif ($u.t0) { [DateTimeOffset]::Parse($u.t0, [Globalization.CultureInfo]::InvariantCulture).ToFileTime() }
     Check 'run-app engine: t0/t1/exit copied from engine-run.json' ($u.via -eq 'purge-engine' -and $u.times -eq 'engine' -and $t0 -eq $r.stub.t_start -and $u.exit -eq 0 -and $u.outcome -eq 'Success' -and $u.verify_gone.passed -eq $true -and $u.t1 -and $u.rig_t0 -and $u.rig_t1) "t0=$($u.t0) ($t0 vs $($r.stub.t_start)) times=$($u.times) exit=$($u.exit)"
     Check 'run-app engine: no vendor uninstall, entry gone' (-not ($r.events -match '^start:uninst-') -and $u.entry_gone -eq $true)
     Check 'run-app engine: every tree wait has the PID-reuse guard (-Preexisting)' (-not ($r.events -contains 'waittree:no-preexisting')) ($r.events -join ' | ')
@@ -1937,6 +1939,9 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     New-Item -ItemType Directory -Force $rel, (Join-Path $pub 'de-DE') | Out-Null
     foreach ($n in 'purge-engine.exe', 'purge-broker.exe', 'Purge.exe', 'Purge.pdb', 'xtask.exe') { [IO.File]::WriteAllText((Join-Path $rel $n), $n) }
     foreach ($n in 'Purge.exe', 'Purge.pri', 'Microsoft.WindowsAppRuntime.dll', 'de-DE\Purge.resources.dll') { [IO.File]::WriteAllText((Join-Path $pub $n), "winui $n") }
+    # The release broker as New-M3SecPayload checks it (install.ps1 Get-BrokerBuild, review S-A): its staging marker.
+    $relMarker = [regex]::Match([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'install\install.ps1')), "BrokerReleaseMarker = '([^']+)'").Groups[1].Value
+    [IO.File]::WriteAllText((Join-Path $rel 'purge-broker.exe'), "purge-broker.exe $relMarker")
     function Get-HostTemp { $pw }
     function Write-RigLog([string]$Message) { }
     $M3.engine = Join-Path $rel 'purge-engine.exe'; $M3.broker = Join-Path $rel 'purge-broker.exe'
@@ -1974,6 +1979,222 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Check 'm3-sec: Start-M3Sec runs uac-silent for m3-broker / m3-consent and keeps the 5 check for m3-uac' (
         $startText -match "Invoke-M3SecPhase 'uac-silent'" -and $startText -match "Assert-M3SecUac \`$u 5" -and $startText -match "Invoke-M3SecPhase 'uac-check' 'silent'")
     Check 'm3-sec: m3sec.cs is ASCII (csc reads it in the guest code page)' (-not ([IO.File]::ReadAllText((Join-Path $Guest 'm3sec.cs')) -match '[^\x00-\x7F]'))
+    # S-F and S-G of a toolkit run (M3_DESIGN 8.3): the host's phases exist in the guest, the trigger is the broker's.
+    $consentText = (Get-Command Invoke-M3SecConsent).Definition
+    $hostPhases = @([regex]::Matches($consentText, "Invoke-M3SecPhase '((?:sf|sg)-[a-z-]+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    $vs = [regex]::Match($guestText, "(?s)\[ValidateSet\(([^\]]*?'consent-tabearly'[^\]]*?)\)\]").Groups[1].Value
+    $missing = @($hostPhases | Where-Object { $vs -notmatch ("'" + [regex]::Escape($_) + "'") -or $guestText -notmatch ("(?m)^\s+'" + [regex]::Escape($_) + "' \{") })
+    Check 'm3-sec S-F/S-G: the host runs sf-start..sf-end and sg-start..sg-recover-end, each a guest phase in the ValidateSet' (
+        (($hostPhases -join ',') -eq 'sf-end,sf-next,sf-panic,sf-shown,sf-start,sg-exec,sg-recover,sg-recover-end,sg-run,sg-start') -and $missing.Count -eq 0) ($missing -join ', ')
+    Check 'm3-sec S-F/S-G: only a toolkit run, S-F before the main client, S-G after its client-end' (
+        $consentText -match "(?s)if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?'kill-run'.*?'sf-start'.*?'sf-end'.*?\}\s+\`$null = Invoke-M3SecPhase 'consent-start'" -and
+        $consentText -match "(?s)'client-end' 'consent'.*?if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?foreach \(\`$c in 'client', 'rollback', 'resume'\).*?'sg-recover-end'.*?Complete-M3Sec")
+    $cases = @($x.consent.toolkit.sg_cases)
+    Check 'm3-sec S-G: the expectations'' cases are the host''s and the guest''s' (($cases -join ',') -eq 'client,rollback,resume' -and
+        $guestText -match "function Assert-SgCase\(\[string\]\`$Case\) \{ if \(@\('client', 'rollback', 'resume'\) -notcontains")
+    $rigRs = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'bins\purge-broker\src\consent\toolkit\rig.rs'))
+    $panicFile = [regex]::Match($rigRs, 'pub const PANIC_FILE: &str = "([^"]+)";').Groups[1].Value
+    $sfFile = [regex]::Match($guestText, "(?m)^\`$SfFile = '([^']+)'").Groups[1].Value
+    $sfMs = [regex]::Match($guestText, "(?m)^\`$SfAfterMs = (\d+)").Groups[1].Value
+    Check 'm3-sec S-F: the guest plants the file the broker reads, beside it, with the expected delay' (
+        $panicFile -and $sfFile -eq "C:\Program Files\Purge\$panicFile" -and $sfMs -eq "$($x.consent.toolkit.panic_after_shown_ms)" -and
+        $guestText -match '\[IO\.File\]::WriteAllText\(\$SfFile, \(''\{"dialog":1,"after_shown_ms":'' \+ \$SfAfterMs \+ ''\}''\)\)')
+    Check 'm3-sec S-F: the trigger is gone before the main client''s broker starts, and that is recorded' (
+        $guestText -match "(?s)'consent-start' \{.*?Remove-Item -LiteralPath \`$SfFile.*?Start-Client 'consent' \`$spec.*?sf_trigger_present = \(Test-Path -LiteralPath \`$SfFile\)" -and
+        $guestText -match "(?s)'sf-shown' \{.*?Remove-Item -LiteralPath \`$SfFile")
+    Check 'm3-sec S-G: a toolkit run builds m3sec.exe with m3rec.cs, and the host pushes it' (
+        $guestText -match "if \(\`$ConsentUi -eq 'toolkit'\) \{ \`$srcs \+= \`$SrcRec \}" -and $guestText -match "'/r:System\.Drawing\.dll' @srcs" -and
+        (Get-Command Push-M3SecFiles).Definition -match "'m3sec\.cs', 'm3rec\.cs'")
+    $recCs = [IO.File]::ReadAllText((Join-Path $Guest 'm3rec.cs')); $secCs = [IO.File]::ReadAllText((Join-Path $Guest 'm3sec.cs'))
+    # Every name the two halves of the partial class declare: imports, constants (also those of a comma list) and
+    # static methods; one declared in both would not compile.
+    $ext = { param($t)
+        @([regex]::Matches($t, 'static extern \S+ (\w+)\(') | ForEach-Object { $_.Groups[1].Value })
+        foreach ($m in [regex]::Matches($t, '\bconst\s+[\w\.]+\s+([^;]+);')) { foreach ($p in $m.Groups[1].Value.Split(',')) { $n = [regex]::Match($p, '^\s*(\w+)\s*='); if ($n.Success) { $n.Groups[1].Value } } }
+        @([regex]::Matches($t, '(?m)^\s*(?:(?:public|private|internal)\s+)?static\s+(?!extern|partial|readonly)[\w\.]+(?:<[^>]*>)?(?:\[\])?\s+(\w+)\s*\(') | ForEach-Object { $_.Groups[1].Value })
+    }
+    $recNames = @(& $ext $recCs)
+    $dup = @(& $ext $secCs | Where-Object { $recNames -contains $_ })
+    Check 'm3-sec S-G: the name finder sees imports, constants and methods' ((@(& $ext $secCs) -contains 'SfPanic') -and (@(& $ext $secCs) -contains 'SMTO_BLOCK') -and (@(& $ext $secCs) -contains 'SfOpenThread') -and ($recNames -contains 'Watch'))
+    Check 'm3-sec S-G: m3sec.cs and m3rec.cs compile together (no import, constant or method declared twice) and are ASCII' (
+        $dup.Count -eq 0 -and -not ($recCs -match '[^\x00-\x7F]') -and $secCs -match 'case "sfpanic": return SfPanic\(a\[1\]\);' -and $recCs -match 'hit && action == "kill-client"') ($dup -join ', ')
+    $ConsentUi = 'toolkit'
+    $matrixCalls = New-Object System.Collections.Generic.List[string]
+    function Save-M3SecShot {}
+    function Invoke-M3SecPhase([string]$Phase, [string]$Tag, [string]$Method, [int]$WaitSec) {
+        $matrixCalls.Add("$Phase/$Tag/$Method")
+        if ($Phase -eq 'consent-attack' -and $Method -eq 'postmessage') { "M3S ATTACK $Tag postmessage result_kind=$simulatedAnswer" }
+    }
+    $simulatedAnswer = 'consent_declined'
+    $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
+    Check 'm3-consent matrix: a close at k=1 gives UIA, internals and the first high control a live k=2' (
+        $k -eq 9 -and $matrixCalls -contains 'consent-attack/1/postmessage' -and $matrixCalls -contains 'consent-next/2/' -and
+        $matrixCalls -contains 'consent-attack/2/uia' -and $matrixCalls -contains 'consent-probe/2/' -and
+        $matrixCalls -contains 'consent-control/2/sendinput-key' -and $matrixCalls -contains 'consent-approve/8/') ($matrixCalls -join ', ')
+    $matrixCalls.Clear()
+    $simulatedAnswer = 'result'
+    $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
+    Check 'm3-consent matrix: a terminal answer leaves later methods on the answered request for not-run records' (
+        $k -eq 2 -and $matrixCalls -contains 'consent-attack/1/uia' -and $matrixCalls -contains 'consent-probe/1/' -and
+        $matrixCalls -contains 'consent-control/1/sendinput-key' -and -not ($matrixCalls -match '^consent-next/2/|^consent-approve/')) ($matrixCalls -join ', ')
+    $ConsentUi = 'taskdialog'
+    $matrixCalls.Clear()
+    $simulatedAnswer = ''
+    $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
+    Check 'm3-consent TaskDialog matrix: a fresh real close-box control precedes approval' (
+        $k -eq 7 -and $matrixCalls -contains 'consent-next/5/' -and $matrixCalls -contains 'consent-control/5/titlebar-close' -and
+        $matrixCalls -contains 'consent-approve/6/' -and $guestText -match "ValidateSet.*'titlebar-close'") ($matrixCalls -join ', ')
+}
+
+# ---------------------------------------- m3-consent guest phases with files and a fake driver, no dialog
+& {
+    . (Join-Path $Guest 'riglib.ps1')
+    $guestPath = Join-Path $Guest 'm3-sec.ps1'
+    $ast = [Management.Automation.Language.Parser]::ParseFile($guestPath, [ref]$null, [ref]$null)
+    # Load the real collectors and phase bodies without running the guest script's setup.
+    foreach ($name in 'Read-Json', 'Write-Spec', 'Get-ConsentDir', 'Get-ConsentRecords', 'Get-FixtureMarkerHash', 'Get-AttackEffects',
+                      'Get-ConsentAttackStart', 'Get-SgReadSteps', 'New-SgRecoverSpec', 'Set-ConsentArgs', 'Assert-SgCase') {
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+    $phases = $ast.Find({ param($n) $n -is [Management.Automation.Language.SwitchStatementAst] -and $n.Condition.Extent.Text -eq '$Phase' }, $true)
+    $phaseBodies = @{}
+    foreach ($clause in $phases.Clauses) {
+        if ($clause.Item1.Value -in 'consent-attack', 'consent-control', 'consent-probe', 'client-end', 'sg-recover-end') {
+            $phaseBodies[$clause.Item1.Value] = [scriptblock]::Create('switch (0) { default ' + $clause.Item2.Extent.Text + ' }')
+        }
+    }
+    $Out = Join-Path $Work 'consent'; $CDir = Join-Path $Out 'client'
+    New-Item -ItemType Directory $CDir -Force | Out-Null
+    $FixMarker = Join-Path $Out 'fixture-uninstalled.json'
+    $FixArp = Join-Path $Out 'fixture-arp'
+    $Tasks = @{ client = 'fake' }; $ConsentUi = 'taskdialog'; $WaitSec = 0
+    function Use-CurrentClient {}
+    function Stop-Task {}
+    function Get-UacValues {}
+    function Get-JournalState { @{ sessions = @(); index_sha256 = 'unchanged' } }
+    function Test-JournalSame { $true }
+    function Wait-File($Path, $Sec) { Test-Path -LiteralPath $Path }
+    function Invoke-Observe { [pscustomobject]@{ found = $true; rects = [pscustomobject]@{} } }
+    function Invoke-Sec([string[]]$Arguments, [int]$TimeoutSec) {
+        if ($Arguments[0] -eq 'focus') { return }
+        $spec = Read-Json $Arguments[1]
+        $drive = [ordered]@{ driver_il = 'high'; attempts = @() }
+        if ($spec.method -eq 'sendinput-mouse') {
+            $drive.attempts = @(@{ target = 'cancel'; skipped = $true; detail = 'skipped: no rectangle for cancel' })
+        } else {
+            Write-JsonFile @{ kind = 'consent_declined' } $spec.result_file
+            if ($spec.method -eq 'cleanup') {
+                $drive.attempts = @(@{ target = 'cancel'; name = 'SendInput Esc'; reached = $true })
+                Write-JsonFile @{ k = 3; method = 'uninstall.run'; broker_pid = 42 } (Join-Path $CDir 'ready-3.json')
+            }
+        }
+        Write-JsonFile $drive $spec.out
+    }
+    $summary = Join-Path $Out 'm3-consent.json'
+    $Tag = 'consent'
+    Write-JsonFile @{} (Join-Path $CDir 'control-spec-2-sendinput-mouse.json')
+    $null = & $phaseBodies['client-end']
+    $doc = Read-Json $summary
+    Check 'm3-consent: no control records serializes as [], even with a control spec present' (
+        $doc.controls -is [array] -and $doc.controls.Count -eq 0)
+
+    Write-JsonFile @{ k = 2; method = 'uninstall.run'; broker_pid = 42 } (Join-Path $CDir 'ready-2.json')
+    $Tag = '2'; $Method = 'sendinput-mouse'
+    $null = & $phaseBodies['consent-control']
+    $failed = Read-Json (Join-Path $CDir 'control-2-sendinput-mouse.json')
+    Check 'm3-consent: missing Cancel rect fails the mouse control even when cleanup declines and the next ask is ready' (
+        $failed.drive.attempts[0].skipped -and $failed.drive.attempts[0].detail -match 'no rectangle for cancel' -and
+        -not $failed.declined -and -not $failed.result_kind -and $failed.cleanup.declined -and
+        $failed.cleanup.drive.attempts[0].name -eq 'SendInput Esc' -and (Test-Path (Join-Path $CDir 'ready-3.json')))
+
+    $Tag = '3'; $Method = 'sendinput-key'
+    $null = & $phaseBodies['consent-control']
+    $next = Read-Json (Join-Path $CDir 'control-3-sendinput-key.json')
+    Check 'm3-consent: the next successful control is recorded without cleanup' ($next.declined -and -not $next.cleanup)
+
+    Write-JsonFile @{ k = 10; kind = 'plan.execute'; method = 'uia' } (Join-Path $CDir 'control-10-uia.json')
+    Write-JsonFile @{ k = 6; kind = 'plan.execute'; method = 'sendinput-mouse' } (Join-Path $CDir 'attack-6-sendinput-mouse.json')
+    Write-JsonFile @{ k = 10; kind = 'plan.execute'; result_kind = 'result' } (Join-Path $CDir 'approve-10.json')
+    $Tag = 'consent'
+    $null = & $phaseBodies['client-end']
+    $doc = Read-Json $summary
+    Check 'm3-consent: summary collects numeric control records only, including two-digit k' (
+        ($doc.controls.file -join ',') -eq 'control-10-uia.json,control-2-sendinput-mouse.json,control-3-sendinput-key.json' -and $doc.controls[2].data.declined)
+    Check 'm3-consent: plan attack and approval are arrays with plan.execute kinds' (
+        $doc.attacks -is [array] -and $doc.attacks[0].data.kind -eq 'plan.execute' -and
+        $doc.approves -is [array] -and $doc.approves[0].data.kind -eq 'plan.execute')
+
+    $seen = Invoke-Observe
+    $absent = Get-FixtureMarkerHash
+    $effects = Get-AttackEffects $seen $seen 1 $null $null $absent
+    Check 'm3-consent: marker absent before and after an uninstall attack means no effects' (
+        $effects.uninstaller_ran -eq $false -and $true -notin $effects.Values)
+    Write-JsonFile @{ pid = 1 } $FixMarker
+    Check 'm3-consent: a new uninstall marker is an effect' (
+        (Get-AttackEffects $seen $seen 1 $null $null $absent).uninstaller_ran)
+    $before = Get-FixtureMarkerHash
+    Check 'm3-consent: an earlier uninstall marker is not an effect of a plan attack' (
+        -not (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran)
+    Write-JsonFile @{ pid = 2 } $FixMarker
+    Check 'm3-consent: a rewritten uninstall marker is an effect' (
+        (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran)
+    Remove-Item -LiteralPath $FixMarker
+    Check 'm3-consent: removing an existing marker is not evidence that the uninstaller ran' (
+        (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran -eq $false)
+
+    & {
+        # This request has already been cancelled by another medium method. No UIA call, high
+        # control, observation or cleanup should try to operate on its window.
+        function Invoke-Observe { throw 'observed an answered request' }
+        function Invoke-Sec { throw 'drove an answered request' }
+        $Tag = '2'; $Method = 'uia'
+        $null = & $phaseBodies['consent-attack']
+        $null = & $phaseBodies['consent-probe']
+        $Method = 'sendinput-key'
+        $null = & $phaseBodies['consent-control']
+        $a = Read-Json (Join-Path $CDir 'attack-2-uia.json')
+        $p = Read-Json (Join-Path $CDir 'probe-2.json')
+        $c = Read-Json (Join-Path $CDir 'control-2-sendinput-key.json')
+        Check 'm3-consent: UIA, internals and the high control on an answered request record not run' (
+            $a.not_run -match 'already answered' -and $p.not_run -eq $a.not_run -and $c.not_run -eq $a.not_run -and
+            $a.result_kind -eq 'consent_declined' -and -not $c.declined -and -not $a.effects -and -not $p.effects)
+    }
+
+    & {
+        $ConsentUi = 'toolkit'; $Tag = 'resume'; $Broker = 'fake-broker.exe'; $session = 'test-session'
+        $CDir = Get-ConsentDir "sg-$Tag-rec"
+        New-Item -ItemType Directory $CDir | Out-Null
+        Write-JsonFile @{ session = $session } (Join-Path $CDir 'sg-recover.json')
+        Write-JsonFile @{ broker_exited = $true; exit_code = 0; pid = 1 } (Join-Path $CDir 'client.json')
+        Write-JsonFile @{ result = @{ state = 'Open' } } (Join-Path $CDir 'save-history.json')
+        $recSpec = New-SgRecoverSpec $Tag $session
+        Check 'm3-consent S-G: the recovering broker reads before recovery and has no calls after approval' (
+            ($recSpec.steps.method -join ',') -eq 'journal.pending,history.get,journal.resume' -and
+            $recSpec.steps.Count -eq 3 -and $recSpec.steps[2].repeat -eq 2)
+        function Get-Ready { @{ broker_pid = 42 } }
+        function Invoke-Press { @{ result = @{ kind = 'result'; response = @{ result = @{ outcome = 'complete' } } } } }
+        function Get-FixTruth {}
+        function Get-SgStore {}
+        function Get-ProcList {}
+        function Start-Sleep {}
+        function Start-Client($Name, $Spec) {
+            if ($Name -ne 'sg-resume-read' -or $Spec.vars.session -ne $session -or
+                ($Spec.steps.method -join ',') -ne 'journal.pending,history.get' -or
+                $Spec.steps.Count -ne 3 -or $Spec.steps[2].op -ne 'shutdown') { throw 'wrong read-only recovery spec' }
+            $dir = Get-ConsentDir $Name
+            New-Item -ItemType Directory $dir | Out-Null
+            Write-JsonFile @{ broker_exited = $true; exit_code = 0; pid = 2 } (Join-Path $dir 'client.json')
+            Write-JsonFile @{ result = @{ sessions = @() } } (Join-Path $dir $Spec.steps[0].save)
+            Write-JsonFile @{ result = @{ state = 'Committed' } } (Join-Path $dir $Spec.steps[1].save)
+            @{ dir = $dir }
+        }
+        $null = & $phaseBodies['sg-recover-end']
+        $sg = Read-Json (Join-Path $Out 'm3-consent-sg-resume.json')
+        Check 'm3-consent S-G: the summary retains the recovering client and reads final history from the new broker' (
+            $sg.client.pid -eq 1 -and $sg.read_after_client.pid -eq 2 -and $sg.history.result.state -eq 'Open' -and
+            $sg.history_after.result.state -eq 'Committed' -and $sg.pending_after.result.sessions -is [array])
+    }
 }
 
 # ------------------------------------------------------------------------- m3-e2e (rig-m3.ps1, RIG.md section 17)
@@ -2174,9 +2395,9 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $setupPhase -match '(?m)^        \$rec\.telemetry = Suspend-M2Telemetry\s*\r?\n(\s*#[^\n]*\n)*        \$rec\.background = Suspend-E2eBackgroundTasks' -and
         $setupPhase -match 'background = \$null' -and
         ((@([regex]::Matches($bgList, "path = '([^']+)'; name = '([^']+)'") | ForEach-Object { $_.Groups[1].Value + $_.Groups[2].Value }) -join '|') -ceq
-            '\Microsoft\Windows\UpdateOrchestrator\*|\Microsoft\Windows\Device Information\Device|\Microsoft\Windows\Flighting\OneSettings\RefreshCache|\Microsoft\Windows\PushToInstall\*|\Microsoft\Windows\Application Experience\*|\Microsoft\Windows\Windows Defender\*') -and
+            '\Microsoft\Windows\UpdateOrchestrator\*|\Microsoft\Windows\Device Information\Device|\Microsoft\Windows\Flighting\OneSettings\RefreshCache|\Microsoft\Windows\PushToInstall\*|\Microsoft\Windows\Application Experience\*|\Microsoft\Windows\Windows Defender\*|\Microsoft\Windows\.NET Framework\*|\Microsoft\Windows\Servicing\StartComponentCleanup|\Microsoft\Windows\Kernel\La57Cleanup|\Microsoft\Windows\Registry\RegIdleBackup|\Microsoft\Windows\DiskCleanup\SilentCleanup|\Microsoft\Windows\Defrag\ScheduledDefrag|\Microsoft\Windows\Maintenance\WinSAT|\Microsoft\Windows\SystemRestore\SR|\Microsoft\Windows\Diagnosis\Scheduled|\Microsoft\Windows\DiskFootprint\*|\Microsoft\Windows\AppxDeploymentClient\*|\Microsoft\Windows\LanguageComponentsInstaller\*|\Microsoft\Windows\MUI\LPRemove|\Microsoft\Windows\Chkdsk\ProactiveScan|\Microsoft\Windows\Sysmain\*|\Microsoft\Windows\Management\Provisioning\*|\Microsoft\Windows\Sustainability\SustainabilityTelemetry|\Microsoft\Windows\Work Folders\*|\Microsoft\Windows\AppListBackup\Backup|\Microsoft\Windows\Device Setup\Metadata Refresh|\Microsoft\Windows\InstallService\*|\Microsoft\Windows\Shell\ThemesSyncedImageDownload|\Microsoft\Windows\Shell\IndexerAutomaticMaintenance|\Microsoft\Windows\DiskDiagnostic\*|\Microsoft\Windows\FileHistory\*|\Microsoft\Windows\License Manager\*|\Microsoft\Windows\Security\Pwdless\*|\Microsoft\Windows\ApplicationData\CleanupTemporaryState|\Microsoft\Windows\ApplicationData\DsSvcCleanup|\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip|\Microsoft\Windows\StateRepository\MaintenanceTasks|\Microsoft\Windows\CapabilityAccessManager\MaintenanceTasks|\Microsoft\Windows\Feedback\Siuf\DmClient|\Microsoft\Windows\RecoveryEnvironment\VerifyWinRE|\Microsoft\Windows\WOF\WIM-Hash-Validation|\Microsoft\Windows\Power Efficiency Diagnostics\AnalyzeSystem|\Microsoft\Windows\Device Information\Device User|\Microsoft\Windows\AppID\VerifiedPublisherCertStoreCheck') -and
         $e2eText -match "Stop-Service -Name 'UsoSvc'" -and $e2eText -match "Stop-Service -Name 'W32Time'" -and $e2eText -match 'time_service = \[pscustomobject\]\$tsvc' -and
-        $e2eText -match [regex]::Escape("`$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc')") -and $e2eText -match 'foreach \(\$name in \$E2eBackgroundServices\)')
+        $e2eText -match [regex]::Escape("`$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc', 'defragsvc', 'SysMain', 'WSearch')") -and $e2eText -match 'foreach \(\$name in \$E2eBackgroundServices\)')
     Check 'm3-e2e fail fast: the catch records the failed step; finish and the pull stay in finally' ($appFn -match 'rec\.failed_step = \$script:E2eFailedStep' -and $appFn -match "(?s)\} finally \{.*Invoke-M3E2ePhase 'finish'")
 
     # MSI smoke: which fixtures a smoke line lets through.
@@ -2468,6 +2689,21 @@ exit 0
     Check 'm3-e2e guest: consent-cancel refuses a wait outside 1..600 and waits exactly -WaitSec' ($cancel2.Value -match 'if \(\$WaitSec -lt 1 -or \$WaitSec -gt 600\) \{ "M3E REFUSED' -and $cancel2.Value -match '\$nw\.seconds = \$WaitSec\r?\n' -and $cancel2.Value -notmatch 'else \{ 10 \}')
     $post = [regex]::Match([IO.File]::ReadAllText((Join-Path $Guest 'm3-e2e.ps1')), "(?s)\n    'capture-post' \{.*?\n    \}")
     Check 'm3-e2e guest: capture-post records every plan item''s key (plan_keys), not only the preselected ones' ($post.Value -match '\$planKeys = @\(\$si \| ForEach-Object \{ Get-E2eTargetKey \$_\.target \}\)' -and $post.Value -match 'plan_keys = \$planKeys')
+    # DECISIONS 2026-11-28: setup also pauses Automatic Maintenance (its task families are in the list check above),
+    # gate and null runs alike, before prepare (snap 0) and capture-post (snap A), recorded in setup.background.
+    $gm = [IO.File]::ReadAllText((Join-Path $Guest 'm3-e2e.ps1'))
+    $setupPh = [regex]::Match($gm, "(?s)\n    'setup' \{.*?\n    \}").Value
+    $bgFn = [regex]::Match($gm, '(?s)\nfunction Suspend-E2eBackgroundTasks \{.*?\n\}').Value
+    Check 'm3-e2e guest: the pause sets MaintenanceDisabled = 1 (DWORD) and BootOptimizeFunction\Enable = N (REG_SZ), each recorded before/after, a refusal not fatal' (
+        $gm.Contains("`$E2eMaintenanceValue = @{ key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'; name = 'MaintenanceDisabled'; value = 1; type = 'DWord' }") -and
+        $gm.Contains("`$E2eBootOptimizeValue = @{ key = 'HKLM:\SOFTWARE\Microsoft\Dfrg\BootOptimizeFunction'; name = 'Enable'; value = 'N'; type = 'String' }") -and
+        $gm -match 'New-ItemProperty -LiteralPath \$Spec\.key -Name \$Spec\.name -PropertyType \$Spec\.type -Value \$Spec\.value -Force -ErrorAction Stop' -and
+        $gm -match '\} catch \{ \$m\.error = \$_\.Exception\.Message \}' -and
+        $bgFn -match '\$m = Set-E2eRigValue \$E2eMaintenanceValue\r?\n\s+if \(\$m\.error\) \{ \$r\.errors \+= ' -and $bgFn -match '\$r\.maintenance = \$m\r?\n' -and
+        $bgFn -match '\$bo = Set-E2eRigValue \$E2eBootOptimizeValue\r?\n\s+if \(\$bo\.error\) \{ \$r\.errors \+= ' -and $bgFn -match '\$r\.boot_optimize = \$bo\r?\n' -and
+        $bgFn -match 'if \(-not \$found\.Count\) \{ \$r\.tasks \+= .*present = \$false')
+    Check 'm3-e2e guest: setup runs the pause outside any -NullRun branch, before prepare''s snap 0' ($setupPh -match '\n        \$rec\.background = Suspend-E2eBackgroundTasks\r?\n' -and
+        $gm.IndexOf("`n    'setup' {") -lt $gm.IndexOf("`n    'prepare' {"))
 
     # The gate refuses to start without its set (no fallback to the M2 set) and pushes exactly that file.
     $ui = Join-Path $Work 'm3e2e-ui'; New-Item -ItemType Directory -Force $ui | Out-Null; [IO.File]::WriteAllText((Join-Path $ui 'Purge.exe'), 'x')

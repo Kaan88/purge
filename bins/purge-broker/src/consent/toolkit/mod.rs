@@ -14,12 +14,15 @@
 //! | [`access`] | what UI Automation sees: ids, names, roles |
 //! | [`app`] | the window: the toolkit's host loop around one dialog at a time |
 //! | [`service`] | [`ToolkitConsent`], the broker's `Consent`; the threads; the fall back to the TaskDialog |
+//! | `rig` | the rig's panic on the window's thread (S-F), from an admin-only file beside the broker; feature `rig-panic` only |
 
 pub mod access;
 pub mod app;
 pub mod draw;
 pub mod fonts;
 pub mod look;
+#[cfg(feature = "rig-panic")]
+pub mod rig;
 pub mod service;
 pub mod state;
 

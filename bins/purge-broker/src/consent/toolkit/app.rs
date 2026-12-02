@@ -31,6 +31,8 @@ use super::super::sheet::Sheet;
 use super::access;
 use super::draw::{Frame, Hit, Layout, MAX_HEIGHT, MIN_HEIGHT, Metrics, WIDTH, draw, measure, saw};
 use super::look::Look;
+#[cfg(feature = "rig-panic")]
+use super::rig::{self, RigPanic};
 use super::state::{Did, Prompt, Scroll};
 
 /// What reaches the window from other threads.
@@ -80,6 +82,10 @@ struct Open {
     drawn: bool,
     /// The desk was told it is up.
     told: bool,
+    /// Which dialog of the window's it is, counted from 1 when the desk is told it is up; 0
+    /// before.
+    #[cfg(feature = "rig-panic")]
+    nth: u32,
 }
 
 impl Open {
@@ -109,6 +115,14 @@ pub struct ConsentApp<D: Desk> {
     grip: Option<f32>,
     /// The blank frame is drawn; the window is hidden at the next wake.
     hide: bool,
+    /// Held for this window's lifetime, on its owning thread.
+    close_guard: Option<topwindow::ConsentCloseGuard>,
+    /// Dialogs the desk was told are up.
+    #[cfg(feature = "rig-panic")]
+    shown: u32,
+    /// The rig's panic (S-F, [`rig`]); `None` but in a rig run.
+    #[cfg(feature = "rig-panic")]
+    rig: Option<RigPanic>,
 }
 
 /// The host's configuration for the consent window, opening at `size` (logical px), dark or not,
@@ -164,7 +178,27 @@ impl<D: Desk> ConsentApp<D> {
             pressed: None,
             grip: None,
             hide: false,
+            close_guard: None,
+            #[cfg(feature = "rig-panic")]
+            shown: 0,
+            #[cfg(feature = "rig-panic")]
+            rig: None,
         }
+    }
+
+    /// The rig's panic (S-F): this window's thread panics in the first frame of the dialog
+    /// [`RigPanic`] names that is drawn its time after that dialog was on screen. `None` changes
+    /// nothing.
+    #[cfg(feature = "rig-panic")]
+    pub fn with_rig_panic(mut self, rig: Option<RigPanic>) -> ConsentApp<D> {
+        self.rig = rig;
+        self
+    }
+
+    /// When the dialog up must panic for the rig, if it must.
+    #[cfg(feature = "rig-panic")]
+    fn rig_due(&self, open: &Open) -> Option<std::time::Instant> {
+        self.rig?.due(open.nth, open.prompt.opened_at()?)
     }
 
     fn hwnd(cx: &Cx<'_, Msg>) -> Option<isize> {
@@ -207,6 +241,8 @@ impl<D: Desk> ConsentApp<D> {
             scroll: 0.0,
             drawn: false,
             told: false,
+            #[cfg(feature = "rig-panic")]
+            nth: 0,
         });
         self.hover = None;
         self.pressed = None;
@@ -399,10 +435,24 @@ impl<D: Desk> App for ConsentApp<D> {
     type Message = Msg;
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        // The pinned toolkit's host owns the EventLoopBuilder and does not expose with_msg_hook.
+        // Guard the consent thread before showing a prompt. Start the contrast watcher here
+        // so its separate thread is guarded too; the host supplies its actual wake after start.
+        // Keep the host's AccessKit adapter alive for the guarded window's lifetime: its
+        // window-procedure swap at teardown would evict our subclass while the window is live.
+        let Some((hwnd, filter)) = Self::hwnd(cx).and_then(|hwnd| {
+            let mut guard = topwindow::ConsentCloseGuard::install(hwnd).ok()?;
+            mdshared_ui::platform::watch_contrast(|| {});
+            guard.protect_companion("mdshared-contrast").ok()?;
+            Some((hwnd, guard))
+        }) else {
+            // Treat a missing filter like any other failure to create the toolkit window.
+            cx.exit();
+            return;
+        };
+        self.close_guard = Some(filter);
         self.desk.started(cx.proxy());
-        if let Some(hwnd) = Self::hwnd(cx) {
-            self.desk.window(hwnd);
-        }
+        self.desk.window(hwnd);
         cx.window().set_resizable(false);
         // The close box only: a dialog is not put away on the taskbar, where it could not be
         // drawn (review S8), and it has one size.
@@ -474,7 +524,8 @@ impl<D: Desk> App for ConsentApp<D> {
                 // shown is drawn again now that it is.
                 cx.request_redraw_all();
             }
-            // The close box of the system, Alt+F4, the taskbar: Cancel.
+            // Direct close (including Alt+F4 via the keyboard hook): Cancel. The custom close box
+            // cancels through the pointer path; the taskbar's queued close is filtered.
             Event::CloseRequested => {
                 let did = self.open.as_mut().map(|o| o.prompt.cancel());
                 match did {
@@ -491,6 +542,15 @@ impl<D: Desk> App for ConsentApp<D> {
         let now = cx.now();
         let size = cx.size();
         let scale = cx.scale();
+        // The rig's panic (S-F): in a frame of the dialog it names, once its time has come. The
+        // window's panic hook takes it from here (`service::stop_on_panic`).
+        #[cfg(feature = "rig-panic")]
+        if let Some(open) = self.open.as_ref()
+            && let Some(due) = self.rig_due(open)
+            && now >= due
+        {
+            rig::panic_now(open.nth);
+        }
         let Some(open) = self.open.as_mut() else {
             // Blank, so that nothing of the last dialog is in the window when it is hidden, nor
             // when it is next shown.
@@ -563,7 +623,19 @@ impl<D: Desk> App for ConsentApp<D> {
         // Up, and answerable, once it is on screen by the same measure as the delay.
         if open.prompt.opened_at().is_some() && !open.told {
             open.told = true;
+            #[cfg(feature = "rig-panic")]
+            {
+                self.shown += 1;
+                open.nth = self.shown;
+            }
             self.desk.shown(open.id);
+        }
+        // The rig's panic comes in a frame: ask for one then.
+        #[cfg(feature = "rig-panic")]
+        if let Some(open) = self.open.as_ref()
+            && let Some(due) = self.rig_due(open)
+        {
+            cx.wake_at(due);
         }
         cx.accessibility_changed();
     }
@@ -649,6 +721,8 @@ mod tests {
             scroll: 0.0,
             drawn: true,
             told: false,
+            #[cfg(feature = "rig-panic")]
+            nth: 0,
         };
         let t0 = Instant::now();
         open.prompt.opened(t0);

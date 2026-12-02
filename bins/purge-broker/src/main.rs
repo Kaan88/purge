@@ -6,7 +6,9 @@
 
 //! `purge-broker` entry point (M3 design 3.3, 3.4, package M3-BROKER-CORE).
 //!
-//! Order: the DLL search is restricted to System32; the start checks run (elevation first, then the
+//! Order: the DLL search is restricted to System32; the working directory is set to the own
+//! directory; the environment is replaced by the machine block (`start::pin_machine_environment`, T7);
+//! the start checks run (elevation first, then the
 //! directories); the command line is read; the parent process is opened and its creation time
 //! compared; the pipe is created (first instance only: a name that exists ends the broker); the
 //! standard handles are closed; the timing lines start going to the event log (`purge_broker::timing`,
@@ -27,6 +29,8 @@ use purge_broker::baseline::{BuildHandle, LiveHost};
 use purge_broker::broker::BrokerHandler;
 #[cfg(feature = "toolkit-consent")]
 use purge_broker::consent::toolkit::ToolkitConsent;
+#[cfg(feature = "rig-panic")]
+use purge_broker::consent::toolkit::rig::{self, RigPanic};
 use purge_broker::exec_live::LiveExec;
 use purge_broker::lifetime::{SystemClock, codes};
 use purge_broker::live::LiveBackend;
@@ -56,6 +60,10 @@ fn main() -> ExitCode {
         return ExitCode::from(failure.exit_code());
     }
     if let Err(failure) = start::restrict_working_directory() {
+        failure.report();
+        return ExitCode::from(failure.exit_code());
+    }
+    if let Err(failure) = start::pin_machine_environment() {
         failure.report();
         return ExitCode::from(failure.exit_code());
     }
@@ -168,8 +176,21 @@ impl Drop for EndsTheProcess {
 /// (`consent::toolkit::service`), so the pipe is served from a second thread and this one becomes the
 /// window's. It makes no window until a dialog is asked for. If the second thread cannot be started,
 /// the pipe is served here with the TaskDialog, as without the argument.
+///
+/// The rig's panic (S-F, `consent::toolkit::rig`) is read here, once: an admin-only file beside the
+/// broker, in a build with `rig-panic` only. When it is found, one line in the event log says so.
 #[cfg(feature = "toolkit-consent")]
 fn serve_beside_the_window(parts: Parts) -> ! {
+    #[cfg(feature = "rig-panic")]
+    let rig = RigPanic::read(&parts.started.install_dir);
+    #[cfg(feature = "rig-panic")]
+    if let Some(armed) = &rig {
+        let _ = purge_win::eventlog::report_info(
+            start::EVENT_SOURCE,
+            rig::EVENT_ID,
+            &armed.armed_line(),
+        );
+    }
     type Job = Box<dyn FnOnce() + Send>;
     let (hand, taken) = std::sync::mpsc::channel::<Job>();
     let spawned = std::thread::Builder::new()
@@ -190,6 +211,8 @@ fn serve_beside_the_window(parts: Parts) -> ! {
     let (consent, window) = ToolkitConsent::new();
     let job: Job = Box::new(move || serve(parts, Arc::new(consent)));
     if hand.send(job).is_ok() {
+        #[cfg(feature = "rig-panic")]
+        let window = window.with_rig_panic(rig);
         window.run();
     }
     // The window's loop ended or never began (the dialogs are TaskDialogs from here on), or the

@@ -1,20 +1,35 @@
-//! Placing and raising a top-level window of this process: what the consent dialogs share. The
-//! TaskDialog ([`crate::taskdialog`]) centres itself on the work area of the monitor the cursor is on
-//! and asks for the foreground when it is created; the broker's toolkit dialog does the same for its
-//! own window through these functions.
+//! Operations on top-level windows of this process. Both consent renderers centre themselves on the
+//! cursor's monitor, ask for the foreground and filter queued close commands.
 //!
 //! Nothing here takes the foreground by a trick: [`raise`] is a plain `SetForegroundWindow`, which
 //! works when the UI called `AllowSetForegroundWindow` for this process, and flashes the taskbar
 //! button when it does not.
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use std::{
+    cell::Cell,
+    io,
+    ptr::{null, null_mut},
+    sync::Mutex,
+};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_F4};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetCursorPos, GetWindowRect, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+    CWPSTRUCT, CallNextHookEx, CreateWindowExW, DestroyWindow, EnumChildWindows, EnumWindows,
+    FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FindWindowExW, FlashWindowEx, GA_PARENT, GA_ROOT,
+    GetAncestor, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HCBT_CREATEWND,
+    HHOOK, HOOKPROC, HWND_MESSAGE, ISMEX_NOSEND, InSendMessageEx, MSG, SC_CLOSE, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WH_GETMESSAGE, WH_KEYBOARD, WINDOWS_HOOK_ID,
+    WM_CLOSE, WM_NCDESTROY, WM_NULL, WM_SYSCOMMAND,
 };
+use windows_sys::core::BOOL;
 
 /// A work area or a window, device px: `(left, top, right, bottom)`.
 pub type Area = (i32, i32, i32, i32);
@@ -110,9 +125,434 @@ pub fn hide(hwnd: isize) {
     }
 }
 
+thread_local! {
+    static FILTERED_WINDOW: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Guards the consent window's dedicated thread against queued and cross-thread close commands.
+/// An actual Alt+F4 keystroke sends a close on the owning thread. Drop the guard on that thread.
+pub struct ConsentCloseGuard {
+    _keyboard: ThreadHook,
+    thread: WindowThreadGuard,
+    companion: Option<WindowThreadGuard>,
+}
+
+impl ConsentCloseGuard {
+    /// Installs for every window on the calling thread, with Alt+F4 routed to `hwnd`.
+    pub fn install(hwnd: isize) -> io::Result<Self> {
+        // SAFETY: no out pointer; a stale handle has no owner thread.
+        if unsafe { GetWindowThreadProcessId(hwnd as HWND, null_mut()) != GetCurrentThreadId() } {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "consent close guard needs a window on this thread",
+            ));
+        }
+        FILTERED_WINDOW.with(|window| {
+            if window.get() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "a consent close guard is already installed on this thread",
+                ));
+            }
+            let thread = WindowThreadGuard::install(hwnd as HWND)?;
+            let keyboard = ThreadHook::install(thread.owner, WH_KEYBOARD, Some(close_on_alt_f4))?;
+            window.set(hwnd);
+            Ok(Self {
+                _keyboard: keyboard,
+                thread,
+                companion: None,
+            })
+        })
+    }
+
+    /// Also protects the toolkit's dedicated contrast watcher, which has a separate message loop.
+    pub fn protect_companion(&mut self, class: &str) -> io::Result<()> {
+        if self.companion.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let class: Vec<u16> = class.encode_utf16().chain(Some(0)).collect();
+        let mut hwnd = null_mut();
+        loop {
+            // SAFETY: the class is NUL terminated; only the class and our PID are considered.
+            hwnd = unsafe { FindWindowExW(null_mut(), hwnd, class.as_ptr(), null()) };
+            if hwnd.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "consent companion window",
+                ));
+            }
+            let mut pid = 0;
+            // SAFETY: `pid` is writable. A vanished window leaves it unequal to our PID.
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == unsafe { GetCurrentProcessId() } {
+                if thread != self.thread.owner {
+                    self.companion = Some(WindowThreadGuard::install(hwnd)?);
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Drop for ConsentCloseGuard {
+    fn drop(&mut self) {
+        let _ = FILTERED_WINDOW.try_with(|window| window.set(0));
+    }
+}
+
+struct ThreadHook(HHOOK);
+
+impl ThreadHook {
+    fn install(thread: u32, kind: WINDOWS_HOOK_ID, proc: HOOKPROC) -> io::Result<Self> {
+        // SAFETY: our static callback and the target thread are both in this process.
+        let hook = unsafe { SetWindowsHookExW(kind, proc, null_mut(), thread) };
+        if hook.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(hook))
+        }
+    }
+}
+
+impl Drop for ThreadHook {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns the hook. HHOOK is a raw pointer, making the guard !Send and
+        // !Sync; its installer also owns the decision to tear it down.
+        unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+struct WindowThreadGuard {
+    anchor: HWND,
+    owner: u32,
+    creation: Option<ThreadHook>,
+    _queue: ThreadHook,
+}
+
+impl WindowThreadGuard {
+    fn install(anchor: HWND) -> io::Result<Self> {
+        let mut pid = 0;
+        // SAFETY: the output is writable and a stale anchor has no owner.
+        let owner = unsafe { GetWindowThreadProcessId(anchor, &mut pid) };
+        if owner == 0 || pid != unsafe { GetCurrentProcessId() } {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let guard = Self {
+            anchor,
+            owner,
+            _queue: ThreadHook::install(owner, WH_GETMESSAGE, Some(filter_queued_close))?,
+            creation: Some(ThreadHook::install(owner, WH_CBT, Some(guard_new_window))?),
+        };
+        guard.sweep(true)?;
+        Ok(guard)
+    }
+
+    fn sweep(&self, install: bool) -> io::Result<()> {
+        // SAFETY: no arguments.
+        let ok = if self.owner == unsafe { GetCurrentThreadId() } {
+            subclass_thread_windows(install)
+        } else {
+            sweep_companion(self.anchor, self.owner, install)?
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "could not subclass consent thread windows",
+            ))
+        }
+    }
+}
+
+impl Drop for WindowThreadGuard {
+    fn drop(&mut self) {
+        // Unhook creation first so detaching can't be followed by a new subclass on this thread.
+        drop(self.creation.take());
+        let _ = self.sweep(false);
+    }
+}
+
+// SetWindowSubclass is thread-affine. Ask the already-running companion's own thread to do
+// the same sweep, using a temporary hook and a no-op message. No pointer is passed in the message.
+struct CompanionSweep {
+    anchor: isize,
+    install: bool,
+    result: Option<bool>,
+}
+static COMPANION_SWEEP: Mutex<Option<CompanionSweep>> = Mutex::new(None);
+
+fn sweep_companion(anchor: HWND, owner: u32, install: bool) -> io::Result<bool> {
+    {
+        let mut pending = COMPANION_SWEEP
+            .lock()
+            .map_err(|_| io::Error::other("companion sweep lock"))?;
+        if pending.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        *pending = Some(CompanionSweep {
+            anchor: anchor as isize,
+            install,
+            result: None,
+        });
+    }
+    let hook = ThreadHook::install(owner, WH_CALLWNDPROC, Some(companion_sweep_proc));
+    if hook.is_ok() {
+        // SAFETY: scalar WM_NULL to the in-process companion. The caller does not hold the lock.
+        unsafe {
+            SendMessageTimeoutW(
+                anchor,
+                WM_NULL,
+                0,
+                0,
+                SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                2_000,
+                null_mut(),
+            )
+        };
+    }
+    let sweep = COMPANION_SWEEP
+        .lock()
+        .map_err(|_| io::Error::other("companion sweep lock"))?
+        .take();
+    let _hook = hook?;
+    sweep
+        .and_then(|s| s.result)
+        .ok_or_else(|| io::Error::other("consent companion did not answer"))
+}
+
+unsafe extern "system" fn companion_sweep_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION Windows passes a CWPSTRUCT valid for this call.
+        let msg = unsafe { &*(lparam as *const CWPSTRUCT) };
+        if msg.message == WM_NULL
+            && let Ok(mut pending) = COMPANION_SWEEP.try_lock()
+            && let Some(sweep) = pending.as_mut()
+            && sweep.anchor == msg.hwnd as isize
+            && sweep.result.is_none()
+        {
+            sweep.result = Some(subclass_thread_windows(sweep.install));
+        }
+    }
+    // SAFETY: pass through to the next hook.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+struct SubclassSweep {
+    thread: u32,
+    install: bool,
+    ok: bool,
+}
+
+fn subclass_thread_windows(install: bool) -> bool {
+    let mut sweep = SubclassSweep {
+        // SAFETY: no arguments.
+        thread: unsafe { GetCurrentThreadId() },
+        install,
+        ok: true,
+    };
+    let context = (&mut sweep as *mut SubclassSweep) as LPARAM;
+    // Visit all desktop roots, including children parented to a window on a different thread.
+    // SAFETY: enumeration is synchronous and `context` lives for both callbacks.
+    if unsafe { EnumWindows(Some(visit_root), context) } == 0 {
+        sweep.ok = false;
+    }
+    let complete = enum_message_windows(|hwnd| {
+        // SAFETY: the enumeration is synchronous and `context` belongs to this sweep.
+        unsafe { visit_window(hwnd, context) };
+    });
+    complete && sweep.ok
+}
+
+/// `HWND_MESSAGE` is a pseudo-handle; neither it nor `EnumThreadWindows` enumerates
+/// message-only windows. Keep a window of our own alive to get the real parent HWND. Win32's
+/// `EnumChildWindows` walk skips destroyed entries without relying on a surviving cursor;
+/// the creation hook already covers windows made after the walk starts.
+fn enum_message_windows<F: FnMut(HWND)>(visit: F) -> bool {
+    struct Walk<F> {
+        anchor: HWND,
+        saw_anchor: bool,
+        visit: F,
+    }
+
+    unsafe extern "system" fn next<F: FnMut(HWND)>(hwnd: HWND, context: LPARAM) -> BOOL {
+        // SAFETY: EnumChildWindows calls back synchronously with the live Walk.
+        let walk = unsafe { &mut *(context as *mut Walk<F>) };
+        if hwnd == walk.anchor {
+            walk.saw_anchor = true;
+        } else {
+            (walk.visit)(hwnd);
+        }
+        1
+    }
+
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    // SAFETY: STATIC is a predefined class; this window belongs to the calling thread.
+    let anchor = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    if anchor.is_null() {
+        return false;
+    }
+    let mut walk = Walk {
+        anchor,
+        saw_anchor: false,
+        visit,
+    };
+    // SAFETY: the anchor stays live until enumeration returns; Walk is borrowed only by the
+    // synchronous callback. Require it to see the anchor since EnumChildWindows has no useful
+    // success return. A missing parent or incomplete setup must fail closed.
+    unsafe {
+        let parent = GetAncestor(anchor, GA_PARENT);
+        if !parent.is_null() {
+            EnumChildWindows(
+                parent,
+                Some(next::<F>),
+                (&mut walk as *mut Walk<F>) as LPARAM,
+            );
+        }
+        DestroyWindow(anchor);
+    }
+    walk.saw_anchor
+}
+
+unsafe extern "system" fn visit_root(hwnd: HWND, context: LPARAM) -> BOOL {
+    // SAFETY: context is the caller's live sweep. `visit_window` returns before child enumeration.
+    unsafe {
+        visit_window(hwnd, context);
+        EnumChildWindows(hwnd, Some(visit_window), context);
+    }
+    1
+}
+
+unsafe extern "system" fn visit_window(hwnd: HWND, context: LPARAM) -> BOOL {
+    // SAFETY: the enumeration is synchronous; no other callback is borrowing this sweep.
+    let sweep = unsafe { &mut *(context as *mut SubclassSweep) };
+    // SAFETY: restrict subclass operations to windows owned by the calling thread.
+    if unsafe { GetWindowThreadProcessId(hwnd, null_mut()) } == sweep.thread {
+        if sweep.install {
+            sweep.ok &= unsafe { SetWindowSubclass(hwnd, Some(guard_sent_close), 0, 0) } != 0;
+        } else {
+            unsafe { RemoveWindowSubclass(hwnd, Some(guard_sent_close), 0) };
+        }
+    }
+    1
+}
+
+unsafe extern "system" fn guard_new_window(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // HCBT_CREATEWND supplies this thread's new HWND before WM_NCCREATE. If subclassing fails,
+    // veto the creation rather than introducing an unguarded window.
+    // SAFETY: HCBT_CREATEWND on this thread supplies a live handle owned by this thread.
+    if code == HCBT_CREATEWND as i32
+        && unsafe { SetWindowSubclass(wparam as HWND, Some(guard_sent_close), 0, 0) } == 0
+    {
+        return 1;
+    }
+    // SAFETY: pass through to the next hook.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+fn is_close(message: u32, wparam: WPARAM) -> bool {
+    message == WM_CLOSE || (message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_CLOSE as WPARAM)
+}
+
+unsafe extern "system" fn guard_sent_close(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: the reserved argument is NULL. Only Win32's cross-thread send context is consulted.
+    if is_close(message, wparam) && unsafe { InSendMessageEx(null()) } != ISMEX_NOSEND {
+        return 0;
+    }
+    // SAFETY: the callback and all subclass operations run on the HWND's own thread.
+    unsafe {
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(guard_sent_close), id);
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+unsafe extern "system" fn filter_queued_close(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, Win32 passes a writable MSG retrieved by GetMessage/PeekMessage.
+        let msg = unsafe { &mut *(lparam as *mut MSG) };
+        // SAFETY: thread messages have no HWND and their owner query returns zero.
+        if is_close(msg.message, msg.wParam)
+            && unsafe { GetWindowThreadProcessId(msg.hwnd, null_mut()) == GetCurrentThreadId() }
+        {
+            msg.message = WM_NULL;
+            msg.wParam = 0;
+            msg.lParam = 0;
+        }
+    }
+    // SAFETY: forward the arguments to the hook chain. Windows ignores the hook-handle argument.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+const ALT_DOWN: LPARAM = 1 << 29;
+const KEY_WAS_DOWN: LPARAM = 1 << 30;
+const KEY_RELEASED: LPARAM = 1 << 31;
+
+unsafe extern "system" fn close_on_alt_f4(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // DefWindowProc posts SC_CLOSE for Alt+F4 on Windows. Handle the real keystroke first:
+    // WH_KEYBOARD sees keyboard input, not a WM_SYSKEYDOWN supplied via PostMessage or SendMessage.
+    if code == HC_ACTION as i32
+        && wparam == VK_F4 as WPARAM
+        && lparam & (ALT_DOWN | KEY_WAS_DOWN | KEY_RELEASED) == ALT_DOWN
+    {
+        let window = FILTERED_WINDOW.try_with(Cell::get).unwrap_or(0);
+        // SAFETY: these calls query the current thread's focus and keyboard state. A TaskDialog
+        // has child controls with focus; the toolkit window itself has focus.
+        if window != 0
+            && unsafe { GetAncestor(GetFocus(), GA_ROOT) } == window as HWND
+            && unsafe { GetKeyState(VK_CONTROL as i32) } >= 0
+        {
+            // SAFETY: this is a same-thread send to the focused window, with no pointer arguments.
+            unsafe { SendMessageW(window as HWND, WM_CLOSE, 0, 0) };
+            return 1;
+        }
+    }
+    // SAFETY: forward the arguments to the hook chain. Windows ignores the hook-handle argument.
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow, PM_REMOVE,
+        PeekMessageW, PostMessageW, PostThreadMessageW, SendMessageCallbackW, SendMessageW,
+        SendNotifyMessageW, WINDOW_STYLE, WM_APP, WM_QUIT, WM_SYSKEYDOWN, WS_CHILD,
+        WS_OVERLAPPEDWINDOW,
+    };
 
     #[test]
     fn centring_on_a_work_area() {
@@ -130,5 +570,264 @@ mod tests {
         assert!(!center_on(0, (0, 0, 800, 600)));
         assert!(!raise(0));
         hide(0);
+    }
+
+    #[test]
+    fn message_only_walk_continues_after_the_current_window_is_destroyed() {
+        let first = HiddenWindow::create(0, HWND_MESSAGE);
+        let second = HiddenWindow::create(0, HWND_MESSAGE);
+        let mut destroyed = false;
+        let mut saw_survivor = false;
+        let complete = enum_message_windows(|hwnd| {
+            if hwnd == first.0 || hwnd == second.0 {
+                if destroyed {
+                    saw_survivor = true;
+                } else {
+                    // SAFETY: this fixture window belongs to the enumerating thread.
+                    destroyed = unsafe { DestroyWindow(hwnd) } != 0;
+                }
+            }
+        });
+        assert!(complete && destroyed && saw_survivor);
+    }
+
+    pub(crate) struct HiddenWindow(pub HWND);
+
+    impl HiddenWindow {
+        pub(crate) fn new() -> Self {
+            Self::create(WS_OVERLAPPEDWINDOW, null_mut())
+        }
+
+        fn create(style: WINDOW_STYLE, parent: HWND) -> Self {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: STATIC is a predefined class, and the class name is NUL-terminated.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    style,
+                    0,
+                    0,
+                    100,
+                    100,
+                    parent,
+                    null_mut(),
+                    null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null(), "{}", io::Error::last_os_error());
+            Self(hwnd)
+        }
+
+        pub(crate) fn is_alive(&self) -> bool {
+            // SAFETY: the handle came from CreateWindowExW; a destroyed handle returns false.
+            unsafe { IsWindow(self.0) != 0 }
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: the window belongs to this thread, and destroying a stale handle just fails.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    pub(crate) fn post_and_dispatch(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> u32 {
+        let mut msg = MSG::default();
+        // SAFETY: these messages have no pointer parameters; PeekMessage initializes msg on success.
+        unsafe {
+            assert_ne!(PostMessageW(hwnd, message, wparam, lparam), 0);
+            assert_ne!(PeekMessageW(&mut msg, hwnd, message, message, PM_REMOVE), 0);
+            DispatchMessageW(&msg);
+        }
+        msg.message
+    }
+
+    #[test]
+    fn queued_closes_are_blocked_for_the_whole_thread_until_drop() {
+        let target = HiddenWindow::new();
+        let other = HiddenWindow::new();
+        let filter = ConsentCloseGuard::install(target.0 as isize).unwrap();
+        let child = HiddenWindow::create(WS_CHILD, target.0);
+        let message_only = HiddenWindow::create(0, HWND_MESSAGE);
+        assert_eq!(post_and_dispatch(target.0, WM_CLOSE, 0, 0), WM_NULL);
+        assert_eq!(
+            post_and_dispatch(target.0, WM_SYSCOMMAND, SC_CLOSE as WPARAM | 0xf, 0),
+            WM_NULL
+        );
+        let other_command = post_and_dispatch(target.0, WM_SYSCOMMAND, 0, 0);
+        assert_eq!(other_command, WM_SYSCOMMAND);
+        assert!(target.is_alive());
+        assert_eq!(post_and_dispatch(other.0, WM_CLOSE, 0, 0), WM_NULL);
+        assert_eq!(post_and_dispatch(child.0, WM_CLOSE, 0, 0), WM_NULL);
+        assert_eq!(post_and_dispatch(message_only.0, WM_CLOSE, 0, 0), WM_NULL);
+        assert!(other.is_alive());
+
+        drop(filter);
+        assert_eq!(post_and_dispatch(target.0, WM_CLOSE, 0, 0), WM_CLOSE);
+        assert!(!target.is_alive());
+    }
+
+    #[test]
+    fn same_thread_close_and_default_system_close_still_work() {
+        let target = HiddenWindow::new();
+        let filter = ConsentCloseGuard::install(target.0 as isize).unwrap();
+        // SAFETY: this same-thread send has no pointer parameters.
+        unsafe { SendMessageW(target.0, WM_CLOSE, 0, 0) };
+        assert!(!target.is_alive());
+        drop(filter);
+
+        let target = HiddenWindow::new();
+        let _filter = ConsentCloseGuard::install(target.0 as isize).unwrap();
+        // SAFETY: this same-thread send has no pointer parameters.
+        unsafe { SendMessageW(target.0, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0) };
+        assert!(!target.is_alive());
+    }
+
+    #[test]
+    fn cross_thread_sends_leave_existing_and_new_windows_alive() {
+        let target = HiddenWindow::new();
+        let sibling = HiddenWindow::new();
+        let message_only = HiddenWindow::create(0, HWND_MESSAGE);
+        let _guard = ConsentCloseGuard::install(target.0 as isize).unwrap();
+        let child = HiddenWindow::create(WS_CHILD, target.0);
+        let windows = [target.0, sibling.0, message_only.0, child.0].map(|hwnd| hwnd as isize);
+        unsafe extern "system" fn delivered(_: HWND, _: u32, _: usize, _: LRESULT) {}
+        let sender = thread::spawn(move || {
+            for window in windows {
+                let hwnd = window as HWND;
+                for (msg, param) in [(WM_CLOSE, 0), (WM_SYSCOMMAND, SC_CLOSE as WPARAM | 1)] {
+                    // SAFETY: valid scalar messages to the fixture windows on the receiver thread.
+                    unsafe {
+                        assert_ne!(SendNotifyMessageW(hwnd, msg, param, 0), 0);
+                        assert_ne!(
+                            SendMessageCallbackW(hwnd, msg, param, 0, Some(delivered), 0),
+                            0
+                        );
+                        assert_ne!(
+                            SendMessageTimeoutW(hwnd, msg, param, 0, SMTO_BLOCK, 2_000, null_mut()),
+                            0
+                        );
+                        assert_ne!(IsWindow(hwnd), 0);
+                    }
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sender.is_finished() && Instant::now() < deadline {
+            // SAFETY: PeekMessage dispatches pending sent messages on this test thread.
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(sender.is_finished(), "cross-thread probes hung");
+        sender.join().unwrap();
+        assert!(
+            [target, sibling, message_only, child]
+                .iter()
+                .all(HiddenWindow::is_alive)
+        );
+    }
+
+    #[test]
+    fn companion_guard_installs_and_removes_on_the_other_thread() {
+        let (ready, window) = std::sync::mpsc::channel();
+        let (ack, barrier) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let target = HiddenWindow::new();
+            // SAFETY: no arguments.
+            ready
+                .send((target.0 as isize, unsafe { GetCurrentThreadId() }))
+                .unwrap();
+            let mut msg = MSG::default();
+            // SAFETY: the pump and its hidden window belong to this thread.
+            while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+                if msg.message == WM_APP {
+                    ack.send(target.is_alive()).unwrap();
+                } else {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            }
+        });
+        let limit = Duration::from_secs(5);
+        let (hwnd, tid) = window.recv_timeout(limit).unwrap();
+        let hwnd = hwnd as HWND;
+        let guard = WindowThreadGuard::install(hwnd).unwrap();
+        // SAFETY: both close operations and the barrier carry only scalar data.
+        unsafe {
+            assert_ne!(
+                SendMessageTimeoutW(hwnd, WM_CLOSE, 0, 0, SMTO_BLOCK, 2_000, null_mut()),
+                0
+            );
+            assert_ne!(PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0), 0);
+            assert_ne!(PostThreadMessageW(tid, WM_APP, 0, 0), 0);
+        }
+        let protected = barrier.recv_timeout(limit);
+        drop(guard);
+        // SAFETY: the live worker owns the window and pumps the messages.
+        unsafe {
+            assert_ne!(
+                SendMessageTimeoutW(hwnd, WM_CLOSE, 0, 0, SMTO_BLOCK, 2_000, null_mut()),
+                0
+            );
+            assert_ne!(PostThreadMessageW(tid, WM_APP, 0, 0), 0);
+            PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        }
+        assert!(protected.unwrap());
+        assert!(!barrier.recv_timeout(limit).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn alt_f4_closes_from_the_keyboard_hook_and_not_from_a_post() {
+        let target = HiddenWindow::new();
+        let _filter = ConsentCloseGuard::install(target.0 as isize).unwrap();
+        // SAFETY: set the focus within this test thread; the window stays hidden.
+        unsafe {
+            SetActiveWindow(target.0);
+            SetFocus(target.0);
+        }
+        assert_eq!(
+            post_and_dispatch(target.0, WM_SYSKEYDOWN, VK_F4 as WPARAM, ALT_DOWN),
+            WM_SYSKEYDOWN
+        );
+        assert!(target.is_alive());
+
+        // Invoke the callback as Windows would for the first Alt+F4 key down from keyboard input.
+        // SAFETY: the keyboard hook takes integer keystroke data, not a pointer.
+        assert_eq!(
+            unsafe { close_on_alt_f4(HC_ACTION as i32, VK_F4 as WPARAM, ALT_DOWN) },
+            1
+        );
+        assert!(!target.is_alive());
+    }
+
+    #[test]
+    fn alt_f4_closes_the_filtered_window_with_a_focused_child() {
+        let target = HiddenWindow::new();
+        let child = HiddenWindow::create(WS_CHILD, target.0);
+        let _filter = ConsentCloseGuard::install(target.0 as isize).unwrap();
+        // SAFETY: use the focus on this test thread, and model a keyboard hook key-down callback.
+        unsafe {
+            SetActiveWindow(target.0);
+            SetFocus(child.0);
+            assert_eq!(GetFocus(), child.0);
+            assert_eq!(
+                close_on_alt_f4(HC_ACTION as i32, VK_F4 as WPARAM, ALT_DOWN),
+                1
+            );
+        }
+        assert!(!target.is_alive());
     }
 }

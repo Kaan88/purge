@@ -25,10 +25,12 @@
 //!      purge-exec has `fault-inject`, and under no feature `test-support`. purge-exec reaches none of
 //!      purge-engine, purge-broker and purge-mcp, not even as a dev-dependency (see `exec_violations`).
 //!    - (b) purge-broker has one cargo feature, [`BROKER_FEATURE`] (`toolkit-consent`: the consent
-//!      dialog drawn with Purge's own toolkit, review B2 of BROKER-CONSENT-UI), and no other: it is
-//!      not a default feature, it turns on nothing but the three optional dependencies of
+//!      dialog drawn with Purge's own toolkit, review B2 of BROKER-CONSENT-UI), and beside it only
+//!      [`BROKER_RIG_FEATURE`] (`rig-panic`: the rig's build of it, with the panic of S-F of M3_DESIGN
+//!      8.3), which turns on [`BROKER_FEATURE`] and nothing else. Neither is a default feature;
+//!      [`BROKER_FEATURE`] turns on nothing but the three optional dependencies of
 //!      [`BROKER_FEATURE_DEPS`], and those three are optional and are the broker's only optional
-//!      dependencies. No rig feature can exist. Its tree under any feature, dev-dependencies
+//!      dependencies. No other rig feature can exist, and `rig-panic` brings no crate. Its tree under any feature, dev-dependencies
 //!      included, has purge-exec with no feature at all (so neither `fault-inject` nor `test-support`)
 //!      and purge-engine with no feature the release engine lacks (so no `rig-exec`, no
 //!      `inject-view`). A default workspace build turns no feature of the broker on.
@@ -260,6 +262,11 @@ const BROKER_FEATURE: &str = "toolkit-consent";
 /// Everything [`BROKER_FEATURE`] turns on, sorted: the broker's three optional dependencies, and
 /// nothing else (no feature of another crate, no feature of the broker's own).
 const BROKER_FEATURE_DEPS: [&str; 3] = ["dep:mdshared-text", "dep:mdshared-ui", "dep:winit"];
+/// The broker's rig feature (rule 4b): [`BROKER_FEATURE`] with the rig's panic on the toolkit
+/// window's thread (S-F of M3_DESIGN 8.3). It turns on [`BROKER_FEATURE`] and nothing else, so a
+/// build with [`BROKER_FEATURE`] alone (what a release would ship of the toolkit dialog) has no
+/// part of the rig's panic.
+const BROKER_RIG_FEATURE: &str = "rig-panic";
 
 /// The target a release is built for (`.cargo/config.toml`): rule 6 reads the broker's tree for it,
 /// since a crate another system would link is not in the binary.
@@ -484,7 +491,7 @@ const TOOLKIT_PATHS: [(&str, &str, &[&str]); 2] = [
     ("mdshared_text", "text", &["set_directwrite_default"]),
 ];
 /// The items the dialog may name of a toolkit module that also holds what an elevated dialog must
-/// not reach: beside the system's colours and scale, `mdshared_ui::platform` has the file dialogs
+/// not reach: beside the system's colours, scale and contrast watcher, `mdshared_ui::platform` has the file dialogs
 /// (rfd), the clipboard, `open_url`, `open_file`, `reveal_in_file_manager` and the recycle bin. Below
 /// [`TOOLKIT_DIR`] the name `platform` is that module's and is followed by one of these.
 const TOOLKIT_ITEMS: [(&str, &[&str]); 1] = [(
@@ -494,6 +501,8 @@ const TOOLKIT_ITEMS: [(&str, &[&str]); 1] = [(
         "system_high_contrast",
         "system_is_dark",
         "system_scale",
+        // Start the host's existing watcher early so its window is guarded before consent shows.
+        "watch_contrast",
     ],
 )];
 
@@ -1642,22 +1651,32 @@ fn parse_members(json: &str) -> Result<Vec<Member>> {
     Ok(out)
 }
 
-/// Violations of rule 4b's "one feature" in the broker's manifest: [`BROKER_FEATURE`] and no other,
-/// never a default, turning on only [`BROKER_FEATURE_DEPS`], which are optional and the only optional
-/// dependencies.
+/// Violations of rule 4b's "one feature" in the broker's manifest: [`BROKER_FEATURE`] and, beside
+/// it, only [`BROKER_RIG_FEATURE`] turning on [`BROKER_FEATURE`] alone; never a default;
+/// [`BROKER_FEATURE`] turning on only [`BROKER_FEATURE_DEPS`], which are optional and the only
+/// optional dependencies.
 fn broker_feature_violations(broker: &Member) -> Vec<String> {
     let mut out = Vec::new();
     let others: Vec<&str> = broker
         .features
         .keys()
         .map(String::as_str)
-        .filter(|f| *f != BROKER_FEATURE)
+        .filter(|f| *f != BROKER_FEATURE && *f != BROKER_RIG_FEATURE)
         .collect();
     if !others.is_empty() {
         out.push(format!(
-            "{BROKER} declares cargo features ({}); its only feature is {BROKER_FEATURE}, and it has \
-             no default feature",
+            "{BROKER} declares cargo features ({}); its only feature is {BROKER_FEATURE} (and the \
+             rig's {BROKER_RIG_FEATURE}), and it has no default feature",
             others.join(", ")
+        ));
+    }
+    if let Some(implied) = broker.features.get(BROKER_RIG_FEATURE)
+        && implied.as_slice() != [BROKER_FEATURE]
+    {
+        out.push(format!(
+            "{BROKER} feature {BROKER_RIG_FEATURE} turns on ({}); it turns on {BROKER_FEATURE} and \
+             nothing else",
+            implied.join(", ")
         ));
     }
     let wanted: BTreeSet<&str> = BROKER_FEATURE_DEPS.into_iter().collect();
@@ -3507,7 +3526,7 @@ mod tests {
     }
 
     /// Rule 6, the sources: only `src/consent/toolkit` names the feature's crates, and of each only
-    /// what is listed; `platform` only for its four functions.
+    /// what is listed; `platform` only for its listed functions.
     #[test]
     fn rule_6_only_the_dialog_names_the_toolkit_and_only_what_is_listed() {
         const DIALOG: &str = "src/consent/toolkit/look.rs";
@@ -3520,7 +3539,8 @@ mod tests {
                  use winit::dpi::LogicalSize;\n\
                  use winit::window::WindowButtons;\n\
                  fn window() -> u32 {\n    winit::window::WindowButtons::CLOSE.bits()\n}\n\
-                 fn scale() -> f32 {\n    platform::system_scale()\n}\n\
+                  fn scale() -> f32 {\n    platform::system_scale()\n}\n\
+                  fn watch() {\n    mdshared_ui::platform::watch_contrast(|| {});\n}\n\
                  fn dark() -> bool {\n    mdshared_ui :: platform :: system_is_dark()\n}\n\
                  fn bitmap() -> mdshared_text::Bitmap {\n    mdshared_text::Bitmap::new(1, 1)\n}\n\
                  // mdshared_ui::menu and platform::open_url in a comment\n\
@@ -3608,7 +3628,7 @@ mod tests {
                 "{hidden}: {got:#?}"
             );
         }
-        // `platform` beyond its four functions: by path, by import, and hidden.
+        // `platform` beyond its permitted functions: by path, by import, and hidden.
         assert_eq!(
             found(
                 DIALOG,
@@ -3617,7 +3637,7 @@ mod tests {
             [
                 "purge-broker src/consent/toolkit/look.rs:3 names platform::pick_files; of the \
                  toolkit's platform the consent dialog names only system_contrast_colors, \
-                 system_high_contrast, system_is_dark, system_scale"
+                  system_high_contrast, system_is_dark, system_scale, watch_contrast"
             ]
         );
         assert_eq!(
@@ -4154,7 +4174,7 @@ mod tests {
             manifest_violations(&bad),
             [
                 "purge-win feature `turbo` turns on `write`",
-                "purge-broker declares cargo features (extra); its only feature is toolkit-consent, and it has no default feature",
+                "purge-broker declares cargo features (extra); its only feature is toolkit-consent (and the rig's rig-panic), and it has no default feature",
                 "purge-scan asks for purge-win/write as a dev-dependency; only purge-exec, purge-broker, purge-engine may",
                 "purge-engine asks for purge-win/write; only purge-exec and purge-broker may",
                 "purge-mcp asks for purge-win/write; only purge-exec and purge-broker may",
@@ -4189,6 +4209,39 @@ mod tests {
             m
         };
         assert_eq!(manifest_violations(&[gated()]), Vec::<String>::new());
+        // The rig's feature beside it: the toolkit feature and nothing else.
+        let rig = || {
+            let mut m = gated();
+            m.features.insert(
+                BROKER_RIG_FEATURE.to_owned(),
+                vec![BROKER_FEATURE.to_owned()],
+            );
+            m
+        };
+        assert_eq!(manifest_violations(&[rig()]), Vec::<String>::new());
+        let mut rig_wide = rig();
+        rig_wide
+            .features
+            .get_mut(BROKER_RIG_FEATURE)
+            .unwrap()
+            .push("dep:winit".to_owned());
+        assert_eq!(
+            manifest_violations(&[rig_wide]),
+            [
+                "purge-broker feature rig-panic turns on (toolkit-consent, dep:winit); it turns on \
+              toolkit-consent and nothing else"
+            ]
+        );
+        let mut rig_alone = rig();
+        rig_alone
+            .features
+            .insert(BROKER_RIG_FEATURE.to_owned(), vec![]);
+        assert_eq!(
+            manifest_violations(&[rig_alone]),
+            [
+                "purge-broker feature rig-panic turns on (); it turns on toolkit-consent and nothing else"
+            ]
+        );
         // A broker without the dialog has no feature at all.
         let none = member(BROKER, &[(WIN, false, &["write"])], &[]);
         assert_eq!(manifest_violations(&[none]), Vec::<String>::new());
@@ -4201,7 +4254,7 @@ mod tests {
             manifest_violations(&[default]),
             [
                 "purge-broker declares cargo features (default); its only feature is \
-                 toolkit-consent, and it has no default feature"
+                 toolkit-consent (and the rig's rig-panic), and it has no default feature"
             ]
         );
         // The feature switching on more than its three crates: a feature of one of them.
@@ -4866,7 +4919,7 @@ mod tests {
             &gate.found(),
             &[
                 "purge-broker declares cargo features (default); its only feature is \
-                 toolkit-consent, and it has no default feature",
+                 toolkit-consent (and the rig's rig-panic), and it has no default feature",
                 "mdshared-ui v0.1.0 is in purge-broker's tree without feature toolkit-consent: a \
                  release build links nothing the toolkit consent dialog brings",
                 "winit v0.30.13 is in purge-broker's tree without feature toolkit-consent: a \
@@ -4965,7 +5018,7 @@ mod tests {
             &found,
             &[
                 "purge-win is in purge-mcp's dependency tree; only purge-model and purge-rpc are allowed",
-                "purge-broker declares cargo features (extra); its only feature is toolkit-consent, and it has no default feature",
+                "purge-broker declares cargo features (extra); its only feature is toolkit-consent (and the rig's rig-panic), and it has no default feature",
                 "purge-win feature `turbo` turns on `write`",
                 ".cargo/config.toml passes --cfg to rustc",
             ],
