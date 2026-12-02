@@ -8,8 +8,14 @@
 //!   follows a redirect to another host and no second request is made.
 //! - **`https` unless the host is this PC** ([`Endpoint`] refuses `http` for any other host). A host
 //!   on this PC is reached without a proxy; any other through the system's automatic proxy.
-//! - Windows' own credentials are never sent (`WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH`), cookies are
-//!   off, no compression is asked for.
+//! - Windows' own credentials are never sent (`WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH` and
+//!   `WINHTTP_DISABLE_AUTHENTICATION`, which also answers no proxy's 407 with them), cookies are off,
+//!   no compression is asked for. Certificate revocation is not checked (WinHTTP's check fails hard
+//!   when the revocation server cannot be reached; the system's own TLS policy still applies).
+//! - **One request at a time**, crate-wide: a request handle closed by "Stop" may still be named by
+//!   its worker's next call, so no other request may open a handle (which could get the same value)
+//!   until that worker has returned. Before each call the worker checks that its handle is still
+//!   open.
 //! - The answer is capped at [`MAX_RESPONSE_BYTES`]; the caller's time limit is set on every WinHTTP
 //!   timeout, and [`Cancel`] closes the request handle from another thread, which aborts a blocking
 //!   WinHTTP call (the documented way to end a synchronous request).
@@ -17,20 +23,20 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Networking::WinHttp::{
     ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CONNECTION_ERROR, ERROR_WINHTTP_NAME_NOT_RESOLVED,
     ERROR_WINHTTP_OPERATION_CANCELLED, ERROR_WINHTTP_SECURE_FAILURE, ERROR_WINHTTP_TIMEOUT,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
-    WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
-    WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_OPTION_DISABLE_FEATURE,
-    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts,
+    WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPTION_AUTOLOGON_POLICY,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 
 use crate::cred::{Secret, wipe_wide};
@@ -302,6 +308,30 @@ impl Shared {
     }
 }
 
+/// Held for the whole of one request (see the module docs).
+static ONE_REQUEST: Mutex<()> = Mutex::new(());
+
+/// Waits for [`ONE_REQUEST`], giving up on "Stop" or at the deadline.
+fn one_request(
+    cancel: &Cancel,
+    deadline: Instant,
+) -> Result<std::sync::MutexGuard<'static, ()>, Failure> {
+    loop {
+        match ONE_REQUEST.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if let Some(stopped) = cancel.failure() {
+            return Err(stopped);
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::TimedOut);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -366,6 +396,7 @@ pub(crate) fn send(
     if req.body.len() > MAX_REQUEST_BYTES {
         return Err(Failure::TooLarge);
     }
+    let _one = one_request(cancel, deadline)?;
     let endpoint = req.endpoint;
     let fail = |code: u32| failure_for(code, endpoint, cancel);
     let left = deadline.saturating_duration_since(Instant::now());
@@ -455,9 +486,21 @@ fn exchange(
     cancel: &Cancel,
     fail: &dyn Fn(u32) -> Failure,
 ) -> Result<Response, Failure> {
-    let Some(handle) = request.get() else {
-        return Err(Failure::Cancelled);
+    // The handle, checked to be still open before each call (see the module docs).
+    let live = || {
+        request
+            .get()
+            .ok_or_else(|| cancel.failure().unwrap_or(Failure::Cancelled))
     };
+    let handle = live()?;
+    // Header values are checked before any key is written into the block.
+    for (name, value) in req.headers {
+        if let Value::Plain(v) = value
+            && v.chars().any(|c| c.is_control())
+        {
+            return Err(Failure::Config(format!("header {name} holds a line break")));
+        }
+    }
     // Redirects and Windows logon are refused before anything is sent; failing to set either is
     // failing the request (fail closed).
     let options = [
@@ -467,7 +510,7 @@ fn exchange(
         ),
         (
             WINHTTP_OPTION_DISABLE_FEATURE,
-            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES,
+            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION,
         ),
         (
             WINHTTP_OPTION_AUTOLOGON_POLICY,
@@ -485,18 +528,26 @@ fn exchange(
         return Err(cancel.failure().unwrap_or(Failure::Cancelled));
     }
 
-    // The header block; the line that carries the key exists only for this call and is wiped.
-    let mut block = String::new();
+    // The header block; the line that carries the key exists only for this call and is wiped. Both
+    // buffers are sized up front, so no reallocation leaves a copy of the key behind.
+    let size: usize = req
+        .headers
+        .iter()
+        .map(|(name, value)| {
+            name.len()
+                + 4
+                + match value {
+                    Value::Plain(v) => v.len(),
+                    Value::Key { prefix, key } => prefix.len() + key.expose().len(),
+                }
+        })
+        .sum();
+    let mut block = String::with_capacity(size);
     for (name, value) in req.headers {
         block.push_str(name);
         block.push_str(": ");
         match value {
-            Value::Plain(v) => {
-                if v.chars().any(|c| c.is_control()) {
-                    return Err(Failure::Config(format!("header {name} holds a line break")));
-                }
-                block.push_str(v);
-            }
+            Value::Plain(v) => block.push_str(v),
             Value::Key { prefix, key } => {
                 block.push_str(prefix);
                 block.push_str(key.expose());
@@ -504,11 +555,25 @@ fn exchange(
         }
         block.push_str("\r\n");
     }
-    let mut headers: Vec<u16> = block.encode_utf16().collect();
+    // UTF-16 never needs more units than UTF-8 has bytes.
+    let mut headers: Vec<u16> = Vec::with_capacity(block.len());
+    headers.extend(block.encode_utf16());
     // SAFETY: the bytes are overwritten with zeros, which keeps the String valid UTF-8.
     crate::cred::wipe(unsafe { block.as_bytes_mut() });
-    let body_len = u32::try_from(req.body.len()).map_err(|_| Failure::TooLarge)?;
-    let headers_len = u32::try_from(headers.len()).map_err(|_| Failure::TooLarge)?;
+    drop(block);
+    let (Ok(body_len), Ok(headers_len)) =
+        (u32::try_from(req.body.len()), u32::try_from(headers.len()))
+    else {
+        wipe_wide(&mut headers);
+        return Err(Failure::TooLarge);
+    };
+    let handle = match live() {
+        Ok(h) => h,
+        Err(e) => {
+            wipe_wide(&mut headers);
+            return Err(e);
+        }
+    };
     // SAFETY: `handle` is open (or closed by "Stop", which makes the call fail); `headers` holds
     // `headers_len` UTF-16 units; the body pointer and both lengths describe `req.body`, which
     // outlives the synchronous call.
@@ -536,10 +601,12 @@ fn exchange(
     if sent == 0 {
         return Err(fail(code));
     }
+    let handle = live()?;
     // SAFETY: as above; the reserved pointer must be null.
     if unsafe { WinHttpReceiveResponse(handle, std::ptr::null_mut()) } == 0 {
         return Err(fail(last_error()));
     }
+    let handle = live()?;
     let mut status: u32 = 0;
     let mut size = std::mem::size_of::<u32>() as u32;
     // SAFETY: with WINHTTP_QUERY_FLAG_NUMBER the buffer is one u32 of `size` bytes; null name and
@@ -571,6 +638,7 @@ fn exchange(
         if let Some(stopped) = cancel.failure() {
             return Err(stopped);
         }
+        let handle = live()?;
         let mut read: u32 = 0;
         // SAFETY: `chunk` is a live buffer of the stated length; `read` receives the count.
         let ok = unsafe {

@@ -247,12 +247,12 @@ pub fn read_key(name: &str) -> Result<Option<Secret>, CredError> {
         CredFree(found.cast());
         bytes
     };
-    let text = String::from_utf8(bytes.clone()).map_err(|_| CredError::BadKey("not text"));
+    // Read in place: no second copy (a `String` or an error holding the bytes) is ever made.
+    let secret = match std::str::from_utf8(&bytes) {
+        Ok(text) => Secret::new(text),
+        Err(_) => Err(CredError::BadKey("not text")),
+    };
     wipe(&mut bytes);
-    let mut text = text?;
-    let secret = Secret::new(&text);
-    // SAFETY: the bytes are overwritten with zeros, which keeps the String valid UTF-8.
-    wipe(unsafe { text.as_bytes_mut() });
     secret.map(Some)
 }
 
