@@ -89,9 +89,9 @@ pub use run::{ProcessSeen, RunDoc, RunOutcome, RunSchema, VerifyGone};
 pub use scope::{Scope, ScopeSet};
 pub use target::{Hive, RegKind, Target, TypedTarget, TypedTargetError, View, has_classes_hive};
 pub use trace::{
-    MAX_TRACE_ENTRIES, MAX_TRACE_IMAGE_CHARS, MAX_TRACE_KEY_OBJECTS, MAX_TRACE_PATH_CHARS,
-    TRACED_CLEARED_END, TRACED_CLEARED_START, TRACED_LINE, TraceCleared, TraceCreated, TraceDoc,
-    TraceError, TraceOmitted, TraceReason, TraceRoute, TraceSchema, TraceState, TraceSummary,
-    TraceTarget, is_trace_line,
+    MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, MAX_TRACE_IMAGE_CHARS, MAX_TRACE_KEY_OBJECTS,
+    MAX_TRACE_PATH_CHARS, TRACED_CLEARED_END, TRACED_CLEARED_START, TRACED_LINE, TraceCleared,
+    TraceCreated, TraceDoc, TraceError, TraceOmitted, TraceReason, TraceRoute, TraceSchema,
+    TraceState, TraceSummary, TraceTarget, is_trace_line,
 };
 pub use warning::{ScanWarning, WarningKind};
