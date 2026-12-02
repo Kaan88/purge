@@ -5334,7 +5334,7 @@ fn assist_steps() -> Vec<Step> {
     use purge_ui_model::assist::{AssistMode, Card, FailReason, PaneState, WarningState};
 
     fn assist_click<const N: usize>(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
-        const CONTROLS: [&str; 12] = [
+        const CONTROLS: [&str; 11] = [
             "OpenAssistantSettings",
             "AssistModeLocal",
             "AssistantToggle",
@@ -5345,7 +5345,6 @@ fn assist_steps() -> Vec<Step> {
             "AssistOutboxLink",
             "AssistModeOff",
             "AssistModeOnline",
-            "AssistSendButton",
             "AssistTestButton",
         ];
         app.click(cx, id(CONTROLS[N]));
@@ -5353,7 +5352,7 @@ fn assist_steps() -> Vec<Step> {
 
     fn preview(app: &PurgeApp) -> Result<String, String> {
         let a = &app.model.assist;
-        let Some(crate::link::assist::Dialog::Preview { body, .. }) = &a.dialog else {
+        let Some(crate::link::assist::Dialog::Preview { body, destination }) = &a.dialog else {
             return Err(format!("No preview; {}", a.pane.state_text(&a.settings)));
         };
         let shown = app
@@ -5366,6 +5365,10 @@ fn assist_steps() -> Vec<Step> {
         want(
             body.contains("purge.agent-view/1") && !body.contains("c-5a5a"),
             "only the redacted view",
+        )?;
+        want(
+            label_of(app, "AssistDestination") == format!("Address: {}", destination.address),
+            "the preview shows the whole service address separately",
         )?;
         Ok(format!("{} exact bytes", body.len()))
     }
@@ -5628,7 +5631,18 @@ fn assist_steps() -> Vec<Step> {
                 app.type_text(cx, "Why keep these?");
                 app.press_key(cx, KeyName::Enter, NONE);
             },
-            check: preview,
+            check: |app| {
+                want(
+                    app.view
+                        .assist
+                        .edits
+                        .iter()
+                        .find(|edit| edit.id == id("AssistPromptField"))
+                        .is_some_and(|edit| edit.field.is_empty()),
+                    "Ask clears the question field",
+                )?;
+                preview(app)
+            },
             settle: 1550,
         },
         Step {
@@ -5644,8 +5658,28 @@ fn assist_steps() -> Vec<Step> {
             settle: 400,
         },
         Step {
+            name: "assist-preview-not-armed",
+            act: |app, cx| {
+                app.click(cx, id("AssistPromptField"));
+                app.type_text(cx, "Why keep these?");
+                app.press_key(cx, KeyName::Enter, NONE);
+                app.activate(cx, id("DialogPrimaryButton"));
+            },
+            check: |app| {
+                preview(app)?;
+                want(
+                    app.ctl(id("DialogPrimaryButton"))
+                        .is_some_and(|c| c.disabled)
+                        && outbox_count(app) == 2,
+                    "an early Send cannot send or log anything",
+                )?;
+                Ok("Send is disabled and the outbox is unchanged".into())
+            },
+            settle: 100,
+        },
+        Step {
             name: "assist-offline-preview",
-            act: assist_click::<10>,
+            act: nothing,
             check: preview,
             settle: 700,
         },
@@ -5734,17 +5768,23 @@ fn assist_steps() -> Vec<Step> {
         },
         Step {
             name: "assist-online-consent",
-            act: assist_click::<9>,
+            act: |app, cx| {
+                assist_click::<9>(app, cx);
+                app.activate(cx, id("DialogPrimaryButton"));
+            },
             check: |app| {
                 let title = label_of(app, "DialogTitle");
                 want(
-                    title.contains("https://api.anthropic.com")
-                        && app.model.assist.settings.mode() == AssistMode::Off,
+                    label_of(app, "AssistDestination") == "Address: https://api.anthropic.com"
+                        && app.model.assist.settings.mode() == AssistMode::Off
+                        && app
+                            .ctl(id("DialogPrimaryButton"))
+                            .is_some_and(|c| c.disabled),
                     format!("mode stays Off during consent: {title}"),
                 )?;
                 Ok(title)
             },
-            settle: 450,
+            settle: 100,
         },
         Step {
             name: "assist-no-consent",
@@ -5782,6 +5822,107 @@ fn assist_steps() -> Vec<Step> {
                 Ok("online address allowed; no new sends".into())
             },
             settle: 450,
+        },
+        Step {
+            name: "assist-long-destination",
+            act: |app, cx| {
+                let settings = &mut app.model.assist.settings;
+                if let Some(id) = settings.active().map(|e| e.id) {
+                    settings.remove_endpoint(id);
+                }
+                settings.add_custom(
+                    &"Long display name ".repeat(24),
+                    &format!("https://sample.example/v1/{}", "long-segment".repeat(28)),
+                    "sample-model",
+                );
+                app.activate(cx, id("AssistModeOnline"));
+            },
+            check: |app| {
+                let destination = app
+                    .ctl(id("AssistDestination"))
+                    .ok_or("no separate address")?;
+                want(
+                    destination.label
+                        == format!(
+                            "Address: https://sample.example/v1/{}",
+                            "long-segment".repeat(28)
+                        )
+                        && destination.rect.h > 36.0,
+                    "the long address is complete and wraps",
+                )?;
+                Ok(format!(
+                    "{} address-line characters wrap",
+                    destination.label.len()
+                ))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "assist-long-destination-allow",
+            act: assist_click::<4>,
+            check: |app| {
+                want(
+                    app.model.assist.settings.mode() == AssistMode::Online,
+                    "the wrapped address was allowed",
+                )?;
+                Ok("the online endpoint is ready".into())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "assist-test-not-armed",
+            act: |app, cx| {
+                assist_click::<10>(app, cx);
+                app.activate(cx, id("DialogPrimaryButton"));
+            },
+            check: |app| {
+                let destination = app
+                    .ctl(id("AssistDestination"))
+                    .ok_or("no model-list destination")?;
+                want(
+                    destination.label
+                        == format!(
+                            "Address: https://sample.example/v1/{}",
+                            "long-segment".repeat(28)
+                        )
+                        && destination.rect.h > 36.0,
+                    "the model-list preview wraps the same address",
+                )?;
+                want(
+                    app.ctl(id("DialogPrimaryButton"))
+                        .is_some_and(|c| c.disabled)
+                        && outbox_count(app) == 3,
+                    "the model-list Send is initially disabled",
+                )?;
+                Ok("whole address shown; no early send".into())
+            },
+            settle: 100,
+        },
+        Step {
+            name: "assist-test-armed",
+            act: nothing,
+            check: |app| {
+                want(
+                    app.ctl(id("DialogPrimaryButton"))
+                        .is_some_and(|c| !c.disabled)
+                        && outbox_count(app) == 3,
+                    "Send arms without sending on its own",
+                )?;
+                Ok("Send is armed; the outbox is unchanged".into())
+            },
+            settle: 450,
+        },
+        Step {
+            name: "assist-test-declined",
+            act: assist_click::<6>,
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none() && outbox_count(app) == 3,
+                    "declining does not send a test request",
+                )?;
+                Ok("no model-list request sent".into())
+            },
+            settle: 300,
         },
     ]
 }

@@ -179,8 +179,10 @@ What the rig relies on (UI-RIG, 2026-11-25):
   `AssistPromptField`, `AssistSendButton`, `AssistStopButton`, `AssistOpenSettings` and `AssistOutboxLink`.
   The selected item's `DAskButton` asks about it; `DAssistNote` is a fixed sentence, and `AssistBadge_n`
   is “AI” or “Suggested”. Cards are `AssistCard_n`, with `AssistOpinionItem_n` and `AssistRetick_n`.
-  Consent and preview use `ContentDialog`, `DialogTitle`, `DialogPrimaryButton` (“Allow” / “Send”) and
-  `DialogCloseButton` (“Not now” / “Don't send”). `AssistPreviewText` is the exact read-only body,
+  Consent and both previews use `ContentDialog`, `DialogTitle`, `DialogPrimaryButton` (“Allow” / “Send”,
+  armed 400 ms after first draw) and `DialogCloseButton` (“Not now” / “Don't send”). The full destination
+  wraps in `AssistDestination`, with `AssistDestinationModel` for a command-line client. The body scrolls.
+  `AssistPreviewText` is the exact read-only body,
   `AssistPreviewSize` its UTF-8 byte count, and `AssistCopyBody` copies it. A model-list preview exposes
   its empty body in `AssistTestPreview`. The outbox has `OutboxList`, `OutboxEntry_n`, `OutboxBack` and
   `ClearOutboxButton`; open entries reuse `AssistPreviewText`. Outside client controls are M6-MCP's.
