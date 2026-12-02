@@ -1959,8 +1959,9 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   and such a run proves nothing about the toolkit dialog), the broker's arguments held `--consent toolkit`, and every
   attacked dialog was read from high by its ids (the box id on the plan dialog, at least one line). `m3-uac`'s paged
   rows (`page-next`, `arm-current` with `renavigate`) do not apply to it: it has no pages.
-  The broker under test is built with the cargo feature into a target directory of its own, never the release
-  one (`cargo build --release -p purge-broker --features toolkit-consent --target-dir <repo>\target\toolkit`, then
+  The broker under test is built with the rig's cargo feature `rig-panic` (which turns on `toolkit-consent` and adds
+  S-F's trigger, below) into a target directory of its own, never the release one (`cargo build --release -p
+  purge-broker --features rig-panic --target-dir <repo>\target\toolkit`, then
   `-Broker <repo>\target\toolkit\release\purge-broker.exe`): a release broker refuses `--consent toolkit` before it
   opens its pipe, and the run would have no dialog at all. Review S-A: the same file name in `target\release` is what
   `install.ps1`, the Inno pre-step and the release workflow take as the release broker, so they refuse a broker with
@@ -2036,8 +2037,11 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
     `f02-after-panic`, `f03-taskdialog`. A panic on the window's thread with a real window, the toolkit's loop running
     and a dialog up. The trigger is the file `rig-consent-panic.json` beside the broker (`C:\Program Files\Purge`),
     `{"dialog":1,"after_shown_ms":45000}`, owner Administrators, no inherited entries, Users read only. Only a broker
-    built with `--features toolkit-consent` has the code that reads it (`consent/toolkit/rig.rs`;
-    `tests/staging_marker.rs` checks that a release broker does not even hold the name). It reads it once at its
+    built with `--features rig-panic` has the code that reads it (`consent/toolkit/rig.rs`); a release broker and
+    one with `toolkit-consent` alone do not even hold the name (`tests/staging_marker.rs`), and `rig-m3.ps1` refuses
+    a toolkit run's broker without it. Found, the broker writes one line to the Application log (source `Purge`, id
+    101), which the record keeps (`armed_events`). Only the panic at the top of the window's `draw` is tested, where
+    the thread holds no lock of winit, AccessKit or softbuffer. It reads it once at its
     start and takes it only when it and every directory above it are admin-only. The window's thread then panics
     during the first frame 45 s after the first dialog was on screen. `sf-shown` reads the dialog (`m3sec sfpanic`,
     stage `before`: the toolkit window, a `WM_NULL` sent to it answered) and removes the file, so no later broker
@@ -2122,9 +2126,9 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   only on the last page, at least 2 pages and 41 attention entries, the dialog in front; the execute result with a
   journal; the standard-user row; the named screenshots. `--self-test` builds a passing synthetic evidence directory
   per mode from the expectations and checks it passes, that an empty or missing directory fails, that a toolkit run
-  passes only under `-ConsentUi toolkit` (and a TaskDialog run only without it, 123 toolkit defects fail, 42 of them
+  passes only under `-ConsentUi toolkit` (and a TaskDialog run only without it, 134 toolkit defects fail, 53 of them
   S-F and S-G, an Enter that cancelled a dialog before it was shown passes), and that 40 single defects each fail
-  (181 checks).
+  (192 checks).
 - **Not settled without a run**: whether the scan of the fixture yields the look-alike files as absorbed children
   with their own attention entries (the scorer fails the paging row otherwise); whether the first-elevation dialog and
   the program row of the real UI are found by name; whether the credential prompt of this build focuses the password

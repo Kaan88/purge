@@ -639,7 +639,9 @@ S-G are deferred until after 1.0, no VM run). So the argument alone does not rea
   or a toolkit crate in the tree a release builds fails the gate.
 
 The rig and the preview build with the feature, into a target directory of their own: `cargo build --release -p
-purge-broker --features toolkit-consent --target-dir target\toolkit` (`--example consent_preview` needs it too).
+purge-broker --features toolkit-consent --target-dir target\toolkit` (`--example consent_preview` needs it too). The
+rig's VM run builds with `--features rig-panic` instead: `toolkit-consent` and S-F's trigger (`consent/toolkit/rig.rs`),
+which a build with `toolkit-consent` alone does not have.
 
 **The staging guard** (review S-A). `target\release\purge-broker.exe` is the default of `install.ps1 -Broker` and what
 the Inno pre-step packs, so a toolkit build written there would be installed or shipped as the release broker. A
@@ -652,7 +654,10 @@ checks the build on the host. `tests/staging_marker.rs` checks both binaries and
 strings.
 
 Making the toolkit dialog the default (step 4) is then three changes that are read as what they are: the feature
-into the release build, `ConsentUi::DEFAULT`, and the staging guard turned the other way.
+into the release build, `ConsentUi::DEFAULT`, and the staging guard turned the other way. The rig's panic (S-F) is
+not among them: it is behind the rig's own feature `rig-panic` (check-deps rule 4b: it turns on `toolkit-consent` and
+nothing else), which step 4 does not turn on, and `tests/staging_marker.rs` already fails any build without
+`rig-panic` that holds its file's name.
 
 **Threads.** The toolkit's window loop (winit) can be made once in a process and only on the thread the process
 started on. With `--consent toolkit`, `main` serves the pipe from a second thread and gives its own to the window
@@ -789,7 +794,10 @@ the rig changes above:
   request declined and the window hidden but still a window. The thread must be parked: it answers no message and
   uses no time. The broker must stay alive, ask the next dialog with the TaskDialog and end with 0, and nothing
   may run. Unit-tested without a window: the hook moved into `stop_on_panic`, and a panic on a marked thread
-  declines, takes the window and parks the thread (`service::tests`).
+  declines, takes the window and parks the thread (`service::tests`). It covers one panic site, the top of the
+  window's `draw`, where the thread holds no lock of winit, AccessKit or softbuffer. A panic deeper in (the painter,
+  AccessKit's tree update, softbuffer's present) is not shown by it: such a lock may be held when the hook hides the
+  window. It is still fail-closed, since the hook marks the toolkit dead and declines before it hides anything.
 - **S-G**: a kill in the middle of a plan: the client or the broker ended while a plan the toolkit dialog approved
   executes. **Deferred until after 1.0** (coordinator, 2026-11-28), for the same reason; the journal's recovery after
   a kill is the same for both dialogs and is covered by `m3-recover`. **Prepared 2026-12-02** (branch
