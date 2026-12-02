@@ -20,14 +20,14 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThrea
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_F4};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CWPSTRUCT, CallNextHookEx, EnumChildWindows, EnumWindows, FLASHW_ALL, FLASHW_TIMERNOFG,
-    FLASHWINFO, FindWindowExW, FlashWindowEx, GA_ROOT, GetAncestor, GetCursorPos, GetWindowRect,
-    GetWindowThreadProcessId, HC_ACTION, HCBT_CREATEWND, HHOOK, HOOKPROC, HWND_MESSAGE,
-    ISMEX_NOSEND, InSendMessageEx, MSG, SC_CLOSE, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
-    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    WH_CALLWNDPROC, WH_CBT, WH_GETMESSAGE, WH_KEYBOARD, WINDOWS_HOOK_ID, WM_CLOSE, WM_NCDESTROY,
-    WM_NULL, WM_SYSCOMMAND,
+    CWPSTRUCT, CallNextHookEx, CreateWindowExW, DestroyWindow, EnumChildWindows, EnumWindows,
+    FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FindWindowExW, FlashWindowEx, GA_PARENT, GA_ROOT,
+    GetAncestor, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HCBT_CREATEWND,
+    HHOOK, HOOKPROC, HWND_MESSAGE, ISMEX_NOSEND, InSendMessageEx, MSG, SC_CLOSE, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WH_GETMESSAGE, WH_KEYBOARD, WINDOWS_HOOK_ID,
+    WM_CLOSE, WM_NCDESTROY, WM_NULL, WM_SYSCOMMAND,
 };
 use windows_sys::core::BOOL;
 
@@ -360,17 +360,76 @@ fn subclass_thread_windows(install: bool) -> bool {
     if unsafe { EnumWindows(Some(visit_root), context) } == 0 {
         sweep.ok = false;
     }
-    let mut hwnd = null_mut();
-    loop {
-        // SAFETY: HWND_MESSAGE enumerates the message-only roots; no strings are supplied.
-        hwnd = unsafe { FindWindowExW(HWND_MESSAGE, hwnd, null(), null()) };
-        if hwnd.is_null() {
-            break;
-        }
-        // SAFETY: use the same borrowed sweep as for the desktop roots.
-        unsafe { visit_root(hwnd, context) };
+    let complete = enum_message_windows(|hwnd| {
+        // SAFETY: the enumeration is synchronous and `context` belongs to this sweep.
+        unsafe { visit_window(hwnd, context) };
+    });
+    complete && sweep.ok
+}
+
+/// `HWND_MESSAGE` is a pseudo-handle; neither it nor `EnumThreadWindows` enumerates
+/// message-only windows. Keep a window of our own alive to get the real parent HWND. Win32's
+/// `EnumChildWindows` walk skips destroyed entries without relying on a surviving cursor;
+/// the creation hook already covers windows made after the walk starts.
+fn enum_message_windows<F: FnMut(HWND)>(visit: F) -> bool {
+    struct Walk<F> {
+        anchor: HWND,
+        saw_anchor: bool,
+        visit: F,
     }
-    sweep.ok
+
+    unsafe extern "system" fn next<F: FnMut(HWND)>(hwnd: HWND, context: LPARAM) -> BOOL {
+        // SAFETY: EnumChildWindows calls back synchronously with the live Walk.
+        let walk = unsafe { &mut *(context as *mut Walk<F>) };
+        if hwnd == walk.anchor {
+            walk.saw_anchor = true;
+        } else {
+            (walk.visit)(hwnd);
+        }
+        1
+    }
+
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    // SAFETY: STATIC is a predefined class; this window belongs to the calling thread.
+    let anchor = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    if anchor.is_null() {
+        return false;
+    }
+    let mut walk = Walk {
+        anchor,
+        saw_anchor: false,
+        visit,
+    };
+    // SAFETY: the anchor stays live until enumeration returns; Walk is borrowed only by the
+    // synchronous callback. Require it to see the anchor since EnumChildWindows has no useful
+    // success return. A missing parent or incomplete setup must fail closed.
+    unsafe {
+        let parent = GetAncestor(anchor, GA_PARENT);
+        if !parent.is_null() {
+            EnumChildWindows(
+                parent,
+                Some(next::<F>),
+                (&mut walk as *mut Walk<F>) as LPARAM,
+            );
+        }
+        DestroyWindow(anchor);
+    }
+    walk.saw_anchor
 }
 
 unsafe extern "system" fn visit_root(hwnd: HWND, context: LPARAM) -> BOOL {
@@ -511,6 +570,25 @@ pub(crate) mod tests {
         assert!(!center_on(0, (0, 0, 800, 600)));
         assert!(!raise(0));
         hide(0);
+    }
+
+    #[test]
+    fn message_only_walk_continues_after_the_current_window_is_destroyed() {
+        let first = HiddenWindow::create(0, HWND_MESSAGE);
+        let second = HiddenWindow::create(0, HWND_MESSAGE);
+        let mut destroyed = false;
+        let mut saw_survivor = false;
+        let complete = enum_message_windows(|hwnd| {
+            if hwnd == first.0 || hwnd == second.0 {
+                if destroyed {
+                    saw_survivor = true;
+                } else {
+                    // SAFETY: this fixture window belongs to the enumerating thread.
+                    destroyed = unsafe { DestroyWindow(hwnd) } != 0;
+                }
+            }
+        });
+        assert!(complete && destroyed && saw_survivor);
     }
 
     pub(crate) struct HiddenWindow(pub HWND);

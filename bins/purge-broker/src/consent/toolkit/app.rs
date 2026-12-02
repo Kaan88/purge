@@ -438,6 +438,8 @@ impl<D: Desk> App for ConsentApp<D> {
         // The pinned toolkit's host owns the EventLoopBuilder and does not expose with_msg_hook.
         // Guard the consent thread before showing a prompt. Start the contrast watcher here
         // so its separate thread is guarded too; the host supplies its actual wake after start.
+        // Keep the host's AccessKit adapter alive for the guarded window's lifetime: its
+        // window-procedure swap at teardown would evict our subclass while the window is live.
         let Some((hwnd, filter)) = Self::hwnd(cx).and_then(|hwnd| {
             let mut guard = topwindow::ConsentCloseGuard::install(hwnd).ok()?;
             mdshared_ui::platform::watch_contrast(|| {});

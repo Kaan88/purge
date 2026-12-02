@@ -559,6 +559,9 @@ these messages when [`InSendMessageEx`](https://learn.microsoft.com/en-us/window
 reports a cross-thread send. Both checks cover the consent thread's top-level, child, and message-only windows,
 including winit's event-target window. `WH_CBT` installs the subclass on new windows before `WM_NCCREATE`.
 The toolkit's contrast watcher runs on a separate thread; the broker also installs the guard there before showing consent.
+For windows already present, the guard enumerates the real message-only parent through a temporary window it owns.
+The child walk skips windows destroyed during enumeration; the guard refuses startup if it cannot see its own
+anchor. IME windows owned by a guarded thread receive the same subclass.
 The toolkit installs it before showing a prompt because the pinned `mdshared_ui::host::run` owns the winit builder
 and does not expose `with_msg_hook`. TaskDialog installs it in `TDN_CREATED`, before publishing the HWND or reporting
 the dialog shown, and holds it until `TaskDialogIndirect` returns. If installation fails, the TaskDialog requests
