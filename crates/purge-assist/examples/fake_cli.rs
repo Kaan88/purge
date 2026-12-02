@@ -174,6 +174,10 @@ fn main() {
         let mut features = vec![
             ("shell_tool", "stable", true),
             ("unified_exec", "stable", true),
+            ("unified_exec_tty", "stable", true),
+            ("code_mode_host", "stable", true),
+            ("js_repl", "under development", true),
+            ("view_image", "stable", true),
             ("browser_use", "stable", true),
             ("secret_auth_storage", "stable", true),
             ("collaboration_modes", "removed", true),
@@ -186,7 +190,10 @@ fn main() {
             features.push(("danger_tool", "stable", true));
         }
         for (name, stage, on) in features {
-            let on = on && (name == "danger_tool" || !disabled.contains(&name));
+            // Codex 0.170.0 ignores the override for the execution backend.
+            let ignores_disable = matches!(name, "unified_exec" | "danger_tool")
+                || (mode == "codex-shell-on" && name == "shell_tool");
+            let on = on && (ignores_disable || !disabled.contains(&name));
             let _ = writeln!(out, "{name:<40} {stage:<18} {on}");
         }
         return;
@@ -226,6 +233,13 @@ fn main() {
             std::process::exit(1);
         }
         _ => {
+            let _ = writeln!(
+                out,
+                "{}",
+                event(serde_json::json!({ "type": "item.completed",
+                "item": { "id": "warning", "type": "error",
+                    "message": "Code Mode is unavailable because code-mode host is disabled" } }))
+            );
             let _ = writeln!(
                 out,
                 "{}",

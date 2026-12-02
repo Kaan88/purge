@@ -391,7 +391,7 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
             address: service.to_owned(),
         },
         Failure::Tls { .. } => FailReason::Error(text::FAILED_TLS.into()),
-        Failure::KeyMissing => FailReason::Setup(text::FAILED_KEY_MISSING),
+        Failure::KeyMissing => FailReason::Setup(text::FAILED_KEY_MISSING.into()),
         Failure::KeyRefused => FailReason::KeyRefused,
         Failure::Declined => FailReason::Declined,
         Failure::BadAnswer(_) => FailReason::BadAnswer,
@@ -403,11 +403,17 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
             status,
             message: plain_text(&message, 200).0,
         },
-        Failure::Config(_) => FailReason::Setup(text::FAILED_CONFIG),
-        Failure::BadView(_) => FailReason::Setup(text::FAILED_VIEW),
-        Failure::Outbox(_) => FailReason::Setup(text::FAILED_OUTBOX),
-        Failure::CliMissing { .. } => FailReason::Setup(text::FAILED_CLI_MISSING),
-        Failure::CliRefused(_) => FailReason::Setup(text::FAILED_CLI_REFUSED),
+        Failure::Config(_) => FailReason::Setup(text::FAILED_CONFIG.into()),
+        Failure::BadView(_) => FailReason::Setup(text::FAILED_VIEW.into()),
+        Failure::Outbox(_) => FailReason::Setup(text::FAILED_OUTBOX.into()),
+        Failure::CliMissing { .. } => FailReason::Setup(text::FAILED_CLI_MISSING.into()),
+        Failure::CliRefused(_) => FailReason::Setup(text::FAILED_CLI_REFUSED.into()),
+        Failure::CodexFeatureOn(name) => {
+            FailReason::Setup(text::failed_codex_feature_on(&name).into())
+        }
+        Failure::CodexFeatureUnverified(name) => {
+            FailReason::Setup(text::failed_codex_feature_unverified(name).into())
+        }
         Failure::ToolUse(name) => FailReason::Error(text::failed_claude_tool_call(&name).into()),
         Failure::ClaudeRefused(reason) => {
             let message = match reason {
@@ -546,7 +552,7 @@ impl Link {
             AssistRequest::GetView(p) => {
                 if !self.assist_call(PipeCall::AgentView(p), BrokerWork::View) {
                     a.pane
-                        .on_failure(Some(FailReason::Setup(text::FAILED_SCAN_CLOSED)));
+                        .on_failure(Some(FailReason::Setup(text::FAILED_SCAN_CLOSED.into())));
                 }
             }
             AssistRequest::Prepare { task } => {
@@ -629,7 +635,7 @@ impl Link {
                     }
                 } else {
                     a.pane
-                        .on_failure(Some(FailReason::Setup(text::FAILED_DRAFT_CHANGED)));
+                        .on_failure(Some(FailReason::Setup(text::FAILED_DRAFT_CHANGED.into())));
                 }
             }
             AssistRequest::Stop => {
@@ -716,7 +722,7 @@ impl Link {
             }
             (BrokerWork::View, _) => {
                 a.pane
-                    .on_failure(Some(FailReason::Setup(text::FAILED_SCAN_VIEW)));
+                    .on_failure(Some(FailReason::Setup(text::FAILED_SCAN_VIEW.into())));
                 false
             }
             (BrokerWork::Annotate(rev), Ok(Answer::AgentAnnotated(result))) => {
@@ -936,6 +942,24 @@ mod tests {
                 .text(),
             "Codex reported an activity Purge doesn't allow (command_execution). Purge stopped the run and discarded any answer. Codex may already have received the request."
         );
+    }
+
+    #[test]
+    fn codex_precheck_names_the_feature_and_says_nothing_was_sent() {
+        for (failure, expected) in [
+            (
+                Failure::CodexFeatureOn("shell_tool".into()),
+                "Codex keeps a feature on that Purge can't turn off (shell_tool). Nothing was sent.",
+            ),
+            (
+                Failure::CodexFeatureUnverified("code_mode_host"),
+                "Purge couldn't verify that Codex turned off a feature (code_mode_host). Nothing was sent.",
+            ),
+        ] {
+            let reason = pane_failure(failure, "").unwrap();
+            assert!(matches!(reason, FailReason::Setup(_)));
+            assert_eq!(reason.text(), expected);
+        }
     }
 
     #[test]

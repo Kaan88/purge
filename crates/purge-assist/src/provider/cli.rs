@@ -15,19 +15,23 @@
 //!    The user's saved OAuth login is still used. Sign-in that depends on settings, such as an
 //!    `apiKeyHelper` or a base URL in `env`, can fail. `--bare` would also skip OAuth. Codex:
 //!    `exec --ephemeral --ignore-user-config --ignore-rules --sandbox read-only
-//!    --skip-git-repo-check`, every feature it lists `--disable`d (whatever its state, since the list
-//!    is read with the user's config and the run ignores it) except a short list that has nothing
-//!    to do with tools or that enforces the sandbox ([`CODEX_KEEP`]), and `-c` overrides for the
-//!    tools that are not features (web search, image viewing, apply_patch, MCP servers, project
-//!    docs). Both run in the Windows system folder (`System32`): only administrators can write there,
-//!    so no other account can plant a project's settings, hooks or memory files in it or above it
+//!    --skip-git-repo-check`, `--disable` for every live feature it lists (whatever its state,
+//!    since the list is read with the user's config and the run ignores it) except the auth,
+//!    connection and sandbox features in [`CODEX_KEEP`], and `-c` overrides for web search, MCP
+//!    servers and project docs. The feature list covers image viewing and the read-only sandbox
+//!    blocks writes. Both run in the Windows system folder (`System32`). Only administrators can
+//!    write there, so no other account can plant settings, hooks or memory files in it or above it
 //!    under a folder the CLI reads, and its name holds no user name. The process starts suspended and
 //!    is put into a job object before it runs, so its whole tree ends on "Stop", at the time limit,
 //!    or when it exits (a leftover child holding the output pipes is ended with it).
 //! 2. **A check of the version before every run** (cached while the program file is unchanged):
 //!    Claude's `--help` must list every flag above, or the provider refuses with the missing flag
-//!    named; Codex's `exec --help` likewise, and `features list` under the final flags must show no
-//!    enabled feature outside [`CODEX_KEEP`], or the provider refuses naming it.
+//!    named; Codex's `exec --help` likewise. Codex's `features list` under the final overrides
+//!    must show no enabled feature outside [`CODEX_KEEP`] and [`CODEX_INERT`]. Codex 0.170.0
+//!    keeps `unified_exec` enabled even when asked to disable it. Purge accepts that backend
+//!    only if its front tools are listed as off, including related features if advertised.
+//!    Under these flags, the coordinator saw no command item and the CLI logged that the code-mode
+//!    host was disabled.
 //! 3. **A watch on the answer stream.** Claude runs with `--output-format stream-json`: its `init`
 //!    event must list its tools (none but `StructuredOutput`, how `--json-schema` answers), its MCP
 //!    servers (none), and no skill and no plugin but Claude Code's built-in ones (agents are not
@@ -166,8 +170,7 @@ const CODEX_REQUIRED: [&str; 10] = [
 ];
 
 /// Codex features left as they are: sign-in storage, the connection's own plumbing, and the features
-/// that enforce its sandbox (turning one off would only weaken it). Every other feature it lists is
-/// turned off for the run.
+/// that enforce its sandbox (turning one off would only weaken it).
 pub const CODEX_KEEP: [&str; 9] = [
     "secret_auth_storage",
     "enable_request_compression",
@@ -180,13 +183,43 @@ pub const CODEX_KEEP: [&str; 9] = [
     "use_legacy_landlock",
 ];
 
+/// Backends that may remain on only when their front tools are verified off. Purge still asks
+/// Codex to disable these along with the other features outside `CODEX_KEEP`.
+const CODEX_INERT: [&str; 1] = ["unified_exec"];
+
+/// The front tools that must be listed as off to accept `unified_exec` on.
+const CODEX_EXEC_FRONT_TOOLS: [&str; 3] = ["shell_tool", "code_mode_host", "unified_exec_tty"];
+
+/// Other shell, execution, Code Mode and JS REPL flags found in Codex 0.170.0. Versions differ
+/// in which ones they advertise. A live flag in the first list must be checked in the second.
+const CODEX_EXEC_RELATED: &[&str] = &[
+    "shell_zsh_fork",
+    "unified_exec_zsh_fork",
+    "shell_snapshot",
+    "login_shell_package_path",
+    "powershell_shell_version",
+    "shell_snapshot_v2",
+    "deferred_executor",
+    "js_repl",
+    "stable_environment_tools",
+    "code_mode",
+    "code_mode_tool_search",
+    "code_mode_buffered_exec",
+    "code_mode_host_grpc",
+    "code_mode_host_output_truncation",
+    "code_mode_prewarm",
+    "code_mode_interrupt",
+    "code_mode_tool_description_first",
+    "code_mode_only",
+    "code_mode_only_strict_3p_tools",
+    "js_repl_tools_only",
+];
+
 /// `-c` overrides for Codex's tools that are not features.
-const CODEX_CONFIG: [&str; 8] = [
+const CODEX_CONFIG: [&str; 6] = [
     "approval_policy=\"never\"",
     "web_search=\"disabled\"",
     "tools.web_search=false",
-    "tools.view_image=false",
-    "include_apply_patch_tool=false",
     "project_doc_max_bytes=0",
     "mcp_servers={}",
     "history.persistence=\"none\"",
@@ -313,14 +346,7 @@ impl Cli {
                     args.push(name.clone());
                 }
                 let after = parse_features(&self.capture_owned(&args, &run)?);
-                if let Some(f) = after.iter().find(|f| {
-                    f.on && f.stage != "removed" && !CODEX_KEEP.contains(&f.name.as_str())
-                }) {
-                    return Err(Failure::CliRefused(format!(
-                        "codex keeps the feature {} on, so it cannot be held to no tools",
-                        plain_line(&f.name, 64)
-                    )));
-                }
+                verify_codex_features(&listed, &after)?;
                 disable
             }
         };
@@ -398,6 +424,41 @@ pub(crate) fn parse_features(text: &str) -> Vec<Feature> {
             })
         })
         .collect()
+}
+
+fn verify_codex_features(before: &[Feature], after: &[Feature]) -> Result<(), Failure> {
+    let live = after.iter().filter(|f| f.stage != "removed");
+    if live.clone().next().is_none() {
+        return Err(Failure::CliRefused(
+            "Codex listed no active features after Purge applied its overrides".into(),
+        ));
+    }
+    // Any enabled non-kept feature other than the named backend fails, even if the CLI added it
+    // after the first listing and Purge did not know to pass `--disable` for it.
+    if let Some(feature) = live.clone().filter(|f| f.on).find(|f| {
+        let name = f.name.as_str();
+        !CODEX_KEEP.contains(&name) && !CODEX_INERT.contains(&name)
+    }) {
+        return Err(Failure::CodexFeatureOn(ident(&feature.name)));
+    }
+    if live
+        .clone()
+        .any(|f| f.on && CODEX_INERT.contains(&f.name.as_str()))
+    {
+        let related = CODEX_EXEC_RELATED.iter().copied().filter(|name| {
+            before
+                .iter()
+                .any(|f| f.name == *name && f.stage != "removed")
+        });
+        if let Some(name) = CODEX_EXEC_FRONT_TOOLS
+            .into_iter()
+            .chain(related)
+            .find(|name| !after.iter().any(|f| f.name == *name && !f.on))
+        {
+            return Err(Failure::CodexFeatureUnverified(name));
+        }
+    }
+    Ok(())
 }
 
 fn codex_config_args() -> Vec<String> {

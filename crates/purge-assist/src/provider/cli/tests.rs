@@ -281,7 +281,7 @@ fn missing_and_unusable_programs_are_clear_states() {
 }
 
 #[test]
-fn codex_runs_with_every_tool_feature_off() {
+fn codex_runs_with_unified_exec_on_but_its_front_tools_off() {
     let (dir, exe) = install(CliKind::Codex, "codex-ok");
     let a = assistant(CliKind::Codex, &exe, &dir);
     let prepared = a.prepare(&Task::Review, &sample_view()).unwrap();
@@ -289,6 +289,7 @@ fn codex_runs_with_every_tool_feature_off() {
     assert_eq!(answer.out.flags.len(), 1);
 
     let log = calls(&dir);
+    assert_eq!(log.len(), 4);
     assert_eq!(log[0].0, ["exec", "--help"]);
     assert_eq!(&log[1].0[..2], ["features", "list"]);
     let verify = &log[2].0;
@@ -301,6 +302,10 @@ fn codex_runs_with_every_tool_feature_off() {
     for name in [
         "shell_tool",
         "unified_exec",
+        "unified_exec_tty",
+        "code_mode_host",
+        "js_repl",
+        "view_image",
         "browser_use",
         "multi_agent",
         "memories",
@@ -326,8 +331,14 @@ fn codex_runs_with_every_tool_feature_off() {
         assert!(args.iter().any(|a| a == flag), "{flag} missing");
     }
     assert!(follows(args, "--sandbox", "read-only"));
-    assert!(follows(args, "-c", "web_search=\"disabled\""));
     assert!(follows(args, "-c", "mcp_servers={}"));
+    for (args, _) in &log[1..] {
+        assert!(follows(args, "-c", "web_search=\"disabled\""));
+        assert!(follows(args, "-c", "tools.web_search=false"));
+        assert!(!args.iter().any(|arg| {
+            arg.contains("include_apply_patch_tool") || arg.contains("tools.view_image")
+        }));
+    }
     assert_system_folder(cwd);
     let system = super::neutral_dir().unwrap().display().to_string();
     assert!(follows(args, "--cd", &system));
@@ -336,17 +347,46 @@ fn codex_runs_with_every_tool_feature_off() {
 }
 
 #[test]
-fn a_codex_that_keeps_a_feature_on_is_refused() {
-    let (dir, exe) = install(CliKind::Codex, "codex-stubborn");
-    let a = assistant(CliKind::Codex, &exe, &dir);
-    let e = a
-        .run(&Task::Review, &sample_view(), &Cancel::new())
-        .unwrap_err();
-    assert!(
-        matches!(&e, Failure::CliRefused(why) if why.contains("danger_tool")),
-        "{e:?}"
+fn codex_refuses_an_enabled_front_tool_or_unknown_feature_before_sending() {
+    for (mode, feature) in [
+        ("codex-shell-on", "shell_tool"),
+        ("codex-stubborn", "danger_tool"),
+    ] {
+        let (dir, exe) = install(CliKind::Codex, mode);
+        let a = assistant(CliKind::Codex, &exe, &dir);
+        let e = a
+            .run(&Task::Review, &sample_view(), &Cancel::new())
+            .unwrap_err();
+        assert_eq!(e, Failure::CodexFeatureOn(feature.into()), "{mode}");
+        assert_eq!(e.state(), FailState::Setup);
+        assert_eq!(calls(&dir).len(), 3, "only help and feature listings");
+        assert!(!dir.0.join("stdin.txt").exists());
+    }
+}
+
+#[test]
+fn codex_needs_the_front_tools_accounted_for_to_accept_an_enabled_backend() {
+    let before = super::parse_features(
+        "unified_exec stable true\nshell_tool stable true\ncode_mode_host stable true\n\
+         unified_exec_tty stable true\njs_repl under development true",
     );
-    assert!(!dir.0.join("stdin.txt").exists());
+    let mut after = before.clone();
+    for feature in &mut after[1..] {
+        feature.on = false;
+    }
+    assert_eq!(super::verify_codex_features(&before, &after), Ok(()));
+    for name in [
+        "shell_tool",
+        "code_mode_host",
+        "unified_exec_tty",
+        "js_repl",
+    ] {
+        let missing: Vec<_> = after.iter().filter(|f| f.name != name).cloned().collect();
+        assert_eq!(
+            super::verify_codex_features(&before, &missing),
+            Err(Failure::CodexFeatureUnverified(name))
+        );
+    }
 }
 
 #[test]

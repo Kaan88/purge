@@ -312,6 +312,12 @@ pub enum Failure {
     /// Purge refuses to run the CLI: it cannot be held to "no tools", or the file is not a program.
     #[error("Purge will not run this CLI: {0}")]
     CliRefused(String),
+    /// Codex left a disallowed feature enabled during the check.
+    #[error("Codex kept the feature {0} on during the check")]
+    CodexFeatureOn(String),
+    /// Codex did not report a front tool as off during the check.
+    #[error("Codex did not verify that the feature {0} was off")]
+    CodexFeatureUnverified(&'static str),
     /// Claude reported a disallowed tool call.
     #[error("Claude reported a call to the tool {0}")]
     ToolUse(String),
@@ -341,7 +347,9 @@ impl Failure {
             | Failure::BadView(_)
             | Failure::Outbox(_)
             | Failure::CliMissing { .. }
-            | Failure::CliRefused(_) => FailState::Setup,
+            | Failure::CliRefused(_)
+            | Failure::CodexFeatureOn(_)
+            | Failure::CodexFeatureUnverified(_) => FailState::Setup,
             Failure::Redirected { .. }
             | Failure::Service { .. }
             | Failure::ToolUse(_)

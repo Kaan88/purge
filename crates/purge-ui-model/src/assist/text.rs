@@ -195,6 +195,14 @@ pub fn failed_claude_tool_call(name: &str) -> String {
     ))
 }
 
+pub fn failed_codex_feature_on(name: &str) -> String {
+    format!("Codex keeps a feature on that Purge can't turn off ({name}). Nothing was sent.")
+}
+
+pub fn failed_codex_feature_unverified(name: &str) -> String {
+    format!("Purge couldn't verify that Codex turned off a feature ({name}). Nothing was sent.")
+}
+
 pub fn failed_codex_item(name: &str) -> String {
     format!(
         "Codex reported an activity Purge doesn't allow ({name}). Purge stopped the run and discarded any answer. Codex may already have received the request."
