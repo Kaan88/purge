@@ -143,8 +143,24 @@ pub fn review_buttons(ui: &mut Ui, m: &Model, right: f32, cy: f32) -> f32 {
             None,
             l.weak_count() > 0,
         ),
+        (
+            id("AssistantToggle"),
+            purge_ui_model::assist::text::TOGGLE,
+            if m.assist.open {
+                Style::Accent
+            } else {
+                Style::Subtle
+            },
+            None,
+            true,
+        ),
     ];
-    ui.buttons_right(right, cy - BUTTON_H / 2.0, &list)
+    let count = if m.assist.pane.toggle_visible(&m.assist.settings) {
+        list.len()
+    } else {
+        list.len() - 1
+    };
+    ui.buttons_right(right, cy - BUTTON_H / 2.0, &list[..count])
 }
 
 /// The page's bars from `y`; returns the y under them.
@@ -578,8 +594,20 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
     let mut y = area.y;
 
     let fy = area.bottom() - FOOTER_H;
-    let side_w = 330.0_f32.min(w * 0.36);
-    let col_w = w - side_w - 16.0;
+    let assist_on = m.assist.open && m.assist.pane.toggle_visible(&m.assist.settings);
+    let assist_w = if assist_on {
+        380.0_f32.min(w * 0.52)
+    } else {
+        0.0
+    };
+    let show_details = !assist_on || w >= 1150.0;
+    let list_and_detail = w - if assist_on { assist_w + 12.0 } else { 0.0 };
+    let side_w = if show_details {
+        330.0_f32.min(list_and_detail * 0.36)
+    } else {
+        0.0
+    };
+    let col_w = list_and_detail - if show_details { side_w + 16.0 } else { 0.0 };
     let foot = l.footer();
     let bands = l.band_summary();
 
@@ -711,8 +739,14 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
 
     let list = Rect::new(left, y, col_w, fy - 12.0 - y);
     items(ui, m, v, list);
-    let pane = Rect::new(right - side_w, card.y, side_w, fy - 12.0 - card.y);
-    evidence(ui, l, pane);
+    if show_details {
+        let pane = Rect::new(left + col_w + 16.0, card.y, side_w, fy - 12.0 - card.y);
+        evidence(ui, m, pane);
+    }
+    if assist_on {
+        let pane = Rect::new(right - assist_w, card.y, assist_w, fy - 12.0 - card.y);
+        super::assist::pane(ui, m, v, pane, !show_details);
+    }
 
     // The footer: what is ticked, the delete box, and the one button that moves it.
     let foot_r = Rect::new(area.x + 1.0, fy, area.w - 1.0, FOOTER_H);
@@ -789,7 +823,7 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
         &foot.move_text,
         Style::Accent,
         None,
-        foot.move_enabled,
+        foot.move_enabled && !m.assist.refreshing,
     );
     // The WinUI button's text block, which the VM rig reads for the count.
     ui.reg(id("MoveText"), move_r, Role::Text, &foot.move_text, false);
@@ -961,6 +995,33 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 } else {
                     item.why.clone()
                 };
+                let mut why = why;
+                if m.assist.pane.toggle_visible(&m.assist.settings)
+                    && l.assist_badge(&item.candidate_id, m.assist.pane.marks())
+                {
+                    let suggested = m
+                        .assist
+                        .pane
+                        .mark(&item.candidate_id)
+                        .is_some_and(|mark| mark.suggested);
+                    let label = if suggested {
+                        "Suggested"
+                    } else {
+                        purge_ui_model::assist::text::AI_BADGE
+                    };
+                    let bw = ui.chip_w(label);
+                    ui.chip(rr.right() - bw - 9.0, cy + 12.0, label, Tone::Outline);
+                    ui.reg(
+                        Id("AssistBadge", n),
+                        Rect::new(rr.right() - bw - 9.0, cy + 2.0, bw, 20.0),
+                        Role::Text,
+                        label,
+                        false,
+                    );
+                    if suggested {
+                        why.push_str(" · suggested");
+                    }
+                }
                 let why = ui.p.elide(Face::Ui, 12.0, &why, tw);
                 ui.p.text(Face::Ui, 12.0, tx, cy + 10.0, &why, pal.muted, tw);
             }
@@ -987,7 +1048,8 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
 }
 
 /// Why Purge thinks the selected item is a leftover, and what moving it means.
-fn evidence(ui: &mut Ui, l: &LeftoversModel, r: Rect) {
+fn evidence(ui: &mut Ui, m: &Model, r: Rect) {
+    let l = &m.flow.leftovers;
     let pal = ui.pal;
     ui.card(r);
     let x = r.x + 18.0;
@@ -1068,6 +1130,23 @@ fn evidence(ui: &mut Ui, l: &LeftoversModel, r: Rect) {
         false,
     );
     y += h + 10.0;
+    if m.assist.pane.toggle_visible(&m.assist.settings)
+        && let Some(candidate) = l.selected()
+    {
+        if let Some(note) = l.assist_note(candidate, m.assist.pane.marks()) {
+            let h = ui.p.paragraph(Face::Ui, 12.5, x, y, w, note, pal.text);
+            ui.reg(
+                id("DAssistNote"),
+                Rect::new(x, y, w, h),
+                Role::Text,
+                note,
+                false,
+            );
+            y += h + 6.0;
+        }
+        super::assist::ask_item(ui, m, x, y);
+        y += BUTTON_H + 8.0;
+    }
     // M4: why Purge does not tick it (another user's, the user's rule, a new scanner, a pack,
     // Tidy-up), what can be done elsewhere about a report-only row, and "Always keep this".
     for (k, note) in d.notes.iter().enumerate() {

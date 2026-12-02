@@ -242,6 +242,7 @@ pub struct Toast {
 }
 
 pub struct View {
+    pub assist: crate::screens::assist::AssistView,
     pub search: TextField,
     /// All of the search field's input (`textfield::FieldInput`): click, drag with edge
     /// scrolling, double and triple click, Shift+click, the right-click edit menu, the keys, and
@@ -329,6 +330,7 @@ impl View {
             Column::new(4, "Installed", 108.0).fixed(),
         ]);
         View {
+            assist: crate::screens::assist::AssistView::default(),
             search: TextField::new(),
             search_input: FieldInput::new()
                 .labels(EDIT_LABELS)

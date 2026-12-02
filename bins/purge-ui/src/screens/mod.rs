@@ -23,6 +23,7 @@ use crate::model::{Model, Page};
 use crate::ui::{BOX, BUTTON_H, GEAR, Id, Role, SHIELD, Style, Ui, id, within};
 use crate::view::{DD_ALL, DD_RESTORE, View};
 
+pub(crate) mod assist;
 mod history;
 mod leftovers;
 // UI-PAGES2: the bars of the History and Quarantine models.
@@ -85,6 +86,7 @@ pub fn search_live(m: &Model, v: &View) -> bool {
     m.page == Page::Programs
         && v.search_field.is_some()
         && !m.flow.dialog_open()
+        && m.assist.dialog.is_none()
         && v.palette.is_none()
         && v.dds.open().is_none()
 }
@@ -158,6 +160,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     }
     v.page_drawn = !(running && v.page_tx.holds());
     if v.page_drawn {
+        for edit in &mut v.assist.edits {
+            edit.area = None;
+        }
+        v.assist.cards_area = Rect::default();
         let first = ui.ctls.len();
         page(ui, m, v, content, stage.is_some(), flow_body);
         if running {
@@ -203,6 +209,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         } else if m.flow.force.is_some() {
             // M4 F1, F2: the force-remove dialogs (`programs::force_dialog`).
             programs::force_dialog(ui, m, v);
+        } else if m.assist.dialog.is_some() {
+            assist::dialog(ui, &m.assist, &mut v.assist);
         }
     }
     // A force-remove dialog another dialog covers waits its ARM_DELAY again when it shows.
@@ -223,7 +231,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     {
         t.opened.reset();
     }
-    v.dialog_opened = m.flow.dialog_open();
+    v.dialog_opened = m.flow.dialog_open() || m.assist.dialog.is_some();
 
     if let Some(palette) = &mut v.palette {
         ui.modal = true;
@@ -255,6 +263,13 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // The backdrop strength's number box: its edit menu, the same way.
     if m.page == Page::Settings && v.strength_field.is_some() {
         v.strength_input.draw_menu(ui.p, &pal, window);
+    }
+    if !v.dialog_opened && v.palette.is_none() && v.dds.open().is_none() {
+        for edit in &mut v.assist.edits {
+            if edit.area.is_some() {
+                edit.input.draw_menu(ui.p, &pal, window);
+            }
+        }
     }
 }
 

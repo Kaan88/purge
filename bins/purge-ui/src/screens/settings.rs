@@ -154,7 +154,7 @@ fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
             "Privacy",
             vec![row(
                 "Send nothing",
-                "Purge has no telemetry and makes no network request. There is nothing to turn on.",
+                "Purge has no telemetry. The optional assistant asks before sending a request.",
                 Control::Locked(id("SendNothing"), true),
             )],
         ),
@@ -225,6 +225,21 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         "Changes apply at once and are kept for next time",
         w,
     );
+    let shortcut = "Assistant";
+    let shortcut_w = ui.button_w(shortcut, None);
+    ui.button(
+        id("OpenAssistantSettings"),
+        Rect::new(
+            left + w - shortcut_w,
+            content.y + 22.0,
+            shortcut_w,
+            BUTTON_H,
+        ),
+        shortcut,
+        Style::Subtle,
+        None,
+        true,
+    );
 
     let top = content.y + 70.0 + (lk.margin - 28.0);
     let view = Rect::new(
@@ -253,6 +268,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // M4-LEFTOVERS-UI: the cards "Always keep" and "Knowledge packs".
     let keep_h = keep_height(ui, m, w);
     let packs_h = packs_height(ui, m, w);
+    let assist_h = super::assist::settings_height(&m.assist);
     let baseline = m.settings.facts.baseline.as_deref();
     let about_h = ABOUT_H + baseline.map_or(0.0, |_| BASELINE_H);
     let total: f32 = heights
@@ -267,6 +283,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         + GAP
         + packs_h
         + GAP
+        + assist_h
+        + GAP
         + PREVIEW_H
         + LABEL_H
         + about_h
@@ -275,6 +293,12 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         + 24.0;
     v.page_area = view;
     v.page_content = total;
+    v.assist.settings_offset = total - assist_h - 24.0;
+    if m.assist.scroll_to_settings && !v.assist.reveal_settings {
+        v.page_scroll
+            .jump_to(v.assist.settings_offset, total, view.h);
+    }
+    v.assist.reveal_settings = m.assist.scroll_to_settings;
     let off = v
         .page_scroll
         .offset(ui.cx.anim(), "settings-scroll", total, view.h);
@@ -438,6 +462,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             ui.reg(id("Markers"), body, Role::Text, &markers.join("; "), false);
             ui.p.restore(inner);
         }
+    }
+    let assistant = Rect::new(left, y + exp_h + GAP, w, assist_h);
+    if seen(assistant) {
+        super::assist::settings(ui, m, v, assistant, view);
     }
     ui.p.restore(old);
 

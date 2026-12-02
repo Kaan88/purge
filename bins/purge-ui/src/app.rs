@@ -51,6 +51,8 @@ use crate::winplace::Placer;
 use crate::view::DD_COVERS;
 use crate::view::{DD_AFTER, DD_PREF_RESTORE};
 
+mod assist;
+
 const LIST: Id = Id("ProgramList", 0);
 const SEARCH: Id = Id("SearchBox", 0);
 
@@ -249,6 +251,10 @@ impl PurgeApp {
             programs.restore_sort(key, descending);
         }
         let mut model = Model::new(o.prefs, programs, sample);
+        if !sample {
+            model.assist.settings = o.store.load_assistant();
+        }
+        model.assist.editing = model.assist.settings.active().map(|e| e.id);
         // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
         // steps keep the layout they were written for; its records steps show it again
         // (`script_steps::records_steps`).
@@ -263,6 +269,20 @@ impl PurgeApp {
         let keep = o.keep.load();
         model.flow.leftovers.set_keep_rules(keep);
         let mut view = View::new();
+        if let Some(e) = model.assist.settings.active() {
+            view.assist
+                .edit(screens::assist::ADDRESS)
+                .field
+                .set_text(&e.address);
+            view.assist
+                .edit(screens::assist::MODEL)
+                .field
+                .set_text(&e.model);
+            view.assist
+                .edit(screens::assist::NAME)
+                .field
+                .set_text(&e.name);
+        }
         view.dev |= o.script;
         PurgeApp {
             model,
@@ -510,7 +530,9 @@ impl PurgeApp {
     // ---- the controls of the last frame --------------------------------------------------------
 
     fn overlay(&self) -> bool {
-        self.model.flow.dialog_open() || self.view.palette.is_some()
+        self.model.flow.dialog_open()
+            || self.model.assist.dialog.is_some()
+            || self.view.palette.is_some()
     }
 
     /// Whether a press, a release, a wheel turn or the pointer at `x, y` is passed over: it is
@@ -575,7 +597,7 @@ impl PurgeApp {
         } else if self.model.force_folder_open() {
             // M4 F2: the folder dialog starts in its field.
             Some(FORCE_PATH)
-        } else if self.model.flow.force.is_some() {
+        } else if self.model.flow.force.is_some() || self.model.assist.dialog.is_some() {
             // M4 F1: "Not now" is where the keyboard starts, as in every dialog of Purge's.
             Some(id("DialogCloseButton"))
         } else {
@@ -642,6 +664,7 @@ impl PurgeApp {
         let dragging = self.view.strength_input.is_dragging();
         ended |= self.view.strength_input.cancel() || dragging;
         ended |= self.view.strength_num.cancel_press();
+        ended |= self.view.assist.cancel();
         ended
     }
 
@@ -999,6 +1022,8 @@ impl PurgeApp {
             self.view.page_scroll = scroll::SmoothScroll::new();
             // UI-PAGES2: History's and Quarantine's lists scroll with it too.
             self.view.left_scroll = scroll::SmoothScroll::new();
+            self.view.assist.edit(screens::assist::KEY).field.clear();
+            self.model.assist.scroll_to_settings = false;
         }
     }
 
@@ -1024,6 +1049,9 @@ impl PurgeApp {
 
     /// A click, or Enter or Space, on the control `id`.
     pub fn activate(&mut self, cx: &mut Cx<'_, ()>, id: Id) {
+        if self.assist_action(cx, id) {
+            return;
+        }
         let n = id.1 as usize;
         if let Some((page, _)) = NAV.iter().find(|(_, name)| *name == id.0) {
             self.go(*page);
@@ -1251,7 +1279,7 @@ impl PurgeApp {
                 let on = !l.footer().delete_after;
                 l.set_delete_after(on);
             }
-            "MoveButton" => {
+            "MoveButton" if !self.model.assist.refreshing => {
                 let r = self.model.flow.leftovers.click_move();
                 self.model.flow.ltake(r);
             }
@@ -1730,6 +1758,10 @@ impl PurgeApp {
             }
             return;
         }
+        if self.assist_wheel(dy) {
+            cx.request_redraw_all();
+            return;
+        }
         if self.overlay() {
             // The confirmation's body scrolls when it is taller than the window.
             let v = &mut self.view;
@@ -1775,6 +1807,9 @@ impl PurgeApp {
             return self.palette_outcome(cx, o);
         }
         self.focus.key_used();
+        if self.assist_modal_key(&name) {
+            return;
+        }
 
         // An open menu, or the drop-down the keyboard is on, takes its keys first.
         let dd = self
@@ -1810,6 +1845,8 @@ impl PurgeApp {
                 } else if self.model.flow.force.is_some() {
                     // M4: "Not now"; the keyboard goes back to where it was.
                     self.model.flow_force_close();
+                } else if self.model.assist.dialog.is_some() {
+                    self.assist_close_dialog(cx, false);
                 } else if self.focus.is_focused(SEARCH) {
                     if self.view.search.is_empty() {
                         self.focus.focus(LIST);
@@ -2315,7 +2352,13 @@ impl PurgeApp {
             Role::Tab(on) => a11y::tab(label, &author, r, *on, 0),
             Role::Expander(open) => a11y::expander(label, &author, r, *open),
             Role::Text | Role::List => a11y::text(label, &author, r),
-            Role::Edit(value) => a11y::text_input(label, &author, r, value, false),
+            Role::Edit(value) => {
+                let mut node = a11y::text_input(label, &author, r, value, false);
+                if c.id == screens::assist::KEY {
+                    node.set_role(accesskit::Role::PasswordInput);
+                }
+                node
+            }
             Role::Progress(f) => a11y::progress(label, &author, r, *f),
             // UI-FULLFROST.
             Role::Slider(v) => slider_node(label, &author, r, *v, c.disabled),
@@ -2417,6 +2460,16 @@ impl PurgeApp {
                 continue;
             }
             let mut node = Self::node_of(c);
+            if c.id == id("OutboxList") {
+                node.set_role(accesskit::Role::List);
+                node.set_children(
+                    self.ctls
+                        .iter()
+                        .filter(|row| row.id.0 == "OutboxEntry")
+                        .map(|row| a11y::id(&row.id.author()))
+                        .collect::<Vec<_>>(),
+                );
+            }
             // M4 F1: a program whose uninstaller cannot run says why on its disabled Uninstall.
             if c.id == id("DUninstallButton")
                 && let Some(why) = self.model.programs.view.commands.details_no_uninstaller
@@ -2425,6 +2478,10 @@ impl PurgeApp {
             }
             if focused == Some(c.id) {
                 focus = nid;
+            }
+            if c.id.0 == "OutboxEntry" {
+                tree.add(nid, node);
+                continue;
             }
             if let Role::Segment { group, .. } = c.role {
                 // A segmented row: one radio group, named by the row's title, its
@@ -2513,6 +2570,8 @@ impl PurgeApp {
                 screens::takeover_title(t)
             } else if let Some(t) = self.model.force_title() {
                 t
+            } else if self.model.assist.dialog.is_some() && self.view.palette.is_none() {
+                screens::assist::dialog_title(&self.model.assist)
             } else {
                 "Commands".to_string()
             };
@@ -2602,6 +2661,9 @@ impl PurgeApp {
                 self.view.search.set_text(&text);
                 self.model.programs.set_query(&text);
                 self.view.list.jump_top();
+            }
+            a11y::Request::SetValue(node, text) => {
+                self.assist_set_value(node, &text);
             }
             // UI-FULLFROST: the strength slider's RangeValue.
             other => self.slider_request(cx, other),
@@ -2866,6 +2928,7 @@ impl App for PurgeApp {
         self.pump(cx);
         // The link's answer may have opened a dialog or moved the flow off the page.
         self.search_settle(cx);
+        self.assist_settle();
         // The bench's window waits for the icon load to end before it closes.
         if self.bench_close(cx, Instant::now()) {
             return;
@@ -2877,6 +2940,9 @@ impl App for PurgeApp {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, ()>, name: &str) {
+        if self.assist_timer(cx, name) {
+            return;
+        }
         if name == crate::view::FORCE_PATH_TIMER {
             return self.force_timer_fired(cx, name);
         }
@@ -2942,6 +3008,7 @@ impl App for PurgeApp {
         // elsewhere is what ends its drag and closes its menu.
         let taken = !blocked
             && (self.force_event(cx, &event)
+                || self.assist_field_event(cx, &event)
                 || self.strength_event(cx, &event)
                 || self.search_event(cx, &event));
         match event {
@@ -3020,6 +3087,7 @@ impl App for PurgeApp {
         // An action (UIA, Narrator) or the link's answer may have changed the page or opened
         // something over it, with no event the field saw.
         self.search_settle(cx);
+        self.assist_settle();
         self.sync_scope();
         if let Some(place) = &mut self.place {
             place.watch(cx, cx.now());
