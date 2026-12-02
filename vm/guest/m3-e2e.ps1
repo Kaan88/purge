@@ -884,8 +884,10 @@ switch ($Phase) {
             Write-JsonFile (New-E2eDeepScope @($items | ForEach-Object { $_.target })) (Join-Path $W 'deepscope.json') 12
             # e2e-dc3 (DECISIONS 2026-12-02): at 720 s the exec window still caught the maintenance start (~737 s: five
             # TaskCache entries' LastWriteTime and DynamicInfo rewritten within 40 ms, one of them a task setup disabled), so
-            # the floor moves past the burst (730-810 s), as the 2026-11-28 row's revisit clause says.
-            $rec.settle = Wait-M2BootSettle -MaxSec 900 -MinUptimeSec 840
+            # the floor moves past the burst (730-810 s), as the 2026-11-28 row's revisit clause says. e2e-dc4 (DECISIONS
+            # 2026-12-02, second entry): at 840 s, vscode, vscode-user and git caught the firewall policy epoch bump
+            # (SharedAccess\Epoch2 27 -> 28) at 910-911 s uptime in all three; 960 s clears both.
+            $rec.settle = Wait-M2BootSettle -MaxSec 900 -MinUptimeSec 960
             $null = Invoke-M2Snap (Join-Path $W 'snap-a.tsv.gz')
             $null = Invoke-M2Deep @((Join-Path $W 'deepscope.json')) (Join-Path $AD 'deep-a.json')
             Set-StateValue $st 'sessions_before' @(Get-M2Sessions)
