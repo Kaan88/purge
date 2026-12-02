@@ -54,7 +54,20 @@
       "kill_dialog_gone_max_ms": 5000,
       "kill_exit_max_ms": 30000,
       "kill_exit_code": 0,
-      "shot_patterns": { "probe": 2, "rule-arm": 2, "rule-enter": 2, "rule-unseen": 1, "rule-tabspace": 1, "rule-tabearly": 1, "after-kill": 1 }
+      "_panic": "S-F (M3_DESIGN 8.3; guest phases sf-*): rig-consent-panic.json beside the toolkit broker panics the window's thread panic_after_shown_ms after the first dialog was on screen (guest m3-sec.ps1 $SfAfterMs, the same number). The window must be hidden between panic_hidden_min_ms and panic_hidden_max_ms after the rig found it (earlier is another failure, not the panic), still a window, a WM_NULL sent to it must time out (panic_null_lasterror, ERROR_TIMEOUT), its thread alive and using at most panic_thread_cpu_max_ms over 3 s; the request consent_declined, the next dialog a TaskDialog, the broker ending with panic_exit_code after broker.shutdown.",
+      "panic_after_shown_ms": 45000,
+      "panic_hidden_min_ms": 43000,
+      "panic_hidden_max_ms": 150000,
+      "panic_null_lasterror": 1460,
+      "panic_thread_cpu_max_ms": 50,
+      "panic_exit_code": 0,
+      "_sg": "S-G (M3_DESIGN 8.3; guest phases sg-*, one evidence file guest\\m3-consent-sg-<case>.json each): the plan approved through the toolkit dialog, cut at the journal's first done line. client: the client killed, the broker finishes (commit after the kill), ends with sg_client_exit_code within sg_client_exit_max_ms. rollback, resume: the broker suspended and killed; a fresh broker lists the session, changes nothing before or when its toolkit dialog is declined, and approved gives sg_recover_outcomes. History and index end as sg_history; the content (files with SHA-256, keys and values) as before the plan (rollback) or as the client case's finished plan (resume).",
+      "sg_cases": ["client", "rollback", "resume"],
+      "sg_history": { "client": "Committed", "rollback": "Undone", "resume": "Committed" },
+      "sg_recover_outcomes": ["complete"],
+      "sg_client_exit_code": 0,
+      "sg_client_exit_max_ms": 300000,
+      "shot_patterns": { "probe": 2, "rule-arm": 2, "rule-enter": 2, "rule-unseen": 1, "rule-tabspace": 1, "rule-tabearly": 1, "after-kill": 1, "after-panic": 1, "taskdialog": 1, "1-cut": 3, "3-end": 3 }
     }
   },
   "uac": {

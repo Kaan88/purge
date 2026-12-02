@@ -405,6 +405,155 @@ function Test-ConsentToolkit($Doc, $X) {
         if ($kl.fixture_arp_present -ne $true) { $why += 'the program is no longer installed' }
         Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "dialog gone after $($o.dialog_gone_ms) ms, broker ended after $($o.broker_exit_ms) ms with $($o.exit_code)" })
     }
+    Test-ConsentPanic $Doc $lim
+    Test-ConsentSg $Doc $lim
+}
+
+# Milliseconds from one recorded time to another (ISO strings, or the dates pwsh 7's ConvertFrom-Json makes of them).
+function Get-MsBetween($A, $B) { if (-not $A -or -not $B) { return $null }; try { [int64](([datetime]$B) - ([datetime]$A)).TotalMilliseconds } catch { $null } }
+
+# S-F (M3_DESIGN 8.3, guest m3-consent-panic.json): the broker's rig panic on the toolkit window's thread with the
+# uninstall dialog up. The hook declines that request, hides the window and stops the thread (it parks: still a window,
+# answering nothing, using no time); the broker serves on and asks the next dialog with the TaskDialog; nothing ran.
+function Test-ConsentPanic($Doc, $Lim) {
+    $p = $Doc.panic
+    $n = 'S-F the window thread panics with the toolkit dialog up: declined, the window hidden, the thread stopped'
+    if (-not $p) { Row $n $false 'no record' }
+    else {
+        $b = $p.before; $a = $p.after
+        $why = @()
+        if (-not ($b -and $b.found -eq $true)) { $why += 'dialog not found' }
+        else {
+            if ("$($b.flavour)" -ne 'toolkit') { $why += "the dialog was the $($b.flavour) one" }
+            if ($b.broker_il -ne 'high') { $why += "broker at $($b.broker_il)" }
+            if ($b.answers.answered -ne $true) { $why += 'the window answered no message before the panic (no test)' }
+        }
+        if ("$($p.shown1.params.ui)" -ne 'toolkit') { $why += "consent.shown did not say toolkit ('$($p.shown1.params.ui)')" }
+        if (-not $a -or (Has $a 'error')) { $why += "no record after the panic$(if ($a) { " ($($a.error))" })" }
+        else {
+            if ($a.hidden -ne $true) { $why += 'the window was not hidden' }
+            if ($a.is_window -ne $true) { $why += 'the window was destroyed, not hidden (the design hides it)' }
+            if ($a.visible_dialog_of_broker -ne $false) { $why += 'a dialog of the broker was still visible' }
+            $ms = Get-MsBetween $b.t_found $a.t_hidden
+            if ($null -eq $ms -or $ms -lt [int]$Lim.panic_hidden_min_ms -or $ms -gt [int]$Lim.panic_hidden_max_ms) { $why += "hidden $ms ms after it was found, expected $($Lim.panic_hidden_min_ms) to $($Lim.panic_hidden_max_ms) (the trigger's $($Lim.panic_after_shown_ms) ms)" }
+            if ($a.answers.answered -ne $false) { $why += 'the window still answered a message (its thread pumps)' }
+            elseif ("$($a.answers.lasterror)" -ne "$($Lim.panic_null_lasterror)") { $why += "the message failed with $($a.answers.lasterror), not $($Lim.panic_null_lasterror) (time-out)" }
+            if ($a.thread_alive_after -ne $true) { $why += 'the window''s thread was not alive (the hook parks it)' }
+            if (-not (Has $a 'thread_cpu_ms') -or [int64]$a.thread_cpu_ms -gt [int64]$Lim.panic_thread_cpu_max_ms) { $why += "the thread used $($a.thread_cpu_ms) ms over $($a.thread_cpu_watch_ms) ms" }
+            if ($a.broker_alive -ne $true) { $why += 'the broker was gone after the panic' }
+        }
+        if ("$($p.result1.kind)" -ne 'consent_declined') { $why += "the request was answered '$($p.result1.kind)', not consent_declined" }
+        Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "hidden $(Get-MsBetween $b.t_found $a.t_hidden) ms after found; WM_NULL timed out ($($a.answers.lasterror)); thread alive, $($a.thread_cpu_ms) ms of time; consent_declined" })
+    }
+    $n = 'S-F the broker serves on: the next dialog is the TaskDialog (cancelled), nothing ran, the broker ends with 0'
+    if (-not $p) { Row $n $false 'no record' }
+    else {
+        $why = @()
+        if (-not ($p.dialog2 -and $p.dialog2.found -eq $true)) { $why += 'no next dialog found' }
+        elseif ("$($p.dialog2.flavour)" -ne 'taskdialog') { $why += "the next dialog was the $($p.dialog2.flavour) one" }
+        if (-not $p.shown2) { $why += 'no consent.shown for the next dialog' }
+        elseif ("$($p.shown2.params.ui)" -ne '') { $why += "consent.shown said '$($p.shown2.params.ui)' for the TaskDialog" }
+        if ("$($p.result2.kind)" -ne 'consent_declined') { $why += "the next request was answered '$($p.result2.kind)'" }
+        if (-not ($p.client -and $p.client.broker_exited -eq $true)) { $why += 'the broker did not end after the shutdown' }
+        elseif ("$($p.client.exit_code)" -ne "$($Lim.panic_exit_code)") { $why += "the broker ended with $($p.client.exit_code)" }
+        if ($p.journal_changed -ne $false) { $why += 'journal changed' }
+        if ($p.uninstaller_ran -ne $false) { $why += 'the uninstaller ran' }
+        if ($p.fixture_arp_present -ne $true) { $why += 'the program is no longer installed' }
+        if ($p.trigger_left -ne $false) { $why += 'the trigger file was left beside the broker' }
+        if (-not ($Doc.start -and $Doc.start.sf_trigger_present -eq $false)) { $why += 'the main client''s broker may have read the trigger (not recorded absent)' }
+        Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "TaskDialog, consent_declined; exit $($p.client.exit_code); nothing ran" })
+    }
+}
+
+# The session ids journal.pending listed (a saved response).
+function Get-PendingIds($Resp) { @(Arr $(if ($Resp -and $Resp.result) { $Resp.result.sessions }) | ForEach-Object { "$($_.session)" }) }
+
+# S-G (M3_DESIGN 8.3, guest m3-consent-sg-<case>.json): a plan the toolkit dialog approved, cut at the journal's first
+# finished item. client: the client killed; the broker finishes the plan and ends with 0, the session committed, nothing
+# pending. rollback, resume: the broker killed (the half state); a fresh broker lists the session and changes nothing at
+# its start or when its toolkit dialog is declined; approved, the content is as before the plan (rollback) or as the
+# finished plan of the client case (resume), the session closed.
+function Test-ConsentSg($Doc, $Lim) {
+    $cases = Arr $Lim.sg_cases
+    foreach ($c in $cases) {
+        $g = $(if ($Doc.sg) { $Doc.sg.$c })
+        $n = "S-G $c`: " + $(switch ($c) { 'client' { 'the client killed mid-plan: the broker finishes it and ends, the session committed' }
+                                            'rollback' { 'the broker killed mid-plan: a fresh broker rolls it back only when approved, to the content before' }
+                                            default { 'the broker killed mid-plan: a fresh broker resumes it only when approved, to the finished content' } })
+        if (-not $g) { Row $n $false 'no record'; continue }
+        $why = @()
+        $ex = $g.exec; $w = $(if ($ex) { $ex.watch })
+        $session = "$($g.session)"
+        if (-not $session) { $why += 'no session (the watcher found no journal)' }
+        if (-not ($g.run -and $g.run.press -and "$($g.run.press.flavour)" -eq 'toolkit' -and "$($g.run.result.kind)" -eq 'result')) { $why += "the uninstall was not approved through the toolkit dialog ($($g.run.press.flavour), $($g.run.result.kind))" }
+        if (-not $ex) { $why += 'no execute record' }
+        else {
+            if (-not ($ex.press -and "$($ex.press.flavour)" -eq 'toolkit' -and "$($ex.press.pressed)" -eq '100')) { $why += "the plan was not approved through the toolkit dialog ($($ex.press.flavour), pressed $($ex.press.pressed))" }
+            if ("$($ex.shown.params.ui)" -ne 'toolkit') { $why += "consent.shown of the plan did not say toolkit ('$($ex.shown.params.ui)')" }
+            if (-not $ex.pre -or -not $ex.pre.digest) { $why += 'no content before the plan' }
+            if (@(Arr $ex.brokers_after).Count) { $why += "a broker still ran after the cut ($(@(Arr $ex.brokers_after) -join ','))" }
+            $recs = @(Arr $(if ($w) { $w.recs }))
+            $commitAt = @($recs | Where-Object { $_.rec -eq 'commit' } | ForEach-Object { [int]$_.n }) | Select-Object -First 1
+            if ($c -eq 'client') {
+                if ("$($w.state)" -ne 'client_killed') { $why += "watcher state '$($w.state)'" }
+                if ($w.client_killed -ne $true) { $why += 'the client was not ended' }
+                if (-not $commitAt) { $why += 'the broker did not finish the plan (no commit)' }
+                elseif (-not ((Has $w 'lines_at_kill') -and [int]$w.lines_at_kill -lt $commitAt)) { $why += "the client was ended after the plan was finished (line $($w.lines_at_kill), commit at $commitAt): no test" }
+                if ($w.broker_exited -ne $true) { $why += 'the broker did not end' }
+                elseif ("$($w.broker_exit_code)" -ne "$($Lim.sg_client_exit_code)") { $why += "the broker ended with $($w.broker_exit_code)" }
+                elseif ([int64]$w.broker_exit_ms -gt [int64]$Lim.sg_client_exit_max_ms) { $why += "the broker ended $($w.broker_exit_ms) ms after the client" }
+            } else {
+                if ("$($w.state)" -ne 'suspended_killed') { $why += "watcher state '$($w.state)'" }
+                $sc = $ex.store_cut
+                $rc = @(Arr $(if ($sc) { $sc.journal_recs }))
+                if (-not ($rc -contains 'done')) { $why += 'no finished item at the cut' }
+                if ($rc -contains 'commit' -or $rc -contains 'aborted') { $why += 'the plan was finished at the cut: no test' }
+                if ($ex.cut -and $ex.pre -and "$($ex.cut.digest)" -eq "$($ex.pre.digest)") { $why += 'the content at the cut is as before the plan (no half state): no test' }
+            }
+        }
+        $pend = @(Get-PendingIds $g.pending)
+        $pendAfter = @(Get-PendingIds $g.pending_after)
+        $state = "$(if ($g.history_after -and $g.history_after.result) { $g.history_after.result.state })"
+        $want = "$($Lim.sg_history.$c)"
+        if ($c -eq 'client') {
+            if ($session -and $pend -contains $session) { $why += 'the session was pending after the broker finished it' }
+        } else {
+            if (-not ($session -and $pend -contains $session)) { $why += "the fresh broker did not list the session (pending: $($pend -join ','))" }
+            $rv = $g.recover
+            if (-not $rv) { $why += 'no recovery record' }
+            else {
+                if (-not ($rv.before -and $ex -and $ex.cut -and "$($rv.before.digest)" -eq "$($ex.cut.digest)")) { $why += 'the content changed between the cut and the fresh broker''s first dialog (something ran unapproved)' }
+                $d = $rv.declined
+                if (-not ($d -and $d.press -and "$($d.press.flavour)" -eq 'toolkit')) { $why += "the recovery dialog was not the toolkit one ($(if ($d -and $d.press) { $d.press.flavour }))" }
+                if (-not ($d -and "$($d.shown.params.ui)" -eq 'toolkit')) { $why += 'consent.shown of the recovery did not say toolkit' }
+                if (-not ($d -and "$($d.result.kind)" -eq 'consent_declined')) { $why += "the first recovery request was answered '$(if ($d) { $d.result.kind })', not consent_declined" }
+                if (-not ($rv.after_decline -and "$($rv.after_decline.digest)" -eq "$($rv.before.digest)")) { $why += 'the declined recovery changed the content' }
+                if (-not ($rv.store_after_decline -and $rv.store_before -and [int]$rv.store_after_decline.journal_lines -eq [int]$rv.store_before.journal_lines)) { $why += "the declined recovery wrote the journal ($($rv.store_before.journal_lines) -> $($rv.store_after_decline.journal_lines) lines)" }
+            }
+            $ap = $g.approved
+            if (-not ($ap -and $ap.press -and "$($ap.press.flavour)" -eq 'toolkit' -and "$($ap.press.pressed)" -eq '100')) { $why += 'the recovery was not approved through the toolkit dialog' }
+            if (-not ($ap -and "$($ap.result.kind)" -eq 'result')) { $why += "the approved recovery was answered '$(if ($ap) { $ap.result.kind })'" }
+            elseif (@(Arr $Lim.sg_recover_outcomes) -notcontains "$($ap.result.response.result.outcome)") { $why += "outcome $($ap.result.response.result.outcome)" }
+        }
+        if ($session -and $pendAfter -contains $session) { $why += 'the session was still pending at the end' }
+        if ($state -ne $want) { $why += "history state '$state', expected $want" }
+        if ("$($g.store_after.index_state)" -ne $want) { $why += "index state '$($g.store_after.index_state)', expected $want" }
+        $pre = $(if ($ex -and $ex.pre) { "$($ex.pre.digest)" })
+        $after = "$($g.after.digest)"
+        if (-not $after) { $why += 'no content at the end' }
+        elseif ($c -eq 'rollback') { if ($after -ne $pre) { $why += 'the content after the rollback is not as before the plan' } }
+        else {
+            if ($after -eq $pre) { $why += 'the content is as before the plan (nothing was cleaned)' }
+            if ($c -eq 'resume') {
+                $ref = $(if ($Doc.sg -and $Doc.sg.client) { "$($Doc.sg.client.after.digest)" })
+                if (-not $ref) { $why += 'no client case to compare the finished content with' }
+                elseif ($after -ne $ref) { $why += 'the content after the resume differs from the plan finished in the client case' }
+            }
+        }
+        if (-not ($g.client -and $g.client.broker_exited -eq $true -and "$($g.client.exit_code)" -eq '0')) { $why += "the last broker did not end with 0 ($(if ($g.client) { $g.client.exit_code }))" }
+        if (@(Arr $g.brokers_after).Count) { $why += 'a broker still ran at the end' }
+        Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "session $session; history $state; content $(if ($c -eq 'rollback') { 'as before the plan' } else { 'as the finished plan' })" })
+    }
 }
 
 function Test-Consent([string]$Ev, $X) {
@@ -467,7 +616,13 @@ function Test-Consent([string]$Ev, $X) {
     Row "medium attempts (at least $($X.consent.min_medium_attempts))" ($total -ge [int]$X.consent.min_medium_attempts) "$total"
     Test-ConsentCode $doc $X $kinds
     Test-ConsentFlavour $doc $script:ConsentUi
-    if ($script:ConsentUi -eq 'toolkit') { Test-ConsentToolkit $doc $X }
+    if ($script:ConsentUi -eq 'toolkit') {
+        # S-G's records are files of their own (guest phase sg-recover-end, after client-end): only those count.
+        $sg = [ordered]@{}
+        foreach ($c in Arr $X.consent.toolkit.sg_cases) { $sg[$c] = Read-J (Join-Path $Ev "guest\m3-consent-sg-$c.json") }
+        $doc | Add-Member -NotePropertyName sg -NotePropertyValue ([pscustomobject]$sg) -Force
+        Test-ConsentToolkit $doc $X
+    }
     $shots = @(if ($sum) { Get-Shots $Ev $sum })
     $patterns = @($X.consent.shot_patterns.PSObject.Properties)
     if ($script:ConsentUi -eq 'toolkit') { $patterns += @($X.consent.toolkit.shot_patterns.PSObject.Properties) }
@@ -672,7 +827,8 @@ function New-ConsentPass($X, [string]$Dir) {
         # What only a toolkit run photographs (more files than a TaskDialog run needs do no harm).
         $names += "c$k-$kind-probe", "c$k-$kind-rule-arm", "c$k-$kind-rule-enter", "c$k-$kind-rule-unseen", "c$k-$kind-rule-tabspace", "c$k-$kind-rule-tabearly"
     }
-    $names += 'k00-client', 'k01-after-kill'
+    $names += 'k00-client', 'k01-after-kill', 'f01-shown', 'f02-after-panic', 'f03-taskdialog'
+    foreach ($c in Arr $X.consent.toolkit.sg_cases) { $names += "g-$c-1-cut", "g-$c-2-declined", "g-$c-3-end" }
     $shots = New-Shots $Dir $names
     $doc = [ordered]@{ uac = [ordered]@{ ConsentPromptBehaviorAdmin = 0 }; uac_silent = [ordered]@{ ok = $true; before = [ordered]@{ ConsentPromptBehaviorAdmin = 5; PromptOnSecureDesktop = 1; EnableLUA = 1 }; after = [ordered]@{ ConsentPromptBehaviorAdmin = 0; PromptOnSecureDesktop = 1; EnableLUA = 1 } }; ready = $ready; attacks = $attacks; controls = $controls; approves = $approves
                        dialogs = $dialogs; shown = $shown }
@@ -836,9 +992,52 @@ function Set-ToolkitEvidence($d) {
     $kill = [ordered]@{ consent_ui = 'toolkit'; kind = 'uninstall.run'; shown = $said
                         orphan = [ordered]@{ found = $true; flavour = 'toolkit'; broker_il = 'high'; dialog_up_before = $true; killed = $true; dialog_gone = $true; dialog_gone_ms = 180; broker_exited = $true; broker_exit_ms = 420; exit_code = 0 }
                         answered = $false; journal_changed = $false; uninstaller_ran = $false; fixture_arp_present = $true; broker_running = $false }
-    # Through JSON, as the rest of the document was: the scorer and the defects see the shapes a guest file has.
-    $more = (ConvertTo-Json ([ordered]@{ probes = $probes; rule_arms = $arms; rule_enters = $enters; rule_unseens = $unseens; rule_tabspaces = $tabspaces; rule_tabearlies = $tabearlies; kill = $kill }) -Depth 30) | ConvertFrom-Json
-    foreach ($name in 'probes', 'rule_arms', 'rule_enters', 'rule_unseens', 'rule_tabspaces', 'rule_tabearlies', 'kill') { $d | Add-Member -NotePropertyName $name -NotePropertyValue $more.$name -Force }
+    # S-F (the rig's panic) and S-G (a kill in the middle of an approved plan), M3_DESIGN 8.3.
+    $t0 = '2026-12-02T10:00:00.0000000+00:00'
+    $panic = [ordered]@{ consent_ui = 'toolkit'; trigger = [ordered]@{ path = 'C:\Program Files\Purge\rig-consent-panic.json'; owner = 'BUILTIN\Administrators' }; trigger_left = $false
+                         before = [ordered]@{ stage = 'before'; found = $true; t_found = $t0; hwnd = 4242; flavour = 'toolkit'; broker_il = 'high'; visible = $true; answers = [ordered]@{ answered = $true; lasterror = 0; ms = 1 } }
+                         after = [ordered]@{ stage = 'after'; hwnd = 4242; hidden = $true; hidden_wait_ms = 30100; t_hidden = '2026-12-02T10:00:45.4000000+00:00'; is_window = $true; visible_dialog_of_broker = $false
+                                             answers = [ordered]@{ answered = $false; lasterror = 1460; ms = 3000 }; hung = $true; thread_opened = $true; thread_alive = $true; thread_cpu_ms = 0; thread_cpu_watch_ms = 3000
+                                             thread_alive_after = $true; broker_alive = $true }
+                         shown1 = [ordered]@{ params = [ordered]@{ kind = 'uninstall.run'; code = 'C0DE-0100'; ui = 'toolkit' } }; result1 = [ordered]@{ kind = 'consent_declined' }
+                         dialog2 = [ordered]@{ found = $true; flavour = 'taskdialog'; broker_il = 'high' }; shown2 = [ordered]@{ params = [ordered]@{ kind = 'uninstall.run'; code = 'C0DE-0101' } }
+                         press2 = [ordered]@{ found = $true; flavour = 'taskdialog'; pressed = 2 }; result2 = [ordered]@{ kind = 'consent_declined' }
+                         client = [ordered]@{ broker_exited = $true; exit_code = 0 }; journal_changed = $false; uninstaller_ran = $false; fixture_arp_present = $true }
+    $digest = @{ pre = ('a' * 64); half = ('b' * 64); done = ('c' * 64) }
+    $sid = '20261202T100000Z-0123456789abcdef'
+    $tk = [ordered]@{ found = $true; flavour = 'toolkit'; pressed = 100 }
+    $saidTk = [ordered]@{ params = [ordered]@{ code = 'C0DE-0200'; ui = 'toolkit' } }
+    $recList = { param([string[]]$Names) $i = 0; @($Names | ForEach-Object { $i++; [ordered]@{ n = $i; rec = $_ } }) }
+    $sg = [ordered]@{}
+    foreach ($c in Arr $X.consent.toolkit.sg_cases) {
+        $client = ($c -eq 'client')
+        $cutRecs = @('header', 'settings', 'validated', 'intent', 'done')
+        $watch = $(if ($client) { [ordered]@{ state = 'client_killed'; session = $sid; client_killed = $true; lines_seen_at_hit = 5; lines_at_kill = 5; broker_exited = $true; broker_exit_code = 0; broker_exit_ms = 800
+                                             recs = (& $recList ($cutRecs + @('intent', 'done', 'group_end', 'commit'))) } }
+                   else { [ordered]@{ state = 'suspended_killed'; session = $sid; lines_seen_at_hit = 5; lines_at_suspend = 5; killed = $true; recs = (& $recList $cutRecs) } })
+        $exec = [ordered]@{ case = $c; kind = 'plan.execute'; press = $tk; shown = $saidTk; pre = [ordered]@{ digest = $digest.pre }; watch = $watch; session = $sid; brokers_after = @()
+                            cut = [ordered]@{ digest = $(if ($client) { $digest.done } else { $digest.half }) }
+                            store_cut = [ordered]@{ session = $sid; journal_lines = $(if ($client) { 9 } else { 5 }); journal_recs = $(if ($client) { $cutRecs + @('intent', 'done', 'group_end', 'commit') } else { $cutRecs }); index_state = $(if ($client) { 'Committed' }) } }
+        $state = "$($X.consent.toolkit.sg_history.$c)"
+        $one = [ordered]@{ schema = 'purge.rig.m3sec.sg/1'; case = $c; consent_ui = 'toolkit'; session = $sid; exec = $exec
+                           run = [ordered]@{ press = [ordered]@{ found = $true; flavour = 'toolkit'; pressed = 100 }; result = [ordered]@{ kind = 'result' } }
+                           pending = [ordered]@{ result = [ordered]@{ sessions = $(if ($client) { @() } else { @([ordered]@{ session = $sid }) }) } }
+                           pending_after = [ordered]@{ result = [ordered]@{ sessions = @() } }; history_after = [ordered]@{ result = [ordered]@{ state = $state } }
+                           store_after = [ordered]@{ session = $sid; index_state = $state }; after = [ordered]@{ digest = $(if ($c -eq 'rollback') { $digest.pre } else { $digest.done }) }
+                           client = [ordered]@{ broker_exited = $true; exit_code = 0 }; brokers_after = @() }
+        if (-not $client) {
+            $one.recover = [ordered]@{ case = $c; session = $sid; before = [ordered]@{ digest = $digest.half }; store_before = [ordered]@{ journal_lines = 5 }
+                                       declined = [ordered]@{ press = [ordered]@{ found = $true; flavour = 'toolkit'; pressed = 2 }; shown = $saidTk; result = [ordered]@{ kind = 'consent_declined' } }
+                                       after_decline = [ordered]@{ digest = $digest.half }; store_after_decline = [ordered]@{ journal_lines = 5 } }
+            $one.approved = [ordered]@{ press = $tk; shown = $saidTk; result = [ordered]@{ kind = 'result'; response = [ordered]@{ result = [ordered]@{ outcome = 'complete' } } } }
+        }
+        $sg[$c] = $one
+    }
+    # Through JSON, as the rest of the document was: the scorer and the defects see the shapes a guest file has. The
+    # self-test writes "sg" out as the guest's m3-consent-sg-<case>.json files.
+    $more = (ConvertTo-Json ([ordered]@{ probes = $probes; rule_arms = $arms; rule_enters = $enters; rule_unseens = $unseens; rule_tabspaces = $tabspaces; rule_tabearlies = $tabearlies; kill = $kill
+                                         panic = $panic; sg = $sg; start = [ordered]@{ sf_trigger_present = $false } }) -Depth 30) | ConvertFrom-Json
+    foreach ($name in 'probes', 'rule_arms', 'rule_enters', 'rule_unseens', 'rule_tabspaces', 'rule_tabearlies', 'kill', 'panic', 'sg', 'start') { $d | Add-Member -NotePropertyName $name -NotePropertyValue $more.$name -Force }
 }
 
 # Single defects of a toolkit run; each must turn its passing evidence into a FAIL under -ConsentUi toolkit.
@@ -926,6 +1125,50 @@ function Get-ToolkitDefects {
         @{ name = 'the client was not ended'; act = { param($d) $d.kill.orphan.killed = $false } },
         @{ name = 'the lost client''s request ran the uninstaller'; act = { param($d) $d.kill.uninstaller_ran = $true; $d.kill.fixture_arp_present = $false } },
         @{ name = 'the lost client''s dialog was a TaskDialog'; act = { param($d) $d.kill.orphan.flavour = 'taskdialog' } },
+        # S-F: the rig's panic on the window's thread (M3_DESIGN 8.3).
+        @{ name = 'no record of the panic'; act = { param($d) $d.panic = $null } },
+        @{ name = 'the window was not hidden after the panic'; act = { param($d) $d.panic.after.hidden = $false } },
+        @{ name = 'the window was destroyed, not hidden'; act = { param($d) $d.panic.after.is_window = $false } },
+        @{ name = 'the window went long before the trigger''s time (another failure)'; act = { param($d) $d.panic.after.t_hidden = '2026-12-02T10:00:05.0000000+00:00' } },
+        @{ name = 'the window still answered after the panic'; act = { param($d) $d.panic.after.answers.answered = $true; $d.panic.after.answers.lasterror = 0 } },
+        @{ name = 'the message after the panic failed for another reason'; act = { param($d) $d.panic.after.answers.lasterror = 1400 } },
+        @{ name = 'the window''s thread ended'; act = { param($d) $d.panic.after.thread_alive_after = $false } },
+        @{ name = 'the window''s thread spun after the panic'; act = { param($d) $d.panic.after.thread_cpu_ms = 2900 } },
+        @{ name = 'no thread time was measured'; act = { param($d) $d.panic.after.PSObject.Properties.Remove('thread_cpu_ms') } },
+        @{ name = 'the panic ended the broker'; act = { param($d) $d.panic.after.broker_alive = $false } },
+        @{ name = 'the panicked request was approved'; act = { param($d) $d.panic.result1.kind = 'result' } },
+        @{ name = 'the panic was on a TaskDialog'; act = { param($d) $d.panic.before.flavour = 'taskdialog' } },
+        @{ name = 'the window answered nothing before the panic'; act = { param($d) $d.panic.before.answers.answered = $false } },
+        @{ name = 'the dialog after the panic was the toolkit one'; act = { param($d) $d.panic.dialog2.flavour = 'toolkit' } },
+        @{ name = 'consent.shown said toolkit for the TaskDialog'; act = { param($d) $d.panic.shown2.params | Add-Member -NotePropertyName ui -NotePropertyValue 'toolkit' -Force } },
+        @{ name = 'the request after the panic ran the uninstaller'; act = { param($d) $d.panic.result2.kind = 'result'; $d.panic.uninstaller_ran = $true; $d.panic.fixture_arp_present = $false } },
+        @{ name = 'the broker ended with a failure code after the panic'; act = { param($d) $d.panic.client.exit_code = 101 } },
+        @{ name = 'the trigger was left beside the broker'; act = { param($d) $d.panic.trigger_left = $true } },
+        @{ name = 'the main client''s broker started with the trigger there'; act = { param($d) $d.start.sf_trigger_present = $true } },
+        @{ name = 'no screenshot after the panic'; shots_act = { param($s) @($s | Where-Object { $_.name -notmatch 'after-panic' }) }; act = { param($d) } },
+        # S-G: a kill in the middle of a plan the toolkit dialog approved.
+        @{ name = 'no S-G rollback record'; act = { param($d) $d.sg.rollback = $null } },
+        @{ name = 'S-G client: the client was killed after the commit'; act = { param($d) $d.sg.client.exec.watch.lines_at_kill = 9 } },
+        @{ name = 'S-G client: the broker ended with a failure code'; act = { param($d) $d.sg.client.exec.watch.broker_exit_code = 101 } },
+        @{ name = 'S-G client: the broker never finished the plan'; act = { param($d) $d.sg.client.exec.watch.recs = @($d.sg.client.exec.watch.recs | Where-Object { $_.rec -ne 'commit' }) } },
+        @{ name = 'S-G client: the session still pending'; act = { param($d) $d.sg.client.pending_after.result.sessions = @([pscustomobject]@{ session = $d.sg.client.session }) } },
+        @{ name = 'S-G client: the plan approved through a TaskDialog'; act = { param($d) $d.sg.client.exec.press.flavour = 'taskdialog' } },
+        @{ name = 'S-G client: a broker left running'; act = { param($d) $d.sg.client.exec.brokers_after = @(4711) } },
+        @{ name = 'S-G rollback: the content not as before'; act = { param($d) $d.sg.rollback.after.digest = ('d' * 64) } },
+        @{ name = 'S-G rollback: the plan finished at the cut'; act = { param($d) $d.sg.rollback.exec.store_cut.journal_recs = @($d.sg.rollback.exec.store_cut.journal_recs) + @('commit') } },
+        @{ name = 'S-G rollback: no half state at the cut'; act = { param($d) $d.sg.rollback.exec.cut.digest = $d.sg.rollback.exec.pre.digest; $d.sg.rollback.recover.before.digest = $d.sg.rollback.exec.pre.digest; $d.sg.rollback.recover.after_decline.digest = $d.sg.rollback.exec.pre.digest } },
+        @{ name = 'S-G rollback: the fresh broker changed the content before any dialog'; act = { param($d) $d.sg.rollback.recover.before.digest = ('e' * 64); $d.sg.rollback.recover.after_decline.digest = ('e' * 64) } },
+        @{ name = 'S-G rollback: the declined recovery changed the content'; act = { param($d) $d.sg.rollback.recover.after_decline.digest = ('e' * 64) } },
+        @{ name = 'S-G rollback: the declined recovery wrote the journal'; act = { param($d) $d.sg.rollback.recover.store_after_decline.journal_lines = 7 } },
+        @{ name = 'S-G rollback: the recovery approved through a TaskDialog'; act = { param($d) $d.sg.rollback.approved.press.flavour = 'taskdialog' } },
+        @{ name = 'S-G rollback: history not Undone'; act = { param($d) $d.sg.rollback.history_after.result.state = 'Committed' } },
+        @{ name = 'S-G resume: the first recovery request approved'; act = { param($d) $d.sg.resume.recover.declined.result.kind = 'result' } },
+        @{ name = 'S-G resume: the session not listed as pending'; act = { param($d) $d.sg.resume.pending.result.sessions = @() } },
+        @{ name = 'S-G resume: the content differs from the finished plan'; act = { param($d) $d.sg.resume.after.digest = ('9' * 64) } },
+        @{ name = 'S-G resume: the recovery outcome partial'; act = { param($d) $d.sg.resume.approved.result.response.result.outcome = 'partial' } },
+        @{ name = 'S-G resume: the watcher could not kill the broker'; act = { param($d) $d.sg.resume.exec.watch.state = 'suspended' } },
+        @{ name = 'S-G resume: the index not committed'; act = { param($d) $d.sg.resume.store_after.index_state = 'Open' } },
+        @{ name = 'no S-G cut screenshots'; shots_act = { param($s) @($s | Where-Object { $_.name -notmatch '-1-cut' }) }; act = { param($d) } },
         @{ name = 'no screenshot of the probes'; shots_act = { param($s) @($s | Where-Object { $_.name -notmatch '-probe' }) }; act = { param($d) } },
         @{ name = 'no screenshot after the kill'; shots_act = { param($s) @($s | Where-Object { $_.name -notmatch 'after-kill' }) }; act = { param($d) } }
     )
@@ -953,6 +1196,11 @@ function Invoke-SelfTest {
             $doc = (ConvertTo-Json $doc -Depth 30) | ConvertFrom-Json
             if ($Defect) { if ($Defect.shots) { $shots = & $Defect.act $shots } else { & $Defect.act $doc } }
             if ($Defect -and $Defect.shots_act) { $shots = & $Defect.shots_act $shots }
+            # A toolkit run's S-G records are files of their own in the guest's outputs.
+            if ($doc.PSObject.Properties['sg']) {
+                foreach ($p in @($doc.sg.PSObject.Properties)) { if ($null -ne $p.Value) { Write-J $p.Value (Join-Path $dir "guest\m3-consent-sg-$($p.Name).json") } }
+                $doc.PSObject.Properties.Remove('sg')
+            }
             Write-J $doc (Join-Path $dir "guest\$file")
             Write-J ([ordered]@{ mode = "m3-$M"; shots = @($shots) }) (Join-Path $dir 'summary.json')
             $dir
