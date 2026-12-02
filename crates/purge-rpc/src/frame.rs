@@ -97,6 +97,11 @@ impl<R: BufRead> FrameReader<R> {
         }
     }
 
+    /// Updates transport settings between complete frames without dropping any buffered bytes.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
     /// The next line without its `\n`; `None` at the end of the stream. The bytes are not checked: see
     /// [`parse_incoming`].
     pub fn read_line(&mut self) -> Result<Option<&[u8]>, FrameError> {

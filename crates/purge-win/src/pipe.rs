@@ -58,7 +58,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    PIPE_WAIT, PeekNamedPipe,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
@@ -230,9 +230,35 @@ impl PipeServer {
         if !valid_name(name) {
             return Err(PipeError::InvalidName);
         }
-        let sddl = wide(pipe_sddl(user_sid)?);
-        let path = format!("{PIPE_PREFIX}{name}");
+        Self::create_at(
+            format!("{PIPE_PREFIX}{name}"),
+            &pipe_sddl(user_sid)?,
+            options,
+        )
+    }
 
+    /// Creates the assistant namespace with a protected DACL for the current user alone.
+    /// The medium label and local-only policy are the same as for the broker pipe.
+    pub fn create_assist(
+        name: &str,
+        user_sid: &str,
+        options: PipeOptions,
+    ) -> Result<Self, PipeError> {
+        if !valid_name(name) {
+            return Err(PipeError::InvalidName);
+        }
+        if !valid_sid(user_sid) {
+            return Err(PipeError::InvalidSid);
+        }
+        Self::create_at(
+            format!("{PIPE_PREFIX}assist-{name}"),
+            &format!("D:P(A;;{CLIENT_ACCESS:#x};;;{user_sid})S:(ML;;NWNR;;;ME)"),
+            options,
+        )
+    }
+
+    fn create_at(path: String, sddl: &str, options: PipeOptions) -> Result<Self, PipeError> {
+        let sddl = wide(sddl);
         let mut psd: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: NUL-terminated SDDL; `psd` receives a LocalAlloc descriptor.
         if unsafe {
@@ -292,6 +318,21 @@ impl PipeServer {
     /// The options the server was created with.
     pub fn options(&self) -> PipeOptions {
         self.options
+    }
+
+    /// Checks for a disconnected client without consuming any request bytes.
+    pub fn client_connected(&self) -> bool {
+        // SAFETY: the handle stays alive and all the output arguments are optional.
+        unsafe {
+            PeekNamedPipe(
+                self.raw(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) != 0
+        }
     }
 
     fn raw(&self) -> HANDLE {

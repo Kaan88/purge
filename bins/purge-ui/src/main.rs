@@ -24,6 +24,7 @@ mod keep_file;
 mod link;
 mod look;
 mod markers;
+mod mcp_bridge;
 mod model;
 mod paint;
 mod prefs;

@@ -5943,5 +5943,63 @@ fn assist_steps() -> Vec<Step> {
             },
             settle: 300,
         },
+        Step {
+            name: "assist-outside-consent",
+            act: |app, cx| app.activate(cx, id("AssistModeClient")),
+            check: |app| {
+                has(app, "DialogPrimaryButton")?;
+                want(
+                    app.ctl(id("DialogTitle"))
+                        .is_some_and(|c| c.label == "Send leftover lists to the outside client?"),
+                    "outside client has its own consent dialog",
+                )?;
+                Ok("asked before enabling outside client mode".into())
+            },
+            settle: 450,
+        },
+        Step {
+            name: "assist-outside-declined",
+            act: assist_click::<6>,
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none()
+                        && app.model.assist.settings.mode() == AssistMode::Online,
+                    "declining settles consent and keeps the previous mode",
+                )?;
+                Ok("outside client declined".into())
+            },
+            settle: 200,
+        },
+        Step {
+            name: "assist-outside-allow",
+            act: |app, cx| app.activate(cx, id("AssistModeClient")),
+            check: |app| {
+                has(app, "DialogPrimaryButton")?;
+                Ok("asked again after declining".into())
+            },
+            settle: 450,
+        },
+        Step {
+            name: "assist-outside-settings",
+            act: assist_click::<4>,
+            check: |app| {
+                want(
+                    app.model.assist.settings.mode() == AssistMode::OutsideClient,
+                    "Allow enabled outside client mode",
+                )?;
+                has(app, "CopyMcpConfigButton")?;
+                want(
+                    app.ctl(id("McpStatusText"))
+                        .is_some_and(|c| c.label == "No client connected"),
+                    "outside client connection status is shown",
+                )?;
+                want(
+                    outbox_count(app) == 3,
+                    "changing mode did not share a leftover list",
+                )?;
+                Ok("copy control and disconnected status".into())
+            },
+            settle: 300,
+        },
     ]
 }

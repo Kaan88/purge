@@ -2392,6 +2392,7 @@ dependencies = [
  "purge-model",
  "purge-rpc",
  "purge-ui-model",
+ "purge-win",
  "serde",
  "serde_json",
  "sha2",

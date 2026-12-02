@@ -1,5 +1,7 @@
 //! The assistant I/O stays in the medium window. Only an approved, still-current draft can be sent.
 
+mod outside;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +25,11 @@ use purge_rpc::methods::{PipeCall, ScanId};
 
 pub enum Dialog {
     Consent(Destination),
+    OutsideConsent(Opened),
+    ShareScan {
+        app: String,
+        opened: Opened,
+    },
     Preview {
         destination: Destination,
         body: String,
@@ -71,6 +78,13 @@ impl Destination {
 }
 
 impl Dialog {
+    pub fn opened(&self) -> Option<&Opened> {
+        match self {
+            Self::OutsideConsent(opened) | Self::ShareScan { opened, .. } => Some(opened),
+            _ => self.destination().map(|destination| &destination.opened),
+        }
+    }
+
     pub fn destination(&self) -> Option<&Destination> {
         match self {
             Self::Consent(destination)
@@ -101,6 +115,8 @@ pub struct AssistantUi {
     pub scroll_to_settings: bool,
     pub outbox: Option<Arc<Outbox>>,
     pub sample: bool,
+    pub mcp_connected: bool,
+    pub mcp_unavailable: bool,
 }
 
 impl AssistantUi {
@@ -142,6 +158,8 @@ impl AssistantUi {
             scroll_to_settings: false,
             outbox: path.map(|path| Arc::new(Outbox::new(path))),
             sample,
+            mcp_connected: false,
+            mcp_unavailable: false,
         }
     }
 
@@ -270,8 +288,17 @@ struct Draft {
 #[derive(Clone, Copy)]
 enum BrokerWork {
     View,
+    OutsideView,
+    RefreshForProbes {
+        rev: u32,
+        reload: bool,
+    },
     Annotate(u32),
-    Probes { rev: u32, stopping: bool },
+    Probes {
+        rev: u32,
+        stopping: bool,
+        reload: bool,
+    },
     Page(u32),
 }
 
@@ -297,6 +324,13 @@ pub(super) struct Work {
     tx: Sender<(CallId, Completed)>,
     rx: Receiver<(CallId, Completed)>,
     wake: Wake,
+    outside: outside::Outside,
+    queued_probes: Option<QueuedProbes>,
+}
+
+struct QueuedProbes {
+    params: purge_rpc::assist::ProbesParams,
+    connection: Option<u64>,
 }
 
 impl Work {
@@ -311,6 +345,8 @@ impl Work {
             tx,
             rx,
             wake,
+            outside: outside::Outside::default(),
+            queued_probes: None,
         }
     }
 }
@@ -462,6 +498,8 @@ impl Link {
         if self.assist.scan != scan {
             self.assist.scan = scan;
             self.assist.broker = None;
+            self.assist.queued_probes = None;
+            self.assist.outside.reset(a);
             self.assist.rows.clear();
             self.assist.draft = None;
             if self.assist.flight.as_ref().is_some_and(|f| !f.test) {
@@ -526,6 +564,7 @@ impl Link {
             }
             changed = true;
         }
+        changed |= self.pump_outside(model);
         while let Some(request) = model.assist.requests.pop_front() {
             self.assist_request(model, request);
             changed = true;
@@ -656,12 +695,20 @@ impl Link {
                 }
             }
             AssistRequest::SubmitProbes(p) => {
+                if matches!(self.assist.broker, Some((_, BrokerWork::Annotate(_)))) {
+                    self.assist.queued_probes = Some(QueuedProbes {
+                        params: p,
+                        connection: self.assist.outside.submission_connection(),
+                    });
+                    return;
+                }
                 let rev = p.rev;
                 if !self.assist_call(
                     PipeCall::AgentProbesSubmit(p),
                     BrokerWork::Probes {
                         rev,
                         stopping: false,
+                        reload: false,
                     },
                 ) {
                     a.pane.on_probes(Err("Scan closed".into()));
@@ -717,6 +764,15 @@ impl Link {
         if !current {
             return None;
         }
+        if matches!(work, BrokerWork::OutsideView) {
+            self.outside_view_reply(model, result);
+            return None;
+        }
+        // Translate broker-private ids and refusal details while the submitting view is still
+        // available. This reply belongs only to the pending outside request.
+        self.assist
+            .outside
+            .proposal_reply(a, work, &result, self.assist.queued_probes.is_some());
         let refresh = match (work, result) {
             (BrokerWork::View, Ok(Answer::AgentView(view))) => {
                 a.requests.extend(a.pane.on_view(Ok(view)));
@@ -729,10 +785,56 @@ impl Link {
             }
             (BrokerWork::Annotate(rev), Ok(Answer::AgentAnnotated(result))) => {
                 let refresh = result.rev != rev;
+                let next_rev = result.rev;
                 a.pane.on_annotated(Ok(result));
+                if self.assist.queued_probes.is_some() {
+                    if let Some((scan_id, _)) = self.assist.scan
+                        && a.ready().is_some_and(|r| r.reach == Reach::OutsideClient)
+                        && self.assist_call(
+                            PipeCall::AgentView(purge_rpc::assist::AgentViewParams { scan_id }),
+                            BrokerWork::RefreshForProbes {
+                                rev: next_rev,
+                                reload: refresh,
+                            },
+                        )
+                    {
+                        return None;
+                    }
+                    self.fail_queued_probes(a);
+                }
                 refresh
             }
-            (BrokerWork::Probes { rev, .. }, Ok(Answer::AgentProbes(result))) => {
+            (BrokerWork::RefreshForProbes { rev, reload }, Ok(Answer::AgentView(view))) => {
+                if let Some(queued) = self.assist.queued_probes.take() {
+                    let mut probes = queued.params;
+                    probes.rev = rev;
+                    if view.view.rev == rev
+                        && a.ready().is_some_and(|r| r.reach == Reach::OutsideClient)
+                        && queued.connection.is_none_or(|connection| {
+                            self.assist.outside.submission_current(connection)
+                        })
+                        && a.pane.set_outside_view(view)
+                        && self.assist_call(
+                            PipeCall::AgentProbesSubmit(probes),
+                            BrokerWork::Probes {
+                                rev,
+                                stopping: false,
+                                reload,
+                            },
+                        )
+                    {
+                        return None;
+                    }
+                    a.pane.on_probes(Err(text::FAILED_SCAN_VIEW.into()));
+                    self.assist.outside.finish_annotation();
+                }
+                true
+            }
+            (BrokerWork::RefreshForProbes { .. }, _) => {
+                self.fail_queued_probes(a);
+                true
+            }
+            (BrokerWork::Probes { rev, reload, .. }, Ok(Answer::AgentProbes(result))) => {
                 let answers = result.verdicts.into_iter().map(|o| {
                     match &o.verdict {
                         ProbeVerdict::Candidate { id } => {
@@ -752,19 +854,20 @@ impl Link {
                     (o.probe_id, o.verdict.answer())
                 }).collect();
                 a.pane.on_probes(Ok((result.rev, answers)));
-                result.rev != rev
+                reload || result.rev != rev
             }
             (BrokerWork::Annotate(_), _) => {
                 a.pane.on_annotated(Err("Opinions not applied".into()));
+                self.fail_queued_probes(a);
                 false
             }
             (BrokerWork::Probes { stopping: true, .. }, _) => {
                 a.pane.on_probes_stopped();
                 true
             }
-            (BrokerWork::Probes { .. }, _) => {
+            (BrokerWork::Probes { reload, .. }, _) => {
                 a.pane.on_probes(Err("Suggestions not checked".into()));
-                false
+                reload
             }
             (BrokerWork::Page(offset), Ok(Answer::Candidates(page))) if page.offset == offset => {
                 let next =
@@ -797,6 +900,7 @@ impl Link {
                 Self::assist_reload_failed(a);
                 false
             }
+            (BrokerWork::OutsideView, _) => false,
         };
         if refresh {
             self.assist.rows.clear();
@@ -805,6 +909,13 @@ impl Link {
             }
         }
         None
+    }
+
+    fn fail_queued_probes(&mut self, a: &mut AssistantUi) {
+        if self.assist.queued_probes.take().is_some() {
+            a.pane.on_probes(Err(text::FAILED_SCAN_VIEW.into()));
+            self.assist.outside.finish_annotation();
+        }
     }
 
     fn assist_page(&mut self, offset: u32) -> bool {
@@ -831,7 +942,10 @@ impl Link {
             self.assist.broker,
             Some((
                 _,
-                BrokerWork::Annotate(_) | BrokerWork::Probes { .. } | BrokerWork::Page(_)
+                BrokerWork::Annotate(_)
+                    | BrokerWork::Probes { .. }
+                    | BrokerWork::Page(_)
+                    | BrokerWork::RefreshForProbes { .. }
             ))
         )
     }
@@ -894,6 +1008,135 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_probes_follow_annotation_at_the_new_revision() {
+        use purge_client::{Broker, ClientEvent, Sink};
+        use purge_model::agent::{AssistOut, AssistOutSchema, ProbeDoc, ProbeSchema};
+        use purge_model::{AdviceDoc, AdviceItem, AdviceReason, AdviceSchema, AdviceVerdict};
+        use purge_rpc::assist::{AgentViewParams, ProbesParams};
+        use purge_rpc::methods::{LeftoversScanParams, ScanSessionParams};
+        use purge_ui_model::assist::{AssistMode, SuggestionVerdict};
+        use std::time::Duration;
+
+        let (tx, rx) = channel();
+        let sample = Arc::new(crate::sample_broker::SampleBroker::new(
+            Sink::new(tx, Arc::new(|| {})),
+            HashMap::new(),
+            crate::sample_broker::Pace {
+                step: Duration::ZERO,
+                prompt: Duration::ZERO,
+            },
+        ));
+        let reply = |call| loop {
+            if let ClientEvent::Reply { call: id, result } =
+                rx.recv_timeout(Duration::from_secs(3)).unwrap()
+            {
+                assert_eq!(id, call);
+                break result;
+            }
+        };
+        let Answer::Scan(scan) = reply(sample.request(PipeCall::LeftoversScan(
+            LeftoversScanParams::Session(ScanSessionParams {
+                session_id: "u-0123456789abcdef".parse().unwrap(),
+                forced: true,
+                other_profiles: false,
+            }),
+        )))
+        .unwrap() else {
+            panic!("sample scan")
+        };
+        let scan_id = scan.scan_id;
+        let Answer::Candidates(page) =
+            reply(sample.request(PipeCall::ScanCandidates(CandidatesParams {
+                scan_id,
+                offset: 0,
+                limit: PageLimit::new(500).unwrap(),
+            })))
+            .unwrap()
+        else {
+            panic!("sample candidates")
+        };
+        let Answer::AgentView(view) =
+            reply(sample.request(PipeCall::AgentView(AgentViewParams { scan_id }))).unwrap()
+        else {
+            panic!("sample view")
+        };
+        let mut link = Link::new(|| {});
+        let mut model = Model::new(
+            crate::prefs::Prefs::default(),
+            crate::model::tests::sample_programs(),
+            true,
+        );
+        model
+            .flow
+            .leftovers
+            .show_scan(scan_id, scan.mode, scan.app_name.unwrap_or_default(), None);
+        model.flow.leftovers.on_candidates(Ok(page));
+        model.assist.settings.set_mode(AssistMode::OutsideClient);
+        model.assist.settings.on_consent(true);
+        link.broker.adopt(Owner::Leftovers, sample);
+        link.assist_pump(&mut model);
+        let rev = view.view.rev;
+        assert!(model.assist.pane.set_outside_view(view));
+
+        let probes: ProbesParams = serde_json::from_str(include_str!(
+            "../../../../crates/purge-rpc/fixtures/pipe.agent.probes_submit.params.json"
+        ))
+        .unwrap();
+        let answer = AssistOut {
+            schema: AssistOutSchema,
+            advice: Some(AdviceDoc {
+                schema: AdviceSchema,
+                scan_id: scan_id.to_string(),
+                model: "Outside client".into(),
+                items: vec![AdviceItem {
+                    id: "i1".into(),
+                    item_fp: String::new(),
+                    verdict: AdviceVerdict::Unknown,
+                    confidence: 0.5,
+                    reason: AdviceReason::AnotherApp,
+                    note: String::new(),
+                }],
+            }),
+            probes: Some(ProbeDoc {
+                schema: ProbeSchema,
+                scan_id: scan_id.to_string(),
+                model: "Outside client".into(),
+                probes: probes.probes.as_slice().to_vec(),
+            }),
+            flags: Vec::new(),
+            answer: None,
+        };
+        let a = &mut model.assist;
+        a.requests.extend(a.pane.on_outside(&a.settings, &answer));
+        link.assist_pump(&mut model);
+        let (call, BrokerWork::Annotate(_)) = link.assist.broker.unwrap() else {
+            panic!("annotation first")
+        };
+        assert_eq!(link.assist.queued_probes.as_ref().unwrap().params.rev, rev);
+        link.assist_reply(&mut model, call, reply(call));
+        let (call, BrokerWork::RefreshForProbes { rev: next, .. }) = link.assist.broker.unwrap()
+        else {
+            panic!("read the new view between proposals")
+        };
+        assert_eq!(next, rev + 1);
+        link.assist_reply(&mut model, call, reply(call));
+        let (call, BrokerWork::Probes { rev: next, .. }) = link.assist.broker.unwrap() else {
+            panic!("submit the queued probes")
+        };
+        assert_eq!(next, rev + 1);
+        link.assist_reply(&mut model, call, reply(call));
+        assert!(matches!(link.assist.broker, Some((_, BrokerWork::Page(0)))));
+        assert!(!model.assist.pane.broker_busy());
+        assert!(model.assist.pane.cards().iter().any(|card| matches!(
+            card,
+            Card::Suggestion {
+                verdict: SuggestionVerdict::Refused,
+                ..
+            }
+        )));
+    }
 
     #[test]
     fn claude_refusals_explain_the_event_that_stopped_the_run() {
