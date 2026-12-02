@@ -1260,6 +1260,10 @@ impl Broker for SampleBroker {
         });
     }
 
+    fn stop_probe(&self, _call: CallId) {
+        // The sample settles probes before scheduling delivery. Its settled reply still arrives.
+    }
+
     fn close(&self) {
         let was = std::mem::replace(&mut self.lock().live, false);
         if was {

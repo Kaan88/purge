@@ -233,6 +233,16 @@ impl Link {
     /// Cancels request `call`: queues `$/cancel` and ends the call with [`ClientError::Cancelled`].
     /// A call that is not in flight (answered already) is left alone.
     pub fn cancel(&self, call: CallId) {
+        self.cancel_request(call, false);
+    }
+
+    /// Cancels a call but keeps a sent request's terminal reply. The broker may have committed
+    /// scan changes before seeing the notification, so the UI still needs its verdicts.
+    pub fn cancel_and_wait(&self, call: CallId) {
+        self.cancel_request(call, true);
+    }
+
+    fn cancel_request(&self, call: CallId, wait_for_reply: bool) {
         let found = {
             let mut state = lock(&self.inner.state);
             let id = state
@@ -242,29 +252,34 @@ impl Link {
                 .map(|(&id, _)| id);
             // Still queued: the writer has not started it, so neither the request nor its cancel is
             // written (a consent request the server never saw cannot show a dialog later; Fable N1).
-            id.and_then(|id| {
+            id.map(|id| {
                 let unsent = state.queued.remove(&id);
-                state.pending.remove(&id).map(|p| (id, p.entry, unsent))
+                let retired = if unsent || !wait_for_reply {
+                    state.pending.remove(&id).map(|p| p.entry)
+                } else {
+                    None
+                };
+                (id, retired, unsent)
             })
         };
         let Some((id, entry, unsent)) = found else {
             return;
         };
-        if unsent {
+        if !unsent {
+            let cancel = NotificationLine {
+                method: "$/cancel",
+                params: &CancelParams {
+                    request: RequestId(id),
+                },
+            };
+            // Best effort: the server ignores a cancel of an id it does not know.
+            if let Ok(line) = self.encode(&cancel) {
+                self.enqueue(Out::Notice(line));
+            }
+        }
+        if let Some(entry) = entry {
             lock(&entry).end(ClientError::Cancelled);
-            return;
         }
-        let cancel = NotificationLine {
-            method: "$/cancel",
-            params: &CancelParams {
-                request: RequestId(id),
-            },
-        };
-        // Best effort: the server ignores a cancel of an id it does not know.
-        if let Ok(line) = self.encode(&cancel) {
-            self.enqueue(Out::Notice(line));
-        }
-        lock(&entry).end(ClientError::Cancelled);
     }
 
     /// Ends the link with `reason` (the first reason wins): the transport is shut down, every request

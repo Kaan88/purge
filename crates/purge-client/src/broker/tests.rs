@@ -284,6 +284,33 @@ fn cancelling_sends_cancel_and_ends_the_call() {
 }
 
 #[test]
+fn stopping_a_sent_probe_keeps_the_terminal_verdict() {
+    let (sent, received) = std::sync::mpsc::channel();
+    let (_peer, client) = peer(move |line, p| match method_of(line).as_str() {
+        "engine.hello" => send_result(p, id_of(line), &hello_result()),
+        "agent.probes_submit" => sent.send(()).unwrap(),
+        "$/cancel" => {
+            let notice: Value = serde_json::from_str(line).unwrap();
+            let request = notice["params"]["request"].as_u64().unwrap();
+            send_result(p, request, &fixture("pipe.agent.probes_submit.result.json"));
+        }
+        method => panic!("{method}"),
+    });
+    let (sink, mut events) = events();
+    let Ok(session) = session_over(client, sink, LIMIT) else {
+        panic!()
+    };
+    let call = session.request(PipeCall::AgentProbesSubmit(params(
+        "pipe.agent.probes_submit.params.json",
+    )));
+    received.recv_timeout(LIMIT).unwrap();
+    session.stop_probe(call);
+    assert!(
+        matches!(events.reply(call), Ok(Answer::AgentProbes(result)) if !result.verdicts.is_empty())
+    );
+}
+
+#[test]
 fn an_error_response_names_its_kind() {
     let (_peer, client) = peer(|line, p| {
         send_error(

@@ -75,6 +75,9 @@ pub trait Broker: Send + Sync + fmt::Debug {
     /// recovery or purge goes on, and the consent dialog only ends by its own Cancel.
     fn cancel(&self, call: CallId);
 
+    /// Asks the broker to stop checking places, keeping its terminal reply if already sent.
+    fn stop_probe(&self, call: CallId);
+
     /// Ends the session: the pipe closes and the broker exits (it also holds the UI as its parent).
     fn close(&self);
 
@@ -491,6 +494,10 @@ impl Broker for BrokerClient {
 
     fn cancel(&self, call: CallId) {
         self.link.cancel(call);
+    }
+
+    fn stop_probe(&self, call: CallId) {
+        self.link.cancel_and_wait(call);
     }
 
     fn close(&self) {
