@@ -330,6 +330,13 @@ function Test-M3WinUiPublish([string]$UiExe) {
 # The release artifacts the guest installs (install.ps1 -SkipBuild): purge-engine.exe, purge-broker.exe, kb\ and, when
 # there is one, ui\Purge.exe (Get-M3UiExe; the guest passes ui\ as -UiPublishDir). Returns the zip path in the host
 # temp directory.
+# A broker built with the rig's feature rig-panic holds the name of S-F's trigger file (consent\toolkit\rig.rs
+# PANIC_FILE; tests\staging_marker.rs: no other build does).
+function Test-M3RigPanicBuild([string]$Exe) {
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe))
+    $text.IndexOf('rig-consent-panic.json', [StringComparison]::Ordinal) -ge 0
+}
+
 function New-M3SecPayload {
     $engine = $(if ($M3.engine) { $M3.engine } else { Join-Path $script:RepoRoot 'target\release\purge-engine.exe' })
     $broker = $(if ($M3.broker) { $M3.broker } else { Join-Path $script:RepoRoot 'target\release\purge-broker.exe' })
@@ -344,8 +351,10 @@ function New-M3SecPayload {
     # checks it again (-ToolkitBroker for a toolkit run).
     $build = & { param($Exe, $Script) . $Script; Get-BrokerBuild $Exe } $broker (Join-Path $script:RepoRoot 'install\install.ps1')
     if ("$ConsentUi" -eq 'toolkit') {
-        if (-not $M3.broker) { throw "-ConsentUi toolkit needs -Broker <its own target dir>\release\purge-broker.exe (cargo build --release -p purge-broker --features toolkit-consent --target-dir <dir>; vm\RIG.md 14)" }
-        if ($build -ne 'toolkit') { throw "-ConsentUi toolkit: $broker is the '$build' build, not one with --features toolkit-consent" }
+        if (-not $M3.broker) { throw "-ConsentUi toolkit needs -Broker <its own target dir>\release\purge-broker.exe (cargo build --release -p purge-broker --features rig-panic --target-dir <dir>; vm\RIG.md 14)" }
+        if ($build -ne 'toolkit') { throw "-ConsentUi toolkit: $broker is the '$build' build, not one with --features rig-panic" }
+        # S-F needs the rig's panic, which only the rig's feature rig-panic builds in (toolkit-consent alone has none).
+        if (-not (Test-M3RigPanicBuild $broker)) { throw "-ConsentUi toolkit: $broker has no rig panic (S-F): build it with --features rig-panic, not toolkit-consent alone" }
     } elseif ($build -ne 'release') {
         throw "$broker is the '$build' build, not the release broker (a toolkit build is for -Mode m3-consent -ConsentUi toolkit only)"
     }

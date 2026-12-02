@@ -50,6 +50,7 @@ use super::app::{ConsentApp, Desk, Msg, opening_size, window_config, work_height
 use super::draw::{MIN_HEIGHT, WIDTH};
 use super::fonts;
 use super::look::Look;
+#[cfg(feature = "rig-panic")]
 use super::rig::RigPanic;
 use crate::lifetime::Closer;
 use crate::serve::Consent;
@@ -429,7 +430,8 @@ pub struct ToolkitConsent {
 /// The window's side of a [`ToolkitConsent`]: run it on the thread the process started on.
 pub struct UiThread {
     core: Arc<Core>,
-    /// The rig's panic (S-F, [`super::rig`]); `None` but in a rig run.
+    /// The rig's panic (S-F, `super::rig`, feature `rig-panic`); `None` but in a rig run.
+    #[cfg(feature = "rig-panic")]
     rig: Option<RigPanic>,
 }
 
@@ -447,7 +449,11 @@ impl ToolkitConsent {
                 core: core.clone(),
                 fallback: TaskDialogConsent,
             },
-            UiThread { core, rig: None },
+            UiThread {
+                core,
+                #[cfg(feature = "rig-panic")]
+                rig: None,
+            },
         )
     }
 }
@@ -509,6 +515,7 @@ fn checked(check: impl FnOnce() -> Option<Sheet>) -> Option<Sheet> {
 impl UiThread {
     /// The rig's panic (S-F): the window's thread panics as [`RigPanic`] says. `None` changes
     /// nothing. The broker passes what [`RigPanic::read`] found beside it.
+    #[cfg(feature = "rig-panic")]
     pub fn with_rig_panic(mut self, rig: Option<RigPanic>) -> UiThread {
         self.rig = rig;
         self
@@ -520,7 +527,10 @@ impl UiThread {
     ///
     /// Call it on the thread the process started on.
     pub fn run(self) {
+        #[cfg(feature = "rig-panic")]
         let UiThread { core, rig } = self;
+        #[cfg(not(feature = "rig-panic"))]
+        let UiThread { core } = self;
         let first = core.wait(None, |state| match state.ui {
             Ui::Idle if !core.is_dead() => None,
             _ => Some(state.job.as_ref().map(|j| j.sheet.clone())),
@@ -551,7 +561,9 @@ impl UiThread {
             };
             let look = Look::system(platform::system_high_contrast());
             let config = window_config(size, look.pal.dark, &fonts);
-            let app = ConsentApp::new(core.clone(), None, &fonts).with_rig_panic(rig);
+            let app = ConsentApp::new(core.clone(), None, &fonts);
+            #[cfg(feature = "rig-panic")]
+            let app = app.with_rig_panic(rig);
             let _ = host::run(config, app);
         });
         let _ = std::panic::catch_unwind(run);
@@ -956,7 +968,7 @@ mod tests {
             thread::spawn(move || {
                 IS_UI.with(|f| f.set(true));
                 // The catch is never reached: the hook stops the thread before it unwinds.
-                let _ = catch_unwind(|| super::super::rig::panic_now(1));
+                let _ = catch_unwind(|| -> () { panic!("the window's thread panics") });
                 after.store(true, Ordering::SeqCst);
                 core.answered(id, Outcome::Approved);
             })

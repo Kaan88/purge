@@ -31,6 +31,7 @@ use super::super::sheet::Sheet;
 use super::access;
 use super::draw::{Frame, Hit, Layout, MAX_HEIGHT, MIN_HEIGHT, Metrics, WIDTH, draw, measure, saw};
 use super::look::Look;
+#[cfg(feature = "rig-panic")]
 use super::rig::{self, RigPanic};
 use super::state::{Did, Prompt, Scroll};
 
@@ -83,6 +84,7 @@ struct Open {
     told: bool,
     /// Which dialog of the window's it is, counted from 1 when the desk is told it is up; 0
     /// before.
+    #[cfg(feature = "rig-panic")]
     nth: u32,
 }
 
@@ -114,8 +116,10 @@ pub struct ConsentApp<D: Desk> {
     /// The blank frame is drawn; the window is hidden at the next wake.
     hide: bool,
     /// Dialogs the desk was told are up.
+    #[cfg(feature = "rig-panic")]
     shown: u32,
     /// The rig's panic (S-F, [`rig`]); `None` but in a rig run.
+    #[cfg(feature = "rig-panic")]
     rig: Option<RigPanic>,
 }
 
@@ -172,7 +176,9 @@ impl<D: Desk> ConsentApp<D> {
             pressed: None,
             grip: None,
             hide: false,
+            #[cfg(feature = "rig-panic")]
             shown: 0,
+            #[cfg(feature = "rig-panic")]
             rig: None,
         }
     }
@@ -180,12 +186,14 @@ impl<D: Desk> ConsentApp<D> {
     /// The rig's panic (S-F): this window's thread panics in the first frame of the dialog
     /// [`RigPanic`] names that is drawn its time after that dialog was on screen. `None` changes
     /// nothing.
+    #[cfg(feature = "rig-panic")]
     pub fn with_rig_panic(mut self, rig: Option<RigPanic>) -> ConsentApp<D> {
         self.rig = rig;
         self
     }
 
     /// When the dialog up must panic for the rig, if it must.
+    #[cfg(feature = "rig-panic")]
     fn rig_due(&self, open: &Open) -> Option<std::time::Instant> {
         self.rig?.due(open.nth, open.prompt.opened_at()?)
     }
@@ -230,6 +238,7 @@ impl<D: Desk> ConsentApp<D> {
             scroll: 0.0,
             drawn: false,
             told: false,
+            #[cfg(feature = "rig-panic")]
             nth: 0,
         });
         self.hover = None;
@@ -517,6 +526,7 @@ impl<D: Desk> App for ConsentApp<D> {
         let scale = cx.scale();
         // The rig's panic (S-F): in a frame of the dialog it names, once its time has come. The
         // window's panic hook takes it from here (`service::stop_on_panic`).
+        #[cfg(feature = "rig-panic")]
         if let Some(open) = self.open.as_ref()
             && let Some(due) = self.rig_due(open)
             && now >= due
@@ -595,11 +605,15 @@ impl<D: Desk> App for ConsentApp<D> {
         // Up, and answerable, once it is on screen by the same measure as the delay.
         if open.prompt.opened_at().is_some() && !open.told {
             open.told = true;
-            self.shown += 1;
-            open.nth = self.shown;
+            #[cfg(feature = "rig-panic")]
+            {
+                self.shown += 1;
+                open.nth = self.shown;
+            }
             self.desk.shown(open.id);
         }
         // The rig's panic comes in a frame: ask for one then.
+        #[cfg(feature = "rig-panic")]
         if let Some(open) = self.open.as_ref()
             && let Some(due) = self.rig_due(open)
         {
@@ -689,6 +703,7 @@ mod tests {
             scroll: 0.0,
             drawn: true,
             told: false,
+            #[cfg(feature = "rig-panic")]
             nth: 0,
         };
         let t0 = Instant::now();

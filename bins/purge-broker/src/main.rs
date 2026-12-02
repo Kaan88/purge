@@ -28,7 +28,9 @@ use purge_broker::args::ConsentUi;
 use purge_broker::baseline::{BuildHandle, LiveHost};
 use purge_broker::broker::BrokerHandler;
 #[cfg(feature = "toolkit-consent")]
-use purge_broker::consent::toolkit::{ToolkitConsent, rig::RigPanic};
+use purge_broker::consent::toolkit::ToolkitConsent;
+#[cfg(feature = "rig-panic")]
+use purge_broker::consent::toolkit::rig::{self, RigPanic};
 use purge_broker::exec_live::LiveExec;
 use purge_broker::lifetime::{SystemClock, codes};
 use purge_broker::live::LiveBackend;
@@ -176,10 +178,19 @@ impl Drop for EndsTheProcess {
 /// the pipe is served here with the TaskDialog, as without the argument.
 ///
 /// The rig's panic (S-F, `consent::toolkit::rig`) is read here, once: an admin-only file beside the
-/// broker, in this build only.
+/// broker, in a build with `rig-panic` only. When it is found, one line in the event log says so.
 #[cfg(feature = "toolkit-consent")]
 fn serve_beside_the_window(parts: Parts) -> ! {
+    #[cfg(feature = "rig-panic")]
     let rig = RigPanic::read(&parts.started.install_dir);
+    #[cfg(feature = "rig-panic")]
+    if let Some(armed) = &rig {
+        let _ = purge_win::eventlog::report_info(
+            start::EVENT_SOURCE,
+            rig::EVENT_ID,
+            &armed.armed_line(),
+        );
+    }
     type Job = Box<dyn FnOnce() + Send>;
     let (hand, taken) = std::sync::mpsc::channel::<Job>();
     let spawned = std::thread::Builder::new()
@@ -200,7 +211,9 @@ fn serve_beside_the_window(parts: Parts) -> ! {
     let (consent, window) = ToolkitConsent::new();
     let job: Job = Box::new(move || serve(parts, Arc::new(consent)));
     if hand.send(job).is_ok() {
-        window.with_rig_panic(rig).run();
+        #[cfg(feature = "rig-panic")]
+        let window = window.with_rig_panic(rig);
+        window.run();
     }
     // The window's loop ended or never began (the dialogs are TaskDialogs from here on), or the
     // serving thread is gone, and the process with it (`EndsTheProcess`). The serving thread ends

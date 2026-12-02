@@ -5,9 +5,17 @@
 //! broker: the request declined, the toolkit marked dead, the window hidden, the thread stopped,
 //! the broker serving on with the TaskDialog.
 //!
-//! **Where it is.** Only in a build with the cargo feature `toolkit-consent`: this module is part of
-//! `consent::toolkit`, which no release build compiles, so a shipped broker has neither this code
-//! nor the file's name (`tests/staging_marker.rs` checks both binaries for [`PANIC_FILE`]).
+//! **Where it is.** Only in a build with the cargo feature `rig-panic`, the rig's, which turns on
+//! `toolkit-consent` and nothing else. A release build has neither; nor has a build with
+//! `toolkit-consent` alone (the preview's, and the one a release makes when the toolkit dialog
+//! becomes the default, step 4 of 8.3). `tests/staging_marker.rs` checks the binaries for
+//! [`PANIC_FILE`]: there with `rig-panic`, absent without.
+//!
+//! **What it covers.** One panic site: the top of the window's `draw`, in a frame winit asked for,
+//! where the thread holds no lock of winit, AccessKit or softbuffer. A panic deeper in (inside the
+//! toolkit's painter, AccessKit's tree update or softbuffer's present) would find such a lock held
+//! when the hook hides the window; it is still fail-closed, since the hook marks the toolkit dead
+//! and declines before it hides anything, but this test does not show it.
 //!
 //! **Who can cause it** (T1 to T8 of M3_DESIGN 4). Not the command line, which whoever starts the
 //! broker writes (a medium Purge.exe, an edited shortcut), and not the environment, which is the
@@ -32,6 +40,11 @@ pub const PANIC_FILE: &str = "rig-consent-panic.json";
 
 /// What the panic says, for the rig's logs.
 pub const PANIC_MESSAGE: &str = "the rig's consent panic (S-F)";
+
+/// The Application log's event id (source `Purge`, information) of the line the broker writes
+/// when it found the trigger: the rig sees from it that the panic was armed. (Timing lines are 100,
+/// failures the exit codes.)
+pub const EVENT_ID: u32 = 101;
 
 /// The most bytes of the file read: two numbers fit many times over.
 const MAX_BYTES: u64 = 4096;
@@ -89,6 +102,15 @@ impl RigPanic {
             .read_to_string(&mut text)
             .ok()?;
         RigPanic::parse(&text)
+    }
+
+    /// The line the broker writes to the event log when it found the trigger.
+    pub fn armed_line(&self) -> String {
+        format!(
+            "purge-broker (rig build): {PANIC_FILE} read: the window's thread panics {} ms after dialog {} is on screen",
+            self.after_shown.as_millis(),
+            self.dialog
+        )
     }
 
     /// When the window's thread must panic, for the dialog the window counted as its `nth` (0: not
@@ -169,6 +191,18 @@ mod tests {
         assert!(RigPanic::parse(&std::fs::read_to_string(dir.join(PANIC_FILE)).unwrap()).is_some());
         assert_eq!(RigPanic::read(&dir), None, "a user can write it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_armed_line_names_the_file_and_the_numbers() {
+        let rig = RigPanic {
+            dialog: 1,
+            after_shown: Duration::from_secs(45),
+        };
+        assert_eq!(
+            rig.armed_line(),
+            "purge-broker (rig build): rig-consent-panic.json read: the window's thread panics 45000 ms after dialog 1 is on screen"
+        );
     }
 
     #[test]

@@ -5,8 +5,10 @@
 //! is never installed or shipped as the release broker. Run with the feature off and on.
 //!
 //! Also: the PowerShell scripts that check a staged broker name the same strings as the broker; and
-//! the rig's consent panic (S-F, `consent::toolkit::rig`) is in a toolkit build only: a release
-//! broker holds neither its code nor its file's name.
+//! the rig's consent panic (S-F, `consent::toolkit::rig`) is in a build with the rig's feature
+//! `rig-panic` only: a release broker, and one with `toolkit-consent` alone (what step 4 of
+//! M3_DESIGN 8.3 would ship), hold neither its code nor its file's name. Run with no feature,
+//! `toolkit-consent` and `rig-panic`.
 
 use std::path::{Path, PathBuf};
 
@@ -39,12 +41,20 @@ fn the_built_broker_carries_the_marker_of_its_build() {
         .filter(|m| contains(&bytes, m))
         .collect();
     let rig = contains(&bytes, RIG_PANIC_FILE);
-    if cfg!(feature = "toolkit-consent") {
+    if cfg!(feature = "rig-panic") {
         assert!(
             rig,
-            "{}: a toolkit build without the rig's panic",
+            "{}: a rig build without the rig's panic",
             exe.display()
         );
+    } else {
+        assert!(
+            !rig,
+            "{}: a build without rig-panic holds the rig's panic file name",
+            exe.display()
+        );
+    }
+    if cfg!(feature = "toolkit-consent") {
         assert!(
             !marker,
             "{}: a toolkit build holds the release marker",
@@ -56,11 +66,6 @@ fn the_built_broker_carries_the_marker_of_its_build() {
             exe.display()
         );
     } else {
-        assert!(
-            !rig,
-            "{}: a release build holds the rig's panic file name",
-            exe.display()
-        );
         assert!(marker, "{}: the release marker is missing", exe.display());
         assert!(
             toolkit.is_empty(),
@@ -70,7 +75,7 @@ fn the_built_broker_carries_the_marker_of_its_build() {
     }
 }
 
-#[cfg(feature = "toolkit-consent")]
+#[cfg(feature = "rig-panic")]
 #[test]
 fn the_rig_panic_file_is_the_one_checked_for() {
     assert_eq!(
@@ -111,5 +116,10 @@ fn the_staging_checks_name_the_brokers_strings() {
     assert!(
         inno.contains("Assert-ReleaseBroker"),
         "build-installer.ps1 does not check the staged broker"
+    );
+    let rig = std::fs::read_to_string(repo().join("vm").join("rig-m3.ps1")).unwrap();
+    assert!(
+        rig.contains(&format!("IndexOf('{RIG_PANIC_FILE}'")),
+        "rig-m3.ps1 looks for another rig panic file name in a toolkit run's broker"
     );
 }
