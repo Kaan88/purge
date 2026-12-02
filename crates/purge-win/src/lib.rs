@@ -11,7 +11,8 @@
 //!   Restart Manager, System Restore, and the broker consent `TaskDialog`.
 //!
 //! Features: `read` (default) exposes read-only access. `write` adds mutating calls and is enabled only by
-//! `purge-exec`; `cargo xtask check-deps` proves it never reaches `purge-mcp`.
+//! `purge-exec`; `cargo xtask check-deps` proves it never reaches `purge-mcp`. `etw` adds the real-time
+//! ETW session of M5 (`etw`) and is asked for by `purge-broker` alone (check-deps T10).
 //!
 //! Milestone: read side in M1a/M1b, `write` in M2, consent dialog in M3 (§11.1).
 
@@ -23,6 +24,8 @@ pub mod appx;
 pub mod appx_write;
 pub mod cmdline;
 pub mod env;
+#[cfg(feature = "etw")]
+pub mod etw;
 pub mod eventlog;
 #[cfg(feature = "write")]
 pub mod firewall;

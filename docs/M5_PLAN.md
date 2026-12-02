@@ -87,7 +87,7 @@ purge-broker (elevated)
   |---|---|---|---|
   | Microsoft-Windows-Kernel-Process | `22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716` | `0x10` (process) | ProcessStart 1, ProcessStop 2 |
   | Microsoft-Windows-Kernel-File | `edd08927-9cc4-4e65-b970-c2560fb5c289` | `0x1C10` (file name, delete path, rename/set-link path, create new file) | NameCreate 10, NameDelete 11, DeletePath 26, RenamePath 27, SetLinkPath 28, CreateNewFile 30 |
-  | Microsoft-Windows-Kernel-Registry | `70eb4f03-c1de-4f73-a051-33d13d5413bd` | `0x7301` (create, open, delete key; set, delete value; close key) | CreateKey, OpenKey, DeleteKey, SetValueKey, DeleteValueKey, CloseKey |
+  | Microsoft-Windows-Kernel-Registry | `70eb4f03-c1de-4f73-a051-33d13d5413bd` | `0x7201` (create, open, delete key; delete value; close key; not SetValueKey `0x100`, whose payload carries the value data) | CreateKey, OpenKey, DeleteKey, DeleteValueKey, CloseKey |
 
   The GUIDs, ids and keyword masks were read from this PC's provider metadata (`wevtutil gp <provider> /ge /gm`,
   which works unelevated). ENGINE_PLAN §6.1 has `0x10|0x40` for Process and `0x1490|0x800` for File: the image
@@ -313,8 +313,9 @@ version and counted when unknown.
 - Evidence from value writes (recorded as a count only).
 
 The one VM run of the UI after everything is implemented should include one watched uninstall of an NSIS app on
-each route, the live tests of `purge-win::etw`, and a look at `logman query -ets` afterwards for a leftover
-session.
+each route, the live tests of `purge-win::etw`, a second real-time consumer attached to a watched session (for
+example `tracerpt -rt <name>`) to confirm it does not take events away from ours, and a look at
+`logman query -ets` afterwards for a leftover session.
 
 ## 7. Conventions for the agents
 
@@ -372,7 +373,7 @@ before either milestone fans out; M5-UI and M6-UI do not run at the same time; w
 | §3.1, §3.2: a separate `purge-trace.exe` | A thread in the broker, a pure crate `purge-trace`, Win32 in `purge-win` | 2.1 |
 | §3.5: ferrisetw | `windows-sys` | section 5 |
 | §5.3: `Traced` = created by the tree, Tier A, W 10 | Kept, but capped to Tier B in 1.0; plus `TracedCleared` (B, 4) | Creation is what an *install* trace sees. An uninstaller mostly removes, so the uplift the M5 row asks for comes from what it emptied and left. And nothing is measured yet |
-| §6.1: Process `0x10\|0x40`, File `0x1490\|0x800` | Process `0x10`, File `0x1C10`, Registry `0x7301` | 2.2 |
+| §6.1: Process `0x10\|0x40`, File `0x1490\|0x800` | Process `0x10`, File `0x1C10`, Registry `0x7201` | 2.2 |
 | §6.1: USN bracketing in M5 | Deferred with the rest of USN | No use without the install side |
 | §6.1: "broker processes counted within the window" | The tree rule of 2.3 (foreign children left out) | The browser case |
 | §11.1: exit = recall uplift on NSIS, `EventsLost` reported | Losses are reported in 1.0; the uplift is measured after it | The user's decision of 2026-11-28 |
