@@ -2369,6 +2369,12 @@ dependencies = [
 [[package]]
 name = "purge-trace"
 version = "0.2.0-beta.2"
+dependencies = [
+ "purge-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "purge-ui"

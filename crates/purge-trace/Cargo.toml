@@ -7,7 +7,19 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+# Workspace crates only, and none that reaches a Win32 call (T10, `xtask check-deps`): the event bytes
+# are parsed here as untrusted data; the session lives in purge-win behind its `etw` feature.
 [dependencies]
+purge-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[features]
+# `fixture`: synthetic events built from the layouts, for tests (this crate's, and the broker's fake
+# tracer). Ask for it only in a [dev-dependencies] entry, never in [dependencies], so no shipped
+# build has it; check-deps has no rule for this yet (a note for M5-BROKER, which adds the dependency).
+fixture = []
 
 [lints]
 workspace = true
