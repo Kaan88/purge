@@ -554,12 +554,12 @@ impl Shared {
             ERROR_WMI_INSTANCE_NOT_FOUND => Stopped::Gone,
             _ => {
                 state.cut_short = true;
-                self.ctx.abort.store(true, Ordering::Relaxed);
+                self.ctx.abort.store(true, Ordering::SeqCst);
                 // `inside` is set by a callback (so `ProcessTrace` was entered) and cleared by `run`
                 // under this lock after `ProcessTrace` returned; while it is set, `run` has not yet
                 // taken the handle, so closing it here is the only close and cannot race a later
                 // `ProcessTrace` on it.
-                if self.ctx.inside.load(Ordering::Acquire) {
+                if self.ctx.inside.load(Ordering::SeqCst) {
                     if let Some(consumer) = state.consumer.take() {
                         self.ctx.cancel_asked.store(true, Ordering::Relaxed);
                         close_trace(consumer);
@@ -685,8 +685,8 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     // `Arc<Shared>`, which the `Session` holds until after the consumer is closed and `ProcessTrace`
     // has returned.
     let ctx = unsafe { &*ctx };
-    ctx.inside.store(true, Ordering::Release);
-    if ctx.panicked.load(Ordering::Relaxed) || ctx.abort.load(Ordering::Relaxed) {
+    ctx.inside.store(true, Ordering::SeqCst);
+    if ctx.panicked.load(Ordering::Relaxed) || ctx.abort.load(Ordering::SeqCst) {
         return;
     }
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| ctx.deliver(record))) {
@@ -713,8 +713,8 @@ unsafe extern "system" fn on_buffer(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
     }
     // SAFETY: as in `on_event`.
     let ctx = unsafe { &*ctx };
-    ctx.inside.store(true, Ordering::Release);
-    if ctx.panicked.load(Ordering::Relaxed) || ctx.abort.load(Ordering::Relaxed) {
+    ctx.inside.store(true, Ordering::SeqCst);
+    if ctx.panicked.load(Ordering::Relaxed) || ctx.abort.load(Ordering::SeqCst) {
         ctx.cancel_asked.store(true, Ordering::Relaxed);
         0
     } else {
@@ -860,7 +860,16 @@ impl Session {
         let ctx = &self.shared.ctx;
         // Copied, not taken: only a failed stop on another thread may take it, and only while a
         // callback has shown `ProcessTrace` is running (see `Shared::stop`), so it is still open here.
-        let consumer = self.shared.lock().consumer;
+        // A stop that already failed makes the watch cut short: skip `ProcessTrace` (which could wait
+        // for a buffer that never comes) and answer `CutShort` at once.
+        let consumer = {
+            let state = self.shared.lock();
+            if state.cut_short {
+                None
+            } else {
+                state.consumer
+            }
+        };
         let ran = match consumer {
             Some(consumer) => {
                 let mut sink: Sink<'_> = sink;
@@ -878,7 +887,7 @@ impl Session {
         };
         let taken = {
             let mut state = self.shared.lock();
-            ctx.inside.store(false, Ordering::Release);
+            ctx.inside.store(false, Ordering::SeqCst);
             state.consumer.take()
         };
         if let Some(consumer) = taken {
