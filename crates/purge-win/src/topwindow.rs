@@ -13,9 +13,10 @@ use std::{
 };
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    MonitorFromWindow,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_F4};
@@ -78,6 +79,20 @@ fn window_rect(hwnd: HWND) -> Option<Area> {
     ))
 }
 
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut flags = 0u32;
+    // SAFETY: DWMWA_CLOAKED writes a DWORD, and `flags` is valid writable storage for it.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut flags as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    result >= 0 && flags != 0
+}
+
 #[derive(Clone, Copy)]
 struct Candidate {
     pid: u32,
@@ -85,6 +100,7 @@ struct Candidate {
     owned: bool,
     minimized: bool,
     tool: bool,
+    cloaked: bool,
     bounds: Area,
 }
 
@@ -96,6 +112,7 @@ impl Candidate {
             && !self.owned
             && !self.minimized
             && !self.tool
+            && !self.cloaked
             && right > left
             && bottom > top)
             .then(|| {
@@ -106,10 +123,16 @@ impl Candidate {
     }
 }
 
+fn keep_largest<T>(largest: &mut Option<(T, u64)>, candidate: T, score: u64) {
+    if largest.as_ref().is_none_or(|(_, best)| score > *best) {
+        *largest = Some((candidate, score));
+    }
+}
+
 fn client_window(client_pid: u32) -> Option<(HWND, Area)> {
     struct Search {
         client_pid: u32,
-        largest: Option<(HWND, Area, u64)>,
+        largest: Option<((HWND, Area), u64)>,
     }
 
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -130,13 +153,12 @@ fn client_window(client_pid: u32) -> Option<(HWND, Area)> {
                     minimized: IsIconic(hwnd) != 0,
                     // Winit marks its invisible event target WS_VISIBLE so it gets WM_PAINT.
                     tool: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0,
+                    cloaked: is_cloaked(hwnd),
                     bounds,
                 }
             };
-            if let Some(score) = candidate.score(search.client_pid)
-                && search.largest.is_none_or(|(_, _, best)| score > best)
-            {
-                search.largest = Some((hwnd, bounds, score));
+            if let Some(score) = candidate.score(search.client_pid) {
+                keep_largest(&mut search.largest, (hwnd, bounds), score);
             }
         }
         1
@@ -150,7 +172,13 @@ fn client_window(client_pid: u32) -> Option<(HWND, Area)> {
     if unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) } == 0 {
         return None;
     }
-    search.largest.map(|(hwnd, bounds, _)| (hwnd, bounds))
+    search.largest.map(|(window, _)| window)
+}
+
+/// The monitor that currently holds a window, or its nearest monitor if it is off-screen.
+pub fn window_monitor(hwnd: isize) -> HMONITOR {
+    // SAFETY: a plain query; an invalid window handle yields a null monitor.
+    unsafe { MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST) }
 }
 
 /// The anchor and work area for one prompt, in device pixels on a per-monitor-DPI-aware thread.
@@ -165,9 +193,16 @@ impl Placement {
     /// Finds the largest eligible window of the verified pipe client. Without one, uses the
     /// cursor's monitor (or the primary monitor if the cursor is inaccessible).
     pub fn for_client(client_pid: Option<u32>) -> Option<Self> {
-        if let Some((hwnd, anchor)) = client_pid.and_then(client_window) {
-            // SAFETY: plain window query on the enumerated handle.
-            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if let Some((_, anchor)) = client_pid.and_then(client_window) {
+            let (left, top, right, bottom) = anchor;
+            let rect = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            // SAFETY: `rect` is a valid input. Use the same snapshot for the monitor and anchor.
+            let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
             if let Some(work) = work_area(monitor) {
                 return Some(Self {
                     anchor,
@@ -200,12 +235,19 @@ impl Placement {
     /// Before sizing the hidden toolkit window, put it on the destination monitor so winit
     /// handles any DPI transition. Its DPI handler can resize and reposition it synchronously.
     pub fn prepare_hidden(self, hwnd: isize) -> bool {
-        // SAFETY: plain query on the toolkit's own window.
-        if unsafe { MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST) } == self.monitor {
+        if window_monitor(hwnd) == self.monitor {
             return true;
         }
-        let size = (1, 1);
-        set_position(hwnd, centered(self.work, self.work, size), size, 0)
+        let Some((left, top, right, bottom)) = window_rect(hwnd as HWND) else {
+            return false;
+        };
+        let size = (right - left, bottom - top);
+        set_position(
+            hwnd,
+            centered(self.work, self.work, size),
+            (0, 0),
+            SWP_NOSIZE,
+        )
     }
 
     /// Positions and sizes the broker's own window in one call using its final physical size.
@@ -695,12 +737,16 @@ pub(crate) mod tests {
     use super::*;
     use std::thread;
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS,
+        DESKTOP_WRITEOBJECTS, GetThreadDesktop, HDESK, SetThreadDesktop,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow, PM_REMOVE,
-        PeekMessageW, PostMessageW, PostThreadMessageW, SendMessageCallbackW, SendMessageW,
-        SendNotifyMessageW, WINDOW_STYLE, WM_APP, WM_QUIT, WM_SYSKEYDOWN, WS_CHILD,
-        WS_OVERLAPPEDWINDOW,
+        PeekMessageW, PostMessageW, PostThreadMessageW, SW_SHOWMINNOACTIVE, SendMessageCallbackW,
+        SendMessageW, SendNotifyMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_QUIT,
+        WM_SYSKEYDOWN, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     #[test]
@@ -741,13 +787,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_largest_visible_unowned_unminimized_client_window_wins() {
+    fn a_wide_dialog_starts_at_the_left_of_the_work_area() {
+        let work = (100, 0, 900, 700);
+        assert_eq!(centered(work, work, (1000, 300)), (100, 200));
+    }
+
+    #[test]
+    fn an_oversized_x_axis_clamps_while_y_still_centres_on_the_client() {
+        assert_eq!(
+            centered((450, 120, 850, 440), (100, 40, 900, 700), (1100, 160)),
+            (100, 200)
+        );
+    }
+
+    #[test]
+    fn odd_offsets_round_toward_the_negative_origin() {
+        assert_eq!(
+            centered((-1601, -901, -1000, -300), (-1920, -1080, 0, 0), (400, 300)),
+            (-1501, -751)
+        );
+    }
+
+    #[test]
+    fn the_client_window_score_excludes_ineligible_windows() {
         let small = Candidate {
             pid: 42,
             visible: true,
             owned: false,
             minimized: false,
             tool: false,
+            cloaked: false,
             bounds: (0, 0, 400, 200),
         };
         let large = Candidate {
@@ -774,11 +843,132 @@ pub(crate) mod tests {
                 ..large
             },
             Candidate {
+                cloaked: true,
+                ..large
+            },
+            Candidate {
                 bounds: (0, 0, 0, 1),
                 ..large
             },
         ] {
             assert_eq!(ineligible.score(42), None);
+        }
+    }
+
+    #[test]
+    fn the_largest_window_wins_with_the_first_window_breaking_ties() {
+        let small = ("small", 10);
+        let large = ("large", 20);
+        let tie = ("tie", 20);
+        for (windows, winner) in [
+            ([small, large, tie], large),
+            ([large, small, tie], large),
+            ([tie, large, small], tie),
+        ] {
+            let largest = windows
+                .into_iter()
+                .fold(None, |mut largest, (window, score)| {
+                    keep_largest(&mut largest, window, score);
+                    largest
+                });
+            assert_eq!(largest, Some(winner));
+        }
+    }
+
+    #[test]
+    fn a_missing_client_or_ineligible_pid_anchors_to_the_monitor_work_area() {
+        let nonexistent = u32::MAX;
+        assert!(client_window(nonexistent).is_none());
+        for pid in [None, Some(nonexistent)] {
+            let placement = Placement::for_client(pid).expect("cursor or primary monitor");
+            assert_eq!(placement.anchor, placement.work);
+            assert_eq!(Some(placement.work), work_area(placement.monitor));
+        }
+    }
+
+    #[test]
+    fn selects_the_largest_eligible_window_on_a_private_desktop() {
+        let result = thread::spawn(|| -> io::Result<()> {
+            struct Desktop {
+                private: HDESK,
+                previous: HDESK,
+            }
+            impl Drop for Desktop {
+                fn drop(&mut self) {
+                    // SAFETY: all test HWNDs have been destroyed. Restore the thread's former
+                    // desktop, then close the handle owned by this fixture.
+                    unsafe {
+                        SetThreadDesktop(self.previous);
+                        CloseDesktop(self.private);
+                    }
+                }
+            }
+
+            // SAFETY: simple queries of the current thread and process, before making any HWNDs.
+            let (pid, tid, previous) = unsafe {
+                let tid = GetCurrentThreadId();
+                (GetCurrentProcessId(), tid, GetThreadDesktop(tid))
+            };
+            if previous.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let name: Vec<u16> = format!("PurgeWindowSelection-{pid}-{tid}\0")
+                .encode_utf16()
+                .collect();
+            // SAFETY: all pointers are null or valid for the duration of the call. The fixture
+            // only makes windows after joining this new desktop, which is never made the input desktop.
+            let private = unsafe {
+                CreateDesktopW(
+                    name.as_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+                    null(),
+                )
+            };
+            if private.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let _desktop = Desktop { private, previous };
+            // SAFETY: valid desktop handle and no windows or hooks on this thread yet.
+            if unsafe { SetThreadDesktop(private) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            let owner = HiddenWindow::new();
+            let tool = HiddenWindow::with_size(
+                WS_POPUP | WS_VISIBLE,
+                WS_EX_TOOLWINDOW,
+                null_mut(),
+                (640, 480),
+            );
+            let owned = HiddenWindow::with_size(WS_POPUP | WS_VISIBLE, 0, owner.0, (640, 480));
+            let minimized = HiddenWindow::with_size(
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0,
+                null_mut(),
+                (640, 480),
+            );
+            // SAFETY: all three windows belong to this private desktop and the current thread.
+            unsafe {
+                ShowWindow(minimized.0, SW_SHOWMINNOACTIVE);
+                assert_ne!(IsIconic(minimized.0), 0);
+                for window in [&tool, &owned, &minimized] {
+                    assert_ne!(IsWindowVisible(window.0), 0);
+                }
+            }
+            assert!(client_window(pid).is_none());
+            let small = HiddenWindow::with_size(WS_POPUP | WS_VISIBLE, 0, null_mut(), (200, 160));
+            assert_eq!(client_window(pid).map(|(hwnd, _)| hwnd), Some(small.0));
+            let large = HiddenWindow::with_size(WS_POPUP | WS_VISIBLE, 0, null_mut(), (480, 360));
+            assert_eq!(client_window(pid).map(|(hwnd, _)| hwnd), Some(large.0));
+            Ok(())
+        })
+        .join()
+        .unwrap();
+        if let Err(error) = result {
+            eprintln!("skipping window selection fixture: cannot use a private desktop ({error})");
         }
     }
 
@@ -816,18 +1006,27 @@ pub(crate) mod tests {
         }
 
         fn create(style: WINDOW_STYLE, parent: HWND) -> Self {
+            Self::with_size(style, 0, parent, (100, 100))
+        }
+
+        fn with_size(
+            style: WINDOW_STYLE,
+            ex_style: WINDOW_EX_STYLE,
+            parent: HWND,
+            (w, h): (i32, i32),
+        ) -> Self {
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             // SAFETY: STATIC is a predefined class, and the class name is NUL-terminated.
             let hwnd = unsafe {
                 CreateWindowExW(
-                    0,
+                    ex_style,
                     class.as_ptr(),
                     std::ptr::null(),
                     style,
                     0,
                     0,
-                    100,
-                    100,
+                    w,
+                    h,
                     parent,
                     null_mut(),
                     null_mut(),

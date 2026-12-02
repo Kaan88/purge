@@ -250,12 +250,26 @@ impl<D: Desk> ConsentApp<D> {
         if !placement.prepare_hidden(hwnd) {
             return false;
         }
-        let scale = cx.window().scale_factor();
-        let work_h = placement.work_height() as f32 / scale as f32;
-        let (w, h) = opening_size(&mut self.gfx, sheet, scale as f32, work_h);
-        let size = LogicalSize::new(w, h).to_physical::<i32>(scale);
-        // The host's non-resizable frameless window has the specified client size.
-        placement.size_and_center(hwnd, (size.width, size.height))
+        let mut monitor = topwindow::window_monitor(hwnd);
+        let mut scale = cx.window().scale_factor();
+        for _ in 0..2 {
+            let work_h = placement.work_height() as f32 / scale as f32;
+            let (w, h) = opening_size(&mut self.gfx, sheet, scale as f32, work_h);
+            let size = LogicalSize::new(w, h).to_physical::<i32>(scale);
+            // The host's non-resizable frameless window has the specified client size.
+            if !placement.size_and_center(hwnd, (size.width, size.height)) {
+                return false;
+            }
+            let next_monitor = topwindow::window_monitor(hwnd);
+            let next_scale = cx.window().scale_factor();
+            if (next_monitor, next_scale) == (monitor, scale) {
+                return true;
+            }
+            // The final size can finish crossing a monitor boundary that the pre-move alone
+            // did not cross. Winit may have moved and resized the window inside SetWindowPos.
+            (monitor, scale) = (next_monitor, next_scale);
+        }
+        false
     }
 
     /// SetWindowPos runs synchronously, but the host learns the new size and scale from winit
