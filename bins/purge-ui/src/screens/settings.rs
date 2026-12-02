@@ -516,6 +516,14 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
             Control::Switch(id("PrefWeakSwitch"), p.show_weak),
         ),
     ];
+    // M5-UI: only where the broker watches (the alpha rule).
+    if crate::prefs::watch_served(m.sample()) {
+        rows.push(row(
+            "Watch what the uninstaller changes",
+            "Purge sees which files and registry keys the uninstaller touches while it runs. Nothing leaves this PC.",
+            Control::Switch(id("PrefWatchSwitch"), p.watch),
+        ));
+    }
     if crate::prefs::OTHER_PROFILES_SERVED {
         rows.push(row(
             "Include other user profiles",

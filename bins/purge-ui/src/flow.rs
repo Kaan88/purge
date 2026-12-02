@@ -174,6 +174,9 @@ pub struct Flow {
     /// The forced removal whose scan the Leftovers page shows, if it shows one: its bars say so,
     /// and a folder's re-scan goes out as a folder scan (`link::flow`).
     pub forced_shown: Option<ForcedShown>,
+    /// M5-UI: the scan the pipeline handed over and how the watch of its uninstaller went; the
+    /// Leftovers page warns while it shows that scan and the watch was incomplete.
+    pub watch_shown: Option<(ScanId, purge_model::TraceSummary)>,
 }
 
 /// A forced removal's scan on the Leftovers page (M4 F1, F2).
@@ -220,6 +223,7 @@ impl Flow {
             takeover_answer: None,
             force: None,
             forced_shown: None,
+            watch_shown: None,
         }
     }
 
@@ -432,6 +436,14 @@ impl Model {
         let mut bars = self.flow.leftovers.bars(held.as_deref(), next.as_deref());
         if let Some(shown) = self.forced_on_leftovers() {
             force_bars(&mut bars, shown);
+        }
+        // M5-UI: the watch of the uninstaller had gaps or did not run.
+        if let (Some((scan_id, trace)), Some(scan)) =
+            (&self.flow.watch_shown, self.flow.leftovers.scan())
+            && scan.scan_id == *scan_id
+            && let Some(bar) = purge_ui_model::pipeline::watch::incomplete_bar(Some(trace))
+        {
+            bars.push(bar);
         }
         // M4-EXT-UI: a scan from Purge's record of a program removed outside it says so.
         if self.flow.leftovers.phase() == purge_ui_model::leftovers::LeftoversPhase::Review

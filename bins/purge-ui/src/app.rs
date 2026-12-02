@@ -362,8 +362,12 @@ impl PurgeApp {
             s.other_profiles = prefs.other_profiles;
         }
         self.model.prefs = prefs;
-        if prefs.start_values() != old.start_values() {
-            self.model.flow.page.set_start_values(prefs.start_values());
+        let sample = self.model.sample();
+        if prefs.start_values(sample) != old.start_values(sample) {
+            self.model
+                .flow
+                .page
+                .set_start_values(prefs.start_values(sample));
         }
         self.store.save(&self.saved);
         if looks {
@@ -1206,6 +1210,14 @@ impl PurgeApp {
             "PrefWeakSwitch" => {
                 let p = Prefs {
                     show_weak: !self.model.prefs.show_weak,
+                    ..self.model.prefs
+                };
+                self.set_prefs(cx, p);
+            }
+            // M5-UI.
+            "PrefWatchSwitch" => {
+                let p = Prefs {
+                    watch: !self.model.prefs.watch,
                     ..self.model.prefs
                 };
                 self.set_prefs(cx, p);

@@ -10,7 +10,7 @@ use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::slider::draw_spinner;
 use purge_ui_model::leftovers::LeftoversPhase;
 use purge_ui_model::pipeline::page::{Bar, BarClose, UninstallPageView};
-use purge_ui_model::pipeline::{NoticeKind, StepState};
+use purge_ui_model::pipeline::{NoticeKind, StepState, UninstallStep};
 
 use crate::model::{Model, Page};
 use crate::ui::{BUTTON_H, Id, Key, Look, Role, Style, Tone, Ui, id, ok_ink};
@@ -307,11 +307,17 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // The command is shown in full: a long one grows the head of the card.
     let extra = command_extra(ui, &pv, w - side_w - 16.0 - 36.0);
     let head_h = if lk.hero { 60.0 } else { 112.0 } + extra;
+    // M5-UI: the watch line under the stepper.
+    let trace_h = if pv.trace_text.is_some() {
+        TRACE_H
+    } else {
+        0.0
+    };
     let main = Rect::new(
         left,
         y,
         w - side_w - 16.0,
-        (head_h + pv.steps.len() as f32 * STEP_H + 12.0).min(fy - 12.0 - y),
+        (head_h + pv.steps.len() as f32 * STEP_H + trace_h + 12.0).min(fy - 12.0 - y),
     );
     ui.card(main);
     let old = ui.clip(main.inset(1.0));
@@ -358,6 +364,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         &pv,
         Rect::new(x, main.y + head_h, mw, pv.steps.len() as f32 * STEP_H),
     );
+    if let Some(text) = &pv.trace_text {
+        let ty = main.y + head_h + pv.steps.len() as f32 * STEP_H + 4.0;
+        trace_line(ui, x, ty, mw, text);
+    }
     ui.p.restore(old);
 
     side_card(ui, m, v, &pv, Rect::new(right - side_w, y, side_w, main.h));
@@ -452,6 +462,27 @@ fn command_lines(ui: &mut Ui, pv: &UninstallPageView, x: f32, y: f32, w: f32) {
         w,
     );
     ui.say_whole(&pv.signer);
+}
+
+/// M5-UI: the height the watch line takes.
+const TRACE_H: f32 = 22.0;
+
+/// M5-UI: the watch of the uninstaller, one line (Text `TraceStatusText`) at `y`.
+fn trace_line(ui: &mut Ui, x: f32, y: f32, w: f32, text: &str) {
+    let pal = ui.pal;
+    let shown = ui.p.elide(Face::Ui, 12.0, text, w - 20.0);
+    ui.p.icon(glyph::INFO, 12.0, x + 6.0, y + 8.0, pal.muted);
+    ui.text(
+        id("TraceStatusText"),
+        Face::Ui,
+        12.0,
+        x + 20.0,
+        y + 8.0,
+        &shown,
+        pal.muted,
+        w - 20.0,
+    );
+    ui.say_whole(text);
 }
 
 /// The stepper: each step a Text `Step_n` named "n. Title: Word. Detail".
@@ -1043,6 +1074,12 @@ fn step_card(ui: &mut Ui, pv: &UninstallPageView, r: Rect) {
     );
     ui.say_whole(&detail);
     y += 26.0;
+    if step.step == UninstallStep::Run
+        && let Some(text) = &pv.trace_text
+    {
+        trace_line(ui, x + 36.0, y - 8.0, w - 36.0, text);
+        y += TRACE_H;
+    }
     if step.state == StepState::Active {
         let bar = Rect::new(x + 36.0, y, (w - 36.0 - 48.0).min(520.0), 4.0);
         ui.progress(Id("StepProgress", 0), bar, None, step.title);
@@ -1089,6 +1126,12 @@ fn step_card(ui: &mut Ui, pv: &UninstallPageView, r: Rect) {
         );
         ui.say_whole(&said);
         y += 24.0;
+        if before.step == UninstallStep::Run
+            && let Some(text) = &pv.trace_text
+        {
+            trace_line(ui, x + 24.0, y - 8.0, w - 24.0, text);
+            y += TRACE_H;
+        }
     }
     ui.p.restore(old);
 }
