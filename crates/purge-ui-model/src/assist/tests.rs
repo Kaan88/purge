@@ -706,7 +706,7 @@ fn a_broker_error_leaves_suggestions_unchecked_and_opinions_unused() {
         texts,
         [
             "1 item looks like part of Windows\n1 opinion was not used: Purge could not tie it to an item".to_owned(),
-            format!("HKCU\\Software\\Acme\n{}", text::SUGGESTION_NOT_CHECKED),
+            text::suggestion("HKCU\\Software\\Acme", text::SUGGESTION_NOT_CHECKED),
         ]
     );
 }
