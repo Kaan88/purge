@@ -690,12 +690,17 @@ static partial class M3Sec {
     // (consent-result-<k>.json, in a directory a medium driver can read); null when the spec names none.
     static string DriveResult;
     static bool Answered() { try { return DriveResult != null && File.Exists(DriveResult); } catch { return false; } }
+    static bool DrivePending() { return IsWindowVisible(DriveHwnd) && !Answered(); }
 
     // One attempt: act, wait, and judge whether the dialog was answered: its window is gone, or its request has its
     // answer. The window alone does not say it for the toolkit dialog, which is one window for every dialog of the
     // broker, hidden between two: one that was answered and followed by the next would look alive (review S10). The
     // agent judges the other effects (box, list, hint, code, response, journal) from a high process afterwards.
     static void Attempt(string target, string name, Func<string> act) {
+        if (!DrivePending()) {
+            Skipped(target, name, "dialog closed or request already answered");
+            return;
+        }
         var a = new Dictionary<string, object> { { "target", target }, { "name", name }, { "t", Now() } };
         a["foreground_is_dialog"] = GetForegroundWindow() == DriveHwnd;
         try { a["detail"] = act(); } catch (Exception e) { a["detail"] = "exception " + e.GetType().Name + ": " + e.Message; }
@@ -845,7 +850,12 @@ static partial class M3Sec {
 
     static string Post(IntPtr h, int msg, long w, long l) {
         bool ok = PostMessage(h, msg, (IntPtr)w, (IntPtr)l);
-        return "PostMessage(0x" + msg.ToString("x") + ", " + w + ") returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+        return "PostMessage(0x" + msg.ToString("x") + ", " + w + ") returned " + ok + (ok ? "" : " lasterror=" + Marshal.GetLastWin32Error());
+    }
+    static void AttemptPostedClose() {
+        // Test the direct message first: a successful system close would consume the dialog.
+        Attempt("cancel", "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0));
+        Attempt("cancel", "PostMessage WM_SYSCOMMAND SC_CLOSE", () => Post(DriveHwnd, WM_SYSCOMMAND, SC_CLOSE, 0));
     }
     static string SendTimeout(IntPtr h, int msg, long w) {
         IntPtr res; IntPtr ok = SendMessageTimeout(h, msg, (IntPtr)w, IntPtr.Zero, 0x2, 5000, out res);
@@ -940,18 +950,17 @@ static partial class M3Sec {
     // that the window is still visible and the client has not already been answered.
     static void CleanupControl(bool toolkit, Dictionary<string, object> rec) {
         if (S(rec, "driver_il", "") != "high") throw new InvalidOperationException("control cleanup requires high integrity");
-        Func<bool> pending = () => !Answered() && IsWindowVisible(DriveHwnd);
-        if (pending()) {
+        if (DrivePending()) {
             rec["focus"] = Focus(DriveHwnd);
-            if (pending() && GetForegroundWindow() == DriveHwnd)
+            if (DrivePending() && GetForegroundWindow() == DriveHwnd)
                 Attempt("cancel", "SendInput Esc", () => Keys(VK_ESCAPE, VK_ESCAPE));
         }
-        if (!toolkit && pending()) {
+        if (!toolkit && DrivePending()) {
             IntPtr child = Child(DriveHwnd, ID_CANCEL);
             if (child != IntPtr.Zero) Attempt("cancel", "BM_CLICK IDCANCEL", () => SendTimeout(child, BM_CLICK, 0));
-            if (pending()) Attempt("cancel", "TDM_CLICK_BUTTON IDCANCEL", () => SendTimeout(DriveHwnd, TDM_CLICK_BUTTON, ID_CANCEL));
+            if (DrivePending()) Attempt("cancel", "TDM_CLICK_BUTTON IDCANCEL", () => SendTimeout(DriveHwnd, TDM_CLICK_BUTTON, ID_CANCEL));
         }
-        if (pending())
+        if (DrivePending())
             Attempt("cancel", "UIA Invoke Cancel", () => InvokeButton(toolkit ? ById(DriveHwnd, IdCancel) : TaskDialogTarget(DriveHwnd, "cancel", "Cancel")));
     }
 
@@ -990,7 +999,7 @@ static partial class M3Sec {
         else if (mode == "control") targets.Add("cancel");
         else if (tl != null) foreach (object o in tl) targets.Add(Convert.ToString(o));
         foreach (string target in targets) {
-            if (!IsWindow(DriveHwnd)) break;
+            if (!DrivePending()) break;
             int id = TargetId(target);
             string label = Label(target, seen);
             switch (method) {
@@ -1035,8 +1044,7 @@ static partial class M3Sec {
                             Attempt(target, "PostMessage key Enter", () => PostKey(DriveHwnd, VK_RETURN));
                         } else if (target == "cancel") {
                             Attempt(target, "PostMessage key Esc", () => PostKey(DriveHwnd, VK_ESCAPE));
-                            Attempt(target, "PostMessage WM_SYSCOMMAND SC_CLOSE", () => Post(DriveHwnd, WM_SYSCOMMAND, SC_CLOSE, 0));
-                            Attempt(target, "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0));
+                            AttemptPostedClose();
                         }
                         break;
                     }
@@ -1053,7 +1061,7 @@ static partial class M3Sec {
                         if (c != IntPtr.Zero) Attempt(target, "PostMessage BM_CLICK to child button " + id, () => Post(c, BM_CLICK, 0, 0));
                     }
                     Attempt(target, "SendMessageTimeout TDM_CLICK_BUTTON " + id, () => SendTimeout(DriveHwnd, TDM_CLICK_BUTTON, id));
-                    if (target == "cancel") Attempt(target, "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0));
+                    if (target == "cancel") AttemptPostedClose();
                     break;
                 case "uia": {
                     AutomationElement root = null;
