@@ -44,6 +44,17 @@ use super::{
 };
 use crate::{CandidateId, PlaceKind, PlaceToken};
 
+/// The most drives and volumes one map numbers (`<DRIVE:1>` to `<DRIVE:255>`, the place pattern's
+/// range). Past them a drive or volume is `<OTHER>` and is not registered (review N1 of the re-check:
+/// scanned data can name any number of volumes).
+pub const MAX_DRIVES: usize = 255;
+
+/// How deep a name may hold a path whose segments hold a path again ([`Redactor::name`]). A path's
+/// segments hold no separator, so below the first level only a drive (`D:`) can start one; at this
+/// depth a name is scrubbed without looking for paths, which bounds the recursion path, name, text,
+/// path whatever the input.
+const MAX_NAME_DEPTH: u8 = 4;
+
 /// The scan user's own folders and identity, as the broker reads them for the scan (the impersonated
 /// user's, as the scans use).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,7 +239,8 @@ impl fmt::Debug for RedactMap {
 }
 
 impl RedactMap {
-    /// The drive (`D:`) that `<DRIVE:n>` stands for.
+    /// The drive (`D:`) or volume (`VOLUME{…}`, upper-cased as it was numbered) that `<DRIVE:n>`
+    /// stands for. At most [`MAX_DRIVES`] are numbered; past them a drive or volume is `<OTHER>`.
     pub fn drive(&self, n: u8) -> Option<&str> {
         self.drives
             .get(usize::from(n).checked_sub(1)?)
@@ -264,11 +276,13 @@ impl RedactMap {
         Some(id)
     }
 
-    /// The number of a drive (`d:`, any case), given on first sight.
+    /// The number of a drive (`d:`, any case) or volume, given on first sight; `None` once
+    /// [`MAX_DRIVES`] are numbered (nothing more is registered then).
     fn drive_number(&mut self, drive: &str) -> Option<u8> {
         let drive = drive.to_ascii_uppercase();
         let index = match self.drives.iter().position(|d| *d == drive) {
             Some(i) => i,
+            None if self.drives.len() >= MAX_DRIVES => return None,
             None => {
                 self.drives.push(drive);
                 self.drives.len() - 1
@@ -473,6 +487,8 @@ pub(crate) struct Redactor<'a> {
     profiles_dir: Vec<String>,
     dir_bases: Vec<(PlaceToken, Vec<String>)>,
     key_bases: Vec<(PlaceToken, Vec<String>)>,
+    /// How many [`Redactor::name`] calls are under way ([`MAX_NAME_DEPTH`]).
+    depth: u8,
 }
 
 impl<'a> Redactor<'a> {
@@ -542,6 +558,7 @@ impl<'a> Redactor<'a> {
             profiles_dir,
             dir_bases,
             key_bases,
+            depth: 0,
         }
     }
 
@@ -587,8 +604,9 @@ impl<'a> Redactor<'a> {
 
     /// Every SID of `text` replaced by `<SID:n>`: first each SID of the PC's profiles wherever it
     /// stands, glued to letters or not (`GoogleUpdateTaskUserS-1-5-21-…-1013Core`, review B1); then any
-    /// other `S-1-…`, glued to a letter before it only when it has two sub-authorities or more (a
-    /// word that ends in `s` before `-1-5` is not a SID).
+    /// other `S-1-…`, glued to a letter before it only when it is an NT authority SID (`S-1-5-` and a
+    /// sub-authority) or has three sub-authorities or more (a word that ends in `s` before `-1-2-3`
+    /// is not a SID).
     fn replace_sids(&mut self, text: &str) -> String {
         let mut text = text.to_owned();
         for i in 0..self.sids.len() {
@@ -607,7 +625,8 @@ impl<'a> Redactor<'a> {
                     .count();
                 let body = rest[4..4 + len].trim_end_matches('-');
                 let sub_authorities = body.split('-').count().saturating_sub(1);
-                if !prev_alnum || sub_authorities >= 2 {
+                let nt = body.starts_with("5-") && sub_authorities >= 1;
+                if !prev_alnum || nt || sub_authorities >= 3 {
                     let n = self.map.sid_number(&format!("S-1-{body}"));
                     out.push_str(&format!("<SID:{n}>"));
                     rest = &rest[4 + body.len()..];
@@ -664,8 +683,19 @@ impl<'a> Redactor<'a> {
 
     /// One name (a service, firewall rule or package name, a segment), as [`Redactor::text`] cleans
     /// it: a path in a name is a place too (review S2: `UDP Query User{…}D:\games\foo\foo.exe`).
+    ///
+    /// The recursion this makes (path, build, name, text, path) is bounded twice over: every name a
+    /// path hands on is shorter than the path (a drive or volume that starts it is never handed on,
+    /// whether or not it gets a number), and past [`MAX_NAME_DEPTH`] nested names a name is only
+    /// scrubbed.
     pub(crate) fn name(&mut self, raw: &str) -> UntrustedString {
-        self.text(raw)
+        if self.depth >= MAX_NAME_DEPTH {
+            return cut(self.scrub(raw));
+        }
+        self.depth += 1;
+        let out = self.text(raw);
+        self.depth -= 1;
+        out
     }
 
     /// A place below `base`: each segment cleaned as a name and cut, at most [`MAX_PLACE_SEGMENTS`].
@@ -753,10 +783,12 @@ impl<'a> Redactor<'a> {
             );
         }
         if let Some(first) = segments.first() {
+            // Never handed on as a name: a numbered drive, or `<OTHER>` past [`MAX_DRIVES`].
             if starts_with_ci(first, "Volume{") {
-                if let Some(n) = self.map.drive_number(first) {
-                    return self.build(PlaceToken::Drive(n), None, &segments[1..]);
-                }
+                return match self.map.drive_number(first) {
+                    Some(n) => self.build(PlaceToken::Drive(n), None, &segments[1..]),
+                    None => self.build(PlaceToken::Other, None, &segments[1..]),
+                };
             }
         }
         if let Some((token, n)) = Self::base_of(&self.dir_bases, &segments) {
@@ -783,9 +815,10 @@ impl<'a> Redactor<'a> {
                 if first.eq_ignore_ascii_case(system) {
                     return self.build(PlaceToken::Other, None, &segments[1..]);
                 }
-                if let Some(n) = self.map.drive_number(first) {
-                    return self.build(PlaceToken::Drive(n), None, &segments[1..]);
-                }
+                return match self.map.drive_number(first) {
+                    Some(n) => self.build(PlaceToken::Drive(n), None, &segments[1..]),
+                    None => self.build(PlaceToken::Other, None, &segments[1..]),
+                };
             }
         }
         self.build(PlaceToken::Other, None, &segments)

@@ -59,7 +59,7 @@ pub use probe::{
     MAX_RULE_ID_CHARS, PROBE_FORM, PROBE_MISSING, PROBE_NO_EVIDENCE, PlaceSegment, Probe,
     ProbeAnswer, ProbeBase, ProbeDoc, ProbeKind, ProbeReason, ProbeVerdict, RuleId, check_probes,
 };
-pub use redact::{RedactEnv, RedactMap, RedactProfile, RedactUser, plain_text};
+pub use redact::{MAX_DRIVES, RedactEnv, RedactMap, RedactProfile, RedactUser, plain_text};
 pub use view::{AppFacts, ViewHead, view};
 
 schema_id!(
@@ -184,10 +184,13 @@ blocker_kinds!(37:
 );
 
 impl BlockerKind {
-    /// The kind of `blocker`.
+    /// The kind of `blocker`. `None` only for a blocker added to the model after this list; a debug
+    /// build stops there so the list is kept up (the view leaves such a blocker out in a release build).
     pub fn of(blocker: &crate::Blocker) -> Option<Self> {
         let name = blocker.name();
-        Self::ALL.into_iter().find(|k| k.name() == name)
+        let kind = Self::ALL.into_iter().find(|k| k.name() == name);
+        debug_assert!(kind.is_some(), "BlockerKind lacks {name}");
+        kind
     }
 }
 

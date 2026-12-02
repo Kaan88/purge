@@ -757,6 +757,53 @@ fn text_from_the_machine_has_its_paths_redacted() {
     assert_eq!(r.text("").text, "");
 }
 
+/// Re-check N1 of M6-CONTRACT: past the 255 numbers a drive or volume is `<OTHER>`, never handed on
+/// as a name (which looped path, name, text, path until the stack overflowed), and never verbatim.
+#[test]
+fn past_the_drive_numbers_a_drive_or_volume_is_other_and_the_recursion_ends() {
+    let env = RedactEnv::sample();
+    let mut r = redact::Redactor::new(&env);
+    let volume = |i: u32| format!(r"\\?\Volume{{{i:08x}-0000-0000-0000-000000000000}}\a");
+    for i in 0..300 {
+        let text = r.text(&volume(i)).text;
+        if i < 255 {
+            assert_eq!(text, format!(r"<DRIVE:{}>\a", i + 1));
+        } else {
+            assert_eq!(text, r"<OTHER>\a", "{i}");
+        }
+    }
+    // One planted value with all of them, then a drive: no loop, no volume or drive verbatim.
+    let all: Vec<String> = (300..600).map(volume).collect();
+    let text = r.text(&all.join(";")).text;
+    assert!(!text.to_ascii_lowercase().contains("volume"), "{text}");
+    assert_eq!(r.text(r"D:\x").text, r"<OTHER>\x");
+    assert_eq!(r.text("D:").text, "<OTHER>");
+    assert_eq!(r.text(r"E:\y;F:z").text, r"<OTHER>\y;<OTHER>\z");
+    // A numbered one keeps its number.
+    assert_eq!(r.text(&volume(0)).text, r"<DRIVE:1>\a");
+    let map = r.into_map();
+    assert!(map.drive(255).is_some_and(|d| d.starts_with("VOLUME{")));
+    assert_eq!(map.drive(0), None);
+    // A chain of drives as long as the input stays as shallow as MAX_NAME_DEPTH.
+    let mut r = redact::Redactor::new(&env);
+    let chain = "D:E:".repeat(50_000);
+    let text = r.text(&chain).text;
+    assert!(text.starts_with("<DRIVE:1>"), "{text}");
+}
+
+/// Re-check nit: an `S-1-…` glued to a letter is a SID when it is an NT authority one or has three
+/// sub-authorities or more; a word before `-1-2-3` is a word.
+#[test]
+fn a_glued_sid_needs_nt_authority_or_three_sub_authorities() {
+    let env = RedactEnv::sample();
+    let mut r = redact::Redactor::new(&env);
+    assert_eq!(r.text("UserS-1-5-18x").text, "User<SID:1>x");
+    assert_eq!(r.text("TaskS-1-2-3-4-5").text, "Task<SID:2>");
+    assert_eq!(r.text("Settings-1-2-3").text, "Settings-1-2-3");
+    assert_eq!(r.text("Windows-1-5").text, "Windows-1-5");
+    assert_eq!(r.text("S-1-2-3").text, "<SID:3>");
+}
+
 // -----------------------------------------------------------------------------------------------------------
 // The view
 // -----------------------------------------------------------------------------------------------------------
