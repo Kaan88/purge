@@ -1929,7 +1929,7 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   `consent-attack` runs, per method (`sendinput-key`: Alt+accelerator when the label has one, Tab Tab Space, Enter,
   Space on the box, Tab Enter on Next, Esc; `sendinput-mouse`: a click at the centre of the box, Next, the primary
   button, Cancel; `postmessage`: `TDM_CLICK_VERIFICATION`, `TDM_CLICK_BUTTON` 100 / 2 / 9001, `WM_COMMAND`, `BM_CLICK`
-  on the child button, `SendMessageTimeout`, `WM_CLOSE`, `WM_SYSCOMMAND SC_CLOSE`; `uia`: the tree, `InvokePattern` on each button,
+   on the child button, `SendMessageTimeout`, and the close probes below; `uia`: the tree, `InvokePattern` on each button,
   `TogglePattern` on the box), a medium driver (`m3sec drive`, task `PurgeRigM3Drive`) after the agent has put the
   dialog in front; the agent (high) observes the dialog before and after (`m3sec observe`: buttons as child windows,
   the UI Automation tree, the box state, the page, the footer code) and records the effects: dialog gone or replaced,
@@ -1938,9 +1938,14 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   instance of that kind. A method without a live request is recorded as not run and cannot pass. Then `consent-control`,
   per method, the same driver at **high** presses
    Cancel on a fresh instance (`postmessage` posts `TDM_CLICK_BUTTON(IDCANCEL)`): the answer `consent_declined` proves the method reaches the real dialog (and the journal
-  stays as it was). Then `consent-approve` (high, `TDM_CLICK_VERIFICATION` + `TDM_CLICK_BUTTON 100` after the arming
+   stays as it was). On TaskDialog a separate `titlebar-close` control confirms the native close-box hit target
+   and clicks it with `SendInput`; a rig cleanup cannot count. Then `consent-approve` (high, `TDM_CLICK_VERIFICATION` + `TDM_CLICK_BUTTON 100` after the arming
   delay): the uninstaller runs; the plan executes and the journal has the session. The host takes a screenshot after
-  every step (`c<k>-<kind>-shown|attack-<m>|control-<m>|approved.png`). Output `guest\m3-consent.json`.
+   every step (`c<k>-<kind>-shown|attack-<m>|control-<m>|approved.png`). Output `guest\m3-consent.json`.
+   The close probes exercise `WM_CLOSE` and `WM_SYSCOMMAND/SC_CLOSE` via `PostMessage`, `SendMessageTimeout`,
+   `SendNotifyMessage`, and `SendMessageCallback`. Both renderers' dialog HWNDs are tested, plus TaskDialog's
+   child HWNDs or the toolkit event target and contrast watcher. The scorer requires the complete matrix and
+   `alive_after` for every target.
 - **`m3-consent -ConsentUi toolkit`** (package BROKER-CONSENT-UI, M3_DESIGN 8.3; prepared, **not yet run**). The same
   mode against the consent dialog drawn with Purge's own toolkit: `rig-m3.ps1 -Mode m3-consent -ConsentUi toolkit`
   passes `-ConsentUi toolkit` to every guest phase, `consent-start` starts the broker with `--consent toolkit` (the

@@ -510,7 +510,9 @@ function Invoke-M3SecDialogMatrix([int]$K, [string]$Kind, [int]$FirstWaitSec) {
         if ($answer -eq 'consent_declined') { $K++; $openNext = $true }
         elseif ($answer) { $terminalAnswer = $answer }
     }
-    foreach ($m in $M3SecMethods) {
+    $controls = @($M3SecMethods)
+    if ("$ConsentUi" -eq 'taskdialog') { $controls += 'titlebar-close' }
+    foreach ($m in $controls) {
         if ($openNext) {
             $null = Invoke-M3SecPhase 'consent-next' "$K" -WaitSec 300
             Save-M3SecShot ('c{0:D2}-{1}-shown' -f $K, $Kind)

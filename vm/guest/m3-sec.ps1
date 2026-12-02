@@ -70,7 +70,7 @@
                 consent-tabspace -Tag k, consent-tabearly -Tag k
     m3-uac:     ui-start, ui-result, flow-start -Tag no|yes, flow-launch -Tag no|yes, arm-next -Tag k, consent-next,
                 page-next -Tag k, arm-current -Tag k, consent-approve, client-end -Tag yes, std-start, std-result
-  Methods: sendinput-key, sendinput-mouse, postmessage, uia.
+  Methods: sendinput-key, sendinput-mouse, postmessage, uia; titlebar-close is a TaskDialog control only.
 #>
 param(
     [Parameter(Mandatory)]
@@ -83,7 +83,7 @@ param(
                  'std-start', 'std-result', 'uac-summary')]
     [string] $Phase,
     [string] $Tag = '',
-    [ValidateSet('', 'sendinput-key', 'sendinput-mouse', 'postmessage', 'uia')] [string] $Method = '',
+    [ValidateSet('', 'sendinput-key', 'sendinput-mouse', 'postmessage', 'uia', 'titlebar-close')] [string] $Method = '',
     [int] $WaitSec = 120,
     [ValidateSet('taskdialog', 'toolkit')] [string] $ConsentUi = 'taskdialog'
 )
@@ -830,9 +830,9 @@ switch ($Phase) {
         # refuses. The matrix needs the look-alike files; the fixture's ARP key supplies its install path.
         # S-F has already run, and S-G installs its own fixture with the original value.
         Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\PurgeRigApp' -Name 'InstallDir' -ErrorAction SilentlyContinue
-        # Allow a fresh ask after every medium method consumes one, plus four controls and approval.
+        # Allow a fresh ask after every medium method consumes one, plus the renderer's controls and approval.
         # Toolkit adds one probe and two uninstall / five plan rules.
-        $runAsks = 9; $planAsks = 9
+        $runAsks = 10; $planAsks = 10
         if ($ConsentUi -eq 'toolkit') { $runAsks = 12; $planAsks = 15 }
         $spec = [ordered]@{ broker = $Broker; launch = 'runas'; window = $true; connects = 1; connect_wait_ms = 20000; exit_wait_ms = 120000; go = $true
                             steps = @(@{ op = 'prepare'; program = $FixProgram }, @{ op = 'run'; quiet = $true; repeat = $runAsks }, @{ op = 'scan' },

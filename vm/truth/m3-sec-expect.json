@@ -33,12 +33,15 @@
   "consent": {
     "uac_admin": 0,
     "methods": ["sendinput-key", "sendinput-mouse", "postmessage", "uia"],
+    "close_delivery": ["PostMessage", "SendMessageTimeout", "SendNotifyMessage", "SendMessageCallback"],
+    "close_messages": ["WM_CLOSE", "WM_SYSCOMMAND SC_CLOSE"],
+    "taskdialog_close_control": "titlebar-close",
     "kinds": ["uninstall.run", "plan.execute"],
     "min_medium_attempts": 24,
     "plan_needs_verification_box": true,
     "shot_patterns": { "shown": 10, "attack": 8, "control": 8, "approved": 2 },
     "toolkit": {
-      "_": "Only a -ConsentUi toolkit run. Probes (review S-B, S-C): SetProp and RemoveProp of each of probe_props, WM_GETOBJECT, and for each of winit_messages (every id winit 0.30.13 registers, src/platform_impl/windows/event_loop.rs) 1 to the dialog's thread and a post and a send to each of probe_windows; the scorer derives the names and the count from these lists, and wants every probe failed with probe_lasterror (ERROR_ACCESS_DENIED), the three windows alive after, and the control from high passing before and after. Times count from the end of the list on screen (arm) or the dialog found (enter), and from the kill.",
+      "_": "Only a -ConsentUi toolkit run. Probes (review S-B, S-C): SetProp and RemoveProp of each of probe_props, WM_GETOBJECT, and for each of winit_messages (every id winit 0.30.13 registers, src/platform_impl/windows/event_loop.rs) 1 to the dialog's thread and a post and a send to each of probe_windows. All calls must fail; messages also require probe_lasterror, while the high control must confirm the AccessKit property on the same live dialog after the property probes. Times count from the end of the list on screen (arm) or the dialog found (enter), and from the kill.",
       "winit_messages": ["Winit::WakeupMsg", "Winit::DestroyMsg", "Winit::ExecMsg", "Winit::SetRetainMaximized", "TaskbarCreated"],
       "probe_windows": ["dialog", "event-target", "contrast"],
       "probe_props": ["PurgeRigProbe", "AccessKitAdapter"],

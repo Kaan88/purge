@@ -2037,6 +2037,13 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Check 'm3-consent matrix: a terminal answer leaves later methods on the answered request for not-run records' (
         $k -eq 2 -and $matrixCalls -contains 'consent-attack/1/uia' -and $matrixCalls -contains 'consent-probe/1/' -and
         $matrixCalls -contains 'consent-control/1/sendinput-key' -and -not ($matrixCalls -match '^consent-next/2/|^consent-approve/')) ($matrixCalls -join ', ')
+    $ConsentUi = 'taskdialog'
+    $matrixCalls.Clear()
+    $simulatedAnswer = ''
+    $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
+    Check 'm3-consent TaskDialog matrix: a fresh real close-box control precedes approval' (
+        $k -eq 7 -and $matrixCalls -contains 'consent-next/5/' -and $matrixCalls -contains 'consent-control/5/titlebar-close' -and
+        $matrixCalls -contains 'consent-approve/6/' -and $guestText -match "ValidateSet.*'titlebar-close'") ($matrixCalls -join ', ')
 }
 
 # ---------------------------------------- m3-consent guest phases with files and a fake driver, no dialog

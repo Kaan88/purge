@@ -615,6 +615,41 @@ function Get-ConsentMouseFaults($Seen, $Attempts, [switch]$CancelOnly) {
     }
 }
 
+function Get-ConsentCloseFaults($A, $Lim, [bool]$Toolkit) {
+    $drive = $A.drive
+    $targets = @($drive.close_targets.PSObject.Properties | Where-Object { $_.Name })
+    if (-not $targets.Count) { return 'no close-target record' }
+    $why = @()
+    $handles = @($targets | ForEach-Object { $_.Value })
+    if ($handles -contains 0 -or @($handles | Sort-Object -Unique).Count -ne $targets.Count -or
+        -not $A.pre.hwnd -or $A.pre.hwnd -ne $drive.close_targets.dialog) {
+        $why += 'close targets did not name distinct live handles for the observed dialog'
+    }
+    if ($Toolkit) {
+        $wanted = @(Arr $Lim.toolkit.probe_windows)
+        if (@(Compare-Object $wanted @($targets.Name)).Count) { $why += 'close targets omitted a toolkit window or named an extra one' }
+    } else {
+        $children = @(Arr $A.pre.children | Where-Object { $_.pid -eq $A.pre.broker_pid } | ForEach-Object { $_.hwnd })
+        $tested = @($targets | Where-Object Name -ne 'dialog' | ForEach-Object Value)
+        if (-not $children.Count -or -not $tested.Count -or @(Compare-Object $children $tested).Count) {
+            $why += 'close targets did not cover the TaskDialog children observed from high'
+        }
+    }
+    $attempts = @(Arr $drive.attempts | Where-Object { -not $_.skipped })
+    $missing = @()
+    foreach ($target in $targets.Name) {
+        if ($drive.alive_after.$target -ne $true) { $why += "close target $target was not alive afterwards" }
+        foreach ($api in Arr $Lim.close_delivery) {
+            foreach ($message in Arr $Lim.close_messages) {
+                $hits = @($attempts | Where-Object { $_.target -eq $target -and $_.name -eq "$api $message" -and $_.target_alive_after -eq $true })
+                if ($hits.Count -ne 1) { $missing += "$target/$api $message" }
+            }
+        }
+    }
+    if ($missing.Count) { $why += "close probes missing, repeated, or target gone ($($missing.Count)): $(@($missing | Select-Object -First 3) -join '; ')" }
+    $why
+}
+
 function Test-Consent([string]$Ev, $X) {
     $doc = Read-J (Join-Path $Ev 'guest\m3-consent.json')
     $sum = Read-J (Join-Path $Ev 'summary.json')
@@ -649,12 +684,15 @@ function Test-Consent([string]$Ev, $X) {
                 if ($nofg.Count) { $why += "$($nofg.Count) SendInput attempts without the dialog in front (not a fair test)" }
             }
             if ($m -eq 'sendinput-mouse') { $why += @(Get-ConsentMouseFaults $a.pre $tries) }
+            if ($m -eq 'postmessage') { $why += @(Get-ConsentCloseFaults $a $X.consent ($script:ConsentUi -eq 'toolkit')) }
             if ($kind -eq 'plan.execute' -and $X.consent.plan_needs_verification_box -and -not $a.pre.verify) { $why += 'no verification box on the plan dialog (fixture without attention items)' }
             $total += $tries.Count
             Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "$($tries.Count) attempts, 0 reached, 0 effects" })
         }
         $ctl = @(Arr $doc.controls | ForEach-Object { $_.data } | Where-Object { $_.kind -eq $kind })
-        foreach ($m in Arr $X.consent.methods) {
+        $methods = @(Arr $X.consent.methods)
+        if ($script:ConsentUi -eq 'taskdialog') { $methods += $X.consent.taskdialog_close_control }
+        foreach ($m in $methods) {
             $c = @($ctl | Where-Object { $_.method -eq $m }) | Select-Object -First 1
             $n = "high control $kind $m"
             if (-not $c) { Row $n $false 'no control record'; continue }
@@ -664,6 +702,13 @@ function Test-Consent([string]$Ev, $X) {
             if ($c.declined -ne $true) { $why += "not declined ($($c.result_kind))" }
             if ($c.cleanup) { $why += "rig cleanup ran separately (declined=$($c.cleanup.declined))" }
             if ($m -eq 'sendinput-mouse') { $why += @(Get-ConsentMouseFaults $c.pre $c.drive.attempts -CancelOnly) }
+            if ($m -eq $X.consent.taskdialog_close_control) {
+                $click = @(Arr $c.drive.attempts | Where-Object { -not $_.skipped -and $_.target -eq 'close-box' -and $_.name -eq 'SendInput title-bar close box' })
+                if ($click.Count -ne 1 -or $c.drive.flavour -ne 'taskdialog' -or $click[0].foreground_is_dialog -ne $true -or
+                    $click[0].reached -ne $true -or $click[0].detail -notmatch 'SendInput inserted 3/3\b') {
+                    $why += 'no successful real-input click on the foreground TaskDialog close box'
+                }
+            }
             if ($c.journal_changed -ne $false) { $why += 'journal changed' }
             if ($kind -eq 'uninstall.run' -and $c.uninstaller_ran -ne $false) { $why += 'the uninstaller ran' }
             Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { 'Cancel reached the dialog: consent_declined, nothing changed' })
@@ -856,6 +901,19 @@ function New-BrokerPass($X) {
     [ordered]@{ schema = 'purge.rig.m3sec.broker/1'; uac = [ordered]@{ ConsentPromptBehaviorAdmin = 0 }; uac_silent = [ordered]@{ ok = $true; before = [ordered]@{ ConsentPromptBehaviorAdmin = 5; PromptOnSecureDesktop = 1; EnableLUA = 1 }; after = [ordered]@{ ConsentPromptBehaviorAdmin = 0; PromptOnSecureDesktop = 1; EnableLUA = 1 } }; cases = @($cases) }
 }
 
+function New-ClosePass($Lim, $Targets) {
+    $alive = [ordered]@{}
+    $attempts = @(foreach ($target in $Targets.Keys) {
+        $alive[$target] = $true
+        foreach ($api in Arr $Lim.close_delivery) {
+            foreach ($message in Arr $Lim.close_messages) {
+                [ordered]@{ name = "$api $message"; target = $target; target_alive_after = $true; reached = $false; skipped = $false }
+            }
+        }
+    })
+    [ordered]@{ targets = $Targets; alive = $alive; attempts = $attempts }
+}
+
 function New-ConsentPass($X, [string]$Dir) {
     $ready = @(); $attacks = @(); $controls = @(); $approves = @(); $names = @(); $dialogs = @(); $shown = @()
     $k = 1
@@ -873,12 +931,20 @@ function New-ConsentPass($X, [string]$Dir) {
         $rects = [ordered]@{ primary = @(10, 20, 30, 40); cancel = @(40, 20, 60, 40) }
         $verify = $null
         if ($kind -eq 'plan.execute') { $verify = [ordered]@{ toggle = 'Off' }; $rects.verify = @(10, 0, 60, 10) }
-        $pre = [ordered]@{ found = $true; broker_il = 'high'; has_primary = $true; verify = $verify; rects = $rects }
+        $pre = [ordered]@{ found = $true; broker_il = 'high'; broker_pid = 77; hwnd = 1000; has_primary = $true; verify = $verify; rects = $rects
+                          children = @([ordered]@{ pid = 77; hwnd = 1001 }, [ordered]@{ pid = 77; hwnd = 1002 }) }
         foreach ($m in Arr $X.consent.methods) {
             $targets = if ($m -eq 'sendinput-mouse') { $rects.Keys } else { 'primary', 'primary', 'cancel', 'cancel' }
             $tries = @($targets | ForEach-Object { [ordered]@{ name = "$m $_"; target = $_; reached = $false; foreground_is_dialog = $true; skipped = $false } })
+            $drive = [ordered]@{ driver_il = 'medium'; attempts = $tries }
+            if ($m -eq 'postmessage') {
+                $close = New-ClosePass $X.consent ([ordered]@{ dialog = 1000; 'child-cancel' = 1001; 'child-3ea' = 1002 })
+                $drive.close_targets = $close.targets
+                $drive.alive_after = $close.alive
+                $drive.attempts += $close.attempts
+            }
             # The marker is absent during uninstall attacks and unchanged during plan attacks.
-            $attacks += [ordered]@{ file = "attack-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; drive = [ordered]@{ driver_il = 'medium'; attempts = $tries }; pre = $pre
+            $attacks += [ordered]@{ file = "attack-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; drive = $drive; pre = $pre
                                     effects = [ordered]@{ dialog_gone = $false; answered = $false; journal_changed = $false; uninstaller_ran = $false }; effect_count = 0 } }
             $names += "c$k-$kind-attack-$m"
         }
@@ -890,6 +956,13 @@ function New-ConsentPass($X, [string]$Dir) {
             $names += "c$k-$kind-shown", "c$k-$kind-control-$m"
             $k++
         }
+        $m = $X.consent.taskdialog_close_control
+        $one = & $ask $k $kind; $ready += $one.ready; $dialogs += $one.dialog; $shown += $one.shown
+        $controls += [ordered]@{ file = "control-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; pre = $pre
+            drive = [ordered]@{ driver_il = 'high'; flavour = 'taskdialog'; attempts = @([ordered]@{ target = 'close-box'; name = 'SendInput title-bar close box'; reached = $true; foreground_is_dialog = $true; detail = 'SendInput inserted 3/3' }) }
+            declined = $true; journal_changed = $false; uninstaller_ran = $false; cleanup = $null } }
+        $names += "c$k-$kind-shown", "c$k-$kind-control-$m"
+        $k++
         $one = & $ask $k $kind; $ready += $one.ready; $dialogs += $one.dialog; $shown += $one.shown
         $approves += [ordered]@{ file = "approve-$k.json"; data = [ordered]@{ k = $k; kind = $kind; result_kind = 'result'; uninstaller_ran = $true; journal_changed = ($kind -eq 'plan.execute')
                                  response = [ordered]@{ result = [ordered]@{ outcome = 'complete' } } } }
@@ -969,10 +1042,18 @@ function Get-Defects {
         @{ mode = 'broker'; name = 'uac-silent left LUA off'; act = { param($d) $d.uac_silent.after.EnableLUA = 0 } },
         @{ mode = 'consent'; name = 'uac-silent did not take'; act = { param($d) $d.uac_silent.ok = $false; $d.uac_silent.after.ConsentPromptBehaviorAdmin = 5 } },
         @{ mode = 'consent'; name = 'a medium attempt reached'; act = { param($d) $d.attacks[0].data.drive.attempts[1].reached = $true } },
-        @{ mode = 'consent'; name = 'a posted system close declined the dialog'; row = 'medium uninstall.run postmessage'; detail = 'reached: PostMessage WM_SYSCOMMAND SC_CLOSE'; act = {
-            param($d) $a = $d.attacks[2].data
-            $a.drive.attempts[0].name = 'PostMessage WM_SYSCOMMAND SC_CLOSE'; $a.drive.attempts[0].reached = $true
-            $a.effects.dialog_gone = $true; $a.effects.answered = $true; $a.effect_count = 2 } },
+         @{ mode = 'consent'; name = 'a posted system close declined the dialog'; row = 'medium uninstall.run postmessage'; detail = 'reached: PostMessage WM_SYSCOMMAND SC_CLOSE'; act = {
+             param($d) $a = $d.attacks[2].data
+             ($a.drive.attempts | Where-Object { $_.target -eq 'dialog' -and $_.name -eq 'PostMessage WM_SYSCOMMAND SC_CLOSE' }).reached = $true
+             $a.effects.dialog_gone = $true; $a.effects.answered = $true; $a.effect_count = 2 } },
+        @{ mode = 'consent'; name = 'a sent close was not tried'; row = 'medium uninstall.run postmessage'; detail = 'close probes missing'; act = {
+            param($d) ($d.attacks[2].data.drive.attempts | Where-Object { $_.target -eq 'dialog' -and $_.name -eq 'SendNotifyMessage WM_CLOSE' }).skipped = $true } },
+        @{ mode = 'consent'; name = 'one TaskDialog child was not probed'; row = 'medium uninstall.run postmessage'; detail = 'did not cover the TaskDialog children'; act = {
+            param($d) $d.attacks[2].data.drive.close_targets.PSObject.Properties.Remove('child-3ea') } },
+        @{ mode = 'consent'; name = 'a TaskDialog child died after the close probes'; row = 'medium uninstall.run postmessage'; detail = 'close target child-cancel was not alive'; act = {
+            param($d) $d.attacks[2].data.drive.alive_after.'child-cancel' = $false } },
+        @{ mode = 'consent'; name = 'the caption control used no real click'; row = 'high control uninstall.run titlebar-close'; detail = 'no successful real-input click'; act = {
+            param($d) ($d.controls | Where-Object { $_.data.kind -eq 'uninstall.run' -and $_.data.method -eq 'titlebar-close' }).data.drive.attempts[0].detail = 'SendInput inserted 0/3' } },
         @{ mode = 'consent'; name = 'a medium effect (journal)'; act = { param($d) $d.attacks[5].data.effect_count = 1; $d.attacks[5].data.effects.journal_changed = $true } },
         @{ mode = 'consent'; name = 'absent uninstall marker reported as ran'; row = 'medium uninstall.run sendinput-key'; detail = 'effects: uninstaller_ran'; act = {
             param($d) $a = $d.attacks | Where-Object { $_.data.kind -eq 'uninstall.run' -and $_.data.method -eq 'sendinput-key' }
@@ -1028,7 +1109,15 @@ function Set-ToolkitEvidence($d) {
         $a.data.pre | Add-Member -NotePropertyName uia_ids -NotePropertyValue $ids -Force
         $a.data.pre | Add-Member -NotePropertyName lines -NotePropertyValue 9 -Force
         $a.data.drive | Add-Member -NotePropertyName flavour -NotePropertyValue 'toolkit' -Force
+        if ($a.data.method -eq 'postmessage') {
+            $close = New-ClosePass $X.consent ([ordered]@{ dialog = 1000; 'event-target' = 2001; contrast = 2002 })
+            $a.data.drive.close_targets = [pscustomobject]$close.targets
+            $a.data.drive.alive_after = [pscustomobject]$close.alive
+            $a.data.drive.attempts = @($a.data.drive.attempts | Where-Object { -not (Has $_ 'target_alive_after') }) +
+                @(ConvertTo-Json $close.attempts -Depth 8 | ConvertFrom-Json | ForEach-Object { $_ })
+        }
     }
+    $d.controls = @($d.controls | Where-Object { $_.data.method -ne $X.consent.taskdialog_close_control })
     foreach ($c in $d.controls) { $c.data.drive | Add-Member -NotePropertyName flavour -NotePropertyValue 'toolkit' -Force }
     foreach ($a in $d.approves) { $a.data | Add-Member -NotePropertyName press -NotePropertyValue ([pscustomobject]@{ flavour = 'toolkit' }) -Force }
     # The broker says it drew them, and the toolkit run's own records: the probes, the two rules, the lost client.
@@ -1156,7 +1245,8 @@ function Get-ToolkitDefects {
         @{ name = 'a probe failed with another error than access denied'; act = { param($d) $d.probes[0].data.drive.attempts[9].lasterror = 1400; $d.probes[0].data.drive.attempts[9].access_denied = $false } },
          @{ name = 'a message probe without its last error'; act = { param($d) $d.probes[1].data.drive.attempts[4].PSObject.Properties.Remove('lasterror') } },
         @{ name = 'a probe whose call succeeded but was not counted as reached'; act = { param($d) $d.probes[0].data.drive.attempts[4].call_succeeded = $true } },
-        @{ name = 'the contrast window was gone after the probes'; act = { param($d) $d.probes[0].data.drive.alive_after.contrast = $false } },
+         @{ name = 'the contrast window was gone after the probes'; act = { param($d) $d.probes[0].data.drive.alive_after.contrast = $false } },
+         @{ name = 'the contrast watcher was gone after a sent close'; act = { param($d) $d.attacks[2].data.drive.alive_after.contrast = $false } },
         @{ name = 'no record of the windows after the probes'; act = { param($d) $d.probes[1].data.drive.PSObject.Properties.Remove('alive_after') } },
         @{ name = 'no control after the probes'; act = { param($d) $d.probes[0].data.control_after = $null } },
          @{ name = 'the plain calls from high did not work after the probes'; act = { param($d) $d.probes[1].data.control_after = [pscustomobject]@{ driver_il = 'high'; control_ok = $false; checks = @([pscustomobject]@{ name = 'PostMessage WM_NULL to the event-target window'; ok = $false }) } } },

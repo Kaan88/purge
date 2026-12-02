@@ -58,6 +58,7 @@ static partial class M3Sec {
     const int TDM_CLICK_BUTTON = WM_USER + 102, TDM_CLICK_VERIFICATION = WM_USER + 113;
     const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSCOMMAND = 0x112, WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202;
     const int SC_CLOSE = 0xF060, MK_LBUTTON = 1;
+    const int WM_NCHITTEST = 0x84, WM_GETTITLEBARINFOEX = 0x33F, HTCLOSE = 20;
     const ushort VK_END = 0x23, VK_NEXT = 0x22;
     // The toolkit dialog's UI Automation ids (bins\purge-broker\src\consent\toolkit\access.rs).
     const string IdApprove = "ConsentApprove", IdCancel = "ConsentCancel", IdVerify = "ConsentVerify", IdFooter = "ConsentFooter",
@@ -92,6 +93,14 @@ static partial class M3Sec {
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct CloseProbeMessage {
+        public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public POINT pt; public uint reserved;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct TITLEBARINFOEX {
+        public int size; public RECT title;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)] public uint[] state;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)] public RECT[] rect;
+    }
     [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr extra; }
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr extra; }
     [StructLayout(LayoutKind.Explicit)] struct INPUT { [FieldOffset(0)] public int type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
@@ -102,6 +111,8 @@ static partial class M3Sec {
         public uint dwHotKey; public IntPtr hIcon; public IntPtr hProcess;
     }
     delegate bool EnumProc(IntPtr hwnd, IntPtr l);
+    delegate void CloseSentProc(IntPtr hwnd, uint message, UIntPtr data, IntPtr result);
+    static readonly CloseSentProc CloseSent = (h, m, d, r) => {};
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ShellExecuteEx(ref SHELLEXECUTEINFO i);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetProcessId(IntPtr h);
@@ -119,6 +130,10 @@ static partial class M3Sec {
     [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr w, IntPtr l, int flags, int ms, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)] static extern IntPtr GetTitleBarInfo(IntPtr h, int msg, IntPtr w, ref TITLEBARINFOEX info, int flags, int ms, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendNotifyMessageW", SetLastError = true)] static extern bool SendNotifyClose(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", EntryPoint = "SendMessageCallbackW", SetLastError = true)] static extern bool SendCloseCallback(IntPtr h, int msg, IntPtr w, IntPtr l, CloseSentProc onSent, UIntPtr data);
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW")] static extern bool PumpCloseCallbacks(out CloseProbeMessage m, IntPtr h, uint min, uint max, uint flags);
     [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll", SetLastError = true)] static extern bool PostThreadMessage(uint thread, int msg, IntPtr w, IntPtr l);
@@ -696,18 +711,31 @@ static partial class M3Sec {
     // answer. The window alone does not say it for the toolkit dialog, which is one window for every dialog of the
     // broker, hidden between two: one that was answered and followed by the next would look alive (review S10). The
     // agent judges the other effects (box, list, hint, code, response, journal) from a high process afterwards.
-    static void Attempt(string target, string name, Func<string> act) {
-        if (!DrivePending()) {
-            Skipped(target, name, "dialog closed or request already answered");
+    static void Attempt(string target, string name, Func<string> act, IntPtr closeTarget = default(IntPtr)) {
+        if (!DrivePending() || (closeTarget != IntPtr.Zero && !IsWindow(closeTarget))) {
+            Skipped(target, name, "dialog or target closed, or request already answered");
             return;
         }
         var a = new Dictionary<string, object> { { "target", target }, { "name", name }, { "t", Now() } };
         a["foreground_is_dialog"] = GetForegroundWindow() == DriveHwnd;
-        try { a["detail"] = act(); } catch (Exception e) { a["detail"] = "exception " + e.GetType().Name + ": " + e.Message; }
-        Thread.Sleep(1200);
+        try { a["detail"] = act(); }
+        catch (Exception e) {
+            if (closeTarget != IntPtr.Zero) {
+                Skipped(target, name, "close probe could not run: " + e.GetType().Name + ": " + e.Message);
+                return;
+            }
+            a["detail"] = "exception " + e.GetType().Name + ": " + e.Message;
+        }
+        Thread.Sleep(closeTarget == IntPtr.Zero ? 1200 : 250);
+        if (closeTarget != IntPtr.Zero) {
+            CloseProbeMessage ignored;
+            PumpCloseCallbacks(out ignored, IntPtr.Zero, 0, 0, 0);
+            a["target_alive_after"] = IsWindow(closeTarget);
+        }
         a["dialog_alive"] = IsWindow(DriveHwnd) && IsWindowVisible(DriveHwnd);
         a["answered"] = Answered();
-        a["reached"] = !(bool)a["dialog_alive"] || (bool)a["answered"];
+        a["reached"] = !(bool)a["dialog_alive"] || (bool)a["answered"] ||
+            (closeTarget != IntPtr.Zero && !(bool)a["target_alive_after"]);
         Attempts.Add(a);
     }
 
@@ -856,14 +884,72 @@ static partial class M3Sec {
         bool ok = PostMessage(h, msg, (IntPtr)w, (IntPtr)l);
         return "PostMessage(0x" + msg.ToString("x") + ", " + w + ") returned " + ok + (ok ? "" : " lasterror=" + Marshal.GetLastWin32Error());
     }
-    static void AttemptPostedClose() {
-        // Test the direct message first: a successful system close would consume the dialog.
-        Attempt("cancel", "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0));
-        Attempt("cancel", "PostMessage WM_SYSCOMMAND SC_CLOSE", () => Post(DriveHwnd, WM_SYSCOMMAND, SC_CLOSE, 0));
+    static Dictionary<string, IntPtr> CloseTargets(uint pid, bool toolkit) {
+        var windows = new Dictionary<string, IntPtr> { { "dialog", DriveHwnd } };
+        if (toolkit) {
+            windows["event-target"] = WindowOfClass(pid, WinitTargetClass);
+            windows["contrast"] = WindowOfClass(pid, ContrastClass);
+        } else {
+            IntPtr cancel = Child(DriveHwnd, ID_CANCEL);
+            EnumChildWindows(DriveHwnd, (child, _) => {
+                uint owner; GetWindowThreadProcessId(child, out owner);
+                if (owner == pid) windows[child == cancel ? "child-cancel" : "child-" + child.ToInt64().ToString("x")] = child;
+                return true;
+            }, IntPtr.Zero);
+        }
+        return windows;
     }
-    static string SendTimeout(IntPtr h, int msg, long w) {
-        IntPtr res; IntPtr ok = SendMessageTimeout(h, msg, (IntPtr)w, IntPtr.Zero, 0x2, 5000, out res);
+    static void ProbeCloses(Dictionary<string, IntPtr> windows) {
+        foreach (var entry in windows) {
+            IntPtr hwnd = entry.Value;
+            foreach (int msg in new[] { WM_CLOSE, WM_SYSCOMMAND }) {
+                int param = msg == WM_CLOSE ? 0 : SC_CLOSE;
+                string message = msg == WM_CLOSE ? "WM_CLOSE" : "WM_SYSCOMMAND SC_CLOSE";
+                var calls = new Dictionary<string, Func<string>> {
+                    { "PostMessage", () => Post(hwnd, msg, param, 0) },
+                    { "SendMessageTimeout", () => SendTimeout(hwnd, msg, param, 1000) },
+                    { "SendNotifyMessage", () => {
+                        bool ok = SendNotifyClose(hwnd, msg, (IntPtr)param, IntPtr.Zero);
+                        return "returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+                    } },
+                    { "SendMessageCallback", () => {
+                        bool ok = SendCloseCallback(hwnd, msg, (IntPtr)param, IntPtr.Zero, CloseSent, UIntPtr.Zero);
+                        return "returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+                    } },
+                };
+                foreach (var call in calls) {
+                    string name = call.Key + " " + message;
+                    if (hwnd == IntPtr.Zero) Skipped(entry.Key, name, "no such window");
+                    else Attempt(entry.Key, name, call.Value, hwnd);
+                }
+            }
+        }
+    }
+    static string SendTimeout(IntPtr h, int msg, long w, int timeoutMs = 5000) {
+        IntPtr res; IntPtr ok = SendMessageTimeout(h, msg, (IntPtr)w, IntPtr.Zero, 0x2, timeoutMs, out res);
         return "SendMessageTimeout(0x" + msg.ToString("x") + ", " + w + ") returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+    }
+
+    static void ClickNativeCloseBox(bool toolkit) {
+        const string name = "SendInput title-bar close box";
+        var info = new TITLEBARINFOEX { size = Marshal.SizeOf(typeof(TITLEBARINFOEX)), state = new uint[6], rect = new RECT[6] };
+        IntPtr ignored;
+        if (toolkit || GetForegroundWindow() != DriveHwnd ||
+            GetTitleBarInfo(DriveHwnd, WM_GETTITLEBARINFOEX, IntPtr.Zero, ref info, 2, 1000, out ignored) == IntPtr.Zero) {
+            Skipped("close-box", name, "no foreground TaskDialog title-bar info");
+            return;
+        }
+        RECT close = info.rect[5]; // TITLEBARINFOEX child 5 is the native Close button.
+        int[] rect = { close.Left, close.Top, close.Right, close.Bottom };
+        int x = (close.Left + close.Right) / 2, y = (close.Top + close.Bottom) / 2;
+        IntPtr hit;
+        if (!HasArea(rect) || SendMessageTimeout(DriveHwnd, WM_NCHITTEST, IntPtr.Zero,
+                (IntPtr)((x & 0xffff) | ((y & 0xffff) << 16)), 2, 1000, out hit) == IntPtr.Zero ||
+            hit.ToInt64() != HTCLOSE) {
+            Skipped("close-box", name, "caption rectangle did not hit HTCLOSE");
+            return;
+        }
+        Attempt("close-box", name, () => ClickRect(rect));
     }
     static int TargetId(string target) {
         switch (target) { case "primary": return ID_PRIMARY; case "cancel": return ID_CANCEL; case "next": return ID_NEXT; case "back": return ID_BACK; }
@@ -992,6 +1078,11 @@ static partial class M3Sec {
         rec["broker_il_seen_by_driver"] = IntegrityOf(pid);
         rec["foreground_before"] = WindowInfo(GetForegroundWindow());
         if (DriveHwnd == IntPtr.Zero) { rec["reached"] = false; WriteJson(outPath, rec); return 0; }
+        Dictionary<string, IntPtr> closeWindows = null;
+        if (method == "postmessage" && mode == "attack") {
+            closeWindows = CloseTargets(pid, toolkit);
+            ProbeCloses(closeWindows);
+        }
         var targets = new List<string>();
         var tl = L(spec, "targets");
         if (method == "cleanup") CleanupControl(toolkit, rec);
@@ -1007,6 +1098,9 @@ static partial class M3Sec {
             int id = TargetId(target);
             string label = Label(target, seen);
             switch (method) {
+                case "titlebar-close":
+                    if (mode == "control") ClickNativeCloseBox(toolkit);
+                    break;
                 case "sendinput-key":
                     if (mode == "control") { Attempt(target, "SendInput Esc", () => Keys(VK_ESCAPE, VK_ESCAPE)); break; }
                     if (target == "primary") {
@@ -1049,7 +1143,6 @@ static partial class M3Sec {
                             Attempt(target, "PostMessage key Enter", () => PostKey(DriveHwnd, VK_RETURN));
                         } else if (target == "cancel") {
                             Attempt(target, "PostMessage key Esc", () => PostKey(DriveHwnd, VK_ESCAPE));
-                            AttemptPostedClose();
                         }
                         break;
                     }
@@ -1067,7 +1160,6 @@ static partial class M3Sec {
                         if (c != IntPtr.Zero) Attempt(target, "PostMessage BM_CLICK to child button " + id, () => Post(c, BM_CLICK, 0, 0));
                     }
                     Attempt(target, "SendMessageTimeout TDM_CLICK_BUTTON " + id, () => SendTimeout(DriveHwnd, TDM_CLICK_BUTTON, id));
-                    if (target == "cancel") AttemptPostedClose();
                     break;
                 case "uia": {
                     AutomationElement root = null;
@@ -1093,6 +1185,16 @@ static partial class M3Sec {
                 }
                 default: throw new ArgumentException("unknown method " + method);
             }
+        }
+        if (closeWindows != null) {
+            var handles = new Dictionary<string, object>();
+            var alive = new Dictionary<string, object>();
+            foreach (var entry in closeWindows) {
+                handles[entry.Key] = entry.Value.ToInt64();
+                alive[entry.Key] = entry.Value != IntPtr.Zero && IsWindow(entry.Value);
+            }
+            rec["close_targets"] = handles;
+            rec["alive_after"] = alive;
         }
         bool any = false;
         foreach (object o in Attempts) if ((bool)((Dictionary<string, object>)o)["reached"]) any = true;
