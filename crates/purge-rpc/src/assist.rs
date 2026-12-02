@@ -17,6 +17,7 @@
 //! in the UI. Requests refuse unknown members and every list is bounded.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use purge_model::agent::{
     AgentView, Flag, MAX_FLAGS, MAX_PROBES, MAX_VIEW_ITEMS, MAX_VIEW_KEPT, Probe, ProbeAnswer,
@@ -32,6 +33,8 @@ use crate::methods::{CandidateRef, ScanId};
 pub const MAX_ANNOTATE_CALLS: u32 = 4;
 /// Most `agent.probes_submit` calls the broker takes for one scan (A12).
 pub const MAX_PROBE_CALLS: u32 = 4;
+/// Minimum batch reply time on the broker pipe and on the outside-client bridge.
+pub const PROBE_ANSWER_MIN: Duration = Duration::from_secs(1);
 /// Most opinions in one `annotate` call: one per item of a full view.
 pub const MAX_ADVICE: usize = MAX_VIEW_ITEMS + MAX_VIEW_KEPT;
 /// The bridge protocol's version, in `bridge.hello`.
@@ -415,6 +418,24 @@ pub struct BridgeProbesResult {
     pub rev: u32,
     /// One verdict per probe, in the order sent.
     pub verdicts: Vec<BridgeProbeOutcome>,
+}
+
+impl From<&ProbesResult> for BridgeProbesResult {
+    /// Project a broker result to the outside-client reply. Discard candidate ids, rule ids and
+    /// program names here, before serializing the reply.
+    fn from(result: &ProbesResult) -> Self {
+        Self {
+            rev: result.rev,
+            verdicts: result
+                .verdicts
+                .iter()
+                .map(|outcome| BridgeProbeOutcome {
+                    probe_id: outcome.probe_id,
+                    verdict: outcome.verdict.answer(),
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Params of `bridge.flag`: warnings about ticked items. The UI unticks them; nothing ticks.
