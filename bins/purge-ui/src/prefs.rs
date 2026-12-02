@@ -42,11 +42,8 @@ const WINDOW: &str = "window";
 /// engine side is not merged is absent (docs/M4_PLAN.md §3.4).
 pub const OTHER_PROFILES_SERVED: bool = false;
 
-/// "Watch what the uninstaller changes" (M5): false until the broker watches (package M5-BROKER).
-/// While it is false a run with the real broker is not watched, says nothing about watching and the
-/// Settings page has no such row. The sample broker watches (M5-UI), so under `--sample` the row
-/// and the watch lines show.
-pub const WATCH_SERVED: bool = false;
+/// The shipped broker serves the uninstall watch on both routes (M5-BROKER).
+pub const WATCH_SERVED: bool = true;
 
 /// Whether this window's broker watches: [`WATCH_SERVED`], or the sample's.
 pub fn watch_served(sample: bool) -> bool {
