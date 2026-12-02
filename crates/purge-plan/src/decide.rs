@@ -45,8 +45,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use purge_guard::canon::{CanonError, GuardEnv, canon_key, canon_path, canon_target};
+use purge_guard::canon::{GuardEnv, canon_key, canon_path, canon_target};
 use purge_guard::deny::{DenyList, Exemptions, ObjectGuardFacts};
+use purge_guard::profiles::other_profile_sid;
 use purge_guard::{containers, prefix};
 use purge_model::{
     Action, Band, BaselineTrust, Blocker, Candidate, CandidateId, Category, Evidence, EvidenceKind,
@@ -717,71 +718,14 @@ pub fn other_profile_blocker(
     env: &GuardEnv,
     user_sid: Option<&str>,
 ) -> Option<Blocker> {
-    let me = user_sid.map(str::trim).filter(|s| !s.is_empty());
-    let mine = |sid: &str| me.is_some_and(|me| me.eq_ignore_ascii_case(sid.trim()));
-    let user = |sid: &str| {
-        env.profile(sid)
-            .and_then(|p| canon_path(&p.root, &GuardEnv::default(), None).ok())
-            .and_then(|root| prefix::leaf(&root.path).map(|name| name.trim().to_owned()))
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| sid.to_owned())
-    };
-    let mark = |sid: &str| Blocker::OtherProfile { user: user(sid) };
-    match target {
-        Target::Path { path } => {
-            let bare = GuardEnv::default();
-            let mut owner: Option<(&str, usize)> = None;
-            for profile in &env.profiles {
-                for dir in [&profile.root, &profile.appdata, &profile.local_appdata] {
-                    if dir.trim().is_empty() {
-                        continue;
-                    }
-                    let dir = match canon_path(dir, &bare, None) {
-                        Ok(canon) => canon.path,
-                        // A UNC folder holds no local path.
-                        Err(CanonError::Unc) => continue,
-                        Err(_) if mine(&profile.sid) => continue,
-                        Err(_) => return Some(mark(&profile.sid)),
-                    };
-                    if prefix::is_same_or_inside(path, &dir) {
-                        let depth = prefix::depth(&dir);
-                        // The deepest profile owns the path; on a tie the cleaned user's own entry wins
-                        // (a second ProfileList entry on the same folder must not take it over).
-                        if owner.is_none_or(|(held, deepest)| {
-                            depth > deepest
-                                || (depth == deepest && mine(&profile.sid) && !mine(held))
-                        }) {
-                            owner = Some((profile.sid.as_str(), depth));
-                        }
-                    }
-                }
-            }
-            let (sid, _) = owner?;
-            (!mine(sid)).then(|| mark(sid))
-        }
-        Target::RegKey { path }
-        | Target::RegValue { path, .. }
-        | Target::RegValueChanged { path, .. }
-        | Target::RegMultiSzSegment { path, .. } => match canon_key(path, None, env, me) {
-            Ok(key) => {
-                let sid = key.hive.sid()?;
-                (!mine(sid)).then(|| mark(sid))
-            }
-            // A user hive spelled so that it does not canonicalise: whose it is is unknown.
-            Err(_) => {
-                let mut segments = path.split('\\').filter(|s| !s.is_empty());
-                let in_hku = segments
-                    .next()
-                    .is_some_and(|root| root.eq_ignore_ascii_case("HKU"));
-                let sid = segments.next().unwrap_or_default();
-                (in_hku && !mine(sid)).then(|| mark(sid))
-            }
-        },
-        Target::Service { .. }
-        | Target::Task { .. }
-        | Target::FirewallRule { .. }
-        | Target::AppxPackage { .. } => None,
-    }
+    let sid = other_profile_sid(target, env, user_sid)?;
+    let user = env
+        .profile(&sid)
+        .and_then(|p| canon_path(&p.root, &GuardEnv::default(), None).ok())
+        .and_then(|root| prefix::leaf(&root.path).map(|name| name.trim().to_owned()))
+        .filter(|name| !name.is_empty())
+        .unwrap_or(sid);
+    Some(Blocker::OtherProfile { user })
 }
 
 /// The rule id of a typed object that reaches the plan without a well-formed digest of its kind.
