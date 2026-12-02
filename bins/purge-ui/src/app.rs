@@ -33,6 +33,7 @@ use purge_ui_model::programs::{Filter, ProgramCommand};
 use crate::link::{Link, Source};
 use crate::look::{Choice, Design, Preset, ThemeChoice, Transition};
 use crate::markers::{self, BenchUntil};
+use purge_ui_model::keep::KeepRefused;
 use purge_ui_model::leftovers::LeftoversPhase;
 
 use crate::model::DeleteFlyout;
@@ -61,6 +62,8 @@ pub struct Options {
     pub saved: Prefs,
     /// Where the settings are saved.
     pub store: Store,
+    /// M4-LEFTOVERS-UI: where the "Always keep" rules are saved.
+    pub keep: crate::keep_file::KeepFile,
     /// Put the window where it was last time and save where it goes (`winplace`): false for the
     /// walk, timed runs and the bench.
     pub remember_place: bool,
@@ -151,8 +154,13 @@ pub struct PurgeApp {
     pub hc_forced: Option<bool>,
     /// For the script: what a step's act leaves for its check.
     pub note: String,
+    /// For the script: the Windows page a hint's "Open Settings" would have opened (the walk
+    /// opens nothing).
+    pub opened_page: Option<&'static str>,
     pub visited: Vec<Id>,
     store: Store,
+    /// M4-LEFTOVERS-UI: where the "Always keep" rules are saved.
+    keep_file: crate::keep_file::KeepFile,
     saved: Prefs,
     /// Whether the window's place is remembered, and from the start on, its placer.
     remember_place: bool,
@@ -204,6 +212,11 @@ pub struct PurgeApp {
 /// The folder field of a forced removal (M4 F2).
 const FORCE_PATH: Id = screens::FORCE_PATH;
 
+/// "Always keep" (M4 F6) when `keep.json` could not be read: it is left as it is.
+const KEEP_UNREADABLE: &str = "keep.json could not be read, so Purge keeps it as it is and makes no rule. Fix or delete the file to make rules again.";
+const KEEP_FULL: &str = "There are too many \"Always keep\" rules. Remove some in Settings first.";
+const KEEP_NOT_SAVED: &str = "The rule applies now but could not be saved for next time.";
+
 impl PurgeApp {
     pub fn new(o: Options) -> PurgeApp {
         let sample = matches!(o.source, Source::Sample { .. });
@@ -233,6 +246,9 @@ impl PurgeApp {
             o.prefs.records_bar_seen || o.script,
         );
         model.page = o.page;
+        // M4 F6: the user's "Always keep" rules, applied by the Leftovers page only.
+        let keep = o.keep.load();
+        model.flow.leftovers.set_keep_rules(keep);
         let mut view = View::new();
         view.dev |= o.script;
         PurgeApp {
@@ -258,8 +274,10 @@ impl PurgeApp {
             fake_mods: None,
             hc_forced: None,
             note: String::new(),
+            opened_page: None,
             visited: Vec::new(),
             store: o.store,
+            keep_file: o.keep,
             saved: o.saved,
             remember_place: o.remember_place,
             place: None,
@@ -1134,12 +1152,25 @@ impl PurgeApp {
                 }
             }
             // The rows act on what they showed (`Ctl::key`), never on a place in the list.
+            // A click, Space or Enter on a leftover row ticks or unticks it and keeps the other
+            // ticks (the user's choice, 2026-12-02, as on the Programs list); a row that cannot be
+            // ticked only comes into the detail pane. The arrows only move (`key`).
             "Item" => {
                 if let Some(Key::Candidate(c)) = self.key_of(id) {
-                    let r = self.model.flow.leftovers.select(c);
+                    let r = self.model.flow.leftovers.click_row(c);
                     self.model.flow.ltake(r);
                 }
             }
+            // M4 F6: "Always keep this" in the detail pane.
+            "KeepAlwaysButton" => self.keep_always(cx),
+            // M4 F4: a report-only row's "Open Settings".
+            "DHintSettingsLink" => {
+                if let Some(uri) = self.model.flow.leftovers.detail().and_then(|d| d.hint_uri) {
+                    self.open_windows_page(cx, uri);
+                }
+            }
+            // M4 F6: the Settings card "Always keep".
+            "KeepRuleRemove" if n > 0 => self.remove_keep_rule(cx, n - 1),
             "ItemTick" => {
                 if let Some(Key::Candidate(c)) = self.key_of(id) {
                     let l = &mut self.model.flow.leftovers;
@@ -1828,7 +1859,16 @@ impl PurgeApp {
                         if to >= 0 && (to as usize) < same.len() {
                             let to = same[to as usize];
                             self.focus.focus(to);
-                            self.activate(cx, to);
+                            if to.0 == "Item" {
+                                // A leftover row: the arrows show it in the pane and tick
+                                // nothing; Space or Enter ticks it.
+                                if let Some(Key::Candidate(c)) = self.key_of(to) {
+                                    let r = self.model.flow.leftovers.select(c);
+                                    self.model.flow.ltake(r);
+                                }
+                            } else {
+                                self.activate(cx, to);
+                            }
                         }
                     }
                 } else if press || (plain && name == KeyName::Char(' ')) {
@@ -2514,6 +2554,54 @@ impl PurgeApp {
     /// Programs page that uses those ids (`screens::programs`).
     fn records_bar_shown(&self) -> bool {
         self.model.page == Page::Programs && self.model.records.page.programs_bar().is_some()
+    }
+
+    /// "Always keep this" (M4 F6): a rule for the row in the Leftovers detail pane, saved in
+    /// `keep.json` and applied by the page at once. A file that could not be read is never
+    /// written over, so no rule is made then.
+    fn keep_always(&mut self, cx: &mut Cx<'_, ()>) {
+        let l = &self.model.flow.leftovers;
+        let Some(rule) = l.keep_rule_for_selected() else {
+            return;
+        };
+        let mut list = l.keep_rules().clone();
+        match list.add(rule) {
+            Err(KeepRefused::Unreadable) => self.toast(cx, KEEP_UNREADABLE),
+            Err(KeepRefused::Full) => self.toast(cx, KEEP_FULL),
+            Ok(_) => {
+                if !self.keep_file.save(&list) {
+                    self.toast(cx, KEEP_NOT_SAVED);
+                }
+                self.model.flow.leftovers.set_keep_rules(list);
+            }
+        }
+    }
+
+    /// "Remove" of the rule at `index` on the Settings card "Always keep".
+    fn remove_keep_rule(&mut self, cx: &mut Cx<'_, ()>, index: usize) {
+        let mut list = self.model.flow.leftovers.keep_rules().clone();
+        match list.remove(index) {
+            Err(_) => self.toast(cx, KEEP_UNREADABLE),
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                if !self.keep_file.save(&list) {
+                    self.toast(cx, KEEP_NOT_SAVED);
+                }
+                self.model.flow.leftovers.set_keep_rules(list);
+            }
+        }
+    }
+
+    /// A report-only row's "Open Settings": one of the fixed Windows pages of
+    /// `ReportHint::settings_uri`. The scripted walk opens nothing and notes the page.
+    fn open_windows_page(&mut self, cx: &mut Cx<'_, ()>, uri: &'static str) {
+        if self.script.is_some() {
+            self.opened_page = Some(uri);
+            return;
+        }
+        if !crate::link::open_windows_page(uri) {
+            self.toast(cx, "Windows could not open that page of Settings.");
+        }
     }
 
     /// The Programs list's sort changed: it is saved, so the next run starts sorted the same way.

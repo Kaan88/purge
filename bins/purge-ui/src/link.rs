@@ -40,7 +40,7 @@ mod pages2;
 
 use crate::icons::{self, Atlas};
 use crate::markers;
-use crate::model::{Mode, Model};
+use crate::model::{Mode, Model, Packs};
 
 /// How the window starts.
 #[derive(Debug, Clone)]
@@ -302,6 +302,9 @@ impl Drop for BrokerHub {
 
 // ---- the link ------------------------------------------------------------------------------
 
+/// The "Knowledge packs" card when no engine answers.
+const NO_ENGINE: &str = "The engine is not running, so its knowledge packs cannot be listed.";
+
 /// What a call in flight is for.
 #[derive(Debug)]
 enum Pending {
@@ -313,6 +316,8 @@ enum Pending {
     Forget,
     CheckStored,
     CheckScan,
+    /// `kb.list` for the Settings card "Knowledge packs" (M4-LEFTOVERS-UI).
+    KbList,
     /// A call of the Uninstall or the Leftovers page (UI-FLOW, `link/flow.rs`).
     Flow(flow::Call),
 }
@@ -543,6 +548,14 @@ impl Link {
         if !matches!(self.mode, Mode::Fallback(_)) {
             model.settings.facts.baseline = Some(crate::screens::baseline_line(&s.hello.hello));
         }
+        // M4 F6: the packs compiled into the engine, never the stand-in's after a failure.
+        model.settings.packs = match &self.mode {
+            Mode::Fallback(notice) => Packs::Failed(notice.clone()),
+            _ => match self.engine_call(StdioCall::KbList(NoParams {}), Pending::KbList) {
+                Some(_) => Packs::Reading,
+                None => Packs::Failed(NO_ENGINE.to_owned()),
+            },
+        };
         let pr = &mut model.programs;
         let r = pr.page.set_engine(EngineState {
             live,
@@ -577,6 +590,13 @@ impl Link {
         if let Pending::Flow(what) = what {
             return self.flow_reply(model, what, result);
         }
+        if let Pending::KbList = what {
+            model.settings.packs = match result {
+                Ok(Answer::KbList(list)) => Packs::Listed(list.packs),
+                other => Packs::Failed(failure(other).message().to_owned()),
+            };
+            return;
+        }
         let pr = &mut model.programs;
         let r = match (what, result) {
             (Pending::List, Ok(Answer::Programs(l))) => pr
@@ -606,7 +626,7 @@ impl Link {
             (Pending::CheckStored, r) => pr.page.on_check_stored(Err(failure(r))),
             (Pending::CheckScan, Ok(Answer::Scan(s))) => pr.page.on_check_scan(Ok(s)),
             (Pending::CheckScan, r) => pr.page.on_check_scan(Err(failure(r))),
-            (Pending::Flow(_), _) => vec![],
+            (Pending::Flow(_) | Pending::KbList, _) => vec![],
         };
         pr.take(r);
     }
@@ -682,7 +702,9 @@ impl Link {
                     pr.sync();
                 }
             }
-            ProgramsRequest::OpenWeb { url } => open_url(&url),
+            ProgramsRequest::OpenWeb { url } => {
+                let _ = open_url(&url);
+            }
             ProgramsRequest::ScrollIntoView(id) => pr.scroll_to = Some(id),
         }
     }
@@ -848,8 +870,24 @@ fn open_folder(dir: &Path) -> bool {
     true
 }
 
-/// Opens `url` in the default browser.
-fn open_url(url: &str) {
+/// Opens one of Windows' own pages for a report-only row's "Open Settings" (M4 F4): only the
+/// `ms-settings:` and `windowsdefender:` pages, and only the fixed strings the Leftovers model
+/// names (`ReportHint::settings_uri`). False when it is not such a page or Windows refused.
+pub fn open_windows_page(uri: &'static str) -> bool {
+    let known = uri
+        .strip_prefix("ms-settings:")
+        .or_else(|| uri.strip_prefix("windowsdefender://"))
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
+        });
+    known && open_url(uri)
+}
+
+/// Opens `url` in the default browser; false when Windows refused.
+fn open_url(url: &str) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -858,7 +896,7 @@ fn open_url(url: &str) {
         let (verb, file) = (wide("open"), wide(url));
         // SAFETY: both strings are NUL-terminated and live across the call; the other pointers
         // are null, which the function accepts.
-        unsafe {
+        let r = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 verb.as_ptr(),
@@ -866,11 +904,16 @@ fn open_url(url: &str) {
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
-            );
-        }
+            )
+        };
+        // ShellExecute's success is a value above 32.
+        r as isize > 32
     }
     #[cfg(not(windows))]
-    let _ = url;
+    {
+        let _ = url;
+        false
+    }
 }
 
 #[cfg(test)]

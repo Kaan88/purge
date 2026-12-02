@@ -228,6 +228,8 @@ impl Flow {
             current_user_sid: None,
             can_relaunch: true,
             describe_label: Some(describe),
+            // The window hands the saved rules over at start (`PurgeApp::new`).
+            keep: purge_ui_model::keep::KeepList::default(),
         }
     }
 

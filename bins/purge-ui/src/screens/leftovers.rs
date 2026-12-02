@@ -9,7 +9,7 @@ use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use purge_ui_model::info_bar::Severity as ModelSeverity;
-use purge_ui_model::leftovers::{LeftoversModel, LeftoversPhase, LeftoversRow, Look};
+use purge_ui_model::leftovers::{LeftoversModel, LeftoversPhase, LeftoversRow, Look, text};
 
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Key, LOCK, Role, Style, Tone, Ui, id, ok_ink, within};
@@ -921,7 +921,11 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     ui.key(Id("ItemTick", n), Key::Candidate(item.candidate_id));
                 }
                 let ix = rr.x + GUTTER + 16.0;
-                let icon = if item.protected { LOCK } else { glyph::FOLDER };
+                let icon = if item.protected || item.kept || item.other_user {
+                    LOCK
+                } else {
+                    glyph::FOLDER
+                };
                 ui.p.icon(icon, 15.0, ix, cy, pal.muted);
                 ui.p.text_right(
                     Face::Ui,
@@ -931,18 +935,24 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     &item.size_text,
                     pal.muted,
                 );
-                let chip = if item.protected {
-                    "Protected"
+                let (chip, tone) = if item.kept {
+                    (text::CHIP_KEPT, Tone::Outline)
+                } else if item.protected {
+                    ("Protected", look_tone(item.look))
                 } else {
-                    item.look.word()
+                    (item.look.word(), look_tone(item.look))
                 };
                 let cw = ui.chip_w(chip);
                 let chip_x = rr.right() - 10.0 - 64.0 - cw;
-                ui.chip(chip_x, cy, chip, look_tone(item.look));
+                ui.chip(chip_x, cy, chip, tone);
                 let tx = ix + 16.0;
                 let tw = chip_x - 12.0 - tx;
                 let title = ui.p.elide(Face::Mono, 12.5, &item.title, tw);
-                let ink = if item.protected { pal.muted } else { pal.text };
+                let ink = if item.protected || item.kept {
+                    pal.muted
+                } else {
+                    pal.text
+                };
                 ui.p.text(Face::Mono, 12.5, tx, cy - 8.0, &title, ink, tw);
                 let why = if item.refused {
                     item.refusal_text.clone()
@@ -1020,7 +1030,9 @@ fn evidence(ui: &mut Ui, l: &LeftoversModel, r: Rect) {
     );
     y += 18.0;
 
-    let band = if d.protected {
+    let band = if d.kept {
+        text::CHIP_KEPT
+    } else if d.protected {
         "Protected"
     } else {
         d.look.word()
@@ -1055,7 +1067,48 @@ fn evidence(ui: &mut Ui, l: &LeftoversModel, r: Rect) {
         d.preselect,
         false,
     );
-    y += h + 14.0;
+    y += h + 10.0;
+    // M4: why Purge does not tick it (another user's, the user's rule, a new scanner, a pack,
+    // Tidy-up), what can be done elsewhere about a report-only row, and "Always keep this".
+    for (k, note) in d.notes.iter().enumerate() {
+        let h = ui.p.paragraph(Face::Ui, 12.5, x, y, w, note, pal.text);
+        ui.reg(
+            Id("DNote", k as u32 + 1),
+            Rect::new(x, y, w, h),
+            Role::Text,
+            note,
+            false,
+        );
+        y += h + 6.0;
+    }
+    if let Some(hint) = d.hint {
+        let h = ui.p.paragraph(Face::Ui, 12.5, x, y, w, hint, pal.text);
+        ui.reg(
+            id("DHintText"),
+            Rect::new(x, y, w, h),
+            Role::Text,
+            hint,
+            false,
+        );
+        y += h + 4.0;
+        if d.hint_uri.is_some() {
+            let r = ui.link(id("DHintSettingsLink"), x, y + 10.0, text::OPEN_SETTINGS);
+            y = r.bottom() + 6.0;
+        }
+    }
+    if d.can_keep {
+        let bw = ui.button_w(text::KEEP_ALWAYS, None);
+        ui.button(
+            id("KeepAlwaysButton"),
+            Rect::new(x, y, bw, BUTTON_H),
+            text::KEEP_ALWAYS,
+            Style::Standard,
+            None,
+            true,
+        );
+        y += BUTTON_H + 8.0;
+    }
+    y += 4.0;
     if let Some(refused) = &d.refused {
         let h = ui.p.paragraph(Face::Ui, 12.5, x, y, w, refused, pal.text);
         ui.reg(

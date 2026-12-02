@@ -20,6 +20,7 @@ mod flow;
 // UI-FULLFROST.
 mod glass;
 mod icons;
+mod keep_file;
 mod link;
 mod look;
 mod markers;
@@ -241,6 +242,12 @@ fn main() {
             source.unwrap_or_else(|| link::Source::beside_exe(bench_exit))
         },
         broker_consent,
+        // The walk starts with no rule and writes no keep.json.
+        keep: if script {
+            keep_file::KeepFile::none()
+        } else {
+            keep_file::KeepFile::user()
+        },
         seconds,
         script,
         shots,

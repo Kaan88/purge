@@ -823,6 +823,19 @@ pub struct Settings {
     /// The launch markers' expander is open.
     pub markers_open: bool,
     pub facts: Facts,
+    /// M4-LEFTOVERS-UI: the knowledge packs of the engine (`kb.list`), for the card `CardPacks`.
+    pub packs: Packs,
+}
+
+/// What the "Knowledge packs" card knows of the engine's packs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packs {
+    /// `kb.list` has not answered yet.
+    Reading,
+    /// The packs compiled into the engine.
+    Listed(Vec<purge_rpc::methods::KbPackInfo>),
+    /// `kb.list` failed, with the reason.
+    Failed(String),
 }
 
 /// The versions the About line names: `engine` and `policy` come from the engine's hello; while
@@ -916,6 +929,7 @@ impl Model {
                     policy: None,
                     baseline: None,
                 },
+                packs: Packs::Reading,
             },
             records: Records::new(crate::clock::now, |_| false, prefs.records_bar_seen),
             mode: if sample { Mode::Sample } else { Mode::Starting },

@@ -739,8 +739,110 @@ impl SampleBroker {
                     "preselected": pre,
                 })
             })
+            .chain(m4_rows(&short, &name))
             .collect()
     }
+}
+
+/// M4-LEFTOVERS-UI: a row of each new kind of the Leftovers page, after the nine older ones, with
+/// the row marks and lines the broker's `scan::row` gives them (docs/M4_PLAN.md F4, F5, F6): a new
+/// scanner's, a knowledge pack's, a Tidy-up key, another user's folder and a Defender exclusion
+/// (report-only, with its "Open Settings" hint). None is preselected, as from the broker.
+fn m4_rows(short: &str, name: &str) -> Vec<Value> {
+    use purge_rpc::methods::row_mark;
+    let mark = |code: &str, message: &str| json!({ "code": code, "message": message });
+    let new = || {
+        mark(
+            row_mark::NEW_SCANNER,
+            "Not ticked: this kind of leftover is new in this version",
+        )
+    };
+    let report_only = || {
+        mark(
+            row_mark::REPORT_ONLY,
+            "Shown only: Purge does not remove this kind of item.",
+        )
+    };
+    let rows = [
+        (
+            "Likely",
+            "registry_key",
+            "Registration",
+            format!(
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{short}.App"
+            ),
+            None,
+            vec![new()],
+        ),
+        (
+            "Likely",
+            "folder",
+            "AppData",
+            format!(r"C:\Users\Sample\AppData\Local\{short}\Crash Reports"),
+            Some(96_000),
+            vec![
+                new(),
+                mark(
+                    row_mark::KB_PACK,
+                    "From a knowledge pack: Purge never ticks it for you.",
+                ),
+            ],
+        ),
+        (
+            "Likely",
+            "registry_key",
+            "Registration",
+            format!(r"HKLM\SOFTWARE\{short}\Settings"),
+            None,
+            vec![
+                new(),
+                mark(
+                    purge_ui_model::leftovers::TIDY_UP_MARK,
+                    "Tidy-up: an empty key the program left; Purge never ticks it for you.",
+                ),
+            ],
+        ),
+        (
+            "Blocked",
+            "folder",
+            "AppData",
+            format!(r"C:\Users\Alex\AppData\Roaming\{short}"),
+            Some(1_250_000),
+            vec![
+                mark(
+                    row_mark::OTHER_PROFILE,
+                    "Kept: in Alex's profile. Purge does not change other users' files; that user can remove it by running Purge",
+                ),
+                report_only(),
+            ],
+        ),
+        (
+            "Likely",
+            "registry_value",
+            "System",
+            format!(
+                r"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\Program Files\{short}"
+            ),
+            None,
+            vec![report_only(), new()],
+        ),
+    ];
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, (band, kind, category, display, size, warnings))| {
+            json!({
+                "candidate_id": format!("c-5a5a{:012x}", i + 10),
+                "band": band,
+                "kind": kind,
+                "category": category,
+                "display_name": display,
+                "owner_program": name,
+                "size_bytes": size,
+                "warnings": warnings,
+                "preselected": false,
+            })
+        })
+        .collect()
 }
 
 impl Broker for SampleBroker {
