@@ -1,0 +1,18 @@
+{
+  "rev": 4,
+  "verdicts": [
+    {
+      "probe_id": 1,
+      "verdict": {
+        "kind": "added"
+      }
+    },
+    {
+      "probe_id": 2,
+      "verdict": {
+        "id": "i1",
+        "kind": "duplicate"
+      }
+    }
+  ]
+}

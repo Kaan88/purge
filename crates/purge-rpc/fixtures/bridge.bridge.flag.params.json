@@ -1,0 +1,10 @@
+{
+  "flags": [
+    {
+      "id": "i1",
+      "reason": "user_data"
+    }
+  ],
+  "rev": 4,
+  "scan_id": "s-0123456789abcdef"
+}

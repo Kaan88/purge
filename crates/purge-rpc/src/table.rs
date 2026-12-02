@@ -32,8 +32,10 @@ pub enum Served {
     Stdio,
     /// The broker over its pipe only.
     Pipe,
-    /// Both.
+    /// Both the engine and the broker (never the M6 bridge).
     Both,
+    /// M6: Purge.exe over its assistant pipe only.
+    Bridge,
 }
 
 impl Served {
@@ -41,7 +43,10 @@ impl Served {
     pub const fn on(self, transport: Transport) -> bool {
         matches!(
             (self, transport),
-            (Served::Both, _) | (Served::Stdio, Transport::Stdio) | (Served::Pipe, Transport::Pipe)
+            (Served::Both, Transport::Stdio | Transport::Pipe)
+                | (Served::Stdio, Transport::Stdio)
+                | (Served::Pipe, Transport::Pipe)
+                | (Served::Bridge, Transport::Bridge)
         )
     }
 }
@@ -164,6 +169,25 @@ method_table! {
     FingerprintsState => "fingerprints.state", Read, Pipe, cancel: false, consent: false;
     /// `kb.list`: the knowledge packs compiled into the engine (M4 F6).
     KbList => "kb.list", Read, Stdio, cancel: false, consent: false;
+    // M6 (docs/M6_PLAN.md §2.3, §2.7): the assistant's methods, Read or Propose only (A11).
+    /// `agent.view`: the redacted view of one of the broker's scans.
+    AgentView => "agent.view", Read, Pipe, cancel: false, consent: false;
+    /// `agent.annotate`: the assistant's opinions, as notes on candidates.
+    AgentAnnotate => "agent.annotate", Propose, Pipe, cancel: false, consent: false;
+    /// `agent.probes_submit` ⇢ `scan.progress`: suggested places, through the engine's own evidence.
+    AgentProbesSubmit => "agent.probes_submit", Propose, Pipe, cancel: true, consent: false;
+    /// `bridge.hello`: Purge's version, the bridge protocol, whether the bridge is on.
+    BridgeHello => "bridge.hello", Read, Bridge, cancel: false, consent: false;
+    /// `bridge.scans`: the scans the UI holds.
+    BridgeScans => "bridge.scans", Read, Bridge, cancel: false, consent: false;
+    /// `bridge.view`: the view of one scan (the UI asks the user first).
+    BridgeView => "bridge.view", Read, Bridge, cancel: false, consent: false;
+    /// `bridge.annotate`: an outside client's opinions, passed on as `agent.annotate`.
+    BridgeAnnotate => "bridge.annotate", Propose, Bridge, cancel: false, consent: false;
+    /// `bridge.probes_submit`: an outside client's suggestions, passed on as `agent.probes_submit`.
+    BridgeProbesSubmit => "bridge.probes_submit", Propose, Bridge, cancel: false, consent: false;
+    /// `bridge.flag`: warnings about ticked items; the UI unticks them.
+    BridgeFlag => "bridge.flag", Propose, Bridge, cancel: false, consent: false;
 }
 
 impl Method {
@@ -259,11 +283,11 @@ impl Notice {
 }
 
 pub(crate) mod sealed {
-    /// Keeps [`super::CallSet`] to the two call sets of this crate.
+    /// Keeps [`super::CallSet`] to the call sets of this crate.
     pub trait Sealed {}
 }
 
-/// The requests one transport takes, decoded. Implemented by `StdioCall` and `PipeCall` only (the trait
+/// The requests one transport takes, decoded. Implemented by `StdioCall`, `PipeCall` and `BridgeCall` only (the trait
 /// is sealed): no other crate can define a call set that pairs a transport with another transport's
 /// methods.
 pub trait CallSet: sealed::Sealed + Sized {
@@ -461,6 +485,40 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    /// A11: no assistant method executes, deletes, restores or selects; the bridge serves its own
+    /// methods and nothing else.
+    #[test]
+    fn assistant_methods_are_read_or_propose_and_the_bridge_serves_only_its_own() {
+        let mut seen = 0;
+        for spec in METHODS {
+            let assistant = spec.name.starts_with("agent.") || spec.name.starts_with("bridge.");
+            if assistant {
+                seen += 1;
+                assert!(
+                    matches!(spec.set, CapSet::Read | CapSet::Propose),
+                    "{}",
+                    spec.name
+                );
+                assert!(!spec.consent, "{}", spec.name);
+            }
+            let on_bridge = lookup(Transport::Bridge, spec.name).is_some();
+            assert_eq!(on_bridge, spec.name.starts_with("bridge."), "{}", spec.name);
+            if spec.name.starts_with("bridge.") {
+                assert_eq!(spec.served, Served::Bridge, "{}", spec.name);
+            }
+            if spec.name.starts_with("agent.") {
+                assert_eq!(spec.served, Served::Pipe, "{}", spec.name);
+            }
+        }
+        assert_eq!(seen, 9);
+        for notice in NOTICES {
+            assert!(!notice.served.on(Transport::Bridge), "{}", notice.name);
+        }
+        assert!(lookup(Transport::Bridge, "engine.hello").is_none());
+        assert!(lookup(Transport::Bridge, "plan.create").is_none());
+        assert!(lookup(Transport::Stdio, "agent.view").is_none());
     }
 
     #[test]

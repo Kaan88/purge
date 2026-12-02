@@ -10,6 +10,9 @@
 //! A server is built for a [`Transport`], and the transport alone fixes its [`SetMask`]: there is no public
 //! way to make a mask, so no server can be built for stdio with `Execute` or `Propose` in it, nor for the
 //! pipe with `UserRun`.
+//!
+//! M6 adds a third transport, [`Transport::Bridge`]: Purge.exe's own pipe for `purge-mcp.exe`, with
+//! `Read` and `Propose` only, so no bridge server can run, delete or select anything.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -78,24 +81,29 @@ pub enum Transport {
     Stdio,
     /// The elevated broker's named pipe.
     Pipe,
+    /// M6: Purge.exe's assistant pipe for `purge-mcp.exe` (docs/M6_PLAN.md §2.7).
+    Bridge,
 }
 
 /// Most bytes of one line into the broker, without the `\n` (§6.1).
 pub const PIPE_IN_LIMIT: usize = 4 * 1024 * 1024;
 /// Most bytes of one line into the stdio engine, without the `\n` (§6.1).
 pub const STDIO_IN_LIMIT: usize = 64 * 1024;
+/// Most bytes of one line into Purge.exe's assistant pipe, without the `\n` (M6).
+pub const BRIDGE_IN_LIMIT: usize = 1024 * 1024;
 /// Most bytes of one line a server writes, without the `\n` (§6.1).
 pub const OUT_LIMIT: usize = 16 * 1024 * 1024;
 
 impl Transport {
-    /// Both transports.
-    pub const ALL: [Transport; 2] = [Transport::Stdio, Transport::Pipe];
+    /// Every transport.
+    pub const ALL: [Transport; 3] = [Transport::Stdio, Transport::Pipe, Transport::Bridge];
 
     /// The sets a server of this transport answers. Fixed here; nothing else makes a mask.
     pub const fn mask(self) -> SetMask {
         match self {
             Transport::Stdio => SetMask::of(&[CapSet::Read, CapSet::UserRun]),
             Transport::Pipe => SetMask::of(&[CapSet::Read, CapSet::Propose, CapSet::Execute]),
+            Transport::Bridge => SetMask::of(&[CapSet::Read, CapSet::Propose]),
         }
     }
 
@@ -104,6 +112,7 @@ impl Transport {
         match self {
             Transport::Stdio => STDIO_IN_LIMIT,
             Transport::Pipe => PIPE_IN_LIMIT,
+            Transport::Bridge => BRIDGE_IN_LIMIT,
         }
     }
 }
@@ -125,12 +134,19 @@ mod tests {
         assert!(!pipe.contains(CapSet::UserRun));
         assert!(pipe.contains(CapSet::Propose));
         assert!(pipe.contains(CapSet::Execute));
+
+        let bridge = Transport::Bridge.mask();
+        assert!(bridge.contains(CapSet::Read));
+        assert!(!bridge.contains(CapSet::UserRun));
+        assert!(bridge.contains(CapSet::Propose));
+        assert!(!bridge.contains(CapSet::Execute));
     }
 
     #[test]
     fn limits() {
         assert_eq!(Transport::Pipe.in_limit(), 4 << 20);
         assert_eq!(Transport::Stdio.in_limit(), 64 << 10);
+        assert_eq!(Transport::Bridge.in_limit(), 1 << 20);
         assert_eq!(OUT_LIMIT, 16 << 20);
     }
 }

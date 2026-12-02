@@ -1,0 +1,12 @@
+{
+  "scans": [
+    {
+      "app": {
+        "text": "Git"
+      },
+      "items": 3,
+      "rev": 2,
+      "scan_id": "s-0123456789abcdef"
+    }
+  ]
+}

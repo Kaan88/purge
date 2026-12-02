@@ -43,12 +43,18 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::assist::{
+    AgentViewParams, AgentViewResult, AnnotateParams, AnnotateResult, BridgeAnnotateParams,
+    BridgeAnnotateResult, BridgeHello, BridgeProbesResult, BridgeScans, BridgeViewParams,
+    FlagParams, FlagResult, ProbesParams, ProbesResult,
+};
 use crate::error::ErrorObject;
 use crate::frame::{NotificationLine, RequestId};
 use crate::sets::Transport;
 use crate::table::{CallSet, Method, Notice};
 use crate::timing::Timings;
 use crate::{BaselineBuild, EngineHello};
+use purge_model::agent::AgentView;
 
 // ---------------------------------------------------------------------------------------------------
 // Ids the broker hands out.
@@ -1896,6 +1902,22 @@ call_set!(
         BrokerShutdown(NoParams) -> ShutdownResult,
         FingerprintsRefresh(RefreshParams) -> RefreshResult,
         FingerprintsState(NoParams) -> FingerprintState,
+        AgentView(AgentViewParams) -> AgentViewResult,
+        AgentAnnotate(AnnotateParams) -> AnnotateResult,
+        AgentProbesSubmit(ProbesParams) -> ProbesResult,
+    }
+);
+
+call_set!(
+    /// M6: a request to Purge.exe over its assistant pipe, from `purge-mcp.exe`. `Read` and `Propose`
+    /// methods only, by view id.
+    BridgeCall, Transport::Bridge, "bridge", {
+        BridgeHello(NoParams) -> BridgeHello,
+        BridgeScans(NoParams) -> BridgeScans,
+        BridgeView(BridgeViewParams) -> AgentView,
+        BridgeAnnotate(BridgeAnnotateParams) -> BridgeAnnotateResult,
+        BridgeProbesSubmit(ProbesParams) -> BridgeProbesResult,
+        BridgeFlag(FlagParams) -> FlagResult,
     }
 );
 
@@ -1961,6 +1983,7 @@ impl Dto {
 pub fn dtos() -> Vec<Dto> {
     let mut out = StdioCall::dtos();
     out.extend(PipeCall::dtos());
+    out.extend(BridgeCall::dtos());
     out.push(Dto::of::<LeftoversScanParams>(
         "pipe.leftovers.scan.params.stored".into(),
         Direction::Request(Transport::Pipe),
@@ -1991,6 +2014,7 @@ pub fn dtos() -> Vec<Dto> {
         let prefix = match transport {
             Transport::Stdio => "stdio",
             Transport::Pipe => "pipe",
+            Transport::Bridge => "bridge",
         };
         out.push(Dto::of::<CancelParams>(
             format!("{prefix}.cancel.params"),

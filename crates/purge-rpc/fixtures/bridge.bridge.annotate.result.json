@@ -1,0 +1,13 @@
+{
+  "applied": [
+    "i1"
+  ],
+  "changed": [],
+  "dropped": [
+    {
+      "id": "i2",
+      "why": "repeated"
+    }
+  ],
+  "rev": 3
+}
