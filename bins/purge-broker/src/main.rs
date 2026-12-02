@@ -28,7 +28,7 @@ use purge_broker::args::ConsentUi;
 use purge_broker::baseline::{BuildHandle, LiveHost};
 use purge_broker::broker::BrokerHandler;
 #[cfg(feature = "toolkit-consent")]
-use purge_broker::consent::toolkit::ToolkitConsent;
+use purge_broker::consent::toolkit::{ToolkitConsent, rig::RigPanic};
 use purge_broker::exec_live::LiveExec;
 use purge_broker::lifetime::{SystemClock, codes};
 use purge_broker::live::LiveBackend;
@@ -174,8 +174,12 @@ impl Drop for EndsTheProcess {
 /// (`consent::toolkit::service`), so the pipe is served from a second thread and this one becomes the
 /// window's. It makes no window until a dialog is asked for. If the second thread cannot be started,
 /// the pipe is served here with the TaskDialog, as without the argument.
+///
+/// The rig's panic (S-F, `consent::toolkit::rig`) is read here, once: an admin-only file beside the
+/// broker, in this build only.
 #[cfg(feature = "toolkit-consent")]
 fn serve_beside_the_window(parts: Parts) -> ! {
+    let rig = RigPanic::read(&parts.started.install_dir);
     type Job = Box<dyn FnOnce() + Send>;
     let (hand, taken) = std::sync::mpsc::channel::<Job>();
     let spawned = std::thread::Builder::new()
@@ -196,7 +200,7 @@ fn serve_beside_the_window(parts: Parts) -> ! {
     let (consent, window) = ToolkitConsent::new();
     let job: Job = Box::new(move || serve(parts, Arc::new(consent)));
     if hand.send(job).is_ok() {
-        window.run();
+        window.with_rig_panic(rig).run();
     }
     // The window's loop ended or never began (the dialogs are TaskDialogs from here on), or the
     // serving thread is gone, and the process with it (`EndsTheProcess`). The serving thread ends
