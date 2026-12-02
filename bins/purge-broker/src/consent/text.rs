@@ -33,6 +33,8 @@
 //! [`Flags`] says whether anything was written as an escape or left out; the view turns that into an
 //! attention reason, so such an item is listed in full and never folded into "and N more".
 
+mod combining_marks;
+
 /// Window title of every page.
 pub const TITLE: &str = "Purge security prompt";
 /// Marks an item that needs attention.
@@ -407,63 +409,25 @@ pub(crate) fn pictographic(c: char) -> bool {
     )
 }
 
-/// The combining marks any letter takes: Combining Diacritical Marks (U+0300 to U+036F), their
-/// Extended (U+1AB0 to U+1AFF) and Supplement (U+1DC0 to U+1DFF) blocks, the marks for symbols
-/// (U+20D0 to U+20FF) and the half marks (U+FE20 to U+FE2F). One on a letter or a digit shown as
-/// itself is drawn (`e` and U+0301 is how many file systems hold an e with an acute); every further one on the
-/// same character, and one on nothing (the start of a text, a space, a separator, an escape), is
-/// written as `\u{hex}`, in both renderers: a stack of marks reaches out of its row, over the lines
-/// above and below, and is cut by the row's clip (coordinator, 2026-11-28). The marks of a script's
-/// own block are not these: in a word with an ASCII letter they are escaped by the look-alike rule
-/// when they are alphabetic.
-///
-/// The Fable review of the rules (S4) added the non-spacing marks of the scripts that stack them on
-/// a letter: Cyrillic (U+0483 to U+0489, U+2DE0 to U+2DFF, U+A66F to U+A67D, U+A69E, U+A69F),
-/// Thai (U+0E31, U+0E34 to U+0E3A, U+0E47 to U+0E4E), Lao (U+0EB1, U+0EB4 to U+0EBC, U+0EC8 to
-/// U+0ECD), Tibetan (U+0F71 to U+0F84, U+0F86, U+0F87) and the kana voicing marks (U+3099,
-/// U+309A). Thai and Lao write a vowel above or below a consonant and a tone mark over it, so there
-/// a second mark is drawn when it is a tone mark after a vowel ([`second_mark_drawn`]); the Lao
-/// subjoined lo U+0EBC does not count (once per letter), and a Tibetan vowel sign takes U+0F7E,
-/// U+0F82 or U+0F83 after it (the second Fable review, F3).
-///
-/// **Not covered** (the second Fable review, F2): the marks of every other script. Rust has no
-/// general-category table and the broker takes no crate for one, so stacks of them pass, also on
-/// an ASCII letter: U+0951 five times, U+A8E0 to U+A8E3, U+17C9 to U+17CD, U+1D165 to U+1D168,
-/// and virama stacks. Planned before the toolkit dialog becomes the default: a const table of the
-/// Mn and Me ranges, generated from `UnicodeData.txt` by a script checked in beside it (no crate),
-/// with this rule applied to all of it.
-pub(crate) fn combining(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x300..=0x36F
-            | 0x483..=0x489
-            | 0xE31
-            | 0xE34..=0xE3A
-            | 0xE47..=0xE4E
-            | 0xEB1
-            | 0xEB4..=0xEBC
-            | 0xEC8..=0xECD
-            | 0xF71..=0xF84
-            | 0xF86..=0xF87
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0x2DE0..=0x2DFF
-            | 0x3099..=0x309A
-            | 0xA66F..=0xA67D
-            | 0xA69E..=0xA69F
-            | 0xFE20..=0xFE2F
-    )
+fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
+    let cp = c as u32;
+    let i = ranges.partition_point(|&(_, end)| end < cp);
+    ranges.get(i).is_some_and(|&(start, _)| start <= cp)
 }
 
-/// The enclosing marks, which draw a frame, a circle or a keycap around what they follow, often
-/// wider than the row: U+0488, U+0489, U+1ABE, U+20DD to U+20E4 and U+A670 to U+A672. Written as
-/// `\u{hex}` always, even the first on a letter (the Fable review of the rules, S4).
+/// The Unicode 15.1 Mn/Me marks and the spacing marks that carry a combining class (including
+/// the musical stems and several viramas). The Tibetan rnam bcad (Mc) keeps its old cap.
+/// Both renderers get at most one mark on a shown letter or digit, apart from the explicit
+/// exceptions in [`second_mark_drawn`] and [`LAO_LO`]. A stack could spill out of its row.
+pub(crate) fn combining(c: char) -> bool {
+    c == '\u{f7f}'
+        || in_ranges(c, combining_marks::NON_SPACING_AND_ENCLOSING)
+        || in_ranges(c, combining_marks::ATTACHING_SPACING)
+}
+
+/// Enclosing marks are escaped even as the first mark, as is U+20E1 (the left-right arrow above).
 fn enclosing(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x488..=0x489 | 0x1ABE | 0x20DD..=0x20E4 | 0xA670..=0xA672
-    )
+    c == '\u{20e1}' || in_ranges(c, combining_marks::ENCLOSING)
 }
 
 /// Whether `c` is drawn as the second mark on one letter after `first`: a Thai tone mark or sign
@@ -624,7 +588,7 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
                 || starts_literal_escape(&chars[i..])
         };
         let soft = kind == Kind::Path && (right_to_left(c) || pictographic(c));
-        if c == LAO_LO && base && marks == 0 && !lo {
+        if c == LAO_LO && base && marks == 0 && !lo && !strict && !soft {
             // Part of the consonant: drawn, and no mark of the limit.
             lo = true;
         } else if combining(c) {
@@ -635,6 +599,8 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
                 && base
                 && (marks == 0 || (marks == 1 && second_mark_drawn(first_mark, c)));
             strict |= !drawn;
+            // An escaped first mark cannot take a second one on the closing brace of its escape.
+            base &= !strict && !soft;
             if marks == 0 {
                 first_mark = c;
             }
@@ -1300,9 +1266,9 @@ mod tests {
         assert_eq!(shown("Mozill\u{430}\u{301}").text, r"Mozill\u{430}\u{301}");
         // A mark on a symbol that is not a letter or a digit.
         assert_eq!(shown_name("-\u{338}").text, r"-\u{338}");
-        // The ends of the blocks.
+        // The first and last assigned marks of these blocks (U+1AFF and U+20FF are unassigned).
         for c in [
-            '\u{36f}', '\u{1ab0}', '\u{1aff}', '\u{1dc0}', '\u{1dff}', '\u{20d0}', '\u{20ff}',
+            '\u{36f}', '\u{1ab0}', '\u{1ace}', '\u{1dc0}', '\u{1dff}', '\u{20d0}', '\u{20f0}',
             '\u{fe20}', '\u{fe2f}',
         ] {
             assert!(combining(c), "{c:?}");
@@ -1310,6 +1276,58 @@ mod tests {
                 shown_name(&format!("a\u{301}{c}")).text,
                 format!("a\u{301}\\u{{{:x}}}", c as u32)
             );
+        }
+    }
+
+    #[test]
+    fn stacks_from_the_unicode_mark_table_are_flattened() {
+        for (marks, shown_marks) in [
+            (
+                "\u{951}\u{951}\u{951}\u{951}\u{951}",
+                "\u{951}\\u{951}\\u{951}\\u{951}\\u{951}",
+            ),
+            (
+                "\u{a8e0}\u{a8e1}\u{a8e2}\u{a8e3}",
+                "\u{a8e0}\\u{a8e1}\\u{a8e2}\\u{a8e3}",
+            ),
+            (
+                "\u{17c9}\u{17ca}\u{17cb}\u{17cc}\u{17cd}",
+                "\u{17c9}\\u{17ca}\\u{17cb}\\u{17cc}\\u{17cd}",
+            ),
+            (
+                "\u{1d165}\u{1d166}\u{1d167}\u{1d168}",
+                "\u{1d165}\\u{1d166}\\u{1d167}\\u{1d168}",
+            ),
+            ("\u{94d}\u{94d}\u{94d}", "\u{94d}\\u{94d}\\u{94d}"),
+            ("\u{a953}\u{a953}\u{a953}", "\u{a953}\\u{a953}\\u{a953}"),
+        ] {
+            assert!(marks.chars().all(combining));
+            for kind in [Kind::Name, Kind::Path] {
+                let on_letter = shown_as(&format!("a{marks}"), kind);
+                assert_eq!(
+                    on_letter.text,
+                    format!("a{shown_marks}"),
+                    "{marks:?} {kind:?}"
+                );
+                assert!(on_letter.flags.escaped);
+                let unattached = shown_as(marks, kind);
+                assert_eq!(
+                    unattached.text,
+                    marks.chars().map(escape).collect::<String>()
+                );
+                assert!(unattached.flags.escaped);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_names_keep_their_script_marks() {
+        for name in ["दृष्टि", "ខ្មែរ", "เครื่องมือ", "བོད་ཡིག"]
+        {
+            assert!(name.chars().any(combining), "{name}");
+            let sh = shown_name(name);
+            assert_eq!(sh.text, name);
+            assert!(sh.flags.is_plain(), "{name}");
         }
     }
 

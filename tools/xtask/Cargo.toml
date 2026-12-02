@@ -23,6 +23,7 @@ purge-scan.workspace = true
 purge-source.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 roxmltree = "0.21"
 
 [lints]
