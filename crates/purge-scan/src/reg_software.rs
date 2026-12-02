@@ -465,31 +465,10 @@ impl Pass<'_, '_> {
         outcome
     }
 
-    /// A path into an InstallRoot that a value of the key's subtree names now, or named at harvest.
+    /// A path into an InstallRoot that a value of the key's subtree names now, or named at harvest
+    /// ([`root_ref`]).
     fn root_ref(&self, key: &str, walk: &KeyWalk) -> Option<String> {
-        let ctx = self.ctx;
-        let live = walk.values.iter().find_map(|(_, value)| {
-            common::value_matches(&self.app.refs, value)
-                .into_iter()
-                .filter(|m| !m.name_only)
-                .filter_map(|m| m.path)
-                .find(|path| ctx.inside_install_root(path).is_some())
-        });
-        live.or_else(|| {
-            ctx.fp.ref_snapshot.iter().find_map(|entry| {
-                let at = match &entry.target {
-                    Target::RegValue { path, .. } | Target::RegMultiSzSegment { path, .. } => path,
-                    _ => return None,
-                };
-                let below = matches!(
-                    ctx.key_relation(at, key),
-                    prefix::Relation::Same | prefix::Relation::Inside
-                );
-                let into_root = matches!(entry.anchor.kind, AnchorKind::Root | AnchorKind::Exe)
-                    && ctx.inside_install_root(&entry.anchor.text).is_some();
-                (below && into_root).then(|| entry.anchor.text.clone())
-            })
-        })
+        root_ref(self.ctx, self.app, key, walk)
     }
 
     /// Offers every value of the walk that refers to the app; returns the ids of what was emitted.
@@ -954,6 +933,39 @@ mod tests {
         assert_eq!(of_service(&found), 0, "{found:#?}");
         assert!(on_key(&found, key).is_none());
     }
+}
+
+/// A path into an InstallRoot that a value of `key`'s subtree (`walk`) names now, or that a value at
+/// or below `key` named at harvest (the reference snapshot). Shared with
+/// `framework::evaluate_location`.
+pub(crate) fn root_ref(
+    ctx: &ScanCtx<'_>,
+    app: &AppIdentityView,
+    key: &str,
+    walk: &KeyWalk,
+) -> Option<String> {
+    let live = walk.values.iter().find_map(|(_, value)| {
+        common::value_matches(&app.refs, value)
+            .into_iter()
+            .filter(|m| !m.name_only)
+            .filter_map(|m| m.path)
+            .find(|path| ctx.inside_install_root(path).is_some())
+    });
+    live.or_else(|| {
+        ctx.fp.ref_snapshot.iter().find_map(|entry| {
+            let at = match &entry.target {
+                Target::RegValue { path, .. } | Target::RegMultiSzSegment { path, .. } => path,
+                _ => return None,
+            };
+            let below = matches!(
+                ctx.key_relation(at, key),
+                prefix::Relation::Same | prefix::Relation::Inside
+            );
+            let into_root = matches!(entry.anchor.kind, AnchorKind::Root | AnchorKind::Exe)
+                && ctx.inside_install_root(&entry.anchor.text).is_some();
+            (below && into_root).then(|| entry.anchor.text.clone())
+        })
+    })
 }
 
 /// What the registry scanners of this package share: where they look, how a value is tested against the

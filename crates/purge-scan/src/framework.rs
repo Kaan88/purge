@@ -58,12 +58,14 @@ use purge_source::types::{ExistsState, RegData};
 use crate::skeleton;
 
 mod absence;
+mod location;
 mod m1b;
 
 pub use absence::{
     BASELINE_FACT, BASELINE_FACT_NONE, BASELINE_NEIGHBOURS_FACT, BASELINE_TRUST_FACT,
     WINDOWS_BUILD_FACT, claims_absence,
 };
+pub use location::evaluate_location;
 pub use m1b::{PathStore, ScanExt, inventory_lists_product, product_known_in};
 
 // ---------------------------------------------------------------------------------------------------------
@@ -2230,6 +2232,20 @@ impl CandidateBuilder<'_> {
     /// Whether any positive evidence has been added.
     pub fn has_positive_evidence(&self) -> bool {
         self.candidate.evidence.iter().any(|e| e.weight > 0)
+    }
+
+    /// Whether something attributes the target to the app: positive evidence other than
+    /// `TimeWindow` (an age says nothing about whose a place is) and `ReferencedByApp` (a referenced
+    /// data directory is no whole-directory target on that ground alone, §5.2 "Root kinds"). What a
+    /// directed caller ([`evaluate_location`]) needs before it offers the target.
+    pub fn has_attributing_evidence(&self) -> bool {
+        self.candidate.evidence.iter().any(|e| {
+            e.weight > 0
+                && !matches!(
+                    e.kind,
+                    EvidenceKind::TimeWindow | EvidenceKind::ReferencedByApp
+                )
+        })
     }
 
     /// Whether any Tier A or Tier B evidence has been added: what a short-name match needs next to it

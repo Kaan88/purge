@@ -211,11 +211,11 @@ fn owned_descendants(
 
 /// The files under a directory that the installer's log does not name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Undeclared {
+pub(crate) struct Undeclared {
     /// How many there are.
-    files: u32,
+    pub(crate) files: u32,
     /// How many of them are not program files (documents, notes, settings: possibly the user's own).
-    not_programs: u32,
+    pub(crate) not_programs: u32,
 }
 
 /// Counts the files under `dir` that the Inno log does not name itself: no file record and no
@@ -223,7 +223,7 @@ struct Undeclared {
 /// name nothing, and a record on a directory names nothing in it: carry-over rule, §5.5). Without a
 /// log that is every file. Files in directories the bounded walk could not read are not counted here;
 /// [`sized`] flags such a walk as `TooLarge`.
-fn undeclared(ctx: &ScanCtx<'_>, dir: &str) -> Undeclared {
+pub(crate) fn undeclared(ctx: &ScanCtx<'_>, dir: &str) -> Undeclared {
     let mut files: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in ctx
         .fp
