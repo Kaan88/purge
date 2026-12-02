@@ -148,9 +148,9 @@ pub const UNVALIDATED_SCANNERS: &[&str] = &[
     "REG-DIAG/M4",
     "COM-SHELLEX/M4",
     // M5. Listed by M5-CONTRACT before the scanner lands (M5-SCAN), as the M4 block was: an X-TRACE
-    // candidate is at most Likely, and its evidence merged into another scanner's candidate is a
-    // suggestion, so trace evidence never adds to the score that carries an item into Safe (T5, with
-    // `purge_model::TRACE_TIER_CAP`).
+    // candidate is at most Likely. Trace evidence is a suggestion by its kind, stamped or not
+    // (`is_suggestion`), so wherever it is merged it never adds to the score that carries an item
+    // into Safe (T5, with `purge_model::TRACE_TIER_CAP`).
     "X-TRACE",
 ];
 
@@ -169,9 +169,11 @@ pub fn is_unvalidated_scanner(scanner: &str) -> bool {
         .any(|id| id.eq_ignore_ascii_case(scanner))
 }
 
-/// Whether `evidence` may show an item but never carries it into Safe (M4, I5 and I6): a
-/// [`EvidenceKind::KnowledgeRule`], or evidence that `purge-plan` merged in from a scanner in
-/// [`UNVALIDATED_SCANNERS`] (its [`explain::SCANNER_KEY`] detail). Such evidence counts toward the score
+/// Whether `evidence` may show an item but never carries it into Safe (M4, I5 and I6; M5, T5): a
+/// [`EvidenceKind::KnowledgeRule`], trace evidence ([`EvidenceKind::Traced`],
+/// [`EvidenceKind::TracedCleared`]) by its kind alone, whatever its stamp, stored tier or weight,
+/// while [`purge_model::TRACE_TIER_CAP`] is below Tier A, or evidence that `purge-plan` merged in
+/// from a scanner in [`UNVALIDATED_SCANNERS`] (its [`explain::SCANNER_KEY`] detail). Such evidence counts toward the score
 /// a decision reports and toward Likely, but not toward the S ≥ 8 of rule 3 or rule 6, and it is never
 /// the supporting Tier A evidence.
 ///
@@ -182,11 +184,24 @@ pub fn is_unvalidated_scanner(scanner: &str) -> bool {
 #[must_use]
 pub fn is_suggestion(evidence: &Evidence) -> bool {
     evidence.kind == EvidenceKind::KnowledgeRule
+        || (TRACE_IS_SUGGESTION
+            && matches!(
+                evidence.kind,
+                EvidenceKind::Traced | EvidenceKind::TracedCleared
+            ))
         || evidence
             .detail
             .get(explain::SCANNER_KEY)
             .is_some_and(is_unvalidated_scanner)
 }
+
+/// Trace evidence is a suggestion while its cap is below Tier A (docs/M5_PLAN.md §2.5, T5). Lifting
+/// the cap to Tier A is a new decision; it must also decide this, and fails the build until it does.
+const TRACE_IS_SUGGESTION: bool = !matches!(purge_model::TRACE_TIER_CAP, Tier::A);
+const _: () = assert!(
+    TRACE_IS_SUGGESTION,
+    "TRACE_TIER_CAP reached Tier A: decide whether trace evidence may carry an item into Safe"
+);
 
 /// Whether `candidate` is wholly the work of code without rig coverage (I5), for the broker's
 /// `NewScanner` row mark: its scanner is in [`UNVALIDATED_SCANNERS`], or it has positive evidence and
