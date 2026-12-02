@@ -3786,8 +3786,9 @@ mod tests {
                     | EvidenceKind::OwnedSystemObject
                     // Made by the advice mapping of `purge-model`, never by a scanner.
                     | EvidenceKind::Ai
-                    // M5: stated by the trace merge (`Evidence::traced`, M5-ENGINE), never by a
-                    // scanner's builder.
+                    // M5: made only through `Evidence::traced` so far; no builder states them yet.
+                    // M5-SCAN adds the `CandidateBuilder` constructor (refusing a target that is not
+                    // exactly an entry of the `TraceDoc`) and takes these two out of this list.
                     | EvidenceKind::Traced
                     | EvidenceKind::TracedCleared
             );
