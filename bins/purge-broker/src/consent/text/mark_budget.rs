@@ -141,20 +141,30 @@ fn myanmar_consonant(c: char) -> bool {
     matches!(c as u32, 0x1000..=0x1021 | 0x103F)
 }
 
-/// Parse the drawn medials, then extend the vowel or final-sign stage. Kinzi is the
-/// bounded exception for nga followed by asat and virama before another consonant.
+/// At most four ordered medials, two vowels, and two final signs. Kinzi and the
+/// asat-first contractions have their own shorter sequences.
 fn myanmar_extension(base: char, marks: &[char], c: char, next: Option<char>) -> bool {
     const NGA: char = '\u{1004}';
     const ASAT: char = '\u{103a}';
     const DOT_BELOW: char = '\u{1037}';
+    const ANUSVARA: char = '\u{1036}';
     if c == '\u{1039}' {
         return base == NGA
             && marks == [ASAT]
             && next.is_some_and(|n| n != NGA && myanmar_consonant(n));
     }
+    // In contractions such as ကျွန်ုပ် and ယောက်ျား, asat follows a consonant
+    // that also starts the next syllable. These stacks cannot take other marks.
+    if let [ASAT, after_asat @ ..] = marks {
+        return match after_asat {
+            [] => matches!(c, '\u{102f}' | '\u{103b}'),
+            ['\u{103b}'] => c == '\u{102c}',
+            _ => false,
+        };
+    }
     let medial = |c: char| matches!(c as u32, 0x103B..=0x103E);
-    let vowel = |c: char| matches!(c as u32, 0x102B..=0x1031);
-    let terminal = matches!(c as u32, 0x1036 | 0x1037 | 0x103A);
+    let vowel = |c: char| matches!(c as u32, 0x102B..=0x1032);
+    let terminal = matches!(c, ANUSVARA | DOT_BELOW | ASAT);
     let medials = marks.iter().take_while(|&&m| medial(m)).count();
     if medial(c) {
         return medials == marks.len() && marks.last().is_none_or(|&m| m < c);
@@ -169,6 +179,7 @@ fn myanmar_extension(base: char, marks: &[char], c: char, next: Option<char>) ->
                 )
         }
         [first, second] if vowel(*first) && vowel(*second) => terminal,
+        [ANUSVARA] | ['\u{102f}', ANUSVARA] => c == DOT_BELOW,
         // The tone dot precedes asat on a final consonant, after medial ya or ha
         // in loanwords, and in the creaky form of the E+AA vowel.
         [DOT_BELOW] if matches!(&marks[..medials], [] | ['\u{103b}' | '\u{103e}']) => c == ASAT,

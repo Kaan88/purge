@@ -1385,7 +1385,7 @@ mod tests {
     }
 
     #[test]
-    fn myanmar_words_keep_dot_below_then_asat() {
+    fn myanmar_words_keep_their_marks() {
         let words = [
             "နှင့်",
             "အဆင့်",
@@ -1397,11 +1397,69 @@ mod tests {
             "ဂျော့်",
             "ယူဗီရာချ့်",
             "ဘုရှ့်",
+            "ဒေါ့်",
+            "ခဲ့",
+            "နဲ့",
+            "ရဲ့",
+            "တဲ့",
+            "ပွဲ",
+            "ဆွဲ",
+            "ခွဲ",
+            "ခံ့",
+            "ကြံ့ခိုင်",
+            "လုံ့လ",
+            "လှုံ့ဆော်",
+            "ကျွန်ုပ်",
+            "ယောက်ျား",
         ];
         for word in words {
             let sh = shown_name(word);
             assert_eq!(sh.text, word);
             assert!(sh.flags.is_plain(), "{word}");
+        }
+    }
+
+    #[test]
+    fn myanmar_stacks_reject_repeats_and_chaining() {
+        for (drawn, escaped) in [
+            ("ကြ\u{1037}", "\u{103a}"),
+            ("ကျှ\u{1037}", "\u{103a}"),
+            // AI is one vowel and the dot after it is a single final sign.
+            ("ပွဲ", "\u{1032}\u{1037}"),
+            ("ပွဲ", "\u{102f}"),
+            ("ပွဲ", "\u{103e}"),
+            ("ခဲ့", "\u{103a}\u{1036}"),
+            ("ခဲ့", "\u{1037}"),
+            // Only U can precede the anusvara and dot pair as a vowel.
+            ("ခံ့", "\u{103a}"),
+            ("ခံ", "\u{1036}\u{1037}"),
+            ("ခ\u{1037}", "\u{1036}"),
+            ("လုံ့", "\u{1037}\u{103a}"),
+            ("လ\u{1030}\u{1036}", "\u{1037}"),
+            // A contraction starts with asat and has no final-sign stage.
+            ("န်", "\u{102d}"),
+            ("န်ု", "\u{102f}\u{1037}"),
+            ("န်ု", "\u{103b}"),
+            ("ကျ်", "\u{102f}"),
+            ("က်", "\u{103d}"),
+            ("က်ျ", "\u{103b}\u{102c}"),
+            ("က်ျ", "\u{102f}"),
+            ("က်ျ", "\u{102b}"),
+            ("က်ျာ", "\u{1036}\u{1037}\u{103a}"),
+            // Four medials, E+AA, and dot below with asat fill the budget.
+            (
+                "က\u{103b}\u{103c}\u{103d}\u{103e}\u{1031}\u{102c}\u{1037}\u{103a}",
+                "\u{1036}",
+            ),
+        ] {
+            let input = format!("{drawn}{escaped}");
+            let sh = shown_name(&input);
+            assert_eq!(
+                sh.text,
+                format!("{drawn}{}", escaped.chars().map(escape).collect::<String>()),
+                "{input}"
+            );
+            assert!(sh.flags.escaped, "{input}");
         }
     }
 
