@@ -60,13 +60,16 @@ use crate::skeleton;
 mod absence;
 mod location;
 mod m1b;
+mod trace;
 
 pub use absence::{
     BASELINE_FACT, BASELINE_FACT_NONE, BASELINE_NEIGHBOURS_FACT, BASELINE_TRUST_FACT,
     WINDOWS_BUILD_FACT, claims_absence,
 };
 pub use location::evaluate_location;
+pub(crate) use location::evaluate_trace_location;
 pub use m1b::{PathStore, ScanExt, inventory_lists_product, product_known_in};
+pub(crate) use trace::TraceObservation;
 
 // ---------------------------------------------------------------------------------------------------------
 // Scanner trait and root specs
@@ -175,6 +178,11 @@ pub trait Scanner: Send + Sync {
     /// Every location the scanner reads. Checked against the rig's capture roots by
     /// `xtask scanner-coverage`.
     fn captured_roots(&self) -> &[RootSpec];
+
+    /// Whether the locations come from input to the scan instead of fixed capture roots.
+    fn is_directed(&self) -> bool {
+        false
+    }
 
     /// The keys the scanner reads single values from. Each must be an entry of
     /// `purge_guard::containers::VALUE_CONTAINERS`, spelled exactly as there: such a key is structural
@@ -3107,7 +3115,8 @@ pub(crate) mod testkit {
     use super::*;
     use purge_index::baseline_view::fixture;
     use purge_model::{
-        Anchors, FingerprintSchema, IdentitySnapshot, OsInfo, ProgramId, TimeWindow, View,
+        Anchors, FingerprintSchema, IdentitySnapshot, OsInfo, ProgramId, TimeWindow, TraceCleared,
+        TraceCreated, TraceDoc, TraceRoute, TraceSchema, TraceState, TraceTarget, View,
     };
     use purge_source::fixture::Fixture;
 
@@ -3116,6 +3125,39 @@ pub(crate) mod testkit {
     pub(crate) const UBR: u32 = 9882;
     pub(crate) const SERIAL: u32 = 0x1234_5678;
     pub(crate) const GIT_ROOT: &str = r"C:\Program Files\Git";
+
+    /// A valid trace of one uninstaller, with the named paths or keys in each list.
+    pub(crate) fn watched(created: &[TraceTarget], cleared: &[TraceTarget]) -> TraceDoc {
+        TraceDoc {
+            schema: TraceSchema,
+            state: TraceState::Watched,
+            reason: None,
+            route: TraceRoute::Broker,
+            lost: 0,
+            processes: 1,
+            foreign_children: 0,
+            unparsed: 0,
+            unresolved: 0,
+            created: created
+                .iter()
+                .cloned()
+                .map(|target| TraceCreated {
+                    target,
+                    by: "Au_.exe".into(),
+                })
+                .collect(),
+            cleared: cleared
+                .iter()
+                .cloned()
+                .map(|target| TraceCleared {
+                    target,
+                    removed: 2,
+                    by: "Au_.exe".into(),
+                })
+                .collect(),
+            omitted: Default::default(),
+        }
+    }
 
     /// A machine-wide Git fingerprint with one Inno InstallRoot and nothing else.
     pub(crate) fn fingerprint() -> Fingerprint {
@@ -3618,6 +3660,16 @@ mod tests {
             fully_attributed: true,
         }];
         world.fixture.add_key(r"HKLM\SOFTWARE\Classes\sh_auto_file");
+        const TRACE_FILE: &str = r"C:\Temp\Au_.exe";
+        const TRACE_KEY: &str = r"HKLM\SOFTWARE\Vendor\TraceKey";
+        world.fp.trace = Some(watched(
+            &[purge_model::TraceTarget::Path {
+                path: TRACE_FILE.into(),
+            }],
+            &[purge_model::TraceTarget::RegKey {
+                path: TRACE_KEY.into(),
+            }],
+        ));
         let ctx = world.ctx();
         let exe = format!(r"{GIT_ROOT}\git-bash.exe");
         let dangling = ctx.dangling(&exe).expect("the exe is dangling");
@@ -3771,6 +3823,32 @@ mod tests {
                 Action::Quarantine,
                 |b, _| b.knowledge_rule("vendor-app", 2, 4),
             ),
+            (
+                EvidenceKind::Traced,
+                path(TRACE_FILE),
+                Action::Quarantine,
+                |b, _| {
+                    b.ctx
+                        .fp
+                        .valid_trace()
+                        .and_then(|doc| TraceObservation::entries(doc).next())
+                        .is_some_and(|observation| b.trace_evidence(&observation))
+                },
+            ),
+            (
+                EvidenceKind::TracedCleared,
+                key(TRACE_KEY),
+                Action::DeleteKey,
+                |b, _| {
+                    b.ctx
+                        .fp
+                        .valid_trace()
+                        .and_then(|doc| {
+                            TraceObservation::entries(doc).find(TraceObservation::is_cleared)
+                        })
+                        .is_some_and(|observation| b.trace_evidence(&observation))
+                },
+            ),
         ];
         let mut seen = Vec::new();
         for (kind, target, action, add) in rows {
@@ -3802,11 +3880,6 @@ mod tests {
                     | EvidenceKind::OwnedSystemObject
                     // Made by the advice mapping of `purge-model`, never by a scanner.
                     | EvidenceKind::Ai
-                    // M5: made only through `Evidence::traced` so far; no builder states them yet.
-                    // M5-SCAN adds the `CandidateBuilder` constructor (refusing a target that is not
-                    // exactly an entry of the `TraceDoc`) and takes these two out of this list.
-                    | EvidenceKind::Traced
-                    | EvidenceKind::TracedCleared
             );
             assert_eq!(seen.contains(&kind), expected, "{kind:?}");
         }
@@ -5361,10 +5434,15 @@ mod tests {
         let mut world = World::new(uninstalled());
         let app = AppIdentityView::from_fingerprint(&world.fp, &world.env);
         world.baseline = Some(merged_view(&[], &[]));
-        let found = world.ctx().run(&ClaimsAbsence { carried: false }, &app);
+        let ext = ScanExt::new(Default::default(), Default::default());
+        let ctx = ScanCtx {
+            ext: &ext,
+            ..world.ctx()
+        };
+        let found = ctx.run(&ClaimsAbsence { carried: false }, &app);
         // Release builds: dropped, with the fault for the scan's warnings.
         assert!(found.is_empty());
-        let faults = ScanExt::none().take_faults();
+        let faults = ext.take_faults();
         assert!(
             faults
                 .iter()
@@ -5438,8 +5516,12 @@ mod tests {
     fn run_lists_an_unvalidated_scanners_candidate_under_its_own_id() {
         let world = World::new(uninstalled());
         let app = AppIdentityView::from_fingerprint(&world.fp, &world.env);
-        let _ = ScanExt::none().take_faults();
-        let found = world.ctx().run(
+        let ext = ScanExt::new(Default::default(), Default::default());
+        let ctx = ScanCtx {
+            ext: &ext,
+            ..world.ctx()
+        };
+        let found = ctx.run(
             &Relabel {
                 id: "FS-TEMP",
                 listed_as: "FS-INSTALLDIR",
@@ -5450,14 +5532,14 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].scanner, "FS-TEMP");
         assert_eq!(post_decision(&found[0]), (Band::Likely, false));
-        let faults = ScanExt::none().take_faults();
+        let faults = ext.take_faults();
         assert!(
             faults
                 .iter()
                 .any(|f| f.starts_with("FS-TEMP: candidate") && f.contains("FS-INSTALLDIR")),
             "{faults:?}"
         );
-        let found = world.ctx().run(
+        let found = ctx.run(
             &Relabel {
                 id: "TEST-EMIT",
                 listed_as: "FS-INSTALLDIR",

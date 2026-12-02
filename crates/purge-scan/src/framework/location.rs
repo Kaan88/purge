@@ -31,7 +31,8 @@
 //! Category: `AppFiles` inside an InstallRoot, otherwise **`UserData` with the `UserData` blocker**
 //! (docs/M4_PLAN.md I8: unknown folders are user data). This is stricter than FS-APPDATA, which calls
 //! a cache-named subfolder of an attributed folder `Cache`: a directed place is never taken for a
-//! cache on its name. Inside an InstallRoot the files the installer's log does not name give
+//! cache on its name. X-TRACE uses `Cache` for a file the uninstaller created under the user's Temp.
+//! Inside an InstallRoot the files the installer's log does not name give
 //! `UnmatchedChildren` (and `UserData` when some are not programs), as for FS-INSTALLDIR's root. A
 //! directory without Tier A evidence gets the negatives `ExecutablesPresent`, `ManyFiles` and
 //! `GenericName`; a `<Vendor>\<Product>` folder whose product an installed app also carries gets
@@ -69,16 +70,17 @@
 //! expects, and decides what to do with an unattributed result (M6-PROBE: `PROBE-NO-EVIDENCE`). The
 //! builder carries the caller's scanner id and `Origin::Scanner`; a caller that is not a scanner sets
 //! the origin on the built candidate. Measuring, the subtree walk and the blockers are skipped for an
-//! unattributed target, so a large unrelated folder or key costs one listing or lookup, not a walk;
+//! unattributed target, unless X-TRACE supplies evidence on the exact target;
 //! a key is walked before that only when its name matches at a product position (the root reference
 //! needs the subtree).
 
+use purge_guard::canon::canon_path;
 use purge_guard::{containers, prefix};
 use purge_identity::identity::IdentityMatch;
 use purge_identity::kbdata::Kb;
 use purge_model::{Action, Blocker, Category, EvidenceKind, Facts, Target, Tier};
 
-use super::{AppIdentityView, CandidateBuilder, DAY_TICKS, ScanCtx};
+use super::{AppIdentityView, CandidateBuilder, DAY_TICKS, ScanCtx, TraceObservation};
 use crate::fs_appdata::{SKIPPED, is_named, manifest_names, other_app_named};
 use crate::fs_installdir::{Places, is_plain_dir, measure, sized, undeclared};
 use crate::reg_software::{
@@ -97,9 +99,30 @@ pub fn evaluate_location<'c>(
     scanner: &str,
     target: Target,
 ) -> CandidateBuilder<'c> {
+    evaluate(ctx, app, scanner, target, None)
+}
+
+/// Applies the same evaluation to a trace observation. A missing or unreadable target
+/// (or a cleared path that is no longer a directory) gets no trace evidence.
+pub(crate) fn evaluate_trace_location<'c>(
+    ctx: &'c ScanCtx<'c>,
+    app: &AppIdentityView,
+    target: Target,
+    observation: &TraceObservation<'_>,
+) -> CandidateBuilder<'c> {
+    evaluate(ctx, app, crate::x_trace::ID, target, Some(observation))
+}
+
+fn evaluate<'c>(
+    ctx: &'c ScanCtx<'c>,
+    app: &AppIdentityView,
+    scanner: &str,
+    target: Target,
+    trace: Option<&TraceObservation<'_>>,
+) -> CandidateBuilder<'c> {
     match target {
-        Target::Path { path } => path_location(ctx, app, scanner, path),
-        Target::RegKey { path } => key_location(ctx, app, scanner, path),
+        Target::Path { path } => path_location(ctx, app, scanner, path, trace),
+        Target::RegKey { path } => key_location(ctx, app, scanner, path, trace),
         other => ctx.candidate(scanner, other, Action::ReportOnly, Category::UserData),
     }
 }
@@ -147,11 +170,20 @@ fn path_location<'c>(
     app: &AppIdentityView,
     scanner: &str,
     path: String,
+    trace: Option<&TraceObservation<'_>>,
 ) -> CandidateBuilder<'c> {
     let meta = ctx.fs.metadata(&path).ok();
     let in_root = ctx.inside_install_root(&path).is_some();
+    let temp_file = trace.is_some_and(|e| !e.is_cleared())
+        && meta
+            .as_ref()
+            .is_some_and(|m| !m.is_dir() && !m.is_reparse_point())
+        && canon_path(r"%LOCALAPPDATA%\Temp", ctx.guard, Some(&ctx.fp.user_sid))
+            .is_ok_and(|temp| prefix::is_inside(&path, &temp.path));
     let category = if in_root {
         Category::AppFiles
+    } else if temp_file {
+        Category::Cache
     } else {
         Category::UserData
     };
@@ -165,6 +197,9 @@ fn path_location<'c>(
     let Some(meta) = meta else {
         return b;
     };
+    if trace.is_some_and(|e| meta.is_reparse_point() || (e.is_cleared() && !meta.is_dir())) {
+        return b;
+    }
     // Tier A and B first: a short-name match needs such a neighbour.
     if manifest_names(ctx, &path, meta.is_dir()) {
         b.installer_manifest();
@@ -184,9 +219,16 @@ fn path_location<'c>(
     if category == Category::UserData {
         b.referenced_by_app();
     }
-    let names = appdata_names(ctx, app, &path, &leaf);
+    let names = if meta.is_dir() {
+        appdata_names(ctx, app, &path, &leaf)
+    } else {
+        Vec::new()
+    };
     for m in &names {
         b.name_match(m);
+    }
+    if let Some(observation) = trace {
+        b.trace_evidence(observation);
     }
     if !b.has_attributing_evidence() {
         return b;
@@ -349,18 +391,30 @@ fn key_location<'c>(
     app: &AppIdentityView,
     scanner: &str,
     key: String,
+    trace: Option<&TraceObservation<'_>>,
 ) -> CandidateBuilder<'c> {
+    let info = ctx.reg.key_info(&key);
+    let only_if_empty = info.is_ok() && only_if_empty(ctx, &key);
+    // The watch should not turn an existing delete-if-empty offer into removal of the whole key.
+    let action = if trace.is_some() && only_if_empty {
+        Action::RemoveDirIfEmpty
+    } else {
+        Action::DeleteKey
+    };
     let mut b = ctx.candidate(
         scanner,
         Target::RegKey { path: key.clone() },
-        Action::DeleteKey,
+        action,
         Category::Registration,
     );
-    let Ok(info) = ctx.reg.key_info(&key) else {
+    let Ok(info) = info else {
         return b;
     };
+    if trace.is_some() && info.is_link {
+        return b;
+    }
     // A delete-if-empty record alone never takes the whole key (S1).
-    if !only_if_empty(ctx, &key) {
+    if !only_if_empty {
         b.installer_manifest();
     }
     b.proven_owned_skeleton();
@@ -402,6 +456,9 @@ fn key_location<'c>(
         }
         walk = Some(read);
     }
+    if let Some(observation) = trace {
+        b.trace_evidence(observation);
+    }
     if !b.has_attributing_evidence() {
         return b;
     }
@@ -425,6 +482,9 @@ fn key_location<'c>(
     }
     if containers::is_value_container(&key, ctx.guard) {
         b.blocker(Blocker::StructuralContainer);
+    }
+    if trace.is_some() && !walk.complete {
+        b.blocker(Blocker::TooLarge);
     }
     b.child_count(walk.count());
     b.common_blockers();

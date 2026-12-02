@@ -454,6 +454,10 @@ impl Scanner for Directed {
         &[]
     }
 
+    fn is_directed(&self) -> bool {
+        true
+    }
+
     fn scan(&self, ctx: &ScanCtx<'_>, app: &AppIdentityView) -> Vec<Candidate> {
         let builder = evaluate_location(ctx, app, SCANNER, self.target.clone());
         if !builder.has_attributing_evidence() {

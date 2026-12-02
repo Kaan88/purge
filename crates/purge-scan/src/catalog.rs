@@ -10,7 +10,7 @@
 //! 2026-11-12). M1b appends the fourteen COM, system-object, Burn, MSI, privacy and diagnostics
 //! scanners (M1B-SCAN-INTEG), after the M1a ones and in the design's order. The M4 scanners follow
 //! under `// M4.`, in the order of docs/M4_PLAN.md §3.3; every one of them is in
-//! `purge_policy::band::UNVALIDATED_SCANNERS` until its corpus gate.
+//! `purge_policy::band::UNVALIDATED_SCANNERS` until its corpus gate. M5 appends the directed X-TRACE.
 
 use crate::framework::{RootSpec, Scanner};
 use crate::{
@@ -22,6 +22,7 @@ use crate::{
     sys_service, sys_task,
 };
 // M4.
+use crate::x_trace;
 use crate::{
     fs_danglinglinks, fs_dotfiles, fs_installericons, fs_prefetch, fs_temp, reg_activesetup,
     reg_browserext, reg_nmh, reg_officeaddin, x_kb,
@@ -29,7 +30,7 @@ use crate::{
 use crate::{sys_defender, sys_network, x_clickonce, x_squirrel, x_systidy};
 
 /// The ids of [`all_scanners`], in catalog order.
-pub const SCANNER_IDS: [&str; 52] = [
+pub const SCANNER_IDS: [&str; 53] = [
     // M1a.
     fs_installdir::ID,
     fs_uninstaller::ID,
@@ -85,11 +86,13 @@ pub const SCANNER_IDS: [&str; 52] = [
     x_squirrel::ID,
     x_clickonce::ID,
     x_systidy::ID,
+    // M5.
+    x_trace::ID,
 ];
 
 /// Every scanner of this milestone, in catalog order: files, application keys, classes, packages (M1a),
 /// then COM, system objects, Burn and MSI records, privacy traces and diagnostics (M1b), then the M4
-/// scanners (unvalidated, I5).
+/// scanners and X-TRACE (unvalidated, I5).
 pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
     vec![
         // M1a.
@@ -147,6 +150,8 @@ pub fn all_scanners() -> Vec<Box<dyn Scanner>> {
         Box::new(x_squirrel::XSquirrel),
         Box::new(x_clickonce::XClickOnce),
         Box::new(x_systidy::XSysTidy),
+        // M5.
+        Box::new(x_trace::XTrace),
     ]
 }
 
@@ -164,6 +169,8 @@ pub struct ScannerMeta {
     pub id: &'static str,
     /// The locations it reads.
     pub captured_roots: Vec<RootSpec>,
+    /// The scanner's targets come from input to the scan, not fixed roots.
+    pub directed: bool,
     /// The keys it reads single values from.
     pub value_containers: Vec<&'static str>,
 }
@@ -175,6 +182,7 @@ pub fn metadata() -> Vec<ScannerMeta> {
         .map(|s| ScannerMeta {
             id: s.id(),
             captured_roots: s.captured_roots().to_vec(),
+            directed: s.is_directed(),
             value_containers: s.value_containers().to_vec(),
         })
         .collect()
@@ -292,10 +300,16 @@ mod tests {
     }
 
     /// The M1a nineteen first, unchanged, then the fourteen M1b scanners in the design's order, then
-    /// the M4 scanners in the plan's order.
+    /// the M4 scanners in the plan's order and the M5 trace scanner.
     #[test]
-    fn catalog_lists_exactly_the_m1b_scanners() {
-        let expected: Vec<&str> = M1A.iter().chain(&M1B).chain(&M4).copied().collect();
+    fn catalog_lists_scanners_in_plan_order() {
+        let expected: Vec<&str> = M1A
+            .iter()
+            .chain(&M1B)
+            .chain(&M4)
+            .copied()
+            .chain(["X-TRACE"])
+            .collect();
         let ids: Vec<&str> = all_scanners().iter().map(|s| s.id()).collect();
         assert_eq!(ids, expected);
         assert_eq!(SCANNER_IDS.as_slice(), expected.as_slice());
@@ -354,8 +368,8 @@ mod tests {
         }
     }
 
-    /// Root specs: well formed, none twice; every scanner but SYS-APPX declares at least one (the
-    /// system-object scanners declare the keys their objects come from, so `scanner-coverage` counts
+    /// Root specs: well formed, none twice; every fixed-root scanner but SYS-APPX declares at least
+    /// one (the system-object scanners declare the keys their objects come from, so `scanner-coverage` counts
     /// them); file scanners read files, the others the registry; a value container lies at or under a
     /// declared root of the scanner that declares it.
     #[test]
@@ -370,9 +384,10 @@ mod tests {
                     meta.id
                 );
             }
+            assert_eq!(meta.directed, meta.id == "X-TRACE", "{}", meta.id);
             assert_eq!(
                 meta.captured_roots.is_empty(),
-                meta.id == sys_appx::ID,
+                meta.directed || meta.id == sys_appx::ID,
                 "{}",
                 meta.id
             );

@@ -17,6 +17,8 @@
 //!
 //! `*` in a pattern is one segment of any name; it is covered only by a `*` in the rig root (a user
 //! hive), never by a named key.
+//! Directed scanners declare no fixed roots and must be unvalidated. The catalog declares X-TRACE;
+//! PROBE-AGENT runs through the scanner driver outside the catalog, so it is listed here directly.
 //!
 //! # Places that must be claimed
 //!
@@ -353,6 +355,13 @@ pub fn run() -> Result<bool> {
     let mut roots = 0;
     for meta in &metas {
         roots += meta.captured_roots.len();
+        if !meta.directed && meta.captured_roots.is_empty() && meta.id != purge_scan::sys_appx::ID {
+            ok = false;
+            eprintln!(
+                "scanner-coverage: {}: no fixed roots or directed entry",
+                meta.id
+            );
+        }
         for u in check_scanner(meta, &RIG) {
             if pending_accepts(&u, M4_PENDING_ROOTS) {
                 println!(
@@ -390,6 +399,24 @@ pub fn run() -> Result<bool> {
         );
     }
 
+    let mut directed = 0;
+    for (id, roots) in metas
+        .iter()
+        .filter(|meta| meta.directed)
+        .map(|meta| (meta.id, meta.captured_roots.as_slice()))
+        .chain([(purge_scan::probe::SCANNER, &[][..])])
+    {
+        directed += 1;
+        if !roots.is_empty() || !purge_policy::band::is_unvalidated_scanner(id) {
+            ok = false;
+            eprintln!(
+                "scanner-coverage: {id}: a directed scanner must declare no fixed roots and be unvalidated"
+            );
+            continue;
+        }
+        println!("scanner-coverage: {id}: directed (no fixed roots; capped at Likely)");
+    }
+
     let guard: Vec<&str> = all_value_containers().collect();
     if guard.is_empty() {
         bail!("purge_guard::containers holds no value containers");
@@ -409,7 +436,7 @@ pub fn run() -> Result<bool> {
 
     if ok {
         println!(
-            "scanner-coverage: {} scanners, {roots} roots inside the rig capture roots; {} places \
+            "scanner-coverage: {} catalog scanners, {directed} directed entries, {roots} roots inside the rig capture roots; {} places \
              claimed; {} value containers equal the guard's tables",
             metas.len(),
             MUST_CLAIM.len(),
@@ -427,6 +454,7 @@ mod tests {
         ScannerMeta {
             id: "TEST",
             captured_roots: roots,
+            directed: false,
             value_containers: Vec::new(),
         }
     }
