@@ -6,8 +6,10 @@ use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::platform;
 use mdshared_ui::textfield::FieldOutcome;
+use purge_model::agent::plain_text;
 use purge_ui_model::assist::{
-    AssistMode, AssistRequest, Endpoint, EndpointId, Preset, ProviderKind, SettingsEffect, text,
+    AssistMode, AssistRequest, Endpoint, EndpointId, MAX_QUESTION_CHARS, Preset, ProviderKind,
+    SettingsEffect, Task, text,
 };
 
 use super::PurgeApp;
@@ -252,15 +254,19 @@ impl PurgeApp {
     }
 
     pub(super) fn assist_close_dialog(&mut self, cx: &mut Cx<'_, ()>, allow: bool) {
-        let a = &mut self.model.assist;
         if allow
-            && a.dialog
-                .as_ref()
-                .and_then(Dialog::destination)
-                .is_some_and(|destination| !destination.opened.armed(cx.now()))
+            && (self.ctl(PRIMARY).is_none_or(|c| c.disabled)
+                || self
+                    .model
+                    .assist
+                    .dialog
+                    .as_ref()
+                    .and_then(Dialog::destination)
+                    .is_some_and(|destination| !destination.opened.armed(cx.now())))
         {
             return;
         }
+        let a = &mut self.model.assist;
         self.view.assist.reset_modal();
         match a.dialog.take() {
             Some(Dialog::Consent(_)) => {
@@ -268,7 +274,21 @@ impl PurgeApp {
                 self.assist_effects(cx, effects, None);
             }
             Some(Dialog::Preview { .. }) if allow => {
-                a.requests.extend(a.pane.preview_send(&a.settings))
+                let requests = a.pane.preview_send(&a.settings);
+                if let [
+                    AssistRequest::Send {
+                        task: Task::Ask { question },
+                        ..
+                    },
+                ] = requests.as_slice()
+                {
+                    let field = &mut self.view.assist.edit(PROMPT).field;
+                    // A question can be edited while the view is being fetched.
+                    if plain_text(field.text().trim(), MAX_QUESTION_CHARS).0 == *question {
+                        field.clear();
+                    }
+                }
+                a.requests.extend(requests);
             }
             Some(Dialog::Preview { .. }) => {
                 a.pane.preview_cancel();
@@ -315,17 +335,9 @@ impl PurgeApp {
             }
             "AssistReviewButton" if !a.refreshing && !a.testing => a.pane.review(&a.settings),
             "AssistLookButton" if !a.refreshing && !a.testing => a.pane.look(&a.settings),
-            "AssistSendButton" if !a.refreshing && !a.testing && a.open => {
-                let field = &mut self.view.assist.edit(PROMPT).field;
-                let requests = a.pane.ask(field.text(), &a.settings);
-                if requests
-                    .iter()
-                    .any(|r| matches!(r, AssistRequest::GetView(_) | AssistRequest::Prepare { .. }))
-                {
-                    field.clear();
-                }
-                requests
-            }
+            "AssistSendButton" if !a.refreshing && !a.testing && a.open => a
+                .pane
+                .ask(self.view.assist.edit(PROMPT).field.text(), &a.settings),
             "DAskButton" if !a.refreshing && !a.testing => {
                 let Some(Key::Candidate(id)) = key else {
                     return true;

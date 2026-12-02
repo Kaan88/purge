@@ -5333,6 +5333,8 @@ fn watch_steps() -> Vec<Step> {
 fn assist_steps() -> Vec<Step> {
     use purge_ui_model::assist::{AssistMode, Card, FailReason, PaneState, WarningState};
 
+    const QUESTION: &str = "why keep these?";
+
     fn assist_click<const N: usize>(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
         const CONTROLS: [&str; 11] = [
             "OpenAssistantSettings",
@@ -5380,6 +5382,16 @@ fn assist_steps() -> Vec<Step> {
             .as_ref()
             .and_then(|outbox| outbox.entries().ok())
             .map_or(0, |e| e.len())
+    }
+
+    fn question_field(app: &PurgeApp) -> Result<&str, String> {
+        app.view
+            .assist
+            .edits
+            .iter()
+            .find(|edit| edit.id == id("AssistPromptField"))
+            .map(|edit| edit.field.text())
+            .ok_or_else(|| "no question field".into())
     }
 
     vec![
@@ -5628,18 +5640,13 @@ fn assist_steps() -> Vec<Step> {
             name: "assist-question",
             act: |app, cx| {
                 app.click(cx, id("AssistPromptField"));
-                app.type_text(cx, "Why keep these?");
+                app.type_text(cx, QUESTION);
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
                 want(
-                    app.view
-                        .assist
-                        .edits
-                        .iter()
-                        .find(|edit| edit.id == id("AssistPromptField"))
-                        .is_some_and(|edit| edit.field.is_empty()),
-                    "Ask clears the question field",
+                    question_field(app)? == QUESTION,
+                    "preview keeps the typed question",
                 )?;
                 preview(app)
             },
@@ -5653,7 +5660,11 @@ fn assist_steps() -> Vec<Step> {
                     app.model.assist.dialog.is_none() && outbox_count(app) == 2,
                     "declining a preview neither sends nor records a request",
                 )?;
-                Ok("outbox still has only two requests".into())
+                want(
+                    question_field(app)? == QUESTION,
+                    "Don't send keeps the typed question",
+                )?;
+                Ok("question kept; outbox still has two requests".into())
             },
             settle: 400,
         },
@@ -5661,7 +5672,6 @@ fn assist_steps() -> Vec<Step> {
             name: "assist-preview-not-armed",
             act: |app, cx| {
                 app.click(cx, id("AssistPromptField"));
-                app.type_text(cx, "Why keep these?");
                 app.press_key(cx, KeyName::Enter, NONE);
                 app.activate(cx, id("DialogPrimaryButton"));
             },
@@ -5670,8 +5680,9 @@ fn assist_steps() -> Vec<Step> {
                 want(
                     app.ctl(id("DialogPrimaryButton"))
                         .is_some_and(|c| c.disabled)
-                        && outbox_count(app) == 2,
-                    "an early Send cannot send or log anything",
+                        && outbox_count(app) == 2
+                        && question_field(app)? == QUESTION,
+                    "an early Send leaves the question and outbox as they were",
                 )?;
                 Ok("Send is disabled and the outbox is unchanged".into())
             },
@@ -5698,6 +5709,10 @@ fn assist_steps() -> Vec<Step> {
                 want(
                     app.model.flow.leftovers.phase() == LeftoversPhase::Review,
                     "the scan stays available",
+                )?;
+                want(
+                    question_field(app)?.is_empty(),
+                    "Send clears the submitted question",
                 )?;
                 Ok(a.pane.state_text(&a.settings))
             },
