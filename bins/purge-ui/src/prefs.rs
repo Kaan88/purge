@@ -135,7 +135,7 @@ pub struct Prefs {
     pub show_weak: bool,
     /// "Include other user profiles" ([`OTHER_PROFILES_SERVED`]).
     pub other_profiles: bool,
-    /// M5, "Watch what the uninstaller changes" ([`WATCH_SERVED`]): on by default.
+    /// M5, "Watch what the uninstaller changes" ([`WATCH_SERVED`]): off until the VM checks pass.
     pub watch: bool,
     /// The Programs list's sort and whether it runs backwards, as the user last left it
     /// (`sort=`, `sort_order=`); `None` until they change it, so the list starts by name.
@@ -158,7 +158,7 @@ impl Default for Prefs {
             after_uninstall: AfterUninstall::Scan,
             show_weak: false,
             other_profiles: false,
-            watch: true,
+            watch: false,
             sort: None,
         }
     }
@@ -688,8 +688,9 @@ sort_order=sideways
             ),
         );
         assert_eq!(d.start_values(true), StartValues::default());
-        // M5: until the broker watches, a live run asks nothing about it.
-        assert_eq!(d.start_values(false).watch, WATCH_SERVED.then_some(true));
+        assert_eq!(d.start_values(false).watch, Some(false));
+        assert_eq!(d.start_values(true).watch, Some(false));
+        assert!(Prefs::parse("watch=on\n").watch);
         let cases = [
             (
                 Prefs {
@@ -733,7 +734,7 @@ sort_order=sideways
                 },
                 "other_profiles=on\n",
             ),
-            (Prefs { watch: false, ..d }, "watch=off\n"),
+            (Prefs { watch: true, ..d }, "watch=on\n"),
         ];
         let dir = std::env::temp_dir().join(format!("purge-ui-start-{}", std::process::id()));
         let path = dir.join("ui-settings.ini");
