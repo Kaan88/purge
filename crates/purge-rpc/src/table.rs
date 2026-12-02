@@ -125,6 +125,10 @@ method_table! {
     UninstallRun => "uninstall.run", Execute, Pipe, cancel: false, consent: true;
     /// `uninstall.observed`: the broker's own verify-gone after a medium-route run.
     UninstallObserved => "uninstall.observed", Execute, Pipe, cancel: false, consent: false;
+    /// `uninstall.watch` (M5): start watching a medium-route uninstaller of a session this broker
+    /// prepared, before `uninstall.run_user`; `uninstall.observed` or the 60-minute limit ends it. It
+    /// starts an elevated session, so it is `Execute`; it changes nothing and asks no consent.
+    UninstallWatch => "uninstall.watch", Execute, Pipe, cancel: false, consent: false;
     /// `leftovers.stored`: which programs have a stored fingerprint.
     LeftoversStored => "leftovers.stored", Read, Pipe, cancel: false, consent: false;
     /// `leftovers.scan` ⇢ `scan.progress`.

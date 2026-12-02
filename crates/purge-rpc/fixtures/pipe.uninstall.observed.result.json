@@ -1,4 +1,11 @@
 {
+  "trace": {
+    "changes": 12,
+    "foreign_children": 0,
+    "lost": 37,
+    "processes": 1,
+    "state": "watched_with_gaps"
+  },
   "verify_gone": {
     "arp_gone": true,
     "main_exes_gone": false,

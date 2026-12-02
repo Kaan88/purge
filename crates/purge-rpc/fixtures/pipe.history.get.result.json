@@ -16,5 +16,12 @@
     }
   ],
   "session": "20251115T101502Z-9f3a6c1d2b7e4a50",
-  "state": "Committed"
+  "state": "Committed",
+  "trace": {
+    "changes": 214,
+    "foreign_children": 1,
+    "lost": 0,
+    "processes": 3,
+    "state": "watched"
+  }
 }

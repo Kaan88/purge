@@ -523,6 +523,7 @@ fn pipe_params(request: &PipeCall) -> Option<Value> {
         PipeCall::UninstallPrepare(p) | PipeCall::LeftoversStored(p) => json(p),
         PipeCall::UninstallRun(p) => json(p),
         PipeCall::UninstallObserved(p) => json(p),
+        PipeCall::UninstallWatch(p) => json(p),
         PipeCall::LeftoversScan(p) => json(p),
         PipeCall::ScanCandidates(p) => json(p),
         PipeCall::CandidateExplain(p) => json(p),

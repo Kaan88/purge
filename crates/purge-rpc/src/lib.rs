@@ -185,6 +185,9 @@ mod api_tests {
     };
     use crate::timing::{TIMING_LINE_KIND, TimingLine, TimingMark, TimingName, Timings};
 
+    /// The M5 wire contract (docs/M5_PLAN.md §2.6), in a file of its own.
+    mod m5;
+
     fn v<T: Serialize>(value: T) -> Value {
         serde_json::to_value(value).unwrap()
     }
@@ -549,7 +552,22 @@ mod api_tests {
                     session_id: uid(),
                     quiet: true,
                     restore_point: Some(RestorePoint::HighRisk),
+                    watch: true,
                 }),
+            );
+            // M5: the switch off, and the medium route's watch.
+            put(
+                "pipe.uninstall.run.params.unwatched",
+                v(RunParams {
+                    session_id: uid(),
+                    quiet: false,
+                    restore_point: None,
+                    watch: false,
+                }),
+            );
+            put(
+                "pipe.uninstall.watch.params",
+                v(WatchParams { session_id: uid() }),
             );
             put(
                 "pipe.uninstall.observed.params",
@@ -731,12 +749,42 @@ mod api_tests {
                     exit_code: Some(0),
                     outcome: RunOutcome::Success,
                     verify_gone: VerifyGone::new(true, true, true),
+                    trace: Some(purge_model::TraceSummary {
+                        state: purge_model::TraceState::Watched,
+                        reason: None,
+                        lost: 0,
+                        processes: 3,
+                        changes: 214,
+                        foreign_children: 1,
+                    }),
                 }),
             );
             put(
                 "pipe.uninstall.observed.result",
                 v(ObservedResult {
                     verify_gone: VerifyGone::new(true, true, false),
+                    trace: Some(purge_model::TraceSummary {
+                        state: purge_model::TraceState::WatchedWithGaps,
+                        reason: None,
+                        lost: 37,
+                        processes: 1,
+                        changes: 12,
+                        foreign_children: 0,
+                    }),
+                }),
+            );
+            put(
+                "pipe.uninstall.watch.result",
+                v(WatchResult {
+                    state: WatchState::Watching,
+                    reason: None,
+                }),
+            );
+            put(
+                "pipe.uninstall.watch.result.not_watched",
+                v(WatchResult {
+                    state: WatchState::NotWatched,
+                    reason: Some(purge_model::TraceReason::TooManySessions),
                 }),
             );
             put(
@@ -872,6 +920,14 @@ mod api_tests {
                         }),
                         deleted: None,
                     }],
+                    trace: Some(purge_model::TraceSummary {
+                        state: purge_model::TraceState::Watched,
+                        reason: None,
+                        lost: 0,
+                        processes: 3,
+                        changes: 214,
+                        foreign_children: 1,
+                    }),
                 }),
             );
             // The second form of a history item: its kept data was deleted, here before the retention
@@ -894,6 +950,7 @@ mod api_tests {
                             deleted: Some(deleted),
                         })
                         .collect(),
+                    trace: None,
                 }),
             );
             put(

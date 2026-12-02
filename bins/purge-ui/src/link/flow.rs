@@ -492,6 +492,7 @@ impl Link {
                     session_id,
                     quiet,
                     restore_point: Some(restore_point),
+                    watch: true,
                 });
                 if self.broker_call(Owner::Pipeline, call, Call::Run) {
                     return;

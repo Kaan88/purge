@@ -37,6 +37,7 @@ use purge_model::{
     Band, BaselineTrust, CandidateId, Category, FileTime, InstallScope, InstallerKind, ProgramId,
     RunOutcome, ScanMode, VerifyGone, WritableBy,
 };
+use purge_model::{TraceReason, TraceSummary};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -632,6 +633,12 @@ pub struct Progress {
     pub total: Option<u64>,
 }
 
+impl Progress {
+    /// The `phase` of `uninstall.progress` while the broker watches the uninstaller (M5,
+    /// `TraceStatusText`: "Watching what the uninstaller changes").
+    pub const PHASE_WATCHING: &str = "watching";
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Requests (params).
 // ---------------------------------------------------------------------------------------------------
@@ -690,6 +697,31 @@ pub struct RunParams {
     /// run itself makes none, and `plan.execute` takes the setting it acts on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_point: Option<RestorePoint>,
+    /// Watch what the uninstaller changes (M5; the Settings switch). Absent is `true`, and `true` is
+    /// left out. `false` gives a `trace` of `not_watched` with reason `setting_off`; a watch never
+    /// changes whether or how the uninstaller runs (T1).
+    #[serde(default = "watch_default", skip_serializing_if = "is_watch_default")]
+    pub watch: bool,
+}
+
+/// [`RunParams::watch`] when the member is absent: on (docs/M5_PLAN.md §9, question 3).
+const fn watch_default() -> bool {
+    true
+}
+
+/// Whether `watch` is the default, so that a request with the default reads as before M5.
+const fn is_watch_default(watch: &bool) -> bool {
+    *watch
+}
+
+/// `uninstall.watch {session_id}` (M5, medium route): start watching before `uninstall.run_user` of
+/// a session this broker prepared. The broker finds the uninstaller's process itself; nothing in the
+/// request names one (T4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WatchParams {
+    /// The uninstall session from `uninstall.prepare`.
+    pub session_id: UninstallSessionId,
 }
 
 /// `uninstall.observed {session_id}`.
@@ -1185,6 +1217,9 @@ pub struct RunResult {
     pub outcome: RunOutcome,
     /// The broker's own check that the program is gone.
     pub verify_gone: VerifyGone,
+    /// What watching the uninstaller came to (M5). Absent from a broker before M5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceSummary>,
 }
 
 /// `uninstall.observed`.
@@ -1192,6 +1227,30 @@ pub struct RunResult {
 pub struct ObservedResult {
     /// The broker's own check that the program is gone.
     pub verify_gone: VerifyGone,
+    /// What the watch `uninstall.watch` started came to (M5); absent when none was started, or
+    /// from a broker before M5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceSummary>,
+}
+
+/// Whether `uninstall.watch` started a watch (M5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchState {
+    /// The session runs; `uninstall.observed` ends it.
+    Watching,
+    /// Nothing is watched; `reason` says why. The uninstall goes ahead all the same (T1).
+    NotWatched,
+}
+
+/// `uninstall.watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WatchResult {
+    /// Whether the watch started.
+    pub state: WatchState,
+    /// Why not; absent while `watching`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<TraceReason>,
 }
 
 /// `leftovers.stored`.
@@ -1453,6 +1512,10 @@ pub struct HistoryDetail {
     pub state: SessionState,
     /// Its items.
     pub items: Vec<HistoryItem>,
+    /// What watching the uninstaller came to, for a cleanup that followed a watched uninstall (M5,
+    /// `HTraceText`). Absent otherwise, and from a broker before M5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceSummary>,
 }
 
 /// One conflict of an undo.
@@ -1879,6 +1942,7 @@ call_set!(
         UninstallPrepare(ProgramsParams) -> PrepareResult,
         UninstallRun(RunParams) -> RunResult,
         UninstallObserved(ObservedParams) -> ObservedResult,
+        UninstallWatch(WatchParams) -> WatchResult,
         LeftoversStored(ProgramsParams) -> StoredResult,
         LeftoversScan(LeftoversScanParams) -> ScanResult,
         ScanCandidates(CandidatesParams) -> CandidatesPage,
@@ -1986,6 +2050,15 @@ pub fn dtos() -> Vec<Dto> {
     out.push(Dto::of::<ErrorObject>(
         "error.runtime.path_refused".into(),
         Direction::Error,
+    ));
+    // M5: a run with the watch switched off, and a watch that did not start.
+    out.push(Dto::of::<RunParams>(
+        "pipe.uninstall.run.params.unwatched".into(),
+        Direction::Request(Transport::Pipe),
+    ));
+    out.push(Dto::of::<WatchResult>(
+        "pipe.uninstall.watch.result.not_watched".into(),
+        Direction::Result,
     ));
     for transport in Transport::ALL {
         let prefix = match transport {

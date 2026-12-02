@@ -986,6 +986,7 @@ mod tests {
             session_id: p.session_id,
             quiet: false,
             restore_point: None,
+            watch: true,
         }));
         let Err(ClientError::Rpc(e)) = result(&rx, call) else {
             panic!("nothing to run")

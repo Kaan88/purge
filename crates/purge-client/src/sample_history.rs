@@ -340,6 +340,7 @@ pub fn detail(session: &SessionId) -> Option<HistoryDetail> {
         session: session.clone(),
         state: summary.state,
         items,
+        trace: None,
     })
 }
 
