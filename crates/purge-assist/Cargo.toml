@@ -10,9 +10,25 @@ license.workspace = true
 # The one crate with network and Credential Manager code (docs/M6_PLAN.md §2.5). `cargo xtask
 # check-deps` rule 7: only purge-ui depends on it, it depends on no Purge crate but purge-model and
 # purge-rpc, and its code names nothing of the machine but the agent view (no Candidate, Fingerprint,
-# Target, RedactEnv or RedactMap). Empty until M6-ASSIST.
+# Target, RedactEnv or RedactMap).
 [dependencies]
 purge-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# HTTPS through WinHTTP (the system's TLS, certificate store and proxy), the key through Credential
+# Manager, and a job object that holds a CLI provider's process tree (DECISIONS 2026-12-02: no new
+# outside crate). Rule 7 keeps these features out of the broker's and the engine's trees.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

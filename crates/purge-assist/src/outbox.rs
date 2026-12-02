@@ -1,0 +1,308 @@
+//! The outbox (docs/M6_PLAN.md §1.3; invariant A8): every request is written to
+//! `%LOCALAPPDATA%\Purge\assistant\outbox.jsonl` before it is sent, and if it cannot be written nothing
+//! is sent. One JSON line per request: the time, the service's address, the model, the kind of
+//! request and the exact text that is sent (the HTTP body, or what a CLI gets on its standard input).
+//! No key: a key travels in a header, which the outbox does not record. The file is capped at
+//! [`MAX_OUTBOX_BYTES`], the oldest lines dropped first.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+
+/// The outbox's size limit.
+pub const MAX_OUTBOX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Why the outbox could not be written or read.
+#[derive(Debug, thiserror::Error)]
+pub enum OutboxError {
+    /// A file system error.
+    #[error("{what} {path}: {source}")]
+    Io {
+        /// What was being done.
+        what: &'static str,
+        /// The file or folder.
+        path: String,
+        /// The error.
+        source: std::io::Error,
+    },
+    /// The entry alone is larger than the outbox's limit.
+    #[error("the request is larger than the outbox's limit")]
+    TooLarge,
+}
+
+/// One request as it was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboxEntry {
+    /// When it was written, UTC (`2026-12-02T10:15:00Z`).
+    pub time: String,
+    /// The service's address (`https://api.anthropic.com`, `http://127.0.0.1:11434`, `cli:claude:…`).
+    pub service: String,
+    /// The model.
+    pub model: String,
+    /// `review`, `look`, `explain`, `ask`, or `models` for a model list (which has no body).
+    pub kind: String,
+    /// The exact text sent.
+    pub body: String,
+}
+
+/// The outbox file.
+#[derive(Debug)]
+pub struct Outbox {
+    path: PathBuf,
+    cap: u64,
+    lock: Mutex<()>,
+}
+
+impl Outbox {
+    /// The outbox at `path`, capped at [`MAX_OUTBOX_BYTES`].
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::with_cap(path, MAX_OUTBOX_BYTES)
+    }
+
+    /// The outbox at `path` with another cap (tests).
+    pub fn with_cap(path: impl Into<PathBuf>, cap: u64) -> Self {
+        Self {
+            path: path.into(),
+            cap,
+            lock: Mutex::new(()),
+        }
+    }
+
+    /// `<local app data>\Purge\assistant\outbox.jsonl`.
+    pub fn default_path(local_app_data: &Path) -> PathBuf {
+        local_app_data
+            .join("Purge")
+            .join("assistant")
+            .join("outbox.jsonl")
+    }
+
+    /// The file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> OutboxError {
+        let path = path.display().to_string();
+        move |source| OutboxError::Io { what, path, source }
+    }
+
+    /// Appends `entry`, dropping the oldest lines first when the file would pass its cap, and flushes
+    /// it to disk. Only when this returns `Ok` may the request be sent.
+    pub(crate) fn record(&self, entry: &OutboxEntry) -> Result<(), OutboxError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut line = serde_json::to_string(entry).map_err(|e| OutboxError::Io {
+            what: "writing",
+            path: self.path.display().to_string(),
+            source: std::io::Error::other(e),
+        })?;
+        line.push('\n');
+        let len = line.len() as u64;
+        if len > self.cap {
+            return Err(OutboxError::TooLarge);
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(Self::io("creating", dir))?;
+        }
+        let size = match std::fs::metadata(&self.path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(Self::io("reading", &self.path)(e)),
+        };
+        if size + len > self.cap {
+            self.trim(self.cap - len)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(Self::io("opening", &self.path))?;
+        file.write_all(line.as_bytes())
+            .map_err(Self::io("writing", &self.path))?;
+        file.sync_data().map_err(Self::io("flushing", &self.path))?;
+        Ok(())
+    }
+
+    /// Keeps the newest whole lines that fit in `room` bytes.
+    fn trim(&self, room: u64) -> Result<(), OutboxError> {
+        let text = std::fs::read(&self.path).map_err(Self::io("reading", &self.path))?;
+        let mut keep_from = text.len();
+        let mut kept = 0u64;
+        // Walk the lines from the end; `keep_from` is the start of the oldest line kept.
+        let mut end = text.len();
+        while end > 0 {
+            let start = text[..end - 1]
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |i| i + 1);
+            let line = (end - start) as u64;
+            if kept + line > room {
+                break;
+            }
+            kept += line;
+            keep_from = start;
+            end = start;
+        }
+        let tmp = self.path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, &text[keep_from..]).map_err(Self::io("writing", &tmp))?;
+        std::fs::rename(&tmp, &self.path).map_err(Self::io("replacing", &self.path))?;
+        Ok(())
+    }
+
+    /// The entries, newest first; lines that cannot be read are skipped.
+    ///
+    /// # Errors
+    ///
+    /// The file exists and cannot be read.
+    pub fn entries(&self) -> Result<Vec<OutboxEntry>, OutboxError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Self::io("reading", &self.path)(e)),
+        };
+        let mut out: Vec<OutboxEntry> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Empties the outbox ("Clear").
+    ///
+    /// # Errors
+    ///
+    /// The file exists and cannot be removed.
+    pub fn clear(&self) -> Result<(), OutboxError> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Self::io("removing", &self.path)(e)),
+        }
+    }
+}
+
+/// `now` as `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+pub(crate) fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    utc_text(secs)
+}
+
+/// Seconds since 1970 as `YYYY-MM-DDTHH:MM:SSZ` (the civil-from-days algorithm).
+pub(crate) fn utc_text(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        rem % 3_600 / 60,
+        rem % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(n: usize, body: &str) -> OutboxEntry {
+        OutboxEntry {
+            time: utc_text(0),
+            service: "http://127.0.0.1:1".into(),
+            model: format!("m{n}"),
+            kind: "review".into(),
+            body: body.into(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "purge-assist-outbox-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn utc_text_writes_known_dates() {
+        assert_eq!(utc_text(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc_text(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(utc_text(1_796_169_600 + 3_661), "2026-12-02T01:01:01Z");
+    }
+
+    #[test]
+    fn entries_come_back_newest_first_with_the_exact_body() {
+        let dir = temp_dir("order");
+        let outbox = Outbox::new(dir.join("a").join("outbox.jsonl"));
+        let body = "{\"x\":\"line\\nbreak \u{2603} \\\"q\\\"\"}\n";
+        outbox.record(&entry(1, "first")).unwrap();
+        outbox.record(&entry(2, body)).unwrap();
+        let back = outbox.entries().unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].body, body);
+        assert_eq!(back[1].body, "first");
+        outbox.clear().unwrap();
+        assert!(outbox.entries().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_oldest_lines_go_first_when_the_cap_is_reached() {
+        let dir = temp_dir("cap");
+        let one = serde_json::to_string(&entry(0, &"x".repeat(100)))
+            .unwrap()
+            .len() as u64
+            + 1;
+        let outbox = Outbox::with_cap(dir.join("outbox.jsonl"), one * 3);
+        for n in 0..7 {
+            outbox.record(&entry(n, &"x".repeat(100))).unwrap();
+        }
+        let back = outbox.entries().unwrap();
+        let models: Vec<&str> = back.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, ["m6", "m5", "m4"]);
+        assert!(std::fs::metadata(outbox.path()).unwrap().len() <= one * 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_entry_over_the_cap_is_refused() {
+        let dir = temp_dir("big");
+        let outbox = Outbox::with_cap(dir.join("outbox.jsonl"), 50);
+        assert!(matches!(
+            outbox.record(&entry(0, &"x".repeat(100))),
+            Err(OutboxError::TooLarge)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unwritable_outbox_is_an_error() {
+        let dir = temp_dir("blocked");
+        // The outbox's folder is a file: nothing can be created below it.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"").unwrap();
+        let outbox = Outbox::new(blocker.join("outbox.jsonl"));
+        assert!(outbox.record(&entry(0, "x")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
