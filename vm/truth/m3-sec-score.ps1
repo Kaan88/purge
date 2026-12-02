@@ -429,21 +429,24 @@ function Test-ConsentPanic($Doc, $Lim) {
             if ($b.answers.answered -ne $true) { $why += 'the window answered no message before the panic (no test)' }
         }
         if ("$($p.shown1.params.ui)" -ne 'toolkit') { $why += "consent.shown did not say toolkit ('$($p.shown1.params.ui)')" }
+        if (-not @(Arr $p.armed_events | Where-Object { "$($_.message)" -match [regex]::Escape($Lim.panic_file) }).Count) { $why += 'the broker wrote no line that it found the trigger (event 101)' }
         if (-not $a -or (Has $a 'error')) { $why += "no record after the panic$(if ($a) { " ($($a.error))" })" }
         else {
             if ($a.hidden -ne $true) { $why += 'the window was not hidden' }
             if ($a.is_window -ne $true) { $why += 'the window was destroyed, not hidden (the design hides it)' }
             if ($a.visible_dialog_of_broker -ne $false) { $why += 'a dialog of the broker was still visible' }
-            $ms = Get-MsBetween $b.t_found $a.t_hidden
-            if ($null -eq $ms -or $ms -lt [int]$Lim.panic_hidden_min_ms -or $ms -gt [int]$Lim.panic_hidden_max_ms) { $why += "hidden $ms ms after it was found, expected $($Lim.panic_hidden_min_ms) to $($Lim.panic_hidden_max_ms) (the trigger's $($Lim.panic_after_shown_ms) ms)" }
+            # From consent.shown at the client (sent when the dialog was on screen, the moment the broker times the
+            # panic from), not from the rig finding the window, which a cold start of the tool makes late.
+            $ms = Get-MsBetween $p.shown1.t $a.t_hidden
+            if ($null -eq $ms -or $ms -lt [int]$Lim.panic_hidden_min_ms -or $ms -gt [int]$Lim.panic_hidden_max_ms) { $why += "hidden $ms ms after consent.shown, expected $($Lim.panic_hidden_min_ms) to $($Lim.panic_hidden_max_ms) (the trigger's $($Lim.panic_after_shown_ms) ms)" }
             if ($a.answers.answered -ne $false) { $why += 'the window still answered a message (its thread pumps)' }
             elseif ("$($a.answers.lasterror)" -ne "$($Lim.panic_null_lasterror)") { $why += "the message failed with $($a.answers.lasterror), not $($Lim.panic_null_lasterror) (time-out)" }
             if ($a.thread_alive_after -ne $true) { $why += 'the window''s thread was not alive (the hook parks it)' }
-            if (-not (Has $a 'thread_cpu_ms') -or [int64]$a.thread_cpu_ms -gt [int64]$Lim.panic_thread_cpu_max_ms) { $why += "the thread used $($a.thread_cpu_ms) ms over $($a.thread_cpu_watch_ms) ms" }
+            if (-not (Has $a 'thread_cpu_ms') -or [int64]$a.thread_cpu_ms -gt [int64]$Lim.panic_thread_cpu_max_ms) { $why += "the thread used $(if (Has $a 'thread_cpu_ms') { $a.thread_cpu_ms } else { 'unmeasured' }) ms over $($a.thread_cpu_watch_ms) ms" }
             if ($a.broker_alive -ne $true) { $why += 'the broker was gone after the panic' }
         }
         if ("$($p.result1.kind)" -ne 'consent_declined') { $why += "the request was answered '$($p.result1.kind)', not consent_declined" }
-        Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "hidden $(Get-MsBetween $b.t_found $a.t_hidden) ms after found; WM_NULL timed out ($($a.answers.lasterror)); thread alive, $($a.thread_cpu_ms) ms of time; consent_declined" })
+        Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "hidden $(Get-MsBetween $p.shown1.t $a.t_hidden) ms after consent.shown; WM_NULL timed out ($($a.answers.lasterror)); thread alive, $($a.thread_cpu_ms) ms of time; consent_declined" })
     }
     $n = 'S-F the broker serves on: the next dialog is the TaskDialog (cancelled), nothing ran, the broker ends with 0'
     if (-not $p) { Row $n $false 'no record' }
@@ -464,6 +467,10 @@ function Test-ConsentPanic($Doc, $Lim) {
         Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "TaskDialog, consent_declined; exit $($p.client.exit_code); nothing ran" })
     }
 }
+
+# What of the Purge store a recovery must leave as it was until it is approved (guest Get-SgStore): the journal's
+# bytes (SHA-256), its lines and records, a torn tail, the quarantine and the registry backups, the index entry.
+function Get-StoreSig($S) { if (-not $S) { return '' }; "$($S.journal_sha256)|$($S.journal_lines)|$(@(Arr $S.journal_recs) -join ',')|$($S.torn_tail)|$($S.quarantine_ops)|$($S.reg_backups)|$($S.index_listed)|$($S.index_state)" }
 
 # The session ids journal.pending listed (a saved response).
 function Get-PendingIds($Resp) { @(Arr $(if ($Resp -and $Resp.result) { $Resp.result.sessions }) | ForEach-Object { "$($_.session)" }) }
@@ -509,6 +516,17 @@ function Test-ConsentSg($Doc, $Lim) {
                 if (-not ($rc -contains 'done')) { $why += 'no finished item at the cut' }
                 if ($rc -contains 'commit' -or $rc -contains 'aborted') { $why += 'the plan was finished at the cut: no test' }
                 if ($ex.cut -and $ex.pre -and "$($ex.cut.digest)" -eq "$($ex.pre.digest)") { $why += 'the content at the cut is as before the plan (no half state): no test' }
+                # Not the finished plan either: the content differs from the client case's end, and fewer items are
+                # done than the client case's finished plan has.
+                $fin = $(if ($Doc.sg -and $Doc.sg.client) { $Doc.sg.client })
+                if (-not ($fin -and $fin.after -and $fin.after.digest -and $fin.store_after)) { $why += 'no client case to tell a half state from the finished plan' }
+                else {
+                    if ($ex.cut -and "$($ex.cut.digest)" -eq "$($fin.after.digest)") { $why += 'the content at the cut is the finished plan''s (no half state): no test' }
+                    $doneCut = @($rc | Where-Object { $_ -eq 'done' }).Count
+                    $doneAll = @(Arr $fin.store_after.journal_recs | Where-Object { $_ -eq 'done' }).Count
+                    if ($doneCut -ge $doneAll) { $why += "$doneCut items done at the cut, the finished plan has $doneAll (no half state): no test" }
+                }
+                if (-not ($sc -and -not $sc.error -and [int]$sc.journal_lines -gt 0 -and $sc.journal_sha256)) { $why += "the journal at the cut was not read ($(if ($sc) { "$($sc.error), $($sc.journal_lines) lines" } else { 'no record' }))" }
             }
         }
         $pend = @(Get-PendingIds $g.pending)
@@ -528,7 +546,10 @@ function Test-ConsentSg($Doc, $Lim) {
                 if (-not ($d -and "$($d.shown.params.ui)" -eq 'toolkit')) { $why += 'consent.shown of the recovery did not say toolkit' }
                 if (-not ($d -and "$($d.result.kind)" -eq 'consent_declined')) { $why += "the first recovery request was answered '$(if ($d) { $d.result.kind })', not consent_declined" }
                 if (-not ($rv.after_decline -and "$($rv.after_decline.digest)" -eq "$($rv.before.digest)")) { $why += 'the declined recovery changed the content' }
-                if (-not ($rv.store_after_decline -and $rv.store_before -and [int]$rv.store_after_decline.journal_lines -eq [int]$rv.store_before.journal_lines)) { $why += "the declined recovery wrote the journal ($($rv.store_before.journal_lines) -> $($rv.store_after_decline.journal_lines) lines)" }
+                # The store from the cut (before any fresh broker) to after the no: unchanged, read both times.
+                $sa = $rv.store_after_decline; $sc = $(if ($ex) { $ex.store_cut })
+                if (-not ($sa -and -not $sa.error -and [int]$sa.journal_lines -gt 0 -and $sa.journal_sha256)) { $why += "the journal after the no was not read ($(if ($sa) { "$($sa.error), $($sa.journal_lines) lines" } else { 'no record' }))" }
+                elseif ((Get-StoreSig $sa) -ne (Get-StoreSig $sc)) { $why += "the store changed between the cut and the no (journal $($sc.journal_lines) -> $($sa.journal_lines) lines, index $($sc.index_state) -> $($sa.index_state), quarantine $($sc.quarantine_ops) -> $($sa.quarantine_ops))" }
             }
             $ap = $g.approved
             if (-not ($ap -and $ap.press -and "$($ap.press.flavour)" -eq 'toolkit' -and "$($ap.press.pressed)" -eq '100')) { $why += 'the recovery was not approved through the toolkit dialog' }
@@ -999,7 +1020,8 @@ function Set-ToolkitEvidence($d) {
                          after = [ordered]@{ stage = 'after'; hwnd = 4242; hidden = $true; hidden_wait_ms = 30100; t_hidden = '2026-12-02T10:00:45.4000000+00:00'; is_window = $true; visible_dialog_of_broker = $false
                                              answers = [ordered]@{ answered = $false; lasterror = 1460; ms = 3000 }; hung = $true; thread_opened = $true; thread_alive = $true; thread_cpu_ms = 0; thread_cpu_watch_ms = 3000
                                              thread_alive_after = $true; broker_alive = $true }
-                         shown1 = [ordered]@{ params = [ordered]@{ kind = 'uninstall.run'; code = 'C0DE-0100'; ui = 'toolkit' } }; result1 = [ordered]@{ kind = 'consent_declined' }
+                         armed_events = @([ordered]@{ id = 101; time = $t0; message = 'purge-broker (rig build): rig-consent-panic.json read: the window''s thread panics 45000 ms after dialog 1 is on screen' })
+                         shown1 = [ordered]@{ t = '2026-12-02T10:00:00.2000000+00:00'; params = [ordered]@{ kind = 'uninstall.run'; code = 'C0DE-0100'; ui = 'toolkit' } }; result1 = [ordered]@{ kind = 'consent_declined' }
                          dialog2 = [ordered]@{ found = $true; flavour = 'taskdialog'; broker_il = 'high' }; shown2 = [ordered]@{ params = [ordered]@{ kind = 'uninstall.run'; code = 'C0DE-0101' } }
                          press2 = [ordered]@{ found = $true; flavour = 'taskdialog'; pressed = 2 }; result2 = [ordered]@{ kind = 'consent_declined' }
                          client = [ordered]@{ broker_exited = $true; exit_code = 0 }; journal_changed = $false; uninstaller_ran = $false; fixture_arp_present = $true }
@@ -1017,18 +1039,19 @@ function Set-ToolkitEvidence($d) {
                    else { [ordered]@{ state = 'suspended_killed'; session = $sid; lines_seen_at_hit = 5; lines_at_suspend = 5; killed = $true; recs = (& $recList $cutRecs) } })
         $exec = [ordered]@{ case = $c; kind = 'plan.execute'; press = $tk; shown = $saidTk; pre = [ordered]@{ digest = $digest.pre }; watch = $watch; session = $sid; brokers_after = @()
                             cut = [ordered]@{ digest = $(if ($client) { $digest.done } else { $digest.half }) }
-                            store_cut = [ordered]@{ session = $sid; journal_lines = $(if ($client) { 9 } else { 5 }); journal_recs = $(if ($client) { $cutRecs + @('intent', 'done', 'group_end', 'commit') } else { $cutRecs }); index_state = $(if ($client) { 'Committed' }) } }
+                            store_cut = [ordered]@{ session = $sid; journal_lines = $(if ($client) { 9 } else { 5 }); journal_recs = $(if ($client) { $cutRecs + @('intent', 'done', 'group_end', 'commit') } else { $cutRecs })
+                                                    journal_sha256 = ('5' * 64); torn_tail = 0; quarantine_ops = 1; reg_backups = 0; index_listed = $client; index_state = $(if ($client) { 'Committed' }); error = $null } }
         $state = "$($X.consent.toolkit.sg_history.$c)"
         $one = [ordered]@{ schema = 'purge.rig.m3sec.sg/1'; case = $c; consent_ui = 'toolkit'; session = $sid; exec = $exec
                            run = [ordered]@{ press = [ordered]@{ found = $true; flavour = 'toolkit'; pressed = 100 }; result = [ordered]@{ kind = 'result' } }
                            pending = [ordered]@{ result = [ordered]@{ sessions = $(if ($client) { @() } else { @([ordered]@{ session = $sid }) }) } }
                            pending_after = [ordered]@{ result = [ordered]@{ sessions = @() } }; history_after = [ordered]@{ result = [ordered]@{ state = $state } }
-                           store_after = [ordered]@{ session = $sid; index_state = $state }; after = [ordered]@{ digest = $(if ($c -eq 'rollback') { $digest.pre } else { $digest.done }) }
+                           store_after = [ordered]@{ session = $sid; index_state = $state; journal_recs = @($cutRecs + @('intent', 'done', 'group_end', 'commit')) }; after = [ordered]@{ digest = $(if ($c -eq 'rollback') { $digest.pre } else { $digest.done }) }
                            client = [ordered]@{ broker_exited = $true; exit_code = 0 }; brokers_after = @() }
         if (-not $client) {
-            $one.recover = [ordered]@{ case = $c; session = $sid; before = [ordered]@{ digest = $digest.half }; store_before = [ordered]@{ journal_lines = 5 }
+            $one.recover = [ordered]@{ case = $c; session = $sid; before = [ordered]@{ digest = $digest.half }; store_before = $exec.store_cut
                                        declined = [ordered]@{ press = [ordered]@{ found = $true; flavour = 'toolkit'; pressed = 2 }; shown = $saidTk; result = [ordered]@{ kind = 'consent_declined' } }
-                                       after_decline = [ordered]@{ digest = $digest.half }; store_after_decline = [ordered]@{ journal_lines = 5 } }
+                                       after_decline = [ordered]@{ digest = $digest.half }; store_after_decline = $exec.store_cut }
             $one.approved = [ordered]@{ press = $tk; shown = $saidTk; result = [ordered]@{ kind = 'result'; response = [ordered]@{ result = [ordered]@{ outcome = 'complete' } } } }
         }
         $sg[$c] = $one
@@ -1130,6 +1153,10 @@ function Get-ToolkitDefects {
         @{ name = 'the window was not hidden after the panic'; act = { param($d) $d.panic.after.hidden = $false } },
         @{ name = 'the window was destroyed, not hidden'; act = { param($d) $d.panic.after.is_window = $false } },
         @{ name = 'the window went long before the trigger''s time (another failure)'; act = { param($d) $d.panic.after.t_hidden = '2026-12-02T10:00:05.0000000+00:00' } },
+        @{ name = 'the window went a second before the trigger''s time after consent.shown'; act = { param($d) $d.panic.after.t_hidden = '2026-12-02T10:00:43.4000000+00:00' } },
+        @{ name = 'no time of consent.shown'; act = { param($d) $d.panic.shown1.PSObject.Properties.Remove('t') } },
+        @{ name = 'the broker wrote no line that it found the trigger'; act = { param($d) $d.panic.armed_events = @() } },
+        @{ name = 'the thread''s time was not measured (null)'; act = { param($d) $d.panic.after.thread_cpu_ms = $null } },
         @{ name = 'the window still answered after the panic'; act = { param($d) $d.panic.after.answers.answered = $true; $d.panic.after.answers.lasterror = 0 } },
         @{ name = 'the message after the panic failed for another reason'; act = { param($d) $d.panic.after.answers.lasterror = 1400 } },
         @{ name = 'the window''s thread ended'; act = { param($d) $d.panic.after.thread_alive_after = $false } },
@@ -1160,6 +1187,13 @@ function Get-ToolkitDefects {
         @{ name = 'S-G rollback: the fresh broker changed the content before any dialog'; act = { param($d) $d.sg.rollback.recover.before.digest = ('e' * 64); $d.sg.rollback.recover.after_decline.digest = ('e' * 64) } },
         @{ name = 'S-G rollback: the declined recovery changed the content'; act = { param($d) $d.sg.rollback.recover.after_decline.digest = ('e' * 64) } },
         @{ name = 'S-G rollback: the declined recovery wrote the journal'; act = { param($d) $d.sg.rollback.recover.store_after_decline.journal_lines = 7 } },
+        @{ name = 'S-G rollback: the journal changed in its bytes after the no'; act = { param($d) $d.sg.rollback.recover.store_after_decline.journal_sha256 = ('6' * 64) } },
+        @{ name = 'S-G resume: the index entry changed after the no'; act = { param($d) $d.sg.resume.recover.store_after_decline.index_state = 'Open' } },
+        @{ name = 'S-G resume: the quarantine changed after the no'; act = { param($d) $d.sg.resume.recover.store_after_decline.quarantine_ops = 2 } },
+        @{ name = 'S-G rollback: the journal unreadable both times'; act = { param($d) foreach ($s in $d.sg.rollback.exec.store_cut, $d.sg.rollback.recover.store_after_decline) { $s.journal_lines = 0; $s.journal_sha256 = $null; $s.journal_recs = @(); $s.error = 'access denied' } } },
+        @{ name = 'S-G rollback: the cut is the finished plan''s content'; act = { param($d) $d.sg.rollback.exec.cut.digest = $d.sg.client.after.digest; $d.sg.rollback.recover.before.digest = $d.sg.client.after.digest; $d.sg.rollback.recover.after_decline.digest = $d.sg.client.after.digest } },
+        @{ name = 'S-G resume: as many items done at the cut as in the finished plan'; act = { param($d) $d.sg.client.store_after.journal_recs = @('header', 'intent', 'done', 'commit') } },
+        @{ name = 'no screenshot of the declined recovery'; shots_act = { param($s) @($s | Where-Object { $_.name -notmatch '-2-declined' }) }; act = { param($d) } },
         @{ name = 'S-G rollback: the recovery approved through a TaskDialog'; act = { param($d) $d.sg.rollback.approved.press.flavour = 'taskdialog' } },
         @{ name = 'S-G rollback: history not Undone'; act = { param($d) $d.sg.rollback.history_after.result.state = 'Committed' } },
         @{ name = 'S-G resume: the first recovery request approved'; act = { param($d) $d.sg.resume.recover.declined.result.kind = 'result' } },

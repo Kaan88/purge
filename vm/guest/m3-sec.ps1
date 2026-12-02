@@ -630,7 +630,7 @@ function Get-FixTruth {
 # The Purge store for one session (as m3-recover's Get-StoreTruth): the complete journal lines and their records, the
 # index entry, the quarantine op directories, the registry backups.
 function Get-SgStore([string]$Session) {
-    $r = [ordered]@{ session = $Session; t = (NowIso); dir = $false; journal_lines = 0; journal_recs = @(); journal_last_rec = $null; torn_tail = 0
+    $r = [ordered]@{ session = $Session; t = (NowIso); dir = $false; journal_lines = 0; journal_recs = @(); journal_last_rec = $null; torn_tail = 0; journal_sha256 = $null
                      index_listed = $false; index_state = $null; quarantine_ops = 0; reg_backups = 0; error = $null }
     if (-not $Session) { return $r }
     try {
@@ -638,7 +638,9 @@ function Get-SgStore([string]$Session) {
         $r.dir = Test-Path -LiteralPath $d
         $j = Join-Path $d 'journal.jsonl'
         if (Test-Path -LiteralPath $j) {
-            $text = (New-Object Text.UTF8Encoding($false)).GetString([IO.File]::ReadAllBytes($j))
+            $bytes = [IO.File]::ReadAllBytes($j)
+            $r.journal_sha256 = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })
+            $text = (New-Object Text.UTF8Encoding($false)).GetString($bytes)
             $parts = $text -split "`n"
             $r.torn_tail = $parts[-1].Length
             $complete = @($parts | Select-Object -SkipLast 1)
@@ -1078,7 +1080,11 @@ switch ($Phase) {
         Stop-Task $Tasks.client
         $j0 = Read-Json (Join-Path $CDir 'journal-before-1.json')
         $j1 = Get-JournalState
-        $rec = [ordered]@{ t = (NowIso); consent_ui = $ConsentUi; trigger = (Read-Json (Join-Path $CDir 'sf-trigger.json')); trigger_left = (Test-Path -LiteralPath $SfFile)
+        $trig = Read-Json (Join-Path $CDir 'sf-trigger.json')
+        # The broker's line that it found the trigger (consent\toolkit\rig.rs EVENT_ID 101).
+        $since = $(if ($trig -and $trig.t) { ([datetime]$trig.t).AddSeconds(-5) } else { (Get-Date).AddHours(-1) })
+        $armed = @(Get-PurgeEvents $since | Where-Object { $_.id -eq 101 })
+        $rec = [ordered]@{ t = (NowIso); consent_ui = $ConsentUi; trigger = $trig; trigger_left = (Test-Path -LiteralPath $SfFile); armed_events = $armed
                            launched = (Read-Json (Join-Path $CDir 'launched.json')); before = (Read-Json (Join-Path $CDir 'sf-before.json')); after = (Read-Json (Join-Path $CDir 'sf-after.json'))
                            shown1 = (Read-Json (Join-Path $CDir 'consent-shown-1.json')); result1 = (Read-Json (Join-Path $CDir 'consent-result-1.json'))
                            dialog2 = (Read-Json (Join-Path $CDir 'dialog-2.json')); shown2 = (Read-Json (Join-Path $CDir 'consent-shown-2.json')); press2 = $(if ($p) { $p.press })

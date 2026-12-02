@@ -2004,9 +2004,17 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $guestText -match "if \(\`$ConsentUi -eq 'toolkit'\) \{ \`$srcs \+= \`$SrcRec \}" -and $guestText -match "'/r:System\.Drawing\.dll' @srcs" -and
         (Get-Command Push-M3SecFiles).Definition -match "'m3sec\.cs', 'm3rec\.cs'")
     $recCs = [IO.File]::ReadAllText((Join-Path $Guest 'm3rec.cs')); $secCs = [IO.File]::ReadAllText((Join-Path $Guest 'm3sec.cs'))
-    $ext = { param($t) @([regex]::Matches($t, 'static extern \S+ (\w+)\(') | ForEach-Object { $_.Groups[1].Value }) }
-    $dup = @(& $ext $secCs | Where-Object { @(& $ext $recCs) -contains $_ })
-    Check 'm3-sec S-G: m3sec.cs and m3rec.cs compile together (no import declared twice) and are ASCII' (
+    # Every name the two halves of the partial class declare: imports, constants (also those of a comma list) and
+    # static methods; one declared in both would not compile.
+    $ext = { param($t)
+        @([regex]::Matches($t, 'static extern \S+ (\w+)\(') | ForEach-Object { $_.Groups[1].Value })
+        foreach ($m in [regex]::Matches($t, '\bconst\s+[\w\.]+\s+([^;]+);')) { foreach ($p in $m.Groups[1].Value.Split(',')) { $n = [regex]::Match($p, '^\s*(\w+)\s*='); if ($n.Success) { $n.Groups[1].Value } } }
+        @([regex]::Matches($t, '(?m)^\s*(?:(?:public|private|internal)\s+)?static\s+(?!extern|partial|readonly)[\w\.]+(?:<[^>]*>)?(?:\[\])?\s+(\w+)\s*\(') | ForEach-Object { $_.Groups[1].Value })
+    }
+    $recNames = @(& $ext $recCs)
+    $dup = @(& $ext $secCs | Where-Object { $recNames -contains $_ })
+    Check 'm3-sec S-G: the name finder sees imports, constants and methods' ((@(& $ext $secCs) -contains 'SfPanic') -and (@(& $ext $secCs) -contains 'SMTO_BLOCK') -and (@(& $ext $secCs) -contains 'SfOpenThread') -and ($recNames -contains 'Watch'))
+    Check 'm3-sec S-G: m3sec.cs and m3rec.cs compile together (no import, constant or method declared twice) and are ASCII' (
         $dup.Count -eq 0 -and -not ($recCs -match '[^\x00-\x7F]') -and $secCs -match 'case "sfpanic": return SfPanic\(a\[1\]\);' -and $recCs -match 'hit && action == "kill-client"') ($dup -join ', ')
 }
 
