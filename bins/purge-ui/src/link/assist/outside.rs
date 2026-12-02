@@ -25,10 +25,12 @@ const STALE: &str = "The scan changed. Ask for the leftover list again.";
 const BUSY: &str = "Purge is working on this scan. Try again when it finishes.";
 const PROMPT_INTERVAL: Duration = Duration::from_secs(30);
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
+const HOST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Outside {
     host: Option<Host>,
+    retry_at: Option<Instant>,
     pending: Option<Request>,
     annotation: Option<Reply>,
     connection: Option<u64>,
@@ -106,9 +108,6 @@ impl Outside {
     fn settle(&mut self, a: &mut AssistantUi, connection: Option<u64>, now: Instant) -> bool {
         if self.connection != connection {
             self.connection = connection;
-            self.last_prompt = None;
-            self.last_list = None;
-            self.declined = false;
             self.shared_rev = None;
         }
         if self.pending.as_ref().is_some_and(|request| {
@@ -239,31 +238,43 @@ impl Outside {
 }
 
 impl Link {
+    pub(crate) fn outside_retry_at(&self) -> Option<Instant> {
+        self.assist.outside.retry_at
+    }
+
     pub(super) fn pump_outside(&mut self, model: &mut Model) -> bool {
+        self.pump_outside_at(model, Instant::now())
+    }
+
+    fn pump_outside_at(&mut self, model: &mut Model, now: Instant) -> bool {
         let a = &mut model.assist;
         let outside = &mut self.assist.outside;
         let enabled = ready(a);
         let unavailable = a.mcp_unavailable;
         if !enabled {
             outside.host = None;
+            outside.retry_at = None;
             outside.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
             a.mcp_unavailable = false;
-        } else if !a.sample && outside.host.is_none() && !a.mcp_unavailable {
+        } else if !a.sample && outside.host.is_none() && outside.retry_at.is_none_or(|at| at <= now)
+        {
             outside.host = a.outbox.as_ref().and_then(|outbox| {
                 Host::start(outbox.path().parent()?, self.assist.wake.clone()).ok()
             });
             a.mcp_unavailable = outside.host.is_none();
+            outside.retry_at = a.mcp_unavailable.then_some(now + HOST_RETRY_INTERVAL);
         }
         let request = outside.host.as_ref().map(|host| host.requests.try_recv());
         if matches!(request, Some(Err(TryRecvError::Disconnected))) {
             outside.host = None;
             a.mcp_unavailable = true;
+            outside.retry_at = Some(now + HOST_RETRY_INTERVAL);
         }
         let connection = outside.host.as_ref().and_then(Host::connection);
         let connected = connection.is_some();
         let mut changed = a.mcp_connected != connected || unavailable != a.mcp_unavailable;
         a.mcp_connected = connected;
-        changed |= outside.settle(a, connection, Instant::now());
+        changed |= outside.settle(a, connection, now);
         if let Some(Ok(request)) = request {
             if Some(request.connection) == connection && request.current() {
                 self.outside_request(model, request);
@@ -539,6 +550,25 @@ mod tests {
 
     const CONNECTION: u64 = 7;
 
+    fn model() -> Model {
+        Model::new(
+            crate::prefs::Prefs::default(),
+            crate::model::tests::sample_programs(),
+            true,
+        )
+    }
+
+    fn outside_model(profile: &Profile) -> Model {
+        let mut model = model();
+        model.assist.settings.set_mode(AssistMode::OutsideClient);
+        model.assist.settings.on_consent(true);
+        model.assist.sample = false;
+        model.assist.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::new(
+            profile.outbox(),
+        )));
+        model
+    }
+
     fn sharing(now: Instant, lifetime: Duration) -> (Outside, AssistantUi, Receiver<Reply>) {
         let mut a = AssistantUi::new(true);
         a.settings.set_mode(AssistMode::OutsideClient);
@@ -639,12 +669,134 @@ mod tests {
             replies.try_recv().unwrap().unwrap();
             if reconnect {
                 outside.settle(&mut a, Some(CONNECTION + 1), now);
-                assert_eq!(outside.may_ask(now), Ok(()));
             } else {
                 outside.reset(&mut a);
             }
             assert_eq!(outside.check_proposal(rev, Some(rev)), Err(CONSENT));
+            assert!(outside.may_ask(now).is_err());
+            assert_eq!(outside.may_ask(now + PROMPT_INTERVAL), Ok(()));
         }
+    }
+
+    #[test]
+    fn real_mcp_client_lists_scans_over_the_windows_bridge() {
+        let profile = Profile::new();
+        let mut model = outside_model(&profile);
+        let mut link = Link::new(|| {});
+        assert!(link.assist.outside.host.is_none());
+        link.pump_outside(&mut model);
+        let host = link.assist.outside.host.take().unwrap();
+        let mut mcp = McpSession::start(&profile);
+        mcp.tool(1, "list_scans", serde_json::json!({}));
+        let request = host.requests.recv_timeout(WAIT).unwrap();
+        link.assist.outside.host = Some(host);
+        link.outside_request(&mut model, request);
+
+        let reply = mcp.reply();
+        let scans = serde_json::json!({"scans": []});
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["structuredContent"], scans);
+        let entries = model.assist.outbox.as_ref().unwrap().entries().unwrap();
+        assert_eq!(entries[0].body, scans.to_string());
+    }
+
+    #[test]
+    fn real_mcp_client_refuses_a_wrong_announcement_secret() {
+        let profile = Profile::new();
+        let (wake, events) = std::sync::mpsc::channel();
+        let host = Host::start(
+            profile.outbox().parent().unwrap(),
+            std::sync::Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .unwrap();
+        profile.replace_secret();
+        let mut mcp = McpSession::start(&profile);
+        mcp.tool(1, "list_scans", serde_json::json!({}));
+        let reply = mcp.reply();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+        events
+            .recv_timeout(WAIT)
+            .expect("the client reached the listener");
+        assert!(matches!(host.requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn cancelling_and_reconnecting_cannot_override_a_decline() {
+        let profile = Profile::new();
+        let now = Instant::now();
+        let (mut outside, mut assistant, _) = sharing(now, WAIT);
+        let scan_id: ScanId = assistant.pane.view().unwrap().view.scan_id.parse().unwrap();
+        let host = profile.host();
+        let mut mcp = McpSession::start(&profile);
+
+        mcp.tool(1, "get_leftovers", serde_json::json!({"scan_id": scan_id}));
+        let view_request = host.requests.recv_timeout(WAIT).unwrap();
+        let old_connection = view_request.connection;
+        outside.connection = Some(old_connection);
+        outside.pending = Some(view_request);
+        assistant.dialog.take();
+        outside.answer_consent(&assistant, false, true);
+        let first = mcp.reply();
+        assert_eq!(first["id"], 1);
+        assert_eq!(first["result"]["content"][0]["text"], DECLINED);
+
+        mcp.tool(2, "list_scans", serde_json::json!({}));
+        let waiting = host.requests.recv_timeout(WAIT).unwrap();
+        assert_eq!(waiting.connection, old_connection);
+        outside.pending = Some(waiting);
+        mcp.cancel(2);
+        let deadline = Instant::now() + WAIT;
+        while host.connection().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "cancellation did not close the bridge"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        outside.settle(&mut assistant, None, Instant::now());
+        assert!(outside.pending.is_none());
+
+        mcp.tool(3, "get_leftovers", serde_json::json!({"scan_id": scan_id}));
+        let request = host.requests.recv_timeout(WAIT).unwrap();
+        assert_ne!(request.connection, old_connection);
+        outside.settle(&mut assistant, Some(request.connection), Instant::now());
+        let mut model = model();
+        model.assist = assistant;
+        let mut link = Link::new(|| {});
+        link.assist.scan = Some((scan_id, 1));
+        outside.host = Some(host);
+        link.assist.outside = outside;
+        link.outside_request(&mut model, request);
+
+        let reply = mcp.reply();
+        assert_eq!(reply["id"], 3, "the cancelled call must not get a reply");
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], DECLINED);
+        assert!(model.assist.dialog.is_none());
+    }
+
+    #[test]
+    fn a_failed_host_claim_retries_on_schedule() {
+        let profile = Profile::new();
+        let owner = profile.host();
+        let mut model = outside_model(&profile);
+        let mut link = Link::new(|| {});
+        let now = Instant::now();
+        assert!(link.pump_outside_at(&mut model, now));
+        assert!(model.assist.mcp_unavailable);
+        assert_eq!(link.outside_retry_at(), Some(now + HOST_RETRY_INTERVAL));
+
+        drop(owner);
+        assert!(!link.pump_outside_at(&mut model, now + Duration::from_secs(1)));
+        assert!(link.assist.outside.host.is_none());
+        assert!(link.pump_outside_at(&mut model, now + HOST_RETRY_INTERVAL));
+        assert!(!model.assist.mcp_unavailable);
+        assert!(link.assist.outside.host.is_some());
+        assert!(link.outside_retry_at().is_none());
     }
 
     #[test]

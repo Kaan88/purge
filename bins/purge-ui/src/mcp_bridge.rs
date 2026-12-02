@@ -202,9 +202,10 @@ fn listen(
                 connected.store(next, Ordering::Release);
                 wake();
                 serve(&pipe, stop, next, tx, wake, secret);
+                let disconnected = pipe.disconnect();
                 connected.store(0, Ordering::Release);
                 wake();
-                if pipe.disconnect().is_err() {
+                if disconnected.is_err() {
                     break;
                 }
             }
@@ -278,7 +279,7 @@ fn serve(
                     version: env!("CARGO_PKG_VERSION").into(),
                     protocol: BRIDGE_PROTOCOL,
                     ready: !stop.load(Ordering::Acquire),
-                    proof: bridge_hex(&bridge_proof(secret, &params.nonce)),
+                    proof: bridge_hex(&bridge_proof(secret, &params.nonce, pipe.path())),
                 })
                 .map_err(|_| ErrorObject::runtime(BRIDGE_OFF));
                 challenged = body.is_ok();
@@ -369,11 +370,110 @@ pub fn config() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use purge_rpc::assist::bridge_unhex;
     use purge_rpc::frame::{RequestLine, ServerMessage, parse_server_line};
     use std::fs::OpenOptions;
+    use std::io::BufRead;
+
+    pub(crate) const WAIT: Duration = Duration::from_secs(5);
+
+    pub(crate) struct Profile(PathBuf);
+
+    impl Profile {
+        pub(crate) fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "purge-mcp-test-{:016x}",
+                purge_win::os::random_u64().unwrap()
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        pub(crate) fn outbox(&self) -> PathBuf {
+            purge_assist::Outbox::default_path(&self.0)
+        }
+
+        pub(crate) fn host(&self) -> Host {
+            Host::start(self.outbox().parent().unwrap(), Arc::new(|| {})).unwrap()
+        }
+
+        pub(crate) fn replace_secret(&self) {
+            let file = self.outbox().with_file_name(BRIDGE_FILE);
+            let mut value: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            let mut wrong = bridge_unhex(value["secret"].as_str().unwrap()).unwrap();
+            wrong[0] ^= 1;
+            value["secret"] = json!(bridge_hex(&wrong));
+            fs::write(file, value.to_string()).unwrap();
+        }
+    }
+
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let outbox = self.outbox();
+            for file in [&outbox, &outbox.with_file_name("bridge.lock")] {
+                let _ = fs::remove_file(file);
+            }
+            let _ = fs::remove_dir(outbox.parent().unwrap());
+            let _ = fs::remove_dir(self.0.join("Purge"));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    pub(crate) struct McpSession {
+        input: io::PipeWriter,
+        replies: Receiver<Value>,
+    }
+
+    impl McpSession {
+        pub(crate) fn start(profile: &Profile) -> Self {
+            let (requests, input) = io::pipe().unwrap();
+            let (output, replies) = io::pipe().unwrap();
+            let root = profile.0.clone();
+            std::thread::spawn(move || {
+                purge_mcp::serve(BufReader::new(requests), replies, Some(&root)).unwrap();
+            });
+            let (send, replies) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(output).lines() {
+                    let reply = serde_json::from_str(&line.unwrap()).unwrap();
+                    if send.send(reply).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self { input, replies }
+        }
+
+        pub(crate) fn tool(&mut self, id: u32, name: &str, arguments: Value) {
+            self.send(json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    },
+                    "name": name, "arguments": arguments
+                }
+            }));
+        }
+
+        pub(crate) fn cancel(&mut self, id: u32) {
+            self.send(json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": id}
+            }));
+        }
+
+        fn send(&mut self, message: Value) {
+            writeln!(self.input, "{message}").unwrap();
+        }
+
+        pub(crate) fn reply(&self) -> Value {
+            self.replies.recv_timeout(WAIT).unwrap()
+        }
+    }
 
     #[test]
     fn local_pipe_routes_a_view_to_the_window_and_delivers_its_refusal() {
@@ -419,7 +519,10 @@ mod tests {
             panic!("hello response")
         };
         let hello: BridgeHello = serde_json::from_value(hello.body.unwrap()).unwrap();
-        assert_eq!(hello.proof, bridge_hex(&bridge_proof(&secret, &nonce)));
+        assert_eq!(
+            hello.proof,
+            bridge_hex(&bridge_proof(&secret, &nonce, pipe))
+        );
         let id = RequestId(2);
         FrameWriter::new(&file, BRIDGE_REQUEST_BYTES)
             .send(&RequestLine {

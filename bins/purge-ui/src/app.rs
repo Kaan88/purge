@@ -53,6 +53,7 @@ use crate::view::{DD_AFTER, DD_PREF_RESTORE};
 
 mod assist;
 
+const MCP_BRIDGE_RETRY_TIMER: &str = "mcp-bridge-retry";
 const LIST: Id = Id("ProgramList", 0);
 const SEARCH: Id = Id("SearchBox", 0);
 
@@ -2236,6 +2237,11 @@ impl PurgeApp {
             self.view.page_dirty = true;
             cx.request_redraw_all();
         }
+        if let Some(at) = link.outside_retry_at() {
+            cx.timer_at(MCP_BRIDGE_RETRY_TIMER, at);
+        } else {
+            cx.cancel_timer(MCP_BRIDGE_RETRY_TIMER);
+        }
         if had_assist_dialog && self.model.assist.dialog.is_none() {
             self.view.assist.reset_modal();
         }
@@ -2949,6 +2955,9 @@ impl App for PurgeApp {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, ()>, name: &str) {
+        if name == MCP_BRIDGE_RETRY_TIMER {
+            return self.pump(cx);
+        }
         if self.assist_timer(cx, name) {
             return;
         }

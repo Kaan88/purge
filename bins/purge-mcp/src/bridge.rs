@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,12 +26,20 @@ type Pipe = Connection<BufReader<PipeInput>, File>;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(55);
 
-#[derive(Default)]
 pub struct Client {
+    announcement: Option<PathBuf>,
     pipe: Option<Pipe>,
 }
 
 impl Client {
+    pub fn new(local_app_data: Option<&Path>) -> Self {
+        Self {
+            announcement: local_app_data
+                .map(|path| path.join("Purge").join("assistant").join(BRIDGE_FILE)),
+            pipe: None,
+        }
+    }
+
     pub fn call(
         &mut self,
         method: Method,
@@ -42,7 +51,10 @@ impl Client {
             .as_mut()
             .is_some_and(|pipe| windows::bytes_available(pipe.writer.get_mut()).is_ok())
         {
-            self.pipe = connect(cancelled);
+            self.pipe = self
+                .announcement
+                .as_deref()
+                .and_then(|path| connect_at(path, cancelled));
         }
         let pipe = self.pipe.as_mut().ok_or(BRIDGE_OFF)?;
         pipe.reader
@@ -50,25 +62,18 @@ impl Client {
             .get_mut()
             .set_request(cancelled, TOOL_TIMEOUT);
         if cancelled.load(Ordering::Acquire) {
+            self.pipe = None;
             return Err(BRIDGE_OFF.into());
         }
         let result = pipe.call(method, &params);
-        match result {
-            Some(body) => body,
-            None => {
-                self.pipe = None;
-                Err(BRIDGE_OFF.into())
-            }
+        if let Some(body) = result
+            && !cancelled.load(Ordering::Acquire)
+        {
+            return body;
         }
+        self.pipe = None;
+        Err(BRIDGE_OFF.into())
     }
-}
-
-fn connect(cancelled: &Arc<AtomicBool>) -> Option<Pipe> {
-    let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("Purge")
-        .join("assistant")
-        .join(BRIDGE_FILE);
-    connect_at(&path, cancelled)
 }
 
 fn read_announcement(input: impl Read) -> Option<(String, [u8; 32])> {
@@ -90,14 +95,14 @@ fn read_announcement(input: impl Read) -> Option<(String, [u8; 32])> {
     Some((name.into(), secret))
 }
 
-fn connect_at(path: &std::path::Path, cancelled: &Arc<AtomicBool>) -> Option<Pipe> {
+fn connect_at(path: &Path, cancelled: &Arc<AtomicBool>) -> Option<Pipe> {
     let (name, secret) = read_announcement(File::open(path).ok()?)?;
     let file = OpenOptions::new()
         // Request specific duplex rights and clear FILE_CREATE_PIPE_INSTANCE (0x4).
         .access_mode(0x0012_019b)
         // The server does not impersonate this client.
         .security_qos_flags(0x0010_0000)
-        .open(name)
+        .open(&name)
         .ok()?;
     windows::same_user(&file)?;
     let reader = BufReader::new(PipeInput {
@@ -106,7 +111,7 @@ fn connect_at(path: &std::path::Path, cancelled: &Arc<AtomicBool>) -> Option<Pip
         deadline: Instant::now() + HELLO_TIMEOUT,
     });
     let mut pipe = Connection::new(reader, file);
-    pipe.authenticate(&secret, &windows::nonce()?)
+    pipe.authenticate(&secret, &windows::nonce()?, &name)
         .then_some(pipe)
 }
 
@@ -155,13 +160,13 @@ impl<R: std::io::BufRead, W: Write> Connection<R, W> {
         }
     }
 
-    fn authenticate(&mut self, secret: &[u8; 32], nonce: &[u8; 32]) -> bool {
+    fn authenticate(&mut self, secret: &[u8; 32], nonce: &[u8; 32], name: &str) -> bool {
         self.call(Method::BridgeHello, &serde_json::json!({"nonce": nonce}))
             .and_then(Result::ok)
             .and_then(|result| serde_json::from_value::<BridgeHello>(result).ok())
             .filter(|hello| hello.protocol == BRIDGE_PROTOCOL && hello.ready)
             .and_then(|hello| bridge_unhex(&hello.proof))
-            .is_some_and(|proof| proof == bridge_proof(secret, nonce))
+            .is_some_and(|proof| proofs_match(&proof, &bridge_proof(secret, nonce, name)))
     }
 
     fn call(&mut self, method: Method, params: &Value) -> Option<Result<Value, String>> {
@@ -187,6 +192,15 @@ impl<R: std::io::BufRead, W: Write> Connection<R, W> {
     }
 }
 
+fn proofs_match(received: &[u8; 32], expected: &[u8; 32]) -> bool {
+    let mut difference = 0;
+    for (&a, &b) in received.iter().zip(expected) {
+        // Keep each byte comparison on the same path, even if an earlier byte differed.
+        difference = std::hint::black_box(difference | (a ^ b));
+    }
+    difference == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,11 +220,11 @@ mod tests {
         let nonce = [6; 32];
         let input = format!(
             "{}\n{}\n",
-            hello(bridge_proof(&secret, &nonce)),
+            hello(bridge_proof(&secret, &nonce, "test-pipe")),
             r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Scan sharing was declined"}}"#
         );
         let mut pipe = Connection::new(input.as_bytes(), Vec::new());
-        assert!(pipe.authenticate(&secret, &nonce));
+        assert!(pipe.authenticate(&secret, &nonce, "test-pipe"));
         let args = serde_json::json!({"scan_id":"s-0123456789abcdef"});
         assert_eq!(
             pipe.call(Method::BridgeView, &args),
@@ -231,10 +245,14 @@ mod tests {
 
     #[test]
     fn an_incorrect_or_replayed_proof_fails_authentication() {
-        for proof in [[0; 32], bridge_proof(&[5; 32], &[7; 32])] {
+        for proof in [
+            [0; 32],
+            bridge_proof(&[5; 32], &[7; 32], "test-pipe"),
+            bridge_proof(&[5; 32], &[6; 32], "another-pipe"),
+        ] {
             let input = format!("{}\n", hello(proof));
             let mut pipe = Connection::new(input.as_bytes(), Vec::new());
-            assert!(!pipe.authenticate(&[5; 32], &[6; 32]));
+            assert!(!pipe.authenticate(&[5; 32], &[6; 32], "test-pipe"));
         }
     }
 

@@ -53,7 +53,7 @@ pub fn probe_answer_delay(elapsed: Duration) -> Duration {
 /// Most opinions in one `annotate` call: one per item of a full view.
 pub const MAX_ADVICE: usize = MAX_VIEW_ITEMS + MAX_VIEW_KEPT;
 /// The bridge protocol's version, in `bridge.hello`.
-pub const BRIDGE_PROTOCOL: u32 = 2;
+pub const BRIDGE_PROTOCOL: u32 = 3;
 /// Only this namespace may be opened from the per-user bridge announcement.
 pub const BRIDGE_PIPE_PREFIX: &str = r"\\.\pipe\purge-assist-";
 /// Maximum proposal request size, including JSON escaping.
@@ -363,8 +363,8 @@ pub fn bridge_unhex(text: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-/// HMAC-SHA256 over the challenge, using the fixed 32-byte key and SHA-256 already in the tree.
-pub fn bridge_proof(secret: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
+/// HMAC-SHA256 over the 32-byte challenge followed by the announced pipe name's UTF-8 bytes.
+pub fn bridge_proof(secret: &[u8; 32], nonce: &[u8; 32], pipe_name: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut inner = [0x36; 64];
     let mut outer = [0x5c; 64];
@@ -375,6 +375,7 @@ pub fn bridge_proof(secret: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(inner);
     hash.update(nonce);
+    hash.update(pipe_name.as_bytes());
     let digest = hash.finalize_reset();
     hash.update(outer);
     hash.update(digest);
@@ -547,8 +548,8 @@ mod tests {
     #[test]
     fn bridge_proof_matches_hmac_sha256() {
         assert_eq!(
-            bridge_hex(&bridge_proof(&[5; 32], &[6; 32])),
-            "243afb87a7386e6faec6b8970db0ad5856f58b4440eedc0739db624dc879a156"
+            bridge_hex(&bridge_proof(&[5; 32], &[6; 32], "test-pipe")),
+            "8247d861ecdad2621109f5d40e6bc2bbd8912733fcd0c5268e956f6d1dc3770d"
         );
     }
 

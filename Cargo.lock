@@ -2390,6 +2390,7 @@ dependencies = [
  "mdshared-ui",
  "purge-assist",
  "purge-client",
+ "purge-mcp",
  "purge-model",
  "purge-rpc",
  "purge-ui-model",

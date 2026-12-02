@@ -2,14 +2,12 @@
 //!
 //! Five tools over stdio, backed exclusively by the medium window's assistant pipe.
 
-mod bridge;
-mod mcp;
-
 fn main() -> std::process::ExitCode {
-    match mcp::serve(
+    let local_app_data = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty());
+    match purge_mcp::serve(
         std::io::BufReader::new(std::io::stdin()),
         std::io::stdout().lock(),
-        bridge::Client::default(),
+        local_app_data.as_deref().map(std::path::Path::new),
     ) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

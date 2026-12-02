@@ -253,12 +253,12 @@ impl Drop for LocalMem {
     }
 }
 
-/// Creates a new private file with a protected, current-user-only DACL from its first byte.
+/// Creates a new file with a protected user-only DACL and a medium no-read-up/no-write-up label.
 pub fn create_private_file(path: &Path) -> Result<std::fs::File, Win32Error> {
     let mut path = extended_units(path)?;
     path.push(0);
     let sid = crate::sid::current_user_sid()?;
-    let sddl = crate::os::wide(format!("O:{sid}D:P(A;;FA;;;{sid})"));
+    let sddl = crate::os::wide(format!("O:{sid}D:P(A;;FA;;;{sid})S:(ML;;NRNW;;;ME)"));
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: NUL-terminated SDDL built from the current token SID and a writable output pointer.
     if unsafe {
@@ -320,7 +320,13 @@ unsafe fn sid_string(psid: PSID) -> Option<String> {
 ///
 /// For a handle on a reparse point this is the descriptor of the reparse point itself.
 pub fn handle_security(handle: &impl AsHandle) -> Result<Security, Win32Error> {
-    let info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    file_security(
+        handle,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    )
+}
+
+fn file_security(handle: &impl AsHandle, info: u32) -> Result<Security, Win32Error> {
     let mut psd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: the borrowed handle is live for the call; only the descriptor out-pointer is
     // requested.
@@ -706,6 +712,30 @@ mod tests {
         for r in results {
             assert_eq!(r, Err(Win32Error::INVALID_PARAMETER));
         }
+    }
+
+    #[test]
+    fn private_file_has_a_medium_no_read_up_and_no_write_up_label() {
+        use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
+
+        let path = std::env::temp_dir().join(format!(
+            "purge-private-{:016x}",
+            crate::os::random_u64().unwrap()
+        ));
+        let file = create_private_file(&path).unwrap();
+        drop(file);
+        let handle = open_for_security(&path).unwrap();
+        let result = file_security(
+            &handle,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+        );
+        drop(handle);
+        std::fs::remove_file(path).unwrap();
+        let sddl = result.unwrap().sddl;
+        assert!(
+            sddl.contains("(ML;;NRNW;;;ME)") || sddl.contains("(ML;;NWNR;;;ME)"),
+            "{sddl}"
+        );
     }
 
     #[test]
