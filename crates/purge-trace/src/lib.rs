@@ -22,8 +22,13 @@
 pub mod decode;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
+pub mod helpers;
+pub mod keys;
 pub mod layouts;
+pub mod paths;
 pub mod raw;
+pub mod tree;
 
 pub use decode::{Event, decode};
 pub use raw::{Guid, RawEvent};
+pub use tree::{Root, Rules};
