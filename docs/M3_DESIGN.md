@@ -194,7 +194,7 @@ against automation and against a standard user. It is not a sandbox for the admi
 
 | # | Threat | Answer | Test |
 |---|---|---|---|
-| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI guards it against input and messages from below. Both renderers also filter queued close commands (8.3). Cancel is the default button. No owner window from another process. **With the toolkit dialog (8.3; a build with `toolkit-consent` only) what UIPI guards is more than a button**: winit calls the closure whose address is the WPARAM of its registered message `Winit::ExecMsg`, and AccessKit takes the address of its adapter from the window property `AccessKitAdapter`. Whatever gets one of those messages or that property past UIPI (a UIAccess process, a UIPI bypass) gets code run as the administrator there; on the TaskDialog it gets a click on a dialog whose words the user can still read. Purge adds no mitigation for those paths; this is one more reason the toolkit dialog is not in a release | VM `m3-consent`: `SendInput`, `PostMessage`, UI Automation Invoke from medium must have no effect; high controls reach Cancel (8.3). `-ConsentUi toolkit` also (review S1): from medium, winit's registered messages and a direct `WM_GETOBJECT` must fail with error 5; `SetProp`/`RemoveProp` must fail, and the high control afterwards must still find AccessKit's property on the same live dialog |
+| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI guards it against input and messages from below. Both renderers also filter queued and cross-thread sent close commands (8.3). Cancel is the default button. No owner window from another process. **With the toolkit dialog (8.3; a build with `toolkit-consent` only) what UIPI guards is more than a button**: winit calls the closure whose address is the WPARAM of its registered message `Winit::ExecMsg`, and AccessKit takes the address of its adapter from the window property `AccessKitAdapter`. Whatever gets one of those messages or that property past UIPI (a UIAccess process, a UIPI bypass) gets code run as the administrator there; on the TaskDialog it gets a click on a dialog whose words the user can still read. Purge adds no mitigation for those paths; this is one more reason the toolkit dialog is not in a release | VM `m3-consent`: input, window messages and UI Automation Invoke from medium must have no effect; high controls reach Cancel (8.3). `-ConsentUi toolkit` also (review S1): from medium, winit's registered messages and a direct `WM_GETOBJECT` must fail with error 5; `SetProp`/`RemoveProp` must fail, and the high control afterwards must still find AccessKit's property on the same live dialog |
 | T2 | A medium process starts its own broker and talks to it | Client check of 3.3 step 4: pid, creation time, image `<own dir>\Purge.exe`, same account. An accepted client still sends ids only, and every change outside Purge's store still ends in the dialog (B4; a recovery that only writes Purge's own records runs without one, review M3-R2 point 2). | VM `m3-broker`: wrong pid, wrong creation time, a copy of `Purge.exe` elsewhere, a second client |
 | T3 | The client supplies evidence (BL-R1 N5) | No request type has a field for a path, target, fingerprint, scan or plan. Requests hold ids, enums, booleans and integers. Unknown fields are refused. | ci: a schema walk over every broker request type; a fuzz of extra fields |
 | T4 | Plan tampering between consent and execution | The plan lives only in broker memory. The dialog and the executor use one frozen `BoundPlan`. The act-time gates re-check every item. | ci: `plan.execute` on a plan id of another scan, a reused plan id, a changed selection |
@@ -529,7 +529,7 @@ the end of the list to continue.", "Scroll through every marked item to continue
 
 | 8.1 (TaskDialog) | Toolkit dialog |
 |---|---|
-| Cancel is the default; Esc, Alt+F4 and the close box mean Cancel | Cancel has the keyboard when it opens, and shows it; Enter and Space press what has the keyboard, so on open they cancel; Esc, Alt+F4 and the title row's close box cancel. The taskbar's "Close window" does not cancel |
+| Cancel is the default; Esc, Alt+F4 and the close box mean Cancel. Taskbar "Close window" and system-menu "Close" do not cancel | The same. Cancel has the keyboard when it opens, and shows it; Enter and Space press what has the keyboard, so on open they cancel |
 | The primary button is armed a second after its page shows | Enabled only 1 s (`state::ARM_DELAY`) after the dialog is first on screen, by the clock at the moment of the press, not by what was drawn. On screen means: a frame of this dialog was drawn for the visible window and presented, and the clock was read after that (review S5), not when a frame was still to be drawn |
 | The primary button exists only on the last page, and the delay starts again when that page shows | Enabled only once the end of the list has been on screen, and 1 s after it first was (a list that fits: with the dialog). So End and a click at once press nothing, however long the dialog has been up (review S6) |
 | Every attention entry is on a page that must be shown before the last one (Next, never a jump) | Enabled only once **every attention row** has been on screen, and 1 s after the last of them first was (review S-E). A row has been on screen when every part of it has been inside the list's viewport, in one frame or over several (`state::Prompt::saw_rows`, told by the window after each frame it lays out: `draw::saw`, `Layout::parts_in_view`); a part that touches the edge by up to 1 px counts (`SEEN_SLACK`). A row that fits must be wholly in view once; a row taller than the list is read part by part, with no part skipped. End, a drag of the thumb or a flung wheel reads none of the rows it passed over: the end is seen, the hint says "Scroll through every marked item to continue.", and the skipped rows must be scrolled back to (Page Up from the end reads them as well as Page Down from the top). A key moves the list by a line (40 px) or a page (the list less a line), but never by more than the list is tall (`Layout::scrolled`), so the keyboard alone reads every row in any window size. Measured again (another scale or size: the window's `Scale` and `Resize` events, `app::Open::remeasure`, review S7 of the Fable review of the rules), what was seen of a row not yet wholly seen is forgotten; rows already read stay read. Once the end was seen with rows unread, the scroll bar's track has a tick in the warning colour where each unread row is (review N8), so they are found again. Only attention rows are tracked: the summary and the other items are what the TaskDialog folds behind "Show details" |
@@ -550,17 +550,22 @@ release broker's line is what it always was. The window that drew the dialog say
 that fell back to the TaskDialog is not reported as the toolkit's (review S10). A client shows the same state for
 both; the member is for the rig.
 
-**Posted closes (coordinator, 2026-12-02).** In `consent-tk1` and `consent-td4`, a medium process posted `SC_CLOSE`
+**Remote closes (coordinator, 2026-12-02).** In `consent-tk1` and `consent-td4`, a medium process posted `SC_CLOSE`
 to each elevated prompt and the prompts declined. Killing the client can still cancel its request (3.6);
 the dialog itself must resist cancellation from medium. Both renderers share the thread-local
-[`WH_GETMESSAGE`](https://learn.microsoft.com/en-us/windows/win32/winmsg/getmsgproc) guard for their consent HWND.
-It replaces queued `WM_CLOSE` and `WM_SYSCOMMAND` where `(wParam & 0xfff0) == SC_CLOSE` with `WM_NULL`.
+[`WH_GETMESSAGE`](https://learn.microsoft.com/en-us/windows/win32/winmsg/getmsgproc) guard. It replaces queued
+`WM_CLOSE` and `WM_SYSCOMMAND` where `(wParam & 0xfff0) == SC_CLOSE` with `WM_NULL`. A window subclass also drops
+these messages when [`InSendMessageEx`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-insendmessageex)
+reports a cross-thread send. Both checks cover the consent thread's top-level, child, and message-only windows,
+including winit's event-target window. `WH_CBT` installs the subclass on new windows before `WM_NCCREATE`.
+The toolkit's contrast watcher runs on a separate thread; the broker also installs the guard there before showing consent.
 The toolkit installs it before showing a prompt because the pinned `mdshared_ui::host::run` owns the winit builder
 and does not expose `with_msg_hook`. TaskDialog installs it in `TDN_CREATED`, before publishing the HWND or reporting
-the dialog shown, and holds it until `TaskDialogIndirect` returns. If installation fails, the TaskDialog cancels
-without reporting a dialog shown. Direct dispatch still reaches toolkit `CloseRequested` or TaskDialog Cancel.
-The close box, Cancel and Esc still work. The taskbar's **Close window** posts a close and no longer cancels either
-renderer. Purge's main window is unaffected.
+the dialog shown, and holds it until `TaskDialogIndirect` returns. If installation fails, the TaskDialog requests
+Cancel and retries on `TDN_TIMER` without publishing that HWND or reporting consent shown. Same-thread close
+dispatch still reaches toolkit `CloseRequested` or TaskDialog Cancel. The title-bar close box, Cancel and Esc
+remain available. The taskbar's **Close window** and the system menu's **Close** (Alt+Space or right-click on the
+title bar) post close commands and no longer cancel either renderer. Purge's main window is unaffected.
 
 Unelevated Win32 probes (Windows build 26300) confirmed that dispatching Alt+F4 to the top-level window can
 **queue** `WM_SYSCOMMAND/SC_CLOSE`, including in comctl32's TaskDialog modal loop. Handling that system command
@@ -570,9 +575,11 @@ keyboard-input stage while the consent window or one of its child controls has f
 on that thread. The TaskDialog's Cancel button is such a child and its direct close is handled by comctl32.
 [Posted keyboard messages do not go through that hook](https://devblogs.microsoft.com/oldnewthing/20250319-00/?p=110979).
 
-The rig tries posted `WM_CLOSE`, then posted `WM_SYSCOMMAND/SC_CLOSE` while the request is live, on both renderers.
-Any reach remains a **FAIL**. The high PostMessage controls cancel through the supported input paths:
-toolkit `WM_KEYDOWN`/`WM_KEYUP` for Esc and TaskDialog `TDM_CLICK_BUTTON(IDCANCEL)`.
+The rig measures both close messages through `PostMessage`, `SendMessageTimeout`, `SendNotifyMessage`, and
+`SendMessageCallback` against the dialog, toolkit helper windows and TaskDialog child HWNDs, with an alive-after
+check. Any reach remains a **FAIL**. The high PostMessage controls use toolkit Esc and TaskDialog
+`TDM_CLICK_BUTTON(IDCANCEL)`. A separate high control clicks TaskDialog's real title-bar close box using
+`SendInput`, after confirming the point hits `HTCLOSE`.
 
 **What it cannot draw.** The window draws with three font files and nothing else (review B1, TK-1;
 `toolkit::fonts`): `segoeui.ttf`, `seguisb.ttf` and `seguisym.ttf` from the `Fonts` folder of the Windows directory

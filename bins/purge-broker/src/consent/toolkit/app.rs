@@ -116,7 +116,7 @@ pub struct ConsentApp<D: Desk> {
     /// The blank frame is drawn; the window is hidden at the next wake.
     hide: bool,
     /// Held for this window's lifetime, on its owning thread.
-    queued_close_filter: Option<topwindow::QueuedCloseFilter>,
+    close_guard: Option<topwindow::ConsentCloseGuard>,
     /// Dialogs the desk was told are up.
     #[cfg(feature = "rig-panic")]
     shown: u32,
@@ -178,7 +178,7 @@ impl<D: Desk> ConsentApp<D> {
             pressed: None,
             grip: None,
             hide: false,
-            queued_close_filter: None,
+            close_guard: None,
             #[cfg(feature = "rig-panic")]
             shown: 0,
             #[cfg(feature = "rig-panic")]
@@ -436,17 +436,19 @@ impl<D: Desk> App for ConsentApp<D> {
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         // The pinned toolkit's host owns the EventLoopBuilder and does not expose with_msg_hook.
-        // Filter this HWND at queue retrieval instead, before the window can show a prompt.
+        // Guard the consent thread before showing a prompt. Start the contrast watcher here
+        // so its separate thread is guarded too; the host supplies its actual wake after start.
         let Some((hwnd, filter)) = Self::hwnd(cx).and_then(|hwnd| {
-            topwindow::QueuedCloseFilter::install(hwnd)
-                .ok()
-                .map(|filter| (hwnd, filter))
+            let mut guard = topwindow::ConsentCloseGuard::install(hwnd).ok()?;
+            mdshared_ui::platform::watch_contrast(|| {});
+            guard.protect_companion("mdshared-contrast").ok()?;
+            Some((hwnd, guard))
         }) else {
             // Treat a missing filter like any other failure to create the toolkit window.
             cx.exit();
             return;
         };
-        self.queued_close_filter = Some(filter);
+        self.close_guard = Some(filter);
         self.desk.started(cx.proxy());
         self.desk.window(hwnd);
         cx.window().set_resizable(false);
