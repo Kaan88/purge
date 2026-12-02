@@ -125,9 +125,110 @@ pub fn expand(s: &str) -> Result<String, crate::os::Win32Error> {
     }
 }
 
+/// Sets (`Some`) or removes (`None`) `name` in this process's environment with
+/// `SetEnvironmentVariableW`. Child processes created afterwards inherit the change. Used by the
+/// broker at start to replace machine-wide variables a caller could have planted (M3_DESIGN 3.4, T7).
+#[cfg(feature = "read")]
+pub fn set_process_var(name: &str, value: Option<&str>) -> Result<(), crate::os::Win32Error> {
+    use windows_sys::Win32::System::Environment::SetEnvironmentVariableW;
+
+    // An interior NUL would silently truncate the name or value, and `=` cannot be part of a name.
+    if name.is_empty() || name.contains(['\0', '=']) || value.is_some_and(|v| v.contains('\0')) {
+        return Err(crate::os::Win32Error::INVALID_PARAMETER);
+    }
+    let name_w = crate::os::wide(name);
+    let value_w = value.map(crate::os::wide);
+    let value_ptr = value_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    // SAFETY: `name_w` is NUL-terminated; `value_ptr` is null or points to the NUL-terminated `value_w`,
+    // which lives until the call returns. The Win32 environment block is guarded by the system.
+    let ok = unsafe { SetEnvironmentVariableW(name_w.as_ptr(), value_ptr) };
+    if ok == 0 {
+        // Removing a variable that is not set is not an error.
+        let err = crate::os::Win32Error::last();
+        if value.is_none() && err == crate::os::Win32Error::ENVVAR_NOT_FOUND {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Replaces this process's whole environment block with `vars` in one call
+/// (`SetEnvironmentStringsW`): every earlier variable goes, a repeated or non-Unicode name included,
+/// and so do the hidden per-drive entries (`=C:`). Child processes created afterwards inherit the new
+/// block. A name that is empty or holds `=` or NUL, or a value that holds NUL, is refused before
+/// anything changes. Used by the broker at start (M3_DESIGN 3.4, T7).
+#[cfg(feature = "read")]
+pub fn replace_process_environment(
+    vars: &BTreeMap<String, String>,
+) -> Result<(), crate::os::Win32Error> {
+    use windows_sys::Win32::System::Environment::SetEnvironmentStringsW;
+
+    let mut block: Vec<u16> = Vec::new();
+    for (name, value) in vars {
+        if name.is_empty() || name.contains(['\0', '=']) || value.contains('\0') {
+            return Err(crate::os::Win32Error::INVALID_PARAMETER);
+        }
+        block.extend(name.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    // `SetEnvironmentStringsW` refuses an empty block (error 87).
+    if vars.is_empty() {
+        return Err(crate::os::Win32Error::INVALID_PARAMETER);
+    }
+    block.push(0);
+    // SAFETY: `block` is a sequence of NUL-terminated `name=value` strings ended by an extra NUL,
+    // and lives until the call returns; the system copies it.
+    let ok = unsafe { SetEnvironmentStringsW(block.as_ptr()) };
+    if ok == 0 {
+        return Err(crate::os::Win32Error::last());
+    }
+    Ok(())
+}
+
+/// The user name of this process's token (`GetUserNameW`).
+#[cfg(feature = "read")]
+pub fn current_user_name() -> Result<String, crate::os::Win32Error> {
+    use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
+
+    let mut buf = vec![0u16; 257];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` has `len` writable units; on success `len` counts the terminating NUL.
+    let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut len) };
+    if ok == 0 {
+        return Err(crate::os::Win32Error::last());
+    }
+    Ok(String::from_utf16_lossy(
+        &buf[..(len as usize).saturating_sub(1)],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_process_var_sets_and_removes() {
+        let name = "PURGE_WIN_ENV_TEST_7F3A";
+        set_process_var(name, Some(r"C:\x")).unwrap();
+        assert_eq!(std::env::var(name).unwrap(), r"C:\x");
+        set_process_var(name, None).unwrap();
+        assert!(std::env::var(name).is_err());
+        // Removing it again is fine.
+        set_process_var(name, None).unwrap();
+        // A NUL or `=` in a name, or a NUL in a value, is refused, not truncated.
+        for bad in ["", "A=B", "A\0B"] {
+            assert!(set_process_var(bad, Some("x")).is_err(), "{bad:?}");
+        }
+        assert!(set_process_var(name, Some("x\0y")).is_err());
+    }
+
+    #[test]
+    fn current_user_name_is_not_empty() {
+        assert!(!current_user_name().unwrap().is_empty());
+    }
 
     fn map() -> EnvMap {
         [

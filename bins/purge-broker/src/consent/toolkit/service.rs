@@ -50,6 +50,8 @@ use super::app::{ConsentApp, Desk, Msg, opening_size, window_config, work_height
 use super::draw::{MIN_HEIGHT, WIDTH};
 use super::fonts;
 use super::look::Look;
+#[cfg(feature = "rig-panic")]
+use super::rig::RigPanic;
 use crate::lifetime::Closer;
 use crate::serve::Consent;
 use crate::wire::TaskDialogConsent;
@@ -428,6 +430,9 @@ pub struct ToolkitConsent {
 /// The window's side of a [`ToolkitConsent`]: run it on the thread the process started on.
 pub struct UiThread {
     core: Arc<Core>,
+    /// The rig's panic (S-F, `super::rig`, feature `rig-panic`); `None` but in a rig run.
+    #[cfg(feature = "rig-panic")]
+    rig: Option<RigPanic>,
 }
 
 thread_local! {
@@ -444,7 +449,11 @@ impl ToolkitConsent {
                 core: core.clone(),
                 fallback: TaskDialogConsent,
             },
-            UiThread { core },
+            UiThread {
+                core,
+                #[cfg(feature = "rig-panic")]
+                rig: None,
+            },
         )
     }
 }
@@ -504,13 +513,24 @@ fn checked(check: impl FnOnce() -> Option<Sheet>) -> Option<Sheet> {
 }
 
 impl UiThread {
+    /// The rig's panic (S-F): the window's thread panics as [`RigPanic`] says. `None` changes
+    /// nothing. The broker passes what [`RigPanic::read`] found beside it.
+    #[cfg(feature = "rig-panic")]
+    pub fn with_rig_panic(mut self, rig: Option<RigPanic>) -> UiThread {
+        self.rig = rig;
+        self
+    }
+
     /// Sleeps until the first dialog is asked for, then makes the window and runs its loop for as
     /// long as the process lives. Returns only when the loop could not be made or ended: the
     /// broker then asks with the TaskDialog, and this thread has nothing left to do.
     ///
     /// Call it on the thread the process started on.
     pub fn run(self) {
-        let core = self.core;
+        #[cfg(feature = "rig-panic")]
+        let UiThread { core, rig } = self;
+        #[cfg(not(feature = "rig-panic"))]
+        let UiThread { core } = self;
         let first = core.wait(None, |state| match state.ui {
             Ui::Idle if !core.is_dead() => None,
             _ => Some(state.job.as_ref().map(|j| j.sheet.clone())),
@@ -525,30 +545,7 @@ impl UiThread {
             }
         };
         IS_UI.with(|f| f.set(true));
-        // A panic on this thread, wherever it is in its work (measuring the first dialog, making
-        // the loop, or inside it), ends the toolkit dialog at once: the request waiting on it is
-        // answered Cancel (or asks with the TaskDialog when nothing was on screen yet), and no
-        // later request waits on a window that is gone. Then the window is hidden, so that the
-        // words of a dialog that is over do not stay on screen beside the TaskDialog that asks
-        // next (review S4), and the thread stops for good where it is: it does not go back into
-        // a loop that would spin on a window nobody answers for, and it does not unwind out of
-        // `main`, which would end the broker in the middle of a request (review S3).
-        let hooked = core.clone();
-        let before = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if !IS_UI.with(Cell::get) {
-                return before(info);
-            }
-            hooked.died();
-            before(info);
-            let hwnd = hooked.hwnd.swap(0, Ordering::SeqCst);
-            if hwnd != 0 {
-                topwindow::hide(hwnd);
-            }
-            loop {
-                std::thread::park();
-            }
-        }));
+        stop_on_panic(core.clone());
         // Everything from here on is inside the catch (review S3): text is shaped with the fonts
         // (read by the serving thread, `Core::fonts`) before the loop is made, and a panic there
         // is this window's failure like any other. The hook above stops the thread before the
@@ -565,6 +562,8 @@ impl UiThread {
             let look = Look::system(platform::system_high_contrast());
             let config = window_config(size, look.pal.dark, &fonts);
             let app = ConsentApp::new(core.clone(), None, &fonts);
+            #[cfg(feature = "rig-panic")]
+            let app = app.with_rig_panic(rig);
             let _ = host::run(config, app);
         });
         let _ = std::panic::catch_unwind(run);
@@ -573,6 +572,38 @@ impl UiThread {
         core.hwnd.store(0, Ordering::SeqCst);
         core.died();
     }
+}
+
+/// Installs the panic hook of the window's thread (the threads that set [`IS_UI`]; every other
+/// thread's panic goes to the hook that was there before). A panic on that thread, wherever it is
+/// in its work (measuring the first dialog, making the loop, or inside it), ends the toolkit dialog
+/// at once: the request waiting on it is answered Cancel (or asks with the TaskDialog when nothing
+/// was on screen yet), and no later request waits on a window that is gone. Then the window is
+/// hidden, so that the words of a dialog that is over do not stay on screen beside the TaskDialog
+/// that asks next (review S4), and the thread stops for good where it is: it does not go back into
+/// a loop that would spin on a window nobody answers for, and it does not unwind out of `main`,
+/// which would end the broker in the middle of a request (review S3). Nor out of a window
+/// procedure, which Rust cannot unwind through.
+///
+/// The hook never returns on that thread, so the read lock the standard library holds on the hook
+/// while it runs is held for good: nothing in the process may call `set_hook` or `take_hook` after
+/// a panic of the window's thread (the broker does not; it installs this once, before the loop).
+fn stop_on_panic(core: Arc<Core>) {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !IS_UI.with(Cell::get) {
+            return before(info);
+        }
+        core.died();
+        before(info);
+        let hwnd = core.hwnd.swap(0, Ordering::SeqCst);
+        if hwnd != 0 {
+            topwindow::hide(hwnd);
+        }
+        loop {
+            std::thread::park();
+        }
+    }));
 }
 
 /// One dialog of a [`rehearse`].
@@ -863,6 +894,101 @@ mod tests {
         core.window(0x51);
         assert_eq!(core.hwnd.swap(0, Ordering::SeqCst), 0x51);
         assert_eq!(core.hwnd.load(Ordering::SeqCst), 0, "hidden once");
+    }
+
+    /// S-F without a window: the panic hook of the window's thread, on a thread of the test's
+    /// that plays it with a dialog up. The request is declined (never asked again, never
+    /// approved), the toolkit is dead for every later request, the window's handle is taken to
+    /// be hidden, and the thread stops where it panicked: nothing after the panic runs, and it
+    /// does not end. The VM run (`m3-consent -ConsentUi toolkit`, phases `sf-*`) shows the same
+    /// with the toolkit's loop and a real window.
+    ///
+    /// It runs in a process of its own (this test binary again, this test alone): the hook stays
+    /// installed and the stopped thread holds the standard library's hook lock for good, and a
+    /// test process that returns from `main` so does not end. That process ends the way the
+    /// broker does under `--consent toolkit` (the serving thread's `std::process::exit`), and must
+    /// end so with the window's thread stopped in the hook.
+    #[test]
+    fn a_panic_on_the_window_thread_declines_hides_and_stops_that_thread() {
+        const CHILD: &str = "PURGE_BROKER_TEST_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let ok = catch_unwind(a_panic_on_the_window_thread).is_ok();
+            // 42, not 0: a filter that matched no test would end with 0.
+            std::process::exit(if ok { 42 } else { 3 });
+        }
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::a_panic_on_the_window_thread_declines_hides_and_stops_that_thread"
+                ),
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let status = status.expect("the process with the stopped window thread did not end");
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "the test in its own process failed"
+        );
+    }
+
+    fn a_panic_on_the_window_thread() {
+        let core = Arc::new(Core::new());
+        let closer = Arc::new(Closer::new());
+        let (request, shown) = ask(&core, &closer);
+        let id = take(&core);
+        core.shown(id);
+        until(|| shown.load(Ordering::SeqCst) == 1);
+        // A handle that is no window of this process: hiding it fails, as a stale one would.
+        core.window(0x51);
+        stop_on_panic(core.clone());
+        let after = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let window = {
+            let (core, after) = (core.clone(), after.clone());
+            thread::spawn(move || {
+                IS_UI.with(|f| f.set(true));
+                // The catch is never reached: the hook stops the thread before it unwinds.
+                let _ = catch_unwind(|| -> () { panic!("the window's thread panics") });
+                after.store(true, Ordering::SeqCst);
+                core.answered(id, Outcome::Approved);
+            })
+        };
+        assert_eq!(request.join().unwrap(), Ok(Outcome::Declined));
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
+        assert!(core.is_dead());
+        until(|| core.hwnd.load(Ordering::SeqCst) == 0);
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !window.is_finished(),
+            "the window's thread stopped where it was"
+        );
+        assert!(!after.load(Ordering::SeqCst), "nothing after the panic ran");
+        // Every later request asks with the TaskDialog.
+        let (later, later_shown) = ask(&core, &closer);
+        assert_eq!(later.join().unwrap(), Err(()));
+        assert_eq!(later_shown.load(Ordering::SeqCst), 0);
+        // A panic on any other thread is the hook's before it: it unwinds as always.
+        assert!(thread::spawn(|| panic!("another thread")).join().is_err());
     }
 
     #[test]

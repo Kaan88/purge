@@ -4,6 +4,7 @@
 //! `TDM_NAVIGATE_PAGE` and the wrapper adds "Back" and "Next" buttons. The caller's own buttons are custom
 //! buttons with ids at or above [`MIN_BUTTON_ID`]; Cancel is always present, is the default unless the page
 //! says otherwise, and is what Esc, Alt+F4 and the close box return.
+//! Posted close commands are discarded for this window; the taskbar's Close window does not cancel it.
 //!
 //! Rules kept here: no hyperlinks, no command links, no radio buttons, no owner window, no timeout
 //! answer. The primary button is armed about a second after its page shows, so a click aimed at another
@@ -44,6 +45,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos,
 };
 use windows_sys::core::{BOOL, HRESULT, PCWSTR};
+
+use crate::topwindow::ConsentCloseGuard;
 
 /// Lowest id a caller's custom button may use. Ids 1 to 8 are the common buttons.
 pub const MIN_BUTTON_ID: i32 = 100;
@@ -290,14 +293,24 @@ fn build_all(pages: &[Page], primary: i32) -> io::Result<Vec<Built>> {
 }
 
 /// State shared between the dialog thread and other threads.
+#[derive(Default)]
 struct Shared {
     hwnd: AtomicIsize,
     close_requested: AtomicBool,
-    created: Mutex<bool>,
+    created: Mutex<Option<bool>>,
     created_cv: Condvar,
 }
 
 impl Shared {
+    fn record_creation(&self, created: bool) {
+        if let Ok(mut result) = self.created.lock()
+            && result.is_none()
+        {
+            *result = Some(created);
+            self.created_cv.notify_all();
+        }
+    }
+
     fn click_cancel(&self) {
         let h = self.hwnd.load(Ordering::SeqCst);
         if h != 0 {
@@ -319,7 +332,28 @@ struct State {
     /// Work area `(left, top, right, bottom)` of the monitor the cursor was on when the window was
     /// created; every page is centred on it.
     work_area: Option<(i32, i32, i32, i32)>,
+    close_filter: Option<ConsentCloseGuard>,
+    close_filter_error: Option<io::Error>,
+    unprotected_hwnd: HWND,
     shared: Arc<Shared>,
+}
+
+impl State {
+    fn new(pages: Vec<Built>, primary: i32, shared: Arc<Shared>) -> Self {
+        Self {
+            pages,
+            current: 0,
+            primary,
+            verified: false,
+            clicked: 0,
+            arm_at: None,
+            work_area: None,
+            close_filter: None,
+            close_filter_error: None,
+            unprotected_hwnd: std::ptr::null_mut(),
+            shared,
+        }
+    }
 }
 
 /// Top-left corner that centres a `w` x `h` window on `work` and, when it is larger than the work area,
@@ -386,6 +420,48 @@ fn place(st: &State, hwnd: HWND) {
     };
 }
 
+/// Sets up protection before the HWND is shared. Returns a private HWND to cancel on failure.
+fn created(st: &mut State, hwnd: HWND) -> HWND {
+    if st.close_filter.is_some() {
+        return std::ptr::null_mut();
+    }
+    if st.close_filter_error.is_some() {
+        return st.unprotected_hwnd;
+    }
+    match ConsentCloseGuard::install(hwnd as isize) {
+        Ok(guard) => st.close_filter = Some(guard),
+        Err(error) => {
+            st.close_filter_error = Some(error);
+            st.shared.close_requested.store(true, Ordering::SeqCst);
+            st.unprotected_hwnd = hwnd;
+            return hwnd;
+        }
+    }
+    st.shared.hwnd.store(hwnd as isize, Ordering::SeqCst);
+    st.work_area = cursor_work_area();
+    place(st, hwnd);
+    // SAFETY: plain window calls on the dialog's own handle.
+    unsafe {
+        if SetForegroundWindow(hwnd) == 0 {
+            let info = FLASHWINFO {
+                cbSize: size_of::<FLASHWINFO>() as u32,
+                hwnd,
+                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                uCount: 3,
+                dwTimeout: 0,
+            };
+            FlashWindowEx(&info);
+        }
+    }
+    apply_gate(st, hwnd);
+    delay_primary(st, hwnd);
+    st.shared.record_creation(true);
+    if st.shared.close_requested.load(Ordering::SeqCst) {
+        st.shared.click_cancel();
+    }
+    std::ptr::null_mut()
+}
+
 unsafe extern "system" fn callback(
     hwnd: HWND,
     msg: u32,
@@ -393,36 +469,29 @@ unsafe extern "system" fn callback(
     _lparam: LPARAM,
     refdata: isize,
 ) -> HRESULT {
+    if msg == TDN_CREATED || msg == TDN_TIMER {
+        let cancel = {
+            // SAFETY: the dialog thread owns this live state from `run`.
+            let st = unsafe { &mut *(refdata as *mut State) };
+            if msg == TDN_CREATED {
+                created(st, hwnd)
+            } else if st.close_filter.is_none() {
+                st.unprotected_hwnd
+            } else {
+                arm_primary(st, hwnd);
+                std::ptr::null_mut()
+            }
+        };
+        if !cancel.is_null() {
+            // SAFETY: Cancel is always present and this is the dialog's own HWND. The mutable
+            // State borrow ended above before sending a message that may re-enter this callback.
+            unsafe { SendMessageW(cancel, TDM_CLICK_BUTTON, ID_CANCEL as WPARAM, 0) };
+        }
+        return 0;
+    }
     // SAFETY: `refdata` is the `State` pointer set in `run`, alive and used only on this thread.
     let st = unsafe { &mut *(refdata as *mut State) };
     match msg {
-        TDN_CREATED => {
-            st.shared.hwnd.store(hwnd as isize, Ordering::SeqCst);
-            st.work_area = cursor_work_area();
-            place(st, hwnd);
-            // SAFETY: plain window calls on the dialog's own handle.
-            unsafe {
-                if SetForegroundWindow(hwnd) == 0 {
-                    let info = FLASHWINFO {
-                        cbSize: size_of::<FLASHWINFO>() as u32,
-                        hwnd,
-                        dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
-                        uCount: 3,
-                        dwTimeout: 0,
-                    };
-                    FlashWindowEx(&info);
-                }
-            }
-            apply_gate(st, hwnd);
-            delay_primary(st, hwnd);
-            if let Ok(mut c) = st.shared.created.lock() {
-                *c = true;
-                st.shared.created_cv.notify_all();
-            }
-            if st.shared.close_requested.load(Ordering::SeqCst) {
-                st.shared.click_cancel();
-            }
-        }
         TDN_NAVIGATED => {
             st.verified = false;
             apply_gate(st, hwnd);
@@ -432,7 +501,6 @@ unsafe extern "system" fn callback(
                 st.shared.click_cancel();
             }
         }
-        TDN_TIMER => arm_primary(st, hwnd),
         TDN_VERIFICATION_CLICKED => {
             st.verified = wparam != 0;
             if let Some(g) = st.pages[st.current].gated {
@@ -445,6 +513,9 @@ unsafe extern "system" fn callback(
         }
         TDN_BUTTON_CLICKED => {
             let id = wparam as i32;
+            if id != ID_CANCEL && st.close_filter.is_none() {
+                return 1;
+            }
             if id == ID_NEXT && st.current + 1 < st.pages.len() {
                 return navigate(st, hwnd, st.current + 1);
             }
@@ -464,7 +535,10 @@ unsafe extern "system" fn callback(
             }
             st.clicked = id;
         }
-        TDN_DESTROYED => st.shared.hwnd.store(0, Ordering::SeqCst),
+        TDN_DESTROYED => {
+            st.unprotected_hwnd = std::ptr::null_mut();
+            st.shared.hwnd.store(0, Ordering::SeqCst);
+        }
         _ => {}
     }
     0
@@ -547,16 +621,7 @@ fn load_task_dialog() -> io::Result<TaskDialogIndirectFn> {
 
 fn run(pages: Vec<Built>, primary: i32, shared: Arc<Shared>) -> io::Result<Outcome> {
     let td = load_task_dialog()?;
-    let mut st = Box::new(State {
-        pages,
-        current: 0,
-        primary,
-        verified: false,
-        clicked: 0,
-        arm_at: None,
-        work_area: None,
-        shared,
-    });
+    let mut st = Box::new(State::new(pages, primary, shared));
     let st_ptr: *mut State = &mut *st;
     for b in &mut st.pages {
         b.config.pfCallback = Some(callback);
@@ -567,6 +632,9 @@ fn run(pages: Vec<Built>, primary: i32, shared: Arc<Shared>) -> io::Result<Outco
     let cfg: *const TASKDIALOGCONFIG = &st.pages[0].config;
     // SAFETY: the config and its strings live in `st`, which outlives the call.
     let hr = unsafe { td(cfg, &mut button, std::ptr::null_mut(), &mut verified) };
+    if let Some(error) = st.close_filter_error.take() {
+        return Err(error);
+    }
     if hr < 0 {
         return Err(io::Error::from_raw_os_error(hr));
     }
@@ -605,16 +673,15 @@ impl Dialog {
     /// click means approval; it must be on the last page.
     pub fn open(pages: &[Page], primary: i32) -> io::Result<Dialog> {
         let built = build_all(pages, primary)?;
-        let shared = Arc::new(Shared {
-            hwnd: AtomicIsize::new(0),
-            close_requested: AtomicBool::new(false),
-            created: Mutex::new(false),
-            created_cv: Condvar::new(),
-        });
+        let shared = Arc::new(Shared::default());
         let sh = shared.clone();
         let thread = std::thread::Builder::new()
             .name("purge-taskdialog".into())
-            .spawn(move || run(built, primary, sh))?;
+            .spawn(move || {
+                let outcome = run(built, primary, sh.clone());
+                sh.record_creation(false);
+                outcome
+            })?;
         Ok(Dialog { shared, thread })
     }
 
@@ -632,8 +699,8 @@ impl Dialog {
         let r = self
             .shared
             .created_cv
-            .wait_timeout_while(guard, timeout, |c| !*c && !self.thread.is_finished());
-        matches!(r, Ok((g, _)) if *g)
+            .wait_timeout_while(guard, timeout, |c| c.is_none());
+        matches!(r, Ok((g, _)) if *g == Some(true))
     }
 
     /// Waits for the dialog to end.
@@ -659,6 +726,8 @@ pub fn show(pages: &[Page], primary: i32) -> io::Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topwindow::tests::{HiddenWindow, post_and_dispatch};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SC_CLOSE, WM_CLOSE, WM_NULL, WM_SYSCOMMAND};
 
     fn btn(id: i32, label: &str) -> Button {
         Button {
@@ -810,6 +879,121 @@ mod tests {
         d.close_handle().close();
         let r = d.wait();
         assert!(matches!(r, Err(_) | Ok(Outcome::Declined)));
+    }
+
+    #[test]
+    fn created_callback_publishes_a_window_with_queued_closes_filtered() {
+        let window = HiddenWindow::new();
+        let shared = Arc::new(Shared::default());
+        let mut state = State::new(build_all(&three_pages(), 100).unwrap(), 100, shared.clone());
+        let data = (&mut state as *mut State) as isize;
+        // SAFETY: the hidden test HWND is on this thread and `data` points to the live state.
+        unsafe { callback(window.0, TDN_CREATED, 0, 0, data) };
+        // SAFETY: a duplicate TDN_CREATED still refers to the same live state and HWND.
+        unsafe { callback(window.0, TDN_CREATED, 0, 0, data) };
+        assert_eq!(*shared.created.lock().unwrap(), Some(true));
+        assert!(state.close_filter_error.is_none());
+        assert_eq!(post_and_dispatch(window.0, WM_CLOSE, 0, 0), WM_NULL);
+        assert_eq!(
+            post_and_dispatch(window.0, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0),
+            WM_NULL
+        );
+        // SAFETY: same-thread close with no pointer arguments.
+        unsafe { SendMessageW(window.0, WM_CLOSE, 0, 0) };
+        assert!(!window.is_alive());
+    }
+
+    #[test]
+    fn failed_filter_installation_does_not_publish_or_allow_the_dialog() {
+        let other = HiddenWindow::new();
+        let _filter = ConsentCloseGuard::install(other.0 as isize).unwrap();
+        let window = HiddenWindow::new();
+        let shared = Arc::new(Shared::default());
+        let mut state = State::new(build_all(&three_pages(), 100).unwrap(), 100, shared.clone());
+        let data = (&mut state as *mut State) as isize;
+        // SAFETY: the hidden test HWND is on this thread and `data` points to the live state.
+        unsafe { callback(window.0, TDN_CREATED, 0, 0, data) };
+        assert!(state.close_filter_error.is_some());
+        assert_eq!(shared.hwnd.load(Ordering::SeqCst), 0);
+        assert!(shared.close_requested.load(Ordering::SeqCst));
+        assert_eq!(state.unprotected_hwnd, window.0);
+        assert_eq!(*shared.created.lock().unwrap(), None);
+        // SAFETY: the callback is on this thread and `data` still points to this state.
+        assert_eq!(
+            unsafe { callback(window.0, TDN_BUTTON_CLICKED, 100, 0, data) },
+            1
+        );
+    }
+
+    #[test]
+    #[ignore = "native modal dialog; run via tools/desk/run-hidden.ps1"]
+    fn native_taskdialog_retries_failed_guard_cancel_on_timer() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
+            ACTCTXW, ActivateActCtx, CreateActCtxW, DeactivateActCtx, ReleaseActCtx,
+        };
+
+        unsafe extern "system" fn skip_first_cancel(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            data: isize,
+        ) -> HRESULT {
+            if msg == TDN_CREATED {
+                // SAFETY: the fixture's State lives on the TaskDialogIndirect caller's thread.
+                let st = unsafe { &mut *(data as *mut State) };
+                created(st, hwnd);
+                return 0; // Model a TDM_CLICK_BUTTON that had no effect during creation.
+            }
+            // SAFETY: pass through the original callback arguments.
+            unsafe { callback(hwnd, msg, wparam, lparam, data) }
+        }
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bins/purge-broker/purge-broker.manifest");
+        let manifest: Vec<u16> = manifest.as_os_str().encode_wide().chain(Some(0)).collect();
+        let act = ACTCTXW {
+            cbSize: size_of::<ACTCTXW>() as u32,
+            lpSource: manifest.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: the descriptor and the NUL-terminated manifest path are live.
+        let context = unsafe { CreateActCtxW(&act) };
+        assert_ne!(context, INVALID_HANDLE_VALUE);
+        let mut cookie = 0;
+        // SAFETY: the activation context is valid and the cookie is writable.
+        assert_ne!(unsafe { ActivateActCtx(context, &mut cookie) }, 0);
+        let td = load_task_dialog().unwrap();
+        let window = HiddenWindow::new();
+        let _already_guarded = ConsentCloseGuard::install(window.0 as isize).unwrap();
+        let shared = Arc::new(Shared::default());
+        let mut pages = three_pages();
+        let page = pages.pop().unwrap();
+        let mut state = State::new(build_all(&[page], 100).unwrap(), 100, shared.clone());
+        let data = (&mut state as *mut State) as isize;
+        state.pages[0].config.pfCallback = Some(skip_first_cancel);
+        state.pages[0].config.lpCallbackData = data;
+        let mut button = 0;
+        // SAFETY: all configuration memory and callback state outlive the native call.
+        let hr = unsafe {
+            td(
+                &state.pages[0].config,
+                &mut button,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: the activation is removed on the same thread that made it.
+        unsafe {
+            DeactivateActCtx(0, cookie);
+            ReleaseActCtx(context);
+        }
+        assert_eq!(hr, 0);
+        assert_eq!(button, ID_CANCEL);
+        assert!(state.close_filter_error.is_some());
+        assert_eq!(*shared.created.lock().unwrap(), None);
     }
 
     /// Interactive: three pages, a gated primary button. Needs the v6 manifest, so it only shows a dialog in a

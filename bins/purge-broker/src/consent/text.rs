@@ -6,7 +6,8 @@
 //!
 //! - control characters (C0, DEL, C1), bidirectional controls, zero-width and other invisible
 //!   characters (the braille blank included), line and paragraph separators, every space that is not
-//!   a plain space, private-use and non-characters, and the double quote are written as `\u{hex}`;
+//!   a plain space, private-use, non-characters, code points unassigned in Unicode 15.1, and the
+//!   double quote are written as `\u{hex}`;
 //! - the backslash of a literal `\u{` is written as `\u{5c}`, so that every `\u{` in the dialog is an
 //!   escape (review N5);
 //! - a plain space is written that way too when it starts or ends a path component or follows another
@@ -18,7 +19,7 @@
 //! - Mathematical Alphanumeric Symbols, Enclosed Alphanumerics (and their supplement) and Letterlike
 //!   Symbols but U+2122 are written that way wherever they are ([`spells_latin`]); so are the
 //!   dialog's own marks and the characters that pass for them ([`passes_for_a_mark`]), and every
-//!   combining mark after the first on one letter or digit, or on nothing ([`combining`]);
+//!   combining mark without a drawn base or beyond its script's budget ([`mark_budget`]);
 //! - in a path (not in a display name: [`Kind`]), the characters of the right-to-left scripts
 //!   ([`right_to_left`]) and emoji ([`pictographic`]) are written that way too;
 //! - a path whose last component is wholly in a script that borrows Latin shapes while the components
@@ -32,6 +33,9 @@
 //!
 //! [`Flags`] says whether anything was written as an escape or left out; the view turns that into an
 //! attention reason, so such an item is listed in full and never folded into "and N more".
+
+mod combining_marks;
+mod mark_budget;
 
 /// Window title of every page.
 pub const TITLE: &str = "Purge security prompt";
@@ -102,7 +106,8 @@ pub struct Shown {
 /// Characters that are never shown as themselves, in either renderer: every name and path of the
 /// view goes through [`shown`] or [`shown_line`] before the TaskDialog's pages or the toolkit's sheet
 /// are made of it. Beside the controls, the spaces other than U+0020 and the invisible format
-/// characters, the code points a system font maps to a glyph with no outline (TK-1 review S1:
+/// characters, this covers code points unassigned in Unicode 15.1 and those a system font maps
+/// to a glyph with no outline (TK-1 review S1:
 /// `segoeui.ttf` and `seguisb.ttf` map the unassigned U+1CBB and U+1CBC to blank glyphs as wide as
 /// a letter, so `C:\Program\u{1cbb}Files` would read as `C:\Program Files`). The toolkit dialog's
 /// test `blank_glyphs_of_the_segoe_files_are_hidden` draws every code point of the three Segoe
@@ -140,6 +145,7 @@ pub(crate) fn hidden(c: char) -> bool {
                 | 0xE0000..=0xE0FFF
                 | 0xF0000..=0x10FFFF
         )
+        || !in_ranges(c, combining_marks::ASSIGNED)
 }
 
 /// Characters that draw a letter or a digit, or a word of them, in a shape of its own, and so spell
@@ -407,80 +413,25 @@ pub(crate) fn pictographic(c: char) -> bool {
     )
 }
 
-/// The combining marks any letter takes: Combining Diacritical Marks (U+0300 to U+036F), their
-/// Extended (U+1AB0 to U+1AFF) and Supplement (U+1DC0 to U+1DFF) blocks, the marks for symbols
-/// (U+20D0 to U+20FF) and the half marks (U+FE20 to U+FE2F). One on a letter or a digit shown as
-/// itself is drawn (`e` and U+0301 is how many file systems hold an e with an acute); every further one on the
-/// same character, and one on nothing (the start of a text, a space, a separator, an escape), is
-/// written as `\u{hex}`, in both renderers: a stack of marks reaches out of its row, over the lines
-/// above and below, and is cut by the row's clip (coordinator, 2026-11-28). The marks of a script's
-/// own block are not these: in a word with an ASCII letter they are escaped by the look-alike rule
-/// when they are alphabetic.
-///
-/// The Fable review of the rules (S4) added the non-spacing marks of the scripts that stack them on
-/// a letter: Cyrillic (U+0483 to U+0489, U+2DE0 to U+2DFF, U+A66F to U+A67D, U+A69E, U+A69F),
-/// Thai (U+0E31, U+0E34 to U+0E3A, U+0E47 to U+0E4E), Lao (U+0EB1, U+0EB4 to U+0EBC, U+0EC8 to
-/// U+0ECD), Tibetan (U+0F71 to U+0F84, U+0F86, U+0F87) and the kana voicing marks (U+3099,
-/// U+309A). Thai and Lao write a vowel above or below a consonant and a tone mark over it, so there
-/// a second mark is drawn when it is a tone mark after a vowel ([`second_mark_drawn`]); the Lao
-/// subjoined lo U+0EBC does not count (once per letter), and a Tibetan vowel sign takes U+0F7E,
-/// U+0F82 or U+0F83 after it (the second Fable review, F3).
-///
-/// **Not covered** (the second Fable review, F2): the marks of every other script. Rust has no
-/// general-category table and the broker takes no crate for one, so stacks of them pass, also on
-/// an ASCII letter: U+0951 five times, U+A8E0 to U+A8E3, U+17C9 to U+17CD, U+1D165 to U+1D168,
-/// and virama stacks. Planned before the toolkit dialog becomes the default: a const table of the
-/// Mn and Me ranges, generated from `UnicodeData.txt` by a script checked in beside it (no crate),
-/// with this rule applied to all of it.
-pub(crate) fn combining(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x300..=0x36F
-            | 0x483..=0x489
-            | 0xE31
-            | 0xE34..=0xE3A
-            | 0xE47..=0xE4E
-            | 0xEB1
-            | 0xEB4..=0xEBC
-            | 0xEC8..=0xECD
-            | 0xF71..=0xF84
-            | 0xF86..=0xF87
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0x2DE0..=0x2DFF
-            | 0x3099..=0x309A
-            | 0xA66F..=0xA67D
-            | 0xA69E..=0xA69F
-            | 0xFE20..=0xFE2F
-    )
+fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
+    let cp = c as u32;
+    let i = ranges.partition_point(|&(_, end)| end < cp);
+    ranges.get(i).is_some_and(|&(start, _)| start <= cp)
 }
 
-/// The enclosing marks, which draw a frame, a circle or a keycap around what they follow, often
-/// wider than the row: U+0488, U+0489, U+1ABE, U+20DD to U+20E4 and U+A670 to U+A672. Written as
-/// `\u{hex}` always, even the first on a letter (the Fable review of the rules, S4).
+/// Unicode 15.1 Mn/Me, Mc with a nonzero combining class (including musical stems and several
+/// viramas), Tibetan rnam bcad, and spacing signs in the script-specific sequences.
+fn combining(c: char) -> bool {
+    c == '\u{f7f}'
+        || in_ranges(c, combining_marks::NON_SPACING_AND_ENCLOSING)
+        || in_ranges(c, combining_marks::ATTACHING_SPACING)
+        || mark_budget::script_mark(c)
+}
+
+/// Enclosing marks are escaped even as the first mark, as is U+20E1 (the left-right arrow above).
 fn enclosing(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x488..=0x489 | 0x1ABE | 0x20DD..=0x20E4 | 0xA670..=0xA672
-    )
+    c == '\u{20e1}' || in_ranges(c, combining_marks::ENCLOSING)
 }
-
-/// Whether `c` is drawn as the second mark on one letter after `first`: a Thai tone mark or sign
-/// (U+0E48 to U+0E4E) after a Thai vowel above or below (U+0E31, U+0E34 to U+0E3A, U+0E47), and
-/// the same in Lao (U+0EC8 to U+0ECD after U+0EB1, U+0EB4 to U+0EBC). "\u{e17}\u{e35}\u{e48}"
-/// is a common Thai word.
-fn second_mark_drawn(first: char, c: char) -> bool {
-    let (f, c) = (first as u32, c as u32);
-    (matches!(f, 0xE31 | 0xE34..=0xE3A | 0xE47) && (0xE48..=0xE4E).contains(&c))
-        || (matches!(f, 0xEB1 | 0xEB4..=0xEBB) && (0xEC8..=0xECD).contains(&c))
-        || (matches!(f, 0xF71..=0xF7D | 0xF80..=0xF81) && matches!(c, 0xF7E | 0xF82 | 0xF83))
-}
-
-/// The Lao subjoined lo, U+0EBC: written under the consonant as part of it ("\u{eab}\u{ebc}" is
-/// one letter), so it does not count toward the marks on that letter, once (the second Fable
-/// review, F3: "\u{eab}\u{ebc}\u{eb4}\u{ec9}\u{e99}").
-const LAO_LO: char = '\u{ebc}';
 
 /// What a text is, for the rules that hold in a path and not in a display name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,12 +549,8 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
     let first_visible = chars.iter().position(|c| *c != ' ');
     let last_visible = chars.iter().rposition(|c| *c != ' ');
     let mut out: Vec<String> = Vec::with_capacity(chars.len().min(NAME_CUT + 1));
-    // Whether the last character that is not a combining mark is a letter or a digit shown as
-    // itself, how many marks followed it, and the first of them.
-    let mut base = false;
-    let mut marks = 0usize;
-    let mut first_mark = ' ';
-    let mut lo = false;
+    // Index of the drawn letter or digit immediately before the current run of marks.
+    let mut base: Option<usize> = None;
     let between_letters = |i: usize| {
         i > 0 && joined_letter(chars[i - 1]) && chars.get(i + 1).is_some_and(|n| joined_letter(*n))
     };
@@ -624,25 +571,16 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
                 || starts_literal_escape(&chars[i..])
         };
         let soft = kind == Kind::Path && (right_to_left(c) || pictographic(c));
-        if c == LAO_LO && base && marks == 0 && !lo {
-            // Part of the consonant: drawn, and no mark of the limit.
-            lo = true;
-        } else if combining(c) {
-            // At most one mark on one letter or digit (a Thai or Lao tone mark after a vowel, a
-            // Tibetan sign after a vowel besides), and none on anything else; a second lo, or one
-            // after a vowel, is a mark too many.
-            let drawn = c != LAO_LO
-                && base
-                && (marks == 0 || (marks == 1 && second_mark_drawn(first_mark, c)));
-            strict |= !drawn;
-            if marks == 0 {
-                first_mark = c;
+        if combining(c) {
+            strict |= !base.is_some_and(|b| {
+                mark_budget::draws(chars[b], &chars[b + 1..i], c, chars.get(i + 1).copied())
+            });
+            // Never let a mark attach to the closing brace of an escape.
+            if strict || soft {
+                base = None;
             }
-            marks += 1;
         } else {
-            base = !strict && !soft && c.is_alphanumeric();
-            marks = 0;
-            lo = false;
+            base = (!strict && !soft && c.is_alphanumeric()).then_some(i);
         }
         if strict {
             flags.escaped = true;
@@ -1300,9 +1238,9 @@ mod tests {
         assert_eq!(shown("Mozill\u{430}\u{301}").text, r"Mozill\u{430}\u{301}");
         // A mark on a symbol that is not a letter or a digit.
         assert_eq!(shown_name("-\u{338}").text, r"-\u{338}");
-        // The ends of the blocks.
+        // The first and last assigned marks of these blocks (U+1AFF and U+20FF are unassigned).
         for c in [
-            '\u{36f}', '\u{1ab0}', '\u{1aff}', '\u{1dc0}', '\u{1dff}', '\u{20d0}', '\u{20ff}',
+            '\u{36f}', '\u{1ab0}', '\u{1ace}', '\u{1dc0}', '\u{1dff}', '\u{20d0}', '\u{20f0}',
             '\u{fe20}', '\u{fe2f}',
         ] {
             assert!(combining(c), "{c:?}");
@@ -1310,6 +1248,283 @@ mod tests {
                 shown_name(&format!("a\u{301}{c}")).text,
                 format!("a\u{301}\\u{{{:x}}}", c as u32)
             );
+        }
+    }
+
+    #[test]
+    fn stacks_from_the_unicode_mark_table_are_flattened() {
+        for (marks, shown_marks) in [
+            (
+                "\u{951}\u{951}\u{951}\u{951}\u{951}",
+                "\u{951}\\u{951}\\u{951}\\u{951}\\u{951}",
+            ),
+            (
+                "\u{a8e0}\u{a8e1}\u{a8e2}\u{a8e3}",
+                "\u{a8e0}\\u{a8e1}\\u{a8e2}\\u{a8e3}",
+            ),
+            (
+                "\u{17c9}\u{17ca}\u{17cb}\u{17cc}\u{17cd}",
+                "\u{17c9}\\u{17ca}\\u{17cb}\\u{17cc}\\u{17cd}",
+            ),
+            (
+                "\u{1d165}\u{1d166}\u{1d167}\u{1d168}",
+                "\u{1d165}\\u{1d166}\\u{1d167}\\u{1d168}",
+            ),
+            ("\u{94d}\u{94d}\u{94d}", "\u{94d}\\u{94d}\\u{94d}"),
+            ("\u{a953}\u{a953}\u{a953}", "\u{a953}\\u{a953}\\u{a953}"),
+        ] {
+            assert!(marks.chars().all(combining));
+            for kind in [Kind::Name, Kind::Path] {
+                let on_letter = shown_as(&format!("a{marks}"), kind);
+                assert_eq!(
+                    on_letter.text,
+                    format!("a{shown_marks}"),
+                    "{marks:?} {kind:?}"
+                );
+                assert!(on_letter.flags.escaped);
+                let unattached = shown_as(marks, kind);
+                assert_eq!(
+                    unattached.text,
+                    marks.chars().map(escape).collect::<String>()
+                );
+                assert!(unattached.flags.escaped);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_names_keep_their_script_marks() {
+        let names = [
+            "दृष्टि",
+            "ខ្មែរ",
+            "เครื่องมือ",
+            "བོད་ཡིག",
+            "སྐུ",
+            "སློབ",
+            "རྒྱལ",
+            "གྲུབ",
+            "རྫོང",
+        ];
+        assert!(names.iter().all(|name| name.chars().any(combining)));
+        let rendered: Vec<_> = names.iter().map(|name| shown_name(name)).collect();
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|sh| sh.text.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert!(rendered.iter().all(|sh| sh.flags.is_plain()));
+    }
+
+    #[test]
+    fn everyday_two_mark_words_keep_both_marks() {
+        let words = [
+            "में",
+            "हैं",
+            "हूँ",
+            "क़ि",
+            "हिंदी",
+            "शान्तिः",
+            "ਨੂੰ",
+            "খুঁ",
+            "ខ្ញុំ",
+            "កុំ",
+            "ស៊ី",
+            "ចាំ",
+            "ကို",
+            "နိုင်ငံ",
+            "ကော",
+            "مُحَمَّد",
+            "مُحَم\u{651}\u{64e}د",
+            "שָׁלוֹם",
+            "בַּיִת",
+        ];
+        let rendered: Vec<_> = words.iter().map(|word| shown_name(word)).collect();
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|sh| sh.text.as_str())
+                .collect::<Vec<_>>(),
+            words
+        );
+        assert!(rendered.iter().all(|sh| sh.flags.is_plain()));
+    }
+
+    #[test]
+    fn everyday_words_keep_their_ordered_script_marks() {
+        let words = [
+            "မှာ",
+            "သွား",
+            "နေ့",
+            "ရှိ",
+            "ကျော်",
+            "ပြော",
+            "ကြွေ",
+            "မင်္ဂလာပါ",
+            "ਵਿੱਚ",
+            "ਸਿੱਖ",
+            "ਦਿੱਲੀ",
+            "ਪੁੱਤ",
+            "ज़िंदगी",
+            "पढ़ें",
+            "बड़ों",
+            "ਜ਼ਿੰਦਗੀ",
+            "שָּׁ",
+            "ש\u{5c1}\u{5bc}\u{5b8}",
+        ];
+        let rendered: Vec<_> = words.iter().map(|word| shown_name(word)).collect();
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|sh| sh.text.as_str())
+                .collect::<Vec<_>>(),
+            words
+        );
+        assert!(rendered.iter().all(|sh| sh.flags.is_plain()));
+    }
+
+    #[test]
+    fn extended_script_stacks_reject_repeats_and_chaining() {
+        for (drawn, escaped) in [
+            ("ज़िं", "\u{902}\u{901}"),
+            ("ज़िं", "\u{901}\u{947}"),
+            ("ज़ि", "\u{903}\u{902}"),
+            ("ज़ि", "\u{a70}\u{902}"),
+            ("ਜ਼ਿ", "\u{a71}\u{a70}"),
+            ("ਵਿੱ", "\u{a71}\u{a70}"),
+            ("ကျော်", "\u{1037}\u{103d}"),
+            ("က\u{103b}", "\u{103b}\u{1031}"),
+            ("က\u{103e}", "\u{103d}\u{1031}"),
+            ("နေ့", "\u{103a}\u{102c}"),
+            ("ပြော", "\u{102d}\u{1036}"),
+            ("င\u{103a}", "\u{1039}\u{1039}"),
+            ("שָּׁ", "\u{5c2}\u{5b9}"),
+            ("שָּׁ", "\u{5bc}\u{5b8}"),
+            ("בַּ", "\u{5c1}\u{5b9}"),
+        ] {
+            let sh = shown_name(&format!("{drawn}{escaped}"));
+            assert_eq!(
+                sh.text,
+                format!("{drawn}{}", escaped.chars().map(escape).collect::<String>())
+            );
+            assert!(sh.flags.escaped, "{drawn}{escaped}");
+        }
+
+        for (input, expected) in [
+            ("တ\u{103a}\u{1039}ဂ", "တ\u{103a}\\u{1039}ဂ"),
+            ("င\u{103a}\u{1039}င်္ဂ", "င\u{103a}\\u{1039}င်္ဂ"),
+        ] {
+            let sh = shown_name(input);
+            assert_eq!(sh.text, expected);
+            assert!(sh.flags.escaped);
+        }
+    }
+
+    #[test]
+    fn mark_pairs_reject_thirds_repeats_and_mismatches() {
+        for (drawn, escaped) in [
+            ("में", "\u{903}\u{951}"),
+            ("कि", "\u{93f}"),
+            ("क़", "\u{9bf}"),
+            ("क्", "\u{94d}\u{947}\u{902}"),
+            ("কু", "\u{902}"),
+            ("ស៊ី", "\u{17c6}"),
+            ("ស៊", "\u{17c9}\u{17b8}"),
+            ("កុំ", "\u{17c6}"),
+            ("ကို", "\u{1030}"),
+            ("ကု", "\u{102d}"),
+            ("م\u{651}\u{64e}", "\u{64f}"),
+            ("م\u{651}", "\u{651}"),
+            ("בַּ", "\u{5b8}"),
+            ("בַ", "\u{5c1}"),
+            ("é\u{651}", "\u{64e}"),
+        ] {
+            let sh = shown_name(&format!("{drawn}{escaped}"));
+            assert_eq!(
+                sh.text,
+                format!("{drawn}{}", escaped.chars().map(escape).collect::<String>())
+            );
+            assert!(sh.flags.escaped, "{drawn}{escaped}");
+        }
+    }
+
+    #[test]
+    fn tibetan_budget_is_ordered_bounded_and_unique() {
+        let full_stack = "ས\u{f90}\u{fb1}\u{fad}\u{f71}\u{f72}\u{f82}";
+        for plain in [full_stack, "ཨ\u{f71}\u{f74}", "ཨ\u{f71}\u{f80}", "ཧྲཾ"] {
+            let sh = shown_name(plain);
+            assert_eq!(sh.text, plain);
+            assert!(sh.flags.is_plain());
+        }
+        for (drawn, escaped) in [
+            (full_stack, "\u{f83}"),
+            ("ས\u{f90}\u{fb1}\u{fad}", "\u{fb2}\u{f74}"),
+            ("ས\u{f90}", "\u{f90}\u{f74}"),
+            ("སྐུ", "\u{f74}"),
+            ("སྐུ", "\u{fb1}"),
+            ("སྐུ", "\u{f71}"),
+            ("སྐཱ", "\u{f7c}"),
+            ("é\u{f90}", "\u{f74}"),
+        ] {
+            let sh = shown_name(&format!("{drawn}{escaped}"));
+            assert_eq!(
+                sh.text,
+                format!("{drawn}{}", escaped.chars().map(escape).collect::<String>())
+            );
+            assert!(sh.flags.escaped, "{drawn}{escaped}");
+        }
+    }
+
+    #[test]
+    fn unassigned_characters_escape_and_cannot_start_a_new_stack() {
+        let mut failures = Vec::new();
+        for c in [
+            '\u{1acf}',
+            '\u{113b8}',
+            '\u{113ce}',
+            '\u{1611e}',
+            '\u{2ee5e}',
+            '\u{10ffff}',
+        ] {
+            for kind in [Kind::Name, Kind::Path] {
+                // The base and the following letter are non-ASCII so the mixed-word rule
+                // cannot mask a mark that a newer Rust classifies as alphabetic.
+                let word = format!("é\u{301}{c}\u{302}{c}\u{303}ö\u{304}");
+                let escaped = escape(c);
+                let expected = format!("é\u{301}{escaped}\\u{{302}}{escaped}\\u{{303}}ö\u{304}");
+                for render in [shown_as, shown_line_as] {
+                    let sh = render(&word, kind);
+                    if sh.text != expected || !sh.flags.escaped {
+                        failures.push(format!(
+                            "{c:?} {kind:?}: got {:?}, expected {expected:?}",
+                            sh.text
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn assigned_ranges_include_their_interiors_and_stop_at_gaps() {
+        for c in [
+            '\u{ac00}',
+            '\u{ac01}',
+            '\u{d7a3}',
+            '\u{2ebf0}',
+            '\u{2ebf1}',
+            '\u{2ee5d}',
+        ] {
+            let sh = shown_name(&c.to_string());
+            assert_eq!(sh.text, c.to_string(), "{c:?}");
+            assert!(sh.flags.is_plain());
+        }
+        for c in ['\u{378}', '\u{d7a4}', '\u{2ebef}', '\u{2ee5e}'] {
+            let sh = shown_name(&c.to_string());
+            assert_eq!(sh.text, escape(c), "{c:?}");
+            assert!(sh.flags.escaped);
         }
     }
 
@@ -1343,7 +1558,6 @@ mod tests {
             '\u{1f004}',
             '\u{1f9ff}',
             '\u{1fa70}',
-            '\u{1fffd}',
         ] {
             assert!(pictographic(c), "{c:?}");
             assert_eq!(
@@ -1352,6 +1566,14 @@ mod tests {
                 "{c:?}"
             );
             assert_eq!(shown_name(&format!("a{c}")).text, format!("a{c}"), "{c:?}");
+        }
+        // Extended_Pictographic includes reserved slots. An unassigned slot still raises attention.
+        assert!(pictographic('\u{1fffd}'));
+        for kind in [Kind::Name, Kind::Path] {
+            let sh = shown_as("a\u{1fffd}", kind);
+            assert_eq!(sh.text, r"a\u{1fffd}");
+            assert!(sh.flags.escaped);
+            assert!(!sh.flags.transcribed);
         }
         // The copyright, registered and trade mark signs draw as text: not emoji here.
         for c in ['\u{a9}', '\u{ae}', '\u{2122}'] {

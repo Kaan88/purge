@@ -12,6 +12,7 @@
 //!   path, or negates a presence answer (BASELINE_LOCAL_DESIGN.md §4.3).
 //! - `scanner-coverage`: fail if a scanner declares a root the VM rig does not capture, or if the
 //!   scanners' value containers differ from the guard's table (ENGINE_PLAN.md §5.6, §5.10).
+//! - `consent-marks`: generate or check the broker's combining-mark table from the pinned UnicodeData.txt.
 //! - `replay`: run the engine pipeline offline over one frozen rig run (harvest at snap-1, scan at
 //!   snap-2) and write its `purge.plan/0`; `replay-all` does so for the M0 runs and scores them with
 //!   rigtool when it is built; `replay-diff` replays the M0 runs and compares the plans with the
@@ -34,6 +35,8 @@ mod baseline_sites;
 mod bench_launch;
 mod broker_timings;
 mod check_deps;
+#[path = "../../../bins/purge-broker/src/consent/text/generate_combining.rs"]
+mod consent_marks;
 mod gen_dto;
 mod lex;
 mod no_new_walks;
@@ -49,7 +52,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 
 const USAGE: &str = "usage: cargo xtask <ui-strings | check-deps | no-new-walks | baseline-sites | \
-                     scanner-coverage | replay | replay-all | replay-diff | bench-launch | gen-dto | \
+                     scanner-coverage | consent-marks | replay | replay-all | replay-diff | bench-launch | gen-dto | \
                      broker-timings | ci>";
 
 fn main() -> ExitCode {
@@ -60,6 +63,7 @@ fn main() -> ExitCode {
         Some("no-new-walks") => no_new_walks::run(&workspace_root()),
         Some("baseline-sites") => baseline_sites::run(&workspace_root()),
         Some("scanner-coverage") => scanner_coverage::run(),
+        Some("consent-marks") => consent_marks::run(&workspace_root(), &args[1..]),
         Some("replay") => replay::run_one(&workspace_root(), &args[1..]),
         Some("replay-all") => replay::run_all(&workspace_root(), &args[1..]),
         Some("replay-diff") => replay_diff::run(&workspace_root(), &args[1..]),

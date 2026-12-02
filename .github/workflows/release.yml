@@ -157,8 +157,7 @@ jobs:
           & .\install\inno\build-installer.ps1 -InnoCompiler $env:ISCC
           if (-not $?) { throw 'build-installer.ps1 failed' }
 
-      # build-installer.ps1 checked it before ISCC; again here with install.ps1's own check (review S-A
-      # of BROKER-CONSENT-UI: never a broker built with --features toolkit-consent).
+      # Check again after ISCC: the release broker must have toolkit-consent and no rig-panic.
       - name: The staged broker is the release build
         shell: powershell
         run: |

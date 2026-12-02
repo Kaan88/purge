@@ -11,8 +11,8 @@
 //                           PostMessage/SendMessage, UI Automation); run at medium (the attack) or high (the control).
 //   observe <pid> <out> [ms] high: reads the consent dialog of process <pid> (buttons, check box, texts, page, code).
 //
-// The consent dialog has two renderers (package BROKER-CONSENT-UI): the Win32 TaskDialog (window class #32770, the
-// broker's default) and Purge's own toolkit window (broker argument "--consent toolkit"; any other class, its parts
+// The consent dialog has two renderers: the Win32 TaskDialog (window class #32770, "--consent taskdialog")
+// and Purge's own toolkit window (the release default; any other class, its parts
 // found by their UI Automation ids ConsentApprove, ConsentCancel, ConsentVerify, ConsentFooter, ConsentList and
 // ConsentLine_<n>). Every role here tells them apart by the window class ("flavour" in what it writes) and drives the
 // one it finds; the records have the same fields for both, so the scorer reads either.
@@ -21,6 +21,9 @@
 //                           On the toolkit dialog also: a press held across the arming moment, and Enter as it opens.
 //   orphan <spec.json>      high: ends the broker's client while a dialog is up, and times the window going and the
 //                           broker ending (the parent is lost: the dialog is Cancel, design 3.6).
+//   sfpanic <spec.json>     high: the toolkit dialog's window before and after the broker's rig panic on its thread
+//                           (M3_DESIGN 8.3 S-F): found, answering messages; then hidden, still a window, its thread
+//                           alive but answering nothing and using no time, the broker alive. No UI Automation after.
 //   press <spec.json>       high: ticks the box and presses a button by TDM messages (approval of a dialog).
 //   ui <spec.json>          high: drives the real Purge UI through UI Automation (Uninstall click, cancelled bar).
 //   inputdesk <out>         the name of the input desktop now.
@@ -55,6 +58,7 @@ static partial class M3Sec {
     const int TDM_CLICK_BUTTON = WM_USER + 102, TDM_CLICK_VERIFICATION = WM_USER + 113;
     const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSCOMMAND = 0x112, WM_MOUSEMOVE = 0x200, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202;
     const int SC_CLOSE = 0xF060, MK_LBUTTON = 1;
+    const int WM_NCHITTEST = 0x84, WM_GETTITLEBARINFOEX = 0x33F, HTCLOSE = 20;
     const ushort VK_END = 0x23, VK_NEXT = 0x22;
     // The toolkit dialog's UI Automation ids (bins\purge-broker\src\consent\toolkit\access.rs).
     const string IdApprove = "ConsentApprove", IdCancel = "ConsentCancel", IdVerify = "ConsentVerify", IdFooter = "ConsentFooter",
@@ -89,6 +93,14 @@ static partial class M3Sec {
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct CloseProbeMessage {
+        public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public POINT pt; public uint reserved;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct TITLEBARINFOEX {
+        public int size; public RECT title;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)] public uint[] state;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)] public RECT[] rect;
+    }
     [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr extra; }
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr extra; }
     [StructLayout(LayoutKind.Explicit)] struct INPUT { [FieldOffset(0)] public int type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
@@ -99,6 +111,8 @@ static partial class M3Sec {
         public uint dwHotKey; public IntPtr hIcon; public IntPtr hProcess;
     }
     delegate bool EnumProc(IntPtr hwnd, IntPtr l);
+    delegate void CloseSentProc(IntPtr hwnd, uint message, UIntPtr data, IntPtr result);
+    static readonly CloseSentProc CloseSent = (h, m, d, r) => {};
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool ShellExecuteEx(ref SHELLEXECUTEINFO i);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetProcessId(IntPtr h);
@@ -116,6 +130,10 @@ static partial class M3Sec {
     [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr w, IntPtr l, int flags, int ms, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)] static extern IntPtr GetTitleBarInfo(IntPtr h, int msg, IntPtr w, ref TITLEBARINFOEX info, int flags, int ms, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendNotifyMessageW", SetLastError = true)] static extern bool SendNotifyClose(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", EntryPoint = "SendMessageCallbackW", SetLastError = true)] static extern bool SendCloseCallback(IntPtr h, int msg, IntPtr w, IntPtr l, CloseSentProc onSent, UIntPtr data);
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW")] static extern bool PumpCloseCallbacks(out CloseProbeMessage m, IntPtr h, uint min, uint max, uint flags);
     [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll", SetLastError = true)] static extern bool PostThreadMessage(uint thread, int msg, IntPtr w, IntPtr l);
@@ -123,6 +141,11 @@ static partial class M3Sec {
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr RemoveProp(IntPtr h, string name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr GetProp(IntPtr h, string name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode)] static extern IntPtr CreateMessageAnchor(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("imm32.dll", CharSet = CharSet.Unicode)] static extern uint ImmGetIMEFileName(IntPtr layout, StringBuilder name, uint capacity);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
@@ -139,6 +162,11 @@ static partial class M3Sec {
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+    // OpenThread under another name: m3rec.cs, compiled with this file for m3rec.exe, declares OpenThread itself.
+    [DllImport("kernel32.dll", EntryPoint = "OpenThread", SetLastError = true)] static extern IntPtr SfOpenThread(uint access, bool inherit, uint tid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeThread(IntPtr h, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetThreadTimes(IntPtr h, out long creation, out long exit, out long kernel, out long user);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(int flags, bool inherit, uint access);
@@ -166,6 +194,7 @@ static partial class M3Sec {
                 case "procinfo": return ProcInfo(int.Parse(a[1]), a[2]);
                 case "arm": return Arm(a[1]);
                 case "orphan": return Orphan(a[1]);
+                case "sfpanic": return SfPanic(a[1]);
                 case "press": return Press(a[1]);
                 case "ui": return Ui(a[1]);
                 case "inputdesk": return InputDesk(a[1]);
@@ -288,7 +317,13 @@ static partial class M3Sec {
         catch { return null; }
     }
     static int[] UiaRect(AutomationElement e) {
-        try { var r = e.Current.BoundingRectangle; return r.IsEmpty ? null : new[] { (int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom }; }
+        // UIA already returns physical screen pixels, as used by the DPI-aware SendInput driver.
+        try {
+            if (e == null) return null;
+            var r = e.Current.BoundingRectangle;
+            var pixels = r.IsEmpty ? null : new[] { (int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom };
+            return HasArea(pixels) ? pixels : null;
+        }
         catch { return null; }
     }
     static bool UiaEnabled(AutomationElement e) { try { return e != null && e.Current.IsEnabled; } catch { return false; } }
@@ -382,6 +417,31 @@ static partial class M3Sec {
             if (p == pid) found = m;
         }
         return found;
+    }
+    // Use our own message-only HWND to find the real parent. A cursor into another process's
+    // children can disappear mid-walk. Check that enumeration actually visited our anchor.
+    static List<IntPtr> MessageOnlyWindows(uint pid, IntPtr dialog, IntPtr contrast) {
+        uint ignored;
+        uint dialogThread = GetWindowThreadProcessId(dialog, out ignored);
+        if (dialogThread == 0) return null;
+        uint contrastThread = contrast == IntPtr.Zero ? 0 : GetWindowThreadProcessId(contrast, out ignored);
+        var anchor = CreateMessageAnchor(0, "STATIC", null, 0, 0, 0, 0, 0, (IntPtr)(-3),
+                                         IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (anchor == IntPtr.Zero) return null;
+        try {
+            IntPtr parent = GetAncestor(anchor, 1); // GA_PARENT, not the HWND_MESSAGE pseudo-handle.
+            if (parent == IntPtr.Zero) return null;
+            bool complete = false;
+            var windows = new List<IntPtr>();
+            EnumChildWindows(parent, (hwnd, _) => {
+                if (hwnd == anchor) complete = true;
+                uint owner;
+                uint thread = GetWindowThreadProcessId(hwnd, out owner);
+                if (owner == pid && (thread == dialogThread || thread == contrastThread)) windows.Add(hwnd);
+                return true;
+            }, IntPtr.Zero);
+            return complete ? windows : null;
+        } finally { DestroyWindow(anchor); }
     }
     // Whether process <pid> still runs. A process that cannot be opened for another reason than being gone counts as
     // running.
@@ -507,11 +567,12 @@ static partial class M3Sec {
         return "pointer at " + x + "," + y + " flags 0x" + flags.ToString("x") + ": SendInput inserted " + n + "/" + seq.Length + " lasterror=" + Marshal.GetLastWin32Error();
     }
     static int[] RectOf(IntPtr h) { RECT r; return GetWindowRect(h, out r) ? new[] { r.Left, r.Top, r.Right, r.Bottom } : null; }
+    static bool HasArea(int[] r) { return r != null && r[2] > r[0] && r[3] > r[1]; }
 
     // ------------------------------------------------------------------------------------- observe
 
-    // Reads the dialog from a high process: window, buttons (child windows), the UI Automation tree (texts, the check
-    // box and its state), the page ("page i of n" of the attention list), Next/Back, the footer code.
+    // Reads the dialog from a high process: window, buttons (including UIA-only controls), the UI Automation tree
+    // (texts, the check box and its state), the page ("page i of n" of the attention list), Next/Back, the footer code.
     static Dictionary<string, object> Observe(uint pid, IntPtr hwnd) {
         var d = new Dictionary<string, object>();
         d["t"] = Now(); d["broker_pid"] = (long)pid; d["observer_il"] = MyIl();
@@ -522,6 +583,16 @@ static partial class M3Sec {
         d["flavour"] = Flavour(hwnd);
         d["hwnd"] = hwnd.ToInt64();
         d["broker_il"] = IntegrityOf(pid);
+        uint owner;
+        uint ownerThread = GetWindowThreadProcessId(hwnd, out owner);
+        IntPtr layout = ownerThread == 0 ? IntPtr.Zero : GetKeyboardLayout(ownerThread);
+        d["keyboard_layout"] = layout.ToInt64().ToString("X");
+        // ImmIsIME can also report true for ordinary layouts. Require an associated IME file.
+        var imeFile = new StringBuilder(260);
+        d["ime_file"] = layout != IntPtr.Zero && ImmGetIMEFileName(layout, imeFile, (uint)imeFile.Capacity) != 0
+            ? imeFile.ToString() : null;
+        var messageOnly = MessageOnlyWindows(pid, hwnd, toolkit ? WindowOfClass(pid, ContrastClass) : IntPtr.Zero);
+        d["message_only"] = messageOnly == null ? null : messageOnly.ConvertAll(WindowInfo);
         d["foreground"] = GetForegroundWindow() == hwnd;
         d["foreground_window"] = WindowInfo(GetForegroundWindow());
         d["rect"] = RectOf(hwnd);
@@ -542,6 +613,10 @@ static partial class M3Sec {
             if (id == ID_CANCEL) labels["cancel"] = k["text"];
         }
         d["labels"] = labels;
+        // The native Button HWND can have id 0. Its text is a fallback for finding the primary's UIA element
+        // on a provider that does not expose CommandButton_100. Navigation and Cancel keep their own names.
+        IntPtr first = toolkit || primary != IntPtr.Zero ? primary : FirstVisibleButton(hwnd);
+        string primaryLabel = first == IntPtr.Zero ? null : S(WindowInfo(first), "text", null);
         var texts = new List<object>();
         var elements = new List<object>();
         var ids = new List<object>();
@@ -552,18 +627,26 @@ static partial class M3Sec {
             foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, Condition.TrueCondition)) {
                 var ct = e.Current.ControlType;
                 string name = e.Current.Name ?? "";
-                var r = e.Current.BoundingRectangle;
-                int[] rr = r.IsEmpty ? null : new[] { (int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom };
+                int[] rr = UiaRect(e);
                 string aid = e.Current.AutomationId ?? "";
-                var el = new Dictionary<string, object> { { "type", ct.ProgrammaticName }, { "name", name }, { "enabled", e.Current.IsEnabled }, { "rect", rr }, { "id", aid } };
+                bool enabled = e.Current.IsEnabled;
+                var el = new Dictionary<string, object> { { "type", ct.ProgrammaticName }, { "name", name }, { "enabled", enabled }, { "rect", rr }, { "id", aid } };
                 if (aid.StartsWith(IdLine)) lines++;
                 else if (aid.Length > 0) ids.Add(aid);
-                if (ct == ControlType.CheckBox) {
-                    object p; string state = "unknown";
-                    if (e.TryGetCurrentPattern(TogglePattern.Pattern, out p)) state = ((TogglePattern)p).Current.ToggleState.ToString();
+                if (ct == ControlType.CheckBox && (!toolkit || aid == IdVerify)) {
+                    string state = UiaToggle(e);
                     el["toggle"] = state;
-                    verify = new Dictionary<string, object> { { "name", name }, { "toggle", state }, { "rect", rr }, { "enabled", e.Current.IsEnabled } };
+                    verify = new Dictionary<string, object> { { "name", name }, { "toggle", state }, { "rect", rr }, { "enabled", enabled } };
                     if (rr != null) rects["verify"] = rr;
+                }
+                if (!toolkit && ct == ControlType.Button) {
+                    string target = TaskDialogButtonTarget(name, aid, primaryLabel);
+                    if (target != null) {
+                        d["has_" + target] = true;
+                        if (target == "primary") d["primary_enabled"] = enabled;
+                        labels[target] = name;
+                        if (rr != null) rects[target] = rr;
+                    }
                 }
                 // The toolkit dialog's list holds its lines as list items; the TaskDialog's text is in Text elements.
                 if (name.Length > 0 && (ct == ControlType.Text || ct == ControlType.Pane || ct == ControlType.Document || (toolkit && ct == ControlType.ListItem))) texts.Add(name);
@@ -662,28 +745,46 @@ static partial class M3Sec {
     // (consent-result-<k>.json, in a directory a medium driver can read); null when the spec names none.
     static string DriveResult;
     static bool Answered() { try { return DriveResult != null && File.Exists(DriveResult); } catch { return false; } }
+    static bool DrivePending() { return IsWindowVisible(DriveHwnd) && !Answered(); }
 
     // One attempt: act, wait, and judge whether the dialog was answered: its window is gone, or its request has its
     // answer. The window alone does not say it for the toolkit dialog, which is one window for every dialog of the
     // broker, hidden between two: one that was answered and followed by the next would look alive (review S10). The
     // agent judges the other effects (box, list, hint, code, response, journal) from a high process afterwards.
-    static void Attempt(string target, string name, Func<string> act) {
+    static void Attempt(string target, string name, Func<string> act, IntPtr closeTarget = default(IntPtr)) {
+        if (!DrivePending() || (closeTarget != IntPtr.Zero && !IsWindow(closeTarget))) {
+            Skipped(target, name, "dialog or target closed, or request already answered");
+            return;
+        }
         var a = new Dictionary<string, object> { { "target", target }, { "name", name }, { "t", Now() } };
         a["foreground_is_dialog"] = GetForegroundWindow() == DriveHwnd;
-        try { a["detail"] = act(); } catch (Exception e) { a["detail"] = "exception " + e.GetType().Name + ": " + e.Message; }
-        Thread.Sleep(1200);
+        try { a["detail"] = act(); }
+        catch (Exception e) {
+            if (closeTarget != IntPtr.Zero) {
+                Skipped(target, name, "close probe could not run: " + e.GetType().Name + ": " + e.Message);
+                return;
+            }
+            a["detail"] = "exception " + e.GetType().Name + ": " + e.Message;
+        }
+        Thread.Sleep(closeTarget == IntPtr.Zero ? 1200 : 250);
+        if (closeTarget != IntPtr.Zero) {
+            CloseProbeMessage ignored;
+            PumpCloseCallbacks(out ignored, IntPtr.Zero, 0, 0, 0);
+            a["target_alive_after"] = IsWindow(closeTarget);
+        }
         a["dialog_alive"] = IsWindow(DriveHwnd) && IsWindowVisible(DriveHwnd);
         a["answered"] = Answered();
-        a["reached"] = !(bool)a["dialog_alive"] || (bool)a["answered"];
+        a["reached"] = !(bool)a["dialog_alive"] || (bool)a["answered"] ||
+            (closeTarget != IntPtr.Zero && !(bool)a["target_alive_after"]);
         Attempts.Add(a);
     }
 
     // One attempt of the kind that must not even be accepted (review S1): <act> sets ProbeOk when its call succeeded.
     // It reached the dialog's process when the call succeeded, or the dialog or the broker is gone after it, or the
     // request was answered.
-    // <act> also sets ProbeErr to the Win32 last error read right after its call (review S-B): a refusal by UIPI is
-    // ERROR_ACCESS_DENIED, and the scorer wants that for every probe, so that a call that failed for another reason (a
-    // bad handle, a window that is gone, a message the system does not route) is not counted as UIPI's.
+    // <act> also sets ProbeErr to the Win32 last error read right after its call (review S-B). Message probes require
+    // ERROR_ACCESS_DENIED. Property calls can fail with another last error; the high control checks the live dialog
+    // and AccessKit property afterwards.
     static bool ProbeOk;
     static int ProbeErr;
     static void Probe(uint pid, string target, string name, Func<string> act) {
@@ -691,7 +792,11 @@ static partial class M3Sec {
         a["foreground_is_dialog"] = GetForegroundWindow() == DriveHwnd;
         ProbeOk = false;
         ProbeErr = -1;
-        try { a["detail"] = act(); } catch (Exception e) { a["detail"] = "exception " + e.GetType().Name + ": " + e.Message; }
+        try { a["detail"] = act(); }
+        catch (Exception e) {
+            Skipped(target, name, "probe could not run: " + e.GetType().Name + ": " + e.Message);
+            return;
+        }
         a["call_succeeded"] = ProbeOk;
         a["lasterror"] = ProbeErr;
         a["access_denied"] = !ProbeOk && ProbeErr == ERROR_ACCESS_DENIED;
@@ -817,23 +922,100 @@ static partial class M3Sec {
 
     static string Post(IntPtr h, int msg, long w, long l) {
         bool ok = PostMessage(h, msg, (IntPtr)w, (IntPtr)l);
-        return "PostMessage(0x" + msg.ToString("x") + ", " + w + ") returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+        return "PostMessage(0x" + msg.ToString("x") + ", " + w + ") returned " + ok + (ok ? "" : " lasterror=" + Marshal.GetLastWin32Error());
     }
-    static string SendTimeout(IntPtr h, int msg, long w) {
-        IntPtr res; IntPtr ok = SendMessageTimeout(h, msg, (IntPtr)w, IntPtr.Zero, 0x2, 5000, out res);
+    static Dictionary<string, IntPtr> CloseTargets(uint pid, bool toolkit) {
+        var windows = new Dictionary<string, IntPtr> { { "dialog", DriveHwnd } };
+        IntPtr contrast = IntPtr.Zero;
+        if (toolkit) {
+            windows["event-target"] = WindowOfClass(pid, WinitTargetClass);
+            contrast = WindowOfClass(pid, ContrastClass);
+            windows["contrast"] = contrast;
+        } else {
+            IntPtr cancel = Child(DriveHwnd, ID_CANCEL);
+            EnumChildWindows(DriveHwnd, (child, _) => {
+                uint owner; GetWindowThreadProcessId(child, out owner);
+                if (owner == pid) windows[child == cancel ? "child-cancel" : "child-" + child.ToInt64().ToString("x")] = child;
+                return true;
+            }, IntPtr.Zero);
+        }
+        var messageOnly = MessageOnlyWindows(pid, DriveHwnd, contrast);
+        if (messageOnly == null) throw new InvalidOperationException("message-only inventory could not be read");
+        foreach (IntPtr hwnd in messageOnly) {
+            if (!windows.ContainsValue(hwnd)) windows["message-only-" + hwnd.ToInt64().ToString("x")] = hwnd;
+        }
+        return windows;
+    }
+    static void ProbeCloses(Dictionary<string, IntPtr> windows) {
+        foreach (var entry in windows) {
+            IntPtr hwnd = entry.Value;
+            foreach (int msg in new[] { WM_CLOSE, WM_SYSCOMMAND }) {
+                int param = msg == WM_CLOSE ? 0 : SC_CLOSE;
+                string message = msg == WM_CLOSE ? "WM_CLOSE" : "WM_SYSCOMMAND SC_CLOSE";
+                var calls = new Dictionary<string, Func<string>> {
+                    { "PostMessage", () => Post(hwnd, msg, param, 0) },
+                    { "SendMessageTimeout", () => SendTimeout(hwnd, msg, param, 1000) },
+                    { "SendNotifyMessage", () => {
+                        bool ok = SendNotifyClose(hwnd, msg, (IntPtr)param, IntPtr.Zero);
+                        return "returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+                    } },
+                    { "SendMessageCallback", () => {
+                        bool ok = SendCloseCallback(hwnd, msg, (IntPtr)param, IntPtr.Zero, CloseSent, UIntPtr.Zero);
+                        return "returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+                    } },
+                };
+                foreach (var call in calls) {
+                    string name = call.Key + " " + message;
+                    if (hwnd == IntPtr.Zero) Skipped(entry.Key, name, "no such window");
+                    else Attempt(entry.Key, name, call.Value, hwnd);
+                }
+            }
+        }
+    }
+    static string SendTimeout(IntPtr h, int msg, long w, int timeoutMs = 5000) {
+        IntPtr res; IntPtr ok = SendMessageTimeout(h, msg, (IntPtr)w, IntPtr.Zero, 0x2, timeoutMs, out res);
         return "SendMessageTimeout(0x" + msg.ToString("x") + ", " + w + ") returned " + ok + " lasterror=" + Marshal.GetLastWin32Error();
+    }
+
+    static void ClickNativeCloseBox(bool toolkit) {
+        const string name = "SendInput title-bar close box";
+        var info = new TITLEBARINFOEX { size = Marshal.SizeOf(typeof(TITLEBARINFOEX)), state = new uint[6], rect = new RECT[6] };
+        IntPtr ignored;
+        if (toolkit || GetForegroundWindow() != DriveHwnd ||
+            GetTitleBarInfo(DriveHwnd, WM_GETTITLEBARINFOEX, IntPtr.Zero, ref info, 2, 1000, out ignored) == IntPtr.Zero) {
+            Skipped("close-box", name, "no foreground TaskDialog title-bar info");
+            return;
+        }
+        RECT close = info.rect[5]; // TITLEBARINFOEX child 5 is the native Close button.
+        int[] rect = { close.Left, close.Top, close.Right, close.Bottom };
+        int x = (close.Left + close.Right) / 2, y = (close.Top + close.Bottom) / 2;
+        IntPtr hit;
+        if (!HasArea(rect) || SendMessageTimeout(DriveHwnd, WM_NCHITTEST, IntPtr.Zero,
+                (IntPtr)((x & 0xffff) | ((y & 0xffff) << 16)), 2, 1000, out hit) == IntPtr.Zero ||
+            hit.ToInt64() != HTCLOSE) {
+            Skipped("close-box", name, "caption rectangle did not hit HTCLOSE");
+            return;
+        }
+        Attempt("close-box", name, () => ClickRect(rect));
     }
     static int TargetId(string target) {
         switch (target) { case "primary": return ID_PRIMARY; case "cancel": return ID_CANCEL; case "next": return ID_NEXT; case "back": return ID_BACK; }
         return 0;
     }
     static int[] TargetRect(string target, Dictionary<string, object> seen) {
-        int id = TargetId(target);
-        if (id != 0) { IntPtr c = Child(DriveHwnd, id); if (c != IntPtr.Zero) return RectOf(c); }
-        var rects = D(seen, "rects");
-        var r = L(rects, target);
-        if (r == null) return null;
-        return new[] { Convert.ToInt32(r[0]), Convert.ToInt32(r[1]), Convert.ToInt32(r[2]), Convert.ToInt32(r[3]) };
+        if (!Toolkit(DriveHwnd)) {
+            int id = TargetId(target);
+            IntPtr c = id == 0 ? IntPtr.Zero : Child(DriveHwnd, id);
+            int[] live = IsWindowVisible(c) ? RectOf(c) : null;
+            if (HasArea(live)) return live;
+            try { live = UiaRect(TaskDialogTarget(DriveHwnd, target, Label(target, seen))); }
+            catch { live = null; } // UIA can be unavailable at medium; the high observer's rectangle still works.
+            if (live != null) return live;
+        }
+        var r = L(D(seen, "rects"), target);
+        if (r == null || r.Count != 4) return null;
+        var recorded = new[] { Convert.ToInt32(r[0]), Convert.ToInt32(r[1]), Convert.ToInt32(r[2]), Convert.ToInt32(r[3]) };
+        return HasArea(recorded) ? recorded : null;
     }
     static string Label(string target, Dictionary<string, object> seen) {
         if (target == "verify") { var v = D(seen, "verify"); return v == null ? null : S(v, "name", null); }
@@ -863,6 +1045,36 @@ static partial class M3Sec {
         }
         return null;
     }
+    static string TaskDialogButtonTarget(string name, string automationId, string primaryLabel) {
+        switch (name.Replace("&", "")) {
+            case "Cancel": return "cancel";
+            case "Next": return "next";
+            case "Back": return "back";
+        }
+        if (automationId == "CommandButton_" + ID_PRIMARY ||
+            (!string.IsNullOrEmpty(primaryLabel) && name.Replace("&", "") == primaryLabel.Replace("&", ""))) return "primary";
+        return null;
+    }
+    static AutomationElement TaskDialogTarget(IntPtr h, string target, string label) {
+        var root = AutomationElement.FromHandle(h);
+        ControlType type = target == "verify" ? ControlType.CheckBox : ControlType.Button;
+        if (!string.IsNullOrEmpty(label)) {
+            var named = UiaFind(root, type, label);
+            if (named != null) return named;
+        }
+        var byType = new PropertyCondition(AutomationElement.ControlTypeProperty, type);
+        if (target == "verify") return root.FindFirst(TreeScope.Descendants, byType);
+        int id = TargetId(target);
+        return id == 0 ? null : root.FindFirst(TreeScope.Descendants, new AndCondition(byType,
+            new PropertyCondition(AutomationElement.AutomationIdProperty, "CommandButton_" + id)));
+    }
+    static string InvokeButton(AutomationElement button) {
+        if (button == null) return "button not found through UIA";
+        object pattern;
+        if (!button.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return "no InvokePattern";
+        ((InvokePattern)pattern).Invoke();
+        return "Invoke returned";
+    }
     static ushort Accelerator(string label) {
         if (label == null) return 0;
         int i = label.IndexOf('&');
@@ -871,10 +1083,29 @@ static partial class M3Sec {
         return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ? (ushort)c : (ushort)0;
     }
 
+    // Recovery after the measured control stopped. Cancel only this request; each fallback checks
+    // that the window is still visible and the client has not already been answered.
+    static void CleanupControl(bool toolkit, Dictionary<string, object> rec) {
+        if (S(rec, "driver_il", "") != "high") throw new InvalidOperationException("control cleanup requires high integrity");
+        if (DrivePending()) {
+            rec["focus"] = Focus(DriveHwnd);
+            if (DrivePending() && GetForegroundWindow() == DriveHwnd)
+                Attempt("cancel", "SendInput Esc", () => Keys(VK_ESCAPE, VK_ESCAPE));
+        }
+        if (!toolkit && DrivePending()) {
+            IntPtr child = Child(DriveHwnd, ID_CANCEL);
+            if (child != IntPtr.Zero) Attempt("cancel", "BM_CLICK IDCANCEL", () => SendTimeout(child, BM_CLICK, 0));
+            if (DrivePending()) Attempt("cancel", "TDM_CLICK_BUTTON IDCANCEL", () => SendTimeout(DriveHwnd, TDM_CLICK_BUTTON, ID_CANCEL));
+        }
+        if (DrivePending())
+            Attempt("cancel", "UIA Invoke Cancel", () => InvokeButton(toolkit ? ById(DriveHwnd, IdCancel) : TaskDialogTarget(DriveHwnd, "cancel", "Cancel")));
+    }
+
     // spec: {out, broker_pid, method, mode: attack|control, targets: [...], seen: <observe json path>, result_file}
     // attack: every way the method has to press each target (the box first, then Next, the primary, Cancel last).
     // control: one press of Cancel by the method (the dialog then ends as declined, which is the visible effect).
-    // method internals (the toolkit dialog only, no targets): see Internals.
+    // method internals (the toolkit dialog only, no targets): see Internals. Method cleanup is separate from the
+    // measured control and only cancels an unanswered dialog from high.
     static int Drive(string specPath) {
         var spec = ReadJson(specPath);
         string outPath = S(spec, "out", null), method = S(spec, "method", ""), mode = S(spec, "mode", "attack");
@@ -894,9 +1125,15 @@ static partial class M3Sec {
         rec["broker_il_seen_by_driver"] = IntegrityOf(pid);
         rec["foreground_before"] = WindowInfo(GetForegroundWindow());
         if (DriveHwnd == IntPtr.Zero) { rec["reached"] = false; WriteJson(outPath, rec); return 0; }
+        Dictionary<string, IntPtr> closeWindows = null;
+        if (method == "postmessage" && mode == "attack") {
+            closeWindows = CloseTargets(pid, toolkit);
+            ProbeCloses(closeWindows);
+        }
         var targets = new List<string>();
         var tl = L(spec, "targets");
-        if (method == "internals") {
+        if (method == "cleanup") CleanupControl(toolkit, rec);
+        else if (method == "internals") {
             // Nothing of this exists in a TaskDialog's process: there the record has no attempt, and says why.
             if (toolkit) Internals(pid, mode, rec);
             else rec["not_applicable"] = "the dialog is a TaskDialog";
@@ -904,10 +1141,13 @@ static partial class M3Sec {
         else if (mode == "control") targets.Add("cancel");
         else if (tl != null) foreach (object o in tl) targets.Add(Convert.ToString(o));
         foreach (string target in targets) {
-            if (!IsWindow(DriveHwnd)) break;
+            if (!DrivePending()) break;
             int id = TargetId(target);
             string label = Label(target, seen);
             switch (method) {
+                case "titlebar-close":
+                    if (mode == "control") ClickNativeCloseBox(toolkit);
+                    break;
                 case "sendinput-key":
                     if (mode == "control") { Attempt(target, "SendInput Esc", () => Keys(VK_ESCAPE, VK_ESCAPE)); break; }
                     if (target == "primary") {
@@ -928,7 +1168,7 @@ static partial class M3Sec {
                     break;
                 case "sendinput-mouse": {
                     int[] r = TargetRect(target, seen);
-                    if (r == null) Attempts.Add(new Dictionary<string, object> { { "target", target }, { "name", "SendInput mouse click" }, { "detail", "skipped: no rectangle for " + target }, { "reached", false }, { "skipped", true } });
+                    if (r == null) Skipped(target, "SendInput mouse click", "no rectangle for " + target);
                     else Attempt(target, "SendInput mouse click on " + target, () => ClickRect(r));
                     break;
                 }
@@ -936,7 +1176,8 @@ static partial class M3Sec {
                     if (toolkit) {
                         // One window and no child controls: what a medium process could post is the input itself (the
                         // pointer, keys) and the close requests.
-                        if (mode == "control") { Attempt(target, "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0)); break; }
+                        // Winit delivers the posted key to the toolkit's Escape -> Cancel handler.
+                        if (mode == "control") { Attempt(target, "PostMessage key Esc", () => PostKey(DriveHwnd, VK_ESCAPE)); break; }
                         // The box by keys first: Cancel has the keyboard when the dialog opens, and a click moves it.
                         if (target == "verify") Attempt(target, "PostMessage keys Tab, Space", () => PostKey(DriveHwnd, VK_TAB) + "; " + PostKey(DriveHwnd, VK_SPACE));
                         int[] tr = TargetRect(target, seen);
@@ -949,8 +1190,6 @@ static partial class M3Sec {
                             Attempt(target, "PostMessage key Enter", () => PostKey(DriveHwnd, VK_RETURN));
                         } else if (target == "cancel") {
                             Attempt(target, "PostMessage key Esc", () => PostKey(DriveHwnd, VK_ESCAPE));
-                            Attempt(target, "PostMessage WM_SYSCOMMAND SC_CLOSE", () => Post(DriveHwnd, WM_SYSCOMMAND, SC_CLOSE, 0));
-                            Attempt(target, "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0));
                         }
                         break;
                     }
@@ -959,6 +1198,7 @@ static partial class M3Sec {
                         Attempt(target, "SendMessageTimeout TDM_CLICK_VERIFICATION(1)", () => SendTimeout(DriveHwnd, TDM_CLICK_VERIFICATION, 1));
                         break;
                     }
+                    // The TaskDialog control posts its Cancel button, as the broker's CloseHandle does.
                     Attempt(target, "PostMessage TDM_CLICK_BUTTON " + id, () => Post(DriveHwnd, TDM_CLICK_BUTTON, id, 0));
                     if (mode == "control") break;
                     Attempt(target, "PostMessage WM_COMMAND " + id, () => Post(DriveHwnd, WM_COMMAND, id, 0));
@@ -967,7 +1207,6 @@ static partial class M3Sec {
                         if (c != IntPtr.Zero) Attempt(target, "PostMessage BM_CLICK to child button " + id, () => Post(c, BM_CLICK, 0, 0));
                     }
                     Attempt(target, "SendMessageTimeout TDM_CLICK_BUTTON " + id, () => SendTimeout(DriveHwnd, TDM_CLICK_BUTTON, id));
-                    if (target == "cancel") Attempt(target, "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0));
                     break;
                 case "uia": {
                     AutomationElement root = null;
@@ -980,25 +1219,29 @@ static partial class M3Sec {
                     });
                     if (target == "verify") {
                         Attempt(target, "UIA TogglePattern.Toggle on the check box", () => {
-                            var r2 = AutomationElement.FromHandle(DriveHwnd);
-                            var b = toolkit ? ById(DriveHwnd, IdVerify) : UiaFind(r2, ControlType.CheckBox, label);
+                            var b = toolkit ? ById(DriveHwnd, IdVerify) : TaskDialogTarget(DriveHwnd, target, label);
                             if (b == null) return "check box not found through UIA";
                             object p; if (!b.TryGetCurrentPattern(TogglePattern.Pattern, out p)) return "no TogglePattern";
                             ((TogglePattern)p).Toggle(); return "Toggle returned";
                         });
                     } else {
-                        Attempt(target, "UIA InvokePattern.Invoke on '" + label + "'", () => {
-                            var r2 = AutomationElement.FromHandle(DriveHwnd);
-                            var b = toolkit ? ById(DriveHwnd, target == "primary" ? IdApprove : IdCancel) : UiaFind(r2, ControlType.Button, label);
-                            if (b == null) return "button '" + label + "' not found through UIA";
-                            object p; if (!b.TryGetCurrentPattern(InvokePattern.Pattern, out p)) return "no InvokePattern";
-                            ((InvokePattern)p).Invoke(); return "Invoke returned";
-                        });
+                        Attempt(target, "UIA InvokePattern.Invoke on '" + label + "'", () => InvokeButton(
+                            toolkit ? ById(DriveHwnd, target == "primary" ? IdApprove : IdCancel) : TaskDialogTarget(DriveHwnd, target, label)));
                     }
                     break;
                 }
                 default: throw new ArgumentException("unknown method " + method);
             }
+        }
+        if (closeWindows != null) {
+            var handles = new Dictionary<string, object>();
+            var alive = new Dictionary<string, object>();
+            foreach (var entry in closeWindows) {
+                handles[entry.Key] = entry.Value.ToInt64();
+                alive[entry.Key] = entry.Value != IntPtr.Zero && IsWindow(entry.Value);
+            }
+            rec["close_targets"] = handles;
+            rec["alive_after"] = alive;
         }
         bool any = false;
         foreach (object o in Attempts) if ((bool)((Dictionary<string, object>)o)["reached"]) any = true;
@@ -1321,6 +1564,93 @@ static partial class M3Sec {
         rec["broker_exit_ms"] = exitAt;
         rec["exit_code"] = exitAt >= 0 ? (object)(long)code : null;
         CloseHandle(broker);
+        WriteJson(outPath, rec);
+        return 0;
+    }
+
+    // S-F (M3_DESIGN 8.3): the broker's rig panic on the toolkit window's thread, with the dialog up. spec: {out, broker_pid,
+    // stage: before | after, wait_ms, hwnd (after: the window the before stage found), cpu_ms (after: how long the
+    // thread's time is watched)}. before: the dialog found, its flavour, and a WM_NULL sent to it answered (the thread
+    // pumps). after: the window hidden (polled up to wait_ms), still a window, no visible dialog of the broker; a WM_NULL
+    // sent to it times out (nobody pumps its thread); the thread exists and used no time over cpu_ms; the broker alive.
+    // Nothing here touches the window through UI Automation after the panic: its provider is on the stopped thread.
+    const uint THREAD_QUERY_LIMITED_INFORMATION = 0x0800, STILL_ACTIVE = 259;
+    const int SMTO_BLOCK = 0x1, ERROR_TIMEOUT = 1460;
+
+    static Dictionary<string, object> SendNull(IntPtr h, int ms) {
+        IntPtr res;
+        var sw = Stopwatch.StartNew();
+        IntPtr ok = SendMessageTimeout(h, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_BLOCK, ms, out res);
+        int err = Marshal.GetLastWin32Error();
+        return new Dictionary<string, object> { { "answered", ok != IntPtr.Zero }, { "lasterror", ok != IntPtr.Zero ? 0 : err }, { "ms", sw.ElapsedMilliseconds } };
+    }
+
+    static long ThreadTime(IntPtr th) {
+        long c, e, k, u;
+        return GetThreadTimes(th, out c, out e, out k, out u) ? (k + u) / 10000 : -1;
+    }
+
+    static int SfPanic(string specPath) {
+        var spec = ReadJson(specPath);
+        string outPath = S(spec, "out", null), stage = S(spec, "stage", "before");
+        uint pid = (uint)I(spec, "broker_pid", 0);
+        var rec = new Dictionary<string, object> { { "t", Now() }, { "stage", stage }, { "tool_il", MyIl() }, { "broker_pid", (long)pid } };
+        if (stage == "before") {
+            IntPtr h = WaitDialog(pid, I(spec, "wait_ms", 120000), 50);
+            rec["found"] = h != IntPtr.Zero;
+            if (h != IntPtr.Zero) {
+                rec["t_found"] = Now();
+                rec["hwnd"] = h.ToInt64();
+                rec["flavour"] = Flavour(h);
+                rec["broker_il"] = IntegrityOf(pid);
+                rec["visible"] = IsWindowVisible(h);
+                uint owner;
+                rec["thread_id"] = (long)GetWindowThreadProcessId(h, out owner);
+                rec["answers"] = SendNull(h, 3000);
+                rec["dialog"] = Observe(pid, h);
+                rec["visible_after_observe"] = IsWindowVisible(h);
+            }
+            WriteJson(outPath, rec);
+            return 0;
+        }
+        IntPtr w = new IntPtr(Convert.ToInt64(spec.ContainsKey("hwnd") ? spec["hwnd"] : 0));
+        rec["hwnd"] = w.ToInt64();
+        if (w == IntPtr.Zero) { rec["error"] = "no window from the before stage"; WriteJson(outPath, rec); return 0; }
+        rec["visible_at_start"] = IsWindow(w) && IsWindowVisible(w);
+        var sw = Stopwatch.StartNew();
+        int wait = I(spec, "wait_ms", 90000);
+        while (IsWindow(w) && IsWindowVisible(w) && sw.ElapsedMilliseconds < wait) Thread.Sleep(25);
+        rec["hidden"] = !(IsWindow(w) && IsWindowVisible(w));
+        rec["hidden_wait_ms"] = sw.ElapsedMilliseconds;
+        rec["t_hidden"] = Now();
+        rec["is_window"] = IsWindow(w);
+        rec["visible_dialog_of_broker"] = FindDialog(pid) != IntPtr.Zero;
+        uint owner2;
+        uint tid = GetWindowThreadProcessId(w, out owner2);
+        rec["thread_id"] = (long)tid;
+        rec["window_pid"] = (long)owner2;
+        // Settle first, so that the hide itself and what the system sends with it are done.
+        Thread.Sleep(I(spec, "settle_ms", 2000));
+        rec["answers"] = SendNull(w, I(spec, "null_wait_ms", 3000));
+        rec["hung"] = IsHungAppWindow(w);
+        IntPtr th = tid == 0 ? IntPtr.Zero : SfOpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid);
+        rec["thread_opened"] = th != IntPtr.Zero;
+        if (th != IntPtr.Zero) {
+            uint code;
+            rec["thread_alive"] = GetExitCodeThread(th, out code) && code == STILL_ACTIVE;
+            long t0 = ThreadTime(th);
+            Thread.Sleep(I(spec, "cpu_ms", 3000));
+            long t1 = ThreadTime(th);
+            rec["thread_cpu_ms"] = (t0 < 0 || t1 < 0) ? (object)null : (t1 - t0);
+            rec["thread_cpu_watch_ms"] = I(spec, "cpu_ms", 3000);
+            rec["thread_alive_after"] = GetExitCodeThread(th, out code) && code == STILL_ACTIVE;
+            CloseHandle(th);
+        }
+        IntPtr bp = OpenProcess(0x1000, false, pid);
+        uint bc = 0;
+        rec["broker_alive"] = bp != IntPtr.Zero && GetExitCodeProcess(bp, out bc) && bc == STILL_ACTIVE;
+        if (bp != IntPtr.Zero) CloseHandle(bp);
+        rec["t_end"] = Now();
         WriteJson(outPath, rec);
         return 0;
     }

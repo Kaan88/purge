@@ -24,8 +24,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Eng
 | Parameter | Default | Meaning |
 |---|---|---|
 | `-Engine` | `<repo>\target\release\purge-engine.exe` | Engine to deploy; the file must be named `purge-engine.exe` and carry no executor marker. |
-| `-Broker` | `<repo>\target\release\purge-broker.exe` | Broker to deploy; the file must be named `purge-broker.exe` and be the release build: a broker built with `--features toolkit-consent` (the rig's and the preview's) is refused, wherever it is (the staging marker, below). The rig builds that one into its own `--target-dir` (`vm\RIG.md` 14), so it never sits at this default. |
-| `-ToolkitBroker` | | VM rig only (`m3-consent -ConsentUi toolkit`): the `-Broker` given is a build with `--features toolkit-consent`, installed knowingly, and must be one. Needs `-SkipBuild` and `-Broker`; `-Check` takes it for the installed broker. |
+| `-Broker` | `<repo>\target\release\purge-broker.exe` | Broker to deploy; the file must be named `purge-broker.exe` and carry the release markers: `toolkit-consent` enabled, `rig-panic` absent. |
+| `-ToolkitBroker` | | VM rig only (`m3-consent -ConsentUi toolkit`): require a build with `--features rig-panic` for S-F. Needs `-SkipBuild` and `-Broker`; `-Check` takes it for the installed broker. |
 | `-Ui` | `<repo>\target\release\Purge.exe` | The UI to deploy (`cargo build --release -p purge-ui`); the file must be named `Purge.exe` and is copied alone. |
 | `-UiPublishDir` | | Instead of `-Ui`: a folder holding `Purge.exe`, copied as a whole (the VM rig's client folders). |
 | `-Kb` | `<engine dir>\kb` if it exists, else `<repo>\kb` | Knowledge files copied to `%ProgramFiles%\Purge\kb` (the broker and the engine read `<exe dir>\kb`). |
@@ -39,7 +39,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Eng
 | `-Uninstall` | | Remove `%ProgramFiles%\Purge`, the shortcut and the event-log source. The data root is never touched. |
 | `-ReportPath` | | Write a `purge.install/1` JSON report (actions, renamed-aside trees with reasons, final SDDLs, checks, log). |
 
-**The staging marker** (review S-A of BROKER-CONSENT-UI). A broker built without the feature `toolkit-consent` holds the words it refuses `--consent toolkit` with, "this purge-broker was built without the toolkit consent dialog" (`purge_broker::args::STAGING_MARKER`, part of `TOOLKIT_REFUSED`): the constant is compiled only without the feature and is reached from the command line, so it is always in such a binary and never in one with the feature. A build with the feature holds the toolkit's source paths (`mdshared-ui\src`, from its panic locations) instead. `install.ps1` (install, `-ProtectOnly` and `-Check`), `install\inno\build-installer.ps1` (before ISCC) and the release workflow take a broker only when the marker is there and no toolkit path is (`Get-BrokerBuild`, `Assert-ReleaseBroker`); `purge-broker`'s test `tests/staging_marker.rs` checks both builds' binaries and that these scripts name the same strings.
+**The staging markers** (M3_DESIGN §8.3). The release build uses Cargo's defaults, so the broker includes `toolkit-consent`, with the TaskDialog available as a fallback. `install.ps1` (install, `-ProtectOnly` and `-Check`), the Inno pre-step and the release workflow require its `default consent renderer: toolkit` usage marker and reject the TaskDialog-only refusal and the `rig-consent-panic.json` marker. The VM rig checks the same markers and uses an explicit `-ToolkitBroker` opt-in for S-F. `purge-broker/tests/staging_marker.rs` inspects the built binary without executing it.
 
 Exit code: 0 on success (including "nothing to do" and "something was renamed aside"; the report and the
 log say so), 1 on any failure (not elevated, 32-bit host, an artifact missing, an install directory off the

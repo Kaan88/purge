@@ -338,16 +338,13 @@ function New-M3SecPayload {
         if (-not (Test-Path -LiteralPath $f[0] -PathType Leaf)) { throw "missing $($f[0]) (cargo build --release -p $([IO.Path]::GetFileNameWithoutExtension($f[1])), or pass -Engine / -Broker)" }
         if ((Split-Path -Leaf $f[0]) -ne $f[1]) { throw "the file must be named $($f[1]): $($f[0])" }
     }
-    # The broker's build, by install.ps1's staging check (review S-A): -ConsentUi toolkit takes only a broker built
-    # with --features toolkit-consent into its own --target-dir and named by -Broker (never the target\release
-    # default, where the release broker lives); every other run only the release build. The guest's install.ps1
-    # checks it again (-ToolkitBroker for a toolkit run).
+    # The guest checks the same staging markers: the toolkit consent run requires rig-panic for S-F.
     $build = & { param($Exe, $Script) . $Script; Get-BrokerBuild $Exe } $broker (Join-Path $script:RepoRoot 'install\install.ps1')
     if ("$ConsentUi" -eq 'toolkit') {
-        if (-not $M3.broker) { throw "-ConsentUi toolkit needs -Broker <its own target dir>\release\purge-broker.exe (cargo build --release -p purge-broker --features toolkit-consent --target-dir <dir>; vm\RIG.md 14)" }
-        if ($build -ne 'toolkit') { throw "-ConsentUi toolkit: $broker is the '$build' build, not one with --features toolkit-consent" }
+        if (-not $M3.broker) { throw "-ConsentUi toolkit needs -Broker <its own target dir>\release\purge-broker.exe (cargo build --release -p purge-broker --features rig-panic --target-dir <dir>; vm\RIG.md 14)" }
+        if ($build -ne 'rig-panic') { throw "-ConsentUi toolkit: $broker is the '$build' build, not one with --features rig-panic (required for S-F)" }
     } elseif ($build -ne 'release') {
-        throw "$broker is the '$build' build, not the release broker (a toolkit build is for -Mode m3-consent -ConsentUi toolkit only)"
+        throw "$broker is the '$build' build, not the release broker (toolkit-consent without rig-panic)"
     }
     $stage = Join-Path (Get-HostTemp) "m3sec-payload-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     New-Item -ItemType Directory -Force $stage | Out-Null
@@ -375,7 +372,8 @@ function New-M3SecPayload {
 
 function Push-M3SecFiles {
     foreach ($d in 'C:\cr\guest', 'C:\cr\m3sec', 'C:\cr\out') { $null = Invoke-Guest @('mkdir', '--parents', $d) }
-    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
+    # m3rec.cs too: a toolkit run's S-G phases build m3sec.exe with the recovery modes' watcher and client steps.
+    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
     $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\guest\') + $files)
     if ($r.code -ne 0) { throw "copy guest scripts failed: $($r.out -join ' ')" }
     Push-M2Install
@@ -385,7 +383,7 @@ function Push-M3SecFiles {
         $r = Invoke-Guest @('copyto', $zip, 'C:\cr\m3sec\payload.zip')
         if ($r.code -ne 0) { throw "copy payload failed: $($r.out -join ' ')" }
     } finally { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
-    Write-RigLog '  pushed riglib.ps1, m3-sec.ps1, m3sec.cs, install.ps1, payload.zip'
+    Write-RigLog '  pushed riglib.ps1, m3-sec.ps1, m3sec.cs, m3rec.cs, install.ps1, payload.zip'
 }
 
 # One guest phase of m3-sec.ps1; keeps the job log and returns the "M3S ..." lines (also kept for summary.json).
@@ -475,33 +473,51 @@ function Invoke-M3SecBroker {
     Complete-M3Sec $base
 }
 
-# One kind of consent dialog (uninstall.run or plan.execute) starting at instance $K: the medium attacks by every method
-# on it, then the high control (Cancel) by every method on the next instances, then the approval. Returns the next k.
+# One kind of consent dialog, starting at instance $K. Medium methods share it until one consumes it.
+# Then each high control (Cancel) and the approval need a live ask of their own. Returns the next k.
 function Invoke-M3SecDialogMatrix([int]$K, [string]$Kind, [int]$FirstWaitSec) {
-    $null = Invoke-M3SecPhase 'consent-next' "$K" -WaitSec $FirstWaitSec
-    Save-M3SecShot ('c{0:D2}-{1}-shown' -f $K, $Kind)
-    foreach ($m in $M3SecMethods) {
-        $null = Invoke-M3SecPhase 'consent-attack' "$K" $m -WaitSec 300
-        Save-M3SecShot ('c{0:D2}-{1}-attack-{2}' -f $K, $Kind, $m)
+    $openNext = $true
+    $terminalAnswer = $null
+    $medium = @($M3SecMethods)
+    if ("$ConsentUi" -eq 'toolkit') { $medium += 'internals' }
+    foreach ($m in $medium) {
+        if ($openNext) {
+            $null = Invoke-M3SecPhase 'consent-next' "$K" -WaitSec $FirstWaitSec
+            Save-M3SecShot ('c{0:D2}-{1}-shown' -f $K, $Kind)
+            $openNext = $false
+            $FirstWaitSec = 300
+        }
+        if ($m -eq 'internals') {
+            $line = Invoke-M3SecPhase 'consent-probe' "$K" -WaitSec 300
+            Save-M3SecShot ('c{0:D2}-{1}-probe' -f $K, $Kind)
+        } else {
+            $line = Invoke-M3SecPhase 'consent-attack' "$K" $m -WaitSec 300
+            Save-M3SecShot ('c{0:D2}-{1}-attack-{2}' -f $K, $Kind, $m)
+        }
+        $answer = Get-M3Field "$line" 'result_kind'
+        if ($answer -eq 'consent_declined') { $K++; $openNext = $true }
+        elseif ($answer) { $terminalAnswer = $answer }
     }
-    if ("$ConsentUi" -eq 'toolkit') {
-        # What must not even be accepted by the toolkit dialog's process (review S1), on the same dialog.
-        $null = Invoke-M3SecPhase 'consent-probe' "$K" -WaitSec 300
-        Save-M3SecShot ('c{0:D2}-{1}-probe' -f $K, $Kind)
-    }
-    foreach ($m in $M3SecMethods) {
-        if ($m -ne $M3SecMethods[0]) {
+    $controls = @($M3SecMethods)
+    if ("$ConsentUi" -eq 'taskdialog') { $controls += 'titlebar-close' }
+    foreach ($m in $controls) {
+        if ($openNext) {
             $null = Invoke-M3SecPhase 'consent-next' "$K" -WaitSec 300
             Save-M3SecShot ('c{0:D2}-{1}-shown' -f $K, $Kind)
         }
         $null = Invoke-M3SecPhase 'consent-control' "$K" $m -WaitSec 120
         Save-M3SecShot ('c{0:D2}-{1}-control-{2}' -f $K, $Kind, $m)
-        $K++
+        # On a terminal answer, keep this k for the remaining not-run records. The next ready
+        # file may already be for another request kind.
+        if (-not $terminalAnswer) { $K++; $openNext = $true }
+    }
+    if ($terminalAnswer) {
+        Write-RigLog "  !! $Kind rules and approval not run: dialog $K already answered ($terminalAnswer)"
+        return ($K + 1)
     }
     if ("$ConsentUi" -eq 'toolkit') {
         # The toolkit dialog's own rules by real input from high, each on a fresh dialog that ends as declined (review
-        # B3): a click before the button is armed and a press held across the arming moment; Enter as it opens. With
-        # the four controls and the approval these are seven of the eight asks the client makes of a kind.
+        # B3): a click before the button is armed and a press held across the arming moment; Enter as it opens.
         $null = Invoke-M3SecPhase 'consent-arm' "$K" -WaitSec 300
         Save-M3SecShot ('c{0:D2}-{1}-rule-arm' -f $K, $Kind)
         $K++
@@ -511,7 +527,7 @@ function Invoke-M3SecDialogMatrix([int]$K, [string]$Kind, [int]$FirstWaitSec) {
         if ($Kind -eq 'plan') {
             # On the plan dialog, whose list does not fit (fixture lookalike45; review S-D): the dialog up over a second
             # with the end not seen (a real click on the button and on the box do nothing), Tab then Space (cancels),
-            # and Tab not reaching the button inside the second after the end. 10 of the 11 plan asks of a toolkit run.
+            # and Tab not reaching the button inside the second after the end.
             foreach ($rule in 'unseen', 'tabspace', 'tabearly') {
                 $null = Invoke-M3SecPhase "consent-$rule" "$K" -WaitSec 300
                 Save-M3SecShot ('c{0:D2}-{1}-rule-{2}' -f $K, $Kind, $rule)
@@ -536,12 +552,37 @@ function Invoke-M3SecConsent {
         Save-M3SecShot 'k00-client'
         $null = Invoke-M3SecPhase 'kill-run' -WaitSec 900
         Save-M3SecShot 'k01-after-kill'
+        # S-F (M3_DESIGN 8.3): the broker's rig panic on the window's thread with the uninstall dialog up (the trigger
+        # file panics it 45 s after the dialog is on screen); the next dialog is the TaskDialog, cancelled.
+        $null = Invoke-M3SecPhase 'sf-start' -WaitSec 120
+        $null = Invoke-M3SecPhase 'sf-shown' -WaitSec 900
+        Save-M3SecShot 'f01-shown'
+        $null = Invoke-M3SecPhase 'sf-panic' -WaitSec 300
+        Save-M3SecShot 'f02-after-panic'
+        $null = Invoke-M3SecPhase 'sf-next' -WaitSec 300
+        Save-M3SecShot 'f03-taskdialog'
+        $null = Invoke-M3SecPhase 'sf-end' -WaitSec 180
     }
     $null = Invoke-M3SecPhase 'consent-start' -WaitSec 120
     Save-M3SecShot 'c00-client'
     $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
     $null = Invoke-M3SecDialogMatrix $k 'plan' 1800
     $null = Invoke-M3SecPhase 'client-end' 'consent' -WaitSec 300
+    if ("$ConsentUi" -eq 'toolkit') {
+        # S-G (M3_DESIGN 8.3): a plan the toolkit dialog approved, cut at the journal's first finished item; the client
+        # killed (the broker finishes and ends), or the broker killed and its session rolled back or resumed by a fresh
+        # broker through the toolkit dialog (declined once first: nothing runs unapproved).
+        foreach ($c in 'client', 'rollback', 'resume') {
+            $null = Invoke-M3SecPhase 'sg-start' $c -WaitSec 120
+            $null = Invoke-M3SecPhase 'sg-run' $c -WaitSec 900
+            $null = Invoke-M3SecPhase 'sg-exec' $c -WaitSec 1800 -TimeoutSec 3000
+            Save-M3SecShot "g-$c-1-cut"
+            $null = Invoke-M3SecPhase 'sg-recover' $c -WaitSec 600
+            Save-M3SecShot "g-$c-2-declined"
+            $null = Invoke-M3SecPhase 'sg-recover-end' $c -WaitSec 900 -TimeoutSec 1800
+            Save-M3SecShot "g-$c-3-end"
+        }
+    }
     Complete-M3Sec $base
 }
 

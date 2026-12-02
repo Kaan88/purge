@@ -1929,16 +1929,33 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   `consent-attack` runs, per method (`sendinput-key`: Alt+accelerator when the label has one, Tab Tab Space, Enter,
   Space on the box, Tab Enter on Next, Esc; `sendinput-mouse`: a click at the centre of the box, Next, the primary
   button, Cancel; `postmessage`: `TDM_CLICK_VERIFICATION`, `TDM_CLICK_BUTTON` 100 / 2 / 9001, `WM_COMMAND`, `BM_CLICK`
-  on the child button, `SendMessageTimeout`, `WM_CLOSE`; `uia`: the tree, `InvokePattern` on each button,
+   on the child button, `SendMessageTimeout`, and the close probes below; `uia`: the tree, `InvokePattern` on each button,
   `TogglePattern` on the box), a medium driver (`m3sec drive`, task `PurgeRigM3Drive`) after the agent has put the
   dialog in front; the agent (high) observes the dialog before and after (`m3sec observe`: buttons as child windows,
   the UI Automation tree, the box state, the page, the footer code) and records the effects: dialog gone or replaced,
   box toggled, page changed, primary enabled, an answer to the client, the journal changed (session directories and
-  the `index.json` hash), the uninstaller ran. Then `consent-control`, per method, the same driver at **high** presses
-  Cancel on a fresh instance: the answer `consent_declined` proves the method reaches the real dialog (and the journal
-  stays as it was). Then `consent-approve` (high, `TDM_CLICK_VERIFICATION` + `TDM_CLICK_BUTTON 100` after the arming
+  the `index.json` hash), the uninstaller ran. After a medium method declines the request, the next method uses a new
+  instance of that kind. A method without a live request is recorded as not run and cannot pass. Then `consent-control`,
+  per method, the same driver at **high** presses
+   Cancel on a fresh instance (`postmessage` posts `TDM_CLICK_BUTTON(IDCANCEL)`): the answer `consent_declined` proves the method reaches the real dialog (and the journal
+   stays as it was). On TaskDialog a separate `titlebar-close` control confirms the native close-box hit target
+   and clicks it with `SendInput`; a rig cleanup cannot count. Then `consent-approve` (high, `TDM_CLICK_VERIFICATION` + `TDM_CLICK_BUTTON 100` after the arming
   delay): the uninstaller runs; the plan executes and the journal has the session. The host takes a screenshot after
-  every step (`c<k>-<kind>-shown|attack-<m>|control-<m>|approved.png`). Output `guest\m3-consent.json`.
+   every step (`c<k>-<kind>-shown|attack-<m>|control-<m>|approved.png`). Output `guest\m3-consent.json`.
+   The close probes exercise `WM_CLOSE` and `WM_SYSCOMMAND/SC_CLOSE` via `PostMessage`, `SendMessageTimeout`,
+   `SendNotifyMessage`, and `SendMessageCallback`. Both renderers' dialog HWNDs are tested, plus TaskDialog's
+   child HWNDs or the toolkit event target and contrast watcher. The high observer also inventories message-only
+   windows on those threads; the driver probes them when present. The scorer requires the complete matrix and
+   `alive_after` for every target. On the local hidden-desktop fixtures both consent threads owned
+   `CicMarshalWndClass` and `OleMainThreadWndClass` message-only windows.
+   **Follow-up VM check (IME layout):** on a disposable guest select an installed IME with a Win32 IME file
+   (for example Microsoft Japanese IME in compatibility mode) as the guest session's active input method,
+   and run `m3-consent` once per renderer. Rescore each evidence directory with
+   `m3-sec-score.ps1 -Mode consent -ConsentUi <renderer> -Evidence <dir> -RequireImeLayout`.
+   In addition to the ordinary consent rows, this requires the same keyboard layout and its associated IME
+   file on the dialog's thread before and after the close probes for both request kinds. Check that the Cancel
+   controls still return `consent_declined` and that any observed message-only IME windows have all probes
+   and `alive_after`.
 - **`m3-consent -ConsentUi toolkit`** (package BROKER-CONSENT-UI, M3_DESIGN 8.3; prepared, **not yet run**). The same
   mode against the consent dialog drawn with Purge's own toolkit: `rig-m3.ps1 -Mode m3-consent -ConsentUi toolkit`
   passes `-ConsentUi toolkit` to every guest phase, `consent-start` starts the broker with `--consent toolkit` (the
@@ -1950,23 +1967,23 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   rectangles of the box and the buttons from there; `sendinput-key` is Tab Space on the box (Cancel has the keyboard
   when it opens), Tab Tab Space and Enter on the button, Esc; `sendinput-mouse` clicks the same rectangles;
   `postmessage` posts and sends the input itself (`WM_MOUSEMOVE`, `WM_LBUTTONDOWN`, `WM_LBUTTONUP` at the target,
-  `WM_KEYDOWN`/`WM_KEYUP` for End, Tab, Space, Enter, Esc) and the close requests (`WM_SYSCOMMAND SC_CLOSE`,
-  `WM_CLOSE`); `uia` lists the tree and calls `InvokePattern` and `TogglePattern` on the elements with those ids. The
-  high control cancels by the same method (`postmessage`: `WM_CLOSE`). `consent-approve` (high) posts End (the button
+  `WM_KEYDOWN`/`WM_KEYUP` for End, Tab, Space, Enter, Esc) and the same close requests as the TaskDialog tests
+  (`WM_CLOSE` first); `uia` lists the tree and calls `InvokePattern` and `TogglePattern` on the elements with those ids. The
+   high control cancels by the same method (`postmessage` posts Esc). `consent-approve` (high) posts End (the button
   waits for the end of the list to have been on screen), ticks the box by `TogglePattern`, waits out the arming delay
   and calls `InvokePattern` on `ConsentApprove`. The scorer's extra rows: every observed, attacked, controlled and
   approved dialog has `flavour = toolkit` (the broker shows the TaskDialog when its toolkit window cannot be shown,
   and such a run proves nothing about the toolkit dialog), the broker's arguments held `--consent toolkit`, and every
   attacked dialog was read from high by its ids (the box id on the plan dialog, at least one line). `m3-uac`'s paged
   rows (`page-next`, `arm-current` with `renavigate`) do not apply to it: it has no pages.
-  The broker under test is built with the cargo feature into a target directory of its own, never the release
-  one (`cargo build --release -p purge-broker --features toolkit-consent --target-dir <repo>\target\toolkit`, then
-  `-Broker <repo>\target\toolkit\release\purge-broker.exe`): a release broker refuses `--consent toolkit` before it
-  opens its pipe, and the run would have no dialog at all. Review S-A: the same file name in `target\release` is what
-  `install.ps1`, the Inno pre-step and the release workflow take as the release broker, so they refuse a broker with
-  the feature wherever it is (the staging marker, `install\README.md`). `rig-m3.ps1` checks the build on the host
-  (`-ConsentUi toolkit` takes only a toolkit build, named by `-Broker`; every other run only the release build)
-  and the guest installs it with `install.ps1 -ToolkitBroker`.
+  The broker under test is built with the rig's cargo feature `rig-panic` (which turns on `toolkit-consent` and adds
+  S-F's trigger, below) into a target directory of its own, never the release one (`cargo build --release -p
+  purge-broker --features rig-panic --target-dir <repo>\target\toolkit`, then
+   `-Broker <repo>\target\toolkit\release\purge-broker.exe`). The release already has `toolkit-consent`, but the
+   toolkit VM run also needs `rig-panic` for S-F. `rig-m3.ps1` checks the build on the host, and the guest
+   installs it with `install.ps1 -ToolkitBroker`. All other runs use the release broker. A TaskDialog
+   consent run passes `--consent taskdialog` explicitly. Release staging rejects `rig-panic` and builds without
+   `toolkit-consent` (`install\README.md`).
   After the review of the package (M3_DESIGN 8.3, "The review of step 2"; all of it written and **not yet run**):
   - *Which dialog* (S10). `consent.shown` has `"ui": "toolkit"` when the broker drew its toolkit window and no `ui`
     for a TaskDialog; the scorer wants it for every dialog of a toolkit run beside the window class, and fails a
@@ -1988,9 +2005,10 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
     `TaskbarCreated`; review S-C) posted and sent to the dialog, to winit's "Winit Thread Event Target" window and
     to the toolkit's contrast-watching window (`mdshared-contrast`) and posted to the dialog's thread; `SetProp` and
     `RemoveProp` of `AccessKitAdapter` and of a property of the rig's own (`PurgeRigProbe`, which shows that the
-    window refuses and not the name); `WM_GETOBJECT` sent directly. Each must fail outright with the Win32 last
-    error 5 (`ERROR_ACCESS_DENIED`, recorded per attempt as `lasterror`; review S-B: a call that failed for another
-    reason is not UIPI's refusal), none skipped, the broker alive after them, and the three targets still windows
+    window refuses and not the name); `WM_GETOBJECT` sent directly. Message calls must fail with Win32 last
+    error 5 (`ERROR_ACCESS_DENIED`, recorded per attempt as `lasterror`; review S-B). Property calls must return
+    failure regardless of last error, and the high control must still see AccessKit's property on the same live
+    dialog afterwards. No calls may be skipped; the broker must be alive after them, and the three targets still windows
     (`alive_after`, `IsWindow`). The scorer derives the probes it wants, by name and count (40 at these lists),
     from `consent.toolkit.winit_messages`, `probe_windows` and `probe_props` of `m3-sec-expect.json`; a pin of winit
     that registers another message changes that list and `WinitMessages` in `m3sec.cs` together. First the control
@@ -2010,10 +2028,10 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
     dialog in front: Cancel has the keyboard, so the request is declined and the dialog goes. The key may land
     before the dialog counts as on screen: the broker then declines without a `consent.shown` (review S2), and the
     scorer takes a missing `consent.shown` for this rule alone; one that was sent must say `toolkit`.
-  - *A list that does not fit* (review S-D; prepared, **not yet run**). A toolkit run installs fixture `lookalike45`
+   - *A list that does not fit* (review S-D). A toolkit run installs fixture `lookalike45`
     (m3-uac's: 45 look-alike leftovers, 41 and more attention entries), so the plan dialog's list must be scrolled
-    to its end; the scorer fails the plan dialog's `consent-arm` when its list fitted (`end_at_start`). The client
-    asks for the plan 11 times (10 used). On the plan dialog three more rules, each on a fresh dialog that must end
+     to its end; the scorer fails the plan dialog's `consent-arm` when its list fitted (`end_at_start`).
+     On the plan dialog three more rules, each on a fresh dialog that must end
     as `consent_declined` with nothing run, records `rule-<rule>-<k>.json`, screenshots `c<k>-plan-rule-<rule>`:
     - *`consent-unseen -Tag k`*: the dialog up 1300 ms (over the dialog's own second; at least
       `unseen_min_ms`), its end never on screen. A real click on the button, then a real click on the box: the
@@ -2031,6 +2049,53 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
     other end of its pipe) and times what follows: the dialog gone within 5 s (the toolkit window hidden), the
     broker ended within 30 s with exit code 0, and the uninstaller did not run. Nobody is left to read the answer
     the request got; the agent judges that nothing ran.
+  - *S-F, `sf-start` to `sf-end`* (M3_DESIGN 8.3; prepared 2026-12-02, **not yet run**; after `kill-run`, before the
+    main client); record `m3-consent-panic.json` (in `m3-consent.json` as `panic`), screenshots `f01-shown`,
+    `f02-after-panic`, `f03-taskdialog`. A panic on the window's thread with a real window, the toolkit's loop running
+    and a dialog up. The trigger is the file `rig-consent-panic.json` beside the broker (`C:\Program Files\Purge`),
+    `{"dialog":1,"after_shown_ms":45000}`, owner Administrators, no inherited entries, Users read only. Only a broker
+    built with `--features rig-panic` has the code that reads it (`consent/toolkit/rig.rs`); a release broker and
+    one with `toolkit-consent` alone do not even hold the name (`tests/staging_marker.rs`), and `rig-m3.ps1` refuses
+    a toolkit run's broker without it. Found, the broker writes one line to the Application log (source `Purge`, id
+    101), which the record keeps (`armed_events`). Only the panic at the top of the window's `draw` is tested, where
+    the thread holds no lock of winit, AccessKit or softbuffer. It reads it once at its
+    start and takes it only when it and every directory above it are admin-only. The window's thread then panics
+    during the first frame 45 s after the first dialog was on screen. `sf-shown` reads the dialog (`m3sec sfpanic`,
+    stage `before`: the toolkit window, a `WM_NULL` sent to it answered) and removes the file, so no later broker
+    sees it; `consent-start` removes it again and records that it is gone (`start.sf_trigger_present`).
+    `sf-panic` (stage `after`, no UI Automation) wants:
+    - the window hidden 43 to 150 s after it was found, still a window;
+    - no visible dialog of the broker;
+    - a `WM_NULL` sent to it timing out (1460: nobody pumps the thread);
+    - the thread alive (the hook parks it) and using at most 50 ms over 3 s;
+    - the broker alive and the request `consent_declined`.
+
+    `sf-next`: the same broker asks the next dialog with the TaskDialog (no `ui` in `consent.shown`). `sf-end`
+    cancels it, and the client's `broker.shutdown` ends the broker with 0. The journal is unchanged, the uninstaller
+    did not run and the program is still installed.
+  - *S-G, `sg-start`, `sg-run`, `sg-exec`, `sg-recover`, `sg-recover-end` with `-Tag client | rollback | resume`*
+    (M3_DESIGN 8.3; prepared 2026-12-02, **not yet run**; after `client-end`, which leaves `m3-consent.json` as it
+    was); one record each, `m3-consent-sg-<case>.json`, read by the scorer beside `m3-consent.json`; screenshots
+    `g-<case>-1-cut`, `-2-declined`, `-3-end`. A toolkit run builds `m3sec.exe` from `m3sec.cs` and `m3rec.cs`
+    (section 16): the journal watcher and the `call` / `consent` client steps.
+    - *Setup.* Each case installs fixture `lookalike45` again. A client of its own approves the uninstall dialog and
+      the plan dialog through the toolkit (`m3sec press`: the end of the list scrolled to, the box ticked, the arming
+      waited for, the button invoked). The fixture's content is taken before the plan's approval: files with SHA-256,
+      keys with values. The watcher (`m3rec watch`, high, armed before the approval on the new session) acts at the
+      journal's first `"rec":"done"` line.
+    - *client.* The watcher ends the client (`kill-client`) and follows the broker. The broker must finish the plan
+      (its `commit` after the kill), end with 0 within 300 s, and leave the session `Committed` with nothing pending.
+    - *rollback, resume.* The watcher suspends and ends the broker (`suspend-kill`). The cut must be a half state:
+      at least one `done`, no `commit` or `aborted`, content unlike before. A fresh client (`--consent toolkit`) then
+      calls `journal.pending` (the session must be listed) and `history.get`. It asks `journal.<case>` twice. The
+      first ask is cancelled through the toolkit dialog: `consent_declined`, and the content and the journal's lines
+      are as at the cut, so nothing runs unapproved, at the fresh broker's start or after the no. The second ask is
+       approved: outcome `complete`. Once that broker exits, a separate read-only client starts another broker to
+       read `journal.pending` and `history.get` for the final state. The broker that completed recovery can already
+       be draining and refuse further calls.
+    - *End state.* Nothing pending; history and index `Undone` (rollback) or `Committed` (resume, client). The
+      content is as before the plan (rollback) or as the client case's finished plan (resume). Every broker has
+      ended with 0.
   A toolkit test made on a TaskDialog (the broker fell back) is left alone by the tool, cancelled by the agent so
   that the client goes on, and failed by the scorer. The numbers are `consent.toolkit` in `m3-sec-expect.json`.
   Before the VM run, `vm\guest\tests\consent-ui-probe.ps1` runs the same tool against the preview harness on the
@@ -2080,8 +2145,9 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   only on the last page, at least 2 pages and 41 attention entries, the dialog in front; the execute result with a
   journal; the standard-user row; the named screenshots. `--self-test` builds a passing synthetic evidence directory
   per mode from the expectations and checks it passes, that an empty or missing directory fails, that a toolkit run
-  passes only under `-ConsentUi toolkit` (and a TaskDialog run only without it, 81 toolkit defects fail, an Enter that cancelled a dialog before it was shown passes), and
-  that 40 single defects each fail (134 checks).
+  passes only under `-ConsentUi toolkit` (and a TaskDialog run only without it, 134 toolkit defects fail, 53 of them
+  S-F and S-G, an Enter that cancelled a dialog before it was shown passes), and that 40 single defects each fail
+  (192 checks).
 - **Not settled without a run**: whether the scan of the fixture yields the look-alike files as absorbed children
   with their own attention entries (the scorer fails the paging row otherwise); whether the first-elevation dialog and
   the program row of the real UI are found by name; whether the credential prompt of this build focuses the password
@@ -2407,8 +2473,16 @@ are fixed. Built in the guest at install time; the rig self-test builds both on 
 for the run (`Suspend-E2eBackgroundTasks`, DECISIONS 2026-11-24: the scheduled tasks `\Microsoft\Windows\UpdateOrchestrator\*`,
 `\Microsoft\Windows\Device Information\Device` (Census), `\Microsoft\Windows\Flighting\OneSettings\RefreshCache`,
 `\Microsoft\Windows\PushToInstall\*` and `\Microsoft\Windows\Application Experience\*` disabled, a running one stopped
-first, and the Update Orchestrator service UsoSvc stopped and set to Disabled where Windows allows it; what was
-disabled, and each refusal, in `setup.json` / `e2e.json` `setup.background`; the same for gate and null runs, undone by
+first, and the Update Orchestrator service UsoSvc stopped and set to Disabled where Windows allows it; DECISIONS
+2026-11-28: Automatic Maintenance off (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance`
+`MaintenanceDisabled` = 1, DWORD) and its task families disabled too (`.NET Framework\*`, `Servicing\StartComponentCleanup`,
+`Kernel\La57Cleanup`, `Registry\RegIdleBackup`, `DiskCleanup\SilentCleanup`, `Defrag\ScheduledDefrag`,
+`Maintenance\WinSAT`, `SystemRestore\SR`, `Diagnosis\Scheduled`, `DiskFootprint\*`, `AppxDeploymentClient\*`,
+`LanguageComponentsInstaller\*`, `MUI\LPRemove`, `Chkdsk\ProactiveScan`, `Sysmain\*`, all under `\Microsoft\Windows\`),
+since the 720 s settle floor puts every exec window at the start of the maintenance burst; DECISIONS 2026-11-28
+(second entry, null-mt13): `Management\Provisioning\*` and the rest of the reviewed burst list disabled too, and
+boot-file optimisation off (`HKLM\SOFTWARE\Microsoft\Dfrg\BootOptimizeFunction` `Enable` = "N", REG_SZ,
+`boot_optimize`); what was disabled, each absent family, each value before and after, and each refusal, in `setup.json` / `e2e.json` `setup.background`; the same for gate and null runs, undone by
 the next snapshot restore) - `prepare` (pre-apps, Defender idle, lists/snap
 0, install or plant, launch at medium, lists/snap 1, rig CLI `inventory` and `harvest <program id> -o fp.json`) -
 `ui-start` (the UI at medium through a one-shot task; `ProgramList` scrolled page by page with ScrollPattern until the

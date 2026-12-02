@@ -128,7 +128,8 @@ The broker keeps a handle to the parent process from step 4 on. The pid cannot b
 | `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` is the first call in `main` | (no failure path) |
 | The process token is elevated | exit, code `not_elevated` |
 | Own directory: on the system volume, no reparse point on the path, every ancestor writable by administrators only | exit, code `install_untrusted` |
-| Data root = known folder ProgramData + `\Purge` (never the environment); `StorageRoots::installed().check()` passes | exit, code `store_integrity` |
+| The environment is replaced by the machine block (the uninstallers' clean environment: registry machine values, `PATH` reduced to admin-only directories, the user's profile variables), `SystemRoot`/`windir`/`SystemDrive` from the running Windows, `USERNAME` from the token, `TEMP`/`TMP` = `<Windows>\SystemTemp` or else the Windows directory (either admin-only); the caller's block is dropped whole first and the result read back. Added 2026-11-25 as defence in depth: m3-broker `env-planted` found shell `Caches` databases in a planted `ProgramData`, but the caller's `ShellExecuteEx` wrote them before the broker existed | exit, code `install_untrusted` |
+| Data root = known folder ProgramData + `\Purge` (never the environment); `StorageRoots::installed().check()` passes, and `sessions\index.json`, when present, passes the `Index` rule without being renamed aside (added 2026-11-25, m3-broker `index-user-writable`) | exit, code `store_integrity` |
 | KB and baselines = `<own directory>\kb`. `PURGE_KB_DIR` is not read. | (none) |
 | Standard handles are closed; `ShellExecuteExW` inherits no others | (none) |
 
@@ -195,7 +196,7 @@ against automation and against a standard user. It is not a sandbox for the admi
 
 | # | Threat | Answer | Test |
 |---|---|---|---|
-| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI blocks input and messages from below. Cancel is the default button. No owner window from another process. **With the toolkit dialog (8.3; a build with `toolkit-consent` only) what UIPI guards is more than a button**: winit calls the closure whose address is the WPARAM of its registered message `Winit::ExecMsg`, and AccessKit takes the address of its adapter from the window property `AccessKitAdapter`. Whatever gets a message or a property past UIPI (a UIAccess process, a UIPI bypass) gets code run as the administrator there; on the TaskDialog it gets a click on a dialog whose words the user can still read. The mitigation is the same UIPI and nothing in Purge's code adds to it; this is one more reason the toolkit dialog is not in a release | VM `m3-consent`: `SendInput`, `PostMessage`, UI Automation Invoke from medium fail; the same from high succeeds (control). `-ConsentUi toolkit` also (review S1): from medium, winit's three registered messages posted to the dialog, to winit's event-target window, to the toolkit's contrast-watching window and to the dialog's thread, `SetProp`/`RemoveProp` of `AccessKitAdapter`, and a direct `WM_GETOBJECT` must each fail outright, while the same calls from high with a message and a property that mean nothing succeed |
+| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI guards it against input and messages from below. Both renderers also filter queued and cross-thread sent close commands (8.3). Cancel is the default button. No owner window from another process. **The toolkit renderer relies on UIPI for winit's registered messages and AccessKit's `AccessKitAdapter` window property.** Bypassing UIPI on these paths could run code as the administrator. Purge adds no mitigation on those paths; their VM checks remain required for the toolkit release default. | VM `m3-consent`: input, window messages and UI Automation Invoke from medium must have no effect; high controls reach Cancel (8.3). `-ConsentUi toolkit` also (review S1): from medium, winit's registered messages and a direct `WM_GETOBJECT` must fail with error 5; `SetProp`/`RemoveProp` must fail, and the high control afterwards must still find AccessKit's property on the same live dialog |
 | T2 | A medium process starts its own broker and talks to it | Client check of 3.3 step 4: pid, creation time, image `<own dir>\Purge.exe`, same account. An accepted client still sends ids only, and every change outside Purge's store still ends in the dialog (B4; a recovery that only writes Purge's own records runs without one, review M3-R2 point 2). | VM `m3-broker`: wrong pid, wrong creation time, a copy of `Purge.exe` elsewhere, a second client |
 | T3 | The client supplies evidence (BL-R1 N5) | No request type has a field for a path, target, fingerprint, scan or plan. Requests hold ids, enums, booleans and integers. Unknown fields are refused. | ci: a schema walk over every broker request type; a fuzz of extra fields |
 | T4 | Plan tampering between consent and execution | The plan lives only in broker memory. The dialog and the executor use one frozen `BoundPlan`. The act-time gates re-check every item. | ci: `plan.execute` on a plan id of another scan, a reused plan id, a changed selection |
@@ -503,13 +504,10 @@ The user's decision: the consent dialog is drawn with Purge's own toolkit (`mdsh
 built on), so that it looks like the application. It stays in the elevated `purge-broker.exe`: that is the boundary
 of T1. Plan: (1) built behind a switch, the TaskDialog kept as the default and as the fall back; (2) a security
 review; (3) the VM mode `m3-consent` against it (`-ConsentUi toolkit`, RIG.md 14); (4) only then the default.
-**Step 2 was made (2026-11-25: 3 blockers, 10 should-fix; "The review of step 2" below says what became of each) and
-is not passed: B1's toolkit half landed (TK-1, toolkit `aff4312`, 2026-11-28) and the dialog draws with three fixed
-font files since; S-E of the second review is fixed and the four items the review of TK-1's adoption left to decide
-are decided (both 2026-11-28, branch `broker/consent-rules`); S-F and S-G are deferred until after 1.0 (they need a real
-elevated broker or the VM). Steps 3 and 4 are open. Until all pass, the TaskDialog of 8.1 is the only dialog a
-release has, 1.0 included: the toolkit dialog is compiled only with the cargo feature `toolkit-consent`, which no
-release build turns on (see "The switch").**
+**Step 4 is prepared for 1.0 and awaits Fable approval.** The release build defaults to the toolkit
+renderer and keeps the TaskDialog of 8.1 for fallback and explicit selection. The close guard's merged
+head `7470c53` passed the final VM pair (`consent-td7` 32/32 and `consent-tk6` 59/59). See DECISIONS
+for the review history and the combining-mark prerequisite.
 
 Code: `bins/purge-broker/src/consent/sheet.rs` (the view as one sheet) and `consent/toolkit/` (`state` the rules,
 `look` the colours, `draw` measuring and drawing, `access` UI Automation, `app` the window, `service` the threads and
@@ -530,7 +528,7 @@ the end of the list to continue.", "Scroll through every marked item to continue
 
 | 8.1 (TaskDialog) | Toolkit dialog |
 |---|---|
-| Cancel is the default; Esc, Alt+F4 and the close box mean Cancel | Cancel has the keyboard when it opens, and shows it; Enter and Space press what has the keyboard, so on open they cancel; Esc, Alt+F4, the title row's close box and the taskbar's "Close window" cancel |
+| Cancel is the default; Esc, Alt+F4 and the close box mean Cancel. Taskbar "Close window" and system-menu "Close" do not cancel | The same. Cancel has the keyboard when it opens, and shows it; Enter and Space press what has the keyboard, so on open they cancel |
 | The primary button is armed a second after its page shows | Enabled only 1 s (`state::ARM_DELAY`) after the dialog is first on screen, by the clock at the moment of the press, not by what was drawn. On screen means: a frame of this dialog was drawn for the visible window and presented, and the clock was read after that (review S5), not when a frame was still to be drawn |
 | The primary button exists only on the last page, and the delay starts again when that page shows | Enabled only once the end of the list has been on screen, and 1 s after it first was (a list that fits: with the dialog). So End and a click at once press nothing, however long the dialog has been up (review S6) |
 | Every attention entry is on a page that must be shown before the last one (Next, never a jump) | Enabled only once **every attention row** has been on screen, and 1 s after the last of them first was (review S-E). A row has been on screen when every part of it has been inside the list's viewport, in one frame or over several (`state::Prompt::saw_rows`, told by the window after each frame it lays out: `draw::saw`, `Layout::parts_in_view`); a part that touches the edge by up to 1 px counts (`SEEN_SLACK`). A row that fits must be wholly in view once; a row taller than the list is read part by part, with no part skipped. End, a drag of the thumb or a flung wheel reads none of the rows it passed over: the end is seen, the hint says "Scroll through every marked item to continue.", and the skipped rows must be scrolled back to (Page Up from the end reads them as well as Page Down from the top). A key moves the list by a line (40 px) or a page (the list less a line), but never by more than the list is tall (`Layout::scrolled`), so the keyboard alone reads every row in any window size. Measured again (another scale or size: the window's `Scale` and `Resize` events, `app::Open::remeasure`, review S7 of the Fable review of the rules), what was seen of a row not yet wholly seen is forgotten; rows already read stay read. Once the end was seen with rows unread, the scroll bar's track has a tick in the warning colour where each unread row is (review N8), so they are found again. Only attention rows are tracked: the summary and the other items are what the TaskDialog folds behind "Show details" |
@@ -540,16 +538,50 @@ the end of the list to continue.", "Scroll through every marked item to continue
 | A disabled button takes no click | A click is a press and a release on the same control; on the button that approves it must have been enabled when the pointer went down too, so a press begun on the disabled button and let go after it armed presses nothing |
 | `SetForegroundWindow` on creation, a flash when refused; centred on the cursor's monitor | The same (`purge_win::topwindow`), once per dialog; no input is synthesised to take the foreground |
 | Parent gone or pipe broken: closed as Cancel (3.6) | The request is answered `Declined` by the `Closer` itself, without waiting for the window; the window is told to take the dialog down |
-| A dialog that cannot be shown counts as Cancel | A toolkit window that cannot be shown is the **TaskDialog** for that dialog (never an approval): no window or surface, the three font files could not be read (`toolkit::fonts`; then for every later dialog too), reading or checking them or the first measuring panicked, fonts that cannot draw the dialog's own words or a line it would have to draw, not on screen within 10 s (`service::SHOW_WAIT`), or the window's thread died before the dialog was up. Died while it was up: `Declined`, and the window is hidden at once (review S4) |
+| A dialog that cannot be shown counts as Cancel | A toolkit window that cannot be shown is the **TaskDialog** for that dialog (never an approval): no window, surface or close filter, the three font files could not be read (`toolkit::fonts`; then for every later dialog too), reading or checking them or the first measuring panicked, fonts that cannot draw the dialog's own words or a line it would have to draw, not on screen within 10 s (`service::SHOW_WAIT`), or the window's thread died before the dialog was up. Died while it was up: `Declined`, and the window is hidden at once (review S4) |
 | Esc before the dialog is drawn | A key reaches a window before its first frame does. A cancel (Esc, Enter on Cancel, Alt+F4) that comes before the dialog was on screen is `Declined`, and the request is not told that a dialog was shown: no `consent.shown`, and no TaskDialog asked afterwards (review S2). An approval before it is on screen is nobody's |
 | The dialog is always a window on screen | The window has the close box only, no minimise box, and one size. If something minimises it all the same it is restored before a dialog is put in it or taken down: the host draws nothing in a minimised window, so a dialog there would never count as shown and one taken down there would keep its words (review S8) |
 | `Approved` only for the primary button with the box ticked | `Approved` only from `state::Prompt::press(Approve)` under the rules above, for the job at the desk, once, and only while it is on screen (`service`) |
 
 `consent.shown` is sent when the dialog is on screen, as before; the code in the footer is the view's. For the toolkit
-window it also has `"ui": "toolkit"` (`purge_rpc::ConsentRenderer`); for the TaskDialog the member is left out, so a
-release broker's line is what it always was. The window that drew the dialog says which it is, so a toolkit dialog
+window it also has `"ui": "toolkit"` (`purge_rpc::ConsentRenderer`); for the TaskDialog the member is left out.
+The window that drew the dialog says which it is, so a toolkit dialog
 that fell back to the TaskDialog is not reported as the toolkit's (review S10). A client shows the same state for
 both; the member is for the rig.
+
+**Remote closes (coordinator, 2026-12-02).** In `consent-tk1` and `consent-td4`, a medium process posted `SC_CLOSE`
+to each elevated prompt and the prompts declined. Killing the client can still cancel its request (3.6);
+the dialog itself must resist cancellation from medium. Both renderers share the thread-local
+[`WH_GETMESSAGE`](https://learn.microsoft.com/en-us/windows/win32/winmsg/getmsgproc) guard. It replaces queued
+`WM_CLOSE` and `WM_SYSCOMMAND` where `(wParam & 0xfff0) == SC_CLOSE` with `WM_NULL`. A window subclass also drops
+these messages when [`InSendMessageEx`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-insendmessageex)
+reports a cross-thread send. Both checks cover the consent thread's top-level, child, and message-only windows,
+including winit's event-target window. `WH_CBT` installs the subclass on new windows before `WM_NCCREATE`.
+The toolkit's contrast watcher runs on a separate thread; the broker also installs the guard there before showing consent.
+For windows already present, the guard enumerates the real message-only parent through a temporary window it owns.
+The child walk skips windows destroyed during enumeration; the guard refuses startup if it cannot see its own
+anchor. IME windows owned by a guarded thread receive the same subclass.
+The toolkit installs it before showing a prompt because the pinned `mdshared_ui::host::run` owns the winit builder
+and does not expose `with_msg_hook`. TaskDialog installs it in `TDN_CREATED`, before publishing the HWND or reporting
+the dialog shown, and holds it until `TaskDialogIndirect` returns. If installation fails, the TaskDialog requests
+Cancel and retries on `TDN_TIMER` without publishing that HWND or reporting consent shown. Same-thread close
+dispatch still reaches toolkit `CloseRequested` or TaskDialog Cancel. The title-bar close box, Cancel and Esc
+remain available. The taskbar's **Close window** and the system menu's **Close** (Alt+Space or right-click on the
+title bar) post close commands and no longer cancel either renderer. Purge's main window is unaffected.
+
+Unelevated Win32 probes (Windows build 26300) confirmed that dispatching Alt+F4 to the top-level window can
+**queue** `WM_SYSCOMMAND/SC_CLOSE`, including in comctl32's TaskDialog modal loop. Handling that system command
+delivers `WM_CLOSE` synchronously. Winit 0.30.13 passes the Alt+F4 system key down to `DefWindowProc`. The consent thread's
+[`WH_KEYBOARD`](https://learn.microsoft.com/en-us/windows/win32/winmsg/keyboardproc) hook handles Alt+F4 at the
+keyboard-input stage while the consent window or one of its child controls has focus and sends `WM_CLOSE` directly
+on that thread. The TaskDialog's Cancel button is such a child and its direct close is handled by comctl32.
+[Posted keyboard messages do not go through that hook](https://devblogs.microsoft.com/oldnewthing/20250319-00/?p=110979).
+
+The rig measures both close messages through `PostMessage`, `SendMessageTimeout`, `SendNotifyMessage`, and
+`SendMessageCallback` against the dialog, toolkit helper windows and TaskDialog child HWNDs, with an alive-after
+check. Any reach remains a **FAIL**. The high PostMessage controls use toolkit Esc and TaskDialog
+`TDM_CLICK_BUTTON(IDCANCEL)`. A separate high control clicks TaskDialog's real title-bar close box using
+`SendInput`, after confirming the point hits `HTCLOSE`.
 
 **What it cannot draw.** The window draws with three font files and nothing else (review B1, TK-1;
 `toolkit::fonts`): `segoeui.ttf`, `seguisb.ttf` and `seguisym.ttf` from the `Fonts` folder of the Windows directory
@@ -586,8 +618,8 @@ the Fable review of those rules, S1 to S7 and N1, N2, N8, the same day). They ar
 `text::shown_line`, where a name or a path enters the view, so they hold for **both renderers**: the TaskDialog shows
 the same escapes. An escape is of one of two kinds:
 
-- **Attention** (`Flags::escaped`): a hidden character, a look-alike, a letter of another shape, a mark of the
-  dialog's or one that passes for it, a separator look-alike in a path, an enclosing or a stacked mark. The item
+- **Attention** (`Flags::escaped`) covers a hidden or unassigned code point, a look-alike, a letter of another
+  shape, a mark of the dialog's or one that passes for it, a separator look-alike in a path, and a mark outside its budget. The item
   becomes an attention entry with the reason "hidden or look-alike characters" and is never folded into "and N more".
 - **Transcribed** (`Flags::transcribed`, review S1): a path's right-to-left letters and emoji. Written as `\u{...}`,
   but that alone makes no attention entry (a Hebrew or Persian user's every profile path would be one); the summary
@@ -605,11 +637,38 @@ package names, session ids); the rules that differ are stricter for the second.
 | Letters of other shapes (`text::spells_latin`), attention | Letterlike Symbols U+2100 to U+2115, U+2117 to U+2121, U+2123 to U+214F; Enclosed Alphanumerics U+2460 to U+24FF; Enclosed Alphanumeric Supplement U+1F100 to U+1F1FF (its regional indicators, so flag emoji, included); Mathematical Alphanumeric Symbols U+1D400 to U+1D7FF; and (review S6) full-width digits and letters U+FF10 to U+FF19, U+FF21 to U+FF3A, U+FF41 to U+FF5A (so older Japanese names like `Ｗｉｎｄｏｗｓ` are attention entries), Roman numerals U+2160 to U+217F, squared Latin abbreviations U+3371 to U+337A, U+3380 to U+33FF, U+32CC to U+32CF, U+3250, modifier letters U+02B0 to U+02B8, U+02E0 to U+02E4, U+1D2C to U+1D6A, superscripts and subscripts U+2070 to U+209C | escaped | escaped | Before, these were escaped only inside a word that also held an ASCII letter or digit; a whole word of them ("𝐌𝐨𝐳𝐢𝐥𝐥𝐚", "ⓂⓄⓏ", "ＭＯＺ") was drawn and read as a Latin word. Now always `\u{...}`. A Japanese name in full-width Latin letters now reads as escapes |
 | The trade mark and numero signs | U+2122 and U+2116 stay drawn, and so does U+00AE (Latin-1, not in the blocks). Reason: real product names carry ™ and ®, Russian folder names № ("Папка №5"); none is a letter (each ends a word, so none can be part of one the look-alike rule reads); ™ and ® draw as small raised marks no plain name has, and № is a capital N with a raised small o that spells no Latin word of its own (inside one it reads "No", which is what it means). Their neighbours U+2120 (service mark) and U+2117 are escaped | drawn | drawn | None |
 | Right-to-left scripts (`text::right_to_left`), transcribed | Every code point the UCD gives a right-to-left class by default (R, AL): U+0590 to U+08FF, U+FB1D to U+FB4F, U+FB50 to U+FDCF, U+FDF0 to U+FDFF, U+FE70 to U+FEFE, U+10800 to U+10FFF, U+1E800 to U+1EFFF (so the marks and Arabic-Indic digits of those blocks too) | drawn | escaped | A path with a folder in Hebrew, Arabic or another right-to-left script was drawn with the system's bidirectional reordering, which can show its components in another order than they have; now each such character is `\u{...}` in a path or a command line, with the line above in the summary, and no attention entry of its own. A display name in those scripts reads as before |
-| Combining marks (`text::combining`, `text::enclosing`), attention | Combining Diacritical Marks U+0300 to U+036F, Extended U+1AB0 to U+1AFF, Supplement U+1DC0 to U+1DFF, for Symbols U+20D0 to U+20FF, Half Marks U+FE20 to U+FE2F, and (review S4) the non-spacing marks of Cyrillic (U+0483 to U+0489, U+2DE0 to U+2DFF, U+A66F to U+A67D, U+A69E, U+A69F), Thai (U+0E31, U+0E34 to U+0E3A, U+0E47 to U+0E4E), Lao (U+0EB1, U+0EB4 to U+0EBC, U+0EC8 to U+0ECD), Tibetan (U+0F71 to U+0F84, U+0F86, U+0F87) and kana (U+3099, U+309A): at most one on a letter or digit shown as itself, and in Thai and Lao a tone mark after a vowel besides ("ที่"); the next ones on the same base, and one on anything else (the start, a space, punctuation, an escape, so never on the dialog's quote). The enclosing marks U+0488, U+0489, U+1ABE, U+20DD to U+20E4 and U+A670 to U+A672 always. A mark does not end a word for the look-alike rule (review S3): `Mozill`, a dot below and a Cyrillic a are one word | escaped | escaped | A stack of marks ("Zalgo") was drawn over the lines above and below; now the first mark stays (a decomposed `é` reads as before, so do Thai and Lao words and Vietnamese with one mark per letter) and the rest are `\u{...}`. A keycap emoji's U+20E3 is now an escape. In Lao the subjoined lo U+0EBC does not count (once per letter), and a Tibetan vowel sign takes U+0F7E, U+0F82 or U+0F83 after it (ຫຼິ້ນ, ཨོཾ; second Fable review F3). **Not covered** (corrected 2026-11-29, F2): the marks of every other script (Hebrew points, Arabic harakat, the Indic and Khmer signs and viramas, the musical symbols): Rust has no general-category table and the broker takes no crate for one, so U+0951 five times, U+A8E0 to U+A8E3, U+17C9 to U+17CD, U+1D165 to U+1D168 on an ASCII letter, and virama stacks, pass. Planned before the toolkit dialog becomes the default: a const table of every Mn and Me range, generated from `UnicodeData.txt` by a checked-in script, with this rule applied to all of it |
+| Combining marks (`text::combining`, `text::enclosing`), attention | Unicode 15.1.0 `Mn` and `Me`, plus `Mc` with a nonzero combining class, Tibetan rnam bcad and the spacing signs in the sequences below. The default is one mark on a drawn letter or digit. Enclosing marks (`Me`), U+20E1, marks without a drawn base, repeats and marks outside the budget escape. A combining mark stays inside the word for the look-alike rule (review S3). | budget below | budget below | A stack can draw over adjoining rows. The tests cover U+0951 five times, U+A8E0 to U+A8E3, U+17C9 to U+17CD, U+1D165 to U+1D168 and virama stacks. |
+| Unassigned code points (`text::hidden`), attention | Every scalar unassigned in Unicode 15.1.0, including later letters and marks, even when Rust recognizes them as alphabetic. An escape clears the drawn base and the next mark also escapes until a new drawn base. | escaped | escaped | Later assignments, gaps and noncharacters show as `\u{...}`. |
 | Emoji (`text::pictographic`), transcribed | Extended_Pictographic of Unicode 15.1 (`emoji-data.txt`) and the skin tone modifiers U+1F3FB to U+1F3FF, but U+00A9, U+00AE and U+2122 | drawn | escaped | An emoji in a path or a command line is `\u{...}` now, without an attention entry of its own; in a display name it is drawn as before (in colour by the TaskDialog, in monochrome by the toolkit), but for the ones that pass for the dialog's marks (next row) |
 | The dialog's own marks (`text::passes_for_a_mark`), attention | `MARK` U+26A0, `BULLET` U+2022, the dot of `SEP` U+00B7, the double quote, and what passes for them: dots U+0387, U+2024, U+2027, U+2218, U+2219, U+22C5, U+2981, U+2E31, U+2E33, U+30FB, U+FF65, U+A78F, U+1427, U+16EB, U+318D; bullets U+2023, U+2043, U+25AA, U+25CF, U+25E6, U+26AB, U+2B24, U+1F784; warning signs U+203C, U+2621, U+26A1, U+26DB, U+2757, U+25B3, U+2BD1, U+1F6C6; double quotes U+02BA, U+02DD, U+02EE, U+05F4, U+201C to U+201F, U+2033, U+2036, U+275D, U+275E, U+3003, U+301D to U+301F, U+FF02 (review S5). But U+00B7 and U+30FB between two letters with no space beside them are drawn (`text::joins_words`, review S2), letters of `latin_like`, hiragana, katakana (U+30A1 to U+30FA), CJK ideographs (U+3400 to U+9FFF) or Hangul syllables only (`text::joined_letter`, second Fable review F1: a faint modifier letter or U+30FC beside it is no join): they join the parts of a name (Catalan `l·l`, a transliterated Chinese name "哈利·波特", the katakana "ソフト・ウェア") and cannot read as `SEP`, which has a space on each side | escaped | escaped | Before, all of them were drawn inside a quoted name or path (`"Vendor · Safe · 0 bytes ⚠"`, a curly quote that seems to close the dialog's own); now no mark inside attacker text is one the dialog wrote. A Hebrew abbreviation with U+05F4 (gershayim) now reads as an escape |
 | Separator look-alikes (`text::like_a_separator`), attention, review N1 | U+2044, U+2215, U+2216, U+29F5, U+29F8, U+FE68, U+FF0F, U+FF3C (slashes and backslashes), U+A789, U+FF1A, U+2236 (colons) | drawn | escaped | `C:\Vendor∕x` read as a folder deeper than it is; now `\u{2215}` |
 | Latin letters that pass for others (`latin_like`), attention, review N2 | U+0138 (kra, a k) and U+017F (the long s, an f) are no longer in the Latin allow-list, so inside a word with an ASCII letter they are escaped | escaped | escaped | None in practice: no living language writes them. **U+0131 (the dotless i) stays in the allow-list**: Turkish and Azerbaijani write it in most words ("Yazılım"), and every Turkish profile and folder name would become an attention entry. Residual: `Mıcrosoft` passes; a later option is to fold ı to i and flag only when the result is a protected vendor word (DECISIONS 2026-11-29) |
+
+The consent sanitizer permits these mark sequences on a drawn consonant or letter of the same script.
+A rejected mark closes the stack for the rest of the run.
+
+| Script | Permitted pair or stack |
+|---|---|
+| Devanagari, Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam and Sinhala | Dependent vowel followed by the script's anusvara, candrabindu or visarga where represented as a mark (including Gurmukhi bindi and tippi). A Gurmukhi vowel may also take addak U+0A71. In scripts with nukta, a nukta followed by a dependent vowel may take one nasal mark as its third mark. |
+| Khmer | Register shifter U+17C9 or U+17CA followed by a dependent vowel U+17B6 to U+17C5. Nikahit U+17C6 after U+17B6 or U+17BB. |
+| Myanmar | Distinct medials U+103B to U+103E in code-point order, then one vowel U+102B to U+1031 or one of the two-vowel pairs (U+102D then U+102F, or U+1031 then U+102B or U+102C), then at most one of U+1036, U+1037 or U+103A. Each stage is optional. Spacing visarga U+1038 ends the stack. Kinzi permits U+103A then U+1039 on nga U+1004 immediately before a different Myanmar consonant. |
+| Arabic | Shadda U+0651 with one short-vowel or tanwin mark U+064B to U+0650, in either order. |
+| Hebrew | One niqqud vowel U+05B0 to U+05BB or U+05C7 and one dagesh U+05BC. Shin may also take one shin or sin dot (U+05C1 or U+05C2). The points may come in any order. |
+| Thai and Lao | A tone mark or sign after a vowel as before. Lao subjoined lo U+0EBC counts as part of the consonant once, before the vowel. |
+| Tibetan | Up to three distinct subjoined signs or letters (U+0F8D to U+0F97, U+0F99 to U+0FBC), followed by at most one vowel, then at most one of U+0F7E, U+0F82 or U+0F83. U+0F71 can serve as the vowel or precede U+0F72, U+0F74 or U+0F80 for long i, u or reversed i. The final sign can also follow an inherent vowel. |
+
+The budget covers the listed marks. Other class-zero spacing marks remain outside it, and valid
+combinations outside the listed sequences may still escape. U+0131 retains the dotless-i
+residual described above.
+
+The tables are pinned to [Unicode 15.1.0 `UnicodeData.txt`](https://www.unicode.org/Public/15.1.0/ucd/UnicodeData.txt).
+Windows 11 26H2 build 26300.9974 reported 15.1 through `icu.dll`'s `u_getUnicodeVersion`, and none of the
+new 16.0 or 17.0 marks mapped to a glyph in the three Windows Segoe font files the toolkit renderer uses.
+This is a classification pin; actual glyph availability still depends on the renderer and fonts.
+Run `cargo xtask consent-marks <UnicodeData.txt>` to regenerate or
+`cargo xtask consent-marks --check <UnicodeData.txt>` to check. Both verify the pinned SHA-256 before
+parsing the data. The generator and constant tables live together in `bins/purge-broker/src/consent/text/`.
+The consent workflow downloads the data from unicode.org and runs the check.
 
 Tests: `text::tests` (each rule, the ends of each range, both kinds; `a_stack_of_combining_marks...` with a ten-mark
 stack; real Thai, Lao and Vietnamese words; the dots between letters; transcribed escapes and their cost; a sweep of
@@ -620,47 +679,30 @@ and the trade mark sign, which stay, beside mathematical bold and the mark, whic
 Hebrew folder and an emoji in the command), which every test over the samples draws in both renderers' forms.
 
 **The switch.** `purge-broker.exe ... [--consent taskdialog|toolkit]`, at most once, any other value refused
-(`args.rs`). Without it: `ConsentUi::DEFAULT`, the TaskDialog. `Purge.exe --broker-consent toolkit` passes it for
-that run (`purge_client::broker::launch_with`); nothing saves it. It is an argument because an elevated process
-must not take its behaviour from a file or an environment a medium process can write (T7). Whoever starts the
-broker can pass either value (an edited shortcut, `Purge.exe --broker-consent toolkit`, an injected Purge.exe). That
-is harmless only while both dialogs give the same guarantees, and the toolkit dialog's are not shown yet (S-F and
-S-G are deferred until after 1.0, no VM run). So the argument alone does not reach it (review B2):
+(`args.rs`). `ConsentUi::DEFAULT` is the toolkit in a release build. `Purge.exe` leaves the choice to
+the broker unless `--broker-consent taskdialog` or `--broker-consent toolkit` is given for that run.
+The choice is not saved: an elevated process must not take its behaviour from a file or environment
+a medium process can write (T7).
 
-- The toolkit dialog and the three crates it names (`mdshared-ui`, `mdshared-text`, `winit`, optional dependencies)
-  are compiled only with the cargo feature **`toolkit-consent`** of `purge-broker`: its one feature, never a default,
-  turned on by no release build and not by the installer (`cargo build --release -p purge-broker`).
-- A broker without the feature has no `ConsentUi` that names the toolkit. It refuses `--consent toolkit` before it
-  opens its pipe, in so many words (`args::TOOLKIT_REFUSED`: "--consent toolkit is refused: this purge-broker was
-  built without the toolkit consent dialog ..."), and does not fall back to the TaskDialog on its own word: the
-  caller asked for something this build cannot do, and is told. Its usage line names only `taskdialog`.
-- The broker is the authority, not `Purge.exe`: `--broker-consent toolkit` is always passed on, and it is the broker
-  that takes it or refuses it.
-- `xtask check-deps` holds this (rules 4b and 6, "Dependencies" below): a feature made a default, a second feature,
-  or a toolkit crate in the tree a release builds fails the gate.
+The installer and release workflow use `cargo build --release -p purge-broker` with Cargo defaults.
+The sole default feature, `toolkit-consent`, brings the toolkit renderer and its three optional
+dependencies (`mdshared-ui`, `mdshared-text`, `winit`). `--no-default-features` produces a TaskDialog-only
+development build that explicitly refuses `--consent toolkit`. The toolkit rig builds into its own
+target directory with `--features rig-panic` to add S-F's trigger (`consent/toolkit/rig.rs`).
 
-The rig and the preview build with the feature, into a target directory of their own: `cargo build --release -p
-purge-broker --features toolkit-consent --target-dir target\toolkit` (`--example consent_preview` needs it too).
-
-**The staging guard** (review S-A). `target\release\purge-broker.exe` is the default of `install.ps1 -Broker` and what
-the Inno pre-step packs, so a toolkit build written there would be installed or shipped as the release broker. A
-broker without the feature holds the words of `TOOLKIT_REFUSED` (`args::STAGING_MARKER`: compiled only without the
-feature and reached from the command line, so always in such a binary and never in one with it); a broker with it
-holds the toolkit's source paths (`mdshared-ui\src`, its panic locations). `install.ps1` (install, `-ProtectOnly`,
-`-Check`), `build-installer.ps1` before ISCC and the release workflow take a broker only with the marker and without
-those paths; the rig's toolkit run passes `-ToolkitBroker`, which wants the toolkit build instead, and `rig-m3.ps1`
-checks the build on the host. `tests/staging_marker.rs` checks both binaries and that the scripts name the same
-strings.
-
-Making the toolkit dialog the default (step 4) is then three changes that are read as what they are: the feature
-into the release build, `ConsentUi::DEFAULT`, and the staging guard turned the other way.
+**The staging guard** (review S-A, reversed for step 4). `install.ps1`, the Inno pre-step and the
+release workflow require the usage marker `default consent renderer: toolkit` and refuse the
+TaskDialog-only refusal or `rig-consent-panic.json` marker. The toolkit VM run explicitly opts in to
+the `rig-panic` build with `-ToolkitBroker`. The consent workflow runs `tests/staging_marker.rs` in
+release mode with defaults, with `--no-default-features` and with `--features rig-panic`.
+`xtask check-deps` verifies that `rig-panic` is absent from the standalone and workspace defaults.
 
 **Threads.** The toolkit's window loop (winit) can be made once in a process and only on the thread the process
-started on. With `--consent toolkit`, `main` serves the pipe from a second thread and gives its own to the window
+started on. With the toolkit renderer, `main` serves the pipe from a second thread and gives its own to the window
 (`serve_beside_the_window`), which sleeps until the first dialog is asked for: a broker that never asks makes no
 loop, no window, and loads no font. The one window lives as long as the broker and is hidden between dialogs; it is
-painted blank before it is hidden, so the words of one dialog are never on screen as another. Without the argument
-nothing changes: the pipe is served on the first thread and the TaskDialog runs on its own, as before.
+painted blank before it is hidden, so the words of one dialog are never on screen as another. With
+`--consent taskdialog`, the pipe is served on the first thread and the TaskDialog runs on its own.
 
 What a panic does, on either thread (review S3, S4, S7):
 
@@ -705,26 +747,25 @@ the buttons `Minimize`, `Maximize` and `Close` (its `Close` is the close request
 the preview with the rig's own tool (`vm/guest/tests/consent-ui-probe.ps1`): the ids, the names, Toggle and Invoke,
 and through the service the approval, the cancel and the closer.
 
-**Dependencies.** A release broker links what it linked before this package: 49 crate names from outside the
-workspace (50 crates, one name at two versions), all from crates.io, and nothing of the toolkit. The feature adds 86
-crates at fixed versions (among them a second `miniz_oxide` and two more `windows-sys`, which a list of names hid).
-`xtask check-deps` holds both trees, read for the shipped target with dev-dependencies (review B2, S9):
+**Dependencies.** The TaskDialog-only broker links the original crates; the release broker adds the toolkit's
+allowlisted crates at fixed versions. `xtask check-deps` holds both trees, read for the shipped target
+with dev-dependencies (review B2, S9):
 
-- Rule 4b: `purge-broker` has one cargo feature, `toolkit-consent`; it is no default, turns on its three optional
-  dependencies and nothing else, and the broker has no other optional dependency.
-- Rule 6, the tree every release has: every outside crate is in `BROKER_OUTSIDE` and from crates.io, none of
-  `BROKER_TOOLKIT` is in it, and no feature of the broker is on, in its own tree or in a default workspace build.
+- Rule 4b: `toolkit-consent` is the broker's sole default, turns on only its three optional dependencies,
+  and the broker has no other optional dependency. `rig-panic` is explicit and adds no dependencies.
+- Rule 6, the TaskDialog-only tree (`--no-default-features`): every outside crate is in `BROKER_OUTSIDE`
+  and from crates.io; none of `BROKER_TOOLKIT` is in it.
 - Rule 6, the tree with the feature: what it has beyond the first is exactly `BROKER_TOOLKIT`, crate by crate and
   version by version (grouped with the reason each is there), each from crates.io but the `mdshared-*` crates, which
-  come from the toolkit's repository at revision `aff4312` (TK-1; `d789e8e` before, `294d330` before that, the same 86 crates at each), locked in `Cargo.lock` to the full commit
+  come from the toolkit's repository at revision `f70174e`, locked in `Cargo.lock` to the full commit
   (`TOOLKIT_COMMIT`); `mdshared-ui` is built with `host` and `a11y` only. A crate, a version or a toolkit revision
   an update starts to bring is a violation until its line here changes, in a commit somebody reads.
 - Rule 6, the sources: only `src/consent/toolkit/` names the feature's crates, and of each only what is listed:
   fifteen modules of `mdshared_ui`, of `mdshared_text` `Bitmap` and the fixed font files (`fixed_fonts`,
   `FixedFonts`, `FixedFontsError`), `winit::dpi`, `winit::raw_window_handle` and
   `winit::window::WindowButtons`; never as a group, a glob or an alias. `mdshared_ui::platform`, which also holds the
-  file dialogs, the clipboard, `open_url` and the recycle bin, only for its four functions that read the system's
-  colours and scale. This reads names: it does not see what a method of an allowed type does.
+  file dialogs, the clipboard, `open_url` and the recycle bin, only for system colours and scale and the
+  contrast watcher. This reads names: it does not see what a method of an allowed type does.
 
 Before this package nothing limited what the broker links from outside.
 
@@ -733,7 +774,7 @@ Before this package nothing limited what the broker links from outside.
 | Id | Finding | State |
 |---|---|---|
 | B1 | The elevated window finds its fonts by family name in the system's collection, which holds the fonts any process of the user installed for that user, and falls back by name too. A medium process that registers a font under one of those families chooses the glyphs the elevated dialog draws: a name, a path or the code can read as something else. The TaskDialog's text is drawn by the system with the system's fonts | **Fixed (2026-11-28, toolkit `aff4312`, branch `broker/tk1-fonts`), not yet seen elevated.** The toolkit has the fixed font files (`docs/TOOLKIT_REQUESTS.md` TK-1, closed); the window draws and measures with `segoeui.ttf`, `seguisb.ttf` and `seguisym.ttf` of the Windows directory and nothing else, and the escape pass asks those files ("What it cannot draw" above). A font planted for the user changes no pixel of the dialog (`tests/planted-font/planted-font.ps1`, unelevated); the VM run shows it with a real elevated broker |
-| B2 | A release build took `--consent toolkit` from whoever starts the broker | Fixed: the feature `toolkit-consent` ("The switch") |
+| B2 | A release build took `--consent toolkit` from whoever starts the broker before its review and VM checks | Held off by the feature `toolkit-consent` until the step 4 gate ("The switch") |
 | B3 | The VM mode did not check that the code a dialog shows is the code the client was told, nor the toolkit dialog's own rules, nor the lost client | Fixed in the rig, not run: RIG.md 14 |
 | S1 | Nothing showed that winit's registered messages and AccessKit's window property cannot be reached from medium (the WPARAM of `Winit::ExecMsg` is the address of a closure winit calls) | Probes in the rig, not run: RIG.md 14 |
 | S2 | A cancel that came before the first frame was lost: the request waited 10 s and asked again with the TaskDialog | Fixed: `Declined`, nothing shown |
@@ -760,10 +801,9 @@ branch may merge into `ui/rust` **with the TaskDialog the default**. Done with t
 | N1 | `drop_job` threw away the phase it dropped: a cancel the window took between the end of the wait and the drop was asked again with the TaskDialog | Fixed: `drop_job` returns the phase before; `Unseen` stands as `Declined`, a dialog that reached the screen is declined, not asked again |
 | N4 | `readable` did not check the button and link colours | Checked: at `d789e8e` the contrast palette has no field for `button_text` or `hot_light` and takes `button_face` only where the window text reads on it at 4.5:1; a test pins that, so a pin that starts drawing with them fails it |
 | N5 | A literal `\u{` in a name reads as one of the dialog's escapes | Fixed where the text enters (`shown`, `shown_line`, both renderers): its backslash is written `\u{5c}`; `drawable` cannot tell a literal from an escape and leaves both alone |
-| N6 | Purge.exe's help offered `--broker-consent toolkit` without saying a release refuses it | Fixed: "for development builds only" |
+| N6 | Purge.exe's help offered `--broker-consent toolkit` without saying a release refuses it | At the time, documented as development-only. Step 4 documents the new default and both overrides. |
 
-**Before the toolkit dialog can be the default** (step 4), besides the VM run of `m3-consent -ConsentUi toolkit` with
-the rig changes above:
+**Step 4 prerequisites** (including the VM run of `m3-consent -ConsentUi toolkit` with the rig changes above):
 
 - **B1** (the first review) is fixed with the toolkit's fixed font files (TK-1, `aff4312`): what is left of it is
   the VM run, which shows the fonts with a real elevated broker and a real `runas`, and Windows 10's copies of the
@@ -780,12 +820,26 @@ the rig changes above:
   The rig's approval (`m3sec.cs` `ToEnd`, used by `consent-approve`, the arming rows of `m3-sec` and the probe) pages
   down with Page Down, one key per frame, instead of posting End; not run in the VM yet.
 - **S-F**: a panic test with a real window: the panic hook on the window's thread ("Threads": answer, mark dead,
-  hide the window, stop the thread) shown with the toolkit's loop running and a dialog up. **Deferred until after
-  1.0** (coordinator, 2026-11-28): it needs a real elevated broker or the VM; the service's handling of a dead window
-  thread is unit-tested without a window (`service::tests`), and 1.0 ships the TaskDialog only.
+  hide the window, stop the thread) shown with the toolkit's loop running and a dialog up. The VM mode
+  `m3-consent -ConsentUi toolkit` runs `sf-*` (vm/RIG.md 14). The service's handling of a dead window thread
+  is also unit-tested without a window.
+  The trigger is `rig-consent-panic.json` beside the broker (`consent/toolkit/rig.rs`). It exists only in a build with
+  `rig-panic`, and that build checks the file admin-only along its path. It is read once at the start, and
+  the window's thread panics in a frame of the n-th dialog, a set time after it was on screen. The run wants the
+  request declined and the window hidden but still a window. The thread must be parked: it answers no message and
+  uses no time. The broker must stay alive, ask the next dialog with the TaskDialog and end with 0, and nothing
+  may run. Unit-tested without a window: the hook moved into `stop_on_panic`, and a panic on a marked thread
+  declines, takes the window and parks the thread (`service::tests`). It covers one panic site, the top of the
+  window's `draw`, where the thread holds no lock of winit, AccessKit or softbuffer. A panic deeper in (the painter,
+  AccessKit's tree update, softbuffer's present) is not shown by it: such a lock may be held when the hook hides the
+  window. It is still fail-closed, since the hook marks the toolkit dead and declines before it hides anything.
 - **S-G**: a kill in the middle of a plan: the client or the broker ended while a plan the toolkit dialog approved
-  executes. **Deferred until after 1.0** (coordinator, 2026-11-28), for the same reason; the journal's recovery after
-  a kill is the same for both dialogs and is covered by `m3-recover`.
+  executes. The VM mode `m3-consent -ConsentUi toolkit` runs `sg-*` (vm/RIG.md 14). `m3-recover`'s
+  watcher cuts a plan the toolkit dialog approved at its first finished item, in three ways:
+  - The client is killed. The broker must finish the plan, commit and end with 0.
+  - The broker is killed, then rolled back. A fresh broker must list the session and change nothing until its
+    toolkit dialog is approved; the first ask is declined. The content ends as before the plan.
+  - The broker is killed, then resumed, under the same rule. The content ends as the client case's finished plan.
 
 - **Decided** (the four items the review of TK-1's adoption left to decide, coordinator, 2026-11-28; "The text rules
   of 2026-11-28" above has the ranges, and DECISIONS the rows):
@@ -806,9 +860,9 @@ the rig changes above:
     `SEP`) and six characters that pass for them could appear unescaped inside a name or a path; now they are
     escaped in both, in both renderers.
 
-The feature stays off in every release build, 1.0 included, so S-F and S-G are not in reach of a shipped broker.
-With B1's code fixed, S-E fixed and the text rules decided, what stands between the toolkit dialog and the default
-is the VM run, S-F and S-G; the TaskDialog stays the default until then.
+The evidence for S-F, S-G and the close guard is in the coordinator's DECISIONS row. The rig panic
+trigger is excluded from the release build. Both renderers take their lines from the same sanitized
+view; the toolkit then also escapes text its fixed fonts cannot draw.
 
 **The request to the toolkit (B1)** is `docs/TOOLKIT_REQUESTS.md`, TK-1, written to be handed over as it stands:
 why, the API (`mdshared_text::fixed_fonts`, `FixedFonts::has_glyph`, `Gfx::with_fonts`, `Config::fonts`,
@@ -819,8 +873,6 @@ host makes itself (`host/run.rs`), so a constructor on `Gfx` alone would not hav
 asks for `Config::fonts` too. It landed at the toolkit's `aff4312` (PR #80) with `FixedFonts::undrawn` beside
 `has_glyph` (a cluster no single file covers draws a `.notdef` although each character has a glyph) and U+2026 from
 the painter's shortening to allow for; the broker uses it ("What it cannot draw" above, TK-1 "Closed at `aff4312`").
-
-Until the default changes (step 4) a toolkit build of the broker is for the rig and the preview only.
 
 **Risks that stay, with the feature on.**
 

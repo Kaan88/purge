@@ -1621,6 +1621,25 @@ fn uninstall_names_that_could_mislead_are_escaped_and_need_the_box() {
 }
 
 #[test]
+fn both_renderers_get_the_same_sanitized_combining_mark_line() {
+    let facts = UninstallFacts {
+        app_name: "a\u{951}\u{951}\u{951}".to_owned(),
+        ..uninstall_facts(quiet_command(VENDOR_EXE, "/S"), true)
+    };
+    let view = view_uninstall(&facts).unwrap();
+    assert_eq!(ids(&view.attention), ["program"]);
+    let line = &view.attention[0].text;
+    assert!(line.contains("a\u{951}\\u{951}\\u{951}"));
+    let pages = dialog::pages(&view);
+    assert!(pages[0].content.contains(line.as_str()));
+    assert_eq!(pages.last().unwrap().gated_button, Some(PRIMARY));
+    let sheet = super::sheet::sheet(&view);
+    assert!(sheet.blocks.iter().any(|block| block.text() == line));
+    assert!(sheet.verification.is_some());
+    assert_eq!(sheet.verification, pages.last().unwrap().verification);
+}
+
+#[test]
 fn uninstall_cut_command_is_attention_not_quietly_shortened() {
     let args = format!("/S {}", "x".repeat(900));
     let v = view_uninstall(&uninstall_facts(quiet_command(VENDOR_EXE, &args), true)).unwrap();
