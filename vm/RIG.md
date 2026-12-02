@@ -2912,3 +2912,49 @@ The guest's free-space check therefore asks for about 3.5 GB on C:. Expect 35 to
 - the paths under `C:\Users\<host user>\...` in the guest, which is not a profile there (a test that classifies paths by
   the profile list would see a difference; none is known);
 - the elevated results themselves.
+
+## 19. M5 VM run: the live watch (`rig-m5.ps1`, docs/M5_VM_RUN.md)
+
+The checks of DECISIONS 2026-12-02 (M5-BROKER "VM checks open") and M5_PLAN §3 and §6 that unit tests cannot make:
+ETW fields against the process handle and the header, the layouts on the VM's Windows build, watched NSIS uninstalls
+on both routes reconciled with what really changed, a second real-time consumer, and stale sessions after a killed
+broker. Host driver `vm\rig-m5.ps1` (dot-sources `rig.ps1`), guest phases `vm\guest\m5-watch.ps1` (result lines `M5 ...`),
+the rig client `vm\guest\m5rig.cs` compiled with `m3sec.cs` into `m5sec.exe` (installed as `C:\Program Files\Purge\Purge.exe`,
+the broker's accepted pipe client, as in section 14), the VM probe `bins\purge-broker\examples\etw_vm.rs`, the recorder
+`examples\etw_record.rs`, and the host scorer `vm\truth\m5-reconcile.ps1`.
+
+```powershell
+$env:VMPWFILE = 'C:\path\to\pw.txt'
+.\vm\rig-m5.ps1 -Bins E:\purge-gate-bins\m5-vm -Evidence E:\purge-evidence\m5-vm-<name> [-Phases live,probe,...]
+powershell -NoProfile -File vm\truth\m5-reconcile.ps1 -Guest <evidence>\guest -Case broker -Diff diff-npp-before-npp-after.json -Tokens notepad++
+powershell -NoProfile -File vm\truth\m5-reconcile.ps1 -Guest <evidence>\guest -Case medium -Diff diff-obs-before-obs-after.json -Tokens obsidian
+```
+
+`-Bins` holds the binaries built on the dev PC with a `SHA256SUMS` (checked before anything is pushed): the release
+`purge-engine.exe` and `purge-broker.exe` (`cargo build --release --locked -p <package>`), `etw_record.exe` and `etw_vm.exe`
+(`cargo build --release --locked -p purge-broker --example <name>`), `purge-win-live.exe` (the purge-win lib test exe of
+`cargo test --release --locked -p purge-win --features etw --no-run`), `rigtool.exe` (vm\rigtool) and the repo's `kb\`;
+`-Bins\inst` the installers with their own `SHA256SUMS` (Notepad++ from the rig cache, the Obsidian installer from its
+vendor's GitHub release, hash as published there).
+
+One boot of `rig-base`, UAC made silent by `setup` (as m3-broker), phases in order:
+
+| Phase | What |
+|---|---|
+| `setup` | `m5sec.exe` built; `install\install.ps1 -SkipBuild` with the release engine and broker and m5sec as the UI; the Windows build (`setup.json`) |
+| `live` | `purge-win-live.exe --ignored --test-threads=1 etw::live::`, elevated (the six `#[ignore]`d live tests) |
+| `probe` | `etw_vm probe` twice, the second with `tracerpt -rt <session>` attached as a second real-time consumer: 12 children started as the runner starts them (`JobProcess`, creation time from the retained handle) against their `ProcessStart.CreateTime`; known file operations (create, rename in and across folders, rename over a file, hard link, delete, overwrite, 2,000 creates, one create right before the stop) with every decoded event, `IssuingThreadId` against the header's thread, the names after each `RenamePath`, the delete classes; the census of every (provider, id, version) seen and the layouts it refused |
+| `probe-reg` | `etw_record` over `reg.exe` key and value creates and deletes and `cmd.exe` file operations, then `etw_vm inspect --tree \reg.exe --tree \cmd.exe` |
+| `install-app:npp` / `:obsidian` | Notepad++ machine-wide (elevated, `/S`); Obsidian per-user (`/S` at medium through a one-shot task) |
+| `snap:<name>`, `diff:<a>+<b>` | `rigtool snap` (default roots) right before and after each uninstall, `rigtool diff --json` |
+| `broker-run` | the rig client: `uninstall.prepare` of Notepad++, `uninstall.run` (watch by default), approved by `m5sec press`; `leftovers.scan` with every candidate kept; a logman file capture of the same three providers beside it, decoded by Windows (tracerpt XML) and summarised by `m5sec etlsum` |
+| `medium-run` | the rig client: `uninstall.prepare` of Obsidian, `uninstall.watch`, a pause in which `etw_record` (own session) and `tracerpt -rt` (on the broker's session) are attached, then the medium engine (`purge-engine.exe --stdio`, a child of the client, as the UI starts it) with `uninstall.run_user`, then `uninstall.observed`, `leftovers.scan` |
+| `crash-kill`, `crash-restart` | a medium watch started and the broker killed: the session stays (stale); the next broker's start stops it (name from `trace-session.txt`) |
+| `crash-decoys` | a valid-name `PurgeTrace-` session, a prefix-only name and an unrelated name made with logman: the next broker's start stops the first only |
+| `fail-stop` | a medium watch whose session's ETW security then denies the administrators (`EventAccessControl`), so the broker's stop fails: `uninstall.observed`'s time, the broker still answering, its exit; the denial removed and the next broker's sweep |
+| `stop-elsewhere` | a medium watch whose session is stopped with logman before the uninstaller runs |
+
+Evidence: `<evidence>\rig-m5-<stamp>.log`, `summary.json` (plan, hashes, every `M5` line), `jobs\`, a screenshot per
+phase, `guest\` (the guest's `C:\cr\out\m5\`: `setup.json`, `live.json`, `probe-a\probe.json` and `probe.rec`,
+`probe-b\` with `second.xml`, `probe-reg-inspect.json`, the snapshots and diffs, `broker\` and `medium\` with the client
+records, the stored fingerprints with their traces, the raw captures and their summaries, the crash records).
