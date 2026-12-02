@@ -582,6 +582,78 @@ fn an_engine_that_dies_mid_run_asks_for_a_restart_of_purge() {
     assert_eq!(rig.broker.observed_calls, 0);
 }
 
+// UI-LEVEL: the engine's level rule refused the run. The bar says it in Purge's words, with "Restart
+// normally" where a restart helps, never the engine's message (its SIDs) and never "Start over".
+#[test]
+fn an_engine_level_refusal_is_the_level_bar_never_the_raw_text() {
+    use purge_rpc::error::{ErrorObject, LevelRefusal};
+
+    let raw = "start Purge normally: the engine runs as S-1-5-21-1-2-3-1001 (elevated) but the                shell as S-1-5-21-1-2-3-1001 (medium); Purge runs a medium-route uninstaller only                at the user's level";
+    for (refusal, restart, words) in [
+        (LevelRefusal::AboveShell, true, "started as administrator"),
+        (LevelRefusal::OtherUser, false, "another account"),
+        (
+            LevelRefusal::NoShell,
+            false,
+            "cannot find the Windows desktop",
+        ),
+        (
+            LevelRefusal::BelowShell,
+            false,
+            "desktop runs as administrator",
+        ),
+    ] {
+        let mut medium = Medium::new();
+        medium.run_error = Some(CallError::Rpc(ErrorObject::level_refused(raw, refusal)));
+        let mut rig = Rig::new(
+            Broker::new(prepared_for(Route::Medium, Some(QUIET))),
+            medium,
+        );
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+
+        let notice = single(&c);
+        assert_eq!(notice.kind, NoticeKind::Error, "{refusal:?}");
+        assert_eq!(notice.title, "The uninstaller was not run.");
+        assert!(
+            notice.message.contains(words),
+            "{refusal:?}: {}",
+            notice.message
+        );
+        assert!(!notice.message.contains("S-1-"), "{}", notice.message);
+        assert!(!notice.message.contains("runtime"), "{}", notice.message);
+        assert_eq!(notice.can_restart_normally, restart, "{refusal:?}");
+        assert!(!notice.can_start_over, "{refusal:?}");
+        assert!(!notice.can_retry && !notice.can_force, "{refusal:?}");
+        assert_eq!(c.state_of(UninstallStep::Run), StepState::Failed);
+        assert_eq!(rig.broker.observed_calls, 0);
+    }
+
+    // The fixture of the wire says the same.
+    let mut medium = Medium::new();
+    medium.run_error = Some(fixture_error("error.runtime.level"));
+    let mut rig = Rig::new(
+        Broker::new(prepared_for(Route::Medium, Some(QUIET))),
+        medium,
+    );
+    let mut c = UninstallController::new();
+    run_through(&mut rig, &mut c);
+    assert_eq!(single(&c).message, crate::level::text::ELEVATED);
+    assert!(single(&c).can_restart_normally);
+
+    // A runtime error without a level is shown as before.
+    let mut medium = Medium::new();
+    medium.run_error = Some(fixture_error("error.runtime"));
+    let mut rig = Rig::new(
+        Broker::new(prepared_for(Route::Medium, Some(QUIET))),
+        medium,
+    );
+    let mut c = UninstallController::new();
+    run_through(&mut rig, &mut c);
+    assert!(!single(&c).can_restart_normally);
+    assert!(single(&c).can_start_over);
+}
+
 // ---- beyond the C# tests: answers out of turn, the guard, the fixtures ------------------------------
 
 #[test]

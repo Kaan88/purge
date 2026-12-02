@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use purge_model::{RunOutcome, ScanMode};
-use purge_rpc::error::ErrorData;
+use purge_rpc::error::{ErrorData, ErrorObject};
 use purge_rpc::methods::FolderPath;
 use purge_rpc::methods::{
     ObservedResult, PrepareResult, Prepared, Progress, RestorePoint, Route, RouteInfo, RunResult,
@@ -21,6 +21,7 @@ use purge_rpc::methods::{
 use super::strings;
 use super::watch::WatchStatus;
 use super::{CallError, LaunchResult, LaunchState, NoticeKind, UninstallTarget};
+use crate::level::{self, LevelBar};
 
 /// The five steps of the Uninstall pipeline page (M3_DESIGN.md §10, "Uninstall pipeline").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,6 +144,9 @@ pub struct UninstallNotice {
     /// The bar offers "Find leftovers": the uninstaller has run and the scan waits for the user
     /// ([`AfterUninstall::Ask`]). Such a bar cannot be closed: it holds the only such button.
     pub can_find: bool,
+    /// The bar offers "Restart normally": the engine refused the run because Purge was started as
+    /// administrator (UI-LEVEL, [`crate::level`]). The window starts Purge again at the user's level.
+    pub can_restart_normally: bool,
 }
 
 impl UninstallNotice {
@@ -158,6 +162,7 @@ impl UninstallNotice {
             can_start_over: false,
             can_force_remove: false,
             can_find: false,
+            can_restart_normally: false,
         }
     }
 
@@ -1610,6 +1615,28 @@ impl UninstallController {
                     ),
                 };
                 self.add_notice(notice.start_over());
+                self.retry = RetryStage::None;
+            }
+            // UI-LEVEL: the engine's level rule refused the run. Its reason, never its message (which
+            // names SIDs), says what the bar says; "Restart normally" where a restart helps, and no
+            // "Start over", which would only meet the same refusal.
+            CallError::Rpc(ErrorObject {
+                data:
+                    Some(ErrorData::Runtime {
+                        level: Some(refusal),
+                        ..
+                    }),
+                ..
+            }) if side == Side::Engine => {
+                self.fail_running_step();
+                let bar = LevelBar::from_refusal(refusal);
+                let mut notice = UninstallNotice::new(
+                    NoticeKind::Error,
+                    level::text::NOT_RUN_TITLE,
+                    bar.message(),
+                );
+                notice.can_restart_normally = bar.can_restart();
+                self.add_notice(notice);
                 self.retry = RetryStage::None;
             }
             CallError::Rpc(e) => {

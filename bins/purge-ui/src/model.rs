@@ -868,6 +868,9 @@ pub struct Model {
     pub records: Records,
     /// Where the window's data comes from (`link` sets it once the startup has answered).
     pub mode: Mode,
+    /// UI-LEVEL: the Programs page's bar about Purge's level against the desktop's (started as
+    /// administrator, another account, no desktop), until "Dismiss" or a restart.
+    pub level: Option<purge_ui_model::level::LevelBar>,
 }
 
 /// Where the window's data comes from. Only an explicit `--sample` plays the pretend flow; a
@@ -933,6 +936,7 @@ impl Model {
             },
             records: Records::new(crate::clock::now, |_| false, prefs.records_bar_seen),
             mode: if sample { Mode::Sample } else { Mode::Starting },
+            level: None,
         }
     }
 

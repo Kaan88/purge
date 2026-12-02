@@ -359,6 +359,8 @@ impl Model {
             BarAction::ShowHanded => p.show_handed(),
             BarAction::FindLeftovers => p.find(env),
             BarAction::ForceRemove => return,
+            // UI-LEVEL: the window restarts Purge itself (`PurgeApp::restart_normally`).
+            BarAction::RestartNormally => return,
         };
         self.flow.hidden.clear();
         self.flow.take(r);
