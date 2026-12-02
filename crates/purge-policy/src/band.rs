@@ -103,13 +103,14 @@ use crate::score::{LIKELY_MIN, SAFE_MIN, effective_weight, score, score_where};
 /// trace evidence kinds and their lines (`explain`), `X-TRACE` in [`UNVALIDATED_SCANNERS`]; no decision
 /// of an input without trace evidence or an `X-TRACE` candidate changes. `m6.1` (M6-PROBE, on its own
 /// branch): `PROBE-AGENT` in [`UNVALIDATED_SCANNERS`], no rule changes. `m6.2` (the M6 merge into
-/// ui/rust): the rules of `m5.1` and `m6.1` together.
+/// ui/rust): the rules of `m5.1` and `m6.1` together. `m6.3` (M5-SCAN review): trace wording and
+/// the post-pass separating observations from independently scanned items.
 /// A bump touches, besides this line: `GOLDEN_VERSION` in `tests/golden.rs` and the line of it that
 /// `tests/m1b_bands.rs` (`m1a_band_table_unchanged`) checks; the version assertions in
 /// `tests/{bl_bands,m1b_bands,m4_bands}.rs`; the golden hashes of `purge-plan/tests/m1b.rs`
 /// (`plan_hash_golden_unchanged`); and `bins/purge-engine/tests/golden/inno.plan-show.txt`
 /// (`PURGE_BLESS=1`). Nothing else may change with the version alone.
-pub const POLICY_VERSION: &str = "m6.2";
+pub const POLICY_VERSION: &str = "m6.3";
 
 /// The directed scanner of observed uninstall targets (M5).
 pub const TRACE_SCANNER: &str = "X-TRACE";

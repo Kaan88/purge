@@ -193,8 +193,8 @@ fn absence_dependent_keys() -> Vec<(&'static str, Candidate, i32)> {
 /// (checked the same way, with the version string set back to `m4.1`). Policy `m6.2` (the M6 merge)
 /// only lists one more unvalidated scanner, `PROBE-AGENT`.
 #[test]
-fn policy_version_is_m6_2() {
-    assert_eq!(POLICY_VERSION, "m6.2");
+fn policy_version_is_m6_3() {
+    assert_eq!(POLICY_VERSION, "m6.3");
 }
 
 /// What every absence-dependent kind decides, by trust and by whether the carrier blocker is there.
