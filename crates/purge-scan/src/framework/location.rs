@@ -7,18 +7,26 @@
 //! and a place with no evidence of its own stays unattributed
 //! ([`CandidateBuilder::has_attributing_evidence`]).
 //!
+//! Each rule holds only where the scanner that owns it would apply it (review S2, S3 of M6-PROBE): a
+//! place handed in is judged as the scanner that reads it would judge it, never more loosely because
+//! it was handed in.
+//!
 //! # What is tried
 //!
 //! **A directory or file** (`Target::Path`), action `Quarantine`:
 //!
-//! - `InstallerManifest`: an Inno record on exactly this path;
+//! - `InstallerManifest`: an Inno record on exactly this path, of a kind that owns it (FS-APPDATA's
+//!   record filter: a directory record for a directory, a file or directory record for a file);
 //! - `InsideInstallRoot`: at or under a validated InstallRoot (then `AppFiles`, and the item waits
 //!   for verify-gone, `NotGone`, like FS-INSTALLDIR's);
-//! - `HarvestedToken`: a harvested token is a delimited part of the leaf; then `TimeWindow` on the
-//!   creation time (never on a last-write time, and never alone: FS-APPDATA's rule);
+//! - `HarvestedToken`: the leaf **is** a harvested token (FS-APPDATA's token rule); then
+//!   `TimeWindow` on the creation time (never on a last-write time, and never alone);
 //! - `ReferencedByApp` for a referenced data directory (never enough alone);
-//! - name matches of the leaf: `ExactFullName` or `NameTokenExact`, and `ProductSubfolderOfVendor`
-//!   for `<Vendor>\<Product>`.
+//! - name matches of the leaf, only where FS-APPDATA makes them: `ExactFullName` or `NameTokenExact`
+//!   for a directory directly under one of its four bases (`%APPDATA%`, `%LOCALAPPDATA%`, LocalLow,
+//!   `%PROGRAMDATA%`) that is not one of its skipped containers (`Microsoft`, `Programs`, `Temp`,
+//!   `Packages`, ...), and `ProductSubfolderOfVendor` for `<Vendor>\<Product>` with the vendor
+//!   folder directly under such a base. Anywhere else a name says nothing.
 //!
 //! Category: `AppFiles` inside an InstallRoot, otherwise **`UserData` with the `UserData` blocker**
 //! (docs/M4_PLAN.md I8: unknown folders are user data). This is stricter than FS-APPDATA, which calls
@@ -32,17 +40,25 @@
 //! **A registry key** (`Target::RegKey`), action `DeleteKey`, category `Registration`, as REG-SOFTWARE
 //! judges a product key:
 //!
-//! - `InstallerManifest` (key-create record) and `ProvenOwnedSkeleton`;
-//! - outside `Software\Microsoft`: `HarvestedToken`, the name matches of the leaf, and
-//!   `AppNamedKeyWithRootRef` when the key is named after the app, a value of its subtree points into
-//!   an InstallRoot now or did in the reference snapshot, the whole subtree was read, nothing in it
-//!   refers to another installed app and the key is not older than the install. A key whose name is
-//!   also a vendor alias needs the app's full name for that;
+//! - `InstallerManifest` (key-create record) and `ProvenOwnedSkeleton`, anywhere. A key whose only
+//!   key-create records are `RegDeleteKeyIfEmpty` gets no `InstallerManifest`: the installer wanted it
+//!   gone once empty, which REG-SOFTWARE offers as delete-if-empty, never as the whole key (S1);
+//! - outside `Software\Microsoft`: `HarvestedToken` (a delimited part of the leaf);
+//! - only at REG-SOFTWARE's product positions, depth 1 and 2 below one of the four `Software` bases
+//!   (never `Classes` nor `WOW6432Node` as a vendor, never below `Microsoft`): the name matches of
+//!   the leaf (full name, name token, `<VendorAlias>\<Product>` with the scanner's vendor aliases and
+//!   its vendor-less product names) and `AppNamedKeyWithRootRef` when, besides, a value of its
+//!   subtree points into an InstallRoot now or did in the reference snapshot, the whole subtree was
+//!   read, nothing in it refers to another installed app and the key is not older than the install.
+//!   A key that is also a vendor alias needs the app's full name for that, and its name matches
+//!   count only beside other evidence unless it is named after the product itself
+//!   (REG-SOFTWARE's `product_named`); a key below a vendor key whose own name is a vendor alias too
+//!   counts on names only beside other evidence;
 //! - `TimeWindow` on the key's last write, once something else attributes it.
 //!
-//! The key gets `ReferencedByOtherApp` when its subtree refers to another app, `OlderThanInstall`
-//! when it predates the install, and `StructuralContainer` when the guard lists it as a value
-//! container.
+//! An attributed key gets `ReferencedByOtherApp` when its subtree refers to another app (under
+//! `Microsoft` too), `OlderThanInstall` when a name-matched key predates the install, and
+//! `StructuralContainer` when the guard lists it as a value container.
 //!
 //! Every attributed target then gets [`CandidateBuilder::common_blockers`] (baseline, owner and link,
 //! existed-before, other apps' roots and keys). Other targets get a builder with nothing in it.
@@ -52,8 +68,10 @@
 //! The caller canonicalises the target (`purge-guard`), checks that it exists and is the kind it
 //! expects, and decides what to do with an unattributed result (M6-PROBE: `PROBE-NO-EVIDENCE`). The
 //! builder carries the caller's scanner id and `Origin::Scanner`; a caller that is not a scanner sets
-//! the origin on the built candidate. Measuring and the blockers are skipped for an unattributed
-//! target, so a large unrelated folder costs one listing, not a walk.
+//! the origin on the built candidate. Measuring, the subtree walk and the blockers are skipped for an
+//! unattributed target, so a large unrelated folder or key costs one listing or lookup, not a walk;
+//! a key is walked before that only when its name matches at a product position (the root reference
+//! needs the subtree).
 
 use purge_guard::{containers, prefix};
 use purge_identity::identity::IdentityMatch;
@@ -61,9 +79,11 @@ use purge_identity::kbdata::Kb;
 use purge_model::{Action, Blocker, Category, EvidenceKind, Facts, Target, Tier};
 
 use super::{AppIdentityView, CandidateBuilder, DAY_TICKS, ScanCtx};
-use crate::fs_appdata::other_app_named;
-use crate::fs_installdir::{is_plain_dir, measure, sized, undeclared};
-use crate::reg_software::{common, root_ref};
+use crate::fs_appdata::{SKIPPED, is_named, manifest_names, other_app_named};
+use crate::fs_installdir::{Places, is_plain_dir, measure, sized, undeclared};
+use crate::reg_software::{
+    NOT_VENDORS, common, only_if_empty, product_named, root_ref, vendor_alias, vendor_product,
+};
 
 /// More files than this in a name-attributed folder is the `ManyFiles` negative (FS-APPDATA's bound).
 const MANY_FILES: u32 = 1_000;
@@ -84,19 +104,42 @@ pub fn evaluate_location<'c>(
     }
 }
 
-/// The name matches of a leaf below `parent`: the full name or a whole token, and the product
-/// subfolder of a vendor.
-fn name_matches(app: &AppIdentityView, parent: Option<&str>, leaf: &str) -> Vec<IdentityMatch> {
+/// FS-APPDATA's name matches of the directory `path` (leaf `leaf`), where the scanner makes them:
+/// directly under one of its bases (full name or a whole token), or `<Vendor>\<Product>` with the
+/// vendor folder directly under one. None anywhere else.
+fn appdata_names(
+    ctx: &ScanCtx<'_>,
+    app: &AppIdentityView,
+    path: &str,
+    leaf: &str,
+) -> Vec<IdentityMatch> {
     let identity = &app.identity;
-    [
-        identity
+    let places = Places::of(ctx);
+    let bases = places.appdata_bases();
+    let is_base = |dir: &str| bases.iter().any(|base| prefix::is_same(base, dir));
+    let Some(parent) = prefix::parent(path) else {
+        return Vec::new();
+    };
+    if is_base(parent) {
+        if is_named(leaf, SKIPPED) {
+            return Vec::new();
+        }
+        return identity
             .matches_full_name(leaf)
-            .or_else(|| identity.matches_name(leaf)),
-        parent.and_then(|p| identity.matches_product_subfolder(p, leaf)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+            .or_else(|| identity.matches_name(leaf))
+            .into_iter()
+            .collect();
+    }
+    let (Some(vendor), Some(grand)) = (prefix::leaf(parent), prefix::parent(parent)) else {
+        return Vec::new();
+    };
+    if !is_base(grand) || is_named(vendor, SKIPPED) || identity.matches_vendor(vendor).is_none() {
+        return Vec::new();
+    }
+    identity
+        .matches_product_subfolder(vendor, leaf)
+        .into_iter()
+        .collect()
 }
 
 fn path_location<'c>(
@@ -113,9 +156,6 @@ fn path_location<'c>(
         Category::UserData
     };
     let leaf = prefix::leaf(&path).unwrap_or("").to_owned();
-    let parent = prefix::parent(&path)
-        .and_then(prefix::leaf)
-        .map(str::to_owned);
     let mut b = ctx.candidate(
         scanner,
         Target::Path { path: path.clone() },
@@ -126,19 +166,25 @@ fn path_location<'c>(
         return b;
     };
     // Tier A and B first: a short-name match needs such a neighbour.
-    b.installer_manifest();
-    b.inside_install_root();
-    let mut token = false;
-    for t in &ctx.fp.tokens {
-        token |= b.harvested_token(&t.token);
+    if manifest_names(ctx, &path, meta.is_dir()) {
+        b.installer_manifest();
     }
-    if token && let Some(created) = meta.times.created {
+    b.inside_install_root();
+    let token = ctx
+        .fp
+        .tokens
+        .iter()
+        .find(|t| !t.token.is_empty() && prefix::eq_ci(&t.token, &leaf));
+    if let Some(t) = token
+        && b.harvested_token(&t.token)
+        && let Some(created) = meta.times.created
+    {
         b.time_window(created);
     }
     if category == Category::UserData {
         b.referenced_by_app();
     }
-    let names = name_matches(app, parent.as_deref(), &leaf);
+    let names = appdata_names(ctx, app, &path, &leaf);
     for m in &names {
         b.name_match(m);
     }
@@ -227,16 +273,83 @@ fn under_microsoft(key: &str) -> bool {
         .is_some_and(|s| prefix::eq_ci(s, "Microsoft"))
 }
 
+/// A product position of REG-SOFTWARE: a key directly below a `Software` base (`product` is `None`)
+/// or directly below such a key.
+struct Position {
+    /// The key directly below the base: the vendor key, or the product key itself.
+    vendor: String,
+    /// The key below the vendor key, for depth 2.
+    product: Option<String>,
+}
+
+/// Where `key` (canonical) is among REG-SOFTWARE's product positions ([`common::software_bases`]: the
+/// machine's and the scan user's, both views), if it is one: depth 1 or 2 below the deepest base
+/// holding it, the key directly below the base being no `Classes` or `WOW6432Node`.
+fn software_position(ctx: &ScanCtx<'_>, key: &str) -> Option<Position> {
+    let base = common::software_bases(ctx)
+        .into_iter()
+        .filter(|base| prefix::is_inside(key, base))
+        .max_by_key(|base| prefix::segments(base).count())?;
+    let below: Vec<&str> = prefix::segments(key)
+        .skip(prefix::segments(&base).count())
+        .collect();
+    let (vendor, product) = match below.as_slice() {
+        [vendor] => (*vendor, None),
+        [vendor, product] => (*vendor, Some((*product).to_owned())),
+        _ => return None,
+    };
+    if NOT_VENDORS.iter().any(|n| prefix::eq_ci(n, vendor)) {
+        return None;
+    }
+    Some(Position {
+        vendor: vendor.to_owned(),
+        product,
+    })
+}
+
+/// REG-SOFTWARE's name matches of the key at `position`, and whether they count on their own (its
+/// `emit_named`): none below `Microsoft`.
+fn software_names(
+    ctx: &ScanCtx<'_>,
+    app: &AppIdentityView,
+    position: &Position,
+) -> (Vec<IdentityMatch>, bool) {
+    let identity = &app.identity;
+    if prefix::eq_ci(&position.vendor, "Microsoft") {
+        return (Vec::new(), false);
+    }
+    let vendor_match = vendor_alias(app, &position.vendor);
+    match &position.product {
+        None => {
+            let leaf = position.vendor.as_str();
+            let emit_named = vendor_match.is_none() || product_named(ctx, app, leaf);
+            let names = [
+                identity.matches_full_name(leaf),
+                identity.matches_name(leaf),
+            ];
+            (names.into_iter().flatten().collect(), emit_named)
+        }
+        Some(leaf) => {
+            let parent = position.vendor.as_str();
+            let alias = vendor_match.and_then(|_| vendor_alias(app, leaf));
+            let names = [
+                identity.matches_full_name(leaf),
+                identity
+                    .matches_product_subfolder(parent, leaf)
+                    .or_else(|| vendor_product(app, parent, leaf)),
+                identity.matches_name(leaf),
+            ];
+            (names.into_iter().flatten().collect(), alias.is_none())
+        }
+    }
+}
+
 fn key_location<'c>(
     ctx: &'c ScanCtx<'c>,
     app: &AppIdentityView,
     scanner: &str,
     key: String,
 ) -> CandidateBuilder<'c> {
-    let leaf = prefix::leaf(&key).unwrap_or("").to_owned();
-    let parent = prefix::parent(&key)
-        .and_then(prefix::leaf)
-        .map(str::to_owned);
     let mut b = ctx.candidate(
         scanner,
         Target::RegKey { path: key.clone() },
@@ -246,39 +359,55 @@ fn key_location<'c>(
     let Ok(info) = ctx.reg.key_info(&key) else {
         return b;
     };
-    b.installer_manifest();
+    // A delete-if-empty record alone never takes the whole key (S1).
+    if !only_if_empty(ctx, &key) {
+        b.installer_manifest();
+    }
     b.proven_owned_skeleton();
-    let microsoft = under_microsoft(&key);
-    let mut foreign = None;
-    let mut older = false;
-    let mut walk = None;
-    if !microsoft {
+    if !under_microsoft(&key) {
         for t in &ctx.fp.tokens {
             b.harvested_token(&t.token);
         }
-        let names = name_matches(app, parent.as_deref(), &leaf);
+    }
+    let mut foreign = None;
+    let mut older = false;
+    let mut walk = None;
+    let position = software_position(ctx, &key);
+    let (names, emit_named) = position
+        .as_ref()
+        .map(|p| software_names(ctx, app, p))
+        .unwrap_or_default();
+    if !names.is_empty() {
+        // The root reference needs the subtree: the one walk made before attribution is known.
         let read = common::walk(ctx, &key);
         foreign = common::Foreign::new(ctx).in_walk(&app.refs, &read);
-        older = !names.is_empty()
-            && ctx.fp.window.install_time.is_some_and(|install| {
-                info.lwt.0 != 0 && info.lwt.0 < install.0.saturating_sub(DAY_TICKS)
-            });
+        older = ctx.fp.window.install_time.is_some_and(|install| {
+            info.lwt.0 != 0 && info.lwt.0 < install.0.saturating_sub(DAY_TICKS)
+        });
         // A vendor alias may hold products that are no installed apps of their own: only the
         // app's full name takes such a key whole (REG-SOFTWARE's `named_enough`).
-        let vendor = app.identity.matches_vendor(&leaf).is_some();
-        let named_enough = !vendor || names.iter().any(|m| m.kind == EvidenceKind::ExactFullName);
-        if !names.is_empty() && named_enough && foreign.is_none() && !older && read.complete {
+        let named_enough =
+            emit_named || names.iter().any(|m| m.kind == EvidenceKind::ExactFullName);
+        if named_enough && foreign.is_none() && !older && read.complete {
             if let Some(path) = root_ref(ctx, app, &key, &read) {
                 b.app_named_key_with_root_ref(&path);
             }
         }
-        for m in &names {
-            b.name_match(m);
+        // A name the scanner would not offer on its own counts only beside other evidence.
+        if emit_named || b.has_attributing_evidence() {
+            for m in &names {
+                b.name_match(m);
+            }
         }
         walk = Some(read);
     }
     if !b.has_attributing_evidence() {
         return b;
+    }
+    let walk = walk.unwrap_or_else(|| common::walk(ctx, &key));
+    if foreign.is_none() {
+        // As REG-SOFTWARE does for every key it offers, `Microsoft` ones included.
+        foreign = common::Foreign::new(ctx).in_walk(&app.refs, &walk);
     }
     if info.lwt.0 != 0 {
         b.time_window(info.lwt);
@@ -292,7 +421,6 @@ fn key_location<'c>(
     if containers::is_value_container(&key, ctx.guard) {
         b.blocker(Blocker::StructuralContainer);
     }
-    let walk = walk.unwrap_or_else(|| common::walk(ctx, &key));
     b.child_count(walk.count());
     b.common_blockers();
     b

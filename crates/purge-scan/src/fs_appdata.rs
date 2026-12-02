@@ -88,7 +88,7 @@ const TOKEN_CACHE_PARENTS: &[&str] = &["updates"];
 
 /// Directories directly under a base that are containers of Windows or of many apps, never one app's
 /// folder.
-const SKIPPED: &[&str] = &[
+pub(crate) const SKIPPED: &[&str] = &[
     "Microsoft",
     "Windows",
     "Packages",
@@ -541,17 +541,7 @@ impl Scan<'_, '_> {
     /// for a file, a directory record for a directory (a file record on what is a directory does not
     /// own the tree).
     fn manifest_names(&self, path: &str, is_dir: bool) -> bool {
-        self.ctx.fp.inno.iter().any(|r| {
-            let kind_fits = match r.kind {
-                InnoRecordKind::DeleteDirOrFiles => true,
-                InnoRecordKind::DeleteFile => !is_dir,
-                _ => false,
-            };
-            kind_fits
-                && !r.existed_before
-                && !r.shared
-                && matches!(&r.target, Target::Path { path: p } if prefix::is_same(p, path))
-        })
+        manifest_names(self.ctx, path, is_dir)
     }
 
     /// Whether `path` is one of the app's install or inferred roots or lies in one: FS-INSTALLDIR's.
@@ -560,6 +550,21 @@ impl Scan<'_, '_> {
             r.kind != RootKind::ReferencedDataDir && prefix::is_same_or_inside(path, &r.path)
         })
     }
+}
+
+/// [`Scan::manifest_names`], for a caller without a scan (`framework::evaluate_location`).
+pub(crate) fn manifest_names(ctx: &ScanCtx<'_>, path: &str, is_dir: bool) -> bool {
+    ctx.fp.inno.iter().any(|r| {
+        let kind_fits = match r.kind {
+            InnoRecordKind::DeleteDirOrFiles => true,
+            InnoRecordKind::DeleteFile => !is_dir,
+            _ => false,
+        };
+        kind_fits
+            && !r.existed_before
+            && !r.shared
+            && matches!(&r.target, Target::Path { path: p } if prefix::is_same(p, path))
+    })
 }
 
 /// The display name of another installed app whose name holds every significant token of the
@@ -601,7 +606,7 @@ fn exe_stem(file_name: &str) -> Option<&str> {
 }
 
 /// Whether `name` is one of `names`, ignoring case.
-fn is_named(name: &str, names: &[&str]) -> bool {
+pub(crate) fn is_named(name: &str, names: &[&str]) -> bool {
     names.iter().any(|n| prefix::eq_ci(n, name))
 }
 
