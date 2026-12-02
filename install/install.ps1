@@ -11,11 +11,11 @@
 #
 # What it does (contract and the SDDL constants: install\README.md, the single documented source):
 #   1. Builds the release artifacts: cargo build --release -p purge-engine, then
-#      cargo build --release -p purge-broker, then cargo build --release -p purge-ui (separate builds,
+#      cargo build --release -p purge-broker, then -p purge-ui and -p purge-mcp (separate builds,
 #      install\README.md; purge-ui is the Rust UI, Purge.exe). -SkipBuild deploys artifacts that
 #      already exist.
 #   2. %ProgramFiles%\Purge: created with a protected admin-only-write DACL; purge-engine.exe,
-#      purge-broker.exe, Purge.exe (or a folder holding it, -UiPublishDir) and the kb\ tree are
+#      purge-broker.exe, purge-mcp.exe, Purge.exe (or a folder holding it, -UiPublishDir) and the kb\ tree are
 #      copied in (files whose SHA-256 already matches are left alone). Every deployed object is checked
 #      against the broker's rule (owner, no non-administrator write) and re-protected when it fails.
 #      purge-broker.exe must have toolkit-consent and no rig-panic (Assert-ReleaseBroker).
@@ -83,7 +83,9 @@ param(
     [string]$ReportPath = '',
     # VM rig only (m3-consent -ConsentUi toolkit): require rig-panic for S-F. Needs -SkipBuild
     # and -Broker; -Check takes it too, for the installed broker.
-    [switch]$ToolkitBroker
+    [switch]$ToolkitBroker,
+    # purge-mcp.exe to deploy. Default: beside the selected purge-engine.exe.
+    [string]$Mcp = ''
 )
 
 # ============================================================================================ constants
@@ -807,11 +809,12 @@ function Protect-Tree([string]$Dir, [string]$Sddl, [string[]]$AdminSids = $scrip
 # $UiPath is Purge.exe itself (copied as <Dir>\Purge.exe) or a folder holding it (copied as a tree).
 # $TextFiles (LICENSE, NOTICE, THIRD-PARTY-NOTICES.txt) are copied into <Dir> under their own names, as
 # the setup installs them.
-function Copy-Payload([string]$Dir, [string]$EnginePath, [string]$BrokerPath, [string]$UiPath, [string]$KbDir, [string]$Sddl, [string[]]$AdminSids = $script:AdminSids, [string[]]$TextFiles = @()) {
+function Copy-Payload([string]$Dir, [string]$EnginePath, [string]$BrokerPath, [string]$UiPath, [string]$KbDir, [string]$Sddl, [string[]]$AdminSids = $script:AdminSids, [string[]]$TextFiles = @(), [string]$McpPath = '') {
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($t in $TextFiles) { $out.Add((Copy-PayloadFile $t (Join-Path $Dir (Split-Path -Leaf $t)))) }
     $out.Add((Copy-PayloadFile $EnginePath (Join-Path $Dir 'purge-engine.exe')))
     if ($BrokerPath) { $out.Add((Copy-PayloadFile $BrokerPath (Join-Path $Dir 'purge-broker.exe'))) }
+    if ($McpPath) { $out.Add((Copy-PayloadFile $McpPath (Join-Path $Dir 'purge-mcp.exe'))) }
     if ($UiPath) {
         if (Test-Path -LiteralPath $UiPath -PathType Leaf) { $out.Add((Copy-PayloadFile $UiPath (Join-Path $Dir 'Purge.exe'))) }
         else { foreach ($r in (Copy-FileTree $UiPath $Dir 'the UI folder')) { $out.Add($r) } }
@@ -851,7 +854,7 @@ function Copy-Payload([string]$Dir, [string]$EnginePath, [string]$BrokerPath, [s
 # reparse point, every entry is admin-only writable, and the shortcut points at <Dir>\Purge.exe.
 function Test-PayloadLayout([string]$Dir, [string]$ShortcutPath, [string[]]$AdminSids = $script:AdminSids, [switch]$EngineOnly) {
     $problems = New-Object System.Collections.Generic.List[string]
-    $required = if ($EngineOnly) { @('purge-engine.exe') } else { @('purge-engine.exe', 'purge-broker.exe', 'Purge.exe') }
+    $required = if ($EngineOnly) { @('purge-engine.exe') } else { @('purge-engine.exe', 'purge-broker.exe', 'purge-mcp.exe', 'Purge.exe') }
     foreach ($name in $required) {
         $f = Get-ObjectFacts (Join-Path $Dir $name)
         if (-not $f.Exists) { $problems.Add("missing: $name"); continue }
@@ -975,12 +978,12 @@ function Remove-EventLogSource {
     $true
 }
 
-# The release build of install\README.md: three separate cargo builds (never one, never --workspace:
+# The release build of install\README.md: separate cargo builds (never --workspace:
 # a joint build would unify features), then the dependency check. No RUSTFLAGS (it would replace the
 # crt-static flags of .cargo\config.toml). The defaults of -Engine, -Broker and -Ui are
-# <repo>\target\release; with CARGO_TARGET_DIR set, pass the three paths.
+# <repo>\target\release; with CARGO_TARGET_DIR set, pass the artifact paths.
 function Invoke-ReleaseBuild([string]$Repo) {
-    $steps = @(@('build', '--release', '-p', 'purge-engine'), @('build', '--release', '-p', 'purge-broker'), @('build', '--release', '-p', 'purge-ui'), @('xtask', 'check-deps'))
+    $steps = @(@('build', '--release', '-p', 'purge-engine'), @('build', '--release', '-p', 'purge-broker'), @('build', '--release', '-p', 'purge-ui'), @('build', '--release', '-p', 'purge-mcp'), @('xtask', 'check-deps'))
     if ($script:DryRun) {
         foreach ($cargoArgs in $steps) { Write-InstallLog ('what-if: cargo ' + ($cargoArgs -join ' ')) }
         return
@@ -1096,7 +1099,7 @@ function Invoke-PurgeInstall {
             if ($script:DryRun) {
                 Write-InstallLog "what-if: verify the program-files tree $pf (ProgramFiles descriptor, no reparse point)"
                 if ($EngineOnly) { Write-InstallLog "what-if: verify purge-engine.exe, kb\ and every deployed file (admin-only write)" }
-                else { Write-InstallLog "what-if: verify purge-engine.exe, purge-broker.exe, Purge.exe, kb\ and every deployed file (admin-only write)" }
+                else { Write-InstallLog "what-if: verify purge-engine.exe, purge-broker.exe, purge-mcp.exe, Purge.exe, kb\ and every deployed file (admin-only write)" }
                 Write-InstallLog "what-if: verify the data-root tree $dr"
                 if (-not $EngineOnly) { Write-InstallLog "what-if: verify the event-log source '$($script:EventLogSource)' and the shortcut $shortcut" }
                 $report.ok = $true
@@ -1184,6 +1187,7 @@ function Invoke-PurgeInstall {
         } else {
             $enginePath = if ($Engine) { $Engine } else { Join-Path $repo 'target\release\purge-engine.exe' }
             $brokerPath = if ($EngineOnly) { '' } elseif ($Broker) { $Broker } else { Join-Path $repo 'target\release\purge-broker.exe' }
+            $mcpPath = if ($EngineOnly) { '' } elseif ($Mcp) { $Mcp } else { Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($enginePath))) 'purge-mcp.exe' }
             if ($Ui -and $UiPublishDir) { throw 'pass -Ui (Purge.exe) or -UiPublishDir (a folder holding it), not both' }
             if ($ToolkitBroker -and ($EngineOnly -or -not $SkipBuild -or -not $Broker)) { throw '-ToolkitBroker (VM rig only) needs -SkipBuild and -Broker <a broker built with --features rig-panic>, and no -EngineOnly' }
             $uiDir = if ($EngineOnly) { '' } elseif ($UiPublishDir) { $UiPublishDir } elseif ($Ui) { $Ui } else { Join-Path $repo 'target\release\Purge.exe' }
@@ -1193,9 +1197,9 @@ function Invoke-PurgeInstall {
                 $kbDir = if (Test-Path -LiteralPath $nextTo -PathType Container) { $nextTo } else { Join-Path $repo 'kb' }
             }
             $report.engine = $enginePath; $report.kb = $kbDir
-            if (-not $EngineOnly) { $report.broker = $brokerPath; $report.ui = $uiDir }
+            if (-not $EngineOnly) { $report.broker = $brokerPath; $report.mcp = $mcpPath; $report.ui = $uiDir }
             if ($EngineOnly) { Write-InstallLog "engine $enginePath; kb $kbDir" }
-            else { Write-InstallLog "engine $enginePath; broker $brokerPath; UI $uiDir; kb $kbDir" }
+            else { Write-InstallLog "engine $enginePath; broker $brokerPath; MCP $mcpPath; UI $uiDir; kb $kbDir" }
 
             Assert-SystemVolume $pf $windowsDir
             if ($EngineOnly) { Write-InstallLog 'build: skipped (engine-only mode); purge-engine.exe must already exist' }
@@ -1207,7 +1211,7 @@ function Invoke-PurgeInstall {
                 if (-not $EngineOnly) { Write-InstallLog "what-if: check that purge-broker.exe is the $(if ($ToolkitBroker) { 'rig-panic' } else { 'release' }) build (staging marker)" }
                 Write-InstallLog "what-if: install the program-files tree $pf with the ProgramFiles descriptor"
                 if ($EngineOnly) { Write-InstallLog "what-if: copy purge-engine.exe and kb\ into $pf" }
-                else { Write-InstallLog "what-if: copy purge-engine.exe, purge-broker.exe, Purge.exe ($uiDir), kb\, LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt into $pf" }
+                else { Write-InstallLog "what-if: copy purge-engine.exe, purge-broker.exe, purge-mcp.exe, Purge.exe ($uiDir), kb\, LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt into $pf" }
                 Write-InstallLog "what-if: protect every deployed file and folder (owner Administrators, admin-only write)"
                 Write-InstallLog "what-if: install the data-root tree $dr (sessions, Quarantine, fp, kb, sessions\index.json)"
                 if (-not $EngineOnly) {
@@ -1222,6 +1226,8 @@ function Invoke-PurgeInstall {
                 if (-not $EngineOnly) {
                     if (-not (Test-Path -LiteralPath $brokerPath -PathType Leaf)) { throw "broker not found: $brokerPath (cargo build --release -p purge-broker, or pass -Broker)" }
                     if ((Split-Path -Leaf $brokerPath) -ne 'purge-broker.exe') { throw "the broker file must be named purge-broker.exe: $brokerPath" }
+                    if (-not (Test-Path -LiteralPath $mcpPath -PathType Leaf)) { throw "MCP server not found: $mcpPath (cargo build --release -p purge-mcp, or pass -Mcp)" }
+                    if ((Split-Path -Leaf $mcpPath) -ne 'purge-mcp.exe') { throw "the MCP file must be named purge-mcp.exe: $mcpPath" }
                     $uiFacts = Get-ObjectFacts $uiDir
                     if (-not $uiFacts.Exists -or $uiFacts.IsReparsePoint) { throw "UI not found or a reparse point: $uiDir (cargo build --release -p purge-ui, or pass -Ui)" }
                     if ($uiFacts.IsDirectory) {
@@ -1241,7 +1247,7 @@ function Invoke-PurgeInstall {
                         if (Test-Path -LiteralPath $t -PathType Leaf) { $t } else { Write-InstallLog "payload: $n not found in $repo; not copied" }
                     })
                 }
-                $payload = Copy-Payload $pf $enginePath $brokerPath $uiDir $kbDir (Get-PurgeSddlTable).ProgramFiles -TextFiles $textFiles
+                $payload = Copy-Payload $pf $enginePath $brokerPath $uiDir $kbDir (Get-PurgeSddlTable).ProgramFiles -TextFiles $textFiles -McpPath $mcpPath
                 $b = Install-Tree $dr (Get-PurgeDataLayout) 'data-root'
                 $changed = $a.changed -or $b.changed -or $payload.changed
                 if (-not $EngineOnly) {

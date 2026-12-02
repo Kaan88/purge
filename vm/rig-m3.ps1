@@ -327,17 +327,19 @@ function Test-M3WinUiPublish([string]$UiExe) {
     (Test-Path -LiteralPath $UiExe -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $UiExe) 'Purge.pri') -PathType Leaf)
 }
 
-# The release artifacts the guest installs (install.ps1 -SkipBuild): purge-engine.exe, purge-broker.exe, kb\ and, when
+# The release artifacts the guest installs (install.ps1 -SkipBuild): purge-engine.exe, purge-broker.exe, purge-mcp.exe, kb\ and, when
 # there is one, ui\Purge.exe (Get-M3UiExe; the guest passes ui\ as -UiPublishDir). Returns the zip path in the host
 # temp directory.
 function New-M3SecPayload {
     $engine = $(if ($M3.engine) { $M3.engine } else { Join-Path $script:RepoRoot 'target\release\purge-engine.exe' })
     $broker = $(if ($M3.broker) { $M3.broker } else { Join-Path $script:RepoRoot 'target\release\purge-broker.exe' })
+    $mcp = Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($engine))) 'purge-mcp.exe'
     $ui = Get-M3UiExe
     foreach ($f in @(@($engine, 'purge-engine.exe'), @($broker, 'purge-broker.exe'))) {
         if (-not (Test-Path -LiteralPath $f[0] -PathType Leaf)) { throw "missing $($f[0]) (cargo build --release -p $([IO.Path]::GetFileNameWithoutExtension($f[1])), or pass -Engine / -Broker)" }
         if ((Split-Path -Leaf $f[0]) -ne $f[1]) { throw "the file must be named $($f[1]): $($f[0])" }
     }
+    if (-not (Test-Path -LiteralPath $mcp -PathType Leaf)) { throw "missing $mcp (build purge-mcp beside the selected engine)" }
     # The guest checks the same staging markers: the toolkit consent run requires rig-panic for S-F.
     $build = & { param($Exe, $Script) . $Script; Get-BrokerBuild $Exe } $broker (Join-Path $script:RepoRoot 'install\install.ps1')
     if ("$ConsentUi" -eq 'toolkit') {
@@ -348,7 +350,7 @@ function New-M3SecPayload {
     }
     $stage = Join-Path (Get-HostTemp) "m3sec-payload-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     New-Item -ItemType Directory -Force $stage | Out-Null
-    Copy-Item -LiteralPath $engine, $broker -Destination $stage
+    Copy-Item -LiteralPath $engine, $broker, $mcp -Destination $stage
     Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'kb') -Destination (Join-Path $stage 'kb') -Recurse
     $hasUi = Test-Path -LiteralPath $ui -PathType Leaf
     # The WinUI publish folder (ui\Purge.App, dotnet publish: Purge.exe beside Purge.pri, the runtime DLLs and the
@@ -366,7 +368,7 @@ function New-M3SecPayload {
     $zip = "$stage.zip"
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
     Remove-Item -LiteralPath $stage -Recurse -Force
-    Write-RigLog "  payload: $engine, $broker, kb\$(if ($winUi) { ", ui\ = the WinUI publish folder $(Split-Path -Parent $ui)" } elseif ($hasUi) { ", ui\Purge.exe (Rust UI) from $ui" }) ($([int]((Get-Item $zip).Length / 1MB)) MB)"
+    Write-RigLog "  payload: $engine, $broker, $mcp, kb\$(if ($winUi) { ", ui\ = the WinUI publish folder $(Split-Path -Parent $ui)" } elseif ($hasUi) { ", ui\Purge.exe (Rust UI) from $ui" }) ($([int]((Get-Item $zip).Length / 1MB)) MB)"
     $zip
 }
 
