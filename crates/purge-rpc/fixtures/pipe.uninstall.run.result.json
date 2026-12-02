@@ -1,6 +1,13 @@
 {
   "exit_code": 0,
   "outcome": "Success",
+  "trace": {
+    "changes": 214,
+    "foreign_children": 1,
+    "lost": 0,
+    "processes": 3,
+    "state": "watched"
+  },
   "verify_gone": {
     "arp_gone": true,
     "main_exes_gone": true,

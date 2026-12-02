@@ -1,0 +1,13 @@
+[package]
+name = "purge-trace"
+description = "Reduces the events of a watched uninstall to a trace document (M5); pure, no unsafe code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

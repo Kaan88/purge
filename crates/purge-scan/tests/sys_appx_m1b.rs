@@ -81,6 +81,7 @@ fn npp_fp() -> Fingerprint {
         window: TimeWindow::default(),
         verify_gone: Some(VerifyGone::new(true, true, true)),
         warnings: Vec::new(),
+        trace: None,
     };
     fp.anchors.package_full_names = vec![PACKAGE.into()];
     fp.anchors.package_families = vec![FAMILY.into()];

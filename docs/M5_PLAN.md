@@ -192,7 +192,7 @@ Two evidence kinds in `purge-model` (§5.3 table), produced only by the new scan
 | Change | Set | Notes |
 |---|---|---|
 | `RunParams.watch: bool` (default true) | Execute | `uninstall.run` starts the watch itself |
-| New `uninstall.watch {session_id}` → `{state, reason?}` | Execute, pipe, no consent | Medium route: the UI calls it after the user confirmed and before `uninstall.run_user`. It only starts a watch, for a session this broker prepared; it is ended by `uninstall.observed` or the 60-minute limit; a second call for a running watch is refused |
+| New `uninstall.watch {session_id}` → `{state, reason?}` | Execute, pipe, no consent | Medium route: the UI calls it after the user confirmed and before `uninstall.run_user`. It only starts a watch, for a session this broker prepared, at most once per prepared session: a second call, or a call for a session already run or observed, is refused. The watch ends with `uninstall.observed`, the 60-minute limit, the session being dropped, or the pipe client that started it disconnecting (review S4) |
 | `RunResult.trace`, `ObservedResult.trace`: `TraceSummary {state, reason?, lost, processes, changes, foreign_children}` | | What the pipeline page and History show |
 | `uninstall.progress` step detail "watching" | | For `TraceStatusText` |
 

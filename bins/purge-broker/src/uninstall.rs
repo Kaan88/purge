@@ -961,6 +961,8 @@ fn run<H: FlowHandler>(
         exit_code: doc.exit_code,
         outcome: doc.outcome,
         verify_gone: doc.verify_gone,
+        // M5-BROKER: the watch's summary.
+        trace: None,
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
@@ -1061,6 +1063,8 @@ fn observed<H: FlowHandler>(
     session.set_verify(verify);
     serde_json::to_value(ObservedResult {
         verify_gone: verify,
+        // M5-BROKER: the watch's summary.
+        trace: None,
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }

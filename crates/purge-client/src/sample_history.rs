@@ -340,7 +340,28 @@ pub fn detail(session: &SessionId) -> Option<HistoryDetail> {
         session: session.clone(),
         state: summary.state,
         items,
+        trace: sample_trace(at),
     })
+}
+
+/// M5-UI: how the sample's cleanups were watched, so History's watch line can be seen: the first
+/// watched, the second with gaps, the third not watched; the older ones are from before watching.
+fn sample_trace(at: usize) -> Option<purge_model::TraceSummary> {
+    use purge_model::{TraceReason, TraceState, TraceSummary};
+    let watched = |state, lost, processes, changes| TraceSummary {
+        state,
+        reason: None,
+        lost,
+        processes,
+        changes,
+        foreign_children: 0,
+    };
+    match at {
+        0 => Some(watched(TraceState::Watched, 0, 3, 214)),
+        1 => Some(watched(TraceState::WatchedWithGaps, 37, 1, 12)),
+        2 => Some(TraceSummary::not_watched(TraceReason::TooManySessions)),
+        _ => None,
+    }
 }
 
 /// The sample's `journal.pending`: the interrupted cleanup is already in the index, so nothing more.

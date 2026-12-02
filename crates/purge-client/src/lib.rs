@@ -45,7 +45,7 @@ use purge_rpc::methods::{
     FingerprintState, HistoryDetail, HistoryIndex, InventoryChanges, KbList, MediumHello,
     ObservedResult, OutcomeResult, PendingList, PlanCreated, PrepareResult, ProgramDetails,
     ProgramPatch, ProgramRow, ProgramSize, Progress, PurgeResult, RefreshResult, RouteInfo,
-    RunResult, RunUserResult, ScanResult, ShutdownResult, StoredResult, UndoResult,
+    RunResult, RunUserResult, ScanResult, ShutdownResult, StoredResult, UndoResult, WatchResult,
 };
 
 pub use broker::{Broker, BrokerClient};
@@ -141,6 +141,8 @@ pub enum Answer {
     Run(RunResult),
     /// `uninstall.observed`.
     Observed(ObservedResult),
+    /// `uninstall.watch` (M5).
+    Watch(WatchResult),
     /// `leftovers.stored`.
     Stored(StoredResult),
     /// `leftovers.scan`.

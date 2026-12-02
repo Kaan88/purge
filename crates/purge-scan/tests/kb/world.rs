@@ -100,6 +100,7 @@ pub fn app(name: &str, vendors: &[&str], tokens: &[&str]) -> Fingerprint {
         window: TimeWindow::default(),
         verify_gone: None,
         warnings: Vec::new(),
+        trace: None,
     }
 }
 

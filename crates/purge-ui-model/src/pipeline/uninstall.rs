@@ -14,10 +14,12 @@ use purge_rpc::error::ErrorData;
 use purge_rpc::methods::FolderPath;
 use purge_rpc::methods::{
     ObservedResult, PrepareResult, Prepared, Progress, RestorePoint, Route, RouteInfo, RunResult,
-    RunUserResult, RunningProcess, ScanResult, UninstallSessionId, UninstallerState,
+    RunUserResult, RunningProcess, ScanResult, UninstallSessionId, UninstallerState, WatchResult,
+    WatchState,
 };
 
 use super::strings;
+use super::watch::WatchStatus;
 use super::{CallError, LaunchResult, LaunchState, NoticeKind, UninstallTarget};
 
 /// The five steps of the Uninstall pipeline page (M3_DESIGN.md §10, "Uninstall pipeline").
@@ -69,6 +71,10 @@ pub struct StartValues {
     pub restore_point: RestorePoint,
     /// Scan at once, or ask first.
     pub after_uninstall: AfterUninstall,
+    /// M5, the switch "Watch what the uninstaller changes" (on by default): off, `uninstall.run`
+    /// says `watch: false` and the medium route sends no `uninstall.watch`. `None` while this
+    /// build's broker does not watch (the switch is absent): nothing is asked and nothing said.
+    pub watch: Option<bool>,
 }
 
 impl Default for StartValues {
@@ -77,6 +83,7 @@ impl Default for StartValues {
             quiet: true,
             restore_point: RestorePoint::HighRisk,
             after_uninstall: AfterUninstall::Scan,
+            watch: Some(true),
         }
     }
 }
@@ -201,6 +208,9 @@ pub struct UninstallOutcome {
     /// Set when the user chose a forced removal (M4 F1, F2): the Leftovers page says so in its
     /// forced bar, and a folder's re-scan is a folder scan again.
     pub forced_removal: Option<ForcedRemoval>,
+    /// M5: how the watch of the uninstaller went; the Leftovers page warns when it had gaps or did
+    /// not run ([`super::watch::incomplete_bar`]). `None` when nothing was watched or said.
+    pub trace: Option<purge_model::TraceSummary>,
 }
 
 /// What a forced removal the user chose was of (M4 F1, F2).
@@ -316,6 +326,15 @@ pub enum PipelineRequest {
         quiet: bool,
         /// Shown in the broker's dialog and carried to the cleanup.
         restore_point: RestorePoint,
+        /// M5: the broker watches the run (the Settings switch).
+        watch: bool,
+    },
+    /// M5, medium route: `uninstall.watch {session_id}` over the broker, after the confirmation and
+    /// before `uninstall.run_user`; answer with [`UninstallController::on_watch`]. Its answer never
+    /// stops the run.
+    Watch {
+        /// The session of the prepare.
+        session_id: UninstallSessionId,
     },
     /// `uninstall.run_user {program_id, quiet}` on the medium engine; answer with
     /// [`UninstallController::on_run_user`].
@@ -400,6 +419,7 @@ enum Waiting {
     Route,
     Confirm,
     Run,
+    Watch,
     RunUser,
     Observed { run: RunUserResult },
     Scan,
@@ -441,6 +461,8 @@ pub struct UninstallController {
     has_broker: bool,
     detached: bool,
     waiting: Option<Waiting>,
+    /// M5: the watch of the run on screen.
+    watch: WatchStatus,
 }
 
 impl Default for UninstallController {
@@ -481,10 +503,17 @@ impl UninstallController {
             has_broker: false,
             detached: false,
             waiting: None,
+            watch: WatchStatus::Unknown,
         }
     }
 
     // ---- state ------------------------------------------------------------------------------------
+
+    /// M5: how the watch of the run stands; its [`WatchStatus::text`] is the Run step's watch line
+    /// (`TraceStatusText`).
+    pub fn watch(&self) -> WatchStatus {
+        self.watch
+    }
 
     /// The program; `None` before the first [`Self::begin`].
     pub fn target(&self) -> Option<&UninstallTarget> {
@@ -917,7 +946,15 @@ impl UninstallController {
                 );
                 return;
             }
-            Some(Waiting::Run | Waiting::RunUser) => UninstallStep::Run,
+            Some(Waiting::Run | Waiting::Watch | Waiting::RunUser) => {
+                if progress.phase == Progress::PHASE_WATCHING {
+                    // M5: the broker's word that it watches; the watch line says it, the step's
+                    // own line stays.
+                    self.watch = WatchStatus::Watching;
+                    return;
+                }
+                UninstallStep::Run
+            }
             Some(Waiting::Scan) => UninstallStep::FindLeftovers,
             _ => return,
         };
@@ -1060,10 +1097,13 @@ impl UninstallController {
                     }
                     _ => return self.fail(e, Side::Broker),
                 }
+                // Nothing ran, or it failed: no watch to report.
+                self.watch = WatchStatus::Unknown;
                 self.end();
                 return out;
             }
         };
+        self.take_trace(result.trace);
         let detail = exit_detail(result.exit_code, self.quiet);
         self.set_step(UninstallStep::Run, StepState::Done, Some(detail));
         let gone = result.verify_gone.is_passed();
@@ -1072,6 +1112,38 @@ impl UninstallController {
             self.add_notice(restart_notice());
         }
         self.after_run(!gone, &mut out);
+        out
+    }
+
+    /// M5: the answer of `uninstall.watch` (medium route). The run goes on whatever it says (T1): a
+    /// refusal or an error is only the watch line, "Not watched: …". A link that ended stops the run
+    /// as it would at `uninstall.run_user`, because the broker's observation afterwards needs it.
+    pub fn on_watch(&mut self, result: Result<WatchResult, CallError>) -> Vec<PipelineRequest> {
+        if self.waiting != Some(Waiting::Watch) {
+            return vec![];
+        }
+        self.waiting = None;
+        self.watch = match result {
+            Ok(WatchResult {
+                state: WatchState::Watching,
+                ..
+            }) => WatchStatus::Watching,
+            Ok(WatchResult { reason, .. }) => {
+                WatchStatus::Reported(purge_model::TraceSummary::not_watched(
+                    reason.unwrap_or(purge_model::TraceReason::Failed),
+                ))
+            }
+            Err(e) if e.is_link() => {
+                self.watch = WatchStatus::Unknown;
+                return self.fail(e, Side::Broker);
+            }
+            // A broker before M5 answers "not implemented"; any other error is a failed watch.
+            Err(_) => WatchStatus::Reported(purge_model::TraceSummary::not_watched(
+                purge_model::TraceReason::Failed,
+            )),
+        };
+        let mut out = vec![];
+        self.run_user_stage(&mut out);
         out
     }
 
@@ -1130,8 +1202,12 @@ impl UninstallController {
         self.waiting = None;
         let observed = match result {
             Ok(o) => o,
-            Err(e) => return self.fail(e, Side::Broker),
+            Err(e) => {
+                self.watch = WatchStatus::Unknown;
+                return self.fail(e, Side::Broker);
+            }
         };
+        self.take_trace(observed.trace);
         let mut out = vec![];
         let failed = is_failed(run.outcome);
         let gone = observed.verify_gone.is_passed();
@@ -1195,6 +1271,7 @@ impl UninstallController {
             restore_point: self.restore_point,
             serial: self.serial,
             forced_removal: None,
+            trace: self.watch.summary(),
         };
         self.completed = Some(outcome.clone());
         self.retry = RetryStage::None;
@@ -1328,12 +1405,17 @@ impl UninstallController {
         let session_id = prepared.session_id;
         let medium = prepared.route == Route::Medium;
         self.current_step = UninstallStep::Run;
+        // M5: until the broker says otherwise, the run is watched when the switch is on.
+        self.watch = match self.start.watch {
+            Some(true) => WatchStatus::Watching,
+            Some(false) => WatchStatus::Off,
+            None => WatchStatus::Unknown,
+        };
         if medium {
-            let Some(target) = &self.target else {
+            if self.target.is_none() {
                 self.end();
                 return;
-            };
-            let program_id = target.program_id.clone();
+            }
             self.set_step(
                 UninstallStep::Run,
                 StepState::Active,
@@ -1345,17 +1427,21 @@ impl UninstallController {
             );
             if !self.has_broker {
                 // The broker observes the run afterwards (design 3.2): without it nothing runs.
+                self.watch = WatchStatus::Unknown;
                 self.fail(
                     CallError::link(strings::BROKER_NOT_RUNNING, true),
                     Side::Broker,
                 );
                 return;
             }
-            self.waiting = Some(Waiting::RunUser);
-            out.push(PipelineRequest::RunUser {
-                program_id,
-                quiet: self.quiet,
-            });
+            if self.start.watch == Some(true) {
+                // M5: the broker starts watching before the uninstaller starts; its answer only
+                // changes the watch line (`on_watch`).
+                self.waiting = Some(Waiting::Watch);
+                out.push(PipelineRequest::Watch { session_id });
+                return;
+            }
+            self.run_user_stage(out);
         } else {
             // The broker asks its own dialog before it starts anything: wait for it, and say nothing has run.
             self.set_step(
@@ -1368,8 +1454,37 @@ impl UninstallController {
                 session_id,
                 quiet: self.quiet,
                 restore_point: self.restore_point,
+                // Not served: the default, which a broker that does not watch ignores.
+                watch: self.start.watch != Some(false),
             });
         }
+    }
+
+    /// The medium route's `uninstall.run_user`, after the watch was asked for (or not, the switch
+    /// being off).
+    fn run_user_stage(&mut self, out: &mut Vec<PipelineRequest>) {
+        let Some(target) = &self.target else {
+            self.end();
+            return;
+        };
+        let program_id = target.program_id.clone();
+        self.waiting = Some(Waiting::RunUser);
+        out.push(PipelineRequest::RunUser {
+            program_id,
+            quiet: self.quiet,
+        });
+    }
+
+    /// M5: the broker's summary of the watch, from the run's result. A broker that says nothing
+    /// (one before M5) leaves no watch line, unless the switch was off.
+    fn take_trace(&mut self, trace: Option<purge_model::TraceSummary>) {
+        self.watch = match (trace, self.watch) {
+            (Some(summary), _) => WatchStatus::Reported(summary),
+            (None, WatchStatus::Off) => WatchStatus::Off,
+            // A refusal of `uninstall.watch` stays what it said.
+            (None, reported @ WatchStatus::Reported(_)) => reported,
+            (None, _) => WatchStatus::Unknown,
+        };
     }
 
     fn check_gone(&mut self, gone: bool, out: &mut Vec<PipelineRequest>) {
@@ -1577,6 +1692,7 @@ impl UninstallController {
         self.route_text = None;
         self.launch_state = None;
         self.completed = None;
+        self.watch = WatchStatus::Unknown;
         self.current_step = UninstallStep::Record;
         self.clear_steps();
         self.set_step(UninstallStep::Record, StepState::Pending, None);

@@ -486,3 +486,5 @@ pub const HINT_LINK: &str = "A link named like the program's. Purge does not rem
 pub const A11Y_KEPT: &str = "kept by your rule, cannot be ticked";
 /// The chip of a kept row.
 pub const CHIP_KEPT: &str = "Kept";
+/// M5-UI: the detail pane's "Found by" of an item the watch of the uninstaller found.
+pub const FOUND_BY_WATCHING: &str = "Watching the uninstaller";

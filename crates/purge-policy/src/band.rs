@@ -98,13 +98,15 @@ use crate::score::{LIKELY_MIN, SAFE_MIN, effective_weight, score, score_where};
 /// Version of the rule set in this crate. Bump it with every change that can alter a decision or an
 /// explanation; the golden tests are keyed by it and it is part of the plan hash.
 ///
-/// `m4.1` (M4-POLICY): the rules of the M4 section of the module docs. M5-CONTRACT raises it to `m5.1`.
+/// `m4.1` (M4-POLICY): the rules of the M4 section of the module docs. `m5.1` (M5-CONTRACT): the two
+/// trace evidence kinds and their lines (`explain`), `X-TRACE` in [`UNVALIDATED_SCANNERS`]; no decision
+/// of an input without trace evidence or an `X-TRACE` candidate changes.
 /// A bump touches, besides this line: `GOLDEN_VERSION` in `tests/golden.rs` and the line of it that
 /// `tests/m1b_bands.rs` (`m1a_band_table_unchanged`) checks; the version assertions in
 /// `tests/{bl_bands,m1b_bands,m4_bands}.rs`; the golden hashes of `purge-plan/tests/m1b.rs`
 /// (`plan_hash_golden_unchanged`); and `bins/purge-engine/tests/golden/inno.plan-show.txt`
 /// (`PURGE_BLESS=1`). Nothing else may change with the version alone.
-pub const POLICY_VERSION: &str = "m4.1";
+pub const POLICY_VERSION: &str = "m5.1";
 
 /// I5 (docs/M4_PLAN.md §3.2, §5.1): the scanners without rig coverage yet. A candidate whose `scanner`
 /// is one of these is at most Likely and never preselected ([`Note::ScannerNotValidated`]), and evidence
@@ -145,6 +147,11 @@ pub const UNVALIDATED_SCANNERS: &[&str] = &[
     "REG-PRIVACY/M4",
     "REG-DIAG/M4",
     "COM-SHELLEX/M4",
+    // M5. Listed by M5-CONTRACT before the scanner lands (M5-SCAN), as the M4 block was: an X-TRACE
+    // candidate is at most Likely. Trace evidence is a suggestion by its kind, stamped or not
+    // (`is_suggestion`), so wherever it is merged it never adds to the score that carries an item
+    // into Safe (T5, with `purge_model::TRACE_TIER_CAP`).
+    "X-TRACE",
 ];
 
 /// The location ids of [`UNVALIDATED_SCANNERS`]: new places an older, validated scanner reads in M4.
@@ -162,9 +169,11 @@ pub fn is_unvalidated_scanner(scanner: &str) -> bool {
         .any(|id| id.eq_ignore_ascii_case(scanner))
 }
 
-/// Whether `evidence` may show an item but never carries it into Safe (M4, I5 and I6): a
-/// [`EvidenceKind::KnowledgeRule`], or evidence that `purge-plan` merged in from a scanner in
-/// [`UNVALIDATED_SCANNERS`] (its [`explain::SCANNER_KEY`] detail). Such evidence counts toward the score
+/// Whether `evidence` may show an item but never carries it into Safe (M4, I5 and I6; M5, T5): a
+/// [`EvidenceKind::KnowledgeRule`], trace evidence ([`EvidenceKind::Traced`],
+/// [`EvidenceKind::TracedCleared`]) by its kind alone, whatever its stamp, stored tier or weight,
+/// while [`purge_model::TRACE_TIER_CAP`] is below Tier A, or evidence that `purge-plan` merged in
+/// from a scanner in [`UNVALIDATED_SCANNERS`] (its [`explain::SCANNER_KEY`] detail). Such evidence counts toward the score
 /// a decision reports and toward Likely, but not toward the S ≥ 8 of rule 3 or rule 6, and it is never
 /// the supporting Tier A evidence.
 ///
@@ -175,11 +184,24 @@ pub fn is_unvalidated_scanner(scanner: &str) -> bool {
 #[must_use]
 pub fn is_suggestion(evidence: &Evidence) -> bool {
     evidence.kind == EvidenceKind::KnowledgeRule
+        || (TRACE_IS_SUGGESTION
+            && matches!(
+                evidence.kind,
+                EvidenceKind::Traced | EvidenceKind::TracedCleared
+            ))
         || evidence
             .detail
             .get(explain::SCANNER_KEY)
             .is_some_and(is_unvalidated_scanner)
 }
+
+/// Trace evidence is a suggestion while its cap is below Tier A (docs/M5_PLAN.md §2.5, T5). Lifting
+/// the cap to Tier A is a new decision; it must also decide this, and fails the build until it does.
+const TRACE_IS_SUGGESTION: bool = !matches!(purge_model::TRACE_TIER_CAP, Tier::A);
+const _: () = assert!(
+    TRACE_IS_SUGGESTION,
+    "TRACE_TIER_CAP reached Tier A: decide whether trace evidence may carry an item into Safe"
+);
 
 /// Whether `candidate` is wholly the work of code without rig coverage (I5), for the broker's
 /// `NewScanner` row mark: its scanner is in [`UNVALIDATED_SCANNERS`], or it has positive evidence and

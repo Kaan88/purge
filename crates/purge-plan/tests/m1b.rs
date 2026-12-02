@@ -1080,9 +1080,12 @@ fn sha256(text: &str) -> String {
 /// Policy `m4.1` (M4-POLICY) moved only the version string again: with it set back to `bl.1` the
 /// M4-POLICY code gave the `bl.1` values (`2827a468…25ffb4`, `be558e39…ae40b0`) unchanged, and the plan
 /// document's value did not move.
-const GOLDEN_PLAN_HASH: &str = "1adb8fc07bc339284e0ac4358fa1632d5bdda78c78dc10f4c5d63be2f8f01abe";
+///
+/// Policy `m5.1` (M5-CONTRACT) moved only the version string again: with it set back to `m4.1` the
+/// M5-CONTRACT code gave the `m4.1` values (`1adb8fc0…f01abe`, `2ffcb7c6…4429cbb`) unchanged.
+const GOLDEN_PLAN_HASH: &str = "93e0447e4d4ea8d33d2a4cfab689ce47adf2989d36c3a98fd91afaf2f25a315d";
 const GOLDEN_PLAN_JSON: &str = "3c4854025920d672fbe93df779e7428fd9bdea0393dbe734ac5bfbd167080604";
-const GOLDEN_SCAN_JSON: &str = "2ffcb7c66930dabc3d000430a54b3bd388b6a1c4da63642956d55523a4429cbb";
+const GOLDEN_SCAN_JSON: &str = "a78911194c5e15eb8be53467f8297531f1684a44ef07304bd7e8019db0ae1faf";
 
 #[test]
 fn plan_hash_golden_unchanged() {
@@ -1095,7 +1098,7 @@ fn plan_hash_golden_unchanged() {
     assert!(!open.is_empty());
     for m1b in [M1bDecide::default(), open] {
         let built = build("vendor-app", m1a_shapes(), &with_m1b(&deny, m1b));
-        assert_eq!(POLICY_VERSION, "m4.1");
+        assert_eq!(POLICY_VERSION, "m5.1");
         assert_eq!(
             (
                 built.scan.plan_hash.as_str(),

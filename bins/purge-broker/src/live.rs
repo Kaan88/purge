@@ -418,6 +418,8 @@ impl Backend for LiveBackend {
                 .map(|e| e.state)
                 .unwrap_or_else(|| report::session_state(&read.state)),
             items,
+            // M5-BROKER fills it from the session's history record.
+            trace: None,
         })
     }
 

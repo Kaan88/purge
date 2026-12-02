@@ -913,7 +913,7 @@ pub const SAMPLE_BAR: &str = "Sample data, nothing on this PC changes";
 impl Model {
     pub fn new(prefs: Prefs, programs: Programs, sample: bool) -> Model {
         let mut flow = crate::flow::Flow::new();
-        flow.page.set_start_values(prefs.start_values());
+        flow.page.set_start_values(prefs.start_values(sample));
         Model {
             prefs,
             page: Page::Programs,

@@ -274,6 +274,7 @@ pub fn fingerprint(
         },
         verify_gone: Some(VerifyGone::new(true, true, true)),
         warnings: Vec::new(),
+        trace: None,
     }
 }
 

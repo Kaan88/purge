@@ -448,7 +448,13 @@ impl LeftoversModel {
             } else {
                 text::MOVED_RESTORABLE.into()
             },
-            found_by: item.kind_text(),
+            // M5-UI: an item the watch of the uninstaller found says so first. Its evidence
+            // lines are the only sign of that on the wire.
+            found_by: if item.evidence.iter().any(|l| purge_model::is_trace_line(l)) {
+                format!("{} · {}", text::FOUND_BY_WATCHING, item.kind_text())
+            } else {
+                item.kind_text()
+            },
             owner: match &item.owner_program {
                 Some(owner) if !owner.is_empty() => Some(format!("{}{owner}.", text::SHARED_WITH)),
                 _ => None,

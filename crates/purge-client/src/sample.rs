@@ -4,7 +4,8 @@
 //!
 //! It answers on the calling thread, before [`Engine::request`] returns (the bench list after 20 ms on
 //! a thread of its own). It changes nothing: [`Engine::can_change_pc`] is false, and routing or
-//! running an uninstaller is [`ClientError::NotAvailable`].
+//! running an uninstaller is [`ClientError::NotAvailable`], but for [`MEDIUM_SAMPLE`], whose route
+//! and run are made up (M5-UI: the medium route's watch on `--sample`).
 //!
 //! The sample inventory is `sample/sample-inventory.json`, a `purge.inventory/0` document, turned into
 //! rows, patches and details exactly as `bins/purge-engine/src/stdio.rs` does (`row_of`, `patch_of`,
@@ -17,10 +18,10 @@ use std::fmt;
 use std::time::Duration;
 
 use purge_model::BaselineTrust;
-use purge_model::{InstallerKind, InventoryDoc, InventoryEntry, ProgramId};
+use purge_model::{InstallerKind, InventoryDoc, InventoryEntry, ProgramId, RunOutcome};
 use purge_rpc::methods::{
     ElevationType, InventoryChanges, KbList, KbPackInfo, MediumHello, ProgramDetails, ProgramPatch,
-    ProgramRef, ProgramRow, ProgramSize, StdioCall,
+    ProgramRef, ProgramRow, ProgramSize, Route, RouteInfo, RunUserResult, StdioCall,
 };
 use purge_rpc::{BaselineBuild, BaselineStatus, EngineHello};
 
@@ -206,6 +207,30 @@ impl SampleEngine {
             StdioCall::InventoryForget(_) => Ok(Answer::Done),
             // The sample's cleanups (`sample_history`), for History and Quarantine.
             StdioCall::HistoryIndex(_) => Ok(Answer::HistoryIndex(crate::sample_history::index())),
+            // M5-UI: the sample's one program on the medium route answers both, made up and
+            // with nothing run, so the watch of `uninstall.watch` can be walked; any other is not
+            // the sample's to run.
+            StdioCall::UninstallRoute(p) if sample_medium(&p.program_id) => {
+                let command = self
+                    .entries
+                    .iter()
+                    .find(|e| e.program_id == p.program_id)
+                    .and_then(|e| e.uninstall_string.clone())
+                    .unwrap_or_default();
+                Ok(Answer::Route(RouteInfo {
+                    route: Route::Medium,
+                    quiet_command: Some(format!("{command} /S")),
+                    command,
+                    signer: Some(format!("{MEDIUM_SAMPLE} (sample)")),
+                    running: Vec::new(),
+                }))
+            }
+            StdioCall::UninstallRunUser(p) if sample_medium(&p.program_id) => {
+                Ok(Answer::RunUser(RunUserResult {
+                    exit_code: Some(0),
+                    outcome: RunOutcome::Success,
+                }))
+            }
             StdioCall::UninstallRoute(_) | StdioCall::UninstallRunUser(_) => {
                 Err(ClientError::NotAvailable(NOT_LIVE.into()))
             }
@@ -245,6 +270,17 @@ pub fn sample_has_record(id: &ProgramId) -> bool {
     let text = id.to_string();
     let key = text.rsplit('|').next().unwrap_or(&text);
     !UNRECORDED.contains(&key)
+}
+
+/// M5-UI: the key name of the sample's one program whose uninstaller runs at the user's level
+/// (medium route): a per-user NSIS install, so the sample broker watches it through
+/// `uninstall.watch` and its leftovers include what the watch saw.
+pub const MEDIUM_SAMPLE: &str = "Obsidian";
+
+/// Whether `id` is [`MEDIUM_SAMPLE`]: the sample broker says `route: medium` for it and the sample
+/// engine routes and "runs" it.
+pub fn sample_medium(id: &ProgramId) -> bool {
+    id.hive_sid() == Some(SAMPLE_SID) && id.key_name() == MEDIUM_SAMPLE
 }
 
 /// The sample's programs removed outside Purge, as `inventory.changes` lists them.

@@ -19,6 +19,7 @@
 //! | `inventory` | [`InventoryDoc`] (`purge.inventory/0`): one [`InventoryEntry`] per Uninstall key |
 //! | `run` | [`RunDoc`] (`purge.run/0`): the record of one uninstall run, with [`VerifyGone`] |
 //! | `place` | M4/M6: [`PlaceToken`], the one table of base locations knowledge packs and the assistant's redacted view share |
+//! | `trace` | M5: [`TraceDoc`] (`purge.trace/1`): what watching an uninstaller saw; [`TraceSummary`] for the UI |
 //! | `object`, `fingerprint_m1b` | M1b: [`ObjectFp`] and the identities it digests, firewall rule strings, the fold; [`MsiFacts`], [`BurnFacts`], [`SysObjects`] |
 //!
 //! Every document starts with a `schema` field holding its id; reading a document with any other id
@@ -42,13 +43,17 @@ mod root;
 mod run;
 mod scope;
 mod target;
+mod trace;
 mod warning;
 
 pub use appref::AppRef;
 pub use blocker::Blocker;
 pub use candidate::{Action, Candidate, Decision, Harm, ItemFp, Origin, Reversibility};
 pub use cap::{CAP_ABSOLUTE_BYTES, CAP_VOLUME_PERCENT, cap_bytes};
-pub use evidence::{Evidence, EvidenceKind, Facts, ManifestKind, Tier};
+pub use evidence::{
+    Evidence, EvidenceKind, Facts, ManifestKind, TRACE_TIER_CAP, TRACE_TIER_CAP_DECISION,
+    TRACED_TABLE_TIER, Tier,
+};
 pub use fingerprint::{
     AnchorKind, AnchorRef, Anchors, AppFileOutsideRoot, BaselineTrust, BaselineViewRef,
     CoRemovedProduct, ExeFile, ExtJournalEntry, Fingerprint, FingerprintSchema, HarvestedToken,
@@ -83,4 +88,10 @@ pub use root::{Root, RootKind, RootSource, SourceTrust};
 pub use run::{ProcessSeen, RunDoc, RunOutcome, RunSchema, VerifyGone};
 pub use scope::{Scope, ScopeSet};
 pub use target::{Hive, RegKind, Target, TypedTarget, TypedTargetError, View, has_classes_hive};
+pub use trace::{
+    MAX_TRACE_ENTRIES, MAX_TRACE_IMAGE_CHARS, MAX_TRACE_KEY_OBJECTS, MAX_TRACE_PATH_CHARS,
+    TRACED_CLEARED_END, TRACED_CLEARED_START, TRACED_LINE, TraceCleared, TraceCreated, TraceDoc,
+    TraceError, TraceOmitted, TraceReason, TraceRoute, TraceSchema, TraceState, TraceSummary,
+    TraceTarget, is_trace_line,
+};
 pub use warning::{ScanWarning, WarningKind};

@@ -83,6 +83,13 @@
 //!
 //! `xtask ci` also builds purge-mcp on its own (`cargo clippy -p purge-mcp`), so code that only compiles
 //! with features another member turns on fails CI.
+//!
+//! **T10. Only the broker can trace** (M5, docs/M5_PLAN.md §3): only purge-broker asks for
+//! `purge-win/etw`, no other purge-win feature turns it on, only purge-broker depends on purge-trace
+//! and purge-trace depends on no purge-win; with rule 6 the broker links no new outside crate. See
+//! `trace.rs`.
+
+mod trace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -2152,6 +2159,28 @@ fn check(root: &Path) -> Result<Report> {
     found.extend(toolkit_name_violations(&sources));
     found.extend(manifest_violations(&members));
     found.extend(cfg_violations(root, &members)?);
+    // T10 (M5): only the broker can trace.
+    found.extend(trace::manifest_violations(&members));
+    found.extend(trace::member_violations(&members));
+    if members.iter().any(|m| m.name == trace::TRACE) {
+        found.extend(trace::tree_violations(&tree(
+            &["-p", trace::TRACE, "--all-features", "-f", "{p}"],
+            WITH_DEV,
+        )?));
+        found.extend(trace::dependents_violations(&tree(
+            &[
+                "--workspace",
+                "--all-features",
+                "-i",
+                trace::TRACE,
+                "--depth",
+                "1",
+                "-f",
+                "{p}",
+            ],
+            WITH_DEV,
+        )?));
+    }
 
     found.extend(win_source_violations(root)?);
 
@@ -2194,6 +2223,14 @@ fn check(root: &Path) -> Result<Report> {
         format!(
             "only {} ask for purge-win/write; no build script or cargo config sets a cfg",
             WRITE_ASKERS.join(" and ")
+        ),
+        format!(
+            "T10: only {} asks for purge-win/{}, and only {BROKER} depends on {}, whose tree under \
+             all features has none of {}",
+            trace::ETW_ASKERS.join(" and "),
+            trace::ETW,
+            trace::TRACE,
+            trace::WIN32_CRATES.join(", ")
         ),
         format!(
             "purge-win names none of {}, no `INetFwRules` removal, no {}",
@@ -3647,8 +3684,8 @@ mod tests {
     struct FixtureWorkspace(std::path::PathBuf);
 
     impl FixtureWorkspace {
-        /// Members `purge-mcp`, `purge-win`, `purge-exec`, `purge-engine` and `purge-broker` as the real
-        /// ones relate (`engine_extra` is added to the engine's `[features]`), plus `purge-other` with
+        /// Members `purge-mcp`, `purge-win`, `purge-exec`, `purge-engine`, `purge-trace` and
+        /// `purge-broker` as the real ones relate (`engine_extra` is added to the engine's `[features]`), plus `purge-other` with
         /// `other_deps`. The engine, the broker and purge-mcp have a binary; purge-win's privilege
         /// files and purge-exec's owner-restore caller have the M3-WIN-PRIV shape.
         fn new(tag: &str, engine_extra: &str, other_deps: &str) -> FixtureWorkspace {
@@ -3703,9 +3740,11 @@ mod tests {
                 "",
                 true,
             );
+            krate("purge-trace", "", "#![forbid(unsafe_code)]\n", false);
             krate(
                 "purge-broker",
                 "[dependencies]\npurge-engine = { path = \"../purge-engine\" }\n\
+                 purge-trace = { path = \"../purge-trace\" }\n\
                  purge-exec = { path = \"../purge-exec\" }\n\
                  purge-win = { path = \"../purge-win\", features = [\"write\"] }\n",
                 "",
@@ -3720,7 +3759,7 @@ mod tests {
             std::fs::write(
                 root.join("Cargo.toml"),
                 "[workspace]\nresolver = \"2\"\nmembers = [\"purge-mcp\", \"purge-win\", \"purge-exec\", \
-                 \"purge-engine\", \"purge-broker\", \"purge-other\"]\n",
+                 \"purge-engine\", \"purge-trace\", \"purge-broker\", \"purge-other\"]\n",
             )
             .unwrap();
             FixtureWorkspace(root)

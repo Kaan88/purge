@@ -95,6 +95,7 @@ pub fn fingerprint(progids: &[&str]) -> Fingerprint {
         window: TimeWindow::default(),
         verify_gone: None,
         warnings: Vec::new(),
+        trace: None,
     }
 }
 

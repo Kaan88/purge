@@ -26,7 +26,7 @@ use purge_model::ProgramId;
 use purge_rpc::methods::{
     CandidateRef, ConsentShown, LeftoversScanParams, NonEmpty, ObservedParams, PipeCall,
     ProgramParams, ProgramsParams, Progress, RunParams, RunUserParams, ScanPathParams,
-    ScanSessionParams, StdioCall,
+    ScanSessionParams, StdioCall, WatchParams,
 };
 use purge_ui_model::CallError;
 use purge_ui_model::broker_link::BrokerLaunch;
@@ -48,6 +48,8 @@ pub enum Call {
     Route,
     Run,
     RunUser,
+    /// `uninstall.watch` (M5, medium route).
+    Watch,
     Observed,
     /// The pipeline's own scan.
     Scan,
@@ -381,6 +383,8 @@ impl Link {
                             removal,
                             name: outcome.target.program_name.clone(),
                         });
+                // M5-UI: the watch of its uninstaller, for the Leftovers page's bar.
+                model.flow.watch_shown = outcome.trace.map(|trace| (outcome.scan_id, trace));
                 let request = LeftoversRequest {
                     program_id: outcome.target.program_id.clone(),
                     program_name: outcome.target.program_name.clone(),
@@ -441,7 +445,10 @@ impl Link {
             scan_id: outcome.scan.scan_id,
             mode: outcome.scan.mode,
             // No box to change it in: the setting can only add a restore point here.
-            restore_point: model.prefs.start_values().restore_point_without_box(),
+            restore_point: model
+                .prefs
+                .start_values(model.sample())
+                .restore_point_without_box(),
             quiet: false,
             broker: self.broker.session(Owner::Removed).is_some().then_some(()),
         };
@@ -487,16 +494,25 @@ impl Link {
                 session_id,
                 quiet,
                 restore_point,
+                watch,
             } => {
                 let call = PipeCall::UninstallRun(RunParams {
                     session_id,
                     quiet,
                     restore_point: Some(restore_point),
+                    watch,
                 });
                 if self.broker_call(Owner::Pipeline, call, Call::Run) {
                     return;
                 }
                 page.on_run(Err(no_session()), env)
+            }
+            PipelineRequest::Watch { session_id } => {
+                let call = PipeCall::UninstallWatch(WatchParams { session_id });
+                if self.broker_call(Owner::Pipeline, call, Call::Watch) {
+                    return;
+                }
+                page.on_watch(Err(no_session()), env)
             }
             PipelineRequest::RunUser { program_id, quiet } => {
                 // The broker observes the run afterwards (design 3.2): without its session the
@@ -704,6 +720,14 @@ impl Link {
             }
             (Call::RunUser, r) => {
                 let r = page.on_run_user(Err(failure(r)), env);
+                model.flow.take(r);
+            }
+            (Call::Watch, Ok(Answer::Watch(p))) => {
+                let r = page.on_watch(Ok(p), env);
+                model.flow.take(r);
+            }
+            (Call::Watch, r) => {
+                let r = page.on_watch(Err(failure(r)), env);
                 model.flow.take(r);
             }
             (Call::Observed, Ok(Answer::Observed(p))) => {
@@ -1058,7 +1082,10 @@ mod tests {
     fn at_confirmation(name: &str, prefs: Prefs) -> (Link, Model) {
         let (mut link, mut model) = started(name);
         model.prefs = prefs;
-        model.flow.page.set_start_values(prefs.start_values());
+        model
+            .flow
+            .page
+            .set_start_values(prefs.start_values(model.sample()));
         assert!(model.ask_uninstall().is_ok());
         until(&mut link, &mut model, "the explanation", |m| {
             m.flow.elevation.showing().is_some()

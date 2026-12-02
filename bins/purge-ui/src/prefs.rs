@@ -42,6 +42,17 @@ const WINDOW: &str = "window";
 /// engine side is not merged is absent (docs/M4_PLAN.md §3.4).
 pub const OTHER_PROFILES_SERVED: bool = false;
 
+/// "Watch what the uninstaller changes" (M5): false until the broker watches (package M5-BROKER).
+/// While it is false a run with the real broker is not watched, says nothing about watching and the
+/// Settings page has no such row. The sample broker watches (M5-UI), so under `--sample` the row
+/// and the watch lines show.
+pub const WATCH_SERVED: bool = false;
+
+/// Whether this window's broker watches: [`WATCH_SERVED`], or the sample's.
+pub fn watch_served(sample: bool) -> bool {
+    WATCH_SERVED || sample
+}
+
 /// The restore point's words in the file, in the box's order.
 const RESTORE_POINTS: [(RestorePoint, &str); 3] = [
     (RestorePoint::Off, "off"),
@@ -127,6 +138,8 @@ pub struct Prefs {
     pub show_weak: bool,
     /// "Include other user profiles" ([`OTHER_PROFILES_SERVED`]).
     pub other_profiles: bool,
+    /// M5, "Watch what the uninstaller changes" ([`WATCH_SERVED`]): on by default.
+    pub watch: bool,
     /// The Programs list's sort and whether it runs backwards, as the user last left it
     /// (`sort=`, `sort_order=`); `None` until they change it, so the list starts by name.
     pub sort: Option<(crate::model::SortKey, bool)>,
@@ -148,18 +161,21 @@ impl Default for Prefs {
             after_uninstall: AfterUninstall::Scan,
             show_weak: false,
             other_profiles: false,
+            watch: true,
             sort: None,
         }
     }
 }
 
 impl Prefs {
-    /// Where the Uninstall page's choices start.
-    pub fn start_values(&self) -> StartValues {
+    /// Where the Uninstall page's choices start; `sample` for the sample's broker, which watches
+    /// ([`watch_served`]).
+    pub fn start_values(&self, sample: bool) -> StartValues {
         StartValues {
             quiet: self.prefer_quiet,
             restore_point: self.restore_point,
             after_uninstall: self.after_uninstall,
+            watch: watch_served(sample).then_some(self.watch),
         }
     }
 
@@ -200,6 +216,7 @@ impl Prefs {
                 "other_profiles" => {
                     p.other_profiles = parse_switch(&v).unwrap_or(p.other_profiles);
                 }
+                "watch" => p.watch = parse_switch(&v).unwrap_or(p.watch),
                 // A word that names no key leaves the list sorted by name.
                 "sort" => {
                     let descending = p.sort.is_some_and(|(_, d)| d);
@@ -245,6 +262,7 @@ impl Prefs {
         w.line("after_uninstall", after_name(self.after_uninstall));
         w.line("weak_matches", switch_name(self.show_weak));
         w.line("other_profiles", switch_name(self.other_profiles));
+        w.line("watch", switch_name(self.watch));
         if let Some((key, descending)) = self.sort {
             w.line("sort", key.name());
             w.line(
@@ -642,7 +660,9 @@ sort_order=sideways
                 false
             ),
         );
-        assert_eq!(d.start_values(), StartValues::default());
+        assert_eq!(d.start_values(true), StartValues::default());
+        // M5: until the broker watches, a live run asks nothing about it.
+        assert_eq!(d.start_values(false).watch, WATCH_SERVED.then_some(true));
         let cases = [
             (
                 Prefs {
@@ -686,6 +706,7 @@ sort_order=sideways
                 },
                 "other_profiles=on\n",
             ),
+            (Prefs { watch: false, ..d }, "watch=off\n"),
         ];
         let dir = std::env::temp_dir().join(format!("purge-ui-start-{}", std::process::id()));
         let path = dir.join("ui-settings.ini");
@@ -706,6 +727,7 @@ sort_order=sideways
             "after_uninstall",
             "weak_matches",
             "other_profiles",
+            "watch",
         ] {
             for bad in ["", "maybe", "OFF ASK", "1", "\u{0}"] {
                 let text = format!("[purge-ui]\nversion=1\n{key}={bad}\n");

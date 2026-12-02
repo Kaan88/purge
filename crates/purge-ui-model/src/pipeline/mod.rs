@@ -18,6 +18,7 @@ pub mod removed;
 mod rig;
 pub mod strings;
 pub mod uninstall;
+pub mod watch;
 
 use purge_model::ProgramId;
 
@@ -33,6 +34,7 @@ pub use uninstall::{
     AfterUninstall, ForcedRemoval, PipelineRequest, StartValues, StepState, UninstallAnswer,
     UninstallConfirmation, UninstallController, UninstallNotice, UninstallOutcome, UninstallStep,
 };
+pub use watch::WatchStatus;
 
 /// What the Uninstall click asked for: one program (the queue runs one after the other).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

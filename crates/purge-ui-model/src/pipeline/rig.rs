@@ -8,7 +8,7 @@ use purge_model::{ProgramId, RunOutcome};
 use purge_rpc::error::ErrorObject;
 use purge_rpc::methods::{
     ObservedResult, PrepareResult, Prepared, RestorePoint, Route, RouteInfo, RunResult,
-    RunUserResult, ScanResult,
+    RunUserResult, ScanResult, WatchResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -130,6 +130,15 @@ pub struct Broker {
     pub scan_forced: bool,
     pub observed_before_scan: bool,
     pub closed: usize,
+    /// M5: what `uninstall.run` was told about the watch.
+    pub run_watch: Option<bool>,
+    /// M5: `uninstall.watch` calls, and whether each came before `uninstall.run_user`.
+    pub watch_calls: usize,
+    pub watch_before_run_user: bool,
+    /// M5: the answer of `uninstall.watch`.
+    pub watch: Result<WatchResult, CallError>,
+    /// M5: the `trace` of `uninstall.observed`'s answer.
+    pub observed_trace: Option<purge_model::TraceSummary>,
 }
 
 impl Broker {
@@ -150,6 +159,11 @@ impl Broker {
             scan_forced: false,
             observed_before_scan: false,
             closed: 0,
+            run_watch: None,
+            watch_calls: 0,
+            watch_before_run_user: false,
+            watch: Ok(wire(json!({ "state": "watching" }))),
+            observed_trace: None,
         }
     }
 
@@ -216,6 +230,7 @@ enum Answer {
     Prepare(Result<PrepareResult, CallError>),
     Route(Result<RouteInfo, CallError>),
     Run(Result<RunResult, CallError>),
+    Watch(Result<WatchResult, CallError>),
     RunUser(Result<RunUserResult, CallError>),
     Observed(Result<ObservedResult, CallError>),
     Scan(Result<ScanResult, CallError>),
@@ -263,9 +278,11 @@ impl Rig {
             PipelineRequest::Run {
                 quiet,
                 restore_point,
+                watch,
                 ..
             } => {
                 self.broker.run_calls += 1;
+                self.broker.run_watch = Some(*watch);
                 self.broker.run_quiet = *quiet;
                 self.broker.run_restore_point = Some(*restore_point);
                 if self.broker.hold_run && !self.held_run {
@@ -273,6 +290,11 @@ impl Rig {
                     return None;
                 }
                 Answer::Run(self.run_answer())
+            }
+            PipelineRequest::Watch { .. } => {
+                self.broker.watch_calls += 1;
+                self.broker.watch_before_run_user = self.medium.run_calls == 0;
+                Answer::Watch(self.broker.watch.clone())
             }
             PipelineRequest::RunUser { quiet, .. } => {
                 self.medium.run_calls += 1;
@@ -289,7 +311,8 @@ impl Rig {
                     "verify_gone": {
                         "arp_gone": true, "main_exes_gone": true,
                         "msi_unknown_all_ctx": true, "passed": true,
-                    }
+                    },
+                    "trace": self.broker.observed_trace,
                 }))))
             }
             PipelineRequest::Scan { forced, .. } => {
@@ -348,6 +371,7 @@ impl Rig {
                 Some(Answer::Prepare(r)) => c.on_prepare(r),
                 Some(Answer::Route(r)) => c.on_route(r),
                 Some(Answer::Run(r)) => c.on_run(r),
+                Some(Answer::Watch(r)) => c.on_watch(r),
                 Some(Answer::RunUser(r)) => c.on_run_user(r),
                 Some(Answer::Observed(r)) => c.on_observed(r),
                 Some(Answer::Scan(r)) => c.on_scan(r),
@@ -392,6 +416,7 @@ impl Rig {
                 Some(Answer::Prepare(r)) => p.on_prepare(r, env),
                 Some(Answer::Route(r)) => p.on_route(r, env),
                 Some(Answer::Run(r)) => p.on_run(r, env),
+                Some(Answer::Watch(r)) => p.on_watch(r, env),
                 Some(Answer::RunUser(r)) => p.on_run_user(r, env),
                 Some(Answer::Observed(r)) => p.on_observed(r, env),
                 Some(Answer::Scan(r)) => p.on_scan(r, env),

@@ -575,6 +575,7 @@ fn detail(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         } else {
             12.0 + items_h + 14.0
         }
+        + if d.trace.is_some() { 22.0 } else { 0.0 }
         + note_h
         + 16.0
         + BUTTON_H
@@ -630,6 +631,23 @@ fn detail(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             d.show_items_enabled,
         );
         y += BUTTON_H + 12.0;
+    }
+    // M5-UI: the watch of the uninstaller, once the items are read.
+    if let Some(trace) = &d.trace {
+        let shown = ui.p.elide(Face::Ui, 12.0, trace, w - 20.0);
+        ui.p.icon(glyph::INFO, 12.0, x + 6.0, y + 8.0, pal.muted);
+        ui.text(
+            id("HTraceText"),
+            Face::Ui,
+            12.0,
+            x + 20.0,
+            y + 8.0,
+            &shown,
+            pal.muted,
+            w - 20.0,
+        );
+        ui.say_whole(trace);
+        y += 22.0;
     }
     if !items.is_empty() {
         let border = Rect::new(x, y, w, 12.0 + items_h);
