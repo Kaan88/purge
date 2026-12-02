@@ -458,7 +458,7 @@ const TOOLKIT_PATHS: [(&str, &str, &[&str]); 2] = [
     ("mdshared_text", "text", &["set_directwrite_default"]),
 ];
 /// The items the dialog may name of a toolkit module that also holds what an elevated dialog must
-/// not reach: beside the system's colours and scale, `mdshared_ui::platform` has the file dialogs
+/// not reach: beside the system's colours, scale and contrast watcher, `mdshared_ui::platform` has the file dialogs
 /// (rfd), the clipboard, `open_url`, `open_file`, `reveal_in_file_manager` and the recycle bin. Below
 /// [`TOOLKIT_DIR`] the name `platform` is that module's and is followed by one of these.
 const TOOLKIT_ITEMS: [(&str, &[&str]); 1] = [(
@@ -468,6 +468,8 @@ const TOOLKIT_ITEMS: [(&str, &[&str]); 1] = [(
         "system_high_contrast",
         "system_is_dark",
         "system_scale",
+        // Start the host's existing watcher early so its window is guarded before consent shows.
+        "watch_contrast",
     ],
 )];
 
@@ -2933,7 +2935,7 @@ mod tests {
     }
 
     /// Rule 6, the sources: only `src/consent/toolkit` names the feature's crates, and of each only
-    /// what is listed; `platform` only for its four functions.
+    /// what is listed; `platform` only for its listed functions.
     #[test]
     fn rule_6_only_the_dialog_names_the_toolkit_and_only_what_is_listed() {
         const DIALOG: &str = "src/consent/toolkit/look.rs";
@@ -2946,7 +2948,8 @@ mod tests {
                  use winit::dpi::LogicalSize;\n\
                  use winit::window::WindowButtons;\n\
                  fn window() -> u32 {\n    winit::window::WindowButtons::CLOSE.bits()\n}\n\
-                 fn scale() -> f32 {\n    platform::system_scale()\n}\n\
+                  fn scale() -> f32 {\n    platform::system_scale()\n}\n\
+                  fn watch() {\n    mdshared_ui::platform::watch_contrast(|| {});\n}\n\
                  fn dark() -> bool {\n    mdshared_ui :: platform :: system_is_dark()\n}\n\
                  fn bitmap() -> mdshared_text::Bitmap {\n    mdshared_text::Bitmap::new(1, 1)\n}\n\
                  // mdshared_ui::menu and platform::open_url in a comment\n\
@@ -3034,7 +3037,7 @@ mod tests {
                 "{hidden}: {got:#?}"
             );
         }
-        // `platform` beyond its four functions: by path, by import, and hidden.
+        // `platform` beyond its permitted functions: by path, by import, and hidden.
         assert_eq!(
             found(
                 DIALOG,
@@ -3043,7 +3046,7 @@ mod tests {
             [
                 "purge-broker src/consent/toolkit/look.rs:3 names platform::pick_files; of the \
                  toolkit's platform the consent dialog names only system_contrast_colors, \
-                 system_high_contrast, system_is_dark, system_scale"
+                  system_high_contrast, system_is_dark, system_scale, watch_contrast"
             ]
         );
         assert_eq!(
