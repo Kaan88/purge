@@ -150,8 +150,8 @@ pub const UNVALIDATED_SCANNERS: &[&str] = &[
     "REG-PRIVACY/M4",
     "REG-DIAG/M4",
     "COM-SHELLEX/M4",
-    // M5. Listed by M5-CONTRACT before the scanner lands (M5-SCAN), as the M4 block was: an X-TRACE
-    // candidate is at most Likely. Trace evidence is a suggestion by its kind, stamped or not
+    // M5. X-TRACE is directed and has no rig coverage: its candidates are at most Likely.
+    // Trace evidence is a suggestion by its kind, stamped or not
     // (`is_suggestion`), so wherever it is merged it never adds to the score that carries an item
     // into Safe (T5, with `purge_model::TRACE_TIER_CAP`).
     "X-TRACE",
@@ -191,15 +191,23 @@ pub fn is_unvalidated_scanner(scanner: &str) -> bool {
 #[must_use]
 pub fn is_suggestion(evidence: &Evidence) -> bool {
     evidence.kind == EvidenceKind::KnowledgeRule
-        || (TRACE_IS_SUGGESTION
-            && matches!(
-                evidence.kind,
-                EvidenceKind::Traced | EvidenceKind::TracedCleared
-            ))
-        || evidence
-            .detail
-            .get(explain::SCANNER_KEY)
-            .is_some_and(is_unvalidated_scanner)
+        || is_trace_suggestion(evidence)
+        || has_unvalidated_stamp(evidence)
+}
+
+fn is_trace_suggestion(evidence: &Evidence) -> bool {
+    TRACE_IS_SUGGESTION
+        && matches!(
+            evidence.kind,
+            EvidenceKind::Traced | EvidenceKind::TracedCleared
+        )
+}
+
+fn has_unvalidated_stamp(evidence: &Evidence) -> bool {
+    evidence
+        .detail
+        .get(explain::SCANNER_KEY)
+        .is_some_and(is_unvalidated_scanner)
 }
 
 /// Trace evidence is a suggestion while its cap is below Tier A (docs/M5_PLAN.md §2.5, T5). Lifting
@@ -212,23 +220,32 @@ const _: () = assert!(
 
 /// Whether `candidate` is wholly the work of code without rig coverage (I5), for the broker's
 /// `NewScanner` row mark: its scanner is in [`UNVALIDATED_SCANNERS`], or it has positive evidence and
-/// every piece of it is stamped with an unvalidated scanner or location (a candidate of a new location
-/// of an older scanner). A validated scanner's candidate that merely has such evidence merged in is
+/// every positive piece is from the trace or stamped with an unvalidated scanner or location.
+/// A validated scanner's candidate that merely has such evidence merged in is
 /// not: it is decided on its own evidence, and a tick it gets is not the new code's.
 #[must_use]
 pub fn is_new_scanner_item(candidate: &Candidate) -> bool {
-    let stamped = |e: &Evidence| {
-        e.detail
-            .get(explain::SCANNER_KEY)
-            .is_some_and(is_unvalidated_scanner)
-    };
+    new_scanner_note(candidate).is_some()
+}
+
+/// The explanation for a `NewScanner` row, including evidence from a trace without a scanner stamp.
+#[must_use]
+pub fn new_scanner_note(candidate: &Candidate) -> Option<Note> {
     let mut positive = candidate
         .evidence
         .iter()
         .filter(|e| e.tier != Tier::Ai && effective_weight(e) > 0)
         .peekable();
-    is_unvalidated_scanner(&candidate.scanner)
-        || (positive.peek().is_some() && positive.all(stamped))
+    if positive.peek().is_some() && positive.clone().all(is_trace_suggestion) {
+        Some(Note::TraceNotValidated)
+    } else if is_unvalidated_scanner(&candidate.scanner)
+        || (positive.peek().is_some()
+            && positive.all(|e| is_trace_suggestion(e) || has_unvalidated_stamp(e)))
+    {
+        Some(Note::ScannerNotValidated)
+    } else {
+        None
+    }
 }
 
 /// Whether a target is machine-wide or belongs to one user, for Rule T (§5.3).
@@ -551,11 +568,15 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         && category_ok
         && actionable;
     if safe_with_suggestions {
-        if c.evidence
-            .iter()
-            .any(|e| e.kind != EvidenceKind::KnowledgeRule && is_suggestion(e))
-        {
+        if c.evidence.iter().any(|e| {
+            e.kind != EvidenceKind::KnowledgeRule
+                && !is_trace_suggestion(e)
+                && has_unvalidated_stamp(e)
+        }) {
             notes.push(Note::ScannerNotValidated);
+        }
+        if c.evidence.iter().any(is_trace_suggestion) {
+            notes.push(Note::TraceNotValidated);
         }
         if c.evidence
             .iter()
