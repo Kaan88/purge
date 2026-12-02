@@ -8,11 +8,13 @@
 //! The same places with data that is wholly the app's are the controls: they must be Safe, or
 //! the table would prove nothing.
 //!
-//! A scanner that is added to the catalog must be entered in [`REGISTRY_SCANNERS`],
-//! [`M1B_REGISTRY_SCANNERS`], [`M4_REGISTRY_SCANNERS`] or [`OTHER_SCANNERS`]; one that reads a new kind of place gets that place
-//! in [`places`].
+//! The scanner lists below account for the catalog. A fixed-root scanner that reads a new kind of
+//! place gets that place in [`places`]; X-TRACE is directed to the planted key in each hostile row.
 
-use purge_model::{Band, Candidate, InnoRecordKind, RefCarrier, Target};
+use purge_model::{
+    Band, Candidate, InnoRecordKind, RefCarrier, Target, TraceCleared, TraceCreated, TraceDoc,
+    TraceRoute, TraceSchema, TraceState, TraceTarget,
+};
 use purge_policy::band::{PolicyCtx, TargetScope, decide};
 use purge_scan::catalog;
 use purge_source::fixture::FixtureBuilder;
@@ -104,6 +106,9 @@ const OTHER_SCANNERS: [&str; 17] = [
 /// what a pack of the scan names: this table's worlds give it no pack, so it offers nothing here
 /// (`tests/kb` holds its hostile cases).
 const KB_SCANNERS: [&str; 1] = ["X-KB"];
+
+/// X-TRACE reads a planted key only when the trace names it. It has no Safe control.
+const TRACE_SCANNER: &str = "X-TRACE";
 
 const TOOLS: &str = r"C:\Users\tester\tools";
 const TOOL: &str = r"C:\Users\tester\my tool.exe";
@@ -601,6 +606,7 @@ fn every_scanner_of_the_catalog_is_in_the_table() {
         .chain(M4_X_REGISTRY_SCANNERS)
         .chain(OTHER_SCANNERS)
         .chain(KB_SCANNERS)
+        .chain([TRACE_SCANNER])
         .collect();
     catalog.sort_unstable();
     table.sort_unstable();
@@ -628,12 +634,41 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
                 // that read it; what they offer there may be Safe.
                 let exempt = place.own;
                 rows += 1;
-                for (c, band, ticked) in decided(&world(&place, &data, record)) {
+                let mut world = world(&place, &data, record);
+                let target = TraceTarget::RegKey {
+                    path: place.plan_key.clone(),
+                };
+                world.fp.trace = Some(TraceDoc {
+                    schema: TraceSchema,
+                    state: TraceState::Watched,
+                    reason: None,
+                    route: TraceRoute::Broker,
+                    lost: 0,
+                    processes: 1,
+                    foreign_children: 0,
+                    unparsed: 0,
+                    unresolved: 0,
+                    created: vec![TraceCreated {
+                        target: target.clone(),
+                        by: "uninstall.exe".into(),
+                    }],
+                    cleared: vec![TraceCleared {
+                        target,
+                        removed: 1,
+                        by: "uninstall.exe".into(),
+                    }],
+                    omitted: Default::default(),
+                });
+                for (c, band, ticked) in decided(&world) {
                     if !touches(&c, &place) {
                         continue;
                     }
                     offered += 1;
-                    if let Some(id) = REGISTRY_SCANNERS.iter().find(|id| **id == c.scanner) {
+                    if let Some(id) = REGISTRY_SCANNERS
+                        .iter()
+                        .chain([&TRACE_SCANNER])
+                        .find(|id| **id == c.scanner)
+                    {
                         if !offering.contains(id) {
                             offering.push(id);
                         }
@@ -652,7 +687,9 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
                     let own_entry = matches!(&c.target, Target::RegMultiSzSegment { segment, .. }
                         if segment.trim_matches('"').trim_end_matches('\\')
                             .eq_ignore_ascii_case(&app_dir()));
-                    if (band == Band::Safe || ticked) && !own_entry && !exempt {
+                    if (band == Band::Safe || ticked)
+                        && (c.scanner == TRACE_SCANNER || (!own_entry && !exempt))
+                    {
                         failures.push(format!(
                             "{} | {} = {data:?} ({record:?}): {} {:?} {band:?} ticked={ticked}\n{}",
                             place.what,
@@ -676,7 +713,7 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
     assert!(offered > rows / 4, "{offered} candidates on {rows} rows");
     // Positive controls: every registry scanner offered something on a planted value somewhere
     // in the table. A scanner that never does is not tested by it.
-    for id in REGISTRY_SCANNERS {
+    for id in REGISTRY_SCANNERS.into_iter().chain([TRACE_SCANNER]) {
         assert!(offering.contains(&id), "{id} offered nothing: {offering:?}");
     }
 }
