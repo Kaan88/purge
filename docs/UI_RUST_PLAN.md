@@ -159,6 +159,13 @@ What the rig relies on (UI-RIG, 2026-11-25):
   `CardKeep` "Always keep" with `KeepRuleList` ("n rules", or why there are none), `KeepRuleText_n` ("Folder ·
   C:\…") and `KeepRuleRemove_n` "Remove"; the card `CardPacks` "Knowledge packs" with `KbPackList` ("n packs") and
   `KbPackText_n` ("<title> · version <v> · <programs>", from `kb.list`).
+- **The level (UI-LEVEL, DECISIONS 2026-12-02).** A `Purge.exe` started as administrator by the desktop's user
+  starts itself again at the user's level through Explorer (`--level-restarted`, never twice) before its engine
+  starts; no check under `--sample`, `--script`, the bench, `--seconds` or `--shot`. When that is not possible
+  Programs shows the bar `InfoBarHost_n` (after the engine notice and the records bar) with `LevelRestartButton`
+  "Restart normally" (only for Purge above the desktop of its own user) and `LevelDismissButton` "Dismiss". On the
+  Uninstall page the engine's level refusal is the bar "The uninstaller was not run. <sentence>" with a
+  `BarButton_n` "Restart normally" (for `above_shell`) and its close, never the engine's message and no "Start over".
 - **Still owed by UI-PAGES** (the probe's BLOCKED lines): the broker consent wait page
   (`WaitingTitleText` "Confirm ... in the Purge security prompt." and `WaitingCodeText`; today
   `WaitingTitleText` is the leftovers scan wait), the first-elevation dialog, the cancelled / error /

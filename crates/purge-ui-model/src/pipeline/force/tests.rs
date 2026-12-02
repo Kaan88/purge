@@ -179,6 +179,7 @@ fn whatever_the_answers_the_force_flow_never_asks_to_run_the_uninstaller() {
             ErrorData::Runtime {
                 message: "has no uninstall command".into(),
                 refused: None,
+                level: None,
             },
             "runtime",
         )),
@@ -309,6 +310,7 @@ fn a_refusal_without_words_says_its_reason_code() {
         ErrorData::Runtime {
             message: String::new(),
             refused: Some(PathRefusal::DenyListed),
+            level: None,
         },
         "runtime",
     );

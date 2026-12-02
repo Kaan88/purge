@@ -152,7 +152,9 @@ only in a `rig-exec` build or when not elevated (package M3-HARDEN).
   starts through the same `runas` call, which then shows no prompt.
 - The medium engine runs a medium-route uninstaller only when its own token has the same user and the same
   elevation as the shell's token (owner of `GetShellWindow`). Otherwise it refuses with "start Purge normally".
-  With UAC off both are elevated, so it runs.
+  With UAC off both are elevated, so it runs. The refusal is a `runtime` error whose `data.level` names the reason
+  (`no_shell`, `other_user`, `above_shell`, `below_shell`; UI-LEVEL, 2026-12-02): the window words it itself and,
+  for `above_shell`, offers to restart Purge at the user's level. The rule is unchanged by it.
 - The setting "Always start as administrator" is not built in M3 (section 15).
 - All per-user paths come from the checked account: `HKU\<SID>` and the known folders of that token.
 

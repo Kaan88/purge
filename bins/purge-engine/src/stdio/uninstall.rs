@@ -25,7 +25,7 @@
 
 use purge_inventory::runner::{ProcessHost, RunOptions};
 use purge_model::{InventoryEntry, ProgramId};
-use purge_rpc::error::{ErrorData, ErrorObject, IdKind};
+use purge_rpc::error::{ErrorData, ErrorObject, IdKind, LevelRefusal};
 use purge_rpc::frame::{FrameError, RequestId};
 use purge_rpc::methods::{
     ProgramParams, Progress, Route, RouteInfo, RunUserParams, RunUserResult, RunningProcess,
@@ -73,27 +73,46 @@ impl Level {
     }
 
     /// The refusal of rule 2, or `Ok(())`. The error is a `runtime` error whose message says what
-    /// differs and asks for a normal start ("start Purge normally").
+    /// differs and asks for a normal start ("start Purge normally"), and whose `data.level` names
+    /// the reason ([`LevelRefusal`]), so the window words it itself and never parses the message
+    /// (UI-LEVEL). The rule is [`TokenFacts::same_user_and_elevation`] alone; the reason only
+    /// describes a refusal the rule already made.
     pub fn check(&self) -> Result<(), ErrorObject> {
         match &self.shell {
-            None => Err(ErrorObject::runtime(
+            None => Err(ErrorObject::level_refused(
                 "start Purge normally: the shell window could not be found, so Purge cannot show \
                  that it runs at the user's level",
+                LevelRefusal::NoShell,
             )),
             Some(shell) if self.engine.same_user_and_elevation(shell) => Ok(()),
-            Some(shell) => Err(ErrorObject::runtime(format!(
-                "start Purge normally: the engine runs as {} ({}) but the shell as {} ({}); Purge \
-                 runs a medium-route uninstaller only at the user's level",
-                self.engine.user_sid,
-                if self.engine.elevated {
-                    "elevated"
-                } else {
-                    "medium"
-                },
-                shell.user_sid,
-                if shell.elevated { "elevated" } else { "medium" },
-            ))),
+            Some(shell) => Err(ErrorObject::level_refused(
+                format!(
+                    "start Purge normally: the engine runs as {} ({}) but the shell as {} ({}); \
+                     Purge runs a medium-route uninstaller only at the user's level",
+                    self.engine.user_sid,
+                    if self.engine.elevated {
+                        "elevated"
+                    } else {
+                        "medium"
+                    },
+                    shell.user_sid,
+                    if shell.elevated { "elevated" } else { "medium" },
+                ),
+                refusal_of(&self.engine, shell),
+            )),
         }
+    }
+}
+
+/// The reason of a refusal between two tokens that differ in user or elevation: another user wins,
+/// since a start at this user's level would not help.
+fn refusal_of(engine: &TokenFacts, shell: &TokenFacts) -> LevelRefusal {
+    if engine.user_sid != shell.user_sid {
+        LevelRefusal::OtherUser
+    } else if engine.elevated {
+        LevelRefusal::AboveShell
+    } else {
+        LevelRefusal::BelowShell
     }
 }
 
@@ -493,22 +512,42 @@ mod tests {
             shell: Some(facts(USER, false)),
         };
         let error = elevated_above_user.check().unwrap_err();
-        let Some(ErrorData::Runtime { message, .. }) = &error.data else {
+        let Some(ErrorData::Runtime { message, level, .. }) = &error.data else {
             panic!("expected a runtime error, got {:?}", error.data);
         };
         assert!(message.contains("start Purge normally"), "{message}");
+        assert_eq!(*level, Some(LevelRefusal::AboveShell));
 
+        let level_of = |l: &Level| match l.check().unwrap_err().data {
+            Some(ErrorData::Runtime { level, .. }) => level,
+            other => panic!("expected a runtime error, got {other:?}"),
+        };
         let other_user = Level {
             engine: facts("S-1-5-21-1-2-3-2002", false),
             shell: Some(facts(USER, false)),
         };
-        assert!(other_user.check().is_err());
+        assert_eq!(level_of(&other_user), Some(LevelRefusal::OtherUser));
+        // Another user wins over the elevation: a restart as this user would not help.
+        let other_user_elevated = Level {
+            engine: facts("S-1-5-21-1-2-3-2002", true),
+            shell: Some(facts(USER, false)),
+        };
+        assert_eq!(
+            level_of(&other_user_elevated),
+            Some(LevelRefusal::OtherUser)
+        );
+
+        let below_shell = Level {
+            engine: facts(USER, false),
+            shell: Some(facts(USER, true)),
+        };
+        assert_eq!(level_of(&below_shell), Some(LevelRefusal::BelowShell));
 
         let no_shell = Level {
             engine: facts(USER, false),
             shell: None,
         };
-        assert!(no_shell.check().is_err());
+        assert_eq!(level_of(&no_shell), Some(LevelRefusal::NoShell));
     }
 
     #[test]

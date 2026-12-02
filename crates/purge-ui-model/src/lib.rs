@@ -8,6 +8,7 @@ pub mod history;
 pub mod info_bar;
 pub mod keep;
 pub mod leftovers;
+pub mod level;
 pub mod local_time;
 pub mod pipeline;
 pub mod programs;

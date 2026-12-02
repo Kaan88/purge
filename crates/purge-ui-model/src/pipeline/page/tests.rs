@@ -300,6 +300,41 @@ fn a_running_check_disables_the_choices_and_says_why_in_a_bar() {
 }
 
 #[test]
+fn a_level_refusal_bar_offers_restart_normally_even_while_a_check_runs() {
+    let mut medium = Medium::new();
+    medium.run_error = Some(CallError::Rpc(fixture("error.runtime.level")));
+    let mut rig = Rig::new(
+        Broker::new(prepared_for(Route::Medium, Some(QUIET))),
+        medium,
+    );
+    let mut p = UninstallPage::new();
+    run(&mut rig, &mut p, vec![target()], IDLE);
+
+    let checking = PageEnv {
+        check_running: true,
+        ..IDLE
+    };
+    for env in [IDLE, checking] {
+        let bars = p.view(env).bars;
+        let bar = bars
+            .iter()
+            .find(|b| b.title == "The uninstaller was not run.")
+            .expect("the level bar");
+        assert_eq!(bar.message, crate::level::text::ELEVATED);
+        let buttons: Vec<(BarAction, &str, bool)> = bar
+            .buttons
+            .iter()
+            .map(|b| (b.action, b.label, b.enabled))
+            .collect();
+        assert_eq!(
+            buttons,
+            vec![(BarAction::RestartNormally, "Restart normally", true)]
+        );
+        assert_eq!(bar.close, BarClose::Hide);
+    }
+}
+
+#[test]
 fn the_notice_bars_name_their_buttons() {
     let mut broker = Broker::new(prepared_for(Route::Broker, Some(QUIET)));
     broker.run_error = Some(CallError::Rpc(fixture("error.uninstall_failed")));

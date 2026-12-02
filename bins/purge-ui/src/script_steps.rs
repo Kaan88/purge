@@ -2037,6 +2037,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(force_steps());
     s.extend(records_steps());
     s.extend(settings_steps());
+    s.extend(level_steps());
     s.extend(watch_steps());
     s
 }
@@ -4742,6 +4743,218 @@ fn incomplete_bar_shown(app: &PurgeApp) -> bool {
     bar_texts(app)
         .iter()
         .any(|t| t.contains(INCOMPLETE_TITLE) && t.contains(INCOMPLETE_MESSAGE))
+}
+
+/// The control whose label is `label`, as the last frame declared it (a bar's button).
+fn labelled(app: &PurgeApp, host: &'static str, label: &str) -> Option<Id> {
+    app.ctls
+        .iter()
+        .find(|c| c.id.0 == host && c.label == label)
+        .map(|c| c.id)
+}
+
+/// The Programs page shows the level bar saying `message`, with "Restart normally" or not, and
+/// "Dismiss".
+fn level_bar_shown(app: &PurgeApp, message: &str, restart: bool) -> Result<String, String> {
+    want(app.model.page == Page::Programs, "on Programs")?;
+    let texts = bar_texts(app);
+    want(
+        texts.iter().any(|t| t == message),
+        format!("the level bar says {message:?}: {texts:?}"),
+    )?;
+    match app.ctl(id("LevelRestartButton")) {
+        Some(b) if restart => want(
+            b.label == "Restart normally" && !b.disabled,
+            format!("its button is {:?}", b.label),
+        )?,
+        Some(_) => return Err("Restart normally where a restart does not help".into()),
+        None if restart => return Err("no LevelRestartButton".into()),
+        None => {}
+    }
+    let dismiss = app
+        .ctl(id("LevelDismissButton"))
+        .ok_or("no LevelDismissButton")?;
+    want(
+        dismiss.label == "Dismiss",
+        format!("Dismiss is {:?}", dismiss.label),
+    )?;
+    Ok(texts.join(" | "))
+}
+
+/// UI-LEVEL: the bar of a Purge above the desktop's level, at the start (as `main` leaves it
+/// when its relaunch was not taken) and when the engine refuses a run by its level rule, with
+/// "Restart normally" (the walk starts nothing: `fake_relaunch`) and "Dismiss".
+fn level_steps() -> Vec<Step> {
+    use purge_rpc::error::LevelRefusal;
+    use purge_ui_model::level::{LevelBar, text};
+    vec![
+        Step {
+            name: "level-startup-bar",
+            act: |app, cx| {
+                app.model.level = Some(LevelBar::Elevated);
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+            },
+            check: |app| level_bar_shown(app, text::ELEVATED, true),
+            settle: 900,
+        },
+        Step {
+            name: "level-restart-not-taken",
+            act: |app, cx| {
+                app.fake_relaunch = Err("FindWindowSW failed (0x80004005)".into());
+                app.click(cx, id("LevelRestartButton"));
+            },
+            check: |app| {
+                want(
+                    app.relaunch_asked == 1,
+                    format!("asked {} times", app.relaunch_asked),
+                )?;
+                want(
+                    app.model.level == Some(LevelBar::RestartFailed),
+                    format!("{:?}", app.model.level),
+                )?;
+                level_bar_shown(app, text::RESTART_FAILED, true)
+            },
+            settle: 700,
+        },
+        Step {
+            name: "level-restart-taken",
+            act: |app, cx| {
+                app.fake_relaunch = Ok(());
+                app.note.clear();
+                app.click(cx, id("LevelRestartButton"));
+            },
+            check: |app| {
+                want(
+                    app.relaunch_asked == 2 && app.note == "restarted",
+                    format!("asked {} times, {:?}", app.relaunch_asked, app.note),
+                )?;
+                Ok("the shell took it (the walk closes nothing)".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "level-dismiss",
+            act: |app, cx| {
+                app.click(cx, id("LevelDismissButton"));
+            },
+            check: |app| {
+                want(app.model.level.is_none(), "the bar is closed")?;
+                want(
+                    app.ctl(id("LevelRestartButton")).is_none()
+                        && app.ctl(id("LevelDismissButton")).is_none(),
+                    "its buttons are gone",
+                )?;
+                Ok(bar_texts(app).join(" | "))
+            },
+            settle: 700,
+        },
+        Step {
+            name: "level-other-user",
+            act: |app, _| app.model.level = Some(LevelBar::OtherUser),
+            check: |app| level_bar_shown(app, text::OTHER_USER, false),
+            settle: 700,
+        },
+        Step {
+            name: "level-other-user-dismiss",
+            act: |app, cx| {
+                app.click(cx, id("LevelDismissButton"));
+            },
+            check: |app| {
+                want(app.model.level.is_none(), "the bar is closed")?;
+                Ok("dismissed".to_string())
+            },
+            settle: 600,
+        },
+        // The engine's level rule refuses the medium-route sample: the Uninstall page's bar.
+        Step {
+            name: "level-refusal-select",
+            act: |app, cx| {
+                purge_client::sample::set_sample_level_refusal(Some(LevelRefusal::AboveShell));
+                select_found(app, cx, "obsidian");
+            },
+            check: |app| selected_alone(app, "Obsidian"),
+            settle: 700,
+        },
+        Step {
+            name: "level-refusal-uninstall",
+            act: |app, cx| {
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: uninstall_asked,
+            settle: 2500,
+        },
+        Step {
+            name: "level-refusal-confirm",
+            act: end_the_other_session,
+            check: |app| confirming(app, "Obsidian"),
+            settle: 2500,
+        },
+        Step {
+            name: "level-refusal-bar",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                let texts = bar_texts(app);
+                let said = format!("{} {}", text::NOT_RUN_TITLE, text::ELEVATED);
+                want(texts.contains(&said), format!("the level bar: {texts:?}"))?;
+                want(
+                    !texts
+                        .iter()
+                        .any(|t| t.contains("S-1-") || t.contains("runtime")),
+                    format!("never the engine's words: {texts:?}"),
+                )?;
+                let restart =
+                    labelled(app, "BarButton", "Restart normally").ok_or("no Restart normally")?;
+                want(
+                    app.ctl(restart).is_some_and(|c| !c.disabled),
+                    "Restart normally can be pressed",
+                )?;
+                want(
+                    labelled(app, "BarButton", "Start over").is_none(),
+                    "no Start over, which would meet the same refusal",
+                )?;
+                Ok(said)
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "level-refusal-restart",
+            act: |app, cx| {
+                app.fake_relaunch = Ok(());
+                app.note.clear();
+                if let Some(b) = labelled(app, "BarButton", "Restart normally") {
+                    app.click(cx, b);
+                }
+            },
+            check: |app| {
+                want(
+                    app.relaunch_asked == 3 && app.note == "restarted",
+                    format!("asked {} times, {:?}", app.relaunch_asked, app.note),
+                )?;
+                Ok("Restart normally from the Uninstall page".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "level-refusal-off",
+            act: |app, cx| {
+                purge_client::sample::set_sample_level_refusal(None);
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                // The list as the steps after expect it: nothing ticked, no selection and no
+                // cursor, so Down from the search field picks the first row it finds.
+                let pr = &mut app.model.programs;
+                let ticked: Vec<_> = pr.page.ticked().iter().cloned().collect();
+                let _ = pr.page.on_selection_changed(&[], &ticked);
+                pr.sel.reset();
+            },
+            check: |app| {
+                want(app.model.page == Page::Programs, "on Programs")?;
+                Ok("the sample runs again".to_string())
+            },
+            settle: 700,
+        },
+    ]
 }
 
 fn watch_steps() -> Vec<Step> {

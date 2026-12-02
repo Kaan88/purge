@@ -15,6 +15,7 @@ use mdshared_ui::table::{self, Align, HeaderHit, Sort};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
 
 use mdshared_ui::infobar::{InfoBar, Severity};
+use purge_ui_model::level::LevelAction;
 use purge_ui_model::pipeline::NoticeKind;
 use purge_ui_model::programs::ForecastLineKind;
 use purge_ui_model::programs::page::RemovedGroupView;
@@ -204,6 +205,39 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             &bar,
             Some(Id("BarClose", 1)),
             &[(Id("BarButton", 1), record)],
+        ) + 8.0;
+    }
+    // UI-LEVEL: Purge's level against the desktop's (started as administrator, another account,
+    // no desktop), with "Restart normally" where it helps and "Dismiss". After the bars above, so
+    // their ids stay as the rig knows them.
+    if let Some(level) = m.level {
+        let k = u32::from(pr.view.notice.is_some())
+            + u32::from(
+                matches!(
+                    m.mode,
+                    crate::model::Mode::Sample | crate::model::Mode::Live
+                ) && m.records.page.programs_bar().is_some(),
+            );
+        let actions: Vec<(Id, &str)> = level
+            .actions()
+            .into_iter()
+            .map(|a| {
+                let host = match a {
+                    LevelAction::RestartNormally => "LevelRestartButton",
+                    LevelAction::Dismiss => "LevelDismissButton",
+                };
+                (id(host), a.label())
+            })
+            .collect();
+        top = super::model_bars::bar(
+            ui,
+            Id("InfoBarHost", k),
+            left,
+            top,
+            right - left,
+            &level.info_bar(),
+            None,
+            &actions,
         ) + 8.0;
     }
     if let Some(group) = &pr.view.removed {

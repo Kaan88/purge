@@ -175,8 +175,8 @@ mod api_tests {
 
     use super::*;
     use crate::error::{
-        ErrorData, ErrorObject, INVALID_PARAMS, INVALID_REQUEST, IdKind, METHOD_NOT_FOUND, Outcome,
-        Refusal,
+        ErrorData, ErrorObject, INVALID_PARAMS, INVALID_REQUEST, IdKind, LevelRefusal,
+        METHOD_NOT_FOUND, Outcome, Refusal,
     };
     use crate::frame::{
         FrameError, FrameWriter, RequestId, RequestLine, Response, ServerMessage, parse_server_line,
@@ -387,6 +387,7 @@ mod api_tests {
             ErrorData::Runtime {
                 message: "the harvest store could not be opened".into(),
                 refused: None,
+                level: None,
             },
         ]
     }
@@ -1164,6 +1165,15 @@ mod api_tests {
                 v(ErrorObject::path_refused(
                     "This folder belongs to Git, which is installed. Use Uninstall.",
                     PathRefusal::OtherApp { name: "Git".into() },
+                )),
+            );
+            put(
+                "error.runtime.level",
+                v(ErrorObject::level_refused(
+                    "start Purge normally: the engine runs as S-1-5-21-1-2-3-1001 (elevated) but \
+                     the shell as S-1-5-21-1-2-3-1001 (medium); Purge runs a medium-route \
+                     uninstaller only at the user's level",
+                    LevelRefusal::AboveShell,
                 )),
             );
         }
@@ -2358,6 +2368,7 @@ mod api_tests {
                 Some(ErrorData::Runtime {
                     message: "No.".into(),
                     refused: Some(refused),
+                    level: None,
                 })
             );
         }
@@ -2365,6 +2376,29 @@ mod api_tests {
             v(PathRefusal::OtherApp { name: "Git".into() }),
             json!({"code": "other_app", "name": "Git"})
         );
+
+        // UI-LEVEL: a runtime error without `level` reads as before, and every reason code.
+        assert!(plain["data"].get("level").is_none(), "{plain}");
+        for (level, code) in [
+            (LevelRefusal::NoShell, "no_shell"),
+            (LevelRefusal::OtherUser, "other_user"),
+            (LevelRefusal::AboveShell, "above_shell"),
+            (LevelRefusal::BelowShell, "below_shell"),
+        ] {
+            let error = v(ErrorObject::level_refused("start Purge normally", level));
+            assert_eq!(error["data"]["kind"], "runtime");
+            assert_eq!(error["data"]["level"], code);
+            assert!(error["data"].get("refused").is_none(), "{error}");
+            let back: ErrorObject = serde_json::from_value(error).unwrap();
+            assert_eq!(
+                back.data,
+                Some(ErrorData::Runtime {
+                    message: "start Purge normally".into(),
+                    refused: None,
+                    level: Some(level),
+                })
+            );
+        }
     }
 
     #[derive(Default)]

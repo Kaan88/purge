@@ -413,6 +413,7 @@ fn another_error_is_a_failure_bar_and_a_link_that_ended_closes_nothing() {
         ErrorData::Runtime {
             message: "the store is not admin-only".into(),
             refused: None,
+            level: None,
         },
         "runtime",
     )));

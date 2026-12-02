@@ -2080,6 +2080,11 @@ pub fn dtos() -> Vec<Dto> {
         "error.runtime.path_refused".into(),
         Direction::Error,
     ));
+    // UI-LEVEL: the level rule's refusal of `uninstall.run_user`, with its reason.
+    out.push(Dto::of::<ErrorObject>(
+        "error.runtime.level".into(),
+        Direction::Error,
+    ));
     // M5: a run with the watch switched off, and a watch that did not start.
     out.push(Dto::of::<RunParams>(
         "pipe.uninstall.run.params.unwatched".into(),

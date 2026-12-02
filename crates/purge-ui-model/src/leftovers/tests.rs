@@ -905,6 +905,7 @@ fn put_back_all_while_the_broker_is_closing_starts_a_new_broker() {
             ErrorData::Runtime {
                 message: "the broker is closing".into(),
                 refused: None,
+                level: None,
             },
             "the broker is closing",
         ),
@@ -1667,6 +1668,7 @@ fn a_retry_that_never_reached_a_broker_keeps_the_result() {
             ErrorData::Runtime {
                 message: "the broker is closing".into(),
                 refused: None,
+                level: None,
             },
             "the broker is closing",
         ),
