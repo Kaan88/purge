@@ -2039,6 +2039,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(settings_steps());
     s.extend(level_steps());
     s.extend(watch_steps());
+    s.extend(assist_steps());
     s
 }
 
@@ -2459,7 +2460,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
             name: "settings-keep-and-packs",
             act: |app, _| {
                 let v = &mut app.view;
-                let to = (v.page_content - v.page_area.h).max(0.0);
+                let to = (v.assist.settings_offset - v.page_area.h).max(0.0);
                 v.page_scroll.jump_to(to, v.page_content, v.page_area.h);
             },
             check: |app| {
@@ -5325,6 +5326,462 @@ fn watch_steps() -> Vec<Step> {
                 Ok("PrefWatchSwitch on".to_string())
             },
             settle: 600,
+        },
+    ]
+}
+
+fn assist_steps() -> Vec<Step> {
+    use purge_ui_model::assist::{AssistMode, Card, FailReason, PaneState, WarningState};
+
+    fn assist_click<const N: usize>(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+        const CONTROLS: [&str; 12] = [
+            "OpenAssistantSettings",
+            "AssistModeLocal",
+            "AssistantToggle",
+            "AssistReviewButton",
+            "DialogPrimaryButton",
+            "AssistLookButton",
+            "DialogCloseButton",
+            "AssistOutboxLink",
+            "AssistModeOff",
+            "AssistModeOnline",
+            "AssistSendButton",
+            "AssistTestButton",
+        ];
+        app.click(cx, id(CONTROLS[N]));
+    }
+
+    fn preview(app: &PurgeApp) -> Result<String, String> {
+        let a = &app.model.assist;
+        let Some(crate::link::assist::Dialog::Preview { body, .. }) = &a.dialog else {
+            return Err(format!("No preview; {}", a.pane.state_text(&a.settings)));
+        };
+        let shown = app
+            .ctl(id("AssistPreviewText"))
+            .ok_or("No exact text control")?;
+        want(
+            shown.label.as_bytes() == body.as_bytes(),
+            "preview must expose the exact UTF-8 body",
+        )?;
+        want(
+            body.contains("purge.agent-view/1") && !body.contains("c-5a5a"),
+            "only the redacted view",
+        )?;
+        Ok(format!("{} exact bytes", body.len()))
+    }
+
+    fn outbox_count(app: &PurgeApp) -> usize {
+        app.model
+            .assist
+            .outbox
+            .as_ref()
+            .and_then(|outbox| outbox.entries().ok())
+            .map_or(0, |e| e.len())
+    }
+
+    vec![
+        Step {
+            name: "assist-settings",
+            act: assist_click::<0>,
+            check: |app| {
+                has(app, "CardAssistant")?;
+                want(
+                    app.model.assist.settings.mode() == AssistMode::Off,
+                    "assistant starts Off",
+                )?;
+                Ok("Off".into())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "assist-enable-local",
+            act: assist_click::<1>,
+            check: |app| {
+                has(app, "AssistAddressField")?;
+                want(
+                    app.model.assist.settings.mode() == AssistMode::Local,
+                    "Local model enabled",
+                )?;
+                Ok("Local model".into())
+            },
+            settle: 450,
+        },
+        Step {
+            name: "assist-enter-model",
+            act: |app, cx| {
+                app.click(cx, id("AssistModelBox"));
+                app.type_text(cx, "fake-model");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let ready = app
+                    .model
+                    .assist
+                    .settings
+                    .ready()
+                    .ok_or("No local model selected")?;
+                want(
+                    ready.endpoint.is_some_and(|e| e.model == "fake-model"),
+                    "saved model field input",
+                )?;
+                Ok("local fake-model saved".into())
+            },
+            settle: 450,
+        },
+        to_programs("assist-programs"),
+        Step {
+            name: "assist-scan",
+            act: |app, cx| {
+                select_found(app, cx, "7-zip");
+            },
+            check: |app| selected_alone(app, "7-Zip"),
+            settle: 700,
+        },
+        Step {
+            name: "assist-scan-uninstall",
+            act: |app, cx| {
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: uninstall_asked,
+            settle: 2500,
+        },
+        Step {
+            name: "assist-scan-confirm",
+            act: end_the_other_session,
+            check: |app| confirming(app, "7-Zip"),
+            settle: 2500,
+        },
+        Step {
+            name: "assist-scan-run",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    find_button(app).is_some(),
+                    "Find leftovers offered for the sample",
+                )?;
+                Ok("sample uninstall finished".into())
+            },
+            settle: 7000,
+        },
+        Step {
+            name: "assist-scan-ready",
+            act: |app, cx| {
+                if let Some(control) = find_button(app) {
+                    app.click(cx, control);
+                }
+            },
+            check: |app| {
+                reviewing(app)?;
+                want(
+                    app.model.flow.leftovers.program_name().starts_with("7-Zip"),
+                    "7-Zip's new scan is shown",
+                )?;
+                has(app, "AssistantToggle")?;
+                Ok(format!(
+                    "{} ticked",
+                    app.model.flow.leftovers.selected_count()
+                ))
+            },
+            settle: 4600,
+        },
+        Step {
+            name: "assist-pane",
+            act: assist_click::<2>,
+            check: |app| {
+                has(app, "AssistantPane")?;
+                want(
+                    label_of(app, "AssistPrivacyChip") == "On this PC",
+                    "local privacy chip",
+                )?;
+                Ok("local assistant pane".into())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "assist-review-preview",
+            act: assist_click::<3>,
+            check: preview,
+            settle: 1550,
+        },
+        Step {
+            name: "assist-review-send",
+            act: |app, cx| {
+                if let Some(crate::link::assist::Dialog::Preview { body, .. }) =
+                    &app.model.assist.dialog
+                {
+                    app.note.clone_from(body);
+                }
+                assist_click::<4>(app, cx);
+            },
+            check: |app| {
+                let entries = app
+                    .model
+                    .assist
+                    .outbox
+                    .as_ref()
+                    .ok_or("no outbox")?
+                    .entries()
+                    .map_err(|e| e.to_string())?;
+                want(
+                    entries.len() == 1 && entries[0].body == app.note,
+                    "outbox equals the preview byte for byte",
+                )?;
+                let cards = app.model.assist.pane.cards();
+                want(
+                    cards
+                        .iter()
+                        .any(|c| matches!(c, Card::Opinion { settled: true, .. })),
+                    "the broker settled the opinion",
+                )?;
+                want(
+                    cards.iter().any(|c| {
+                        matches!(
+                            c,
+                            Card::Warning {
+                                state: WarningState::Unticked,
+                                ..
+                            }
+                        )
+                    }),
+                    "a tick was removed by the warning",
+                )?;
+                Ok("review settled; exact request saved; one warning unticked".into())
+            },
+            settle: 3200,
+        },
+        Step {
+            name: "assist-tick-again",
+            act: |app, cx| {
+                if let Some(control) = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "AssistRetick")
+                    .map(|c| c.id)
+                {
+                    app.click(cx, control);
+                }
+            },
+            check: |app| {
+                let item = app
+                    .model
+                    .assist
+                    .pane
+                    .cards()
+                    .iter()
+                    .find_map(|c| match c {
+                        Card::Warning {
+                            id,
+                            state: WarningState::TickedAgain,
+                            ..
+                        } => app.model.flow.leftovers.item(id),
+                        _ => None,
+                    })
+                    .ok_or("no restored warning")?;
+                want(item.checked, "the original tick was restored")?;
+                Ok("original tick restored".into())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "assist-look-preview",
+            act: assist_click::<5>,
+            check: preview,
+            settle: 1550,
+        },
+        Step {
+            name: "assist-look-send",
+            act: assist_click::<4>,
+            check: |app| {
+                let a = &app.model.assist;
+                want(
+                    a.probe_lines
+                        .values()
+                        .any(|l| l == "Refused: still used by Mozilla Thunderbird"),
+                    "the local verdict names the other program",
+                )?;
+                let (id, _) = a
+                    .pane
+                    .marks()
+                    .iter()
+                    .find(|(_, m)| m.suggested)
+                    .ok_or("no suggested candidate")?;
+                let row = app
+                    .model
+                    .flow
+                    .leftovers
+                    .item(id)
+                    .ok_or("suggestion not in refreshed list")?;
+                want(
+                    !row.checked && row.wire_band == purge_model::Band::Likely,
+                    "the new item is Likely and unticked",
+                )?;
+                Ok("one Likely and unticked; one refused".into())
+            },
+            settle: 3300,
+        },
+        Step {
+            name: "assist-question",
+            act: |app, cx| {
+                app.click(cx, id("AssistPromptField"));
+                app.type_text(cx, "Why keep these?");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: preview,
+            settle: 1550,
+        },
+        Step {
+            name: "assist-dont-send",
+            act: assist_click::<6>,
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none() && outbox_count(app) == 2,
+                    "declining a preview neither sends nor records a request",
+                )?;
+                Ok("outbox still has only two requests".into())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "assist-offline-preview",
+            act: assist_click::<10>,
+            check: preview,
+            settle: 700,
+        },
+        Step {
+            name: "assist-offline",
+            act: assist_click::<4>,
+            check: |app| {
+                let a = &app.model.assist;
+                want(
+                    matches!(
+                        a.pane.state(&a.settings),
+                        PaneState::Failed(FailReason::Offline { .. })
+                    ),
+                    a.pane.state_text(&a.settings),
+                )?;
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Review,
+                    "the scan stays available",
+                )?;
+                Ok(a.pane.state_text(&a.settings))
+            },
+            settle: 850,
+        },
+        Step {
+            name: "assist-outbox",
+            act: assist_click::<7>,
+            check: |app| {
+                has(app, "OutboxList")?;
+                want(
+                    app.model.assist.entries.len() == 3,
+                    "three attempted requests recorded",
+                )?;
+                Ok("three entries".into())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "assist-outbox-entry",
+            act: |app, cx| {
+                app.click(cx, Id("OutboxEntry", 3));
+            },
+            check: |app| {
+                let shown = app
+                    .ctl(id("AssistPreviewText"))
+                    .ok_or("no body for the outbox entry")?;
+                want(
+                    shown.label == app.note,
+                    "the oldest entry matches the original preview",
+                )?;
+                Ok(format!("{} matching bytes", shown.label.len()))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "assist-online-settings",
+            act: |app, cx| {
+                assist_click::<6>(app, cx);
+                app.click(cx, id("NavSettings"));
+            },
+            check: |app| {
+                has(app, "OpenAssistantSettings")?;
+                Ok("Settings".into())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "assist-off-before-consent",
+            act: assist_click::<0>,
+            check: |app| {
+                has(app, "AssistModeOff")?;
+                Ok("mode controls".into())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "assist-disable",
+            act: assist_click::<8>,
+            check: |app| {
+                want(
+                    app.model.assist.settings.mode() == AssistMode::Off,
+                    "Off before requesting consent",
+                )?;
+                Ok("Off".into())
+            },
+            settle: 350,
+        },
+        Step {
+            name: "assist-online-consent",
+            act: assist_click::<9>,
+            check: |app| {
+                let title = label_of(app, "DialogTitle");
+                want(
+                    title.contains("https://api.anthropic.com")
+                        && app.model.assist.settings.mode() == AssistMode::Off,
+                    format!("mode stays Off during consent: {title}"),
+                )?;
+                Ok(title)
+            },
+            settle: 450,
+        },
+        Step {
+            name: "assist-no-consent",
+            act: assist_click::<6>,
+            check: |app| {
+                want(
+                    app.model.assist.settings.mode() == AssistMode::Off && outbox_count(app) == 3,
+                    "Not now leaves the mode off",
+                )?;
+                Ok("Off; no new sends".into())
+            },
+            settle: 450,
+        },
+        Step {
+            name: "assist-consent-again",
+            act: assist_click::<9>,
+            check: |app| {
+                has(app, "DialogPrimaryButton")?;
+                Ok("asks again".into())
+            },
+            settle: 450,
+        },
+        Step {
+            name: "assist-consent-allow",
+            act: assist_click::<4>,
+            check: |app| {
+                let a = &app.model.assist;
+                let e = a.settings.active().ok_or("no consented service")?;
+                want(
+                    a.settings.mode() == AssistMode::Online
+                        && a.settings.has_consent(e.id)
+                        && outbox_count(app) == 3,
+                    "consent activates that address without sending",
+                )?;
+                Ok("online address allowed; no new sends".into())
+            },
+            settle: 450,
         },
     ]
 }

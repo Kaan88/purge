@@ -166,6 +166,24 @@ What the rig relies on (UI-RIG, 2026-11-25):
   "Restart normally" (only for Purge above the desktop of its own user) and `LevelDismissButton` "Dismiss". On the
   Uninstall page the engine's level refusal is the bar "The uninstaller was not run. <sentence>" with a
   `BarButton_n` "Restart normally" (for `above_shell`) and its close, never the engine's message and no "Start over".
+- **Assistant (M6-UI).** Settings: `OpenAssistantSettings` jumps to `CardAssistant`; modes are
+  `AssistModeOff`, `AssistModeLocal` and `AssistModeOnline`. `AssistServiceBox` opens the saved services
+  (`AssistSavedService_<id>`) and provider presets (`AssistAddService_n`). Edit `AssistServiceNameField`,
+  `AssistAddressField` and `AssistModelBox`; `AssistApply` saves, `AssistUse` selects, `AssistRemoveService`
+  removes. CLI entries add `AssistFindCli`. `AssistKeyField`, `AssistKeySave`, `AssistKeyRemove` and
+  `AssistKeyState` manage the key. `AssistTestButton` (or `AssistTestStop`) and `AssistTestText` show the
+  model-list request and result; `AssistModelOption_n` picks a returned model. `AssistPreviewSwitch` is
+  locked on. `OpenOutboxButton` opens the outbox.
+- **Assistant on Leftovers.** `AssistantToggle` opens `AssistantPane` with `AssistHeadText`,
+  `AssistPrivacyChip`, `AssistModelText`, `AssistStateText`, `AssistReviewButton`, `AssistLookButton`,
+  `AssistPromptField`, `AssistSendButton`, `AssistStopButton`, `AssistOpenSettings` and `AssistOutboxLink`.
+  The selected item's `DAskButton` asks about it; `DAssistNote` is a fixed sentence, and `AssistBadge_n`
+  is “AI” or “Suggested”. Cards are `AssistCard_n`, with `AssistOpinionItem_n` and `AssistRetick_n`.
+  Consent and preview use `ContentDialog`, `DialogTitle`, `DialogPrimaryButton` (“Allow” / “Send”) and
+  `DialogCloseButton` (“Not now” / “Don't send”). `AssistPreviewText` is the exact read-only body,
+  `AssistPreviewSize` its UTF-8 byte count, and `AssistCopyBody` copies it. A model-list preview exposes
+  its empty body in `AssistTestPreview`. The outbox has `OutboxList`, `OutboxEntry_n`, `OutboxBack` and
+  `ClearOutboxButton`; open entries reuse `AssistPreviewText`. Outside client controls are M6-MCP's.
 - **Still owed by UI-PAGES** (the probe's BLOCKED lines): the broker consent wait page
   (`WaitingTitleText` "Confirm ... in the Purge security prompt." and `WaitingCodeText`; today
   `WaitingTitleText` is the leftovers scan wait), the first-elevation dialog, the cancelled / error /
