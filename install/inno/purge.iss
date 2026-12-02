@@ -211,9 +211,17 @@ const
   CrLf = #13#10;
   EventLogKey = 'SYSTEM\CurrentControlSet\Services\EventLog\Application\Purge';
   DataRootName = 'Purge';
+  UiImage = 'Purge.exe';
+  BrokerImage = 'purge-broker.exe';
+  EngineImage = 'purge-engine.exe';
+  RestartAgentImage = 'RestartAgent.exe';
 
 type
   TPidList = array of Integer;
+  TAppProcess = record
+    Pid: Integer;
+    Name: String;
+  end;
 
 var
   ScriptLog: String;
@@ -222,6 +230,9 @@ var
     swallowed, and the setup still ends with exit code 0), so a failure is reported through the exit
     code instead: GetCustomSetupExitCode below. }
   PostInstallFailed: Boolean;
+
+function GetTickCount: Cardinal;
+  external 'GetTickCount@kernel32.dll stdcall';
 
 function InitializeSetup: Boolean;
 begin
@@ -372,10 +383,24 @@ end;
   never called). The setup stops nothing else, so a /DIR that
   points at a folder of other programs could not make it end those (PrepareToInstall refuses such a
   folder anyway). }
-function IsAppImage(const Name: String): Boolean;
+function AppImageNames: TArrayOfString;
 begin
-  Result := (CompareText(Name, 'Purge.exe') = 0) or (CompareText(Name, 'purge-broker.exe') = 0) or
-    (CompareText(Name, 'purge-engine.exe') = 0) or (CompareText(Name, 'RestartAgent.exe') = 0);
+  SetArrayLength(Result, 4);
+  Result[0] := UiImage;
+  Result[1] := BrokerImage;
+  Result[2] := EngineImage;
+  Result[3] := RestartAgentImage;
+end;
+
+function IsAppImage(const Name: String; const Images: TArrayOfString): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 0 to GetArrayLength(Images) - 1 do
+    if CompareText(Name, Images[I]) = 0 then
+      Exit;
+  Result := False;
 end;
 
 { By image name, without /T: a program's uninstaller the broker started is not Purge's and is left
@@ -413,16 +438,15 @@ end;
 
 { The app's executables in AppDir that are in use, as a list for the log and the question. }
 function ImagesInUse(const AppDir: String; var Names: String): Boolean;
+var
+  Images: TArrayOfString;
+  I: Integer;
 begin
   Names := '';
-  if ImageInUse(AppDir + '\Purge.exe') then
-    Names := Names + ', Purge.exe';
-  if ImageInUse(AppDir + '\purge-broker.exe') then
-    Names := Names + ', purge-broker.exe';
-  if ImageInUse(AppDir + '\purge-engine.exe') then
-    Names := Names + ', purge-engine.exe';
-  if ImageInUse(AppDir + '\RestartAgent.exe') then
-    Names := Names + ', RestartAgent.exe';
+  Images := AppImageNames;
+  for I := 0 to GetArrayLength(Images) - 1 do
+    if ImageInUse(AppDir + '\' + Images[I]) then
+      Names := Names + ', ' + Images[I];
   Result := Names <> '';
   if Result then
     Names := Copy(Names, 3, Length(Names) - 2);
@@ -433,7 +457,9 @@ function WaitImagesFree(const AppDir: String): Boolean;
 var
   Names: String;
   Waited: Integer;
+  Started: Cardinal;
 begin
+  Started := GetTickCount;
   Waited := 0;
   while ImagesInUse(AppDir, Names) and (Waited < 10000) do
   begin
@@ -441,6 +467,7 @@ begin
     Waited := Waited + 250;
   end;
   Result := not ImagesInUse(AppDir, Names);
+  Log('WaitImagesFree took ' + IntToStr(Cardinal(GetTickCount - Started)) + ' ms');
   if not Result then
     Log('Still in use after ' + IntToStr(Waited) + ' ms: ' + Names);
 end;
@@ -451,38 +478,57 @@ end;
   reads the elevated broker's path. Raises an exception when WMI cannot be used. }
 function FindAppProcesses(const AppDir: String; var Pids: TPidList; var Names: String): Integer;
 var
-  Locator, Services, Found, Item: Variant;
-  I, Pid, Pass: Integer;
-  ExePath, Name, Prefix: String;
+  Locator, Services, Found, Item, ExePathValue, NameValue: Variant;
+  Images: TArrayOfString;
+  Matches: array of TAppProcess;
+  I, FoundCount, MatchCount, Pass: Integer;
+  ExePath, Name, Prefix, Query: String;
 begin
   Result := 0;
   Names := '';
   SetArrayLength(Pids, 0);
   Prefix := AddBackslash(AppDir);
+  Images := AppImageNames;
+  Query := 'SELECT ProcessId, Name, ExecutablePath FROM Win32_Process WHERE Name=' + #39 + Images[0] + #39;
+  for I := 1 to GetArrayLength(Images) - 1 do
+    Query := Query + ' OR Name=' + #39 + Images[I] + #39;
+
   Locator := CreateOleObject('WbemScripting.SWbemLocator');
   Services := Locator.ConnectServer('.', 'root\CIMV2');
-  Found := Services.ExecQuery('SELECT ProcessId, Name, ExecutablePath FROM Win32_Process');
+  Found := Services.ExecQuery(Query);
+  FoundCount := Found.Count;
+  SetArrayLength(Matches, FoundCount);
+  MatchCount := 0;
+  for I := 0 to FoundCount - 1 do
+  begin
+    Item := Found.ItemIndex(I);
+    ExePathValue := Item.ExecutablePath;
+    NameValue := Item.Name;
+    if VarIsNull(ExePathValue) or VarIsNull(NameValue) then
+      Continue;
+    ExePath := ExePathValue;
+    Name := NameValue;
+    if not IsAppImage(Name, Images) then
+      Continue;
+    if CompareText(ExePath, Prefix + Name) <> 0 then
+      Continue;
+    Matches[MatchCount].Pid := Item.ProcessId;
+    Matches[MatchCount].Name := Name;
+    MatchCount := MatchCount + 1;
+  end;
+
+  SetArrayLength(Pids, MatchCount);
   for Pass := 0 to 1 do
-    for I := 0 to Found.Count - 1 do
+    for I := 0 to MatchCount - 1 do
     begin
-      Item := Found.ItemIndex(I);
-      if VarIsNull(Item.ExecutablePath) or VarIsNull(Item.Name) then
+      Name := Matches[I].Name;
+      if (CompareText(Name, UiImage) = 0) <> (Pass = 0) then
         Continue;
-      ExePath := Item.ExecutablePath;
-      Name := Item.Name;
-      if not IsAppImage(Name) then
-        Continue;
-      if CompareText(ExePath, Prefix + Name) <> 0 then
-        Continue;
-      if (CompareText(Name, 'Purge.exe') = 0) <> (Pass = 0) then
-        Continue;
-      Pid := Item.ProcessId;
-      SetArrayLength(Pids, Result + 1);
-      Pids[Result] := Pid;
+      Pids[Result] := Matches[I].Pid;
       Result := Result + 1;
       if Names <> '' then
         Names := Names + ', ';
-      Names := Names + Name + ' (' + IntToStr(Pid) + ')';
+      Names := Names + Name + ' (' + IntToStr(Matches[I].Pid) + ')';
     end;
 end;
 
@@ -549,6 +595,7 @@ var
   Pids: TPidList;
   Count: Integer;
   Listed: Boolean;
+  Started: Cardinal;
 begin
   Result := '';
   AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
@@ -564,12 +611,14 @@ begin
 
   Listed := True;
   Count := 0;
+  Started := GetTickCount;
   try
     Count := FindAppProcesses(AppDir, Pids, Names);
   except
     Listed := False;
     Log('Finding Purge''s processes failed (' + GetExceptionMessage + '); checking its files instead');
   end;
+  Log('Listing Purge processes via WMI took ' + IntToStr(Cardinal(GetTickCount - Started)) + ' ms');
 
   if Listed then
   begin
@@ -600,12 +649,12 @@ begin
     Exit;
   end;
   Log('Stopping Purge by image name before the files are replaced: ' + Names);
-  if ImageInUse(AppDir + '\Purge.exe') then
-    StopPurgeImage('Purge.exe');
-  if ImageInUse(AppDir + '\purge-broker.exe') then
-    StopPurgeImage('purge-broker.exe');
-  if ImageInUse(AppDir + '\purge-engine.exe') then
-    StopPurgeImage('purge-engine.exe');
+  if ImageInUse(AppDir + '\' + UiImage) then
+    StopPurgeImage(UiImage);
+  if ImageInUse(AppDir + '\' + BrokerImage) then
+    StopPurgeImage(BrokerImage);
+  if ImageInUse(AppDir + '\' + EngineImage) then
+    StopPurgeImage(EngineImage);
   if not WaitImagesFree(AppDir) then
     Result := 'Purge could not be closed. Close Purge, then run Setup again.';
 end;
@@ -636,9 +685,9 @@ begin
   begin
     { The UI, the elevated broker it starts and the engine it hosts. Force: an uninstall does not wait
       for a purge operation that is still running, and an open file would fail the file removal. }
-    StopPurgeImage('Purge.exe');
-    StopPurgeImage('purge-broker.exe');
-    StopPurgeImage('purge-engine.exe');
+    StopPurgeImage(UiImage);
+    StopPurgeImage(BrokerImage);
+    StopPurgeImage(EngineImage);
 
     RemoveEventLogSource;
 
