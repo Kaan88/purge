@@ -157,6 +157,8 @@ pub struct PurgeApp {
     /// For the script: the Windows page a hint's "Open Settings" would have opened (the walk
     /// opens nothing).
     pub opened_page: Option<&'static str>,
+    /// A `--script` run (the script itself is taken out of `script` while a step acts).
+    scripted: bool,
     pub visited: Vec<Id>,
     store: Store,
     /// M4-LEFTOVERS-UI: where the "Always keep" rules are saved.
@@ -275,6 +277,7 @@ impl PurgeApp {
             hc_forced: None,
             note: String::new(),
             opened_page: None,
+            scripted: o.script,
             visited: Vec::new(),
             store: o.store,
             keep_file: o.keep,
@@ -2595,7 +2598,7 @@ impl PurgeApp {
     /// A report-only row's "Open Settings": one of the fixed Windows pages of
     /// `ReportHint::settings_uri`. The scripted walk opens nothing and notes the page.
     fn open_windows_page(&mut self, cx: &mut Cx<'_, ()>, uri: &'static str) {
-        if self.script.is_some() {
+        if self.scripted {
             self.opened_page = Some(uri);
             return;
         }
