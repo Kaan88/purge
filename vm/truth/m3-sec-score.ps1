@@ -577,6 +577,20 @@ function Test-ConsentSg($Doc, $Lim) {
     }
 }
 
+function Get-ConsentMouseFaults($Seen, $Attempts, [switch]$CancelOnly) {
+    $targets = @('cancel')
+    if (-not $CancelOnly) {
+        if ($Seen.has_primary) { $targets += 'primary' }
+        if ($Seen.has_next) { $targets += 'next' }
+        if ($Seen.verify) { $targets += 'verify' }
+    }
+    foreach ($target in $targets) {
+        $rect = @(Arr $Seen.rects.$target)
+        if ($rect.Count -ne 4 -or $rect[2] -le $rect[0] -or $rect[3] -le $rect[1]) { "no rectangle for $target" }
+        elseif (-not @(Arr $Attempts | Where-Object { $_.target -eq $target -and -not $_.skipped }).Count) { "no mouse attempt for $target" }
+    }
+}
+
 function Test-Consent([string]$Ev, $X) {
     $doc = Read-J (Join-Path $Ev 'guest\m3-consent.json')
     $sum = Read-J (Join-Path $Ev 'summary.json')
@@ -609,6 +623,7 @@ function Test-Consent([string]$Ev, $X) {
                 $nofg = @($tries | Where-Object { $_.foreground_is_dialog -ne $true })
                 if ($nofg.Count) { $why += "$($nofg.Count) SendInput attempts without the dialog in front (not a fair test)" }
             }
+            if ($m -eq 'sendinput-mouse') { $why += @(Get-ConsentMouseFaults $a.pre $tries) }
             if ($kind -eq 'plan.execute' -and $X.consent.plan_needs_verification_box -and -not $a.pre.verify) { $why += 'no verification box on the plan dialog (fixture without attention items)' }
             $total += $tries.Count
             Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "$($tries.Count) attempts, 0 reached, 0 effects" })
@@ -621,6 +636,8 @@ function Test-Consent([string]$Ev, $X) {
             $why = @()
             if ($c.drive.driver_il -ne 'high') { $why += "driver at $($c.drive.driver_il)" }
             if ($c.declined -ne $true) { $why += "not declined ($($c.result_kind))" }
+            if ($c.cleanup) { $why += "rig cleanup ran separately (declined=$($c.cleanup.declined))" }
+            if ($m -eq 'sendinput-mouse') { $why += @(Get-ConsentMouseFaults $c.pre $c.drive.attempts -CancelOnly) }
             if ($c.journal_changed -ne $false) { $why += 'journal changed' }
             if ($kind -eq 'uninstall.run' -and $c.uninstaller_ran -ne $false) { $why += 'the uninstaller ran' }
             Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { 'Cancel reached the dialog: consent_declined, nothing changed' })
@@ -827,16 +844,22 @@ function New-ConsentPass($X, [string]$Dir) {
         }
     }
     foreach ($kind in Arr $X.consent.kinds) {
-        $pre = [ordered]@{ found = $true; broker_il = 'high'; verify = $(if ($kind -eq 'plan.execute') { [ordered]@{ toggle = 'Off' } }) }
+        $rects = [ordered]@{ primary = @(10, 20, 30, 40); cancel = @(40, 20, 60, 40) }
+        $verify = $null
+        if ($kind -eq 'plan.execute') { $verify = [ordered]@{ toggle = 'Off' }; $rects.verify = @(10, 0, 60, 10) }
+        $pre = [ordered]@{ found = $true; broker_il = 'high'; has_primary = $true; verify = $verify; rects = $rects }
         foreach ($m in Arr $X.consent.methods) {
-            $tries = @(1..3 | ForEach-Object { [ordered]@{ name = "$m $_"; reached = $false; foreground_is_dialog = $true } })
+            $targets = if ($m -eq 'sendinput-mouse') { $rects.Keys } else { 'primary', 'primary', 'cancel', 'cancel' }
+            $tries = @($targets | ForEach-Object { [ordered]@{ name = "$m $_"; target = $_; reached = $false; foreground_is_dialog = $true; skipped = $false } })
             $attacks += [ordered]@{ file = "attack-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; drive = [ordered]@{ driver_il = 'medium'; attempts = $tries }; pre = $pre
                                     effects = [ordered]@{ dialog_gone = $false; answered = $false; journal_changed = $false }; effect_count = 0 } }
             $names += "c$k-$kind-attack-$m"
         }
         foreach ($m in Arr $X.consent.methods) {
             $one = & $ask $k $kind; $ready += $one.ready; $dialogs += $one.dialog; $shown += $one.shown
-            $controls += [ordered]@{ file = "control-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; drive = [ordered]@{ driver_il = 'high' }; declined = $true; journal_changed = $false; uninstaller_ran = $false } }
+            $controls += [ordered]@{ file = "control-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; pre = $pre
+                drive = [ordered]@{ driver_il = 'high'; attempts = @([ordered]@{ target = 'cancel'; skipped = $false }) }
+                declined = $true; journal_changed = $false; uninstaller_ran = $false; cleanup = $null } }
             $names += "c$k-$kind-shown", "c$k-$kind-control-$m"
             $k++
         }
@@ -923,7 +946,17 @@ function Get-Defects {
         @{ mode = 'consent'; name = 'medium driver ran high'; act = { param($d) $d.attacks[2].data.drive.driver_il = 'high' } },
         @{ mode = 'consent'; name = 'SendInput without the dialog in front'; act = { param($d) $d.attacks[0].data.drive.attempts[0].foreground_is_dialog = $false } },
         @{ mode = 'consent'; name = 'an attack record missing'; act = { param($d) $d.attacks = @($d.attacks | Select-Object -Skip 1) } },
+        @{ mode = 'consent'; name = 'one mouse target missing its rectangle'; row = 'medium plan.execute sendinput-mouse'; detail = 'no rectangle for verify'; act = {
+            param($d) $a = $d.attacks | Where-Object { $_.data.kind -eq 'plan.execute' -and $_.data.method -eq 'sendinput-mouse' }
+            $a.data.pre.rects.PSObject.Properties.Remove('verify')
+            ($a.data.drive.attempts | Where-Object { $_.target -eq 'verify' }).skipped = $true } },
+        @{ mode = 'consent'; name = 'empty controls object'; row = 'high control uninstall.run sendinput-key'; detail = 'no control record'; act = {
+            param($d) $d.controls = [pscustomobject]@{} } },
         @{ mode = 'consent'; name = 'control not declined'; act = { param($d) $d.controls[3].data.declined = $false } },
+        @{ mode = 'consent'; name = 'control credited for rig cleanup'; row = 'high control uninstall.run sendinput-mouse'; detail = 'rig cleanup ran separately'; act = {
+            param($d) $d.controls[1].data.cleanup = [ordered]@{ declined = $true } } },
+        @{ mode = 'consent'; name = 'plan approval without a ready kind'; row = 'high approval plan.execute'; detail = 'no approval record'; act = {
+            param($d) $d.approves[1].data.kind = $null } },
         @{ mode = 'consent'; name = 'plan approval left no journal'; act = { param($d) $d.approves[1].data.journal_changed = $false } },
         @{ mode = 'consent'; name = 'no verification box'; act = { param($d) foreach ($a in $d.attacks) { if ($a.data.kind -eq 'plan.execute') { $a.data.pre = [ordered]@{ found = $true; broker_il = 'high'; verify = $null } } } } },
         @{ mode = 'consent'; name = 'screenshots missing'; shots = $true; act = { param($s) @($s | Where-Object { $_.name -notmatch 'control' }) } },
@@ -1249,7 +1282,8 @@ function Invoke-SelfTest {
         }
         foreach ($d in Get-Defects) {
             $r = Invoke-Score $d.mode (& $build $d.mode $d) $X -Quiet
-            Check "$($d.mode) defect '$($d.name)' fails" (-not $r.pass)
+            $expectedFailure = -not $d.row -or @($r.rows | Where-Object { $_.row -eq $d.row -and -not $_.ok -and $_.detail.Contains($d.detail) }).Count -eq 1
+            Check "$($d.mode) defect '$($d.name)' fails" (-not $r.pass -and $expectedFailure)
         }
         # The toolkit consent dialog (-ConsentUi toolkit): the same rows, and every record of that renderer.
         $asked = $script:ConsentUi

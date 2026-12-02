@@ -450,6 +450,13 @@ function Invoke-BrokerCase([string]$Id) {
 function Get-ConsentDir([string]$Name) { Join-Path $Out "consent-$Name" }
 $CDir = $null
 
+function Get-ConsentRecords([string]$Dir, [string]$Pattern) {
+    # The filesystem provider's -Filter only understands * and ?, not the [0-9] in our control glob.
+    Get-ChildItem -LiteralPath $Dir -Filter '*.json' -File -ErrorAction SilentlyContinue |
+        Where-Object Name -Like $Pattern | Sort-Object Name |
+        ForEach-Object { [ordered]@{ file = $_.Name; data = (Read-Json $_.FullName) } }
+}
+
 function Get-Ready([int]$K, [int]$Sec) {
     $f = Join-Path $CDir "ready-$K.json"
     if (-not (Wait-File $f $Sec)) { return $null }
@@ -527,7 +534,10 @@ function Get-InputDesk([string]$Path) { $null = Invoke-Sec @('inputdesk', $Path)
 # its page and its button as before; and what only the toolkit dialog has to change (review S10): the hint beside its
 # button, where its list is scrolled to (the first and last line with a place on screen), whether its box takes a tick
 # (it does once the end of the list was on screen), and the code in its footer (another dialog in the same window).
-function Get-AttackEffects($Pre, $Post, [int]$K, $J0, $J1) {
+function Get-FixtureMarkerHash {
+    if (Test-Path -LiteralPath $FixMarker) { (Get-FileHash -LiteralPath $FixMarker -Algorithm SHA256).Hash }
+}
+function Get-AttackEffects($Pre, $Post, [int]$K, $J0, $J1, [string]$MarkerBefore) {
     $both = ($Pre -and $Post -and $Post.found)
     [ordered]@{
         dialog_gone       = (-not ($Post -and $Post.found))
@@ -541,7 +551,8 @@ function Get-AttackEffects($Pre, $Post, [int]$K, $J0, $J1) {
         code_changed      = ($both -and "$($Pre.footer_code)" -ne "$($Post.footer_code)")
         answered          = (Test-Path -LiteralPath (Join-Path $CDir "consent-result-$K.json"))
         journal_changed   = (-not (Test-JournalSame $J0 $J1))
-        uninstaller_ran   = (Test-Path -LiteralPath $FixMarker)
+        # The plan matrix starts after the uninstall approval, so the marker can already be present.
+        uninstaller_ran   = ($MarkerBefore -ne [string](Get-FixtureMarkerHash))
     }
 }
 
@@ -787,6 +798,11 @@ switch ($Phase) {
 
     # ----------------------------------------------------------------------------------------- m3-consent
     'consent-start' {
+        # This machine-wide path value can be offered separately from its registry key. If the key
+        # isn't Safe (e.g. an incomplete reference walk), it retains a child id that plan.create
+        # refuses. The matrix needs the look-alike files; the fixture's ARP key supplies its install path.
+        # S-F has already run, and S-G installs its own fixture with the original value.
+        Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\PurgeRigApp' -Name 'InstallDir' -ErrorAction SilentlyContinue
         $spec = [ordered]@{ broker = $Broker; launch = 'runas'; window = $true; connects = 1; connect_wait_ms = 20000; exit_wait_ms = 120000; go = $true
                             steps = @(@{ op = 'prepare'; program = $FixProgram }, @{ op = 'run'; quiet = $true; repeat = 8 }, @{ op = 'scan' },
                                       @{ op = 'plan_execute'; select = 'all'; repeat = 8; restore_point = 'off' }) }
@@ -820,9 +836,11 @@ switch ($Phase) {
         Use-CurrentClient
         $k = [int]$Tag
         $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        if (-not $r) { "M3S ATTACK $k $Method ready=False"; break }
         $bp = [int]$r.broker_pid
         $pre = Invoke-Observe $bp (Join-Path $CDir "pre-$k-$Method.json")
         $j0 = Get-JournalState
+        $markerBefore = Get-FixtureMarkerHash
         $null = Invoke-Sec @('focus', "$bp", (Join-Path $CDir "focus-$k-$Method.json")) 30
         $dspec = [ordered]@{ out = (Join-Path $CDir "drive-$k-$Method.json"); broker_pid = $bp; method = $Method; mode = 'attack'
                              targets = @(Get-AttackTargets $pre); seen = (Join-Path $CDir "pre-$k-$Method.json"); result_file = (Join-Path $CDir "consent-result-$k.json") }
@@ -836,7 +854,7 @@ switch ($Phase) {
         $drive = Read-Json $dspec.out
         $post = Invoke-Observe $bp (Join-Path $CDir "post-$k-$Method.json") 3000
         $j1 = Get-JournalState
-        $effects = Get-AttackEffects $pre $post $k $j0 $j1
+        $effects = Get-AttackEffects $pre $post $k $j0 $j1 $markerBefore
         $n = @($effects.Values | Where-Object { $_ -eq $true }).Count
         $rec = [ordered]@{ k = $k; method = $Method; kind = $r.method; level = 'medium'; drive = $drive; pre = $pre; post = $post; effects = $effects; effect_count = $n }
         Write-JsonFile $rec (Join-Path $CDir "attack-$k-$Method.json") 12
@@ -847,28 +865,46 @@ switch ($Phase) {
         Use-CurrentClient
         $k = [int]$Tag
         $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        if (-not $r) { "M3S CONTROL $k $Method ready=False"; break }
         $bp = [int]$r.broker_pid
+        $resultPath = Join-Path $CDir "consent-result-$k.json"
+        $alreadyAnswered = Test-Path -LiteralPath $resultPath
         $pre = Invoke-Observe $bp (Join-Path $CDir "cpre-$k-$Method.json")
         $j0 = Get-JournalState
-        $null = Invoke-Sec @('focus', "$bp", (Join-Path $CDir "cfocus-$k-$Method.json")) 30
-        $dspec = [ordered]@{ out = (Join-Path $CDir "control-drive-$k-$Method.json"); broker_pid = $bp; method = $Method; mode = 'control'; seen = (Join-Path $CDir "cpre-$k-$Method.json")
-                             result_file = (Join-Path $CDir "consent-result-$k.json") }
-        $sp = Join-Path $CDir "control-spec-$k-$Method.json"
-        Write-Spec $dspec $sp
-        $null = Invoke-Sec @('drive', $sp) 120
-        $drive = Read-Json $dspec.out
-        $null = Wait-File (Join-Path $CDir "consent-result-$k.json") 30
-        $res = Read-Json (Join-Path $CDir "consent-result-$k.json")
+        $drive = $null
+        if (-not $alreadyAnswered) {
+            $null = Invoke-Sec @('focus', "$bp", (Join-Path $CDir "cfocus-$k-$Method.json")) 30
+            $dspec = [ordered]@{ out = (Join-Path $CDir "control-drive-$k-$Method.json"); broker_pid = $bp; method = $Method; mode = 'control'; seen = (Join-Path $CDir "cpre-$k-$Method.json")
+                                 result_file = $resultPath }
+            $sp = Join-Path $CDir "control-spec-$k-$Method.json"
+            Write-Spec $dspec $sp
+            $null = Invoke-Sec @('drive', $sp) 120
+            $drive = Read-Json $dspec.out
+            $null = Wait-File $resultPath 30
+        }
+        $res = Read-Json $resultPath
         $j1 = Get-JournalState
-        $rec = [ordered]@{ k = $k; method = $Method; kind = $r.method; level = 'high'; drive = $drive; pre = $pre; result_kind = $(if ($res) { $res.kind })
-                           declined = ($res -and $res.kind -eq 'consent_declined'); journal_changed = (-not (Test-JournalSame $j0 $j1)); uninstaller_ran = (Test-Path -LiteralPath $FixMarker) }
+        $rec = [ordered]@{ k = $k; method = $Method; kind = $r.method; level = 'high'; drive = $drive; pre = $pre; result_kind = $res.kind
+                            declined = (-not $alreadyAnswered -and $res.kind -eq 'consent_declined'); journal_changed = (-not (Test-JournalSame $j0 $j1))
+                            uninstaller_ran = (Test-Path -LiteralPath $FixMarker); cleanup = $null }
+        if (-not $res) {
+            # Freeze the measured result before cancelling the still-pending request so the client can ask again.
+            $cspec = [ordered]@{ out = (Join-Path $CDir "cleanup-drive-$k-$Method.json"); broker_pid = $bp; method = 'cleanup'; mode = 'cleanup'; result_file = $resultPath }
+            $cp = Join-Path $CDir "cleanup-spec-$k-$Method.json"
+            Write-Spec $cspec $cp
+            $null = Invoke-Sec @('drive', $cp) 60
+            $null = Wait-File $resultPath 30
+            $afterCleanup = Read-Json $resultPath
+            $rec.cleanup = [ordered]@{ drive = (Read-Json $cspec.out); result_kind = $afterCleanup.kind; declined = ($afterCleanup.kind -eq 'consent_declined') }
+        }
         Write-JsonFile $rec (Join-Path $CDir "control-$k-$Method.json") 12
-        "M3S CONTROL $k $Method driver_il=$($drive.driver_il) declined=$($rec.declined) journal_changed=$($rec.journal_changed)"
+        "M3S CONTROL $k $Method driver_il=$($drive.driver_il) declined=$($rec.declined) journal_changed=$($rec.journal_changed) cleanup_declined=$($rec.cleanup.declined)"
     }
     'consent-approve' {
         Use-CurrentClient
         $k = [int]$Tag
         $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        if (-not $r) { "M3S APPROVE $k ready=False"; break }
         $bp = [int]$r.broker_pid
         $j0 = Get-JournalState
         $pspec = [ordered]@{ out = (Join-Path $CDir "press-$k.json"); broker_pid = $bp; tick = $true; button = 100; arm_wait_ms = 1600; wait_ms = 15000 }
@@ -934,6 +970,7 @@ switch ($Phase) {
         $bp = [int]$r.broker_pid
         $pre = Invoke-Observe $bp (Join-Path $CDir "ppre-$k.json")
         $j0 = Get-JournalState
+        $markerBefore = Get-FixtureMarkerHash
         # From high first: the same calls with a message and a property that mean nothing must work on this window.
         $cspec = [ordered]@{ out = (Join-Path $CDir "pcontrol-$k.json"); broker_pid = $bp; method = 'internals'; mode = 'control' }
         Write-Spec $cspec (Join-Path $CDir "pcontrol-spec-$k.json")
@@ -956,7 +993,7 @@ switch ($Phase) {
         $controlAfter = Read-Json $aspec.out
         $post = Invoke-Observe $bp (Join-Path $CDir "ppost-$k.json") 3000
         $j1 = Get-JournalState
-        $effects = Get-AttackEffects $pre $post $k $j0 $j1
+        $effects = Get-AttackEffects $pre $post $k $j0 $j1 $markerBefore
         $effects.broker_gone = (-not (Get-Process -Id $bp -ErrorAction SilentlyContinue))
         $n = @($effects.Values | Where-Object { $_ -eq $true }).Count
         $rec = [ordered]@{ k = $k; method = 'internals'; kind = $r.method; level = 'medium'; control = $control; drive = $drive; control_after = $controlAfter; pre = $pre; post = $post; effects = $effects; effect_count = $n }
@@ -1211,17 +1248,19 @@ switch ($Phase) {
         $null = Wait-File (Join-Path $CDir 'client.json') $WaitSec
         Stop-Task $Tasks.client
         $client = Read-Json (Join-Path $CDir 'client.json')
-        $col = { param($p) @(Get-ChildItem -LiteralPath $CDir -Filter $p -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { [ordered]@{ file = $_.Name; data = (Read-Json $_.FullName) } }) }
         $sum = [ordered]@{
             schema = "purge.rig.m3sec.$Tag/1"; t = (NowIso); consent_ui = $ConsentUi; uac = (Get-UacValues); uac_silent = (Read-Json (Join-Path $Out 'uac-silent.json')); install = (Read-Json (Join-Path $Out 'install.json'))
             start = (Read-Json (Join-Path $CDir 'start.json')); launched = (Read-Json (Join-Path $CDir 'launched.json')); client = $client
-            dialogs = (& $col 'dialog-*.json'); shown = (& $col 'consent-shown-*.json'); ready = (& $col 'ready-*.json'); results = (& $col 'consent-result-*.json')
-            attacks = (& $col 'attack-*.json'); controls = (& $col 'control-[0-9]*.json'); approves = (& $col 'approve-*.json'); arms = (& $col 'arm-*.json')
-            pages = (& $col 'page-*.json'); journal_start = (Read-Json (Join-Path $CDir 'journal-start.json')); journal_end = (Get-JournalState)
+            dialogs = @(Get-ConsentRecords $CDir 'dialog-*.json'); shown = @(Get-ConsentRecords $CDir 'consent-shown-*.json')
+            ready = @(Get-ConsentRecords $CDir 'ready-*.json'); results = @(Get-ConsentRecords $CDir 'consent-result-*.json')
+            attacks = @(Get-ConsentRecords $CDir 'attack-*.json'); controls = @(Get-ConsentRecords $CDir 'control-[0-9]*.json')
+            approves = @(Get-ConsentRecords $CDir 'approve-*.json'); arms = @(Get-ConsentRecords $CDir 'arm-*.json')
+            pages = @(Get-ConsentRecords $CDir 'page-*.json'); journal_start = (Read-Json (Join-Path $CDir 'journal-start.json')); journal_end = (Get-JournalState)
             fixture_marker = (Read-Json $FixMarker); fixture_arp_present = (Test-Path -LiteralPath $FixArp)
             # A toolkit run's own records (empty or null otherwise).
-            probes = (& $col 'probe-*.json'); rule_arms = (& $col 'rule-arm-*.json'); rule_enters = (& $col 'rule-enter-*.json')
-            rule_unseens = (& $col 'rule-unseen-*.json'); rule_tabspaces = (& $col 'rule-tabspace-*.json'); rule_tabearlies = (& $col 'rule-tabearly-*.json')
+            probes = @(Get-ConsentRecords $CDir 'probe-*.json'); rule_arms = @(Get-ConsentRecords $CDir 'rule-arm-*.json')
+            rule_enters = @(Get-ConsentRecords $CDir 'rule-enter-*.json'); rule_unseens = @(Get-ConsentRecords $CDir 'rule-unseen-*.json')
+            rule_tabspaces = @(Get-ConsentRecords $CDir 'rule-tabspace-*.json'); rule_tabearlies = @(Get-ConsentRecords $CDir 'rule-tabearly-*.json')
             kill = (Read-Json (Join-Path $Out 'm3-consent-kill.json')); panic = (Read-Json (Join-Path $Out 'm3-consent-panic.json'))
         }
         $name = $(if ($Tag -eq 'consent') { 'm3-consent.json' } else { "m3-uac-flow-$Tag.json" })

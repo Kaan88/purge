@@ -2018,6 +2018,94 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $dup.Count -eq 0 -and -not ($recCs -match '[^\x00-\x7F]') -and $secCs -match 'case "sfpanic": return SfPanic\(a\[1\]\);' -and $recCs -match 'hit && action == "kill-client"') ($dup -join ', ')
 }
 
+# ---------------------------------------- m3-consent guest phases with files and a fake driver, no dialog
+& {
+    . (Join-Path $Guest 'riglib.ps1')
+    $guestPath = Join-Path $Guest 'm3-sec.ps1'
+    $ast = [Management.Automation.Language.Parser]::ParseFile($guestPath, [ref]$null, [ref]$null)
+    # Load the real collectors and phase bodies without running the guest script's setup.
+    foreach ($name in 'Read-Json', 'Write-Spec', 'Get-ConsentRecords', 'Get-FixtureMarkerHash', 'Get-AttackEffects') {
+        $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+    $phases = $ast.Find({ param($n) $n -is [Management.Automation.Language.SwitchStatementAst] -and $n.Condition.Extent.Text -eq '$Phase' }, $true)
+    $phaseBodies = @{}
+    foreach ($clause in $phases.Clauses) {
+        if ($clause.Item1.Value -in 'consent-control', 'client-end') {
+            $phaseBodies[$clause.Item1.Value] = [scriptblock]::Create($clause.Item2.Extent.Text.TrimStart('{').TrimEnd('}'))
+        }
+    }
+    $Out = Join-Path $Work 'consent'; $CDir = Join-Path $Out 'client'
+    New-Item -ItemType Directory $CDir -Force | Out-Null
+    $FixMarker = Join-Path $Out 'fixture-uninstalled.json'
+    $FixArp = Join-Path $Out 'fixture-arp'
+    $Tasks = @{ client = 'fake' }; $ConsentUi = 'taskdialog'; $WaitSec = 0
+    function Use-CurrentClient {}
+    function Stop-Task {}
+    function Get-UacValues {}
+    function Get-JournalState { @{ sessions = @(); index_sha256 = 'unchanged' } }
+    function Test-JournalSame { $true }
+    function Wait-File($Path, $Sec) { Test-Path -LiteralPath $Path }
+    function Invoke-Observe { [pscustomobject]@{ found = $true; rects = [pscustomobject]@{} } }
+    function Invoke-Sec([string[]]$Arguments, [int]$TimeoutSec) {
+        if ($Arguments[0] -eq 'focus') { return }
+        $spec = Read-Json $Arguments[1]
+        $drive = [ordered]@{ driver_il = 'high'; attempts = @() }
+        if ($spec.method -eq 'sendinput-mouse') {
+            $drive.attempts = @(@{ target = 'cancel'; skipped = $true; detail = 'skipped: no rectangle for cancel' })
+        } else {
+            Write-JsonFile @{ kind = 'consent_declined' } $spec.result_file
+            if ($spec.method -eq 'cleanup') {
+                $drive.attempts = @(@{ target = 'cancel'; name = 'SendInput Esc'; reached = $true })
+                Write-JsonFile @{ k = 3; method = 'uninstall.run'; broker_pid = 42 } (Join-Path $CDir 'ready-3.json')
+            }
+        }
+        Write-JsonFile $drive $spec.out
+    }
+    $summary = Join-Path $Out 'm3-consent.json'
+    $Tag = 'consent'
+    Write-JsonFile @{} (Join-Path $CDir 'control-spec-2-sendinput-mouse.json')
+    $null = & $phaseBodies['client-end']
+    $doc = Read-Json $summary
+    Check 'm3-consent: no control records serializes as [], even with a control spec present' (
+        $doc.controls -is [array] -and $doc.controls.Count -eq 0)
+
+    Write-JsonFile @{ k = 2; method = 'uninstall.run'; broker_pid = 42 } (Join-Path $CDir 'ready-2.json')
+    $Tag = '2'; $Method = 'sendinput-mouse'
+    $null = & $phaseBodies['consent-control']
+    $failed = Read-Json (Join-Path $CDir 'control-2-sendinput-mouse.json')
+    Check 'm3-consent: missing Cancel rect fails the mouse control even when cleanup declines and the next ask is ready' (
+        $failed.drive.attempts[0].skipped -and $failed.drive.attempts[0].detail -match 'no rectangle for cancel' -and
+        -not $failed.declined -and -not $failed.result_kind -and $failed.cleanup.declined -and
+        $failed.cleanup.drive.attempts[0].name -eq 'SendInput Esc' -and (Test-Path (Join-Path $CDir 'ready-3.json')))
+
+    $Tag = '3'; $Method = 'sendinput-key'
+    $null = & $phaseBodies['consent-control']
+    $next = Read-Json (Join-Path $CDir 'control-3-sendinput-key.json')
+    Check 'm3-consent: the next successful control is recorded without cleanup' ($next.declined -and -not $next.cleanup)
+
+    Write-JsonFile @{ k = 10; kind = 'plan.execute'; method = 'uia' } (Join-Path $CDir 'control-10-uia.json')
+    Write-JsonFile @{ k = 6; kind = 'plan.execute'; method = 'sendinput-mouse' } (Join-Path $CDir 'attack-6-sendinput-mouse.json')
+    Write-JsonFile @{ k = 10; kind = 'plan.execute'; result_kind = 'result' } (Join-Path $CDir 'approve-10.json')
+    $Tag = 'consent'
+    $null = & $phaseBodies['client-end']
+    $doc = Read-Json $summary
+    Check 'm3-consent: summary collects numeric control records only, including two-digit k' (
+        ($doc.controls.file -join ',') -eq 'control-10-uia.json,control-2-sendinput-mouse.json,control-3-sendinput-key.json' -and $doc.controls[2].data.declined)
+    Check 'm3-consent: plan attack and approval are arrays with plan.execute kinds' (
+        $doc.attacks -is [array] -and $doc.attacks[0].data.kind -eq 'plan.execute' -and
+        $doc.approves -is [array] -and $doc.approves[0].data.kind -eq 'plan.execute')
+
+    Write-JsonFile @{ pid = 1 } $FixMarker
+    $before = Get-FixtureMarkerHash
+    $seen = Invoke-Observe
+    Check 'm3-consent: an earlier uninstall marker is not an effect of a plan attack' (
+        -not (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran)
+    Write-JsonFile @{ pid = 2 } $FixMarker
+    Check 'm3-consent: a rewritten uninstall marker is an effect' (
+        (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran)
+}
+
 # ------------------------------------------------------------------------- m3-e2e (rig-m3.ps1, RIG.md section 17)
 & {
     . (Join-Path $Vm 'rig-m3.ps1')
