@@ -29,8 +29,11 @@ use crate::raw::{Guid, RawEvent};
 pub const SCHEMA: &str = "purge.etw-rec/1";
 /// Most bytes of one event's payload (ETW's limit for one event is 64 KiB).
 pub const MAX_PAYLOAD: usize = 64 * 1024;
-/// Most bytes of one line.
+/// Most bytes of one line: a whole payload in hex and 4 KiB more (132 KiB).
 pub const MAX_LINE: usize = 2 * MAX_PAYLOAD + 4096;
+/// Most events [`Reader::read_all`] reads into memory; a longer recording is read with
+/// [`Reader::next_event`].
+pub const MAX_READ_ALL: usize = 1_000_000;
 
 /// Why a recording cannot be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -298,10 +301,15 @@ impl<R: BufRead> Reader<R> {
         }))
     }
 
-    /// Every remaining event.
+    /// Every remaining event, at most [`MAX_READ_ALL`].
     pub fn read_all(&mut self) -> Result<Vec<RecordedEvent>, RecordError> {
         let mut out = Vec::new();
         while let Some(e) = self.next_event()? {
+            if out.len() >= MAX_READ_ALL {
+                return Err(self.bad(&format!(
+                    "more than {MAX_READ_ALL} events; read them one at a time"
+                )));
+            }
             out.push(e);
         }
         Ok(out)
