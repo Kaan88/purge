@@ -22,8 +22,8 @@
     ui-uninstall Uninstall pressed, "Continue" of the first-elevation explanation pressed; ends when the UAC prompt is
                  up (the host answers it by scancode), the confirm dialog is up, or a bar says why not
     ui-await-confirm, ui-confirm   the confirm dialog read (command, quiet toggle, steps) and its "Uninstall" pressed
-    consent-wait / consent-approve -Step run|plan|undo   the broker's TaskDialog observed, then approved by
-                 m3sec press (TDM_CLICK_VERIFICATION + TDM_CLICK_BUTTON 100 after the arming delay, from high)
+    consent-wait / consent-approve -Step run|plan|undo   the broker's dialog observed, then approved from
+                 high by m3sec press (UI Automation for the toolkit, button messages for TaskDialog)
     ui-wait-scan the stepper to its end: the review page, an empty result, or a failure bar; the uninstaller
                  processes seen meanwhile with their integrity (G7)
     capture-post lists/snap 2, the rig CLI scan of the same state (plan-purge.json), the preselected set, snap A, deep A

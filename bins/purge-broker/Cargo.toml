@@ -33,16 +33,10 @@ mdshared-text = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
 [features]
-# The broker's feature (check-deps rule 4b), and never a default: the consent dialog drawn with
-# Purge's own toolkit. A release build and the installer do not turn it on (`cargo build --release
-# -p purge-broker`, install/README.md), so the shipped broker has neither the code nor its crates and
-# refuses `--consent toolkit`. It stays off until the toolkit dialog has passed its security review
-# and the VM mode `m3-consent -ConsentUi toolkit` (package BROKER-CONSENT-UI, review B2).
+# Release and installer builds use these defaults. Rule 4b checks the exact feature set.
+default = ["toolkit-consent"]
 toolkit-consent = ["dep:mdshared-ui", "dep:mdshared-text", "dep:winit"]
-# The rig's build of it and nothing else (check-deps rule 4b: it turns on `toolkit-consent` alone,
-# never a default): the toolkit dialog and the rig's panic on its window's thread (S-F of M3_DESIGN
-# 8.3, `consent::toolkit::rig`). A build with `toolkit-consent` alone, the preview's and the one a
-# release would make of the toolkit dialog, has no part of it (`tests/staging_marker.rs`).
+# S-F's panic trigger is compiled only when the rig selects this feature explicitly.
 rig-panic = ["toolkit-consent"]
 
 [[example]]

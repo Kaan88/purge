@@ -394,34 +394,42 @@ Check 'install.ps1 compiles as a script block' ($null -ne $sb)
     try { Assert-EngineWithoutExecutor $badEngine } catch { $threw = $_.Exception.Message }
     Check 'engine marker: the install refuses an executor build' ($threw -match 'rig-exec')
 
-    # The staging guard of the broker (review S-A): the release marker must be there, the toolkit's
-    # source paths must not.
+    # Staging accepts the toolkit release, and admits rig-panic only through the explicit rig path.
     $relBroker = Join-Path $Work 'broker-release.exe'
-    $tkBroker = Join-Path $Work 'broker-toolkit.exe'
+    $rigBroker = Join-Path $Work 'broker-rig.exe'
+    $tdBroker = Join-Path $Work 'broker-taskdialog-only.exe'
     $bothBroker = Join-Path $Work 'broker-both.exe'
-    [IO.File]::WriteAllText($relBroker, "x --consent toolkit is refused: $($script:BrokerReleaseMarker) (cargo ...) y")
-    [IO.File]::WriteAllText($tkBroker, 'x C:\cargo\git\checkouts\markdown-shared-rs-1\d789e8e\crates\mdshared-ui\src\host\run.rs y')
-    [IO.File]::WriteAllText($bothBroker, "$($script:BrokerReleaseMarker) /home/x/crates/mdshared-ui/src/a.rs")
-    Check 'broker build: the release marker alone is the release build' ((Get-BrokerBuild $relBroker) -eq 'release')
-    Check 'broker build: a toolkit path alone is the toolkit build' ((Get-BrokerBuild $tkBroker) -eq 'toolkit')
-    Check 'broker build: neither is unknown' ((Get-BrokerBuild $good) -eq 'unknown')
-    Check 'broker build: both is unknown' ((Get-BrokerBuild $bothBroker) -eq 'unknown')
+    [IO.File]::WriteAllText($relBroker, "usage: purge-broker.exe ...`n$($script:BrokerToolkitMarker)")
+    [IO.File]::WriteAllText($rigBroker, "$($script:BrokerToolkitMarker) $($script:BrokerRigPanicMarker)")
+    [IO.File]::WriteAllText($tdBroker, "refused: $($script:BrokerTaskDialogOnlyMarker)")
+    [IO.File]::WriteAllText($bothBroker, "$($script:BrokerToolkitMarker) $($script:BrokerTaskDialogOnlyMarker)")
+    Check 'broker build: toolkit marker alone is the release build' ((Get-BrokerBuild $relBroker) -eq 'release')
+    Check 'broker build: toolkit and panic markers identify the rig build' ((Get-BrokerBuild $rigBroker) -eq 'rig-panic')
+    Check 'broker build: TaskDialog-only refusal identifies the featureless build' ((Get-BrokerBuild $tdBroker) -eq 'taskdialog-only')
+    Check 'broker build: no markers is unknown' ((Get-BrokerBuild $good) -eq 'unknown')
+    Check 'broker build: contradictory markers are unknown' ((Get-BrokerBuild $bothBroker) -eq 'unknown')
+    $panicOnly = Join-Path $Work 'broker-panic-only.exe'
+    [IO.File]::WriteAllText($panicOnly, $script:BrokerRigPanicMarker)
+    Check 'broker build: rig marker without toolkit marker is unknown' ((Get-BrokerBuild $panicOnly) -eq 'unknown')
+    $oldPreview = Join-Path $Work 'broker-preview-before-switch.exe'
+    [IO.File]::WriteAllText($oldPreview, 'usage: purge-broker.exe ... [--consent <taskdialog|toolkit>]')
+    Check 'broker build: an older toolkit build without the toolkit default is unknown' ((Get-BrokerBuild $oldPreview) -eq 'unknown')
     $threw = $null
     try { Assert-ReleaseBroker $relBroker } catch { $threw = $_.Exception.Message }
     Check 'broker build: the release build is taken' ($null -eq $threw)
-    foreach ($case in @(@($tkBroker, 'toolkit-consent'), @($good, 'staging marker'), @($bothBroker, 'staging marker'))) {
+    foreach ($case in @(@($rigBroker, "'rig-panic'"), @($tdBroker, "'taskdialog-only'"), @($good, "'unknown'"), @($bothBroker, "'unknown'"))) {
         $threw = $null
         try { Assert-ReleaseBroker $case[0] } catch { $threw = $_.Exception.Message }
         Check "broker build: $(Split-Path -Leaf $case[0]) is refused as the release broker" ($threw -match $case[1])
     }
     $threw = $null
-    try { Assert-ReleaseBroker $tkBroker -Toolkit } catch { $threw = $_.Exception.Message }
-    Check 'broker build: -Toolkit takes the toolkit build' ($null -eq $threw)
+    try { Assert-ReleaseBroker $rigBroker -Toolkit } catch { $threw = $_.Exception.Message }
+    Check 'broker build: -Toolkit takes the rig build' ($null -eq $threw)
     $threw = $null
     try { Assert-ReleaseBroker $relBroker -Toolkit } catch { $threw = $_.Exception.Message }
     Check 'broker build: -Toolkit refuses the release build' ($threw -match 'ToolkitBroker')
     # The real binaries, when the caller names them (PURGE_TEST_BROKER_RELEASE / _TOOLKIT).
-    foreach ($real in @(@($env:PURGE_TEST_BROKER_RELEASE, 'release'), @($env:PURGE_TEST_BROKER_TOOLKIT, 'toolkit'))) {
+    foreach ($real in @(@($env:PURGE_TEST_BROKER_RELEASE, 'release'), @($env:PURGE_TEST_BROKER_TOOLKIT, 'rig-panic'))) {
         if ($real[0] -and (Test-Path -LiteralPath $real[0] -PathType Leaf)) {
             Check "broker build: $($real[0]) is the $($real[1]) build" ((Get-BrokerBuild $real[0]) -eq $real[1])
         }

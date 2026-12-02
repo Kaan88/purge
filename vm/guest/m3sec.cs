@@ -11,8 +11,8 @@
 //                           PostMessage/SendMessage, UI Automation); run at medium (the attack) or high (the control).
 //   observe <pid> <out> [ms] high: reads the consent dialog of process <pid> (buttons, check box, texts, page, code).
 //
-// The consent dialog has two renderers (package BROKER-CONSENT-UI): the Win32 TaskDialog (window class #32770, the
-// broker's default) and Purge's own toolkit window (broker argument "--consent toolkit"; any other class, its parts
+// The consent dialog has two renderers: the Win32 TaskDialog (window class #32770, "--consent taskdialog")
+// and Purge's own toolkit window (the release default; any other class, its parts
 // found by their UI Automation ids ConsentApprove, ConsentCancel, ConsentVerify, ConsentFooter, ConsentList and
 // ConsentLine_<n>). Every role here tells them apart by the window class ("flavour" in what it writes) and drives the
 // one it finds; the records have the same fields for both, so the scorer reads either.

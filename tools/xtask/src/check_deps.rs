@@ -27,13 +27,13 @@
 //!    - (b) purge-broker has one cargo feature, [`BROKER_FEATURE`] (`toolkit-consent`: the consent
 //!      dialog drawn with Purge's own toolkit, review B2 of BROKER-CONSENT-UI), and beside it only
 //!      [`BROKER_RIG_FEATURE`] (`rig-panic`: the rig's build of it, with the panic of S-F of M3_DESIGN
-//!      8.3), which turns on [`BROKER_FEATURE`] and nothing else. Neither is a default feature;
+//!      8.3), which turns on [`BROKER_FEATURE`] and nothing else. Only `toolkit-consent` is a default;
 //!      [`BROKER_FEATURE`] turns on nothing but the three optional dependencies of
 //!      [`BROKER_FEATURE_DEPS`], and those three are optional and are the broker's only optional
 //!      dependencies. No other rig feature can exist, and `rig-panic` brings no crate. Its tree under any feature, dev-dependencies
 //!      included, has purge-exec with no feature at all (so neither `fault-inject` nor `test-support`)
 //!      and purge-engine with no feature the release engine lacks (so no `rig-exec`, no
-//!      `inject-view`). A default workspace build turns no feature of the broker on.
+//!      `inject-view`). Neither the release broker nor a default workspace build may turn on `rig-panic`.
 //!    - (c) purge-engine's release tree has neither purge-exec nor `purge-win/write`, and neither has
 //!      the release tree of any other package with a binary target except purge-broker. A default
 //!      workspace build links purge-exec into purge-broker alone and turns on neither executor feature.
@@ -63,10 +63,10 @@
 //! 6. **The broker's outside crates** (BROKER-CONSENT-UI). The elevated binary links only what is
 //!    listed, and there are two trees to hold to it, both read for the shipped target with
 //!    dev-dependencies:
-//!    - **the tree every release has**, without [`BROKER_FEATURE`]: every crate that is not a Purge
+//!    - **the TaskDialog-only tree**, with `--no-default-features`: every crate that is not a Purge
 //!      crate is in [`BROKER_OUTSIDE`] (what the broker linked before the toolkit dialog) and comes
-//!      from crates.io, none of [`BROKER_TOOLKIT`] is in it, and no feature of the broker is on, in
-//!      its own tree or in a default workspace build (see `broker_default_violations`);
+//!      from crates.io, none of [`BROKER_TOOLKIT`] is in it, and no feature of the broker is on
+//!      (see `broker_base_violations`);
 //!    - **the tree with the feature on** (`--all-features`): what it has beyond the first tree is
 //!      exactly [`BROKER_TOOLKIT`], crate by crate **and version by version** (what drawing its
 //!      consent dialog with Purge's own toolkit brings: the toolkit, the window loop, accessibility,
@@ -813,7 +813,7 @@ fn toolkit_name_violations(sources: &[Source]) -> Vec<String> {
 
 /// Violations of rule 6 in the tree with the feature on. `tree` is `cargo tree -p purge-broker
 /// --all-features -f "{p} {f}"` for the shipped target with dev edges; `default_tree` the same
-/// without a feature (what `broker_default_violations` reads); `workspace` is `tree`'s query for
+/// without default features (what `broker_base_violations` reads); `workspace` is `tree`'s query for
 /// `--workspace`, which holds the features a unified build gives the toolkit.
 fn broker_outside_violations(tree: &str, default_tree: &str, workspace: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -825,7 +825,7 @@ fn broker_outside_violations(tree: &str, default_tree: &str, workspace: &str) ->
     ) {
         return out;
     }
-    // What the broker links without the feature is `broker_default_violations`' to judge; what is
+    // What the broker links without the feature is `broker_base_violations`' to judge; what is
     // left is what the feature adds, crate by crate and version by version.
     let before = outside_crates(default_tree);
     let all = outside_crates(tree);
@@ -903,16 +903,13 @@ fn broker_outside_violations(tree: &str, default_tree: &str, workspace: &str) ->
     out
 }
 
-/// Violations of rule 6 in the tree every release has. `tree` is `cargo tree -p purge-broker
-/// -f "{p} {f}"` (no feature) for the shipped target with dev edges; `workspace` is `cargo tree
-/// --workspace -f "{p} {f}"`, a default workspace build, in which the broker must have no feature on
-/// either.
-fn broker_default_violations(tree: &str, workspace: &str) -> Vec<String> {
+/// Rule 6's baseline, measured with `--no-default-features` on the shipped target with dev edges.
+fn broker_base_violations(tree: &str) -> Vec<String> {
     let mut out = Vec::new();
     if !expect_root(
         tree,
         BROKER,
-        "-p purge-broker (shipped target, no feature)",
+        "-p purge-broker --no-default-features (shipped target)",
         &mut out,
     ) {
         return out;
@@ -921,7 +918,7 @@ fn broker_default_violations(tree: &str, workspace: &str) -> Vec<String> {
         if BROKER_TOOLKIT.contains(&(name, version)) {
             out.push(format!(
                 "{name} v{version} is in {BROKER}'s tree without feature {BROKER_FEATURE}: a \
-                 release build links nothing the toolkit consent dialog brings"
+                  TaskDialog-only build links nothing the toolkit consent dialog brings"
             ));
         } else if !BROKER_OUTSIDE.contains(&name) {
             out.push(format!(
@@ -937,13 +934,28 @@ fn broker_default_violations(tree: &str, workspace: &str) -> Vec<String> {
             ));
         }
     }
+    for feature in features_of(tree, BROKER).unwrap_or_default() {
+        out.push(format!(
+            "{BROKER} with --no-default-features has feature {feature} on"
+        ));
+    }
+    out
+}
+
+/// No feature besides the toolkit may reach a release, including through workspace unification.
+fn broker_release_feature_violations(broker: &str, workspace: &str) -> Vec<String> {
+    let mut out = Vec::new();
     for (what, listing) in [
-        (format!("{BROKER} without a feature named"), tree),
-        ("a default workspace build".to_owned(), workspace),
+        ("the release broker", broker),
+        ("a default workspace build", workspace),
     ] {
-        for feature in features_of(listing, BROKER).unwrap_or_default() {
+        for feature in features_of(listing, BROKER)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|feature| !matches!(*feature, "default" | BROKER_FEATURE))
+        {
             out.push(format!(
-                "{what} has {BROKER} feature {feature} on; no feature of the broker is a default"
+                "{what} has {BROKER} feature {feature} on; only {BROKER_FEATURE} may ship"
             ));
         }
     }
@@ -1651,8 +1663,8 @@ fn parse_members(json: &str) -> Result<Vec<Member>> {
     Ok(out)
 }
 
-/// Violations of rule 4b's "one feature" in the broker's manifest: [`BROKER_FEATURE`] and, beside
-/// it, only [`BROKER_RIG_FEATURE`] turning on [`BROKER_FEATURE`] alone; never a default;
+/// Rule 4b's broker features: `default` selects [`BROKER_FEATURE`] alone, and
+/// [`BROKER_RIG_FEATURE`] selects it plus the test code gated on that feature.
 /// [`BROKER_FEATURE`] turning on only [`BROKER_FEATURE_DEPS`], which are optional and the only
 /// optional dependencies.
 fn broker_feature_violations(broker: &Member) -> Vec<String> {
@@ -1661,12 +1673,12 @@ fn broker_feature_violations(broker: &Member) -> Vec<String> {
         .features
         .keys()
         .map(String::as_str)
-        .filter(|f| *f != BROKER_FEATURE && *f != BROKER_RIG_FEATURE)
+        .filter(|f| !matches!(*f, "default" | BROKER_FEATURE | BROKER_RIG_FEATURE))
         .collect();
     if !others.is_empty() {
         out.push(format!(
-            "{BROKER} declares cargo features ({}); its only feature is {BROKER_FEATURE} (and the \
-             rig's {BROKER_RIG_FEATURE}), and it has no default feature",
+            "{BROKER} declares cargo features ({}); only {BROKER_FEATURE} and the opt-in \
+             {BROKER_RIG_FEATURE} are allowed",
             others.join(", ")
         ));
     }
@@ -1680,8 +1692,18 @@ fn broker_feature_violations(broker: &Member) -> Vec<String> {
         ));
     }
     let wanted: BTreeSet<&str> = BROKER_FEATURE_DEPS.into_iter().collect();
-    // A broker without the feature has no toolkit dialog to gate: its three crates are then either
-    // absent or plain dependencies, which the loop below and rule 6's default tree both refuse.
+    let defaults = broker
+        .features
+        .get("default")
+        .map_or(&[][..], Vec::as_slice);
+    if (broker.features.contains_key(BROKER_FEATURE) || !defaults.is_empty())
+        && defaults != [BROKER_FEATURE]
+    {
+        out.push(format!(
+            "{BROKER} defaults to ({}); it must default to {BROKER_FEATURE} alone",
+            defaults.join(", ")
+        ));
+    }
     if let Some(implied) = broker.features.get(BROKER_FEATURE) {
         let implied: BTreeSet<&str> = implied.iter().map(String::as_str).collect();
         if implied != wanted {
@@ -2743,15 +2765,18 @@ fn check(root: &Path) -> Result<Report> {
     found.extend(win_source_violations(root)?);
 
     let shipped = |args: &[&str]| cargo_tree_for(root, args, WITH_DEV, SHIPPED_TARGET);
-    let broker_default = shipped(&["-p", BROKER, "-f", "{p} {f}"])?;
-    found.extend(broker_default_violations(
-        &broker_default,
-        &shipped(&["--workspace", "-f", "{p} {f}"])?,
+    let broker_base = shipped(&["-p", BROKER, "--no-default-features", "-f", "{p} {f}"])?;
+    found.extend(broker_base_violations(&broker_base));
+    let broker_release = shipped(&["-p", BROKER, "-f", "{p} {f}"])?;
+    let workspace_default = shipped(&["--workspace", "-f", "{p} {f}"])?;
+    found.extend(broker_release_feature_violations(
+        &broker_release,
+        &workspace_default,
     ));
     let broker_shipped = shipped(&["-p", BROKER, "--all-features", "-f", "{p} {f}"])?;
     found.extend(broker_outside_violations(
         &broker_shipped,
-        &broker_default,
+        &broker_base,
         &shipped(&["--workspace", "--all-features", "-f", "{p} {f}"])?,
     ));
     // `cargo tree` has read the lock file, or written it.
@@ -2759,8 +2784,8 @@ fn check(root: &Path) -> Result<Report> {
     found.extend(lock_violations(
         &std::fs::read_to_string(&lock).with_context(|| format!("reading {}", lock.display()))?,
     ));
-    let default_outside = outside_crates(&broker_default).len();
-    let feature_outside = outside_crates(&broker_shipped).len() - default_outside;
+    let base_outside = outside_crates(&broker_base).len();
+    let feature_outside = outside_crates(&broker_shipped).len() - base_outside;
 
     let ok = vec![
         format!(
@@ -2772,8 +2797,8 @@ fn check(root: &Path) -> Result<Report> {
         ),
         format!(
             "{EXEC} is linked only by {BROKER} and, with {RIG_EXEC}, {ENGINE} (fault-inject only \
-             through {RIG_EXEC}, test-support only in {ENGINE}'s tests); {BROKER} has no feature but \
-             {BROKER_FEATURE}, builds {EXEC} with none and {ENGINE} as released, and nothing depends on it; the release \
+             through {RIG_EXEC}, test-support only in {ENGINE}'s tests); {BROKER} defaults to \
+              {BROKER_FEATURE} alone, builds {EXEC} with none and {ENGINE} as released, and nothing depends on it; the release \
              builds of {} have no {EXEC} and no purge-win/write",
             bins.join(", ")
         ),
@@ -2796,9 +2821,9 @@ fn check(root: &Path) -> Result<Report> {
             FORBIDDEN_WIN_WORDS.join(" or ")
         ),
         format!(
-            "{BROKER} links {default_outside} crates from outside the workspace for \
+            "{BROKER} without default features links {base_outside} crates from outside the workspace for \
              {SHIPPED_TARGET}, all from crates.io and each of the {} names listed, and none of the \
-             toolkit's; feature {BROKER_FEATURE}, which no default build has on, adds \
+              toolkit's; the release's {BROKER_FEATURE} adds \
              {feature_outside}, each listed with its version ({} lines), the toolkit at commit \
              {TOOLKIT_COMMIT} with {} only; only {TOOLKIT_DIR} names the feature's crates, and of \
              them only what is listed",
@@ -3291,15 +3316,12 @@ mod tests {
         tree
     }
 
-    /// Rule 6, the tree every release has: only [`BROKER_OUTSIDE`], from crates.io, nothing of the
+    /// Rule 6, the TaskDialog-only tree: only [`BROKER_OUTSIDE`], from crates.io, nothing of the
     /// toolkit, and no feature of the broker on.
     #[test]
-    fn rule_6_a_release_broker_links_nothing_of_the_toolkit() {
+    fn rule_6_the_taskdialog_only_broker_links_nothing_of_the_toolkit() {
         let clean = default_tree();
-        assert_eq!(
-            broker_default_violations(&clean, &clean),
-            Vec::<String>::new()
-        );
+        assert!(broker_base_violations(&clean).is_empty());
         // The lists name nothing twice.
         let outside: BTreeSet<&str> = BROKER_OUTSIDE.iter().copied().collect();
         assert_eq!(outside.len(), BROKER_OUTSIDE.len());
@@ -3310,20 +3332,20 @@ mod tests {
         // one, and as a second version of a crate the broker has anyway.
         let linked = format!("{clean}winit v0.30.13\nwinit v0.30.13 (*)\nparley v0.13.0\n");
         assert_eq!(
-            broker_default_violations(&linked, &clean),
+            broker_base_violations(&linked),
             [
                 "parley v0.13.0 is in purge-broker's tree without feature toolkit-consent and not \
                  in the list of rule 6: the elevated binary links only what is listed, with the \
                  reason written down",
                 "winit v0.30.13 is in purge-broker's tree without feature toolkit-consent: a \
-                 release build links nothing the toolkit consent dialog brings",
+                  TaskDialog-only build links nothing the toolkit consent dialog brings",
             ]
         );
         assert_eq!(
-            broker_default_violations(&format!("{clean}windows-sys v0.52.0\n"), &clean),
+            broker_base_violations(&format!("{clean}windows-sys v0.52.0\n")),
             [
                 "windows-sys v0.52.0 is in purge-broker's tree without feature toolkit-consent: a \
-                 release build links nothing the toolkit consent dialog brings"
+                  TaskDialog-only build links nothing the toolkit consent dialog brings"
             ]
         );
         // A listed name from somewhere that is not crates.io.
@@ -3332,27 +3354,24 @@ mod tests {
             "serde v1.0.0 (https://github.com/x/serde#0123abcd)\n",
         );
         assert_eq!(
-            broker_default_violations(&moved, &clean),
+            broker_base_violations(&moved),
             ["serde v1.0.0 in purge-broker's tree comes from \
                  (https://github.com/x/serde#0123abcd); the elevated binary links outside crates \
                  from crates.io only, at their locked versions"]
         );
-        // The feature made a default, seen in the broker's own tree and in a workspace build.
+        // The toolkit must not appear in a tree with default features disabled.
         let on = feature_tree();
-        let found = broker_default_violations(&on, &on);
+        let found = broker_base_violations(&on);
         assert_has(
             &found,
             &[
                 "mdshared-ui v0.1.0 is in purge-broker's tree without feature toolkit-consent: a \
-                 release build links nothing the toolkit consent dialog brings",
-                "purge-broker without a feature named has purge-broker feature toolkit-consent on; \
-                 no feature of the broker is a default",
-                "a default workspace build has purge-broker feature toolkit-consent on; no feature \
-                 of the broker is a default",
+                  TaskDialog-only build links nothing the toolkit consent dialog brings",
+                "purge-broker with --no-default-features has feature toolkit-consent on",
             ],
         );
         // Each listed crate once, the toolkit's own crates a second time for where they come from
-        // (a git commit, not crates.io), and the feature twice.
+        // (a git commit, not crates.io), and the feature itself.
         let from_git = BROKER_TOOLKIT
             .iter()
             .filter(|(name, _)| name.starts_with("mdshared-"))
@@ -3362,15 +3381,12 @@ mod tests {
             found.iter().filter(|v| v.contains(" comes from ")).count(),
             from_git
         );
-        assert_eq!(found.len(), BROKER_TOOLKIT.len() + from_git + 2);
+        assert_eq!(found.len(), BROKER_TOOLKIT.len() + from_git + 1);
         // A listing of something else is not read as clean.
-        assert_eq!(
-            broker_default_violations("purge-engine v0.1.0\n", &clean).len(),
-            1
-        );
+        assert_eq!(broker_base_violations("purge-engine v0.1.0\n").len(), 1);
     }
 
-    /// Rule 6, the tree with the feature on: beyond the release tree exactly [`BROKER_TOOLKIT`],
+    /// Rule 6, the tree with the feature on: beyond the TaskDialog-only tree exactly [`BROKER_TOOLKIT`],
     /// each crate at its listed version and from crates.io, the toolkit from its pinned commit and
     /// with the window host and accessibility only (review S9).
     #[test]
@@ -4174,7 +4190,7 @@ mod tests {
             manifest_violations(&bad),
             [
                 "purge-win feature `turbo` turns on `write`",
-                "purge-broker declares cargo features (extra); its only feature is toolkit-consent (and the rig's rig-panic), and it has no default feature",
+                "purge-broker declares cargo features (extra); only toolkit-consent and the opt-in rig-panic are allowed",
                 "purge-scan asks for purge-win/write as a dev-dependency; only purge-exec, purge-broker, purge-engine may",
                 "purge-engine asks for purge-win/write; only purge-exec and purge-broker may",
                 "purge-mcp asks for purge-win/write; only purge-exec and purge-broker may",
@@ -4187,10 +4203,9 @@ mod tests {
         assert_eq!(manifest_violations(&[renamed]).len(), 1);
     }
 
-    /// Rule 4b's one feature (review B2): `toolkit-consent`, never a default, turning on its three
-    /// optional dependencies and nothing else; no other dependency of the broker is optional.
+    /// Rule 4b's release default is `toolkit-consent`, which enables only its own optional dependencies.
     #[test]
-    fn rule_4b_the_broker_has_one_feature_and_it_is_no_default() {
+    fn rule_4b_only_the_toolkit_can_be_enabled_by_default() {
         let gated = || {
             let mut m = member(
                 BROKER,
@@ -4201,7 +4216,10 @@ mod tests {
                     ("winit", false, &[]),
                     ("purge-plan", true, &[]),
                 ],
-                &[(BROKER_FEATURE, &BROKER_FEATURE_DEPS)],
+                &[
+                    ("default", &[BROKER_FEATURE]),
+                    (BROKER_FEATURE, &BROKER_FEATURE_DEPS),
+                ],
             );
             for d in &mut m.deps[1..4] {
                 d.optional = true;
@@ -4246,15 +4264,16 @@ mod tests {
         let none = member(BROKER, &[(WIN, false, &["write"])], &[]);
         assert_eq!(manifest_violations(&[none]), Vec::<String>::new());
 
-        let mut default = gated();
-        default
+        let mut rig_default = rig();
+        rig_default
             .features
-            .insert("default".to_owned(), vec![BROKER_FEATURE.to_owned()]);
+            .get_mut("default")
+            .unwrap()
+            .push(BROKER_RIG_FEATURE.to_owned());
         assert_eq!(
-            manifest_violations(&[default]),
+            manifest_violations(&[rig_default]),
             [
-                "purge-broker declares cargo features (default); its only feature is \
-                 toolkit-consent (and the rig's rig-panic), and it has no default feature"
+                "purge-broker defaults to (toolkit-consent, rig-panic); it must default to toolkit-consent alone"
             ]
         );
         // The feature switching on more than its three crates: a feature of one of them.
@@ -4862,13 +4881,10 @@ mod tests {
         );
     }
 
-    /// Rules 4b and 6 on real manifests (review B2): a broker whose toolkit dialog is behind the
-    /// feature has nothing of it in the tree a release builds; the same feature made a default is
-    /// refused by the manifest rule, by the default tree and by the workspace build. The fixture's
-    /// three crates stand in for the toolkit's by name and version, so the tree with the feature on
-    /// has rule 6's source violations, which is not what this test reads.
+    /// Rules 4b and 6 on real manifests. The stub toolkit crates trigger source violations; still
+    /// require the actual Cargo default graphs to reject `rig-panic`.
     #[test]
-    fn rule_6_fails_when_the_toolkit_feature_is_a_default() {
+    fn rule_4b_and_6_keep_the_rig_out_of_release_builds() {
         let gate = FixtureWorkspace::new("broker-feature", "", "");
         for (name, version) in [
             ("mdshared-ui", "0.1.0"),
@@ -4894,14 +4910,13 @@ mod tests {
         );
         gate.append(
             "purge-broker/Cargo.toml",
-            "[features]\ntoolkit-consent = [\"dep:mdshared-ui\", \"dep:mdshared-text\", \"dep:winit\"]\n",
+            "[features]\ntoolkit-consent = [\"dep:mdshared-ui\", \"dep:mdshared-text\", \"dep:winit\"]\n\
+             rig-panic = [\"toolkit-consent\"]\n",
         );
         let found = gate.found();
-        assert!(
-            !found.iter().any(|f| f.contains("without feature")
-                || f.contains("declares cargo features")
-                || f.contains("is a default")),
-            "{found:#?}"
+        assert_has(
+            &found,
+            &["purge-broker defaults to (); it must default to toolkit-consent alone"],
         );
         assert!(
             found.iter().any(|f| {
@@ -4915,19 +4930,25 @@ mod tests {
             "purge-broker/Cargo.toml",
             "default = [\"toolkit-consent\"]\n",
         );
+        let found = gate.found();
+        assert!(
+            !found.iter().any(|f| f.contains("without feature")
+                || f.contains("defaults to")
+                || f.contains("may ship")
+                || f.contains("--no-default-features has feature")),
+            "{found:#?}"
+        );
+        gate.edit(
+            "purge-broker/Cargo.toml",
+            "default = [\"toolkit-consent\"]",
+            "default = [\"toolkit-consent\", \"rig-panic\"]",
+        );
         assert_has(
             &gate.found(),
             &[
-                "purge-broker declares cargo features (default); its only feature is \
-                 toolkit-consent (and the rig's rig-panic), and it has no default feature",
-                "mdshared-ui v0.1.0 is in purge-broker's tree without feature toolkit-consent: a \
-                 release build links nothing the toolkit consent dialog brings",
-                "winit v0.30.13 is in purge-broker's tree without feature toolkit-consent: a \
-                 release build links nothing the toolkit consent dialog brings",
-                "purge-broker without a feature named has purge-broker feature toolkit-consent on; \
-                 no feature of the broker is a default",
-                "a default workspace build has purge-broker feature toolkit-consent on; no feature \
-                 of the broker is a default",
+                "purge-broker defaults to (toolkit-consent, rig-panic); it must default to toolkit-consent alone",
+                "the release broker has purge-broker feature rig-panic on; only toolkit-consent may ship",
+                "a default workspace build has purge-broker feature rig-panic on; only toolkit-consent may ship",
             ],
         );
     }
@@ -5018,7 +5039,7 @@ mod tests {
             &found,
             &[
                 "purge-win is in purge-mcp's dependency tree; only purge-model and purge-rpc are allowed",
-                "purge-broker declares cargo features (extra); its only feature is toolkit-consent (and the rig's rig-panic), and it has no default feature",
+                "purge-broker declares cargo features (extra); only toolkit-consent and the opt-in rig-panic are allowed",
                 "purge-win feature `turbo` turns on `write`",
                 ".cargo/config.toml passes --cfg to rustc",
             ],

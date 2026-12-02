@@ -578,10 +578,9 @@ function Get-AttackEffects($Pre, $Post, [int]$K, $J0, $J1, [string]$MarkerBefore
     }
 }
 
-# The client's argument template: with -ConsentUi toolkit the broker's argument for the toolkit dialog, as Purge.exe
-# passes it (--broker-consent toolkit).
+# Pin the renderer for both VM cases regardless of the build's default.
 function Set-ConsentArgs($Spec) {
-    if ($ConsentUi -eq 'toolkit') { $Spec.args = '--pipe {pipe} --parent {pid} --parent-ctime {ctime} --consent toolkit' }
+    $Spec.args = '--pipe {pipe} --parent {pid} --parent-ctime {ctime} --consent ' + $ConsentUi
 }
 
 # The toolkit dialog's rules by real input from high, on the fresh dialog k (m3sec.exe arm, toolkit_only). $More is
@@ -761,8 +760,7 @@ switch ($Phase) {
         Expand-Archive -LiteralPath (Join-Path $Bin 'payload.zip') -DestinationPath $Payload -Force
         $common = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\cr\install\install.ps1', '-SkipBuild',
                     '-Engine', (Join-Path $Payload 'purge-engine.exe'), '-Broker', (Join-Path $Payload 'purge-broker.exe'), '-Kb', (Join-Path $Payload 'kb'))
-        # A toolkit run installs the broker built with --features toolkit-consent, knowingly: install.ps1 refuses it
-        # otherwise, and refuses a release broker with the switch; -Check the same (review S-A).
+        # Toolkit runs include S-F and need the explicit opt-in to a rig-panic build.
         $tk = @(); if ($ConsentUi -eq 'toolkit') { $tk = @('-ToolkitBroker') }
         $common += $tk
         $runs = @(@{ name = 'Purge'; args = @('-UiPublishDir', $ClientDir); check = @() })

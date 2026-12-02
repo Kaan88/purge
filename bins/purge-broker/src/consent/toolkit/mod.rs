@@ -2,8 +2,7 @@
 //! application: package BROKER-CONSENT-UI. It is in the elevated broker like the TaskDialog it
 //! stands in for, says the same ([`super::sheet`] regroups the same [`super::view::ConsentView`]),
 //! and gives the same answer to the same callers ([`crate::serve::Consent`]). The TaskDialog stays:
-//! it is the default (`--consent`, `crate::args`), and what is shown whenever the toolkit window
-//! cannot be.
+//! select it with `--consent taskdialog`, or it is shown whenever the toolkit window cannot be.
 //!
 //! | Module | What |
 //! |---|---|

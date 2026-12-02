@@ -6,9 +6,8 @@
 //! the broker serving on with the TaskDialog.
 //!
 //! **Where it is.** Only in a build with the cargo feature `rig-panic`, the rig's, which turns on
-//! `toolkit-consent` and nothing else. A release build has neither; nor has a build with
-//! `toolkit-consent` alone (the preview's, and the one a release makes when the toolkit dialog
-//! becomes the default, step 4 of 8.3). `tests/staging_marker.rs` checks the binaries for
+//! `toolkit-consent` and nothing else. Release and preview builds use `toolkit-consent` alone.
+//! `tests/staging_marker.rs` checks the binaries for
 //! [`PANIC_FILE`]: there with `rig-panic`, absent without.
 //!
 //! **What it covers.** One panic site: the top of the window's `draw`, in a frame winit asked for,

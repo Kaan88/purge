@@ -307,7 +307,9 @@ function Start-Flow([string]$Name, [object[]]$Steps, $Vars = @{}, [string[]]$Pre
     $dir = Join-Path $Out "flows\$Name"
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
     Grant-UsersModify $dir
+    # The recovery rig's autopress uses TaskDialog messages and tracks one answer per HWND.
     $spec = [ordered]@{ out = $dir; broker = $BrokerExe; launch = 'runas'; window = [bool]$Window; connects = 1; connect_wait_ms = 30000
+                        args = '--pipe {pipe} --parent {pid} --parent-ctime {ctime} --consent taskdialog'
                         exit_wait_ms = 60000; go = [bool]$Go; go_wait_ms = 1800000; steps = @($Steps); vars = $Vars }
     Write-Spec $spec (Join-Path $dir 'spec.json')
     $ap = $null

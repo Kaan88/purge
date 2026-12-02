@@ -14,9 +14,8 @@
 //! standard handles are closed; the timing lines start going to the event log (`purge_broker::timing`,
 //! the `broker_start` mark was taken right after the DLL-search and working-directory restriction);
 //! the local-baseline build starts on its own thread; and the serving loop runs until it ends. The
-//! timing lines are flushed for at most `FLUSH_WAIT` before the process ends. With `--consent toolkit`,
-//! which only a build with the cargo feature `toolkit-consent` takes (`purge_broker::args`; no release
-//! build has it), the serving loop runs on a second thread and this one is the consent window's
+//! timing lines are flushed for at most `FLUSH_WAIT` before the process ends. With the toolkit
+//! renderer (the release default), the serving loop runs on a second thread and this one is the consent window's
 //! (`serve_beside_the_window`); otherwise everything is as it was. The handler is [`purge_broker::broker::BrokerHandler`]: the flow over the live
 //! machine (M3-BROKER-FLOW), `plan.execute` (M3-EXEC), history, undo and recovery (M3-UNDO) and the purge
 //! of expired quarantine (M3-PURGE).

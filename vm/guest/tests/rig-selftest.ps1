@@ -1940,7 +1940,7 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     foreach ($n in 'purge-engine.exe', 'purge-broker.exe', 'Purge.exe', 'Purge.pdb', 'xtask.exe') { [IO.File]::WriteAllText((Join-Path $rel $n), $n) }
     foreach ($n in 'Purge.exe', 'Purge.pri', 'Microsoft.WindowsAppRuntime.dll', 'de-DE\Purge.resources.dll') { [IO.File]::WriteAllText((Join-Path $pub $n), "winui $n") }
     # The release broker as New-M3SecPayload checks it (install.ps1 Get-BrokerBuild, review S-A): its staging marker.
-    $relMarker = [regex]::Match([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'install\install.ps1')), "BrokerReleaseMarker = '([^']+)'").Groups[1].Value
+    $relMarker = [regex]::Match([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'install\install.ps1')), "BrokerToolkitMarker = '([^']+)'").Groups[1].Value
     [IO.File]::WriteAllText((Join-Path $rel 'purge-broker.exe'), "purge-broker.exe $relMarker")
     function Get-HostTemp { $pw }
     function Write-RigLog([string]$Message) { }

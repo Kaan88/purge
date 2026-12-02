@@ -9,14 +9,9 @@
 //! file or an environment a medium process can write (design T7), and the command line is where the UI
 //! already says everything else it has to say.
 //!
-//! **Whoever starts the broker can pass either value** (anyone at medium can: an edited shortcut,
-//! `Purge.exe --broker-consent toolkit`, an injected Purge.exe). That is harmless only while the two
-//! dialogs give the same guarantees, and the toolkit dialog's have not been shown in a VM yet (review
-//! B1, B2; M3_DESIGN 8.3). So the toolkit dialog is in the broker only when it is built with the cargo
-//! feature `toolkit-consent`, which no release build turns on: a broker without the feature has no
-//! [`ConsentUi`] to name the toolkit, and refuses `--consent toolkit` with [`TOOLKIT_REFUSED`]
-//! before it opens its pipe. It does not fall back to the TaskDialog on its own word: the caller asked
-//! for something this build cannot do, and is told.
+//! Whoever starts a release broker can choose either renderer; both draw the same consent view.
+//! A TaskDialog-only build (`--no-default-features`) refuses `--consent toolkit` before opening
+//! its pipe: that build cannot honour the explicit choice.
 
 /// Who draws the consent dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,37 +29,25 @@ pub const TOOLKIT_NAME: &str = "toolkit";
 
 /// Why a build without the feature `toolkit-consent` refuses `--consent toolkit`.
 ///
-/// **It is also the staging marker** (review S-A): its text is in a broker binary exactly when the
-/// binary was built without the feature. It is compiled only then (this `cfg`, and the one arm of
-/// [`parse`] that uses it), so no build with the feature can hold it; and it is reached at run time
-/// from the process's own arguments, so no optimizer or linker can leave it out of a build without
-/// the feature. `install\install.ps1`, `install\inno\build-installer.ps1` and the release workflow
-/// refuse a `purge-broker.exe` that does not hold [`STAGING_MARKER`] (and one that holds a path of
-/// the toolkit's sources), so a rig build with the feature cannot be installed or shipped as the
-/// release broker by being in the same place. `tests/staging_marker.rs` checks the built binary
-/// both ways.
+/// This refusal carries [`TASKDIALOG_ONLY_MARKER`], which staging rejects for a release.
 #[cfg(not(feature = "toolkit-consent"))]
 pub const TOOLKIT_REFUSED: &str = "--consent toolkit is refused: this purge-broker was built without \
-                                   the toolkit consent dialog (cargo feature toolkit-consent, which \
-                                   no release build has); start it without --consent, or with \
-                                   --consent taskdialog";
+                                    the toolkit consent dialog (cargo feature toolkit-consent); \
+                                    start it without --consent, or with \
+                                    --consent taskdialog";
 
-/// The part of [`TOOLKIT_REFUSED`] the staging checks look for in a `purge-broker.exe` (ASCII, in
-/// the binary's read-only data as it is written here). Defined in every build so that the tests of
-/// both can name it; only a build without the feature uses it at run time, through
-/// `TOOLKIT_REFUSED`. Repeated, as a literal, in `install\install.ps1` (`$script:BrokerReleaseMarker`)
-/// and `.github\workflows\release.yml`; `tests/staging_marker.rs` keeps them equal.
-pub const STAGING_MARKER: &str = "this purge-broker was built without the toolkit consent dialog";
-
-/// What only a build with the feature holds: the paths of the toolkit's sources, which its panic
-/// locations put into the binary. The staging checks refuse a broker that holds one, as a second
-/// check beside [`STAGING_MARKER`]. Repeated in `install\install.ps1` (`$script:BrokerToolkitMarkers`).
-pub const TOOLKIT_MARKERS: [&str; 2] = ["mdshared-ui\\src", "mdshared-ui/src"];
+/// A substring of the featureless build's argument refusal, checked by `install/install.ps1`.
+pub const TASKDIALOG_ONLY_MARKER: &str =
+    "this purge-broker was built without the toolkit consent dialog";
+/// The default-renderer line in the toolkit build's usage, checked by `install/install.ps1`.
+pub const TOOLKIT_MARKER: &str = "default consent renderer: toolkit";
 
 impl ConsentUi {
-    /// What a broker started without `--consent` uses: the TaskDialog, until the toolkit dialog has
-    /// passed its security review and the VM mode `m3-consent` (package BROKER-CONSENT-UI, steps 2
-    /// to 4).
+    /// What a broker started without `--consent` uses in the release build.
+    #[cfg(feature = "toolkit-consent")]
+    pub const DEFAULT: ConsentUi = ConsentUi::Toolkit;
+    /// What a TaskDialog-only build uses, since it has no toolkit renderer.
+    #[cfg(not(feature = "toolkit-consent"))]
     pub const DEFAULT: ConsentUi = ConsentUi::TaskDialog;
 
     /// Every choice this build has.
@@ -107,7 +90,7 @@ pub struct Args {
 #[cfg(feature = "toolkit-consent")]
 pub const USAGE: &str = concat!(
     "usage: purge-broker.exe --pipe <32 hex digits> --parent <pid> --parent-ctime <filetime>",
-    " [--consent <taskdialog|toolkit>]"
+    " [--consent <taskdialog|toolkit>]\ndefault consent renderer: toolkit"
 );
 /// The usage line: it names only what this build takes.
 #[cfg(not(feature = "toolkit-consent"))]
@@ -184,7 +167,7 @@ mod tests {
             pipe_name: NAME.into(),
             parent_pid: 4321,
             parent_ctime: 133_800_000_000_000_000,
-            consent: ConsentUi::TaskDialog,
+            consent: ConsentUi::DEFAULT,
         };
         for list in [
             [
@@ -281,9 +264,10 @@ mod tests {
             assert_eq!(parse(&args(&list)).unwrap().consent, ConsentUi::Toolkit);
         }
         assert!(USAGE.contains("taskdialog|toolkit"));
+        assert!(USAGE.contains(TOOLKIT_MARKER));
     }
 
-    /// The build every release is: no toolkit dialog to name, and its name refused in so many
+    /// Without the feature there is no toolkit dialog to name, and its name is refused in so many
     /// words, wherever it stands, and never taken for the TaskDialog (review B2).
     #[cfg(not(feature = "toolkit-consent"))]
     #[test]
@@ -295,7 +279,7 @@ mod tests {
         }
         assert!(TOOLKIT_REFUSED.contains("toolkit-consent"));
         // The staging marker is the refusal's own words (review S-A).
-        assert!(TOOLKIT_REFUSED.contains(STAGING_MARKER));
+        assert!(TOOLKIT_REFUSED.contains(TASKDIALOG_ONLY_MARKER));
         assert!(!USAGE.contains("toolkit"));
         // Another wrong value is still the plain refusal.
         let mut list = BASE.to_vec();
@@ -307,10 +291,13 @@ mod tests {
     }
 
     #[test]
-    fn the_consent_dialog_is_the_taskdialog_unless_the_toolkit_is_named() {
+    fn the_builds_default_can_always_be_overridden_with_taskdialog() {
         let base = BASE;
+        #[cfg(feature = "toolkit-consent")]
+        assert_eq!(ConsentUi::DEFAULT, ConsentUi::Toolkit);
+        #[cfg(not(feature = "toolkit-consent"))]
         assert_eq!(ConsentUi::DEFAULT, ConsentUi::TaskDialog);
-        assert_eq!(parse(&args(&base)).unwrap().consent, ConsentUi::TaskDialog);
+        assert_eq!(parse(&args(&base)).unwrap().consent, ConsentUi::DEFAULT);
         for list in with_consent("taskdialog") {
             assert_eq!(parse(&args(&list)).unwrap().consent, ConsentUi::TaskDialog);
         }

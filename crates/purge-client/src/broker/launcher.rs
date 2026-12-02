@@ -10,9 +10,7 @@
 //! 3. A pipe name of 128 random bits (`BCryptGenRandom` through `purge_win::os::random_u64`, 32
 //!    lower-case hex digits), and the arguments `--pipe <name> --parent <pid> --parent-ctime
 //!    <filetime>`: the broker holds this process as its parent and exits when it goes. With
-//!    [`ConsentUi::Toolkit`], `--consent toolkit` is added ([`launch_with`]): the broker then draws
-//!    its consent dialog with Purge's own toolkit. Without it the broker uses its own default, the
-//!    TaskDialog.
+//!    an explicit renderer, `--consent` is added ([`launch_with`]). Otherwise the broker uses its own default.
 //! 4. `ShellExecuteExW("runas")` on its own STA thread with no owner window (DECISIONS 2026-11-23 "UAC
 //!    prompt owner"), keeping the process handle: the pid cannot be reused while it is held.
 //! 5. Connect to `\\.\pipe\purge-<name>` with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` (the
@@ -98,23 +96,25 @@ impl LaunchFailure {
     }
 }
 
-/// Who draws the broker's consent dialog (package BROKER-CONSENT-UI). The broker's own argument
-/// `--consent` names the same two; the dialog says and approves the same whichever draws it.
+/// Who draws the broker's consent dialog. The broker chooses unless the caller names a renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConsentUi {
-    /// The Win32 TaskDialog: the default, and what a broker started without the argument shows.
+    /// Let the broker use its own default.
     #[default]
+    BrokerDefault,
+    /// The Win32 TaskDialog, requested explicitly.
     TaskDialog,
     /// Purge's own toolkit, with the TaskDialog behind it when its window cannot be shown.
     Toolkit,
 }
 
 impl ConsentUi {
-    /// The name on Purge's and the broker's command lines.
-    pub fn name(self) -> &'static str {
+    /// The name on Purge's and the broker's command lines, if a renderer was selected.
+    pub fn name(self) -> Option<&'static str> {
         match self {
-            ConsentUi::TaskDialog => "taskdialog",
-            ConsentUi::Toolkit => "toolkit",
+            ConsentUi::BrokerDefault => None,
+            ConsentUi::TaskDialog => Some("taskdialog"),
+            ConsentUi::Toolkit => Some("toolkit"),
         }
     }
 
@@ -122,7 +122,7 @@ impl ConsentUi {
     pub fn parse(name: &str) -> Option<ConsentUi> {
         [ConsentUi::TaskDialog, ConsentUi::Toolkit]
             .into_iter()
-            .find(|c| c.name() == name)
+            .find(|c| c.name() == Some(name))
     }
 }
 
@@ -130,9 +130,9 @@ impl ConsentUi {
 /// `--consent` starts as before.
 pub(crate) fn arguments(name: &str, pid: u32, ctime: u64, consent: ConsentUi) -> String {
     let base = format!("--pipe {name} --parent {pid} --parent-ctime {ctime}");
-    match consent {
-        ConsentUi::TaskDialog => base,
-        ConsentUi::Toolkit => format!("{base} --consent {}", consent.name()),
+    match consent.name() {
+        None => base,
+        Some(name) => format!("{base} --consent {name}"),
     }
 }
 

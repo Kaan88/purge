@@ -1979,12 +1979,11 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   The broker under test is built with the rig's cargo feature `rig-panic` (which turns on `toolkit-consent` and adds
   S-F's trigger, below) into a target directory of its own, never the release one (`cargo build --release -p
   purge-broker --features rig-panic --target-dir <repo>\target\toolkit`, then
-  `-Broker <repo>\target\toolkit\release\purge-broker.exe`): a release broker refuses `--consent toolkit` before it
-  opens its pipe, and the run would have no dialog at all. Review S-A: the same file name in `target\release` is what
-  `install.ps1`, the Inno pre-step and the release workflow take as the release broker, so they refuse a broker with
-  the feature wherever it is (the staging marker, `install\README.md`). `rig-m3.ps1` checks the build on the host
-  (`-ConsentUi toolkit` takes only a toolkit build, named by `-Broker`; every other run only the release build)
-  and the guest installs it with `install.ps1 -ToolkitBroker`.
+   `-Broker <repo>\target\toolkit\release\purge-broker.exe`). The release already has `toolkit-consent`, but the
+   toolkit VM run also needs `rig-panic` for S-F. `rig-m3.ps1` checks the build on the host, and the guest
+   installs it with `install.ps1 -ToolkitBroker`. All other runs use the release broker. A TaskDialog
+   consent run passes `--consent taskdialog` explicitly. Release staging rejects `rig-panic` and builds without
+   `toolkit-consent` (`install\README.md`).
   After the review of the package (M3_DESIGN 8.3, "The review of step 2"; all of it written and **not yet run**):
   - *Which dialog* (S10). `consent.shown` has `"ui": "toolkit"` when the broker drew its toolkit window and no `ui`
     for a TaskDialog; the scorer wants it for every dialog of a toolkit run beside the window class, and fails a

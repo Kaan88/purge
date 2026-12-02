@@ -196,7 +196,7 @@ against automation and against a standard user. It is not a sandbox for the admi
 
 | # | Threat | Answer | Test |
 |---|---|---|---|
-| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI guards it against input and messages from below. Both renderers also filter queued and cross-thread sent close commands (8.3). Cancel is the default button. No owner window from another process. **With the toolkit dialog (8.3; a build with `toolkit-consent` only) what UIPI guards is more than a button**: winit calls the closure whose address is the WPARAM of its registered message `Winit::ExecMsg`, and AccessKit takes the address of its adapter from the window property `AccessKitAdapter`. Whatever gets one of those messages or that property past UIPI (a UIAccess process, a UIPI bypass) gets code run as the administrator there; on the TaskDialog it gets a click on a dialog whose words the user can still read. Purge adds no mitigation for those paths; this is one more reason the toolkit dialog is not in a release | VM `m3-consent`: input, window messages and UI Automation Invoke from medium must have no effect; high controls reach Cancel (8.3). `-ConsentUi toolkit` also (review S1): from medium, winit's registered messages and a direct `WM_GETOBJECT` must fail with error 5; `SetProp`/`RemoveProp` must fail, and the high control afterwards must still find AccessKit's property on the same live dialog |
+| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI guards it against input and messages from below. Both renderers also filter queued and cross-thread sent close commands (8.3). Cancel is the default button. No owner window from another process. **The toolkit renderer relies on UIPI for winit's registered messages and AccessKit's `AccessKitAdapter` window property.** Bypassing UIPI on these paths could run code as the administrator. Purge adds no mitigation on those paths; their VM checks remain required for the toolkit release default. | VM `m3-consent`: input, window messages and UI Automation Invoke from medium must have no effect; high controls reach Cancel (8.3). `-ConsentUi toolkit` also (review S1): from medium, winit's registered messages and a direct `WM_GETOBJECT` must fail with error 5; `SetProp`/`RemoveProp` must fail, and the high control afterwards must still find AccessKit's property on the same live dialog |
 | T2 | A medium process starts its own broker and talks to it | Client check of 3.3 step 4: pid, creation time, image `<own dir>\Purge.exe`, same account. An accepted client still sends ids only, and every change outside Purge's store still ends in the dialog (B4; a recovery that only writes Purge's own records runs without one, review M3-R2 point 2). | VM `m3-broker`: wrong pid, wrong creation time, a copy of `Purge.exe` elsewhere, a second client |
 | T3 | The client supplies evidence (BL-R1 N5) | No request type has a field for a path, target, fingerprint, scan or plan. Requests hold ids, enums, booleans and integers. Unknown fields are refused. | ci: a schema walk over every broker request type; a fuzz of extra fields |
 | T4 | Plan tampering between consent and execution | The plan lives only in broker memory. The dialog and the executor use one frozen `BoundPlan`. The act-time gates re-check every item. | ci: `plan.execute` on a plan id of another scan, a reused plan id, a changed selection |
@@ -504,13 +504,9 @@ The user's decision: the consent dialog is drawn with Purge's own toolkit (`mdsh
 built on), so that it looks like the application. It stays in the elevated `purge-broker.exe`: that is the boundary
 of T1. Plan: (1) built behind a switch, the TaskDialog kept as the default and as the fall back; (2) a security
 review; (3) the VM mode `m3-consent` against it (`-ConsentUi toolkit`, RIG.md 14); (4) only then the default.
-**Step 2 was made (2026-11-25: 3 blockers, 10 should-fix; "The review of step 2" below says what became of each) and
-is not passed: B1's toolkit half landed (TK-1, toolkit `aff4312`, 2026-11-28) and the dialog draws with three fixed
-font files since; S-E of the second review is fixed and the four items the review of TK-1's adoption left to decide
-are decided (both 2026-11-28, branch `broker/consent-rules`); S-F and S-G are deferred until after 1.0 (they need a real
-elevated broker or the VM). Steps 3 and 4 are open. Until all pass, the TaskDialog of 8.1 is the only dialog a
-release has, 1.0 included: the toolkit dialog is compiled only with the cargo feature `toolkit-consent`, which no
-release build turns on (see "The switch").**
+**Step 4 is prepared for 1.0.** The release build defaults to the toolkit renderer and keeps the TaskDialog
+of 8.1 for fallback and explicit selection. Landing depends on the final `consent-td7`/`consent-tk6`
+VM pair at `7470c53` and Fable's recheck; see DECISIONS for the evidence and review history.
 
 Code: `bins/purge-broker/src/consent/sheet.rs` (the view as one sheet) and `consent/toolkit/` (`state` the rules,
 `look` the colours, `draw` measuring and drawing, `access` UI Automation, `app` the window, `service` the threads and
@@ -547,8 +543,8 @@ the end of the list to continue.", "Scroll through every marked item to continue
 | `Approved` only for the primary button with the box ticked | `Approved` only from `state::Prompt::press(Approve)` under the rules above, for the job at the desk, once, and only while it is on screen (`service`) |
 
 `consent.shown` is sent when the dialog is on screen, as before; the code in the footer is the view's. For the toolkit
-window it also has `"ui": "toolkit"` (`purge_rpc::ConsentRenderer`); for the TaskDialog the member is left out, so a
-release broker's line is what it always was. The window that drew the dialog says which it is, so a toolkit dialog
+window it also has `"ui": "toolkit"` (`purge_rpc::ConsentRenderer`); for the TaskDialog the member is left out.
+The window that drew the dialog says which it is, so a toolkit dialog
 that fell back to the TaskDialog is not reported as the toolkit's (review S10). A client shows the same state for
 both; the member is for the rig.
 
@@ -655,52 +651,29 @@ and the trade mark sign, which stay, beside mathematical bold and the mark, whic
 Hebrew folder and an emoji in the command), which every test over the samples draws in both renderers' forms.
 
 **The switch.** `purge-broker.exe ... [--consent taskdialog|toolkit]`, at most once, any other value refused
-(`args.rs`). Without it: `ConsentUi::DEFAULT`, the TaskDialog. `Purge.exe --broker-consent toolkit` passes it for
-that run (`purge_client::broker::launch_with`); nothing saves it. It is an argument because an elevated process
-must not take its behaviour from a file or an environment a medium process can write (T7). Whoever starts the
-broker can pass either value (an edited shortcut, `Purge.exe --broker-consent toolkit`, an injected Purge.exe). That
-is harmless only while both dialogs give the same guarantees, and the toolkit dialog's are not shown yet (S-F and
-S-G are deferred until after 1.0, no VM run). So the argument alone does not reach it (review B2):
+(`args.rs`). `ConsentUi::DEFAULT` is the toolkit in a release build. `Purge.exe` leaves the choice to
+the broker unless `--broker-consent taskdialog` or `--broker-consent toolkit` is given for that run.
+The choice is not saved: an elevated process must not take its behaviour from a file or environment
+a medium process can write (T7).
 
-- The toolkit dialog and the three crates it names (`mdshared-ui`, `mdshared-text`, `winit`, optional dependencies)
-  are compiled only with the cargo feature **`toolkit-consent`** of `purge-broker`: its one feature, never a default,
-  turned on by no release build and not by the installer (`cargo build --release -p purge-broker`).
-- A broker without the feature has no `ConsentUi` that names the toolkit. It refuses `--consent toolkit` before it
-  opens its pipe, in so many words (`args::TOOLKIT_REFUSED`: "--consent toolkit is refused: this purge-broker was
-  built without the toolkit consent dialog ..."), and does not fall back to the TaskDialog on its own word: the
-  caller asked for something this build cannot do, and is told. Its usage line names only `taskdialog`.
-- The broker is the authority, not `Purge.exe`: `--broker-consent toolkit` is always passed on, and it is the broker
-  that takes it or refuses it.
-- `xtask check-deps` holds this (rules 4b and 6, "Dependencies" below): a feature made a default, a second feature,
-  or a toolkit crate in the tree a release builds fails the gate.
+The installer and release workflow use `cargo build --release -p purge-broker` with Cargo defaults.
+The sole default feature, `toolkit-consent`, brings the toolkit renderer and its three optional
+dependencies (`mdshared-ui`, `mdshared-text`, `winit`). `--no-default-features` produces a TaskDialog-only
+development build that explicitly refuses `--consent toolkit`. The toolkit rig builds into its own
+target directory with `--features rig-panic` to add S-F's trigger (`consent/toolkit/rig.rs`).
 
-The rig and the preview build with the feature, into a target directory of their own: `cargo build --release -p
-purge-broker --features toolkit-consent --target-dir target\toolkit` (`--example consent_preview` needs it too). The
-rig's VM run builds with `--features rig-panic` instead: `toolkit-consent` and S-F's trigger (`consent/toolkit/rig.rs`),
-which a build with `toolkit-consent` alone does not have.
-
-**The staging guard** (review S-A). `target\release\purge-broker.exe` is the default of `install.ps1 -Broker` and what
-the Inno pre-step packs, so a toolkit build written there would be installed or shipped as the release broker. A
-broker without the feature holds the words of `TOOLKIT_REFUSED` (`args::STAGING_MARKER`: compiled only without the
-feature and reached from the command line, so always in such a binary and never in one with it); a broker with it
-holds the toolkit's source paths (`mdshared-ui\src`, its panic locations). `install.ps1` (install, `-ProtectOnly`,
-`-Check`), `build-installer.ps1` before ISCC and the release workflow take a broker only with the marker and without
-those paths; the rig's toolkit run passes `-ToolkitBroker`, which wants the toolkit build instead, and `rig-m3.ps1`
-checks the build on the host. `tests/staging_marker.rs` checks both binaries and that the scripts name the same
-strings.
-
-Making the toolkit dialog the default (step 4) is then three changes that are read as what they are: the feature
-into the release build, `ConsentUi::DEFAULT`, and the staging guard turned the other way. The rig's panic (S-F) is
-not among them: it is behind the rig's own feature `rig-panic` (check-deps rule 4b: it turns on `toolkit-consent` and
-nothing else), which step 4 does not turn on, and `tests/staging_marker.rs` already fails any build without
-`rig-panic` that holds its file's name.
+**The staging guard** (review S-A, reversed for step 4). `install.ps1`, the Inno pre-step and the
+release workflow require the usage marker `default consent renderer: toolkit` and refuse the
+TaskDialog-only refusal or `rig-consent-panic.json` marker. The toolkit VM run explicitly opts in to
+the `rig-panic` build with `-ToolkitBroker`. `tests/staging_marker.rs` checks the binary markers,
+and `xtask check-deps` verifies that `rig-panic` is absent from the standalone and workspace defaults.
 
 **Threads.** The toolkit's window loop (winit) can be made once in a process and only on the thread the process
-started on. With `--consent toolkit`, `main` serves the pipe from a second thread and gives its own to the window
+started on. With the toolkit renderer, `main` serves the pipe from a second thread and gives its own to the window
 (`serve_beside_the_window`), which sleeps until the first dialog is asked for: a broker that never asks makes no
 loop, no window, and loads no font. The one window lives as long as the broker and is hidden between dialogs; it is
-painted blank before it is hidden, so the words of one dialog are never on screen as another. Without the argument
-nothing changes: the pipe is served on the first thread and the TaskDialog runs on its own, as before.
+painted blank before it is hidden, so the words of one dialog are never on screen as another. With
+`--consent taskdialog`, the pipe is served on the first thread and the TaskDialog runs on its own.
 
 What a panic does, on either thread (review S3, S4, S7):
 
@@ -745,26 +718,25 @@ the buttons `Minimize`, `Maximize` and `Close` (its `Close` is the close request
 the preview with the rig's own tool (`vm/guest/tests/consent-ui-probe.ps1`): the ids, the names, Toggle and Invoke,
 and through the service the approval, the cancel and the closer.
 
-**Dependencies.** A release broker links what it linked before this package: 49 crate names from outside the
-workspace (50 crates, one name at two versions), all from crates.io, and nothing of the toolkit. The feature adds 86
-crates at fixed versions (among them a second `miniz_oxide` and two more `windows-sys`, which a list of names hid).
-`xtask check-deps` holds both trees, read for the shipped target with dev-dependencies (review B2, S9):
+**Dependencies.** The TaskDialog-only broker links the original crates; the release broker adds the toolkit's
+allowlisted crates at fixed versions. `xtask check-deps` holds both trees, read for the shipped target
+with dev-dependencies (review B2, S9):
 
-- Rule 4b: `purge-broker` has one cargo feature, `toolkit-consent`; it is no default, turns on its three optional
-  dependencies and nothing else, and the broker has no other optional dependency.
-- Rule 6, the tree every release has: every outside crate is in `BROKER_OUTSIDE` and from crates.io, none of
-  `BROKER_TOOLKIT` is in it, and no feature of the broker is on, in its own tree or in a default workspace build.
+- Rule 4b: `toolkit-consent` is the broker's sole default, turns on only its three optional dependencies,
+  and the broker has no other optional dependency. `rig-panic` is explicit and adds no dependencies.
+- Rule 6, the TaskDialog-only tree (`--no-default-features`): every outside crate is in `BROKER_OUTSIDE`
+  and from crates.io; none of `BROKER_TOOLKIT` is in it.
 - Rule 6, the tree with the feature: what it has beyond the first is exactly `BROKER_TOOLKIT`, crate by crate and
   version by version (grouped with the reason each is there), each from crates.io but the `mdshared-*` crates, which
-  come from the toolkit's repository at revision `aff4312` (TK-1; `d789e8e` before, `294d330` before that, the same 86 crates at each), locked in `Cargo.lock` to the full commit
+  come from the toolkit's repository at revision `f70174e`, locked in `Cargo.lock` to the full commit
   (`TOOLKIT_COMMIT`); `mdshared-ui` is built with `host` and `a11y` only. A crate, a version or a toolkit revision
   an update starts to bring is a violation until its line here changes, in a commit somebody reads.
 - Rule 6, the sources: only `src/consent/toolkit/` names the feature's crates, and of each only what is listed:
   fifteen modules of `mdshared_ui`, of `mdshared_text` `Bitmap` and the fixed font files (`fixed_fonts`,
   `FixedFonts`, `FixedFontsError`), `winit::dpi`, `winit::raw_window_handle` and
   `winit::window::WindowButtons`; never as a group, a glob or an alias. `mdshared_ui::platform`, which also holds the
-  file dialogs, the clipboard, `open_url` and the recycle bin, only for its four functions that read the system's
-  colours and scale. This reads names: it does not see what a method of an allowed type does.
+  file dialogs, the clipboard, `open_url` and the recycle bin, only for system colours and scale and the
+  contrast watcher. This reads names: it does not see what a method of an allowed type does.
 
 Before this package nothing limited what the broker links from outside.
 
@@ -773,7 +745,7 @@ Before this package nothing limited what the broker links from outside.
 | Id | Finding | State |
 |---|---|---|
 | B1 | The elevated window finds its fonts by family name in the system's collection, which holds the fonts any process of the user installed for that user, and falls back by name too. A medium process that registers a font under one of those families chooses the glyphs the elevated dialog draws: a name, a path or the code can read as something else. The TaskDialog's text is drawn by the system with the system's fonts | **Fixed (2026-11-28, toolkit `aff4312`, branch `broker/tk1-fonts`), not yet seen elevated.** The toolkit has the fixed font files (`docs/TOOLKIT_REQUESTS.md` TK-1, closed); the window draws and measures with `segoeui.ttf`, `seguisb.ttf` and `seguisym.ttf` of the Windows directory and nothing else, and the escape pass asks those files ("What it cannot draw" above). A font planted for the user changes no pixel of the dialog (`tests/planted-font/planted-font.ps1`, unelevated); the VM run shows it with a real elevated broker |
-| B2 | A release build took `--consent toolkit` from whoever starts the broker | Fixed: the feature `toolkit-consent` ("The switch") |
+| B2 | A release build took `--consent toolkit` from whoever starts the broker before its review and VM checks | Held off by the feature `toolkit-consent` until the step 4 gate ("The switch") |
 | B3 | The VM mode did not check that the code a dialog shows is the code the client was told, nor the toolkit dialog's own rules, nor the lost client | Fixed in the rig, not run: RIG.md 14 |
 | S1 | Nothing showed that winit's registered messages and AccessKit's window property cannot be reached from medium (the WPARAM of `Winit::ExecMsg` is the address of a closure winit calls) | Probes in the rig, not run: RIG.md 14 |
 | S2 | A cancel that came before the first frame was lost: the request waited 10 s and asked again with the TaskDialog | Fixed: `Declined`, nothing shown |
@@ -800,10 +772,9 @@ branch may merge into `ui/rust` **with the TaskDialog the default**. Done with t
 | N1 | `drop_job` threw away the phase it dropped: a cancel the window took between the end of the wait and the drop was asked again with the TaskDialog | Fixed: `drop_job` returns the phase before; `Unseen` stands as `Declined`, a dialog that reached the screen is declined, not asked again |
 | N4 | `readable` did not check the button and link colours | Checked: at `d789e8e` the contrast palette has no field for `button_text` or `hot_light` and takes `button_face` only where the window text reads on it at 4.5:1; a test pins that, so a pin that starts drawing with them fails it |
 | N5 | A literal `\u{` in a name reads as one of the dialog's escapes | Fixed where the text enters (`shown`, `shown_line`, both renderers): its backslash is written `\u{5c}`; `drawable` cannot tell a literal from an escape and leaves both alone |
-| N6 | Purge.exe's help offered `--broker-consent toolkit` without saying a release refuses it | Fixed: "for development builds only" |
+| N6 | Purge.exe's help offered `--broker-consent toolkit` without saying a release refuses it | At the time, documented as development-only. Step 4 documents the new default and both overrides. |
 
-**Before the toolkit dialog can be the default** (step 4), besides the VM run of `m3-consent -ConsentUi toolkit` with
-the rig changes above:
+**Step 4 prerequisites** (including the VM run of `m3-consent -ConsentUi toolkit` with the rig changes above):
 
 - **B1** (the first review) is fixed with the toolkit's fixed font files (TK-1, `aff4312`): what is left of it is
   the VM run, which shows the fonts with a real elevated broker and a real `runas`, and Windows 10's copies of the
@@ -820,12 +791,11 @@ the rig changes above:
   The rig's approval (`m3sec.cs` `ToEnd`, used by `consent-approve`, the arming rows of `m3-sec` and the probe) pages
   down with Page Down, one key per frame, instead of posting End; not run in the VM yet.
 - **S-F**: a panic test with a real window: the panic hook on the window's thread ("Threads": answer, mark dead,
-  hide the window, stop the thread) shown with the toolkit's loop running and a dialog up. **Deferred until after
-  1.0** (coordinator, 2026-11-28): it needs a real elevated broker or the VM; the service's handling of a dead window
-  thread is unit-tested without a window (`service::tests`), and 1.0 ships the TaskDialog only. **Prepared
-  2026-12-02** (branch `gate/consent-sfg`, not run): `m3-consent -ConsentUi toolkit` phases `sf-*` (vm/RIG.md 14).
+  hide the window, stop the thread) shown with the toolkit's loop running and a dialog up. The VM mode
+  `m3-consent -ConsentUi toolkit` runs `sf-*` (vm/RIG.md 14). The service's handling of a dead window thread
+  is also unit-tested without a window.
   The trigger is `rig-consent-panic.json` beside the broker (`consent/toolkit/rig.rs`). It exists only in a build with
-  `toolkit-consent`, and that build checks the file admin-only along its path. It is read once at the start, and
+  `rig-panic`, and that build checks the file admin-only along its path. It is read once at the start, and
   the window's thread panics in a frame of the n-th dialog, a set time after it was on screen. The run wants the
   request declined and the window hidden but still a window. The thread must be parked: it answers no message and
   uses no time. The broker must stay alive, ask the next dialog with the TaskDialog and end with 0, and nothing
@@ -835,9 +805,7 @@ the rig changes above:
   AccessKit's tree update, softbuffer's present) is not shown by it: such a lock may be held when the hook hides the
   window. It is still fail-closed, since the hook marks the toolkit dead and declines before it hides anything.
 - **S-G**: a kill in the middle of a plan: the client or the broker ended while a plan the toolkit dialog approved
-  executes. **Deferred until after 1.0** (coordinator, 2026-11-28), for the same reason; the journal's recovery after
-  a kill is the same for both dialogs and is covered by `m3-recover`. **Prepared 2026-12-02** (branch
-  `gate/consent-sfg`, not run): `m3-consent -ConsentUi toolkit` phases `sg-*` (vm/RIG.md 14). `m3-recover`'s
+  executes. The VM mode `m3-consent -ConsentUi toolkit` runs `sg-*` (vm/RIG.md 14). `m3-recover`'s
   watcher cuts a plan the toolkit dialog approved at its first finished item, in three ways:
   - The client is killed. The broker must finish the plan, commit and end with 0.
   - The broker is killed, then rolled back. A fresh broker must list the session and change nothing until its
@@ -863,9 +831,8 @@ the rig changes above:
     `SEP`) and six characters that pass for them could appear unescaped inside a name or a path; now they are
     escaped in both, in both renderers.
 
-The feature stays off in every release build, 1.0 included, so S-F and S-G are not in reach of a shipped broker.
-With B1's code fixed, S-E fixed and the text rules decided, what stands between the toolkit dialog and the default
-is the VM run, S-F and S-G; the TaskDialog stays the default until then.
+The evidence for S-F, S-G and the close guard is in the coordinator's DECISIONS row. The rig panic
+trigger is excluded from the release build. The broader combining-mark table described above is still open.
 
 **The request to the toolkit (B1)** is `docs/TOOLKIT_REQUESTS.md`, TK-1, written to be handed over as it stands:
 why, the API (`mdshared_text::fixed_fonts`, `FixedFonts::has_glyph`, `Gfx::with_fonts`, `Config::fonts`,
@@ -876,8 +843,6 @@ host makes itself (`host/run.rs`), so a constructor on `Gfx` alone would not hav
 asks for `Config::fonts` too. It landed at the toolkit's `aff4312` (PR #80) with `FixedFonts::undrawn` beside
 `has_glyph` (a cluster no single file covers draws a `.notdef` although each character has a glyph) and U+2026 from
 the painter's shortening to allow for; the broker uses it ("What it cannot draw" above, TK-1 "Closed at `aff4312`").
-
-Until the default changes (step 4) a toolkit build of the broker is for the rig and the preview only.
 
 **Risks that stay, with the feature on.**
 
