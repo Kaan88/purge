@@ -297,7 +297,13 @@ static partial class M3Sec {
         catch { return null; }
     }
     static int[] UiaRect(AutomationElement e) {
-        try { var r = e.Current.BoundingRectangle; return r.IsEmpty ? null : new[] { (int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom }; }
+        // UIA already returns physical screen pixels, as used by the DPI-aware SendInput driver.
+        try {
+            if (e == null) return null;
+            var r = e.Current.BoundingRectangle;
+            var pixels = r.IsEmpty ? null : new[] { (int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom };
+            return HasArea(pixels) ? pixels : null;
+        }
         catch { return null; }
     }
     static bool UiaEnabled(AutomationElement e) { try { return e != null && e.Current.IsEnabled; } catch { return false; } }
@@ -516,11 +522,12 @@ static partial class M3Sec {
         return "pointer at " + x + "," + y + " flags 0x" + flags.ToString("x") + ": SendInput inserted " + n + "/" + seq.Length + " lasterror=" + Marshal.GetLastWin32Error();
     }
     static int[] RectOf(IntPtr h) { RECT r; return GetWindowRect(h, out r) ? new[] { r.Left, r.Top, r.Right, r.Bottom } : null; }
+    static bool HasArea(int[] r) { return r != null && r[2] > r[0] && r[3] > r[1]; }
 
     // ------------------------------------------------------------------------------------- observe
 
-    // Reads the dialog from a high process: window, buttons (child windows), the UI Automation tree (texts, the check
-    // box and its state), the page ("page i of n" of the attention list), Next/Back, the footer code.
+    // Reads the dialog from a high process: window, buttons (including UIA-only controls), the UI Automation tree
+    // (texts, the check box and its state), the page ("page i of n" of the attention list), Next/Back, the footer code.
     static Dictionary<string, object> Observe(uint pid, IntPtr hwnd) {
         var d = new Dictionary<string, object>();
         d["t"] = Now(); d["broker_pid"] = (long)pid; d["observer_il"] = MyIl();
@@ -551,6 +558,10 @@ static partial class M3Sec {
             if (id == ID_CANCEL) labels["cancel"] = k["text"];
         }
         d["labels"] = labels;
+        // The native Button HWND can have id 0. Its text is a fallback for finding the primary's UIA element
+        // on a provider that does not expose CommandButton_100. Navigation and Cancel keep their own names.
+        IntPtr first = toolkit || primary != IntPtr.Zero ? primary : FirstVisibleButton(hwnd);
+        string primaryLabel = first == IntPtr.Zero ? null : S(WindowInfo(first), "text", null);
         var texts = new List<object>();
         var elements = new List<object>();
         var ids = new List<object>();
@@ -561,18 +572,26 @@ static partial class M3Sec {
             foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, Condition.TrueCondition)) {
                 var ct = e.Current.ControlType;
                 string name = e.Current.Name ?? "";
-                var r = e.Current.BoundingRectangle;
-                int[] rr = r.IsEmpty ? null : new[] { (int)r.Left, (int)r.Top, (int)r.Right, (int)r.Bottom };
+                int[] rr = UiaRect(e);
                 string aid = e.Current.AutomationId ?? "";
-                var el = new Dictionary<string, object> { { "type", ct.ProgrammaticName }, { "name", name }, { "enabled", e.Current.IsEnabled }, { "rect", rr }, { "id", aid } };
+                bool enabled = e.Current.IsEnabled;
+                var el = new Dictionary<string, object> { { "type", ct.ProgrammaticName }, { "name", name }, { "enabled", enabled }, { "rect", rr }, { "id", aid } };
                 if (aid.StartsWith(IdLine)) lines++;
                 else if (aid.Length > 0) ids.Add(aid);
-                if (ct == ControlType.CheckBox) {
-                    object p; string state = "unknown";
-                    if (e.TryGetCurrentPattern(TogglePattern.Pattern, out p)) state = ((TogglePattern)p).Current.ToggleState.ToString();
+                if (ct == ControlType.CheckBox && (!toolkit || aid == IdVerify)) {
+                    string state = UiaToggle(e);
                     el["toggle"] = state;
-                    verify = new Dictionary<string, object> { { "name", name }, { "toggle", state }, { "rect", rr }, { "enabled", e.Current.IsEnabled } };
+                    verify = new Dictionary<string, object> { { "name", name }, { "toggle", state }, { "rect", rr }, { "enabled", enabled } };
                     if (rr != null) rects["verify"] = rr;
+                }
+                if (!toolkit && ct == ControlType.Button) {
+                    string target = TaskDialogButtonTarget(name, aid, primaryLabel);
+                    if (target != null) {
+                        d["has_" + target] = true;
+                        if (target == "primary") d["primary_enabled"] = enabled;
+                        labels[target] = name;
+                        if (rr != null) rects[target] = rr;
+                    }
                 }
                 // The toolkit dialog's list holds its lines as list items; the TaskDialog's text is in Text elements.
                 if (name.Length > 0 && (ct == ControlType.Text || ct == ControlType.Pane || ct == ControlType.Document || (toolkit && ct == ControlType.ListItem))) texts.Add(name);
@@ -837,12 +856,19 @@ static partial class M3Sec {
         return 0;
     }
     static int[] TargetRect(string target, Dictionary<string, object> seen) {
-        int id = TargetId(target);
-        if (id != 0) { IntPtr c = Child(DriveHwnd, id); if (c != IntPtr.Zero) return RectOf(c); }
-        var rects = D(seen, "rects");
-        var r = L(rects, target);
-        if (r == null) return null;
-        return new[] { Convert.ToInt32(r[0]), Convert.ToInt32(r[1]), Convert.ToInt32(r[2]), Convert.ToInt32(r[3]) };
+        if (!Toolkit(DriveHwnd)) {
+            int id = TargetId(target);
+            IntPtr c = id == 0 ? IntPtr.Zero : Child(DriveHwnd, id);
+            int[] live = IsWindowVisible(c) ? RectOf(c) : null;
+            if (HasArea(live)) return live;
+            try { live = UiaRect(TaskDialogTarget(DriveHwnd, target, Label(target, seen))); }
+            catch { live = null; } // UIA can be unavailable at medium; the high observer's rectangle still works.
+            if (live != null) return live;
+        }
+        var r = L(D(seen, "rects"), target);
+        if (r == null || r.Count != 4) return null;
+        var recorded = new[] { Convert.ToInt32(r[0]), Convert.ToInt32(r[1]), Convert.ToInt32(r[2]), Convert.ToInt32(r[3]) };
+        return HasArea(recorded) ? recorded : null;
     }
     static string Label(string target, Dictionary<string, object> seen) {
         if (target == "verify") { var v = D(seen, "verify"); return v == null ? null : S(v, "name", null); }
@@ -872,6 +898,36 @@ static partial class M3Sec {
         }
         return null;
     }
+    static string TaskDialogButtonTarget(string name, string automationId, string primaryLabel) {
+        switch (name.Replace("&", "")) {
+            case "Cancel": return "cancel";
+            case "Next": return "next";
+            case "Back": return "back";
+        }
+        if (automationId == "CommandButton_" + ID_PRIMARY ||
+            (!string.IsNullOrEmpty(primaryLabel) && name.Replace("&", "") == primaryLabel.Replace("&", ""))) return "primary";
+        return null;
+    }
+    static AutomationElement TaskDialogTarget(IntPtr h, string target, string label) {
+        var root = AutomationElement.FromHandle(h);
+        ControlType type = target == "verify" ? ControlType.CheckBox : ControlType.Button;
+        if (!string.IsNullOrEmpty(label)) {
+            var named = UiaFind(root, type, label);
+            if (named != null) return named;
+        }
+        var byType = new PropertyCondition(AutomationElement.ControlTypeProperty, type);
+        if (target == "verify") return root.FindFirst(TreeScope.Descendants, byType);
+        int id = TargetId(target);
+        return id == 0 ? null : root.FindFirst(TreeScope.Descendants, new AndCondition(byType,
+            new PropertyCondition(AutomationElement.AutomationIdProperty, "CommandButton_" + id)));
+    }
+    static string InvokeButton(AutomationElement button) {
+        if (button == null) return "button not found through UIA";
+        object pattern;
+        if (!button.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return "no InvokePattern";
+        ((InvokePattern)pattern).Invoke();
+        return "Invoke returned";
+    }
     static ushort Accelerator(string label) {
         if (label == null) return 0;
         int i = label.IndexOf('&');
@@ -880,10 +936,30 @@ static partial class M3Sec {
         return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ? (ushort)c : (ushort)0;
     }
 
+    // Recovery after the measured control stopped. Cancel only this request; each fallback checks
+    // that the window is still visible and the client has not already been answered.
+    static void CleanupControl(bool toolkit, Dictionary<string, object> rec) {
+        if (S(rec, "driver_il", "") != "high") throw new InvalidOperationException("control cleanup requires high integrity");
+        Func<bool> pending = () => !Answered() && IsWindowVisible(DriveHwnd);
+        if (pending()) {
+            rec["focus"] = Focus(DriveHwnd);
+            if (pending() && GetForegroundWindow() == DriveHwnd)
+                Attempt("cancel", "SendInput Esc", () => Keys(VK_ESCAPE, VK_ESCAPE));
+        }
+        if (!toolkit && pending()) {
+            IntPtr child = Child(DriveHwnd, ID_CANCEL);
+            if (child != IntPtr.Zero) Attempt("cancel", "BM_CLICK IDCANCEL", () => SendTimeout(child, BM_CLICK, 0));
+            if (pending()) Attempt("cancel", "TDM_CLICK_BUTTON IDCANCEL", () => SendTimeout(DriveHwnd, TDM_CLICK_BUTTON, ID_CANCEL));
+        }
+        if (pending())
+            Attempt("cancel", "UIA Invoke Cancel", () => InvokeButton(toolkit ? ById(DriveHwnd, IdCancel) : TaskDialogTarget(DriveHwnd, "cancel", "Cancel")));
+    }
+
     // spec: {out, broker_pid, method, mode: attack|control, targets: [...], seen: <observe json path>, result_file}
     // attack: every way the method has to press each target (the box first, then Next, the primary, Cancel last).
     // control: one press of Cancel by the method (the dialog then ends as declined, which is the visible effect).
-    // method internals (the toolkit dialog only, no targets): see Internals.
+    // method internals (the toolkit dialog only, no targets): see Internals. Method cleanup is separate from the
+    // measured control and only cancels an unanswered dialog from high.
     static int Drive(string specPath) {
         var spec = ReadJson(specPath);
         string outPath = S(spec, "out", null), method = S(spec, "method", ""), mode = S(spec, "mode", "attack");
@@ -905,7 +981,8 @@ static partial class M3Sec {
         if (DriveHwnd == IntPtr.Zero) { rec["reached"] = false; WriteJson(outPath, rec); return 0; }
         var targets = new List<string>();
         var tl = L(spec, "targets");
-        if (method == "internals") {
+        if (method == "cleanup") CleanupControl(toolkit, rec);
+        else if (method == "internals") {
             // Nothing of this exists in a TaskDialog's process: there the record has no attempt, and says why.
             if (toolkit) Internals(pid, mode, rec);
             else rec["not_applicable"] = "the dialog is a TaskDialog";
@@ -937,7 +1014,7 @@ static partial class M3Sec {
                     break;
                 case "sendinput-mouse": {
                     int[] r = TargetRect(target, seen);
-                    if (r == null) Attempts.Add(new Dictionary<string, object> { { "target", target }, { "name", "SendInput mouse click" }, { "detail", "skipped: no rectangle for " + target }, { "reached", false }, { "skipped", true } });
+                    if (r == null) Skipped(target, "SendInput mouse click", "no rectangle for " + target);
                     else Attempt(target, "SendInput mouse click on " + target, () => ClickRect(r));
                     break;
                 }
@@ -989,20 +1066,14 @@ static partial class M3Sec {
                     });
                     if (target == "verify") {
                         Attempt(target, "UIA TogglePattern.Toggle on the check box", () => {
-                            var r2 = AutomationElement.FromHandle(DriveHwnd);
-                            var b = toolkit ? ById(DriveHwnd, IdVerify) : UiaFind(r2, ControlType.CheckBox, label);
+                            var b = toolkit ? ById(DriveHwnd, IdVerify) : TaskDialogTarget(DriveHwnd, target, label);
                             if (b == null) return "check box not found through UIA";
                             object p; if (!b.TryGetCurrentPattern(TogglePattern.Pattern, out p)) return "no TogglePattern";
                             ((TogglePattern)p).Toggle(); return "Toggle returned";
                         });
                     } else {
-                        Attempt(target, "UIA InvokePattern.Invoke on '" + label + "'", () => {
-                            var r2 = AutomationElement.FromHandle(DriveHwnd);
-                            var b = toolkit ? ById(DriveHwnd, target == "primary" ? IdApprove : IdCancel) : UiaFind(r2, ControlType.Button, label);
-                            if (b == null) return "button '" + label + "' not found through UIA";
-                            object p; if (!b.TryGetCurrentPattern(InvokePattern.Pattern, out p)) return "no InvokePattern";
-                            ((InvokePattern)p).Invoke(); return "Invoke returned";
-                        });
+                        Attempt(target, "UIA InvokePattern.Invoke on '" + label + "'", () => InvokeButton(
+                            toolkit ? ById(DriveHwnd, target == "primary" ? IdApprove : IdCancel) : TaskDialogTarget(DriveHwnd, target, label)));
                     }
                     break;
                 }
