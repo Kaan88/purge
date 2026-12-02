@@ -118,6 +118,7 @@ fn header(session: &SessionDir) -> Header {
         allow_irreversible: false,
         volumes: Vec::new(),
         program_roots: Vec::new(),
+        trace: None,
     }
 }
 

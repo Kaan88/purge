@@ -951,6 +951,7 @@ fn undo_without_header_roots_refuses_recreate() {
         allow_irreversible: false,
         volumes: Vec::new(),
         program_roots: Vec::new(),
+        trace: None,
     };
     let mut journal = JournalWriter::create(&session, header).unwrap();
     let deny = DenyList::compile(&live_env(roots.data_root().to_str().unwrap()));

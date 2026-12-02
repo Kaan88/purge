@@ -7,13 +7,19 @@
 //! an interrupted session comes first (`needs_recovery`), a session whose journal cannot be read is
 //! `store_integrity`.
 
+use purge_exec::journal::JournalState;
 use purge_model::exec::op::{ItemOutcome, SkipReason};
 use purge_model::exec::session::SessionId;
-use purge_model::{Candidate, Target};
+use purge_model::{Candidate, Target, TraceSummary};
 use purge_rpc::error::ErrorObject;
 use purge_rpc::methods::{HistoryDetail, ItemKind, PendingList};
 
 use crate::backend::{Backend, BackendError};
+
+/// History uses the summary sealed in this cleanup's journal, independent of later harvests.
+pub(crate) fn trace_of(journal: &JournalState) -> Option<TraceSummary> {
+    journal.header().trace
+}
 
 /// `history.get`: the items of a session with how each ended and whether it was undone.
 pub fn get(backend: &dyn Backend, session: &SessionId) -> Result<HistoryDetail, ErrorObject> {

@@ -72,6 +72,7 @@ impl Store {
                 quarantine: format!(r"D:\.purge-q\{}", self.session.id()),
             }],
             program_roots: Vec::new(),
+            trace: None,
         };
         let mut journal = JournalWriter::create(&self.session, header).unwrap();
         for (n, (id, target)) in targets.iter().enumerate() {
