@@ -18,5 +18,9 @@ purge-policy.workspace = true
 # M4 (M4-KB-MATCH): the compiled-in knowledge packs X-KB applies (x_kb.rs).
 purge-kb.workspace = true
 
+[dev-dependencies]
+# M6-PROBE: the probe tests decide a suggested candidate with the plan, as the broker does.
+purge-plan.workspace = true
+
 [lints]
 workspace = true

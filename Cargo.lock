@@ -2345,6 +2345,7 @@ dependencies = [
  "purge-index",
  "purge-kb",
  "purge-model",
+ "purge-plan",
  "purge-policy",
  "purge-source",
 ]
