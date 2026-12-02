@@ -17,6 +17,8 @@
 //! - `m3_stdio`: the medium engine's `--stdio` server over NDJSON streams (programs, sizes, changes,
 //!   history, hello, cancel) with fixture sources;
 //! - `m4_preharvest`: `harvest_many` (the records of `fingerprints.refresh`) over one reference walk.
+//! - `m4_traps`: the installer-built traps of ENGINE_PLAN.md §10.2 in fixture form (M4_PLAN.md package
+//!   17): no Safe row outside the app and no user data ticked.
 
 mod common;
 mod exit_codes;
@@ -26,4 +28,5 @@ mod m1b_exec;
 mod m1b_scan;
 mod m3_stdio;
 mod m4_preharvest;
+mod m4_traps;
 mod nsis;

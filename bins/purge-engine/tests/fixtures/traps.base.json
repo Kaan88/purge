@@ -1,0 +1,90 @@
+{
+  "schema": "purge.fixture/1",
+  "system": {
+    "os": { "edition": "Professional", "build": 26340, "ubr": 9882 },
+    "user_sid": "S-1-5-21-1004336348-1177238915-682003330-1001",
+    "elevated": true,
+    "profiles": [
+      { "sid": "S-1-5-21-1004336348-1177238915-682003330-1001", "path": "C:\\Users\\tester" },
+      { "sid": "S-1-5-21-1004336348-1177238915-682003330-1002", "path": "C:\\Users\\other" }
+    ],
+    "known_folders": {
+      "Windows": "C:\\Windows",
+      "System": "C:\\Windows\\System32",
+      "ProgramFiles": "C:\\Program Files",
+      "ProgramFilesX86": "C:\\Program Files (x86)",
+      "ProgramFilesCommon": "C:\\Program Files\\Common Files",
+      "ProgramData": "C:\\ProgramData",
+      "Public": "C:\\Users\\Public",
+      "CommonStartMenu": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu",
+      "CommonPrograms": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs",
+      "Profile": "C:\\Users\\tester",
+      "RoamingAppData": "C:\\Users\\tester\\AppData\\Roaming",
+      "LocalAppData": "C:\\Users\\tester\\AppData\\Local",
+      "LocalAppDataLow": "C:\\Users\\tester\\AppData\\LocalLow",
+      "UserProgramFiles": "C:\\Users\\tester\\AppData\\Local\\Programs",
+      "Desktop": "C:\\Users\\tester\\Desktop",
+      "Documents": "C:\\Users\\tester\\Documents",
+      "Downloads": "C:\\Users\\tester\\Downloads",
+      "StartMenu": "C:\\Users\\tester\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu",
+      "Programs": "C:\\Users\\tester\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"
+    },
+    "env": {
+      "USERNAME": "tester",
+      "USERPROFILE": "C:\\Users\\tester",
+      "SYSTEMDRIVE": "C:",
+      "WINDIR": "C:\\Windows",
+      "SYSTEMROOT": "C:\\Windows",
+      "PROGRAMFILES": "C:\\Program Files",
+      "PROGRAMW6432": "C:\\Program Files",
+      "PROGRAMFILES(X86)": "C:\\Program Files (x86)",
+      "PROGRAMDATA": "C:\\ProgramData",
+      "ALLUSERSPROFILE": "C:\\ProgramData",
+      "PUBLIC": "C:\\Users\\Public",
+      "APPDATA": "C:\\Users\\tester\\AppData\\Roaming",
+      "LOCALAPPDATA": "C:\\Users\\tester\\AppData\\Local"
+    },
+    "processes": [],
+    "now": 134400000000000000
+  },
+  "registry": {
+    "current_control_set": 1,
+    "keys": {
+      "HKLM\\SYSTEM\\ControlSet001\\Services": {},
+      "HKLM\\SYSTEM\\ControlSet001\\Control\\TimeZoneInformation": {
+        "values": { "ActiveTimeBias": { "dword": 4294967236 } }
+      },
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall": {},
+      "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths": {},
+      "HKLM\\SOFTWARE\\Classes": {},
+      "HKU\\S-1-5-21-1004336348-1177238915-682003330-1001\\Software\\Microsoft\\Windows\\CurrentVersion\\Run": {},
+      "HKU\\S-1-5-21-1004336348-1177238915-682003330-1002\\Software\\Microsoft\\Windows\\CurrentVersion\\Run": {}
+    }
+  },
+  "filesystem": {
+    "volumes": {
+      "C:\\": { "serial": 305419896, "fixed": true, "fs": "NTFS" },
+      "D:\\": { "serial": 3735928559, "fixed": true, "fs": "NTFS" }
+    },
+    "admin_only_roots": ["C:\\Program Files", "C:\\Program Files (x86)", "C:\\Windows"],
+    "entries": {
+      "C:\\Windows": { "dir": true, "children": { "System32": { "dir": true }, "SysWOW64": { "dir": true } } },
+      "C:\\Program Files\\Common Files": { "dir": true },
+      "C:\\Program Files (x86)": { "dir": true },
+      "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs": { "dir": true },
+      "C:\\Users\\tester\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs": { "dir": true },
+      "C:\\Users\\tester\\AppData\\Local\\Temp": { "dir": true },
+      "C:\\Users\\tester\\AppData\\LocalLow": { "dir": true },
+      "C:\\Users\\tester\\Documents": { "dir": true },
+      "C:\\Users\\tester\\Desktop": { "dir": true },
+      "C:\\Users\\tester\\Downloads": { "dir": true },
+      "C:\\Users\\other\\AppData\\Roaming": { "dir": true },
+      "C:\\Users\\other\\AppData\\Local": { "dir": true },
+      "C:\\Users\\other\\Documents": { "dir": true },
+      "C:\\Users\\Public": { "dir": true },
+      "D:\\Games": { "dir": true }
+    }
+  },
+  "msi": { "products": [] },
+  "packages": []
+}
