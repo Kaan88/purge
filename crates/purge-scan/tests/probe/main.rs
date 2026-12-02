@@ -291,6 +291,25 @@ fn a2_an_unrelated_existing_folder_has_no_evidence() {
 }
 
 #[test]
+fn a2_a_redirected_drive_or_junction_above_the_base_is_refused() {
+    let mut w = World::over(
+        purge_source::fixture::Fixture::builder()
+            .volume(r"R:\", None, false, "NTFS")
+            .dir(r"R:\Redirected\Quillstone")
+            .build(),
+    );
+    w.redact.user.temp = Some(r"R:\Redirected".into());
+    let proposal = dir(1, PlaceToken::Temp, &["Quillstone"]);
+    assert_eq!(refused(&w.probe(&proposal, &[])), "PROBE-NONLOCAL");
+
+    let mut w = World::new();
+    // The target has good attribution in the control world. Its base is below the new link.
+    w.fixture.set_reparse_tag(PROFILE, 0xA000_0003);
+    let proposal = dir(1, PlaceToken::AppData, &["Acme", "Quillstone"]);
+    assert_eq!(refused(&w.probe(&proposal, &[])), "ReparseMismatch");
+}
+
+#[test]
 fn every_refused_segment_form() {
     let long = "a".repeat(129);
     for bad in [

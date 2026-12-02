@@ -1392,6 +1392,10 @@ impl FileSystemSource for Fixture {
             .ok_or(SourceError::NotCaptured)
     }
 
+    fn on_local_fixed_drive(&self, root: &str) -> bool {
+        Self::fs_folded(root).is_ok_and(|folded| self.on_local_fixed_volume(&folded))
+    }
+
     fn version_info(&self, path: &str) -> SourceResult<Option<VersionInfo>> {
         match &self.file_node(path)?.version_info {
             Some(v) => Ok(Some(v.clone())),

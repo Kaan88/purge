@@ -17,9 +17,10 @@
 //! 3. **The guard's hard rules** on the canonical target: the deny-list without exemptions (the
 //!    rule's id), the structural containers (`StructuralContainer`), another account's profile
 //!    (`OtherProfile`, by `purge_guard::profiles`, the plan's own test).
-//! 4. **It exists**, as the kind the probe names, and neither it nor a folder or key between the base
-//!    and it is a link (`PROBE-MISSING`, `ReparseMismatch`, `RegLink`; the 32-bit classes link that
-//!    Windows makes is passed through).
+//! 4. **It exists**, as the kind the probe names, on a plain local fixed drive for a directory
+//!    (`PROBE-NONLOCAL`). No folder or key leading to it is a link, including the base and the
+//!    target itself (`PROBE-MISSING`, `ReparseMismatch`, `RegLink`); the 32-bit classes link Windows
+//!    makes is passed through.
 //! 5. **Not listed already**: a target the scan (or an earlier probe of the same call) lists is
 //!    `duplicate {id}` of that candidate, never a second one.
 //! 6. **The engine's own evidence** ([`evaluate_location`]). Being suggested is not evidence: nothing
@@ -337,7 +338,13 @@ fn canonical(
             if at.needs_long_name || root.needs_long_name {
                 return Err(PROBE_FORM.to_owned());
             }
-            let steps = steps_below(&root.path, &at.path);
+            if !prefix::is_inside(&at.path, &root.path) {
+                return Err(PROBE_FORM.to_owned());
+            }
+            // A redirected base can itself be a junction, or sit below one. Check from the
+            // drive down before asking the scanner to read the target.
+            let drive = prefix::segments(&at.path).next().ok_or(PROBE_FORM)?;
+            let steps = steps_below(drive, &at.path);
             (Target::Path { path: at.path }, steps)
         }
         ProbeKind::Key => {
@@ -348,8 +355,8 @@ fn canonical(
                 return Err(OTHER_PROFILE.to_owned());
             }
             let root = canon_key(base, None, guard, sid).map_err(canon_rule)?;
-            let steps = if key.hive == root.hive {
-                key_steps(&key, &root.path)
+            let steps = if key.hive == root.hive && prefix::is_inside(&key.path, &root.path) {
+                key_steps(&key, "")
             } else {
                 Vec::new()
             };
@@ -391,7 +398,7 @@ const OTHER_PROFILE: &str = "OtherProfile";
 /// canonical form spells out. A step through it is no link the probe was led along (review N5).
 const WINDOWS_KEY_LINKS: &[&str] = &[r"HKLM\SOFTWARE\WOW6432Node\Classes"];
 
-/// Step 4: the target and the folders or keys between the base and it (`steps`, from [`canonical`])
+/// Step 4: the target and the folders or keys leading to it (`steps`, from [`canonical`])
 /// exist, are of the probe's kind, and none is a link (but for [`WINDOWS_KEY_LINKS`] on the way). No
 /// step at all is `PROBE-FORM`.
 fn exists(scan: &ScanCtx<'_>, target: &Target, steps: &[String]) -> Result<(), String> {
@@ -402,6 +409,12 @@ fn exists(scan: &ScanCtx<'_>, target: &Target, steps: &[String]) -> Result<(), S
     let Some(last) = steps.last() else {
         return Err(PROBE_FORM.to_owned());
     };
+    if let Target::Path { path } = target {
+        let drive = prefix::segments(path).next().ok_or(PROBE_FORM)?;
+        if !scan.fs.on_local_fixed_drive(&format!(r"{drive}\")) {
+            return Err("PROBE-NONLOCAL".to_owned());
+        }
+    }
     for at in steps {
         if matches!(target, Target::Path { .. }) {
             let meta = scan.fs.metadata(at).map_err(|_| missing())?;

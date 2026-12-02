@@ -508,15 +508,10 @@ fn drive_letter(path: &str) -> Option<char> {
 /// be `DRIVE_FIXED` (a mapped network drive is `DRIVE_REMOTE`; removable media and optical drives
 /// are refused too) and name a device itself, not a `subst` of a folder (`QueryDosDeviceW` gives
 /// `\??\C:\...` for that) or a redirector.
-fn on_local_fixed_drive(path: &Path) -> bool {
+pub fn on_local_fixed_drive(path: &Path) -> bool {
     let Some(letter) = drive_letter(&path.to_string_lossy()) else {
         return false;
     };
-    let root = wide(format!(r"{letter}:\"));
-    // SAFETY: `root` is NUL-terminated.
-    if unsafe { GetDriveTypeW(root.as_ptr()) } != crate::fs::DRIVE_FIXED {
-        return false;
-    }
     let device = wide(format!("{letter}:"));
     let mut target = [0u16; 1024];
     // SAFETY: `device` is NUL-terminated; `target` has `target.len()` writable units.
@@ -527,9 +522,15 @@ fn on_local_fixed_drive(path: &Path) -> bool {
     let end = target.iter().position(|&c| c == 0).unwrap_or(target.len());
     let target = String::from_utf16_lossy(&target[..end]);
     let lower = target.to_ascii_lowercase();
-    lower.starts_with(r"\device\")
-        && !lower.starts_with(r"\device\mup")
-        && !lower.starts_with(r"\device\lanmanredirector")
+    if !lower.starts_with(r"\device\")
+        || lower.starts_with(r"\device\mup")
+        || lower.starts_with(r"\device\lanmanredirector")
+    {
+        return false;
+    }
+    let root = wide(format!(r"{letter}:\"));
+    // SAFETY: `root` is NUL-terminated.
+    unsafe { GetDriveTypeW(root.as_ptr()) == crate::fs::DRIVE_FIXED }
 }
 
 /// The mask for the component `depth` levels above the judged path (0 is the path itself).
