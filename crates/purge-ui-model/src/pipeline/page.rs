@@ -7,7 +7,7 @@
 
 use purge_rpc::methods::{
     ObservedResult, PrepareResult, Progress, RestorePoint, RouteInfo, RunResult, RunUserResult,
-    ScanResult,
+    ScanResult, WatchResult,
 };
 
 use super::force::{ForceController, ForceTarget};
@@ -191,6 +191,8 @@ pub struct UninstallPageView {
     pub signer: String,
     /// The stepper.
     pub steps: Vec<StepRow>,
+    /// M5: the watch line of the Run step (AutomationId `TraceStatusText`); `None` hides it.
+    pub trace_text: Option<String>,
     /// The running card.
     pub running: Option<RunningCard>,
     /// Whether the quiet row shows (only for a program with a quiet uninstaller).
@@ -763,6 +765,16 @@ impl UninstallPage {
         self.after(requests, env)
     }
 
+    /// See [`UninstallController::on_watch`].
+    pub fn on_watch(
+        &mut self,
+        result: Result<WatchResult, CallError>,
+        env: PageEnv,
+    ) -> Vec<PageRequest> {
+        let requests = self.controller.on_watch(result);
+        self.after(requests, env)
+    }
+
     /// See [`UninstallController::on_observed`].
     pub fn on_observed(
         &mut self,
@@ -972,6 +984,7 @@ impl UninstallPage {
             command: c.selected_command().map(str::to_owned),
             signer: strings::signer_text(c.signer()),
             steps: self.steps(),
+            trace_text: c.watch().text(),
             running: self.running_card(env),
             quiet_row: c.quiet_available(),
             quiet_enabled: c.quiet_available()
@@ -1091,6 +1104,8 @@ impl UninstallPage {
             command: None,
             signer: String::new(),
             steps,
+            // A forced removal runs no uninstaller: nothing is watched.
+            trace_text: None,
             running: None,
             quiet_row: false,
             quiet_enabled: false,

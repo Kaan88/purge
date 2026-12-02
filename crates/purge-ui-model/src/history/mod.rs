@@ -135,6 +135,9 @@ pub struct HistoryModel {
     reread_items: Option<SessionId>,
     has_broker: bool,
     broker_live: bool,
+    /// M5-UI: the watch of the uninstaller of the session whose items were read last
+    /// (`history.get`'s `trace`).
+    items_trace: Option<(SessionId, purge_model::TraceSummary)>,
 }
 
 impl Default for HistoryModel {
@@ -167,6 +170,7 @@ impl HistoryModel {
             reread_items: None,
             has_broker: false,
             broker_live: false,
+            items_trace: None,
         }
     }
 
@@ -416,6 +420,7 @@ impl HistoryModel {
                         detail.items.into_iter().map(HistoryEntry::new).collect();
                     let alert = items.iter().any(HistoryEntry::has_alert);
                     self.items = Some(items);
+                    self.items_trace = detail.trace.map(|t| (session.clone(), t));
                     if let Some(s) = self.session_mut(&session) {
                         s.has_alert = alert;
                     }

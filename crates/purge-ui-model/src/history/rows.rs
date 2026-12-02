@@ -64,6 +64,9 @@ pub struct HistoryDetailPane {
     pub restore_selected_enabled: bool,
     /// Whether "Put back all" can be clicked.
     pub restore_all_enabled: bool,
+    /// M5-UI: how the watch of the uninstaller went, once the items are read (AutomationId
+    /// `HTraceText`); `None` for a cleanup the broker said nothing about.
+    pub trace: Option<String>,
 }
 
 impl HistoryModel {
@@ -178,6 +181,12 @@ impl HistoryModel {
             restore_selected_text: text::put_back_selected(n),
             restore_selected_enabled: n > 0 && self.can_restore(),
             restore_all_enabled: self.can_restore(),
+            trace: self
+                .items
+                .as_ref()
+                .and(self.items_trace.as_ref())
+                .filter(|(id, _)| *id == s.id)
+                .map(|(_, t)| crate::pipeline::watch::summary_text(t)),
         })
     }
 

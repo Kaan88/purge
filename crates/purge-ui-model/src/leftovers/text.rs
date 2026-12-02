@@ -427,3 +427,6 @@ pub fn bar_next_title(next: &str) -> String {
 pub const BAR_NEXT_TEXT: &str =
     "Finish here first if you like. It starts from the Uninstall page when you choose.";
 pub const BAR_GO_UNINSTALL: &str = "Go to Uninstall";
+
+/// M5-UI: the detail pane's "Found by" of an item the watch of the uninstaller found.
+pub const FOUND_BY_WATCHING: &str = "Watching the uninstaller";

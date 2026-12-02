@@ -680,7 +680,11 @@ fn the_medium_fixtures_show_the_running_process_and_observe_a_partial_removal() 
     assert_eq!(confirmation.running[0].name, "Code.exe");
     assert_eq!(c.route_text(), Some("This user's level"));
 
-    c.answer(UninstallAnswer::new(true, false, RestorePoint::Off));
+    // M5: the watch starts first (on by default), then the uninstaller runs.
+    let watch = c.answer(UninstallAnswer::new(true, false, RestorePoint::Off));
+    assert!(matches!(watch[..], [PipelineRequest::Watch { .. }]));
+    let run = c.on_watch(Ok(fixture("pipe.uninstall.watch.result")));
+    assert!(matches!(run[..], [PipelineRequest::RunUser { .. }]));
     let observed = c.on_run_user(Ok(fixture("stdio.uninstall.run_user.result")));
     assert!(matches!(
         observed.as_slice(),
@@ -815,7 +819,9 @@ fn run_user_refused_by_the_window_fails_as_the_broker_ending() {
     begin(&mut rig, &mut c);
     rig.next_confirmation();
     // Answered without the rig: the RunUser request is the window's to refuse.
-    let requests = c.answer(UninstallAnswer::new(true, false, RestorePoint::HighRisk));
+    let watch = c.answer(UninstallAnswer::new(true, false, RestorePoint::HighRisk));
+    assert!(matches!(watch[..], [PipelineRequest::Watch { .. }]));
+    let requests = c.on_watch(Ok(fixture("pipe.uninstall.watch.result")));
     assert!(matches!(requests[..], [PipelineRequest::RunUser { .. }]));
     assert!(c.on_run_user_without_broker().is_empty());
     assert!(!c.is_busy());
@@ -909,6 +915,7 @@ fn the_start_values_reach_the_confirm_dialog_and_the_next_run_starts_from_them_a
         quiet: false,
         restore_point: RestorePoint::Always,
         after_uninstall: AfterUninstall::Scan,
+        watch: Some(true),
     };
     let mut rig = broker_rig();
     let mut c = with_start(start);
@@ -1038,5 +1045,239 @@ fn without_a_box_the_setting_adds_a_restore_point_and_never_takes_one_away() {
         let mut page = crate::pipeline::UninstallPage::new();
         page.set_start_values(start);
         assert_eq!(page.force_controller().restore_point(), without);
+    }
+}
+
+// ---- M5-UI: the watch -------------------------------------------------------------------------------
+
+mod watch {
+    use purge_model::{TraceReason, TraceState, TraceSummary};
+    use purge_rpc::methods::Progress;
+
+    use super::*;
+    use crate::pipeline::WatchStatus;
+    use crate::pipeline::watch::{WATCHING, incomplete_bar};
+
+    fn summary(state: TraceState, lost: u64, processes: u32, changes: u64) -> TraceSummary {
+        TraceSummary {
+            state,
+            reason: None,
+            lost,
+            processes,
+            changes,
+            foreign_children: 0,
+        }
+    }
+
+    fn with_watch(watch: Option<bool>) -> UninstallController {
+        let mut c = UninstallController::new();
+        c.set_start_values(StartValues {
+            watch,
+            ..StartValues::default()
+        });
+        c
+    }
+
+    fn medium_rig() -> Rig {
+        Rig::new(
+            Broker::new(prepared_for(Route::Medium, Some(QUIET))),
+            Medium::new(),
+        )
+    }
+
+    fn text(c: &UninstallController) -> Option<String> {
+        c.watch().text()
+    }
+
+    #[test]
+    fn a_broker_run_is_watched_while_it_runs_and_then_says_the_brokers_summary() {
+        let mut rig = Rig::new(
+            Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+            Medium::new(),
+        );
+        rig.broker.hold_run = true;
+        let watched = summary(TraceState::Watched, 0, 3, 214);
+        rig.broker.run.trace = Some(watched);
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+
+        assert_eq!(
+            rig.broker.run_watch,
+            Some(true),
+            "uninstall.run asks for the watch"
+        );
+        assert_eq!(c.watch(), WatchStatus::Watching);
+        assert_eq!(text(&c).as_deref(), Some(WATCHING));
+        // The broker's "watching" phase is the watch line's, not the step's.
+        let before = c.detail_of(UninstallStep::Run).map(str::to_owned);
+        let watching: Progress =
+            wire(json!({"request": 3, "phase": Progress::PHASE_WATCHING, "done": 0}));
+        c.on_progress(&watching);
+        assert_eq!(c.detail_of(UninstallStep::Run).map(str::to_owned), before);
+
+        rig.release_run(&mut c);
+        assert_eq!(c.watch(), WatchStatus::Reported(watched));
+        assert_eq!(
+            text(&c).as_deref(),
+            Some("Watched: 214 changes by 3 processes")
+        );
+        assert_eq!(rig.completed[0].trace, Some(watched));
+        assert!(incomplete_bar::<()>(rig.completed[0].trace.as_ref()).is_none());
+        assert_eq!(
+            rig.broker.watch_calls, 0,
+            "the broker route needs no uninstall.watch"
+        );
+    }
+
+    #[test]
+    fn the_medium_route_starts_the_watch_before_the_uninstaller_and_the_observation_ends_it() {
+        let mut rig = medium_rig();
+        let watched = summary(TraceState::Watched, 0, 2, 46);
+        rig.broker.observed_trace = Some(watched);
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+
+        assert_eq!(rig.broker.watch_calls, 1);
+        assert!(rig.broker.watch_before_run_user, "watch, then run_user");
+        assert_eq!(rig.medium.run_calls, 1);
+        assert_eq!(rig.broker.observed_calls, 1);
+        assert_eq!(
+            text(&c).as_deref(),
+            Some("Watched: 46 changes by 2 processes")
+        );
+        assert_eq!(c.completed_outcome().and_then(|o| o.trace), Some(watched));
+    }
+
+    /// T1: a watch that is refused or fails changes nothing about the run; only its line says so.
+    #[test]
+    fn a_refused_or_failed_watch_never_stops_the_run() {
+        let refused = || -> Result<WatchResult, CallError> {
+            Ok(wire(
+                json!({"state": "not_watched", "reason": "too_many_sessions"}),
+            ))
+        };
+        let failed = || -> Result<WatchResult, CallError> {
+            Err(rpc_error(
+                json!({"kind": "runtime", "message": "uninstall.watch is not implemented in this build"}),
+            ))
+        };
+        for (answer, line) in [
+            (
+                refused(),
+                "Not watched: Windows has no room for another watch",
+            ),
+            (failed(), "Not watched: the watch stopped with an error"),
+        ] {
+            let mut rig = medium_rig();
+            rig.broker.watch = answer;
+            let mut c = UninstallController::new();
+            run_through(&mut rig, &mut c);
+            assert_eq!(rig.medium.run_calls, 1, "{line}");
+            assert_eq!(rig.broker.observed_calls, 1, "{line}");
+            assert_eq!(c.state_of(UninstallStep::Run), StepState::Done, "{line}");
+            assert!(c.completed_outcome().is_some(), "{line}");
+            assert!(c.notices().is_empty(), "{line}: {:?}", c.notices());
+            assert_eq!(text(&c).as_deref(), Some(line));
+            // The Leftovers page warns that the list may be missing what was not watched.
+            let trace = c.completed_outcome().and_then(|o| o.trace);
+            assert!(incomplete_bar::<()>(trace.as_ref()).is_some(), "{line}");
+        }
+        // A link that ended stops the run as uninstall.run_user would: the broker's observation
+        // afterwards needs it.
+        let mut rig = medium_rig();
+        rig.broker.watch = Err(CallError::link("pipe closed", false));
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+        assert_eq!(rig.medium.run_calls, 0);
+        assert_eq!(text(&c), None);
+    }
+
+    #[test]
+    fn with_the_switch_off_nothing_is_watched_and_the_line_says_why() {
+        // The broker route says watch: false and the broker reports `setting_off`.
+        let mut rig = Rig::new(
+            Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+            Medium::new(),
+        );
+        rig.broker.run.trace = Some(TraceSummary::not_watched(TraceReason::SettingOff));
+        let mut c = with_watch(Some(false));
+        run_through(&mut rig, &mut c);
+        assert_eq!(rig.broker.run_watch, Some(false));
+        assert_eq!(
+            text(&c).as_deref(),
+            Some("Not watched: watching is off in Settings")
+        );
+        let trace = c.completed_outcome().and_then(|o| o.trace);
+        assert_eq!(
+            trace,
+            Some(TraceSummary::not_watched(TraceReason::SettingOff))
+        );
+        assert!(
+            incomplete_bar::<()>(trace.as_ref()).is_none(),
+            "the user's choice is not warned about"
+        );
+
+        // The medium route sends no uninstall.watch; the broker has nothing to say.
+        let mut rig = medium_rig();
+        let mut c = with_watch(Some(false));
+        run_through(&mut rig, &mut c);
+        assert_eq!(rig.broker.watch_calls, 0);
+        assert_eq!(rig.medium.run_calls, 1);
+        assert_eq!(
+            text(&c).as_deref(),
+            Some("Not watched: watching is off in Settings")
+        );
+    }
+
+    /// While the build's broker does not watch (`WATCH_SERVED`), nothing is asked and nothing said.
+    #[test]
+    fn a_build_whose_broker_does_not_watch_says_nothing_about_it() {
+        let mut rig = Rig::new(
+            Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+            Medium::new(),
+        );
+        let mut c = with_watch(None);
+        run_through(&mut rig, &mut c);
+        assert_eq!(
+            rig.broker.run_watch,
+            Some(true),
+            "the default, which it ignores"
+        );
+        assert_eq!(text(&c), None);
+        assert_eq!(c.completed_outcome().and_then(|o| o.trace), None);
+
+        let mut rig = medium_rig();
+        let mut c = with_watch(None);
+        run_through(&mut rig, &mut c);
+        assert_eq!(rig.broker.watch_calls, 0);
+        assert_eq!(rig.medium.run_calls, 1);
+        assert_eq!(text(&c), None);
+    }
+
+    /// T9: losses are said, and a broker without a summary leaves no line behind.
+    #[test]
+    fn gaps_are_said_and_a_silent_broker_leaves_no_line() {
+        let mut rig = Rig::new(
+            Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+            Medium::new(),
+        );
+        let gaps = summary(TraceState::WatchedWithGaps, 37, 1, 12);
+        rig.broker.run.trace = Some(gaps);
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+        assert_eq!(
+            text(&c).as_deref(),
+            Some("Watched with gaps: Windows dropped 37 events")
+        );
+        assert!(incomplete_bar::<()>(Some(&gaps)).is_some());
+
+        let mut rig = Rig::new(
+            Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+            Medium::new(),
+        );
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+        assert_eq!(c.watch(), WatchStatus::Unknown);
+        assert_eq!(text(&c), None);
     }
 }

@@ -1908,3 +1908,44 @@ fn a_retry_that_finds_nothing_held_says_so() {
     broker.run(&mut model, calls);
     assert_eq!(model.info(), Some(text::RETRY_MOVED));
 }
+
+/// M5-UI: an item with trace evidence is "found by watching the uninstaller"; the evidence lines
+/// are the policy's own (`purge_model::is_trace_line`).
+#[test]
+fn a_watched_item_is_found_by_watching_the_uninstaller() {
+    let mut broker = Broker::with_rows(vec![safe(1, true)]);
+    let mut model = scanned_default(&mut broker);
+    let _ = model.select(id(1));
+    let lines = [
+        purge_model::TRACED_LINE.to_owned(),
+        "The uninstaller removed 14 items from here and left this behind".to_owned(),
+    ];
+    model.on_explain(
+        &id(1),
+        Ok(purge_rpc::methods::Explanation {
+            candidate_id: id(1),
+            evidence: lines.to_vec(),
+            blockers: vec![],
+        }),
+    );
+    let detail = model.detail().expect("the pane");
+    assert_eq!(
+        detail.found_by,
+        "Watching the uninstaller · File · the program's files"
+    );
+    let shown: Vec<&str> = detail.evidence.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(shown, lines.iter().map(String::as_str).collect::<Vec<_>>());
+    // Any other evidence leaves it as it was.
+    model.on_explain(
+        &id(1),
+        Ok(purge_rpc::methods::Explanation {
+            candidate_id: id(1),
+            evidence: vec!["Inside its install folder".to_owned()],
+            blockers: vec![],
+        }),
+    );
+    assert_eq!(
+        model.detail().expect("the pane").found_by,
+        "File · the program's files"
+    );
+}

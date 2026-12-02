@@ -652,6 +652,8 @@ impl ForceController {
             quiet: false,
             restore_point: self.restore_point(),
             serial: self.serial,
+            // A forced removal runs no uninstaller: nothing is watched.
+            trace: None,
             forced_removal: Some(target.removal()),
         };
         self.completed = Some(outcome.clone());
