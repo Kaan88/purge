@@ -1,5 +1,5 @@
 plan tidynotes: tool purge, mode post, 16 item(s) (6 preselected)
-hash f4cdf59eac3e9c01a8a6d3b88980a10e05cdabd1acd365932501e4e0683a2ef8 (policy m5.1)
+hash 265d7b0d627deb248fef5d2f75a5e532c4b960842736d3fd87438387bd8040fc (policy m6.2)
 
 Safe (6)
   [x] RegValue HKLM\SOFTWARE\Classes\TidyNotes.Document\shell\open\command : (default)

@@ -1,0 +1,22 @@
+{
+  "rev": 4,
+  "verdicts": [
+    {
+      "probe_id": 1,
+      "verdict": {
+        "id": "c-5a5a000000000004",
+        "kind": "candidate"
+      }
+    },
+    {
+      "probe_id": 2,
+      "verdict": {
+        "app": {
+          "text": "Mozilla Thunderbird"
+        },
+        "kind": "rejected",
+        "rule_id": "fs.other-app-root"
+      }
+    }
+  ]
+}

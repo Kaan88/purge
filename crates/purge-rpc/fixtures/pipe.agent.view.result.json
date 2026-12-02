@@ -1,0 +1,110 @@
+{
+  "refs": [
+    "c-5a5a000000000001",
+    "c-5a5a000000000002",
+    "c-5a5a000000000003"
+  ],
+  "view": {
+    "app": {
+      "installer": "Inno",
+      "name": {
+        "text": "Git"
+      },
+      "publisher": {
+        "text": "The Git Development Community"
+      },
+      "version": {
+        "text": "2.47.1"
+      }
+    },
+    "items": [
+      {
+        "age_step": "in_window",
+        "band": "Weak",
+        "blockers": [],
+        "category": "AppData",
+        "evidence": [
+          "NameTokenExact"
+        ],
+        "harm": "Low",
+        "id": "i1",
+        "kind": "path",
+        "place": {
+          "base": "%APPDATA%",
+          "rest": [
+            {
+              "text": "Git"
+            }
+          ]
+        },
+        "size_step": "small",
+        "ticked_by_default": false
+      },
+      {
+        "age_step": "unknown",
+        "band": "Likely",
+        "blockers": [],
+        "category": "Registration",
+        "evidence": [
+          "PointsIntoInstallRoot"
+        ],
+        "harm": "Medium",
+        "id": "i2",
+        "kind": "value",
+        "place": {
+          "base": "<OTHER>",
+          "rest": [
+            {
+              "text": "HKLM"
+            },
+            {
+              "text": "SYSTEM"
+            }
+          ]
+        },
+        "size_step": "unknown",
+        "suggested": true,
+        "ticked_by_default": false,
+        "value_name": {
+          "text": "GitPath"
+        }
+      }
+    ],
+    "kept": [
+      {
+        "age_step": "before_install",
+        "band": "Blocked",
+        "blockers": [
+          {
+            "app": {
+              "text": "GitHub Desktop"
+            },
+            "kind": "ReferencedByOtherApp"
+          }
+        ],
+        "category": "AppFiles",
+        "evidence": [],
+        "harm": "Low",
+        "id": "i3",
+        "kind": "path",
+        "place": {
+          "base": "%PROGRAMFILES%",
+          "rest": [
+            {
+              "text": "Common Files"
+            },
+            {
+              "text": "Git"
+            }
+          ]
+        },
+        "size_step": "medium",
+        "ticked_by_default": false
+      }
+    ],
+    "omitted": 0,
+    "rev": 2,
+    "scan_id": "s-0123456789abcdef",
+    "schema": "purge.agent-view/1"
+  }
+}

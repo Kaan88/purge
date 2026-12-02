@@ -2128,6 +2128,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "purge-assist"
+version = "0.2.0-beta.2"
+dependencies = [
+ "purge-model",
+]
+
+[[package]]
 name = "purge-broker"
 version = "0.2.0-beta.2"
 dependencies = [
@@ -2338,6 +2345,7 @@ dependencies = [
  "purge-index",
  "purge-kb",
  "purge-model",
+ "purge-plan",
  "purge-policy",
  "purge-source",
 ]

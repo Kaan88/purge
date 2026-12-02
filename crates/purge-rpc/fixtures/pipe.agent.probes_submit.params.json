@@ -1,0 +1,25 @@
+{
+  "probes": [
+    {
+      "base": "%LOCALAPPDATA%",
+      "id": 1,
+      "kind": "dir",
+      "reason": "cache",
+      "rest": [
+        "Git",
+        "cache"
+      ]
+    },
+    {
+      "base": "HKCU\\Software",
+      "id": 2,
+      "kind": "key",
+      "reason": "settings",
+      "rest": [
+        "GitForWindows"
+      ]
+    }
+  ],
+  "rev": 3,
+  "scan_id": "s-0123456789abcdef"
+}

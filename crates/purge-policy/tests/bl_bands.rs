@@ -190,10 +190,11 @@ fn absence_dependent_keys() -> Vec<(&'static str, Candidate, i32)> {
 /// rules touch only knowledge rules, unvalidated scanners and `OtherProfile`, none of which is used here
 /// (checked by running this file with the version string set back to `bl.1`). Policy `m5.1` (M5-CONTRACT)
 /// keeps them as well: it adds only the trace evidence kinds and `X-TRACE`, none of which is used here
-/// (checked the same way, with the version string set back to `m4.1`).
+/// (checked the same way, with the version string set back to `m4.1`). Policy `m6.2` (the M6 merge)
+/// only lists one more unvalidated scanner, `PROBE-AGENT`.
 #[test]
-fn policy_version_is_m5_1() {
-    assert_eq!(POLICY_VERSION, "m5.1");
+fn policy_version_is_m6_2() {
+    assert_eq!(POLICY_VERSION, "m6.2");
 }
 
 /// What every absence-dependent kind decides, by trust and by whether the carrier blocker is there.

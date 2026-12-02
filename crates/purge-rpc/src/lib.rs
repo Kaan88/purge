@@ -13,11 +13,14 @@
 //! | [`sets`] | [`sets::CapSet`], [`sets::Transport`] and its fixed [`sets::SetMask`], the line limits |
 //! | [`error`] | [`error::Outcome`], [`error::ErrorData`] (`error.data.kind`), [`error::ErrorObject`] |
 //! | [`methods`] | broker ids, params, results, notifications, [`methods::StdioCall`], [`methods::PipeCall`], [`methods::dtos`] |
+//! | [`assist`] | M6: the params and results of `agent.*` (broker pipe) and `bridge.*` (Purge.exe's assistant pipe), [`methods::BridgeCall`] |
 //! | [`timing`] | the broker's timing marks: the optional `timings` member of four results, and its event-log line (gate G12) |
 //!
 //! Present before M3: the result of `engine.hello` ([`EngineHello`]), because the baseline view reports
-//! through it (BASELINE_LOCAL_DESIGN.md, package BL-CACHE). Agent `Propose` methods come in M6.
+//! through it (BASELINE_LOCAL_DESIGN.md, package BL-CACHE). The assistant's `Read` and `Propose` methods
+//! are M6's ([`assist`]).
 
+pub mod assist;
 pub mod error;
 pub mod frame;
 pub mod methods;
@@ -1148,6 +1151,8 @@ mod api_tests {
                 v(progress(13, "record", Some(git()))),
             );
 
+            m6_samples(&mut put);
+
             for data in all_error_data() {
                 put(
                     &format!("error.{}", data.kind()),
@@ -1163,6 +1168,223 @@ mod api_tests {
             );
         }
         samples
+    }
+
+    /// A small agent view, as `agent::view` writes one.
+    fn agent_view() -> Value {
+        json!({
+            "schema": "purge.agent-view/1",
+            "scan_id": "s-0123456789abcdef",
+            "rev": 2,
+            "app": {
+                "name": {"text": "Git"},
+                "publisher": {"text": "The Git Development Community"},
+                "version": {"text": "2.47.1"},
+                "installer": "Inno"
+            },
+            "items": [
+                {
+                    "id": "i1", "kind": "path",
+                    "place": {"base": "%APPDATA%", "rest": [{"text": "Git"}]},
+                    "band": "Weak", "category": "AppData", "harm": "Low",
+                    "size_step": "small", "age_step": "in_window",
+                    "evidence": ["NameTokenExact"], "blockers": [],
+                    "ticked_by_default": false
+                },
+                {
+                    "id": "i2", "kind": "value",
+                    "place": {"base": "<OTHER>", "rest": [{"text": "HKLM"}, {"text": "SYSTEM"}]},
+                    "value_name": {"text": "GitPath"},
+                    "band": "Likely", "category": "Registration", "harm": "Medium",
+                    "size_step": "unknown", "age_step": "unknown",
+                    "evidence": ["PointsIntoInstallRoot"], "blockers": [],
+                    "ticked_by_default": false, "suggested": true
+                }
+            ],
+            "kept": [
+                {
+                    "id": "i3", "kind": "path",
+                    "place": {"base": "%PROGRAMFILES%", "rest": [{"text": "Common Files"}, {"text": "Git"}]},
+                    "band": "Blocked", "category": "AppFiles", "harm": "Low",
+                    "size_step": "medium", "age_step": "before_install",
+                    "evidence": [], "blockers": [{"kind": "ReferencedByOtherApp", "app": {"text": "GitHub Desktop"}}],
+                    "ticked_by_default": false
+                }
+            ],
+            "omitted": 0
+        })
+    }
+
+    fn probes() -> Value {
+        json!([
+            {"id": 1, "kind": "dir", "base": "%LOCALAPPDATA%", "rest": ["Git", "cache"], "reason": "cache"},
+            {"id": 2, "kind": "key", "base": "HKCU\\Software", "rest": ["GitForWindows"], "reason": "settings"}
+        ])
+    }
+
+    /// The samples of the M6 methods (`agent.*`, `bridge.*`).
+    fn m6_samples(put: &mut impl FnMut(&str, Value)) {
+        use crate::assist::*;
+        let view = agent_view();
+        let pct = |n| Percent::new(n).unwrap();
+        let vid = |n| purge_model::agent::ViewId::new(n).unwrap();
+        put(
+            "pipe.agent.view.params",
+            v(AgentViewParams { scan_id: scan() }),
+        );
+        put(
+            "pipe.agent.view.result",
+            json!({"view": view.clone(), "refs": [cand(1), cand(2), cand(3)]}),
+        );
+        put(
+            "pipe.agent.annotate.params",
+            v(AnnotateParams {
+                scan_id: scan(),
+                rev: 2,
+                advice: Bounded::new(vec![
+                    AdviceRef {
+                        id: cand(1),
+                        verdict: purge_model::AdviceVerdict::App,
+                        reason: purge_model::AdviceReason::NameMatch,
+                        confidence: pct(80),
+                    },
+                    AdviceRef {
+                        id: cand(2),
+                        verdict: purge_model::AdviceVerdict::Windows,
+                        reason: purge_model::AdviceReason::WindowsComponent,
+                        confidence: pct(55),
+                    },
+                ])
+                .unwrap(),
+            }),
+        );
+        put(
+            "pipe.agent.annotate.result",
+            v(AnnotateResult {
+                rev: 3,
+                applied: vec![cand(2)],
+                dropped: vec![Dropped {
+                    id: cand(1),
+                    why: DropWhy::NotBound,
+                }],
+                changed: vec![cand(2)],
+            }),
+        );
+        put(
+            "pipe.agent.probes_submit.params",
+            json!({"scan_id": scan(), "rev": 3, "probes": probes()}),
+        );
+        put(
+            "pipe.agent.probes_submit.result",
+            v(ProbesResult {
+                rev: 4,
+                verdicts: vec![
+                    ProbeOutcome {
+                        probe_id: 1,
+                        verdict: purge_model::agent::ProbeVerdict::Candidate { id: cand(4).into() },
+                    },
+                    ProbeOutcome {
+                        probe_id: 2,
+                        verdict: purge_model::agent::ProbeVerdict::Rejected {
+                            rule_id: purge_model::agent::RuleId::new("fs.other-app-root").unwrap(),
+                            app: Some(purge_model::agent::UntrustedString::unscrubbed(
+                                "Mozilla Thunderbird",
+                            )),
+                        },
+                    },
+                ],
+            }),
+        );
+
+        put("bridge.bridge.hello.params", json!({}));
+        put(
+            "bridge.bridge.hello.result",
+            v(BridgeHello {
+                version: "0.4.0".into(),
+                protocol: BRIDGE_PROTOCOL,
+                ready: true,
+            }),
+        );
+        put("bridge.bridge.scans.params", json!({}));
+        put(
+            "bridge.bridge.scans.result",
+            v(BridgeScans {
+                scans: vec![BridgeScan {
+                    scan_id: scan(),
+                    rev: 2,
+                    app: purge_model::agent::UntrustedString::unscrubbed("Git"),
+                    items: 3,
+                }],
+            }),
+        );
+        put(
+            "bridge.bridge.view.params",
+            v(BridgeViewParams { scan_id: scan() }),
+        );
+        put("bridge.bridge.view.result", view);
+        put(
+            "bridge.bridge.annotate.params",
+            v(BridgeAnnotateParams {
+                scan_id: scan(),
+                rev: 2,
+                advice: Bounded::new(vec![BridgeAdvice {
+                    id: vid(1),
+                    verdict: purge_model::AdviceVerdict::Unknown,
+                    reason: purge_model::AdviceReason::Uncertain,
+                    confidence: pct(30),
+                }])
+                .unwrap(),
+            }),
+        );
+        put(
+            "bridge.bridge.annotate.result",
+            v(BridgeAnnotateResult {
+                rev: 3,
+                applied: vec![vid(1)],
+                dropped: vec![BridgeDropped {
+                    id: vid(2),
+                    why: DropWhy::Repeated,
+                }],
+                changed: vec![],
+            }),
+        );
+        put(
+            "bridge.bridge.probes_submit.params",
+            json!({"scan_id": scan(), "rev": 3, "probes": probes()}),
+        );
+        put(
+            "bridge.bridge.probes_submit.result",
+            v(BridgeProbesResult {
+                rev: 4,
+                verdicts: vec![
+                    BridgeProbeOutcome {
+                        probe_id: 1,
+                        verdict: purge_model::agent::ProbeAnswer::Added,
+                    },
+                    BridgeProbeOutcome {
+                        probe_id: 2,
+                        verdict: purge_model::agent::ProbeAnswer::Refused,
+                    },
+                ],
+            }),
+        );
+        put(
+            "bridge.bridge.flag.params",
+            json!({"scan_id": scan(), "rev": 4, "flags": [{"id": "i1", "reason": "user_data"}]}),
+        );
+        put(
+            "bridge.bridge.flag.result",
+            v(FlagResult {
+                unticked: vec![vid(1)],
+                ignored: vec![],
+            }),
+        );
+        put(
+            "bridge.cancel.params",
+            v(CancelParams {
+                request: RequestId(14),
+            }),
+        );
     }
 
     fn fixtures_dir() -> PathBuf {
@@ -1269,6 +1491,7 @@ mod api_tests {
         match transport {
             Transport::Stdio => routed::<StdioCall>(line),
             Transport::Pipe => routed::<PipeCall>(line),
+            Transport::Bridge => routed::<BridgeCall>(line),
         }
     }
 
@@ -1278,6 +1501,7 @@ mod api_tests {
         samples
             .get(&format!("pipe.{name}.params"))
             .or_else(|| samples.get(&format!("stdio.{name}.params")))
+            .or_else(|| samples.get(&format!("bridge.{name}.params")))
             .unwrap_or_else(|| panic!("no params sample for {name}"))
             .clone()
     }
@@ -1340,6 +1564,7 @@ mod api_tests {
         for (transport, methods) in [
             (Transport::Stdio, StdioCall::METHODS),
             (Transport::Pipe, PipeCall::METHODS),
+            (Transport::Bridge, BridgeCall::METHODS),
         ] {
             let expected: Vec<Method> = METHODS
                 .iter()
@@ -1358,6 +1583,13 @@ mod api_tests {
             }
             if PipeCall::METHODS.contains(&spec.method) {
                 assert_ne!(spec.set, CapSet::UserRun, "{}", spec.name);
+            }
+            if BridgeCall::METHODS.contains(&spec.method) {
+                assert!(
+                    matches!(spec.set, CapSet::Read | CapSet::Propose),
+                    "{}",
+                    spec.name
+                );
             }
         }
         // Past the table, too: a call set cannot decode another transport's method even with valid
@@ -1382,6 +1614,16 @@ mod api_tests {
                     spec.name
                 );
             }
+            if !BridgeCall::METHODS.contains(&spec.method) {
+                assert_eq!(
+                    BridgeCall::decode(spec.method, Some(&raw))
+                        .unwrap_err()
+                        .code,
+                    METHOD_NOT_FOUND,
+                    "{}",
+                    spec.name
+                );
+            }
         }
     }
 
@@ -1397,6 +1639,7 @@ mod api_tests {
             .unwrap();
             assert_eq!(route::<PipeCall>(&line), Routed::Ignored, "{}", spec.name);
             assert_eq!(route::<StdioCall>(&line), Routed::Ignored, "{}", spec.name);
+            assert_eq!(route::<BridgeCall>(&line), Routed::Ignored, "{}", spec.name);
         }
         let cancel = br#"{"jsonrpc":"2.0","method":"$/cancel","params":{"request":4}}"#;
         assert_eq!(
@@ -1563,7 +1806,8 @@ mod api_tests {
 
     /// The names of the types a broker request may hold besides integers, booleans and enums. Each is a
     /// string of one fixed form, checked when read.
-    const ID_TYPES: [&str; 7] = [
+    const ID_TYPES: [&str; 8] = [
+        "ViewId",
         "ProgramId",
         "SessionId",
         "UninstallSessionId",
@@ -1576,6 +1820,11 @@ mod api_tests {
     /// The one path type a broker request may hold (M4, `leftovers.scan {path}`): a bounded string of
     /// a fixed form, allowed in the schema of `leftovers.scan` and nowhere else.
     const PATH_TYPE: &str = "FolderPath";
+
+    /// M6: the one segment type a request may hold (a probe's place below its token): a bounded string
+    /// of a fixed form with no separator, drive, wildcard or `..`, allowed in the probes of
+    /// `agent.probes_submit` and `bridge.probes_submit` and nowhere else.
+    const SEGMENT_TYPE: &str = "PlaceSegment";
 
     /// The one request whose sample holds a path, and the member that holds it.
     const PATH_STEM: &str = "pipe.leftovers.scan.params.path";
@@ -1605,7 +1854,7 @@ mod api_tests {
                 }
                 return;
             }
-            if name == PATH_TYPE {
+            if name == PATH_TYPE || name == SEGMENT_TYPE {
                 if def.get("type") != Some(&json!("string"))
                     || def.get("pattern").is_none()
                     || def.get("maxLength").is_none()
@@ -1700,9 +1949,17 @@ mod api_tests {
                     dto.stem,
                     dto.type_name
                 );
-                if transport == Transport::Pipe {
+                if transport != Transport::Stdio {
                     walked.insert(dto.type_name.to_string());
                 }
+                let holds_segment = schema.to_string().contains(SEGMENT_TYPE);
+                assert_eq!(
+                    holds_segment,
+                    dto.type_name == "ProbesParams",
+                    "{} ({}): a place segment outside probes_submit",
+                    dto.stem,
+                    dto.type_name
+                );
                 let holds_path = schema.to_string().contains(PATH_TYPE);
                 assert_eq!(
                     holds_path,
@@ -1729,6 +1986,12 @@ mod api_tests {
             "ExpiringParams",
             "PurgeParams",
             "CancelParams",
+            "AgentViewParams",
+            "AnnotateParams",
+            "ProbesParams",
+            "BridgeViewParams",
+            "BridgeAnnotateParams",
+            "FlagParams",
         ] {
             assert!(walked.contains(name), "{name} was not walked");
         }
@@ -1883,7 +2146,7 @@ mod api_tests {
                     }
                 }
             }
-            if transport == Transport::Pipe {
+            if transport != Transport::Stdio {
                 for string in &strings {
                     for path in PATHS {
                         let mut mutated = fixture.clone();

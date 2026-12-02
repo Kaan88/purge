@@ -1,0 +1,18 @@
+[package]
+name = "purge-assist"
+description = "The assistant: provider adapters, prompts, the answer check and the outbox (M6). Linked by purge-ui only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The one crate with network and Credential Manager code (docs/M6_PLAN.md §2.5). `cargo xtask
+# check-deps` rule 7: only purge-ui depends on it, it depends on no Purge crate but purge-model and
+# purge-rpc, and its code names nothing of the machine but the agent view (no Candidate, Fingerprint,
+# Target, RedactEnv or RedactMap). Empty until M6-ASSIST.
+[dependencies]
+purge-model.workspace = true
+
+[lints]
+workspace = true

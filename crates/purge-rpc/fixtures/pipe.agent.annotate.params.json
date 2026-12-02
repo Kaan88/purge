@@ -1,0 +1,18 @@
+{
+  "advice": [
+    {
+      "confidence": 80,
+      "id": "c-5a5a000000000001",
+      "reason": "name_match",
+      "verdict": "app"
+    },
+    {
+      "confidence": 55,
+      "id": "c-5a5a000000000002",
+      "reason": "windows_component",
+      "verdict": "windows"
+    }
+  ],
+  "rev": 2,
+  "scan_id": "s-0123456789abcdef"
+}

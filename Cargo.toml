@@ -21,6 +21,7 @@ members = [
     "crates/purge-client",
     "crates/purge-ui-model",
     "crates/purge-trace",
+    "crates/purge-assist",
     "bins/purge-engine",
     "bins/purge-broker",
     "bins/purge-mcp",
@@ -65,6 +66,7 @@ purge-exec = { path = "crates/purge-exec" }
 purge-kb = { path = "crates/purge-kb" }
 purge-rpc = { path = "crates/purge-rpc" }
 purge-trace = { path = "crates/purge-trace" }
+purge-assist = { path = "crates/purge-assist" }
 
 # The shared Rust UI toolkit (markdown-shared-rs), pinned to main f70174e (2026-12-01; before it aff4312: TK-1 fixed font files, textfield::FieldInput,
 # host::Event::PressLost, Palette::cancel). The approved mockup used main 294d330 (feat/anim

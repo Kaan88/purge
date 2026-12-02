@@ -88,7 +88,7 @@ const TOKEN_CACHE_PARENTS: &[&str] = &["updates"];
 
 /// Directories directly under a base that are containers of Windows or of many apps, never one app's
 /// folder.
-const SKIPPED: &[&str] = &[
+pub(crate) const SKIPPED: &[&str] = &[
     "Microsoft",
     "Windows",
     "Packages",
@@ -508,32 +508,9 @@ impl Scan<'_, '_> {
     }
 
     /// The display name of another installed app whose name holds every significant token of the
-    /// directory name `leaf` (the app's own vendor words aside): `Firefox` beside an installed
-    /// `Firefox Developer Edition` or `Mozilla Firefox ESR`. Such a folder may hold that app's data
-    /// whatever this app's name says.
+    /// directory name `leaf` ([`other_app_named`]).
     fn other_app_named(&self, leaf: &str) -> Option<String> {
-        let generic = &Kb::shipped().generic;
-        let vendors: Vec<&str> = self
-            .app
-            .identity
-            .vendor_aliases()
-            .iter()
-            .flat_map(|alias| alias.split(' '))
-            .collect();
-        let wanted: Vec<String> = significant_tokens(leaf, generic)
-            .into_iter()
-            .filter(|t| !vendors.contains(&t.as_str()))
-            .collect();
-        if wanted.is_empty() {
-            return None;
-        }
-        self.ctx.other_apps.apps().iter().find_map(|other| {
-            let theirs = significant_tokens(&other.name, generic);
-            wanted
-                .iter()
-                .all(|t| theirs.contains(t))
-                .then(|| other.name.clone())
-        })
+        other_app_named(self.ctx, self.app, leaf)
     }
 
     /// Whether a directory name holds one of the app's vendor aliases or name tokens as a delimited
@@ -564,17 +541,7 @@ impl Scan<'_, '_> {
     /// for a file, a directory record for a directory (a file record on what is a directory does not
     /// own the tree).
     fn manifest_names(&self, path: &str, is_dir: bool) -> bool {
-        self.ctx.fp.inno.iter().any(|r| {
-            let kind_fits = match r.kind {
-                InnoRecordKind::DeleteDirOrFiles => true,
-                InnoRecordKind::DeleteFile => !is_dir,
-                _ => false,
-            };
-            kind_fits
-                && !r.existed_before
-                && !r.shared
-                && matches!(&r.target, Target::Path { path: p } if prefix::is_same(p, path))
-        })
+        manifest_names(self.ctx, path, is_dir)
     }
 
     /// Whether `path` is one of the app's install or inferred roots or lies in one: FS-INSTALLDIR's.
@@ -585,6 +552,53 @@ impl Scan<'_, '_> {
     }
 }
 
+/// [`Scan::manifest_names`], for a caller without a scan (`framework::evaluate_location`).
+pub(crate) fn manifest_names(ctx: &ScanCtx<'_>, path: &str, is_dir: bool) -> bool {
+    ctx.fp.inno.iter().any(|r| {
+        let kind_fits = match r.kind {
+            InnoRecordKind::DeleteDirOrFiles => true,
+            InnoRecordKind::DeleteFile => !is_dir,
+            _ => false,
+        };
+        kind_fits
+            && !r.existed_before
+            && !r.shared
+            && matches!(&r.target, Target::Path { path: p } if prefix::is_same(p, path))
+    })
+}
+
+/// The display name of another installed app whose name holds every significant token of the
+/// directory name `leaf` (the app's own vendor words aside): `Firefox` beside an installed
+/// `Firefox Developer Edition` or `Mozilla Firefox ESR`. Such a folder may hold that app's data
+/// whatever this app's name says. Shared with `framework::evaluate_location`.
+pub(crate) fn other_app_named(
+    ctx: &ScanCtx<'_>,
+    app: &AppIdentityView,
+    leaf: &str,
+) -> Option<String> {
+    let generic = &Kb::shipped().generic;
+    let vendors: Vec<&str> = app
+        .identity
+        .vendor_aliases()
+        .iter()
+        .flat_map(|alias| alias.split(' '))
+        .collect();
+    let wanted: Vec<String> = significant_tokens(leaf, generic)
+        .into_iter()
+        .filter(|t| !vendors.contains(&t.as_str()))
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    ctx.other_apps.apps().iter().find_map(|other| {
+        let theirs = significant_tokens(&other.name, generic);
+        wanted
+            .iter()
+            .all(|t| theirs.contains(t))
+            .then(|| other.name.clone())
+    })
+}
+
 /// The file name of an executable without its `.exe`; `None` for any other file name.
 fn exe_stem(file_name: &str) -> Option<&str> {
     let (stem, ext) = file_name.rsplit_once('.')?;
@@ -592,7 +606,7 @@ fn exe_stem(file_name: &str) -> Option<&str> {
 }
 
 /// Whether `name` is one of `names`, ignoring case.
-fn is_named(name: &str, names: &[&str]) -> bool {
+pub(crate) fn is_named(name: &str, names: &[&str]) -> bool {
     names.iter().any(|n| prefix::eq_ci(n, name))
 }
 

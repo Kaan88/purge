@@ -93,7 +93,7 @@ const ROOTS: &[RootSpec] = &[RootSpec::reg(r"*\SOFTWARE", Some(2))];
 
 /// Direct children of a `Software` base that are not vendor or product keys: the Classes root (the CLS
 /// scanners' ground) and the 32-bit view, which is a base of its own.
-const NOT_VENDORS: [&str; 2] = ["Classes", "WOW6432Node"];
+pub(crate) const NOT_VENDORS: [&str; 2] = ["Classes", "WOW6432Node"];
 
 /// One day in `FILETIME` ticks: the slack of the "not older than the install" test.
 const DAY_TICKS: u64 = 24 * 60 * 60 * 10_000_000;
@@ -235,7 +235,7 @@ fn vendor_variant(app: &AppIdentityView, name: &str) -> Option<IdentityMatch> {
 }
 
 /// The vendor match of a key name: a vendor alias itself, or a domain-style variant of one.
-fn vendor_alias(app: &AppIdentityView, name: &str) -> Option<IdentityMatch> {
+pub(crate) fn vendor_alias(app: &AppIdentityView, name: &str) -> Option<IdentityMatch> {
     app.identity
         .matches_vendor(name)
         .or_else(|| vendor_variant(app, name))
@@ -248,7 +248,11 @@ fn vendor_alias(app: &AppIdentityView, name: &str) -> Option<IdentityMatch> {
 /// (`Update`, `Service`). Nothing is matched for a mega-vendor, whose key is everybody's.
 ///
 /// This is `ProductSubfolderOfVendor`: name evidence, which never reaches Tier A by itself.
-fn vendor_product(app: &AppIdentityView, parent: &str, leaf: &str) -> Option<IdentityMatch> {
+pub(crate) fn vendor_product(
+    app: &AppIdentityView,
+    parent: &str,
+    leaf: &str,
+) -> Option<IdentityMatch> {
     let identity = &app.identity;
     if identity.mega_vendor() || leaf.contains(prefix::SEP) {
         return None;
@@ -306,6 +310,36 @@ fn recorded_keys(ctx: &ScanCtx<'_>) -> HashSet<String> {
         .collect()
 }
 
+/// [`Pass::product_named`], for a caller without a pass (`framework::evaluate_location`).
+pub(crate) fn product_named(ctx: &ScanCtx<'_>, app: &AppIdentityView, leaf: &str) -> bool {
+    if app.identity.matches_full_name(leaf).is_none() {
+        return false;
+    }
+    let name = format!(" {} ", full_name_key(leaf));
+    !ctx.other_apps
+        .apps()
+        .iter()
+        .any(|other| format!(" {} ", full_name_key(&other.name)).contains(&name))
+}
+
+/// Whether every key-create record of the Inno log on exactly `key` (one at least) is a
+/// `RegDeleteKeyIfEmpty` record: the installer wanted the key gone once it is empty, no more, and
+/// alone that supports a delete-if-empty offer only.
+pub(crate) fn only_if_empty(ctx: &ScanCtx<'_>, key: &str) -> bool {
+    let mut records = ctx.fp.inno.iter().filter(|r| {
+        r.key_create
+            && !r.existed_before
+            && !r.shared
+            && matches!(&r.target, Target::RegKey { path } if ctx.same_key(path, key))
+    });
+    let mut any = false;
+    let all = records.all(|r| {
+        any = true;
+        r.kind == InnoRecordKind::RegDeleteKeyIfEmpty
+    });
+    any && all
+}
+
 impl Pass<'_, '_> {
     /// Whether a key directly below `Software` that is a vendor alias is named after the product
     /// itself: `Software\Notepad++` of Notepad++, `Software\7-Zip` of 7-Zip. Vendor and product
@@ -317,16 +351,7 @@ impl Pass<'_, '_> {
     /// aside), and no other installed app to carry that name in its own: with "Notepad++ Plugin
     /// Manager" installed the key may be shared, and it stays a delete-if-empty vendor container.
     fn product_named(&self, leaf: &str) -> bool {
-        if self.app.identity.matches_full_name(leaf).is_none() {
-            return false;
-        }
-        let name = format!(" {} ", full_name_key(leaf));
-        !self
-            .ctx
-            .other_apps
-            .apps()
-            .iter()
-            .any(|other| format!(" {} ", full_name_key(&other.name)).contains(&name))
+        product_named(self.ctx, self.app, leaf)
     }
 
     /// Looks at one key of depth 1 (`parent` is `None`) or 2 as a product key and emits it when
@@ -394,22 +419,7 @@ impl Pass<'_, '_> {
             } else {
                 self.root_ref(key, &walk)
             };
-        // A `RegDeleteKeyIfEmpty` record says the installer wanted the key gone once it is empty, no
-        // more: alone it supports a delete-if-empty offer only.
-        let only_if_empty = {
-            let mut records = fp.inno.iter().filter(|r| {
-                r.key_create
-                    && !r.existed_before
-                    && !r.shared
-                    && matches!(&r.target, Target::RegKey { path } if ctx.same_key(path, key))
-            });
-            let mut any = false;
-            let all = records.all(|r| {
-                any = true;
-                r.kind == InnoRecordKind::RegDeleteKeyIfEmpty
-            });
-            any && all
-        };
+        let only_if_empty = only_if_empty(ctx, key);
 
         let build = |action: Action| {
             let mut b = ctx.candidate(
@@ -465,31 +475,10 @@ impl Pass<'_, '_> {
         outcome
     }
 
-    /// A path into an InstallRoot that a value of the key's subtree names now, or named at harvest.
+    /// A path into an InstallRoot that a value of the key's subtree names now, or named at harvest
+    /// ([`root_ref`]).
     fn root_ref(&self, key: &str, walk: &KeyWalk) -> Option<String> {
-        let ctx = self.ctx;
-        let live = walk.values.iter().find_map(|(_, value)| {
-            common::value_matches(&self.app.refs, value)
-                .into_iter()
-                .filter(|m| !m.name_only)
-                .filter_map(|m| m.path)
-                .find(|path| ctx.inside_install_root(path).is_some())
-        });
-        live.or_else(|| {
-            ctx.fp.ref_snapshot.iter().find_map(|entry| {
-                let at = match &entry.target {
-                    Target::RegValue { path, .. } | Target::RegMultiSzSegment { path, .. } => path,
-                    _ => return None,
-                };
-                let below = matches!(
-                    ctx.key_relation(at, key),
-                    prefix::Relation::Same | prefix::Relation::Inside
-                );
-                let into_root = matches!(entry.anchor.kind, AnchorKind::Root | AnchorKind::Exe)
-                    && ctx.inside_install_root(&entry.anchor.text).is_some();
-                (below && into_root).then(|| entry.anchor.text.clone())
-            })
-        })
+        root_ref(self.ctx, self.app, key, walk)
     }
 
     /// Offers every value of the walk that refers to the app; returns the ids of what was emitted.
@@ -954,6 +943,39 @@ mod tests {
         assert_eq!(of_service(&found), 0, "{found:#?}");
         assert!(on_key(&found, key).is_none());
     }
+}
+
+/// A path into an InstallRoot that a value of `key`'s subtree (`walk`) names now, or that a value at
+/// or below `key` named at harvest (the reference snapshot). Shared with
+/// `framework::evaluate_location`.
+pub(crate) fn root_ref(
+    ctx: &ScanCtx<'_>,
+    app: &AppIdentityView,
+    key: &str,
+    walk: &KeyWalk,
+) -> Option<String> {
+    let live = walk.values.iter().find_map(|(_, value)| {
+        common::value_matches(&app.refs, value)
+            .into_iter()
+            .filter(|m| !m.name_only)
+            .filter_map(|m| m.path)
+            .find(|path| ctx.inside_install_root(path).is_some())
+    });
+    live.or_else(|| {
+        ctx.fp.ref_snapshot.iter().find_map(|entry| {
+            let at = match &entry.target {
+                Target::RegValue { path, .. } | Target::RegMultiSzSegment { path, .. } => path,
+                _ => return None,
+            };
+            let below = matches!(
+                ctx.key_relation(at, key),
+                prefix::Relation::Same | prefix::Relation::Inside
+            );
+            let into_root = matches!(entry.anchor.kind, AnchorKind::Root | AnchorKind::Exe)
+                && ctx.inside_install_root(&entry.anchor.text).is_some();
+            (below && into_root).then(|| entry.anchor.text.clone())
+        })
+    })
 }
 
 /// What the registry scanners of this package share: where they look, how a value is tested against the

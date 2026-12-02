@@ -1,0 +1,520 @@
+{
+  "schema": "purge.agent-view/1",
+  "scan_id": "s-0f0f0f0f0f0f0f0f",
+  "rev": 3,
+  "app": {
+    "name": {
+      "text": "Acme Notes"
+    },
+    "publisher": {
+      "text": "Acme Software"
+    },
+    "version": {
+      "text": "4.2"
+    },
+    "installer": "Inno"
+  },
+  "items": [
+    {
+      "id": "i1",
+      "kind": "path",
+      "place": {
+        "base": "%TEMP%",
+        "rest": [
+          {
+            "text": "acme-setup-1a2b"
+          }
+        ]
+      },
+      "band": "Weak",
+      "category": "Cache",
+      "harm": "Low",
+      "size_step": "empty",
+      "age_step": "in_window",
+      "evidence": [
+        "TimeWindow"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i2",
+      "kind": "path",
+      "place": {
+        "base": "<DRIVE:1>",
+        "rest": [
+          {
+            "text": "AcmeData"
+          },
+          {
+            "text": "Notes"
+          }
+        ]
+      },
+      "band": "Weak",
+      "category": "UserData",
+      "harm": "High",
+      "size_step": "huge",
+      "age_step": "unknown",
+      "evidence": [
+        "ReferencedByApp"
+      ],
+      "blockers": [
+        {
+          "kind": "UserData"
+        }
+      ],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i3",
+      "kind": "key",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\WOW6432Node",
+        "rest": [
+          {
+            "text": "Acme"
+          }
+        ]
+      },
+      "band": "Weak",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "in_window",
+      "evidence": [
+        "VendorContainer"
+      ],
+      "blockers": [
+        {
+          "kind": "BaselineInferred"
+        }
+      ],
+      "residue": "inferred_absent",
+      "shape": {
+        "values": 0,
+        "subkeys": 1,
+        "owner": "other",
+        "written": "in_window",
+        "parent_in_view": true,
+        "siblings_in_view": 12,
+        "siblings": 1,
+        "in_local": false,
+        "in_neighbours": [
+          false,
+          false
+        ]
+      },
+      "ticked_by_default": false
+    },
+    {
+      "id": "i4",
+      "kind": "package",
+      "place": {
+        "base": "<OTHER>",
+        "rest": [
+          {
+            "text": "AcmeSoftware.NotesHelper_4.2.0.0_x64__abcd1234efgh5"
+          }
+        ]
+      },
+      "band": "Weak",
+      "category": "Package",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "AppxExternalLocation"
+      ],
+      "blockers": [
+        {
+          "kind": "ReversibilityNone"
+        }
+      ],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i5",
+      "kind": "path",
+      "place": {
+        "base": "%APPDATA%",
+        "rest": [
+          {
+            "text": "Acme"
+          },
+          {
+            "text": "Notes"
+          }
+        ]
+      },
+      "band": "Likely",
+      "category": "UserData",
+      "harm": "High",
+      "size_step": "medium",
+      "age_step": "unknown",
+      "evidence": [
+        "ProductSubfolderOfVendor",
+        "NameTokenExact"
+      ],
+      "blockers": [
+        {
+          "kind": "UserData"
+        }
+      ],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i6",
+      "kind": "value",
+      "place": {
+        "base": "HKLM\\SOFTWARE",
+        "rest": [
+          {
+            "text": "Microsoft"
+          },
+          {
+            "text": "Windows"
+          },
+          {
+            "text": "CurrentVersion"
+          },
+          {
+            "text": "Run"
+          }
+        ]
+      },
+      "value_name": {
+        "text": "AcmeNotes"
+      },
+      "band": "Likely",
+      "category": "Startup",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "PointsIntoInstallRoot"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i7",
+      "kind": "segment",
+      "place": {
+        "base": "<OTHER>",
+        "rest": [
+          {
+            "text": "HKLM"
+          },
+          {
+            "text": "SYSTEM"
+          },
+          {
+            "text": "ControlSet001"
+          },
+          {
+            "text": "Control"
+          },
+          {
+            "text": "Session Manager"
+          },
+          {
+            "text": "Environment"
+          }
+        ]
+      },
+      "value_name": {
+        "text": "Path"
+      },
+      "segment": {
+        "text": "%PROGRAMFILES%\\Acme Notes\\bin"
+      },
+      "band": "Likely",
+      "category": "Registration",
+      "harm": "Medium",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "PointsIntoInstallRoot"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i8",
+      "kind": "task",
+      "place": {
+        "base": "<OTHER>",
+        "rest": [
+          {
+            "text": "Acme"
+          },
+          {
+            "text": "Notes Updater"
+          }
+        ]
+      },
+      "band": "Likely",
+      "category": "Startup",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "OwnedSystemObject"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i9",
+      "kind": "firewall_rule",
+      "place": {
+        "base": "<OTHER>",
+        "rest": [
+          {
+            "text": "{6B1F2C3D-1111-2222-3333-444455556666}"
+          }
+        ]
+      },
+      "name": {
+        "text": "Acme Notes (TCP-In)"
+      },
+      "band": "Likely",
+      "category": "System",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "OwnedSystemObject"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i10",
+      "kind": "path",
+      "place": {
+        "base": "%APPDATA%",
+        "rest": [
+          {
+            "text": "Acme"
+          },
+          {
+            "text": "Notes"
+          },
+          {
+            "text": "Plugins"
+          }
+        ]
+      },
+      "band": "Likely",
+      "category": "AppData",
+      "harm": "Low",
+      "size_step": "small",
+      "age_step": "unknown",
+      "evidence": [
+        "ProductSubfolderOfVendor"
+      ],
+      "blockers": [],
+      "ticked_by_default": false,
+      "suggested": true
+    },
+    {
+      "id": "i11",
+      "kind": "path",
+      "place": {
+        "base": "%PROGRAMFILES%",
+        "rest": [
+          {
+            "text": "Acme Notes"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "AppFiles",
+      "harm": "Low",
+      "size_step": "medium",
+      "age_step": "unknown",
+      "evidence": [
+        "InsideInstallRoot"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i12",
+      "kind": "path",
+      "place": {
+        "base": "%LOCALAPPDATA%",
+        "rest": [
+          {
+            "text": "Acme"
+          },
+          {
+            "text": "Notes"
+          },
+          {
+            "text": "cache"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Cache",
+      "harm": "Low",
+      "size_step": "large",
+      "age_step": "in_window",
+      "evidence": [
+        "ProductSubfolderOfVendor",
+        "TimeWindow"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i13",
+      "kind": "key",
+      "place": {
+        "base": "HKCU\\Software",
+        "rest": [
+          {
+            "text": "Acme"
+          },
+          {
+            "text": "Notes"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "AppNamedKeyWithRootRef"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i14",
+      "kind": "service",
+      "place": {
+        "base": "<OTHER>",
+        "rest": [
+          {
+            "text": "AcmeNotesSync"
+          }
+        ]
+      },
+      "name": {
+        "text": "Acme Notes Sync"
+      },
+      "band": "Safe",
+      "category": "System",
+      "harm": "Medium",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "OwnedSystemObject"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    }
+  ],
+  "kept": [
+    {
+      "id": "i15",
+      "kind": "path",
+      "place": {
+        "base": "%COMMONPROGRAMFILES%",
+        "rest": [
+          {
+            "text": "Acme Shared"
+          }
+        ]
+      },
+      "band": "Blocked",
+      "category": "AppFiles",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "NameTokenExact"
+      ],
+      "blockers": [
+        {
+          "kind": "ReferencedByOtherApp",
+          "app": {
+            "text": "Acme Mail"
+          }
+        }
+      ],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i16",
+      "kind": "path",
+      "place": {
+        "base": "%PUBLIC%",
+        "rest": [
+          {
+            "text": "Acme Notes"
+          }
+        ]
+      },
+      "band": "Blocked",
+      "category": "AppData",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "NameTokenExact"
+      ],
+      "blockers": [
+        {
+          "kind": "ContainsOtherApp",
+          "app": {
+            "text": "Acme Mail"
+          }
+        },
+        {
+          "kind": "UserData"
+        }
+      ],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i17",
+      "kind": "key",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\Classes",
+        "rest": [
+          {
+            "text": "Interface"
+          },
+          {
+            "text": "{0D68D6D0-D93D-4D08-A30D-F00DD1F45B24}"
+          }
+        ]
+      },
+      "band": "Blocked",
+      "category": "ShellCom",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "ComKeyOwnership"
+      ],
+      "blockers": [
+        {
+          "kind": "SharedIid"
+        },
+        {
+          "kind": "WindowsBaseline"
+        }
+      ],
+      "ticked_by_default": false
+    }
+  ],
+  "omitted": 0
+}

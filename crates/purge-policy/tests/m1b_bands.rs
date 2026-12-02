@@ -650,10 +650,11 @@ fn path_store_value_points_plus_dangling_is_safe_points_alone_is_likely() {
 /// keeps every one of them: with trust Exact, as every context here has, it decides as `m1b.1` did.
 /// Policy `m4.1` (M4-POLICY) keeps them too: its rules touch only knowledge rules, unvalidated scanners
 /// and `OtherProfile`, none of which is used here. Policy `m5.1` (M5-CONTRACT) keeps them too: it adds
-/// only the two trace evidence kinds and `X-TRACE`, none of which is used here.
+/// only the two trace evidence kinds and `X-TRACE`, none of which is used here. Policy `m6.2` (the M6
+/// merge) only lists one more unvalidated scanner.
 #[test]
-fn policy_version_is_m5_1() {
-    assert_eq!(POLICY_VERSION, "m5.1");
+fn policy_version_is_m6_2() {
+    assert_eq!(POLICY_VERSION, "m6.2");
 }
 
 /// FNV-1a over the text with line endings normalised, so a checkout with CRLF gives the same value.
@@ -685,14 +686,14 @@ const BL_CONTEXT_LINE: &str = "baseline_trust: purge_model::BaselineTrust::Exact
 #[test]
 fn m1a_band_table_unchanged() {
     // The rows of the M1a golden table (and its property checks) are not edited for m1b.1 or bl.1: only
-    // the version key moved, and bl.1 gave the two contexts their new field. m4.1 and m5.1 moved the
-    // version key only. `golden_table` itself still runs and passes in tests/golden.rs.
+    // the version key moved, and bl.1 gave the two contexts their new field. m4.1, m5.1 and m6.2 moved
+    // the version key only. `golden_table` itself still runs and passes in tests/golden.rs.
     let golden = include_str!("golden.rs");
     let version_lines: Vec<&str> = golden
         .lines()
         .filter(|l| l.starts_with("const GOLDEN_VERSION"))
         .collect();
-    assert_eq!(version_lines, [r#"const GOLDEN_VERSION: &str = "m5.1";"#]);
+    assert_eq!(version_lines, [r#"const GOLDEN_VERSION: &str = "m6.2";"#]);
     assert_eq!(
         golden
             .lines()
