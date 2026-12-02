@@ -1112,7 +1112,7 @@ const NETWORK_FEATURES: [&str; 11] = [
 /// 7, review S9): `std::net`'s sockets and name lookup, and the module and type names of the
 /// networking and credential APIs of `windows` (Win32 and WinRT). A feature another member turns on
 /// in a workspace build (feature unification) reaches these crates' bindings, but not their code.
-const NETWORK_IDENTS: [&str; 22] = [
+const NETWORK_IDENTS: [&str; 28] = [
     "TcpStream",
     "TcpListener",
     "UdpSocket",
@@ -1128,8 +1128,14 @@ const NETWORK_IDENTS: [&str; 22] = [
     "URLDownloadToFile",
     "CryptRetrieveObjectByUrl",
     "Networking",
+    "NetworkManagement",
+    "WinSock",
+    "WinHttp",
+    "WinInet",
+    "Internet",
     "Credentials",
     "PasswordVault",
+    "Http",
     "HttpClient",
     "WNet",
     "Dns",
@@ -1269,9 +1275,14 @@ fn network_source_crates<'a>(sides: &[(&str, &'a str)]) -> BTreeSet<&'a str> {
 /// ([`NETWORK_LIBRARIES`]) and no HTTP ProgID ([`NETWORK_PROGIDS`]).
 fn network_source_violations(sources: &[Source], crates: &BTreeSet<&str>) -> Vec<String> {
     let mut out = Vec::new();
-    for source in sources.iter().filter(|s| crates.contains(s.krate.as_str())) {
+    let elevated: Vec<_> = sources
+        .iter()
+        .filter(|s| crates.contains(s.krate.as_str()))
+        .map(|s| (s, idents(&s.code)))
+        .collect();
+    let standard_names = standard_aliases(&elevated);
+    for (source, found) in elevated {
         let mut seen = BTreeSet::new();
-        let found = idents(&source.code);
         for (k, &(at, ident)) in found.iter().enumerate() {
             let prefixed = NETWORK_IDENT_PREFIXES.iter().any(|p| {
                 ident
@@ -1282,9 +1293,13 @@ fn network_source_violations(sources: &[Source], crates: &BTreeSet<&str>) -> Vec
             let part = NETWORK_IDENT_PARTS.iter().any(|p| ident.contains(p));
             let net_path = ident == "net"
                 && ((k > 0
-                    && matches!(found[k - 1].1, "std" | "core")
+                    && standard_names.contains(found[k - 1].1)
                     && source.code[found[k - 1].0 + found[k - 1].1.len()..at].trim() == "::")
-                    || in_std_use(&source.code, &found, k));
+                    || use_start(&source.code, &found, k).is_some_and(|start| {
+                        found[start + 1..k]
+                            .iter()
+                            .any(|(_, name)| standard_names.contains(name))
+                    }));
             if (NETWORK_IDENTS.contains(&ident) || prefixed || part || net_path)
                 && seen.insert(ident)
             {
@@ -1316,21 +1331,74 @@ fn network_source_violations(sources: &[Source], crates: &BTreeSet<&str>) -> Vec
     out
 }
 
-/// Whether identifier `k` of `found` (the identifiers of `code`) lies in a `use` item of `std` or
-/// `core`: `use std::{io, net::*}` names `net` with no `std::` right before it (re-check N2).
-fn in_std_use(code: &str, found: &[(usize, &str)], k: usize) -> bool {
-    let at = found[k].0;
+/// The start of the import containing this identifier, including grouped imports.
+fn use_start(code: &str, found: &[(usize, &str)], k: usize) -> Option<usize> {
     found[..k]
         .iter()
         .enumerate()
         .rev()
-        .take_while(|(_, (start, _))| !code[*start..at].contains(';'))
-        .any(|(j, (_, ident))| {
-            *ident == "use"
-                && found
-                    .get(j + 1)
-                    .is_some_and(|(_, root)| matches!(*root, "std" | "core"))
-        })
+        .take_while(|(_, (start, _))| !code[*start..found[k].0].contains(';'))
+        .find_map(|(j, (_, ident))| (*ident == "use").then_some(j))
+}
+
+/// Recognize renamed std/core roots, including re-exports used from a different source file.
+/// This is a conservative source check: an alias is reserved across the checked sources.
+fn standard_aliases<'a>(sources: &[(&Source, Vec<(usize, &'a str)>)]) -> BTreeSet<&'a str> {
+    let mut aliases = BTreeSet::from(["std", "core"]);
+    let mut renames = Vec::new();
+    for (source, found) in sources {
+        for (k, window) in found.windows(3).enumerate() {
+            let [(_, from), (_, "as"), (_, to)] = window else {
+                continue;
+            };
+            let root = if let Some(start) = use_start(&source.code, found, k + 1) {
+                if *from == "self" {
+                    found[start + 1].1
+                } else {
+                    from
+                }
+            } else if k >= 2 && found[k - 2].1 == "extern" && found[k - 1].1 == "crate" {
+                from
+            } else {
+                continue;
+            };
+            renames.push((root, *to));
+        }
+    }
+    loop {
+        let before = aliases.len();
+        for (from, to) in &renames {
+            if aliases.contains(from) {
+                aliases.insert(to);
+            }
+        }
+        if aliases.len() == before {
+            return aliases;
+        }
+    }
+}
+
+/// Cargo can link a native library without a Rust `#[link]` or a Cargo dependency. No elevated-side
+/// workspace member needs this directive. Deny it even when the library name is computed.
+fn network_build_violations(members: &[Member], crates: &BTreeSet<&str>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for member in members.iter().filter(|m| crates.contains(m.name.as_str())) {
+        for path in &member.build_scripts {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            for literal in lex::rust_literals(&text) {
+                if literal.text.contains("rustc-link-lib=") {
+                    out.push(format!(
+                        "{} {}:{} emits rustc-link-lib; elevated-side build scripts may not link native libraries",
+                        member.name,
+                        path.strip_prefix(&member.dir).unwrap_or(path).display(),
+                        literal.line,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The capitalised words of an identifier (`CandidateRef` → `Candidate`, `Ref`; `MAX_TARGET` →
@@ -2546,6 +2614,7 @@ fn check(root: &Path) -> Result<Report> {
     found.extend(assist_name_violations(&sources));
     let net_crates = network_source_crates(&[(BROKER, &broker_side), (ENGINE, &engine_side)]);
     found.extend(network_source_violations(&sources, &net_crates));
+    found.extend(network_build_violations(&members, &net_crates)?);
     found.extend(manifest_violations(&members));
     found.extend(cfg_violations(root, &members)?);
     // T10 (M5): only the broker can trace.
@@ -3787,6 +3856,15 @@ mod tests {
             ("`TcpStream`", "use std::{io, net::TcpStream};"),
             ("`std::net`", "use std::{io, net::*};"),
             ("`std::net`", "pub use core::{fmt, net};"),
+            ("`std::net`", "use std as system; use system::{io, net::*};"),
+            (
+                "`std::net`",
+                "extern crate core as common; use common::net;",
+            ),
+            (
+                "`std::net`",
+                "use std as system; use system as shared; fn f() { shared::net::lookup(); }",
+            ),
             ("`SocketAddr`", "fn f(_: SocketAddr) {}"),
             ("`IpAddr`", "let a: IpAddr = s.parse()?;"),
             ("`to_socket_addrs`", "let a = host.to_socket_addrs()?;"),
@@ -3845,6 +3923,21 @@ mod tests {
                 "{line}: {what}: {found:?}"
             );
         }
+        let renamed = sources(&[
+            (BROKER, "src/lib.rs", "pub use std as standard;"),
+            (
+                "purge-scan",
+                "src/lib.rs",
+                "use purge_broker::standard as platform; use platform::net::*;",
+            ),
+        ]);
+        assert_eq!(network_source_violations(&renamed, &crates).len(), 1);
+        let local = sources(&[(
+            BROKER,
+            "src/lib.rs",
+            "use crate::model as local; use local::net::*; fn f() { let _ = 1 as core; }",
+        )]);
+        assert!(network_source_violations(&local, &crates).is_empty());
     }
 
     /// Rule 7, identifier rule: purge-assist names no candidate, fingerprint, target or redaction
@@ -4503,6 +4596,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn rule_7_refuses_native_link_directives_in_elevated_build_scripts() {
+        let fixture = FixtureWorkspace::new("network-build", "", "");
+        fixture.append(
+            "purge-broker/build.rs",
+            "fn main() {\n  println!(\"cargo:rustc-link-lib=dylib=winhttp\");\n  \
+             println!(r\"cargo::rustc-link-lib={library}\");\n  \
+             // println!(\"cargo:rustc-link-lib=not_emitted\");\n  \
+             println!(\"cargo:rustc-link-arg=/MANIFEST:EMBED\");\n}\n",
+        );
+        fixture.append(
+            "purge-other/build.rs",
+            "fn main() { println!(\"cargo:rustc-link-lib=ws2_32\"); }\n",
+        );
+        let found = fixture.found();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found
+                .iter()
+                .all(|line| line.contains("purge-broker build.rs:")
+                    && line.contains("emits rustc-link-lib"))
+        );
     }
 
     /// Asserts that each of `wanted` is a violation in `found`.
