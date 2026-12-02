@@ -2,9 +2,9 @@
 
 use super::redact::Redactor;
 use super::{
-    AgeStep, AgentApp, AgentView, AgentViewSchema, MAX_VIEW_BLOCKERS, MAX_VIEW_EVIDENCE,
-    MAX_VIEW_ITEMS, MAX_VIEW_KEPT, RedactEnv, RedactMap, RedactedPath, SizeStep, ViewBlocker,
-    ViewItem, ViewKind,
+    AgeStep, AgentApp, AgentView, AgentViewSchema, BlockerKind, MAX_VIEW_BLOCKERS, MAX_VIEW_BYTES,
+    MAX_VIEW_EVIDENCE, MAX_VIEW_ITEMS, MAX_VIEW_KEPT, RedactEnv, RedactMap, RedactedPath, SizeStep,
+    ViewBlocker, ViewItem, ViewKind,
 };
 use crate::{
     Band, Blocker, Candidate, EvidenceKind, InstallerKind, Origin, ResidueDoc, ResidueItem,
@@ -41,7 +41,8 @@ pub struct ViewHead {
 /// (for the shape of residue keys) and the scan user's [`RedactEnv`]. Offered items (any band but
 /// Blocked; an undecided one counts as Weak and unticked) go to `items`, Weak first, then Likely, then
 /// Safe, each band in the scan's order; Blocked ones go to `kept`. The caps ([`MAX_VIEW_ITEMS`],
-/// [`MAX_VIEW_KEPT`]) keep the first ones and count the rest in `omitted`. Ids are `i1`, `i2`, ... over
+/// [`MAX_VIEW_KEPT`], and [`MAX_VIEW_BYTES`] of which an eighth is the kept items') keep the first ones
+/// and count the rest in `omitted`. Ids are `i1`, `i2`, ... over
 /// `items` then `kept`; [`RedactMap::candidate`] maps them back.
 pub fn view(
     head: &ViewHead,
@@ -66,22 +67,42 @@ pub fn view(
         .iter()
         .filter(|c| band_of(c) == Band::Blocked)
         .collect();
-    let omitted =
-        offered.len().saturating_sub(MAX_VIEW_ITEMS) + kept.len().saturating_sub(MAX_VIEW_KEPT);
-
-    let build = |list: &[&Candidate], max: usize, r: &mut Redactor<'_>| -> Vec<ViewItem> {
-        let mut out = Vec::new();
+    let total = offered.len() + kept.len();
+    // The byte budget (MAX_VIEW_BYTES) is split: an eighth is the kept items' own, so a long offered
+    // list cannot crowd out the part that says what Purge will not touch.
+    let kept_budget = MAX_VIEW_BYTES / 8;
+    let build = |list: &[&Candidate], max: usize, budget: usize, r: &mut Redactor<'_>| {
+        let mut out: Vec<ViewItem> = Vec::new();
+        let mut used = 0usize;
         for c in list.iter().take(max) {
-            let Some(id) = r.map_mut().push_id(c.id.clone()) else {
+            let residue_item = residue.and_then(|doc| doc.items.iter().find(|i| i.id == c.id.0));
+            let Some(next) = u16::try_from(r.map_mut().candidates().len() + 1)
+                .ok()
+                .and_then(super::ViewId::new)
+            else {
                 break;
             };
-            let residue_item = residue.and_then(|doc| doc.items.iter().find(|i| i.id == c.id.0));
-            out.push(item(c, id, band_of(c), residue_item, r));
+            let made = item(c, next, band_of(c), residue_item, r);
+            let bytes = made.bytes_bound();
+            if used + bytes > budget {
+                break;
+            }
+            if r.map_mut().push_id(c.id.clone()) != Some(next) {
+                break;
+            }
+            used += bytes;
+            out.push(made);
         }
         out
     };
-    let items = build(&offered, MAX_VIEW_ITEMS, &mut r);
-    let kept = build(&kept, MAX_VIEW_KEPT, &mut r);
+    let items = build(
+        &offered,
+        MAX_VIEW_ITEMS,
+        MAX_VIEW_BYTES - kept_budget,
+        &mut r,
+    );
+    let kept = build(&kept, MAX_VIEW_KEPT, kept_budget, &mut r);
+    let omitted = total - items.len() - kept.len();
     let app = AgentApp {
         name: r.text(&head.app.name),
         publisher: head.app.publisher.as_deref().map(|p| r.text(p)),
@@ -157,10 +178,10 @@ fn item(
             | Blocker::ContainsOtherApp { app } => Some(r.text(app)),
             _ => None,
         };
-        let blocker = ViewBlocker {
-            kind: b.name().to_owned(),
-            app,
+        let Some(kind) = BlockerKind::of(b) else {
+            continue;
         };
+        let blocker = ViewBlocker { kind, app };
         if !blockers.contains(&blocker) && blockers.len() < MAX_VIEW_BLOCKERS {
             blockers.push(blocker);
         }

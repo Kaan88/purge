@@ -278,7 +278,8 @@ pub(crate) fn spelling_pattern(tokens: &[PlaceToken], drive: bool) -> String {
         })
         .collect();
     if drive {
-        alternatives.push("<DRIVE:(?:0|[1-9][0-9]{0,2})>".to_owned());
+        // 0 to 255, as the parser reads it (a `u8` without a leading zero).
+        alternatives.push("<DRIVE:(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])>".to_owned());
     }
     format!("^(?:{})$", alternatives.join("|"))
 }

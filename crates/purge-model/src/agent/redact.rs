@@ -161,7 +161,8 @@ impl RedactEnv {
         })
     }
 
-    /// Every spelling a place may start with for `token` in this environment, as lower-case segments.
+    /// Every spelling a place may start with for `token` in this environment, as case-folded segments
+    /// ([`fold_case`]).
     fn spellings(&self, token: PlaceToken) -> Vec<Vec<String>> {
         let mut out: Vec<String> = Vec::new();
         out.extend(self.expand(token));
@@ -171,25 +172,35 @@ impl RedactEnv {
             PlaceToken::HkcuSoftware => {
                 out.push(r"HKEY_CURRENT_USER\Software".into());
                 out.push(format!(r"HKEY_USERS\{sid}\Software"));
+                out.push(format!(r"\REGISTRY\USER\{sid}\Software"));
             }
             PlaceToken::HkcuClasses => {
                 out.push(format!(r"HKU\{sid}\Software\Classes"));
                 out.push(format!(r"HKEY_USERS\{sid}_Classes"));
                 out.push(format!(r"HKEY_USERS\{sid}\Software\Classes"));
                 out.push(r"HKEY_CURRENT_USER\Software\Classes".into());
+                out.push(format!(r"\REGISTRY\USER\{sid}_Classes"));
+                out.push(format!(r"\REGISTRY\USER\{sid}\Software\Classes"));
             }
-            PlaceToken::HklmSoftware => out.push(r"HKEY_LOCAL_MACHINE\SOFTWARE".into()),
+            PlaceToken::HklmSoftware => {
+                out.push(r"HKEY_LOCAL_MACHINE\SOFTWARE".into());
+                out.push(r"\REGISTRY\MACHINE\SOFTWARE".into());
+            }
             PlaceToken::HklmSoftwareWow => {
                 out.push(r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node".into());
+                out.push(r"\REGISTRY\MACHINE\SOFTWARE\WOW6432Node".into());
             }
-            PlaceToken::HklmClasses => out.push(r"HKEY_LOCAL_MACHINE\SOFTWARE\Classes".into()),
+            PlaceToken::HklmClasses => {
+                out.push(r"HKEY_LOCAL_MACHINE\SOFTWARE\Classes".into());
+                out.push(r"\REGISTRY\MACHINE\SOFTWARE\Classes".into());
+            }
             _ => {}
         }
         out.iter()
             .map(|s| {
                 s.split(['\\', '/'])
                     .filter(|seg| !seg.is_empty())
-                    .map(str::to_lowercase)
+                    .map(fold_case)
                     .collect::<Vec<_>>()
             })
             .filter(|segs| !segs.is_empty())
@@ -299,13 +310,66 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
-/// Lower case, letters and digits only.
-fn fold(text: &str) -> String {
+/// A segment's case-folded form, for comparing it with a base: each character upper-cased and then
+/// lower-cased (review S1: lower case alone keeps `IŞIK` and `Işık` apart, as it does `ı` and `I`,
+/// while Windows, which compares upper-cased names, holds them for one folder).
+fn fold_case(text: &str) -> String {
     text.chars()
-        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
-        .filter(|c| c.is_alphanumeric())
         .collect()
+}
+
+/// The base letters of U+0100 to U+017F (Latin Extended-A), one per character; `Ĳ ĳ Œ œ` are
+/// [`push_base`]'s own.
+const LATIN_A: &[u8; 128] = b"aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiiijjkkkllllllllllnnnnnnnnnoooooooorrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs";
+
+/// Pushes the base letters of `c`, lower case: a Latin letter with a mark loses it (`é`, `Ş`, `ı` and
+/// `İ` give `e`, `s`, `i`, `i`), `ß` gives `ss`, `æ` `ae`; any other character is upper-cased and then
+/// lower-cased (`Σ` and `ς` give `σ`).
+fn push_base(out: &mut String, c: char) {
+    let latin1 = match c {
+        'À'..='Å' | 'à'..='å' => Some("a"),
+        'Æ' | 'æ' => Some("ae"),
+        'Ç' | 'ç' => Some("c"),
+        'È'..='Ë' | 'è'..='ë' => Some("e"),
+        'Ì'..='Ï' | 'ì'..='ï' => Some("i"),
+        'Ð' | 'ð' => Some("d"),
+        'Ñ' | 'ñ' => Some("n"),
+        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' => Some("o"),
+        'Ù'..='Ü' | 'ù'..='ü' => Some("u"),
+        'Ý' | 'ý' | 'ÿ' => Some("y"),
+        'Þ' | 'þ' => Some("th"),
+        'ß' => Some("ss"),
+        '\u{132}' | '\u{133}' => Some("ij"),
+        '\u{152}' | '\u{153}' => Some("oe"),
+        _ => None,
+    };
+    if let Some(base) = latin1 {
+        out.push_str(base);
+        return;
+    }
+    let code = u32::from(c);
+    if let Some(b) = code
+        .checked_sub(0x100)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| LATIN_A.get(i))
+    {
+        out.push(char::from(*b));
+        return;
+    }
+    out.extend(c.to_uppercase().flat_map(char::to_lowercase));
+}
+
+/// A word's folded form: base letters ([`push_base`]), letters and digits only, so `Kaan.K`,
+/// `KAAN_K`, `kaan k`, `José` and `Jose` with a combining accent are one spelling.
+fn fold(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().filter(|c| c.is_alphanumeric()) {
+        push_base(&mut out, c);
+    }
+    out.retain(char::is_alphanumeric);
+    out
 }
 
 /// A text cut to [`MAX_UNTRUSTED_CHARS`].
@@ -349,8 +413,16 @@ fn leaf(path: &str) -> &str {
 }
 
 /// Whether `text` holds an e-mail address: `local@domain.tld`, the local part of `A-Z a-z 0-9 . _ % + -`,
-/// the domain of letters, digits, `.` and `-` with a top-level label of two or more letters.
+/// the domain of letters, digits, `.` and `-` with a top-level label of two or more letters. A
+/// URL-encoded `%40` counts as `@` (review S5: `zeynep.arslan%40example.org`).
 fn has_email(text: &str) -> bool {
+    let decoded;
+    let text = if text.contains("%40") {
+        decoded = text.replace("%40", "@");
+        decoded.as_str()
+    } else {
+        text
+    };
     for (at, _) in text.match_indices('@') {
         let local = text[..at]
             .chars()
@@ -372,12 +444,33 @@ fn has_email(text: &str) -> bool {
     false
 }
 
+/// Whether `text` starts with `prefix`, without regard to ASCII case.
+fn starts_with_ci(text: &str, prefix: &str) -> bool {
+    text.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+/// Whether `b` starts with a drive (`D:`): a letter and a colon followed by the end, a separator or a
+/// letter or digit (`D:`, `D:\x`, `D:/x`, the drive-relative `D:foo`).
+fn drive_at(b: &[u8]) -> bool {
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b.get(2)
+            .is_none_or(|c| matches!(c, b'\\' | b'/') || c.is_ascii_alphanumeric())
+}
+
 /// The cleaning of one view: the environment, the words, the bases, and the map it fills.
 pub(crate) struct Redactor<'a> {
     env: &'a RedactEnv,
     map: RedactMap,
     users: Vec<Word>,
     hosts: Vec<Word>,
+    /// The SIDs of every profile of the PC, the longest first.
+    sids: Vec<String>,
+    /// The profiles directory, as case-folded segments.
+    profiles_dir: Vec<String>,
     dir_bases: Vec<(PlaceToken, Vec<String>)>,
     key_bases: Vec<(PlaceToken, Vec<String>)>,
 }
@@ -406,10 +499,28 @@ impl<'a> Redactor<'a> {
         let mut hosts = Vec::new();
         for name in &env.computer_names {
             push_word(&mut hosts, name);
-            if let Some((label, _)) = name.split_once('.') {
+            if let Some((label, domain)) = name.split_once('.') {
                 push_word(&mut hosts, label);
+                // The DNS domain (`corp.example`) names the organisation: a bare one is the host's
+                // too. A single label (`local`, `lan`) is too common to hide.
+                if domain.contains('.') {
+                    push_word(&mut hosts, domain);
+                }
             }
         }
+        let mut sids: Vec<String> = Vec::new();
+        for sid in std::iter::once(&env.user.sid).chain(env.profiles.iter().map(|p| &p.sid)) {
+            if !sid.is_empty() && !sids.iter().any(|s| s.eq_ignore_ascii_case(sid)) {
+                sids.push(sid.clone());
+            }
+        }
+        sids.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let profiles_dir = env
+            .profiles_dir
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .map(fold_case)
+            .collect();
         let mut dir_bases = Vec::new();
         let mut key_bases = Vec::new();
         for token in PlaceToken::FIXED {
@@ -427,6 +538,8 @@ impl<'a> Redactor<'a> {
             map: RedactMap::default(),
             users,
             hosts,
+            sids,
+            profiles_dir,
             dir_bases,
             key_bases,
         }
@@ -472,29 +585,35 @@ impl<'a> Redactor<'a> {
         })
     }
 
-    /// Every `S-1-…` of `text` replaced by `<SID:n>`.
+    /// Every SID of `text` replaced by `<SID:n>`: first each SID of the PC's profiles wherever it
+    /// stands, glued to letters or not (`GoogleUpdateTaskUserS-1-5-21-…-1013Core`, review B1); then any
+    /// other `S-1-…`, glued to a letter before it only when it has two sub-authorities or more (a
+    /// word that ends in `s` before `-1-5` is not a SID).
     fn replace_sids(&mut self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for i in 0..self.sids.len() {
+            let sid = self.sids[i].clone();
+            text = self.replace_known(&text, &sid);
+        }
         let mut out = String::with_capacity(text.len());
-        let mut rest = text;
+        let mut rest = text.as_str();
         let mut prev_alnum = false;
         while let Some(c) = rest.chars().next() {
-            let starts = !prev_alnum
-                && rest.len() > 4
-                && rest.as_bytes()[..4].eq_ignore_ascii_case(b"s-1-")
-                && rest.as_bytes()[4].is_ascii_digit();
-            if starts {
-                let tail = &rest[4..];
-                let len = tail
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit() || *b == b'-')
+            let b = rest.as_bytes();
+            if b.len() > 4 && b[..4].eq_ignore_ascii_case(b"s-1-") && b[4].is_ascii_digit() {
+                let len = b[4..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit() || **b == b'-')
                     .count();
-                let body = tail[..len].trim_end_matches('-');
-                let sid = format!("S-1-{body}");
-                let n = self.map.sid_number(&sid);
-                out.push_str(&format!("<SID:{n}>"));
-                rest = &rest[4 + body.len()..];
-                prev_alnum = false;
-                continue;
+                let body = rest[4..4 + len].trim_end_matches('-');
+                let sub_authorities = body.split('-').count().saturating_sub(1);
+                if !prev_alnum || sub_authorities >= 2 {
+                    let n = self.map.sid_number(&format!("S-1-{body}"));
+                    out.push_str(&format!("<SID:{n}>"));
+                    rest = &rest[4 + body.len()..];
+                    prev_alnum = false;
+                    continue;
+                }
             }
             out.push(c);
             prev_alnum = c.is_alphanumeric();
@@ -503,7 +622,32 @@ impl<'a> Redactor<'a> {
         out
     }
 
-    /// One segment or piece of text, cleaned and scrubbed, not cut.
+    /// Every `sid` of `text` (any case) replaced by `<SID:n>`, unless more sub-authorities follow it.
+    fn replace_known(&mut self, text: &str, sid: &str) -> String {
+        let lower = text.to_ascii_lowercase();
+        let want = sid.to_ascii_lowercase();
+        let b = lower.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(&want) {
+            let at = from + pos;
+            let end = at + want.len();
+            let longer = b.get(end).is_some_and(u8::is_ascii_digit)
+                || (b.get(end) == Some(&b'-') && b.get(end + 1).is_some_and(u8::is_ascii_digit));
+            out.push_str(&text[from..at]);
+            if longer {
+                out.push_str(&text[at..end]);
+            } else {
+                let n = self.map.sid_number(sid);
+                out.push_str(&format!("<SID:{n}>"));
+            }
+            from = end;
+        }
+        out.push_str(&text[from..]);
+        out
+    }
+
+    /// One piece of text without a path, cleaned and scrubbed, not cut.
     fn scrub(&mut self, raw: &str) -> String {
         let text = clean(raw);
         if Self::holds(&self.users, &text) {
@@ -518,13 +662,13 @@ impl<'a> Redactor<'a> {
         self.replace_sids(&text)
     }
 
-    /// One name (a service, firewall rule or package name), scrubbed and cut.
+    /// One name (a service, firewall rule or package name, a segment), as [`Redactor::text`] cleans
+    /// it: a path in a name is a place too (review S2: `UDP Query User{…}D:\games\foo\foo.exe`).
     pub(crate) fn name(&mut self, raw: &str) -> UntrustedString {
-        let text = self.scrub(raw);
-        cut(text)
+        self.text(raw)
     }
 
-    /// A place below `base`: each segment scrubbed and cut, at most [`MAX_PLACE_SEGMENTS`].
+    /// A place below `base`: each segment cleaned as a name and cut, at most [`MAX_PLACE_SEGMENTS`].
     fn build<S: AsRef<str>>(
         &mut self,
         base: PlaceToken,
@@ -547,19 +691,17 @@ impl<'a> Redactor<'a> {
         }
     }
 
-    /// The longest base of `bases` the segments start with, and how many segments it takes.
+    /// The longest base of `bases` the segments start with, and how many segments it takes; segments
+    /// are compared case-folded ([`fold_case`]).
     fn base_of(
         bases: &[(PlaceToken, Vec<String>)],
         segments: &[&str],
     ) -> Option<(PlaceToken, usize)> {
+        let folded: Vec<String> = segments.iter().map(|s| fold_case(s)).collect();
         let mut best: Option<(PlaceToken, usize)> = None;
         for (token, spelling) in bases {
             let n = spelling.len();
-            let matches = segments.len() >= n
-                && segments[..n]
-                    .iter()
-                    .zip(spelling)
-                    .all(|(seg, want)| seg.to_lowercase() == *want);
+            let matches = folded.len() >= n && folded[..n] == spelling[..];
             if matches && best.is_none_or(|(_, len)| n > len) {
                 best = Some((*token, n));
             }
@@ -567,17 +709,38 @@ impl<'a> Redactor<'a> {
         best
     }
 
-    /// A file or directory path as a place.
+    /// A file or directory path as a place. Read with `/` as `\`, and with the prefixes that reach the
+    /// same place another way taken off (review S4, any case): `\\?\`, `\\.\` and `\??\` (with `UNC\`
+    /// after them, a UNC path), and `file:` (`file://server/share` is a UNC path, `file:///D:/x` a
+    /// drive path). A volume (`\\?\Volume{…}\`) is numbered like a drive, `<DRIVE:n>`; a
+    /// drive-relative `D:foo` is `D:\foo`. A short name directly below the profiles directory
+    /// (`C:\Users\ZA1B2C~1`, whose stem may be a hash of the user's name) is [`USER_MARK`].
     pub(crate) fn path(&mut self, raw: &str) -> RedactedPath {
-        let text = clean(raw).replace('/', "\\");
-        let text = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}")
-        } else if let Some(local) = text.strip_prefix(r"\\?\") {
-            local.to_owned()
-        } else {
-            text
-        };
-        let segments: Vec<&str> = text.split('\\').filter(|s| !s.is_empty()).collect();
+        let mut text = clean(raw).replace('/', "\\");
+        if starts_with_ci(&text, "file:") {
+            text.drain(..5);
+            if let Some(local) = text.strip_prefix(r"\\\") {
+                if drive_at(local.as_bytes()) {
+                    text = local.to_owned();
+                }
+            }
+        }
+        for prefix in [r"\\?\", r"\\.\", r"\??\"] {
+            if starts_with_ci(&text, prefix) {
+                let rest = &text[prefix.len()..];
+                text = if starts_with_ci(rest, r"UNC\") {
+                    format!(r"\\{}", &rest[4..])
+                } else {
+                    rest.to_owned()
+                };
+                break;
+            }
+        }
+        let b = text.as_bytes();
+        if drive_at(b) && b.get(2).is_some_and(|c| *c != b'\\') {
+            text.insert(2, '\\');
+        }
+        let mut segments: Vec<&str> = text.split('\\').filter(|s| !s.is_empty()).collect();
         if text.starts_with(r"\\") {
             let server = UntrustedString {
                 text: HOST_MARK.to_owned(),
@@ -589,12 +752,33 @@ impl<'a> Redactor<'a> {
                 segments.get(1..).unwrap_or(&[]),
             );
         }
+        if let Some(first) = segments.first() {
+            if starts_with_ci(first, "Volume{") {
+                if let Some(n) = self.map.drive_number(first) {
+                    return self.build(PlaceToken::Drive(n), None, &segments[1..]);
+                }
+            }
+        }
         if let Some((token, n)) = Self::base_of(&self.dir_bases, &segments) {
             return self.build(token, None, &segments[n..]);
         }
+        let below = self.profiles_dir.len();
+        let under_profiles = segments.len() > below
+            && segments[..below]
+                .iter()
+                .zip(&self.profiles_dir)
+                .all(|(seg, want)| fold_case(seg) == *want);
+        if under_profiles {
+            let folder = segments[below].as_bytes();
+            if folder
+                .windows(2)
+                .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+            {
+                segments[below] = USER_MARK;
+            }
+        }
         if let Some(first) = segments.first() {
-            let b = first.as_bytes();
-            if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            if drive_at(first.as_bytes()) && first.len() == 2 {
                 let system = self.env.system_drive.trim_end_matches('\\');
                 if first.eq_ignore_ascii_case(system) {
                     return self.build(PlaceToken::Other, None, &segments[1..]);
@@ -623,7 +807,9 @@ impl<'a> Redactor<'a> {
     }
 
     /// Free text from the machine (a value name, a list entry, a display or program name): every path
-    /// in it redacted as a place, the pieces around them scrubbed, the whole cut.
+    /// in it redacted as a place, the pieces around them scrubbed, the whole cut. A path ends at a
+    /// list or quoting character, or at a space before another path (review S3: `C:\App\a.exe -d
+    /// D:\Secret\x` holds two).
     pub(crate) fn text(&mut self, raw: &str) -> UntrustedString {
         let text = clean(raw);
         let mut out = String::new();
@@ -634,12 +820,23 @@ impl<'a> Redactor<'a> {
                 out.push_str(&self.scrub(before));
             }
             let tail = &rest[start..];
-            let end = tail
+            // `?` ends a path, but not in the `\\?\` and `\??\` prefixes it starts with.
+            let skip = if starts_with_ci(tail, r"\\?\") || starts_with_ci(tail, r"\??\") {
+                4
+            } else {
+                0
+            };
+            let delim = tail[skip..]
                 .find(|c: char| {
                     matches!(c, '|' | ';' | '"' | '<' | '>' | '*' | '?' | ',' | '\t')
                         || c.is_control()
                 })
-                .unwrap_or(tail.len());
+                .map_or(tail.len(), |i| i + skip);
+            let end = tail[..delim]
+                .match_indices(' ')
+                .map(|(i, _)| i)
+                .find(|&i| i > 0 && starts_path(tail.as_bytes(), i + 1))
+                .unwrap_or(delim);
             out.push_str(&self.path(&tail[..end]).render());
             rest = &tail[end..];
         }
@@ -650,16 +847,29 @@ impl<'a> Redactor<'a> {
     }
 }
 
-/// Where the first path in `text` starts: `X:\`, `X:/` or `\\`, not inside a word.
+/// Whether a path starts at byte `i` of `b`, not inside a word: a drive (`X:\`, `X:/`, `X:` at the
+/// end or before a letter or digit), a UNC or device path (`\\`), a rooted path (`\` at the start,
+/// after a space or after `=`, `(`, `[`, `'`; this takes in `\??\`), or a `file:` URL (`file://`).
+fn starts_path(b: &[u8], i: usize) -> bool {
+    if i >= b.len() {
+        return false;
+    }
+    let prev = i.checked_sub(1).map(|p| b[p]);
+    if prev.is_some_and(|p| p.is_ascii_alphanumeric() || p >= 0x80) {
+        return false;
+    }
+    let here = &b[i..];
+    let rooted = here[0] == b'\\'
+        && (here.get(1) == Some(&b'\\')
+            || prev.is_none_or(|p| {
+                p.is_ascii_whitespace() || matches!(p, b'=' | b'(' | b'[' | b'\'')
+            }));
+    let url = here.len() >= 7 && here[..7].eq_ignore_ascii_case(b"file://");
+    drive_at(here) || rooted || url
+}
+
+/// Where the first path in `text` starts ([`starts_path`]).
 fn path_start(text: &str) -> Option<usize> {
     let b = text.as_bytes();
-    (0..b.len()).find(|&i| {
-        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] >= 0x80);
-        let drive = i + 2 < b.len()
-            && b[i].is_ascii_alphabetic()
-            && b[i + 1] == b':'
-            && matches!(b[i + 2], b'\\' | b'/');
-        let unc = i + 1 < b.len() && b[i] == b'\\' && b[i + 1] == b'\\';
-        boundary && (drive || unc)
-    })
+    (0..b.len()).find(|&i| text.is_char_boundary(i) && starts_path(b, i))
 }

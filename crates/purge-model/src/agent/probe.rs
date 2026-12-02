@@ -16,7 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
     AgentError, MAX_PROBE_SEGMENTS, MAX_PROBES, MAX_SEGMENT_CHARS, ProbeSchema, RedactEnv,
-    check_len, check_plain, is_hidden_char,
+    UntrustedString, check_len, check_plain, is_hidden_char,
 };
 use crate::{CandidateId, PlaceKind, PlaceToken};
 
@@ -136,10 +136,42 @@ impl fmt::Display for PlaceSegment {
     }
 }
 
-/// The DOS device names, matched without regard to case and to an extension (`nul.txt`).
-const DEVICES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+/// The DOS device names, matched without regard to case and to an extension (`nul.txt`): `COM` and
+/// `LPT` with any digit or superscript digit (Windows reserves `COM¹` as it does `COM1`), and the
+/// console names.
+const DEVICES: [&str; 32] = [
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{B9}",
+    "COM\u{B2}",
+    "COM\u{B3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{B9}",
+    "LPT\u{B2}",
+    "LPT\u{B3}",
 ];
 
 impl FromStr for PlaceSegment {
@@ -340,7 +372,7 @@ pub fn check_probes(probes: &[Probe]) -> Result<(), AgentError> {
 }
 
 /// The places an assistant suggests for one scan (`purge.probes/1`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeDoc {
     /// Always `purge.probes/1`.
@@ -374,9 +406,100 @@ impl ProbeDoc {
     }
 }
 
-/// What the engine made of one probe (docs/M6_PLAN.md §2.4).
+/// The read form of [`ProbeDoc`], checked into it (review S7).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeDocRaw {
+    schema: ProbeSchema,
+    scan_id: String,
+    model: String,
+    #[serde(default)]
+    probes: Vec<Probe>,
+}
+
+impl<'de> Deserialize<'de> for ProbeDoc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = ProbeDocRaw::deserialize(deserializer)?;
+        let doc = ProbeDoc {
+            schema: raw.schema,
+            scan_id: raw.scan_id,
+            model: raw.model,
+            probes: raw.probes,
+        };
+        doc.validate().map_err(serde::de::Error::custom)?;
+        Ok(doc)
+    }
+}
+
+/// Most characters of a [`RuleId`].
+pub const MAX_RULE_ID_CHARS: usize = 64;
+
+/// The id of the rule that refused a probe: a guard rule (`reg.run`, `fs.other-app-root`,
+/// `canon.<code>`), a blocker's name, or one of [`PROBE_MISSING`], [`PROBE_NO_EVIDENCE`] and
+/// [`PROBE_FORM`]. Read only as 1 to [`MAX_RULE_ID_CHARS`] ASCII letters, digits, `.`, `-` and `_`:
+/// no name, path or other free text rides in it (a rule that names another program carries that name
+/// in [`ProbeVerdict::Rejected::app`] instead).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RuleId(String);
+
+impl RuleId {
+    /// The id, or `None` when `text` is not of the form.
+    pub fn new(text: &str) -> Option<Self> {
+        let ok = !text.is_empty()
+            && text.len() <= MAX_RULE_ID_CHARS
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+        ok.then(|| Self(text.to_owned()))
+    }
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for RuleId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = Cow::<str>::deserialize(deserializer)?;
+        Self::new(&s).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "a rule id of 1 to {MAX_RULE_ID_CHARS} ASCII letters, digits, '.', '-' and '_'"
+            ))
+        })
+    }
+}
+
+impl JsonSchema for RuleId {
+    fn schema_name() -> Cow<'static, str> {
+        "RuleId".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        })
+    }
+}
+
+/// What the engine made of one probe (docs/M6_PLAN.md §2.4), as the broker tells the UI. The UI only:
+/// a model or an outside client is told the [`ProbeAnswer`] ([`ProbeVerdict::answer`]), since which
+/// rule refused a place says whether it exists (review S8).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProbeVerdict {
     /// The engine found its own evidence: the place is now a candidate, unticked, marked as suggested.
     Candidate {
@@ -392,6 +515,36 @@ pub enum ProbeVerdict {
     /// [`PROBE_FORM`].
     Rejected {
         /// The rule's id.
-        rule_id: String,
+        rule_id: RuleId,
+        /// The other program the rule names (`fs.other-app-root`, `InsideOtherApp`, ...), unscrubbed:
+        /// for the UI's own line ("inside Mozilla Thunderbird's folder"), never for a model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<UntrustedString>,
     },
+}
+
+impl ProbeVerdict {
+    /// What a model or an outside client is told.
+    pub fn answer(&self) -> ProbeAnswer {
+        match self {
+            Self::Candidate { .. } => ProbeAnswer::Added,
+            Self::Duplicate { .. } => ProbeAnswer::Duplicate,
+            Self::Rejected { .. } => ProbeAnswer::Refused,
+        }
+    }
+}
+
+/// What a model or an outside client is told of one probe: whether it became an item, was already
+/// one, or was refused, and nothing else. No rule id, no other program: "missing", "no evidence" and
+/// "inside another program's folder" would each say what exists on the PC, and 64 probes a scan
+/// could map the installed programs (review S8 of M6-CONTRACT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeAnswer {
+    /// The place is a new item of the next view, unticked.
+    Added,
+    /// The view already lists the place.
+    Duplicate,
+    /// The engine did not add it.
+    Refused,
 }

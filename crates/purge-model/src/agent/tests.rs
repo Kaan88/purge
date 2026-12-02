@@ -294,7 +294,7 @@ fn untrusted_strings_are_read_back_only_in_their_form() {
     let ok = json!({"text": "Acme"});
     assert_eq!(
         serde_json::from_value::<UntrustedString>(ok).unwrap(),
-        UntrustedString::plain("Acme")
+        UntrustedString::unscrubbed("Acme")
     );
     let at_cap = "a".repeat(MAX_UNTRUSTED_CHARS);
     assert!(serde_json::from_value::<UntrustedString>(json!({"text": at_cap})).is_ok());
@@ -312,10 +312,10 @@ fn untrusted_strings_are_read_back_only_in_their_form() {
             "{bad}"
         );
     }
-    let cut = UntrustedString::plain(&"b".repeat(MAX_UNTRUSTED_CHARS + 5));
+    let cut = UntrustedString::unscrubbed(&"b".repeat(MAX_UNTRUSTED_CHARS + 5));
     assert!(cut.truncated);
     assert_eq!(cut.text.chars().count(), MAX_UNTRUSTED_CHARS);
-    let cleaned = UntrustedString::plain("a\u{202E}b\u{0007}c");
+    let cleaned = UntrustedString::unscrubbed("a\u{202E}b\u{0007}c");
     assert_eq!(cleaned.text, "abc");
     assert_eq!(plain_text("ab\u{2066}cd", 3), ("abc".to_owned(), true));
 }
@@ -450,9 +450,9 @@ fn every_cap_of_the_view_holds_at_its_limit_and_fails_past_it() {
     ));
 
     let mut v = base.clone();
-    v.items[0].place.rest = vec![UntrustedString::plain("a"); MAX_PLACE_SEGMENTS];
+    v.items[0].place.rest = vec![UntrustedString::unscrubbed("a"); MAX_PLACE_SEGMENTS];
     v.validate().unwrap();
-    v.items[0].place.rest.push(UntrustedString::plain("a"));
+    v.items[0].place.rest.push(UntrustedString::unscrubbed("a"));
     assert!(v.validate().is_err());
 
     let mut v = base.clone();
@@ -463,7 +463,7 @@ fn every_cap_of_the_view_holds_at_its_limit_and_fails_past_it() {
 
     let mut v = base.clone();
     let blocker = ViewBlocker {
-        kind: "InUse".into(),
+        kind: BlockerKind::InUse,
         app: None,
     };
     v.items[0].blockers = vec![blocker.clone(); MAX_VIEW_BLOCKERS];
@@ -471,12 +471,10 @@ fn every_cap_of_the_view_holds_at_its_limit_and_fails_past_it() {
     v.items[0].blockers.push(blocker);
     assert!(v.validate().is_err());
 
-    let mut v = base.clone();
-    v.items[0].blockers = vec![ViewBlocker {
-        kind: "MadeUp".into(),
-        app: None,
-    }];
-    assert!(matches!(v.validate(), Err(AgentError::Unknown { .. })));
+    // A blocker kind outside the closed set is refused when read.
+    let mut json = serde_json::to_value(&base).unwrap();
+    json["items"][0]["blockers"] = serde_json::json!([{ "kind": "MadeUp" }]);
+    assert!(serde_json::from_value::<AgentView>(json).is_err());
 
     let mut v = base.clone();
     v.items[0].name = Some(UntrustedString {
@@ -891,7 +889,7 @@ fn an_item_carries_steps_kinds_and_other_programs_names_only() {
         item.evidence,
         [EvidenceKind::NameTokenExact, EvidenceKind::TimeWindow]
     );
-    let kinds: Vec<&str> = item.blockers.iter().map(|b| b.kind.as_str()).collect();
+    let kinds: Vec<&str> = item.blockers.iter().map(|b| b.kind.name()).collect();
     assert_eq!(
         kinds,
         [
@@ -970,6 +968,13 @@ fn every_blocker_kind_is_listed() {
     ];
     let names: Vec<&str> = all.iter().map(Blocker::name).collect();
     assert_eq!(names, BLOCKER_KINDS);
+    for (blocker, kind) in all.iter().zip(BlockerKind::ALL) {
+        assert_eq!(BlockerKind::of(blocker), Some(kind));
+        assert_eq!(
+            serde_json::to_value(kind).unwrap(),
+            serde_json::json!(blocker.name())
+        );
+    }
 }
 
 #[test]
@@ -1024,6 +1029,7 @@ fn the_view_has_no_field_for_data_or_content() {
 
 const SID_SELF: &str = "S-1-5-21-3623811015-3361044348-30300820-1013";
 const SID_OTHER: &str = "S-1-5-21-3623811015-3361044348-30300820-1014";
+const SID_THIRD: &str = "S-1-5-21-3623811015-3361044348-30300820-1015";
 
 fn canary_env() -> RedactEnv {
     RedactEnv {
@@ -1051,6 +1057,14 @@ fn canary_env() -> RedactEnv {
                 sid: SID_OTHER.into(),
                 root: r"C:\Users\mehmet".into(),
                 names: vec!["Mehmet".into()],
+            },
+            RedactProfile {
+                sid: SID_THIRD.into(),
+                root: "C:\\Users\\I\u{15F}\u{131}k".into(),
+                names: vec![
+                    "I\u{15F}\u{131}k Y\u{131}lmaz".into(),
+                    "Jos\u{E9} Wei\u{DF}".into(),
+                ],
             },
         ],
         computer_names: vec!["WS-ORION7".into(), "ws-orion7.corp.example".into()],
@@ -1193,6 +1207,61 @@ fn canary_scan() -> Vec<Candidate> {
     );
     let last = out.len() - 1;
     out[last].display_name = Some("Sync for Zeynep Arslan (zeynep.arslan@example.org)".into());
+    // Review of M6-CONTRACT: B1, S1-S5, S11 and the spellings the first canary missed.
+    let more: Vec<Target> = vec![
+        // B1: SIDs glued to letters, the scan user's, another profile's and an unknown one.
+        Target::Task {
+            path: format!(r"\GoogleUpdateTaskUser{SID_SELF}Core"),
+        },
+        Target::Task {
+            path: format!(r"\MicrosoftEdgeUpdateTaskUser{SID_OTHER}UA"),
+        },
+        Target::Task {
+            path: r"\SyncS-1-5-21-1111111111-2222222222-3333333333-1500x".into(),
+        },
+        // S1: Turkish dotted and dotless i, sharp s, a decomposed accent.
+        path("C:\\USERS\\I\u{15E}IK\\AppData\\Local\\x"),
+        path("D:\\Archiv\\WEISS\\x"),
+        path("D:\\Archiv\\Jose\u{301}\\x"),
+        // S2: a path in a firewall rule's name and in a key segment.
+        Target::FirewallRule {
+            id: r"UDP Query User{8A2B4C6D-0000-0000-0000-000000000002}D:\games\foo\foo.exe".into(),
+        },
+        key(r"HKLM\SOFTWARE\Acme\D:/Tools/Acme"),
+        // S3: two paths in one text.
+        Target::RegValue {
+            path: r"HKLM\SOFTWARE\Acme".into(),
+            name: r"C:\App\a.exe -d D:\Secret\x".into(),
+        },
+        // S4: the prefixes.
+        path(r"\\?\unc\WS-ORION7\share\x"),
+        path(r"\\.\D:\Data\x"),
+        path(r"\??\D:\Data\y"),
+        path(r"\\?\Volume{0a1b2c3d-1111-2222-3333-444455556666}\Data"),
+        Target::RegValue {
+            path: r"HKLM\SOFTWARE\Acme".into(),
+            name: "file://ws-orion7/share/x and file:///D:/Data/z".into(),
+        },
+        // S5: a URL-encoded address.
+        path(r"D:\Shared\billing%40example.org\x"),
+        // S11: hashed short names of profile folders.
+        path(r"C:\Users\ZA1B2C~1\AppData\x"),
+        path(r"C:\Users\I_IK~1\x"),
+        // The long hive names, a forward-slash profile path, the bare DNS domain.
+        key(&format!(r"HKEY_USERS\{SID_OTHER}\Software\Notes")),
+        key(&format!(r"\REGISTRY\USER\{SID_SELF}\Software\Notes")),
+        path("C:/Users/zarslan.CORP/AppData/Roaming/Notes"),
+        path(r"D:\corp.example\x"),
+        // A drive-relative path and a bare drive in a value name.
+        Target::RegValue {
+            path: r"HKLM\SOFTWARE\Acme".into(),
+            name: "D:notes and D:".into(),
+        },
+    ];
+    for target in more {
+        let n = out.len() as u64 + 1;
+        out.push(cand(n, target, Band::Weak, false, vec![]));
+    }
     out[14].display_name = Some(format!("Notes sync for {SID_SELF} on ws-orion7"));
     out
 }
@@ -1229,6 +1298,19 @@ fn the_canary_view_holds_no_name_host_sid_or_address() {
         "example.org",
         "@",
         "corp.example",
+        "1500x",
+        "2222222222",
+        "i\u{15F}ik",
+        "i\u{15F}\u{131}k",
+        "isik",
+        "weiss",
+        "jose",
+        "za1b2c",
+        "i_ik",
+        "0a1b2c3d",
+        "%40",
+        ":\\\\",
+        ":/",
     ] {
         assert!(!lower.contains(secret), "{secret} in\n{text}");
     }
@@ -1240,6 +1322,7 @@ fn the_canary_view_holds_no_name_host_sid_or_address() {
         "wsorion7",
         "3623811015",
         "exampleorg",
+        "corpexample",
     ] {
         assert!(!folded.contains(secret), "{secret} (folded) in\n{text}");
     }
@@ -1253,6 +1336,11 @@ fn the_canary_view_holds_no_name_host_sid_or_address() {
         r"<DRIVE:1>",
         r"<DRIVE:2>",
         r"HKCU\\Software\\Classes",
+        r"HKCU\\Software",
+        "GoogleUpdateTaskUser<SID:1>Core",
+        "MicrosoftEdgeUpdateTaskUser<SID:2>UA",
+        "UDP Query User",
+        "a.exe -d",
         r"%USERPROFILE%",
         "Documents",
         "Backups",
@@ -1406,4 +1494,177 @@ fn the_notes_fixture_residue_is_well_formed() {
         assert!(ids.contains(&item.id), "{}", item.id);
         assert_eq!(item.shape.owner, ResidueOwner::Other);
     }
+}
+
+// -----------------------------------------------------------------------------------------------------------
+// Review of M6-CONTRACT (2026-12-02): the fixes that are not in the canary
+// -----------------------------------------------------------------------------------------------------------
+
+#[test]
+fn hidden_characters_include_tags_selectors_fillers_and_separators() {
+    for c in [
+        '\u{034F}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{3164}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{FFA0}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{E0001}',
+        '\u{E0041}',
+        '\u{E007F}',
+        '\u{E0100}',
+        '\u{E01EF}',
+    ] {
+        assert!(is_hidden_char(c), "U+{:04X}", u32::from(c));
+        let raw = format!("a{c}b");
+        assert!(
+            raw.parse::<PlaceSegment>().is_err(),
+            "U+{:04X}",
+            u32::from(c)
+        );
+    }
+    for c in ['a', 'é', '\u{131}', '\u{3042}', '\u{1F600}'] {
+        assert!(!is_hidden_char(c), "{c}");
+    }
+}
+
+#[test]
+fn device_names_include_zero_superscripts_and_the_console() {
+    for bad in [
+        "COM0",
+        "lpt0",
+        "COM\u{B9}",
+        "lpt\u{B2}.txt",
+        "CONIN$",
+        "conout$",
+        "nul.tar.gz",
+    ] {
+        assert!(bad.parse::<PlaceSegment>().is_err(), "{bad}");
+    }
+    for good in ["COM10", "Console", "CONINX", "LPT", "Company"] {
+        assert!(good.parse::<PlaceSegment>().is_ok(), "{good}");
+    }
+}
+
+#[test]
+fn documents_are_checked_when_read() {
+    // A view whose ids are out of order passes serde's own forms but not `validate`.
+    let mut json = serde_json::to_value(small_view()).unwrap();
+    json["items"][0]["id"] = json!("i9");
+    assert!(serde_json::from_value::<AgentView>(json).is_err());
+    // An answer past its cap.
+    let mut json = serde_json::to_value(assist_out()).unwrap();
+    json["answer"] = json!("a".repeat(MAX_ANSWER_CHARS + 1));
+    assert!(serde_json::from_value::<AssistOut>(json).is_err());
+    // A probe document with an empty model name.
+    let mut json = serde_json::to_value(probe_doc(vec![])).unwrap();
+    json["model"] = json!(" ");
+    assert!(serde_json::from_value::<ProbeDoc>(json).is_err());
+}
+
+#[test]
+fn probe_verdicts_carry_a_bounded_rule_and_tell_models_three_words() {
+    let id = CandidateId("c-0123456789abcdef".into());
+    let rejected = ProbeVerdict::Rejected {
+        rule_id: RuleId::new("fs.other-app-root").unwrap(),
+        app: Some(UntrustedString::unscrubbed("Mozilla Thunderbird")),
+    };
+    round_trip(&rejected);
+    round_trip(&ProbeVerdict::Candidate { id: id.clone() });
+    assert_eq!(
+        ProbeVerdict::Candidate { id: id.clone() }.answer(),
+        ProbeAnswer::Added
+    );
+    assert_eq!(
+        ProbeVerdict::Duplicate { id }.answer(),
+        ProbeAnswer::Duplicate
+    );
+    assert_eq!(rejected.answer(), ProbeAnswer::Refused);
+    for answer in [
+        ProbeAnswer::Added,
+        ProbeAnswer::Duplicate,
+        ProbeAnswer::Refused,
+    ] {
+        let text = serde_json::to_string(&answer).unwrap();
+        assert!(["\"added\"", "\"duplicate\"", "\"refused\""].contains(&text.as_str()));
+    }
+    for bad in [
+        "",
+        "fs.other-app-root:Mozilla",
+        "a b",
+        r"C:\x",
+        &"r".repeat(65),
+    ] {
+        assert!(RuleId::new(bad).is_none(), "{bad}");
+        let json = json!({"kind": "rejected", "rule_id": bad});
+        assert!(
+            serde_json::from_value::<ProbeVerdict>(json).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(RuleId::new(&"r".repeat(MAX_RULE_ID_CHARS)).is_some());
+    let extra = json!({"kind": "rejected", "rule_id": "PROBE-MISSING", "path": r"C:\x"});
+    assert!(serde_json::from_value::<ProbeVerdict>(extra).is_err());
+}
+
+#[test]
+fn the_view_keeps_to_its_byte_budget() {
+    let env = RedactEnv::sample();
+    let long = "x".repeat(MAX_UNTRUSTED_CHARS);
+    let deep: Vec<String> = (0..MAX_PLACE_SEGMENTS).map(|_| long.clone()).collect();
+    let place = format!(r"C:\{}", deep.join("\\"));
+    let mut candidates = Vec::new();
+    for n in 0..(MAX_VIEW_ITEMS as u64) {
+        candidates.push(cand(n + 1, path(&place), Band::Weak, false, vec![]));
+    }
+    for n in 0..(MAX_VIEW_KEPT as u64) {
+        candidates.push(cand(
+            n + 1_000,
+            path(&place),
+            Band::Blocked,
+            false,
+            vec![Blocker::UserData],
+        ));
+    }
+    let (v, map) = view(&head("Acme"), &candidates, None, &env);
+    v.validate().unwrap();
+    assert!(v.items.len() < MAX_VIEW_ITEMS, "{}", v.items.len());
+    assert!(!v.kept.is_empty());
+    assert_eq!(
+        v.items.len() + v.kept.len() + v.omitted as usize,
+        candidates.len()
+    );
+    assert_eq!(map.candidates().len(), v.items.len() + v.kept.len());
+    let bytes: usize = v
+        .items
+        .iter()
+        .chain(&v.kept)
+        .map(ViewItem::bytes_bound)
+        .sum();
+    assert!(bytes <= MAX_VIEW_BYTES);
+    assert!(serde_json::to_vec(&v).unwrap().len() <= bytes);
+}
+
+#[test]
+fn redaction_folds_case_as_windows_does() {
+    let mut env = RedactEnv::sample();
+    env.user.profile = "C:\\Users\\I\u{15F}\u{131}k".into();
+    env.user.appdata = "C:\\Users\\I\u{15F}\u{131}k\\AppData\\Roaming".into();
+    env.user.local_appdata = "C:\\Users\\I\u{15F}\u{131}k\\AppData\\Local".into();
+    env.profiles[0].root = env.user.profile.clone();
+    let mut r = redact::Redactor::new(&env);
+    let place = r.path("C:\\USERS\\I\u{15E}IK\\AppData\\Roaming\\Acme");
+    assert_eq!(place.base, PlaceToken::AppData);
+    assert_eq!(place.render(), r"%APPDATA%\Acme");
+    let place = r.path(r"\\?\C:\Users\Işık\Documents");
+    assert_eq!(place.base, PlaceToken::UserProfile);
+    let key = r.key(&format!(r"\REGISTRY\USER\{}\Software\Acme", env.user.sid));
+    assert_eq!(key.render(), r"HKCU\Software\Acme");
 }

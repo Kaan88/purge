@@ -56,8 +56,8 @@ use crate::{
 };
 
 pub use probe::{
-    PROBE_FORM, PROBE_MISSING, PROBE_NO_EVIDENCE, PlaceSegment, Probe, ProbeBase, ProbeDoc,
-    ProbeKind, ProbeReason, ProbeVerdict, check_probes,
+    MAX_RULE_ID_CHARS, PROBE_FORM, PROBE_MISSING, PROBE_NO_EVIDENCE, PlaceSegment, Probe,
+    ProbeAnswer, ProbeBase, ProbeDoc, ProbeKind, ProbeReason, ProbeVerdict, RuleId, check_probes,
 };
 pub use redact::{RedactEnv, RedactMap, RedactProfile, RedactUser, plain_text};
 pub use view::{AppFacts, ViewHead, view};
@@ -98,6 +98,11 @@ pub const MAX_SEGMENT_CHARS: usize = 128;
 pub const MAX_ANSWER_CHARS: usize = 2_000;
 /// Most flags in one answer: one per item a view can list.
 pub const MAX_FLAGS: usize = MAX_VIEW_ITEMS + MAX_VIEW_KEPT;
+/// Most bytes the items of one view may take as JSON, by [`ViewItem::bytes_bound`]: a view stays well
+/// under the 16 MiB a server writes in one line (`purge_rpc::sets::OUT_LIMIT`), which its caps alone
+/// do not hold to (500 items of 32 long segments and 16 blockers each would be some 28 MB). Past it the
+/// view lists no more items and counts them in [`AgentView::omitted`].
+pub const MAX_VIEW_BYTES: usize = 8 * 1024 * 1024;
 
 /// What a segment that holds a user name or a profile folder name becomes.
 pub const USER_MARK: &str = "<USER>";
@@ -106,47 +111,85 @@ pub const HOST_MARK: &str = "<HOST>";
 /// What a segment that holds an e-mail address becomes.
 pub const EMAIL_MARK: &str = "<EMAIL>";
 
-/// The names of every [`Blocker`](crate::Blocker) kind, as [`Blocker::name`](crate::Blocker::name)
-/// spells them: the only values of [`ViewBlocker::kind`].
-pub const BLOCKER_KINDS: [&str; 37] = [
-    "DenyListed",
-    "StructuralContainer",
-    "WindowsBaseline",
-    "OwnedByInstalledMsi",
-    "ReferencedByOtherApp",
-    "InsideOtherApp",
-    "ContainsOtherApp",
-    "SharedRefcount",
-    "MsiProductStillRegistered",
-    "BurnDependentsRemain",
-    "ExistedBeforeInstall",
-    "TrustedInstallerOwned",
-    "MicrosoftSystemTarget",
-    "SharedIid",
-    "SyncRoot",
-    "HardLinkOutsidePlan",
-    "RegLink",
-    "ReparseMismatch",
-    "WindowsManagedOpaque",
-    "CannotBackUp",
-    "NotGone",
-    "Driver",
-    "HasDependents",
-    "ObjectChangedSinceHarvest",
-    "UnmatchedChildren",
-    "UserData",
-    "TooLarge",
-    "OlderThanInstall",
-    "MultiTargetOwner",
-    "ReversibilityNone",
-    "InUse",
-    "MsiPackageUnreadable",
-    "ChangedSinceScan",
-    "ReversibilityPartial",
-    "ProgramUnresolved",
-    "BaselineInferred",
-    "OtherProfile",
-];
+/// Generates [`BlockerKind`] and [`BLOCKER_KINDS`] from one list of names.
+macro_rules! blocker_kinds {
+    ($count:literal: $($name:ident),* $(,)?) => {
+        /// The kind of a [`Blocker`](crate::Blocker), without its details, as
+        /// [`Blocker::name`](crate::Blocker::name) spells it: a closed set (review S9 nit: an open
+        /// string let any text through on read).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+        pub enum BlockerKind {
+            $(
+                #[doc = concat!("`", stringify!($name), "`.")]
+                $name,
+            )*
+        }
+
+        /// The names of every [`Blocker`](crate::Blocker) kind, as
+        /// [`Blocker::name`](crate::Blocker::name) spells them: the values of [`ViewBlocker::kind`].
+        pub const BLOCKER_KINDS: [&str; $count] = [$(stringify!($name)),*];
+
+        impl BlockerKind {
+            /// Every kind, in [`BLOCKER_KINDS`] order.
+            pub const ALL: [BlockerKind; $count] = [$(BlockerKind::$name),*];
+
+            /// The kind's name.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(BlockerKind::$name => stringify!($name),)*
+                }
+            }
+        }
+    };
+}
+
+blocker_kinds!(37:
+    DenyListed,
+    StructuralContainer,
+    WindowsBaseline,
+    OwnedByInstalledMsi,
+    ReferencedByOtherApp,
+    InsideOtherApp,
+    ContainsOtherApp,
+    SharedRefcount,
+    MsiProductStillRegistered,
+    BurnDependentsRemain,
+    ExistedBeforeInstall,
+    TrustedInstallerOwned,
+    MicrosoftSystemTarget,
+    SharedIid,
+    SyncRoot,
+    HardLinkOutsidePlan,
+    RegLink,
+    ReparseMismatch,
+    WindowsManagedOpaque,
+    CannotBackUp,
+    NotGone,
+    Driver,
+    HasDependents,
+    ObjectChangedSinceHarvest,
+    UnmatchedChildren,
+    UserData,
+    TooLarge,
+    OlderThanInstall,
+    MultiTargetOwner,
+    ReversibilityNone,
+    InUse,
+    MsiPackageUnreadable,
+    ChangedSinceScan,
+    ReversibilityPartial,
+    ProgramUnresolved,
+    BaselineInferred,
+    OtherProfile,
+);
+
+impl BlockerKind {
+    /// The kind of `blocker`.
+    pub fn of(blocker: &crate::Blocker) -> Option<Self> {
+        let name = blocker.name();
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
 
 // -----------------------------------------------------------------------------------------------------------
 // Errors
@@ -224,19 +267,30 @@ impl std::error::Error for AgentError {}
 
 /// Whether `c` must not appear in a text that is shown or sent: a control character, or a character
 /// that changes the direction of text or hides itself (bidi controls, zero-width characters, the byte
-/// order mark, the soft hyphen).
+/// order mark, the soft hyphen, the combining grapheme joiner, the Hangul fillers, the line and
+/// paragraph separators, the deprecated format characters, the interlinear annotation characters,
+/// the variation selectors and the tag characters).
 pub fn is_hidden_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{00AD}'
+                | '\u{034F}'
                 | '\u{061C}'
-                | '\u{180E}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{180B}'..='\u{180F}'
                 | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
+                | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
 }
 
@@ -367,9 +421,11 @@ pub struct UntrustedString {
 }
 
 impl UntrustedString {
-    /// `text` with every hidden character replaced by U+FFFD and cut to [`MAX_UNTRUSTED_CHARS`]. It
-    /// does not scrub names: that is [`view`]'s work, through [`RedactEnv`].
-    pub fn plain(text: &str) -> Self {
+    /// `text` with every hidden character removed and cut to [`MAX_UNTRUSTED_CHARS`], **not scrubbed**:
+    /// for text that stays on the PC (a verdict's other program, shown by the UI) and for tests. A
+    /// string that goes to a model or an outside client comes from [`view`], which scrubs it through
+    /// [`RedactEnv`].
+    pub fn unscrubbed(text: &str) -> Self {
         let (text, truncated) = plain_text(text, MAX_UNTRUSTED_CHARS);
         Self { text, truncated }
     }
@@ -554,8 +610,8 @@ pub enum AgeStep {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewBlocker {
-    /// One of [`BLOCKER_KINDS`].
-    pub kind: String,
+    /// The blocker's kind.
+    pub kind: BlockerKind,
     /// The other program, for `ReferencedByOtherApp`, `InsideOtherApp` and `ContainsOtherApp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<UntrustedString>,
@@ -609,7 +665,33 @@ pub struct ViewItem {
     pub suggested: bool,
 }
 
+/// The most bytes a string can take as JSON: four per character (a UTF-8 character, or an escaped
+/// quote or backslash, never more once hidden characters are gone) and its member.
+fn string_bound(text: &UntrustedString) -> usize {
+    4 * text.text.chars().count() + 48
+}
+
 impl ViewItem {
+    /// The most bytes the item can take as JSON: every string at [`string_bound`], every other part at
+    /// a fixed upper bound.
+    pub fn bytes_bound(&self) -> usize {
+        let strings = self
+            .place
+            .rest
+            .iter()
+            .chain(&self.value_name)
+            .chain(&self.segment)
+            .chain(&self.name)
+            .chain(self.blockers.iter().filter_map(|b| b.app.as_ref()))
+            .map(string_bound)
+            .sum::<usize>();
+        let shape = self
+            .shape
+            .as_ref()
+            .map_or(0, |s| 512 + 8 * s.in_neighbours.len());
+        1024 + strings + 48 * self.evidence.len() + 64 * self.blockers.len() + shape
+    }
+
     fn check(&self) -> Result<(), AgentError> {
         self.place.check()?;
         for (field, text) in [
@@ -624,12 +706,6 @@ impl ViewItem {
         check_len("evidence", self.evidence.len(), MAX_VIEW_EVIDENCE)?;
         check_len("blockers", self.blockers.len(), MAX_VIEW_BLOCKERS)?;
         for blocker in &self.blockers {
-            if !BLOCKER_KINDS.contains(&blocker.kind.as_str()) {
-                return Err(AgentError::Unknown {
-                    field: "blockers.kind",
-                    value: blocker.kind.clone(),
-                });
-            }
             if let Some(app) = &blocker.app {
                 app.check("blockers.app")?;
             }
@@ -663,7 +739,7 @@ pub struct AgentApp {
 
 /// The cleaned description of one scan that is all a model ever reads (`purge.agent-view/1`). Built by
 /// [`view`]; see the module docs for what it holds and what it never holds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentView {
     /// Always `purge.agent-view/1`.
@@ -710,6 +786,19 @@ impl AgentView {
         }
         check_len("items", self.items.len(), MAX_VIEW_ITEMS)?;
         check_len("kept", self.kept.len(), MAX_VIEW_KEPT)?;
+        let bytes: usize = self
+            .items
+            .iter()
+            .chain(&self.kept)
+            .map(ViewItem::bytes_bound)
+            .sum();
+        if bytes > MAX_VIEW_BYTES {
+            return Err(AgentError::TooLong {
+                field: "items (bytes)",
+                max: MAX_VIEW_BYTES,
+                got: bytes,
+            });
+        }
         for (index, item) in self.items.iter().chain(&self.kept).enumerate() {
             if item.id.index() != index {
                 return Err(AgentError::Repeated("items.id"));
@@ -772,7 +861,7 @@ pub struct Flag {
 /// The assistant's answer to one request, after the strict check (`purge.assist-out/1`): what the
 /// UI's assistant model receives. Every part is optional; parts that broke a rule were dropped by the
 /// checker before this was built.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssistOut {
     /// Always `purge.assist-out/1`.
@@ -835,5 +924,73 @@ impl AssistOut {
             }
         }
         Ok(())
+    }
+}
+
+// -----------------------------------------------------------------------------------------------------------
+// Read forms: each document is checked when it is read (review S7), not only when a caller remembers to
+// call `validate`.
+// -----------------------------------------------------------------------------------------------------------
+
+/// The read form of [`AgentView`], checked into it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentViewRaw {
+    schema: AgentViewSchema,
+    scan_id: String,
+    rev: u32,
+    app: AgentApp,
+    #[serde(default)]
+    items: Vec<ViewItem>,
+    #[serde(default)]
+    kept: Vec<ViewItem>,
+    #[serde(default)]
+    omitted: u32,
+}
+
+impl<'de> Deserialize<'de> for AgentView {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = AgentViewRaw::deserialize(deserializer)?;
+        let view = AgentView {
+            schema: raw.schema,
+            scan_id: raw.scan_id,
+            rev: raw.rev,
+            app: raw.app,
+            items: raw.items,
+            kept: raw.kept,
+            omitted: raw.omitted,
+        };
+        view.validate().map_err(serde::de::Error::custom)?;
+        Ok(view)
+    }
+}
+
+/// The read form of [`AssistOut`], checked into it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssistOutRaw {
+    schema: AssistOutSchema,
+    #[serde(default)]
+    advice: Option<AdviceDoc>,
+    #[serde(default)]
+    probes: Option<ProbeDoc>,
+    #[serde(default)]
+    flags: Vec<Flag>,
+    #[serde(default)]
+    answer: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for AssistOut {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = AssistOutRaw::deserialize(deserializer)?;
+        let out = AssistOut {
+            schema: raw.schema,
+            advice: raw.advice,
+            probes: raw.probes,
+            flags: raw.flags,
+            answer: raw.answer,
+        };
+        out.validate().map_err(serde::de::Error::custom)?;
+        Ok(out)
     }
 }
