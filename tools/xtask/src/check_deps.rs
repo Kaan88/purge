@@ -89,8 +89,19 @@
 //!    - the broker's and the engine's own trees for the shipped target, under any feature, have no
 //!      purge-assist, none of the network crates of [`NETWORK_CRATES`], and no `windows` or
 //!      `windows-sys` feature that starts with one of [`NETWORK_FEATURES`] (WinSock, WinHTTP, WinINet
-//!      and the rest of `Win32_Networking`, Credential Manager); [`BROKER_OUTSIDE`] holds none of the
-//!      network crates either (a unit test);
+//!      and the rest of `Win32_Networking`, Credential Manager, `WNet`, DNS, WebDAV, SSPI and the WinRT
+//!      networking, HTTP and credential namespaces); [`BROKER_OUTSIDE`] holds none of the network
+//!      crates either (a unit test);
+//!    - **the engine's allow-list** (review S9 of M6-CONTRACT): the engine's tree for the shipped
+//!      target, under any feature, links from outside only crates of [`BROKER_OUTSIDE`] (the broker's
+//!      is rule 6), so a network crate the name list misses is a violation too;
+//!    - **the network source rule** (review S9): the production code of every Purge crate in the
+//!      broker's or the engine's tree names no socket (`TcpStream`, `UdpSocket`, ...), no `std::net` or
+//!      `core::net` path, no networking or credential API of `windows` ([`NETWORK_IDENTS`],
+//!      [`NETWORK_IDENT_PREFIXES`]), no network or credential DLL in a string ([`NETWORK_LIBRARIES`],
+//!      as `#[link]` or `link!` names it) and no HTTP ProgID ([`NETWORK_PROGIDS`]). A workspace build
+//!      unifies features, so the bindings purge-assist turns on reach these crates' `windows`; their
+//!      code is what must not use them (see `network_source_violations`);
 //!    - **the identifier rule** (like rule 5): purge-assist's production code takes the agent view and
 //!      nothing else from the machine, so it names no identifier with the word `Candidate`,
 //!      `Fingerprint` or `Target` in it (`Candidate`, `CandidateRef`, `TargetKind`, ...) and neither
@@ -1028,29 +1039,44 @@ const ASSIST_DEPENDENTS: [&str; 1] = ["purge-ui"];
 /// The Purge crates [`ASSIST`] may depend on (rule 7): it takes the agent view and nothing else.
 const ASSIST_ALLOWED: [&str; 2] = ["purge-model", "purge-rpc"];
 /// Crates that speak a network protocol or hold TLS, an async socket runtime, or stored secrets; none
-/// may be in the broker's or the engine's tree (rule 7).
-const NETWORK_CRATES: [&str; 26] = [
+/// may be in the broker's or the engine's tree (rule 7). A name list misses what it does not name
+/// (review S9: `minreq`, `tiny_http`, `smol`, `hickory-*`, `git2`, ...), so it is the message, not the
+/// guard: the broker's tree is held to [`BROKER_OUTSIDE`] and [`BROKER_TOOLKIT`] (rule 6) and the
+/// engine's to [`BROKER_OUTSIDE`] (this rule).
+const NETWORK_CRATES: [&str; 38] = [
+    "async-io",
     "async-std",
     "attohttpc",
     "curl",
     "curl-sys",
+    "git2",
     "h2",
     "h3",
+    "hickory-proto",
+    "hickory-resolver",
     "hyper",
     "hyper-util",
     "isahc",
     "keyring",
+    "libgit2-sys",
+    "minreq",
     "mio",
     "native-tls",
     "openssl",
     "openssl-sys",
+    "polling",
     "quinn",
     "reqwest",
     "rustls",
     "schannel",
+    "smol",
     "socket2",
     "surf",
+    "tiny_http",
     "tokio",
+    "tokio-native-tls",
+    "tokio-rustls",
+    "tokio-util",
     "tungstenite",
     "ureq",
     "websocket",
@@ -1058,8 +1084,56 @@ const NETWORK_CRATES: [&str; 26] = [
     "winhttp",
 ];
 /// `windows` / `windows-sys` features the broker and the engine must not be built with (rule 7):
-/// sockets, WinHTTP, WinINet and the rest of the networking namespace, and Credential Manager.
-const NETWORK_FEATURES: [&str; 2] = ["Win32_Networking", "Win32_Security_Credentials"];
+/// sockets, WinHTTP, WinINet and the rest of the Win32 networking namespace, Credential Manager,
+/// mapped network drives (`WNet`), DNS, WebDAV and SSPI (`Authentication_Identity`), and the WinRT
+/// networking, HTTP and password-vault namespaces (review S9 of M6-CONTRACT).
+const NETWORK_FEATURES: [&str; 9] = [
+    "Win32_Networking",
+    "Win32_Security_Credentials",
+    "Win32_NetworkManagement_WNet",
+    "Win32_NetworkManagement_Dns",
+    "Win32_NetworkManagement_WebDav",
+    "Win32_Security_Authentication_Identity",
+    "Networking",
+    "Web_Http",
+    "Security_Credentials",
+];
+/// Identifiers the production code of the broker's and the engine's Purge crates must not name (rule
+/// 7, review S9): `std::net`'s sockets and name lookup, and the module and type names of the
+/// networking and credential APIs of `windows` (Win32 and WinRT). A feature another member turns on
+/// in a workspace build (feature unification) reaches these crates' bindings, but not their code.
+const NETWORK_IDENTS: [&str; 12] = [
+    "TcpStream",
+    "TcpListener",
+    "UdpSocket",
+    "ToSocketAddrs",
+    "Networking",
+    "Credentials",
+    "PasswordVault",
+    "HttpClient",
+    "WNet",
+    "Dns",
+    "WebDav",
+    "Authentication",
+];
+/// Identifier prefixes of the same rule: the WinHTTP, WinINet, WinSock and Credential Manager
+/// functions (`WinHttpOpen`, `InternetOpenW`, `WSAStartup`, `CredReadW`), matched when an upper-case
+/// letter follows the prefix.
+const NETWORK_IDENT_PREFIXES: [&str; 4] = ["WinHttp", "Internet", "WSA", "Cred"];
+/// String literals of the same rule, without regard to case and with or without `.dll`: the network
+/// and credential DLLs, as a `#[link(name = …)]` or a `link!` names them.
+const NETWORK_LIBRARIES: [&str; 9] = [
+    "winhttp", "wininet", "ws2_32", "wsock32", "dnsapi", "credui", "mpr", "urlmon", "webio",
+];
+/// String-literal prefixes of the same rule, lower case: the COM ProgIDs that make HTTP requests
+/// (`Win32_System_Com`, which the broker has, creates them by name).
+const NETWORK_PROGIDS: [&str; 5] = [
+    "winhttp.winhttprequest",
+    "msxml2.xmlhttp",
+    "msxml2.serverxmlhttp",
+    "microsoft.xmlhttp",
+    "internetexplorer.application",
+];
 /// The words an identifier of purge-assist's code must not have (rule 7, identifier rule).
 const ASSIST_FORBIDDEN_WORDS: [&str; 3] = ["Candidate", "Fingerprint", "Target"];
 /// The identifiers purge-assist's code must not name (rule 7, identifier rule).
@@ -1128,6 +1202,77 @@ fn assist_violations(l: &AssistListings<'_>) -> Vec<String> {
                         ));
                     }
                 }
+            }
+        }
+        // The engine's allow-list (review S9: a deny list misses what it does not name). The
+        // broker's is rule 6.
+        if package == ENGINE {
+            for (name, version, _) in outside_crates(tree) {
+                if !BROKER_OUTSIDE.contains(&name) && seen.insert(name) {
+                    out.push(format!(
+                        "{name} v{version} is in {ENGINE}'s tree and not in the list of rule 6; the \
+                         engine links from outside only what the broker's release does"
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The Purge crates whose code rule 7's source rule reads: those in the broker's or the engine's tree
+/// (`sides`, as [`AssistListings::sides`]), but purge-assist (which the tree rule refuses there).
+fn network_source_crates<'a>(sides: &[(&str, &'a str)]) -> BTreeSet<&'a str> {
+    sides
+        .iter()
+        .flat_map(|(_, tree)| names(tree))
+        .filter(|n| is_purge(n) && *n != ASSIST)
+        .collect()
+}
+
+/// Violations of rule 7's source rule (review S9): the production code of `crates` names no socket,
+/// no `std::net` / `core::net` path, no networking or credential API of `windows`
+/// ([`NETWORK_IDENTS`], [`NETWORK_IDENT_PREFIXES`]), no network or credential DLL
+/// ([`NETWORK_LIBRARIES`]) and no HTTP ProgID ([`NETWORK_PROGIDS`]).
+fn network_source_violations(sources: &[Source], crates: &BTreeSet<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    for source in sources.iter().filter(|s| crates.contains(s.krate.as_str())) {
+        let mut seen = BTreeSet::new();
+        let found = idents(&source.code);
+        for (k, &(at, ident)) in found.iter().enumerate() {
+            let prefixed = NETWORK_IDENT_PREFIXES.iter().any(|p| {
+                ident
+                    .strip_prefix(p)
+                    .and_then(|rest| rest.bytes().next())
+                    .is_some_and(|b| b.is_ascii_uppercase())
+            });
+            let net_path = ident == "net"
+                && k > 0
+                && matches!(found[k - 1].1, "std" | "core")
+                && source.code[found[k - 1].0 + found[k - 1].1.len()..at].trim() == "::";
+            if (NETWORK_IDENTS.contains(&ident) || prefixed || net_path) && seen.insert(ident) {
+                let what = if net_path { "std::net" } else { ident };
+                out.push(format!(
+                    "{} {}:{} names `{what}`; the broker and the engine have no network or credential code",
+                    source.krate,
+                    source.file,
+                    source.line_of(at) + 1
+                ));
+            }
+        }
+        for (at, text) in &source.literals {
+            let lower = text.to_ascii_lowercase();
+            let library = NETWORK_LIBRARIES
+                .iter()
+                .any(|l| lower == *l || lower.strip_suffix(".dll") == Some(l));
+            let progid = NETWORK_PROGIDS.iter().any(|p| lower.starts_with(p));
+            if (library || progid) && seen.insert(text.as_str()) {
+                out.push(format!(
+                    "{} {}:{} names \"{text}\"; the broker and the engine have no network or credential code",
+                    source.krate,
+                    source.file,
+                    source.line_of(*at) + 1
+                ));
             }
         }
     }
@@ -2345,6 +2490,8 @@ fn check(root: &Path) -> Result<Report> {
         sides: [(BROKER, &broker_side), (ENGINE, &engine_side)],
     }));
     found.extend(assist_name_violations(&sources));
+    let net_crates = network_source_crates(&[(BROKER, &broker_side), (ENGINE, &engine_side)]);
+    found.extend(network_source_violations(&sources, &net_crates));
     found.extend(manifest_violations(&members));
     found.extend(cfg_violations(root, &members)?);
 
@@ -2408,12 +2555,16 @@ fn check(root: &Path) -> Result<Report> {
         ),
         format!(
             "{ASSIST} is linked by {} only and links no Purge crate but {}; the trees of {BROKER} and \
-             {ENGINE} have no {ASSIST}, none of {} network crates and no {} feature; {ASSIST} names \
-             no {} and no {}",
+             {ENGINE} have no {ASSIST}, none of {} network crates and no {} feature, and {ENGINE} \
+             links from outside only the {} crates of rule 6's list; the code of the {} Purge crates \
+             they link names no socket, std::net, network or credential API, DLL or HTTP ProgID; \
+             {ASSIST} names no {} and no {}",
             ASSIST_DEPENDENTS.join(", "),
             ASSIST_ALLOWED.join(" and "),
             NETWORK_CRATES.len(),
             NETWORK_FEATURES.join(" or "),
+            BROKER_OUTSIDE.len(),
+            net_crates.len(),
             ASSIST_FORBIDDEN_WORDS.join("/"),
             ASSIST_FORBIDDEN_NAMES.join(" or ")
         ),
@@ -3476,6 +3627,121 @@ mod tests {
                 !BROKER_TOOLKIT.iter().any(|(name, _)| *name == krate),
                 "{krate}"
             );
+        }
+    }
+
+    /// Rule 7, the engine's allow-list (review S9 of M6-CONTRACT): a crate from outside that the
+    /// network names miss is a violation in the engine's tree; the broker's is rule 6's.
+    #[test]
+    fn rule_7_the_engine_links_only_listed_outside_crates() {
+        let dependents = listing(&[(ASSIST, ""), ("purge-ui", "")]);
+        let own = listing(&[(ASSIST, ""), ("purge-model", "")]);
+        let broker = listing(&[(BROKER, ""), ("serde", "")]);
+        let check = |engine: &str| {
+            assist_violations(&AssistListings {
+                dependents: &dependents,
+                own: &own,
+                sides: [(BROKER, &broker), (ENGINE, engine)],
+            })
+        };
+        let listed = listing(&[
+            (ENGINE, ""),
+            ("purge-scan", ""),
+            ("serde", ""),
+            ("sha2", ""),
+        ]);
+        assert!(check(&listed).is_empty());
+        for krate in ["leftpad", "hickory-client", "tokio-tungstenite", "winapi"] {
+            let tree = listing(&[(ENGINE, ""), ("serde", ""), (krate, ""), (krate, "")]);
+            assert_eq!(
+                check(&tree),
+                [format!(
+                    "{krate} v0.1.0 is in purge-engine's tree and not in the list of rule 6; the engine links from outside only what the broker's release does"
+                )],
+            );
+        }
+        let crates = network_source_crates(&[(BROKER, &broker), (ENGINE, &listed)]);
+        assert_eq!(
+            crates.into_iter().collect::<Vec<_>>(),
+            [BROKER, ENGINE, "purge-scan"]
+        );
+    }
+
+    /// Rule 7, the network source rule (review S9): the code of the broker's and the engine's Purge
+    /// crates names no socket, `std::net`, network or credential API, DLL or HTTP ProgID; comments,
+    /// tests, other crates and look-alike names do not count.
+    #[test]
+    fn rule_7_the_elevated_code_names_no_network_api() {
+        let crates: BTreeSet<&str> = [BROKER, "purge-scan"].into();
+        let clean = sources(&[
+            (
+                "purge-scan",
+                "src/sys_network.rs",
+                "//! WinHttp proxy settings, TcpStream, std::net in a comment.\n\
+                 const KEY: &str = \"HKLM\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings\\\\WinHttp\";\n\
+                 pub fn dns_policy(credentials_dir: &str, internet: bool) -> usize {\n\
+                     let _ = (\"Credential vault.\", \"winhttp proxy\", \"mprapi.dll\");\n\
+                     let _ = std::fs::read_dir(credentials_dir); usize::from(internet)\n\
+                 }\n\
+                 #[cfg(test)]\n\
+                 mod tests { use std::net::TcpStream; }\n",
+            ),
+            (
+                "purge-ui",
+                "src/assistant.rs",
+                "use std::net::TcpStream; use windows::Win32::Networking::WinHttp::WinHttpOpen;\n",
+            ),
+        ]);
+        assert_eq!(
+            network_source_violations(&clean, &crates),
+            Vec::<String>::new()
+        );
+        for (what, line) in [
+            ("`std::net`", "use std::net;"),
+            ("`std::net`", "use std :: net :: Ipv4Addr;"),
+            ("`std::net`", "fn f() -> core::net::IpAddr { todo!() }"),
+            ("`TcpStream`", "use std::{io, net::TcpStream};"),
+            ("`UdpSocket`", "fn f(_: UdpSocket) {}"),
+            ("`ToSocketAddrs`", "fn f(a: impl ToSocketAddrs) {}"),
+            (
+                "`Networking`",
+                "use windows::Win32::Networking::WinSock::socket;",
+            ),
+            ("`Credentials`", "use windows::Security::Credentials::*;"),
+            ("`HttpClient`", "let c = HttpClient::new();"),
+            (
+                "`WNet`",
+                "use windows::Win32::NetworkManagement::WNet::WNetAddConnection2W;",
+            ),
+            ("`Dns`", "use windows::Win32::NetworkManagement::Dns::*;"),
+            (
+                "`Authentication`",
+                "use windows::Win32::Security::Authentication::Identity::*;",
+            ),
+            ("`WinHttpOpen`", "let h = unsafe { WinHttpOpen(0, 0) };"),
+            ("`InternetOpenW`", "unsafe { InternetOpenW() };"),
+            ("`WSAStartup`", "unsafe { WSAStartup(2, &mut d) };"),
+            ("`CredReadW`", "unsafe { CredReadW(n, 1, 0, &mut c) };"),
+            (
+                "\"winhttp\"",
+                "#[link(name = \"winhttp\")] extern \"system\" { fn f(); }",
+            ),
+            (
+                "\"WS2_32.dll\"",
+                "windows_link::link!(\"WS2_32.dll\" \"system\" fn f());",
+            ),
+            (
+                "\"WinHttp.WinHttpRequest.5.1\"",
+                "let id = \"WinHttp.WinHttpRequest.5.1\";",
+            ),
+            (
+                "\"MSXML2.ServerXMLHTTP.6.0\"",
+                "let id = \"MSXML2.ServerXMLHTTP.6.0\";",
+            ),
+        ] {
+            let found = network_source_violations(&sources(&[(BROKER, "src/x.rs", line)]), &crates);
+            assert_eq!(found.len(), 1, "{line}: {found:?}");
+            assert!(found[0].contains(what), "{what}: {found:?}");
         }
     }
 
