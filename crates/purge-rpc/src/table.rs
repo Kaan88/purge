@@ -185,7 +185,8 @@ method_table! {
     /// `bridge.annotate`: an outside client's opinions, passed on as `agent.annotate`.
     BridgeAnnotate => "bridge.annotate", Propose, Bridge, cancel: false, consent: false;
     /// `bridge.probes_submit`: an outside client's suggestions, passed on as `agent.probes_submit`.
-    BridgeProbesSubmit => "bridge.probes_submit", Propose, Bridge, cancel: false, consent: false;
+    /// Cancellable as `agent.probes_submit` is: `$/cancel` on the bridge cancels the broker's call.
+    BridgeProbesSubmit => "bridge.probes_submit", Propose, Bridge, cancel: true, consent: false;
     /// `bridge.flag`: warnings about ticked items; the UI unticks them.
     BridgeFlag => "bridge.flag", Propose, Bridge, cancel: false, consent: false;
 }

@@ -1229,7 +1229,10 @@ mod api_tests {
                     ProbeOutcome {
                         probe_id: 2,
                         verdict: purge_model::agent::ProbeVerdict::Rejected {
-                            rule_id: purge_model::agent::PROBE_NO_EVIDENCE.into(),
+                            rule_id: purge_model::agent::RuleId::new("fs.other-app-root").unwrap(),
+                            app: Some(purge_model::agent::UntrustedString::unscrubbed(
+                                "Mozilla Thunderbird",
+                            )),
                         },
                     },
                 ],
@@ -1252,7 +1255,7 @@ mod api_tests {
                 scans: vec![BridgeScan {
                     scan_id: scan(),
                     rev: 2,
-                    app: purge_model::agent::UntrustedString::plain("Git"),
+                    app: purge_model::agent::UntrustedString::unscrubbed("Git"),
                     items: 3,
                 }],
             }),
@@ -1299,11 +1302,11 @@ mod api_tests {
                 verdicts: vec![
                     BridgeProbeOutcome {
                         probe_id: 1,
-                        verdict: BridgeVerdict::Added,
+                        verdict: purge_model::agent::ProbeAnswer::Added,
                     },
                     BridgeProbeOutcome {
                         probe_id: 2,
-                        verdict: BridgeVerdict::Duplicate { id: Some(vid(1)) },
+                        verdict: purge_model::agent::ProbeAnswer::Refused,
                     },
                 ],
             }),

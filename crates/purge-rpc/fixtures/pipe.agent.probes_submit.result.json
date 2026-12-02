@@ -11,8 +11,11 @@
     {
       "probe_id": 2,
       "verdict": {
+        "app": {
+          "text": "Mozilla Thunderbird"
+        },
         "kind": "rejected",
-        "rule_id": "PROBE-NO-EVIDENCE"
+        "rule_id": "fs.other-app-root"
       }
     }
   ]

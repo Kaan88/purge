@@ -19,8 +19,8 @@
 use std::borrow::Cow;
 
 use purge_model::agent::{
-    AgentView, Flag, MAX_FLAGS, MAX_PROBES, MAX_VIEW_ITEMS, MAX_VIEW_KEPT, Probe, ProbeVerdict,
-    UntrustedString, ViewId, check_probes,
+    AgentView, Flag, MAX_FLAGS, MAX_PROBES, MAX_VIEW_ITEMS, MAX_VIEW_KEPT, Probe, ProbeAnswer,
+    ProbeVerdict, UntrustedString, ViewId, check_probes,
 };
 use purge_model::{AdviceReason, AdviceVerdict};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -191,6 +191,7 @@ pub struct AgentViewParams {
 
 /// Result of `agent.view`: the view, and the candidate behind each view id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AgentViewResult {
     /// The redacted view (`purge.agent-view/1`). This, and nothing else of the scan, is what a model
     /// may be shown.
@@ -242,6 +243,7 @@ pub enum DropWhy {
 
 /// One opinion the broker did not apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Dropped {
     /// The candidate it named.
     pub id: CandidateRef,
@@ -251,6 +253,7 @@ pub struct Dropped {
 
 /// Result of `agent.annotate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AnnotateResult {
     /// The scan's revision after the call (the UI reloads the candidates when it moved).
     pub rev: u32,
@@ -276,15 +279,18 @@ pub struct ProbesParams {
 
 /// What became of one probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProbeOutcome {
     /// The probe's number.
     pub probe_id: u8,
-    /// The engine's verdict.
+    /// The engine's verdict, with the refusing rule: for the UI only. Anything told to a model or an
+    /// outside client is [`ProbeVerdict::answer`].
     pub verdict: ProbeVerdict,
 }
 
 /// Result of `agent.probes_submit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProbesResult {
     /// The scan's revision after the call.
     pub rev: u32,
@@ -298,6 +304,7 @@ pub struct ProbesResult {
 
 /// Result of `bridge.hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeHello {
     /// Purge's version.
     pub version: String,
@@ -310,12 +317,14 @@ pub struct BridgeHello {
 
 /// One scan the bridge offers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeScan {
     /// The scan.
     pub scan_id: ScanId,
     /// Its revision.
     pub rev: u32,
-    /// The program's name, redacted as in the view.
+    /// The program's name: the scan's view's own `app.name`, never a name the UI holds (that one is
+    /// not scrubbed).
     pub app: UntrustedString,
     /// How many items its view holds.
     pub items: u32,
@@ -323,6 +332,7 @@ pub struct BridgeScan {
 
 /// Result of `bridge.scans`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeScans {
     /// The scans the UI holds now.
     pub scans: Vec<BridgeScan>,
@@ -364,6 +374,7 @@ pub struct BridgeAnnotateParams {
 
 /// One opinion not applied, by view id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeDropped {
     /// The item it named.
     pub id: ViewId,
@@ -373,6 +384,7 @@ pub struct BridgeDropped {
 
 /// Result of `bridge.annotate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeAnnotateResult {
     /// The scan's revision after the call; the view ids of an older revision no longer count.
     pub rev: u32,
@@ -384,35 +396,20 @@ pub struct BridgeAnnotateResult {
     pub changed: Vec<ViewId>,
 }
 
-/// What became of one probe, as the bridge tells it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BridgeVerdict {
-    /// The engine found its own evidence: the place is a new item of the next view, unticked.
-    Added,
-    /// The view already lists the place.
-    Duplicate {
-        /// The item, when it is in the view the client had.
-        id: Option<ViewId>,
-    },
-    /// Refused, by this rule.
-    Rejected {
-        /// A guard or blocker id, or `PROBE-MISSING`, `PROBE-NO-EVIDENCE`, `PROBE-FORM`.
-        rule_id: String,
-    },
-}
-
 /// One probe's outcome on the bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeProbeOutcome {
     /// The probe's number.
     pub probe_id: u8,
-    /// The verdict.
-    pub verdict: BridgeVerdict,
+    /// What became of it: added, duplicate or refused, and nothing more (review S8: which rule
+    /// refused a place, or that it is missing, says what exists on the PC).
+    pub verdict: ProbeAnswer,
 }
 
 /// Result of `bridge.probes_submit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BridgeProbesResult {
     /// The scan's revision after the call.
     pub rev: u32,
@@ -434,6 +431,7 @@ pub struct FlagParams {
 
 /// Result of `bridge.flag`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FlagResult {
     /// The items the UI unticked.
     pub unticked: Vec<ViewId>,
@@ -485,5 +483,91 @@ mod tests {
         let mut over = many;
         over.push(p(16));
         assert!(serde_json::from_value::<ProbeList>(json!(over)).is_err());
+    }
+
+    /// The canary over what the bridge hands an outside client (review S10 of M6-CONTRACT):
+    /// `bridge.scans` and `bridge.view` built from a real fixture scan, and `bridge.probes_submit`
+    /// from every verdict, hold no user name, host name, SID, drive path or rule id.
+    #[test]
+    fn the_bridge_results_hold_no_name_host_sid_path_or_rule() {
+        use purge_model::agent::{AppFacts, RedactEnv, RuleId, ViewHead, view};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../purge-model/testdata/m6-notes.scan.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let candidates: Vec<purge_model::Candidate> = doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| serde_json::from_value(i.clone()).unwrap())
+            .collect();
+        let residue: purge_model::ResidueDoc =
+            serde_json::from_value(doc["residue"].clone()).unwrap();
+        let head = ViewHead {
+            scan_id: "s-0f0f0f0f0f0f0f0f".into(),
+            rev: 3,
+            app: AppFacts {
+                name: "Acme Notes for tester on PURGE-TEST".into(),
+                publisher: Some("Acme (tester@example.org)".into()),
+                version: Some("4.2".into()),
+                installer: purge_model::InstallerKind::Inno,
+            },
+        };
+        let (v, _) = view(&head, &candidates, Some(&residue), &RedactEnv::sample());
+        let scans = BridgeScans {
+            scans: vec![BridgeScan {
+                scan_id: serde_json::from_value(json!("s-0f0f0f0f0f0f0f0f")).unwrap(),
+                rev: v.rev,
+                app: v.app.name.clone(),
+                items: u32::try_from(v.items.len()).unwrap(),
+            }],
+        };
+        let verdicts = [
+            ProbeVerdict::Candidate {
+                id: purge_model::CandidateId("c-0123456789abcdef".into()),
+            },
+            ProbeVerdict::Rejected {
+                rule_id: RuleId::new("fs.other-app-root").unwrap(),
+                app: Some(UntrustedString::unscrubbed("Mozilla Thunderbird")),
+            },
+            ProbeVerdict::Rejected {
+                rule_id: RuleId::new(purge_model::agent::PROBE_MISSING).unwrap(),
+                app: None,
+            },
+        ];
+        let probes = BridgeProbesResult {
+            rev: 4,
+            verdicts: verdicts
+                .iter()
+                .zip(1..)
+                .map(|(v, probe_id)| BridgeProbeOutcome {
+                    probe_id,
+                    verdict: v.answer(),
+                })
+                .collect(),
+        };
+        let text = [
+            serde_json::to_string(&scans).unwrap(),
+            serde_json::to_string(&v).unwrap(),
+            serde_json::to_string(&probes).unwrap(),
+        ]
+        .join("\n");
+        let lower = text.to_lowercase();
+        for secret in [
+            "tester",
+            "purge-test",
+            "s-1-5-21",
+            "1004336348",
+            "example.org",
+            ":\\\\",
+            "c-0123",
+            "thunderbird",
+            "probe-",
+            "other-app",
+            "rule_id",
+        ] {
+            assert!(!lower.contains(secret), "{secret} in\n{text}");
+        }
+        assert!(text.contains("<USER>") || text.contains("<HOST>"), "{text}");
     }
 }

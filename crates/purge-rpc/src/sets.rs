@@ -90,7 +90,8 @@ pub const PIPE_IN_LIMIT: usize = 4 * 1024 * 1024;
 /// Most bytes of one line into the stdio engine, without the `\n` (§6.1).
 pub const STDIO_IN_LIMIT: usize = 64 * 1024;
 /// Most bytes of one line into Purge.exe's assistant pipe, without the `\n` (M6).
-pub const BRIDGE_IN_LIMIT: usize = 1024 * 1024;
+/// The largest request, a `bridge.annotate` of one opinion per item of a full view, is under 64 KiB.
+pub const BRIDGE_IN_LIMIT: usize = 256 * 1024;
 /// Most bytes of one line a server writes, without the `\n` (§6.1).
 pub const OUT_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -146,7 +147,7 @@ mod tests {
     fn limits() {
         assert_eq!(Transport::Pipe.in_limit(), 4 << 20);
         assert_eq!(Transport::Stdio.in_limit(), 64 << 10);
-        assert_eq!(Transport::Bridge.in_limit(), 1 << 20);
+        assert_eq!(Transport::Bridge.in_limit(), 256 << 10);
         assert_eq!(OUT_LIMIT, 16 << 20);
     }
 }

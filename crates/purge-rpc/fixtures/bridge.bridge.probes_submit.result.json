@@ -3,16 +3,11 @@
   "verdicts": [
     {
       "probe_id": 1,
-      "verdict": {
-        "kind": "added"
-      }
+      "verdict": "added"
     },
     {
       "probe_id": 2,
-      "verdict": {
-        "id": "i1",
-        "kind": "duplicate"
-      }
+      "verdict": "refused"
     }
   ]
 }
