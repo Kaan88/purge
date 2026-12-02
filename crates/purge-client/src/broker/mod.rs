@@ -536,6 +536,10 @@ fn pipe_params(request: &PipeCall) -> Option<Value> {
         PipeCall::QuarantineExpiring(p) => json(p),
         PipeCall::QuarantinePurge(p) => json(p),
         PipeCall::FingerprintsRefresh(p) => json(p),
+        // M6: the wire form only; their answers come with M6-UI (until then "not available").
+        PipeCall::AgentView(p) => json(p),
+        PipeCall::AgentAnnotate(p) => json(p),
+        PipeCall::AgentProbesSubmit(p) => json(p),
     }
 }
 
