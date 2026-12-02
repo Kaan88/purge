@@ -49,11 +49,9 @@ use mdshared_ui::platform;
 use mdshared_ui::tokens::SystemColors;
 use purge_broker::consent::dialog::{PRIMARY, pages};
 use purge_broker::consent::sheet::{Sheet, sheet};
-use purge_broker::consent::toolkit::app::{
-    ConsentApp, Desk, Msg, opening_size, window_config, work_height,
-};
+use purge_broker::consent::toolkit::app::{ConsentApp, Desk, Msg, window_config};
 use purge_broker::consent::toolkit::draw::{
-    Frame, Hit, Layout, MAX_HEIGHT, MIN_HEIGHT, WIDTH, draw, measure, page_through, saw,
+    Frame, Hit, Layout, MAX_HEIGHT, WIDTH, draw, measure, page_through, saw,
 };
 use purge_broker::consent::toolkit::fonts;
 use purge_broker::consent::toolkit::look::{Look, contrast_palette};
@@ -535,18 +533,8 @@ fn main() {
         std::process::exit(101);
     }));
 
-    let first = waiting.front().map(|w: &Waiting| w.sheet.clone());
-    let system_scale = platform::system_scale();
-    let size = first.map_or((WIDTH, MIN_HEIGHT), |sh| {
-        opening_size(
-            &mut Gfx::with_fonts(&fonts),
-            &sh,
-            system_scale,
-            work_height(system_scale),
-        )
-    });
     let dark = look.map_or_else(platform::system_is_dark, |l| l.pal.dark);
-    let config = window_config(size, dark, &fonts);
+    let config = window_config(dark, &fonts);
     let desk = Preview {
         queue: Arc::new(Mutex::new(Queue {
             waiting,
@@ -559,7 +547,7 @@ fn main() {
         gap,
         started,
     };
-    if let Err(e) = host::run(config, ConsentApp::new(desk, look, &fonts)) {
+    if let Err(e) = host::run(config, ConsentApp::new(desk, look, &fonts, None)) {
         eprintln!("consent_preview: {e}");
         std::process::exit(1);
     }
