@@ -185,9 +185,11 @@ fn lines(d: &Decision) -> Vec<&str> {
 // ---------------------------------------------------------------------------------------------------
 // Version
 
+/// Policy `m5.1` (M5-CONTRACT) keeps every row of this file: it adds only the trace evidence kinds and
+/// `X-TRACE` (checked by running this file with the version string set back to `m4.1`).
 #[test]
-fn policy_version_is_m4_1() {
-    assert_eq!(POLICY_VERSION, "m4.1");
+fn policy_version_is_m5_1() {
+    assert_eq!(POLICY_VERSION, "m5.1");
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1033,7 +1035,7 @@ impl MaxWithLikely for Band {
 
 /// The unvalidated ids written out by hand, independent of `is_unvalidated_scanner`: the M4 scanners
 /// and the M4 locations of older scanners.
-const ORACLE: [&str; 22] = [
+const ORACLE: [&str; 23] = [
     "REG-EXEKEYED",
     "REG-NOTIFY",
     "REG-ACTIVESETUP",
@@ -1056,6 +1058,8 @@ const ORACLE: [&str; 22] = [
     "REG-PRIVACY/M4",
     "REG-DIAG/M4",
     "COM-SHELLEX/M4",
+    // M5-CONTRACT: the watch's scanner stays a suggestion until the VM run measures it.
+    "X-TRACE",
 ];
 
 fn oracle(id: &str) -> bool {

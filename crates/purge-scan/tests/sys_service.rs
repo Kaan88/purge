@@ -81,6 +81,7 @@ fn fingerprint(fx: &Fixture) -> Fingerprint {
         window: TimeWindow::default(),
         verify_gone: None,
         warnings: Vec::new(),
+        trace: None,
     }
 }
 

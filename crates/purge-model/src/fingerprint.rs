@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fingerprint_m1b::{BurnFacts, MsiFacts, SysObjects};
 use crate::ids::schema_id;
-use crate::{AppRef, FileTime, ProgramId, Root, SourceId, Target, VerifyGone, View};
+use crate::{AppRef, FileTime, ProgramId, Root, SourceId, Target, TraceDoc, VerifyGone, View};
 
 schema_id!(
     /// The `schema` field of a fingerprint document: always the literal string `purge.fp/0`.
@@ -524,6 +524,12 @@ pub struct Fingerprint {
     /// what such a fingerprint counts as is [`Fingerprint::harvest_trust`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_view: Option<BaselineViewRef>,
+    /// What watching the uninstaller saw (M5, `purge.trace/1`, docs/M5_PLAN.md §2.4), set by the broker
+    /// after the run and before the fingerprint is stored. Absent from fingerprints written before the
+    /// field existed and from those of a program that has not been uninstalled, and left out when
+    /// `None`, so those read and write unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceDoc>,
 }
 
 impl Fingerprint {
@@ -991,6 +997,64 @@ mod tests {
             [Exact, None, None, None]
         );
         assert_eq!(Merged.to_string(), "merged");
+    }
+
+    /// M5-CONTRACT: `trace` round trips inside a fingerprint; an old fingerprint without it reads as
+    /// `None` and writes back without the member (the M1a document above stays byte-equal); a trace
+    /// of another schema or with an unknown member makes the fingerprint unreadable.
+    #[test]
+    fn fingerprint_trace_round_trips_and_old_documents_default() {
+        let text = include_str!("../testdata/m1a-7zip.fp.json").replace("\r\n", "\n");
+        let old: Fingerprint = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.trace, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("\"trace\""));
+        assert_eq!(
+            serde_json::from_value::<Fingerprint>(minimal("HKLM|64|Other"))
+                .unwrap()
+                .trace,
+            None
+        );
+
+        let trace = json!({
+            "schema": "purge.trace/1", "state": "watched_with_gaps", "reason": null,
+            "route": "medium", "lost": 37, "processes": 2, "foreign_children": 0, "unparsed": 1,
+            "unresolved": 0,
+            "created": [{"target": {"type": "Path", "path": "C:\\Users\\u\\AppData\\Local\\Temp\\~nsu.tmp"},
+                         "by": "uninst.exe"}],
+            "cleared": [{"target": {"type": "RegKey", "path": "HKU\\S-1-5-21-1-2-3-1001\\Software\\Tool"},
+                         "removed": 2, "by": "Au_.exe"}],
+            "omitted": {"created": 0, "cleared": 0}
+        });
+        let mut v = minimal("HKLM|64|Other");
+        v["trace"] = trace.clone();
+        let fp: Fingerprint = serde_json::from_value(v.clone()).unwrap();
+        let doc = fp.trace.as_ref().unwrap();
+        assert_eq!(doc.validate(), Ok(()));
+        assert!(doc.has_gaps());
+        assert_eq!(doc.trust(), SourceTrust::UserWritable);
+        assert_eq!(serde_json::to_value(&fp).unwrap(), v);
+
+        for (path, value) in [
+            ("schema", json!("purge.trace/2")),
+            ("extra", json!(1)),
+            ("route", json!("elevated")),
+        ] {
+            let mut v = minimal("HKLM|64|Other");
+            v["trace"] = trace.clone();
+            v["trace"][path] = value.clone();
+            assert!(
+                serde_json::from_value::<Fingerprint>(v).is_err(),
+                "{path} {value}"
+            );
+        }
+        let mut v = minimal("HKLM|64|Other");
+        v["trace"] = trace;
+        v["trace"]["created"][0]["target"] =
+            json!({"type": "RegValue", "path": "HKLM\\X", "name": "v"});
+        assert!(serde_json::from_value::<Fingerprint>(v).is_err());
+        // The fingerprint's schema names the trace document and its id.
+        let schema = serde_json::to_string(&schemars::schema_for!(Fingerprint)).unwrap();
+        assert!(schema.contains("TraceDoc") && schema.contains("purge.trace/1"));
     }
 
     #[test]

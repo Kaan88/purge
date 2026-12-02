@@ -1046,6 +1046,7 @@ fn harvest_report_shared(
         },
         verify_gone: None,
         warnings: Vec::new(),
+        trace: None,
     };
 
     // 7. Everything that needs the full anchor set. The system-object index is in hand first: the

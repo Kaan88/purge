@@ -3147,6 +3147,7 @@ pub(crate) mod testkit {
             window: TimeWindow::default(),
             verify_gone: None,
             warnings: Vec::new(),
+            trace: None,
         }
     }
 
@@ -3785,6 +3786,10 @@ mod tests {
                     | EvidenceKind::OwnedSystemObject
                     // Made by the advice mapping of `purge-model`, never by a scanner.
                     | EvidenceKind::Ai
+                    // M5: stated by the trace merge (`Evidence::traced`, M5-ENGINE), never by a
+                    // scanner's builder.
+                    | EvidenceKind::Traced
+                    | EvidenceKind::TracedCleared
             );
             assert_eq!(seen.contains(&kind), expected, "{kind:?}");
         }

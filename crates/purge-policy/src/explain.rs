@@ -7,8 +7,8 @@
 //!
 //! Detail keys the templates understand (all optional): `root`, `path`, `anchor`, `token`, `baseline`,
 //! and `place` (`shared`: the evidence was lowered because the value is not in a place of the app's own,
-//! which adds [`shared_place_line`]), and for a knowledge rule (M4) [`KB_PACK_KEY`] and
-//! [`KB_PACK_VERSION_KEY`].
+//! which adds [`shared_place_line`]), for a knowledge rule (M4) [`KB_PACK_KEY`] and
+//! [`KB_PACK_VERSION_KEY`], and for trace evidence (M5) [`TRACE_REMOVED_KEY`].
 //!
 //! Detail keys of the baseline trust cap (BASELINE_LOCAL_DESIGN.md §4.4), written by the scanner layer
 //! beside `baseline` when an absence was inferred: [`BASELINE_TRUST_KEY`] (`merged` or `local`),
@@ -44,6 +44,11 @@ pub const SHARED_PLACE_VALUE: &str = "shared";
 pub const KB_PACK_KEY: &str = "pack";
 /// Detail key of [`EvidenceKind::KnowledgeRule`] evidence holding the pack's version (`<n>`).
 pub const KB_PACK_VERSION_KEY: &str = "pack_version";
+
+/// Detail key of [`EvidenceKind::TracedCleared`] evidence holding how many direct children the
+/// uninstaller removed from the target (`TraceCleared::removed`, a decimal number). Anything that is not a
+/// whole number above zero is left out of the line, never printed.
+pub const TRACE_REMOVED_KEY: &str = "removed";
 
 /// The start of the rule name of the hard blocker a knowledge pack's `protect` rule gives
 /// (`Blocker::DenyListed { rule: "pack:<pack id>" }`, M4-KB-MATCH, `purge_scan::x_kb`). No rule of the
@@ -311,6 +316,15 @@ fn evidence_lines_at(evidence: &Evidence, owner: &str, inferred: bool) -> Vec<St
             }
             (Some(pack), None) => format!("Known leftover of {owner} (knowledge pack {pack})"),
             _ => format!("Known leftover of {owner} (knowledge pack)"),
+        },
+        // The lines of docs/M5_PLAN.md §2.5. The count is a number or nothing: no free text.
+        Traced => "Created by the uninstaller while it ran".to_owned(),
+        TracedCleared => match fact(e, TRACE_REMOVED_KEY).and_then(|n| n.parse::<u32>().ok()) {
+            Some(1) => "The uninstaller removed 1 item from here and left this behind".to_owned(),
+            Some(n) if n > 1 => {
+                format!("The uninstaller removed {n} items from here and left this behind")
+            }
+            _ => "The uninstaller removed items from here and left this behind".to_owned(),
         },
         ReferencedByApp => format!("{owner} was set up to keep data here"),
         ProductSubfolderOfVendor => format!("{owner}'s product name under its vendor's name"),
@@ -780,5 +794,68 @@ mod tests {
     fn scope_of_the_helper_evidence_is_valid() {
         // Guards the test helper itself: the first allowed scope of each kind.
         assert_eq!(ev(EvidenceKind::InsideInstallRoot).scope, Scope::Path);
+    }
+    /// M5-CONTRACT: the window recognises trace evidence by its line (`purge_model::is_trace_line`):
+    /// every line of the two trace kinds passes, no line of another kind does.
+    #[test]
+    fn only_trace_lines_read_as_trace_lines() {
+        for kind in EvidenceKind::ALL {
+            let trace = matches!(kind, EvidenceKind::Traced | EvidenceKind::TracedCleared);
+            let mut lines = evidence_lines(&ev(kind), "Git");
+            if kind == EvidenceKind::TracedCleared {
+                for n in ["1", "14", "x"] {
+                    let e = ev(kind).with_detail(Facts::new().with(TRACE_REMOVED_KEY, n));
+                    lines.extend(evidence_lines(&e, "Git"));
+                }
+            }
+            for line in lines {
+                assert_eq!(purge_model::is_trace_line(&line), trace, "{kind:?}: {line}");
+            }
+        }
+    }
+
+    /// M5-CONTRACT: the two trace lines of docs/M5_PLAN.md §2.5; the count is printed only as a number.
+    #[test]
+    fn trace_templates() {
+        assert_eq!(
+            evidence_lines(&ev(EvidenceKind::Traced), "Tool"),
+            ["Created by the uninstaller while it ran"]
+        );
+        let cleared = |facts: Facts| {
+            evidence_lines(&ev(EvidenceKind::TracedCleared).with_detail(facts), "Tool")
+        };
+        assert_eq!(
+            cleared(Facts::new().with(TRACE_REMOVED_KEY, "14")),
+            ["The uninstaller removed 14 items from here and left this behind"]
+        );
+        assert_eq!(
+            cleared(Facts::new().with(TRACE_REMOVED_KEY, "1")),
+            ["The uninstaller removed 1 item from here and left this behind"]
+        );
+        for odd in [
+            "0",
+            "-3",
+            "14 files",
+            "",
+            "\r\n",
+            "99999999999",
+            "1e3",
+            r"C:\x",
+        ] {
+            assert_eq!(
+                cleared(Facts::new().with(TRACE_REMOVED_KEY, odd)),
+                ["The uninstaller removed items from here and left this behind"],
+                "{odd:?}"
+            );
+        }
+        assert_eq!(
+            cleared(Facts::new()),
+            ["The uninstaller removed items from here and left this behind"]
+        );
+        // Surrounding blanks are trimmed like every detail value.
+        assert_eq!(
+            cleared(Facts::new().with(TRACE_REMOVED_KEY, " 3 ")),
+            ["The uninstaller removed 3 items from here and left this behind"]
+        );
     }
 }

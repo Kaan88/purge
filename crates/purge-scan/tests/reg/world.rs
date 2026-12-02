@@ -127,6 +127,7 @@ pub fn fingerprint(
         window: TimeWindow::default(),
         verify_gone: None,
         warnings: Vec::new(),
+        trace: None,
     }
 }
 

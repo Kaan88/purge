@@ -98,13 +98,15 @@ use crate::score::{LIKELY_MIN, SAFE_MIN, effective_weight, score, score_where};
 /// Version of the rule set in this crate. Bump it with every change that can alter a decision or an
 /// explanation; the golden tests are keyed by it and it is part of the plan hash.
 ///
-/// `m4.1` (M4-POLICY): the rules of the M4 section of the module docs. M5-CONTRACT raises it to `m5.1`.
+/// `m4.1` (M4-POLICY): the rules of the M4 section of the module docs. `m5.1` (M5-CONTRACT): the two
+/// trace evidence kinds and their lines (`explain`), `X-TRACE` in [`UNVALIDATED_SCANNERS`]; no decision
+/// of an input without trace evidence or an `X-TRACE` candidate changes.
 /// A bump touches, besides this line: `GOLDEN_VERSION` in `tests/golden.rs` and the line of it that
 /// `tests/m1b_bands.rs` (`m1a_band_table_unchanged`) checks; the version assertions in
 /// `tests/{bl_bands,m1b_bands,m4_bands}.rs`; the golden hashes of `purge-plan/tests/m1b.rs`
 /// (`plan_hash_golden_unchanged`); and `bins/purge-engine/tests/golden/inno.plan-show.txt`
 /// (`PURGE_BLESS=1`). Nothing else may change with the version alone.
-pub const POLICY_VERSION: &str = "m4.1";
+pub const POLICY_VERSION: &str = "m5.1";
 
 /// I5 (docs/M4_PLAN.md §3.2, §5.1): the scanners without rig coverage yet. A candidate whose `scanner`
 /// is one of these is at most Likely and never preselected ([`Note::ScannerNotValidated`]), and evidence
@@ -145,6 +147,11 @@ pub const UNVALIDATED_SCANNERS: &[&str] = &[
     "REG-PRIVACY/M4",
     "REG-DIAG/M4",
     "COM-SHELLEX/M4",
+    // M5. Listed by M5-CONTRACT before the scanner lands (M5-SCAN), as the M4 block was: an X-TRACE
+    // candidate is at most Likely, and its evidence merged into another scanner's candidate is a
+    // suggestion, so trace evidence never adds to the score that carries an item into Safe (T5, with
+    // `purge_model::TRACE_TIER_CAP`).
+    "X-TRACE",
 ];
 
 /// The location ids of [`UNVALIDATED_SCANNERS`]: new places an older, validated scanner reads in M4.

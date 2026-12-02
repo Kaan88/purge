@@ -144,6 +144,7 @@ pub fn fingerprint() -> Fingerprint {
         },
         verify_gone: None,
         warnings: Vec::new(),
+        trace: None,
     }
 }
 
