@@ -66,8 +66,9 @@ pub fn consent_title(service: &str) -> String {
 }
 
 pub const CONSENT_SENT: &str = "What is sent: the program's name, publisher and version, and for each leftover item its kind, \
-     its place written as %APPDATA%\\… or similar, its band, size and age as rough steps, and why Purge kept or offered it.";
-pub const CONSENT_NEVER: &str = "What is never sent: file contents, registry data, your user name, the computer's name, \
+     its place written as %APPDATA%\\… or similar, its band, size and age as rough steps, and why Purge kept or offered it. \
+     When you ask a question, your own words are included as shown in the preview.";
+pub const CONSENT_NEVER: &str = "The leftover list never includes file contents, registry data, your user name, the computer's name, \
      account ids, e-mail addresses, full paths, or the list of your other programs.";
 pub const CONSENT_TERMS: &str = "What the service keeps is decided by its own terms. Purge keeps a copy of every request in the outbox.";
 pub const CONSENT_ALLOW: &str = "Allow";
@@ -118,11 +119,7 @@ pub fn preview_title(service: &str) -> String {
 }
 
 pub fn preview_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} bytes")
-    } else {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    }
+    format!("{bytes} bytes")
 }
 
 pub const PREVIEW_SEND: &str = "Send";

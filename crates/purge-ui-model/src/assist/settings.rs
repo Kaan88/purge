@@ -9,10 +9,12 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
+
 use super::text;
 
 /// The assistant's mode (§1.1). Off by default; while it is Off nothing of the assistant shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AssistMode {
     /// No assistant.
     #[default]
@@ -48,7 +50,7 @@ impl Reach {
 }
 
 /// What kind of provider an endpoint is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
     /// Ollama's own API.
     Ollama,
@@ -78,7 +80,7 @@ impl ProviderKind {
 }
 
 /// A built-in OpenAI-compatible preset (or Ollama's own API).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Preset {
     /// Ollama on this PC.
     Ollama,
@@ -168,11 +170,11 @@ pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-5";
 pub const MAX_FIELD_CHARS: usize = 512;
 
 /// A saved endpoint's number, unique in one settings file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EndpointId(pub u32);
 
 /// A saved service.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     /// Its number.
     pub id: EndpointId,
@@ -373,14 +375,16 @@ pub struct Ready {
 }
 
 /// A mode change waiting for the consent dialog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingConsent {
     mode: AssistMode,
     endpoint: Option<EndpointId>,
+    address: Option<String>,
 }
 
 /// The Settings card's state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct AssistSettings {
     mode: AssistMode,
     endpoints: Vec<Endpoint>,
@@ -389,7 +393,9 @@ pub struct AssistSettings {
     client_consent: bool,
     preview: bool,
     next_id: u32,
+    #[serde(skip)]
     pending: Option<PendingConsent>,
+    #[serde(skip)]
     test_text: Option<String>,
 }
 
@@ -454,6 +460,11 @@ impl AssistSettings {
     /// Whether the consent dialog is up.
     pub fn consent_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// The endpoint shown in the outstanding consent dialog.
+    pub fn consent_endpoint(&self) -> Option<&Endpoint> {
+        self.endpoint(self.pending.as_ref()?.endpoint?)
     }
 
     fn push(&mut self, endpoint: Endpoint) -> EndpointId {
@@ -703,11 +714,16 @@ impl AssistSettings {
             }
             return vec![SettingsEffect::Save];
         }
-        let service = match endpoint.and_then(|id| self.endpoint(id)) {
+        let target = endpoint.and_then(|id| self.endpoint(id));
+        let service = match target {
             Some(e) => e.name.clone(),
             None => text::MODE_CLIENT.to_lowercase(),
         };
-        self.pending = Some(PendingConsent { mode, endpoint });
+        self.pending = Some(PendingConsent {
+            mode,
+            endpoint,
+            address: target.map(Endpoint::consent_key),
+        });
         vec![SettingsEffect::AskConsent { service }]
     }
 
@@ -726,7 +742,11 @@ impl AssistSettings {
                 let Some(e) = pending.endpoint.and_then(|id| self.endpoint(id)) else {
                     return Vec::new();
                 };
-                self.consents.insert(e.consent_key());
+                let key = e.consent_key();
+                if pending.address.as_ref() != Some(&key) {
+                    return Vec::new();
+                }
+                self.consents.insert(key);
             }
         }
         self.change(pending.mode, pending.endpoint)
@@ -802,7 +822,7 @@ impl AssistSettings {
 fn clip(text: &str) -> String {
     text.trim()
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !purge_model::agent::is_hidden_char(*c))
         .take(MAX_FIELD_CHARS)
         .collect()
 }

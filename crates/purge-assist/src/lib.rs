@@ -74,7 +74,7 @@ pub type Outcome = Result<Answer, Failure>;
 #[derive(Debug)]
 pub struct Assistant {
     provider: Box<dyn Provider>,
-    outbox: Outbox,
+    outbox: Arc<Outbox>,
     limit: Duration,
 }
 
@@ -133,10 +133,10 @@ impl Assistant {
     ///
     /// The configuration cannot be used (an empty or odd model name, Ollama's own API on another
     /// host, a CLI path that is not a full path to an `.exe`).
-    pub fn new(config: ProviderConfig, outbox: Outbox) -> Result<Self, Failure> {
+    pub fn new(config: ProviderConfig, outbox: impl Into<Arc<Outbox>>) -> Result<Self, Failure> {
         Ok(Self {
             provider: provider::build(config)?,
-            outbox,
+            outbox: outbox.into(),
             limit: MAX_REQUEST_TIME,
         })
     }

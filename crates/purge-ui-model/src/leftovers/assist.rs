@@ -5,12 +5,71 @@
 
 use std::collections::HashMap;
 
-use purge_rpc::methods::CandidateRef;
+use purge_rpc::methods::{CandidateRef, CandidateRow};
 
-use super::LeftoversModel;
+use super::{LeftoverItem, LeftoversModel, LeftoversPhase};
 use crate::assist::AssistMark;
 
 impl LeftoversModel {
+    /// Refresh the current scan after a broker revision. Keep the current ticks and visibility;
+    /// newly discovered rows never inherit the broker's default ticks.
+    pub fn assist_refresh(
+        &mut self,
+        rows: Vec<CandidateRow>,
+        marks: &HashMap<CandidateRef, AssistMark>,
+    ) {
+        if self.phase != LeftoversPhase::Review {
+            return;
+        }
+        let old: HashMap<_, _> = self
+            .items
+            .iter()
+            .map(|item| (item.candidate_id, item))
+            .collect();
+        let expanded: HashMap<_, _> = self
+            .groups
+            .iter()
+            .map(|group| (group.name.clone(), group.expanded))
+            .collect();
+        let mut items = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let previous = old.get(&row.candidate_id);
+            if marks
+                .get(&row.candidate_id)
+                .is_some_and(|mark| mark.suggested)
+            {
+                if row.band == purge_model::Band::Safe {
+                    row.band = purge_model::Band::Likely;
+                }
+                row.preselected = false;
+            }
+            let mut item = LeftoverItem::from_row(
+                row,
+                self.options.describe_label,
+                self.options.current_user_sid.as_deref(),
+            );
+            item.kept = self.options.keep.keeps(item.kind, &item.display_name);
+            if let Some(previous) = previous {
+                item.refused = previous.refused;
+                item.refusal_reason.clone_from(&previous.refusal_reason);
+                item.evidence.clone_from(&previous.evidence);
+                item.blockers.clone_from(&previous.blockers);
+                item.checked = previous.checked && item.selectable();
+            }
+            items.push(item);
+        }
+        self.items = items;
+        if self.selected.is_some_and(|id| self.item(&id).is_none()) {
+            self.selected = None;
+        }
+        self.build_groups();
+        for group in &mut self.groups {
+            if let Some(&open) = expanded.get(&group.name) {
+                group.expanded = open;
+            }
+        }
+    }
+
     /// A warning's untick: unticks the item if it is ticked and records that the assistant did it.
     /// Returns whether the item was ticked and now is not. Never ticks anything.
     pub fn assist_untick(&mut self, id: &CandidateRef) -> bool {
@@ -38,6 +97,14 @@ impl LeftoversModel {
             }
             _ => false,
         }
+    }
+
+    /// Whether this warning can still restore a tick.
+    pub fn assist_can_retick(&self, id: &CandidateRef) -> bool {
+        self.assist_unticked.contains(id)
+            && self
+                .item(id)
+                .is_some_and(|item| item.selectable() && !item.checked)
     }
 
     /// Whether the item's row shows the "AI" mini-badge.
@@ -141,6 +208,35 @@ mod tests {
         model.set_checked(&id(1), false);
         assert!(!model.assist_undo_untick(&id(1)));
         assert!(ticked(&model).is_empty());
+    }
+
+    #[test]
+    fn a_revision_preserves_explicit_ticks_and_never_ticks_new_suggestions() {
+        let mut model = page();
+        model.phase = super::LeftoversPhase::Review;
+        model.set_checked(&id(2), true);
+        model.assist_untick(&id(1));
+        let marks = [(
+            id(9),
+            AssistMark {
+                suggested: true,
+                ..AssistMark::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+        model.assist_refresh(
+            vec![
+                row(1, Band::Likely, Category::AppFiles, true),
+                row(2, Band::Safe, Category::AppFiles, false),
+                row(9, Band::Safe, Category::AppFiles, true),
+            ],
+            &marks,
+        );
+        assert_eq!(ticked(&model), [2]);
+        let suggested = model.item(&id(9)).unwrap();
+        assert_eq!(suggested.wire_band, Band::Likely);
+        assert!(model.assist_can_retick(&id(1)));
     }
 
     #[test]

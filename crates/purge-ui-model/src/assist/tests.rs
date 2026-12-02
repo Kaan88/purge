@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use purge_model::agent::{
-    AssistOut, AssistOutSchema, Flag, FlagReason, ProbeDoc, ProbeSchema, ViewId,
+    AssistOut, AssistOutSchema, BlockerKind, Flag, FlagReason, ProbeDoc, ProbeSchema, ViewId,
 };
 use purge_model::{
     AdviceDoc, AdviceItem, AdviceReason, AdviceSchema, AdviceVerdict, Band, Category,
@@ -40,7 +40,7 @@ fn view(rev: u32) -> AgentViewResult {
             "place": {"base": "%APPDATA%", "rest": [{"text": rest}]},
             "band": band, "category": "AppData", "harm": "Low",
             "size_step": "small", "age_step": "unknown",
-            "evidence": [], "blockers": if band == "Blocked" { json!([{"kind": "InUse"}]) } else { json!([]) },
+            "evidence": [], "blockers": if band == "Blocked" { json!([{"kind": BlockerKind::InUse}]) } else { json!([]) },
             "ticked_by_default": band == "Safe"
         })
     };
@@ -741,6 +741,14 @@ fn the_scans_limits_hold_in_the_pane_too() {
             .iter()
             .filter(|r| matches!(r, AssistRequest::Annotate(_)))
             .count();
+        if !requests.is_empty() {
+            pane.on_annotated(Ok(AnnotateResult {
+                rev: 1,
+                applied: Vec::new(),
+                dropped: Vec::new(),
+                changed: Vec::new(),
+            }));
+        }
     }
     assert_eq!(sent, MAX_ANNOTATE_CALLS as usize);
     assert!(pane.cards().contains(&Card::Notice(text::LIMIT_REACHED)));
@@ -1072,6 +1080,20 @@ fn consent_is_per_address_and_forgotten_when_it_changes() {
     ));
     s.on_consent(true);
     assert_eq!(s.ready().unwrap().reach, Reach::OutsideClient);
+}
+
+#[test]
+fn an_open_consent_cannot_approve_a_changed_address() {
+    let mut settings = AssistSettings::new();
+    let id = settings.add_custom("My service", "https://one.example/v1", "m");
+    assert!(matches!(
+        settings.select(id).as_slice(),
+        [SettingsEffect::AskConsent { .. }]
+    ));
+    settings.set_address(id, "https://two.example/v1");
+    assert!(settings.on_consent(true).is_empty());
+    assert_eq!(settings.mode(), AssistMode::Off);
+    assert!(!settings.has_consent(id));
 }
 
 #[test]

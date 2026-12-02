@@ -310,6 +310,11 @@ impl AssistPane {
         self.pending.is_some() || self.open_broker_calls != 0
     }
 
+    /// A proposal has been handed to the broker and is settling.
+    pub fn broker_busy(&self) -> bool {
+        self.open_broker_calls != 0
+    }
+
     /// "Review unproven items".
     pub fn review(&mut self, settings: &AssistSettings) -> Vec<AssistRequest> {
         self.start(Pending::Prepare(Task::Review), settings)
@@ -450,6 +455,24 @@ impl AssistPane {
     /// The request text is built. With the preview on it is shown first; otherwise it is sent, if the
     /// settings still allow it.
     pub fn on_prepared(&mut self, request: &str, settings: &AssistSettings) -> Vec<AssistRequest> {
+        self.prepared(request, settings, false)
+    }
+
+    /// Require a preview even for local services and previously saved preferences.
+    pub fn on_prepared_for_preview(
+        &mut self,
+        request: &str,
+        settings: &AssistSettings,
+    ) -> Vec<AssistRequest> {
+        self.prepared(request, settings, true)
+    }
+
+    fn prepared(
+        &mut self,
+        request: &str,
+        settings: &AssistSettings,
+        required: bool,
+    ) -> Vec<AssistRequest> {
         let Some(Pending::Prepare(task)) = self.pending.clone() else {
             return Vec::new();
         };
@@ -458,7 +481,7 @@ impl AssistPane {
             self.state = Some(PaneState::NotSetUp);
             return Vec::new();
         };
-        if ready.preview {
+        if required || ready.preview {
             self.pending = Some(Pending::Preview(task, request.to_owned()));
             self.state = Some(PaneState::Preview);
             return vec![AssistRequest::ShowPreview {

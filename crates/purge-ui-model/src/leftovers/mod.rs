@@ -784,6 +784,7 @@ impl LeftoversModel {
         if let Some(item) = self.items.iter_mut().find(|i| &i.candidate_id == id)
             && item.selectable()
         {
+            self.assist_unticked.remove(id);
             item.checked = value;
         }
     }
@@ -801,8 +802,10 @@ impl LeftoversModel {
         for i in members {
             let item = &mut self.items[i];
             if all {
+                self.assist_unticked.remove(&item.candidate_id);
                 item.checked = false;
             } else if item.selectable() && item.look == Look::Safe {
+                self.assist_unticked.remove(&item.candidate_id);
                 item.checked = true;
             }
         }
@@ -818,6 +821,7 @@ impl LeftoversModel {
             && let Some(item) = self.items.iter_mut().find(|i| i.candidate_id == id)
             && item.selectable()
         {
+            self.assist_unticked.remove(&id);
             item.checked = !item.checked;
         }
         self.select(id)
@@ -977,6 +981,7 @@ impl LeftoversModel {
     }
 
     fn start_loading(&mut self, progress: &str) {
+        self.assist_unticked.clear();
         self.rescan_offered = false;
         self.rescan_message = None;
         self.error = None;
