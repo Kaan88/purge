@@ -115,6 +115,8 @@ pub struct ConsentApp<D: Desk> {
     grip: Option<f32>,
     /// The blank frame is drawn; the window is hidden at the next wake.
     hide: bool,
+    /// Held for this window's lifetime, on its owning thread.
+    queued_close_filter: Option<topwindow::QueuedCloseFilter>,
     /// Dialogs the desk was told are up.
     #[cfg(feature = "rig-panic")]
     shown: u32,
@@ -176,6 +178,7 @@ impl<D: Desk> ConsentApp<D> {
             pressed: None,
             grip: None,
             hide: false,
+            queued_close_filter: None,
             #[cfg(feature = "rig-panic")]
             shown: 0,
             #[cfg(feature = "rig-panic")]
@@ -432,10 +435,20 @@ impl<D: Desk> App for ConsentApp<D> {
     type Message = Msg;
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        // The pinned toolkit's host owns the EventLoopBuilder and does not expose with_msg_hook.
+        // Filter this HWND at queue retrieval instead, before the window can show a prompt.
+        let Some((hwnd, filter)) = Self::hwnd(cx).and_then(|hwnd| {
+            topwindow::QueuedCloseFilter::install(hwnd)
+                .ok()
+                .map(|filter| (hwnd, filter))
+        }) else {
+            // Treat a missing filter like any other failure to create the toolkit window.
+            cx.exit();
+            return;
+        };
+        self.queued_close_filter = Some(filter);
         self.desk.started(cx.proxy());
-        if let Some(hwnd) = Self::hwnd(cx) {
-            self.desk.window(hwnd);
-        }
+        self.desk.window(hwnd);
         cx.window().set_resizable(false);
         // The close box only: a dialog is not put away on the taskbar, where it could not be
         // drawn (review S8), and it has one size.
@@ -507,7 +520,8 @@ impl<D: Desk> App for ConsentApp<D> {
                 // shown is drawn again now that it is.
                 cx.request_redraw_all();
             }
-            // The close box of the system, Alt+F4, the taskbar: Cancel.
+            // Direct close (including Alt+F4 via the keyboard hook): Cancel. The custom close box
+            // cancels through the pointer path; the taskbar's queued close is filtered.
             Event::CloseRequested => {
                 let did = self.open.as_mut().map(|o| o.prompt.cancel());
                 match did {
