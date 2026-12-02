@@ -892,6 +892,10 @@ fn run_user_refused_by_the_window_fails_as_the_broker_ending() {
         Medium::with(route_of(Route::Medium, local, None)),
     );
     let mut c = UninstallController::new();
+    c.set_start_values(StartValues {
+        watch: Some(true),
+        ..StartValues::default()
+    });
     begin(&mut rig, &mut c);
     rig.next_confirmation();
     // Answered without the rig: the RunUser request is the window's to refuse.
@@ -900,6 +904,7 @@ fn run_user_refused_by_the_window_fails_as_the_broker_ending() {
     let requests = c.on_watch(Ok(fixture("pipe.uninstall.watch.result")));
     assert!(matches!(requests[..], [PipelineRequest::RunUser { .. }]));
     assert!(c.on_run_user_without_broker().is_empty());
+    assert!(c.watch().text().is_none());
     assert!(!c.is_busy());
     assert!(
         c.notices()
