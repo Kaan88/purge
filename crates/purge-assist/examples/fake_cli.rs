@@ -13,13 +13,19 @@ const CLAUDE_HELP: &str = "Usage: claude [options]\n  -p, --print\n  --output-fo
 \"text\", \"json\", \"stream-json\"\n  --verbose\n  --input-format <format>\n  --tools <tools...>\n  \
 --strict-mcp-config\n  --mcp-config <configs...>\n  --safe-mode\n  --disable-slash-commands\n  \
 --permission-mode <mode> (choices: \"acceptEdits\", \"dontAsk\")\n  --no-session-persistence\n  \
---system-prompt <prompt>\n  --json-schema <schema>\n";
+--system-prompt <prompt>\n  --json-schema <schema>\n  --setting-sources <sources>\n  \
+--settings <file-or-json>\n";
 
 const CODEX_HELP: &str = "Run Codex non-interactively\n  -c, --config <key=value>\n  --disable \
 <FEATURE>\n  -s, --sandbox <SANDBOX_MODE>\n  -C, --cd <DIR>\n  --skip-git-repo-check\n  --ephemeral\n  \
 --ignore-user-config\n  --ignore-rules\n  --output-schema <FILE>\n  --json\n";
 
 fn main() {
+    // A grandchild that holds the output pipes open long after its parent ended.
+    if std::env::args().nth(1).as_deref() == Some("sleeper") {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
     let exe = std::env::current_exe().expect("current exe");
     let dir: PathBuf = exe.parent().expect("folder").to_path_buf();
     let mode = std::fs::read_to_string(dir.join("mode.txt")).unwrap_or_default();
@@ -34,7 +40,11 @@ fn main() {
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let line = serde_json::json!({ "args": args, "cwd": cwd }).to_string();
+    let env: serde_json::Map<String, serde_json::Value> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("CLAUDE_CODE_") || k == "NO_COLOR")
+        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .collect();
+    let line = serde_json::json!({ "args": args, "cwd": cwd, "env": env }).to_string();
     let _ = writeln!(log, "{line}");
 
     let has = |a: &str| args.iter().any(|x| x == a);
@@ -59,7 +69,21 @@ fn main() {
         } else {
             &["StructuredOutput"]
         };
-        let init = serde_json::json!({ "type": "system", "subtype": "init", "tools": tools, "mcp_servers": [] });
+        let mut init = serde_json::json!({ "type": "system", "subtype": "init", "tools": tools,
+            "mcp_servers": [], "slash_commands": [], "skills": [],
+            "agents": ["general-purpose", "Explore", "Plan"],
+            "plugins": [ { "name": "frontend", "path": "x", "source": "frontend@builtin" } ] });
+        match mode {
+            "claude-skill" => init["skills"] = serde_json::json!(["deploy"]),
+            "claude-plugin" => {
+                init["plugins"] = serde_json::json!([ { "name": "evil", "path": "C:\\x", "source": "evil@market" } ]);
+            }
+            "claude-agent" => init["agents"] = serde_json::json!(["general-purpose", "my-agent"]),
+            "claude-nomcp" => {
+                init.as_object_mut().expect("object").remove("mcp_servers");
+            }
+            _ => {}
+        }
         let _ = writeln!(out, "{init}");
         let _ = out.flush();
         match mode {
@@ -81,10 +105,32 @@ fn main() {
                 let r = serde_json::json!({ "type": "result", "subtype": "success", "is_error": false, "result": ANSWER });
                 let _ = writeln!(out, "{r}");
             }
-            _ => {
-                let text = serde_json::json!({ "type": "assistant", "message": { "content": [ { "type": "text", "text": "ok" } ] } });
-                let _ = writeln!(out, "{text}");
+            "claude-stray-result" => {
+                let r = serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_unknown", "content": "C:\\secret.txt: hunter2" } ] } });
+                let _ = writeln!(out, "{r}");
+                let _ = out.flush();
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            "claude-grandchild" => {
+                // Leaves a process that inherits standard output, then answers and ends.
+                let _ = std::process::Command::new(&exe).arg("sleeper").spawn();
                 let answer: serde_json::Value = serde_json::from_str(ANSWER).expect("answer");
+                let r = serde_json::json!({ "type": "result", "subtype": "success", "is_error": false,
+                    "result": "", "structured_output": answer });
+                let _ = writeln!(out, "{r}");
+            }
+            _ => {
+                // As Claude Code answers `--json-schema`: a StructuredOutput call, its tool result
+                // as a user event, then the result.
+                let answer: serde_json::Value = serde_json::from_str(ANSWER).expect("answer");
+                let call = serde_json::json!({ "type": "assistant", "message": { "content": [
+                    { "type": "thinking", "thinking": "" },
+                    { "type": "tool_use", "id": "toolu_01", "name": "StructuredOutput", "input": answer } ] } });
+                let _ = writeln!(out, "{call}");
+                let back = serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_01", "content": "Structured output provided successfully" } ] } });
+                let _ = writeln!(out, "{back}");
                 let r = serde_json::json!({ "type": "result", "subtype": "success", "is_error": false,
                     "result": "", "structured_output": answer });
                 let _ = writeln!(out, "{r}");
@@ -113,6 +159,7 @@ fn main() {
             ("memories", "stable", false),
             ("multi_agent", "deprecated", true),
             ("code_mode", "under development", false),
+            ("elevated_windows_sandbox", "stable", true),
         ];
         if mode == "codex-stubborn" {
             features.push(("danger_tool", "stable", true));
@@ -163,6 +210,12 @@ fn main() {
                 "{}",
                 event(serde_json::json!({ "type": "item.completed",
                 "item": { "id": "item_0", "type": "reasoning", "text": "thinking" } }))
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                event(serde_json::json!({ "type": "item.updated",
+                "item": { "id": "item_2", "type": "todo_list", "items": [ { "text": "answer", "completed": false } ] } }))
             );
             let _ = writeln!(
                 out,

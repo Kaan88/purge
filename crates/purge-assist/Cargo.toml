@@ -24,7 +24,9 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Security_Credentials",
     "Win32_Networking_WinHttp",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 
