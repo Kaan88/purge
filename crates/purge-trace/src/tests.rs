@@ -810,3 +810,24 @@ impl Rng {
         self.next() as u8
     }
 }
+
+#[test]
+fn pending_removals_bound_the_number_of_end_of_watch_probes() {
+    use crate::reduce::MAX_REMOVALS;
+    use std::cell::Cell;
+
+    let mut reducer = Reducer::new(config());
+    for i in 0..MAX_REMOVALS + 1 {
+        reducer.push(&fixture::delete(ROOT, i as u64, &v(&format!(r"leftovers\{i}"))).raw());
+    }
+    let probes = Cell::new(0);
+    let doc = reducer.finish(0, &|_| {
+        probes.set(probes.get() + 1);
+        false
+    });
+    assert_eq!(probes.get(), MAX_REMOVALS);
+    assert_eq!(doc.cleared[0].removed as usize, MAX_REMOVALS);
+    assert_eq!(doc.unresolved, 1);
+    assert_eq!(doc.state, TraceState::WatchedWithGaps);
+    assert_eq!(doc.validate(), Ok(()));
+}

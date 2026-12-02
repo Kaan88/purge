@@ -935,6 +935,68 @@ pub struct WriterLock {
     _file: File,
 }
 
+/// A file removed during a watch may still exist. Only an absent component on a fixed NTFS
+/// or ReFS volume proves absence. Each component is opened relative to the preceding handle
+/// with reparse points opened as objects, so an uninstaller cannot redirect the probe.
+pub fn trace_path_may_exist(path: &str) -> bool {
+    let Some((root, tail)) = path.split_at_checked(3) else {
+        return true;
+    };
+    if !root.as_bytes()[0].is_ascii_alphabetic()
+        || &root.as_bytes()[1..] != b":\\"
+        || tail.is_empty()
+    {
+        return true;
+    }
+    let root = Path::new(root);
+    if !purge_win::sid::on_local_fixed_drive(root) {
+        return true;
+    }
+    let Ok(volume) = purge_win::fs::volume_info(root) else {
+        return true;
+    };
+    if !volume.is_fixed()
+        || !(volume.fs_name.eq_ignore_ascii_case("NTFS")
+            || volume.fs_name.eq_ignore_ascii_case("ReFS"))
+    {
+        return true;
+    }
+    let Ok(root) = FileHandle::open(root) else {
+        return true;
+    };
+    let mut parent: Option<OwnedHandle> = None;
+    let mut names = tail.split('\\').peekable();
+    while let Some(name) = names.next() {
+        if !at::plain_leaf(name) {
+            return true;
+        }
+        let base = parent
+            .as_ref()
+            .map_or_else(|| root.as_handle(), AsHandle::as_handle);
+        let child = match at::open_at(
+            &base,
+            name,
+            at::Open {
+                access: at::FILE_READ_ATTRIBUTES,
+                share: at::SHARE_ALL,
+                create: None,
+                kind: at::Kind::File,
+            },
+        ) {
+            Ok(child) => child,
+            Err(FsError::NotFound) => return false,
+            Err(_) => return true,
+        };
+        if names.peek().is_none()
+            || !at::facts(&child).is_ok_and(|facts| facts.is_dir && facts.reparse_tag == 0)
+        {
+            return true;
+        }
+        parent = Some(child);
+    }
+    true
+}
+
 /// What a listing of the sessions directory found.
 #[derive(Debug, Default)]
 pub struct SessionListing {
@@ -1276,12 +1338,20 @@ impl StorageRoots {
     fn try_lock_writer(&self) -> Result<Option<WriterLock>, StorageError> {
         let layout = self.layout()?;
         let sessions = &layout.sessions;
-        let path = sessions.path.join(WRITER_LOCK_FILE);
+        self.try_lock_file(sessions, WRITER_LOCK_FILE)
+    }
+
+    fn try_lock_file(
+        &self,
+        dir: &CheckedDir,
+        name: &str,
+    ) -> Result<Option<WriterLock>, StorageError> {
+        let path = dir.path.join(name);
         let sddl = self.policy.sddl_for(ObjectKind::StoreFile);
         let open = |create: Option<&str>| {
             at::open_at(
-                &sessions.handle,
-                WRITER_LOCK_FILE,
+                &dir.handle,
+                name,
                 at::Open {
                     access: at::GENERIC_READ | at::READ_CONTROL,
                     share: at::SHARE_NONE,
@@ -1304,7 +1374,7 @@ impl StorageRoots {
                 },
                 Err(e) => return Err(io("open", &path, e)),
             };
-            let (file, _) = self.verify_file(sessions, &path, ObjectKind::StoreFile, handle)?;
+            let (file, _) = self.verify_file(dir, &path, ObjectKind::StoreFile, handle)?;
             return Ok(Some(WriterLock { _file: file }));
         }
         Err(io("create", &path, FsError::AlreadyExists))

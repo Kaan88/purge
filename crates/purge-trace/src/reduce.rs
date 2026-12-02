@@ -62,6 +62,8 @@ use crate::tree::{Root, Rules, Tree};
 pub const MAX_TRACKED: usize = 4 * MAX_TRACE_ENTRIES;
 /// Most links waiting for their new name.
 pub const MAX_PENDING: usize = 10_000;
+/// Most distinct removed paths and keys retained for end-of-watch existence probes.
+pub const MAX_REMOVALS: usize = 4_096;
 /// Bytes of [`MAX_TRACE_BYTES`] that `cleared` may not take: kept for `created` (review S4).
 pub const CREATED_RESERVE: usize = 1 << 20;
 /// Most image names remembered per container to name the busiest; the count goes on past it.
@@ -160,6 +162,7 @@ pub struct Reducer {
     unresolved: u64,
     over_created: u64,
     over_cleared: u64,
+    over_removals: u64,
 }
 
 impl Reducer {
@@ -183,6 +186,7 @@ impl Reducer {
             unresolved: 0,
             over_created: 0,
             over_cleared: 0,
+            over_removals: 0,
         }
     }
 
@@ -534,6 +538,10 @@ impl Reducer {
             }
             return;
         }
+        if self.removals.len() >= MAX_REMOVALS {
+            self.over_removals = self.over_removals.saturating_add(1);
+            return;
+        }
         let Some(container) = parent(&target).filter(TraceTarget::is_canonical) else {
             self.unresolve();
             return;
@@ -584,7 +592,10 @@ impl Reducer {
             processes: self.tree.processes(),
             foreign_children: self.tree.foreign_children(),
             unparsed: self.unparsed,
-            unresolved: self.unresolved.saturating_add(self.pending.len() as u64),
+            unresolved: self
+                .unresolved
+                .saturating_add(self.pending.len() as u64)
+                .saturating_add(self.over_removals),
             created: Vec::new(),
             cleared: Vec::new(),
             omitted: TraceOmitted {
@@ -641,7 +652,12 @@ impl Reducer {
                 doc.created.push(entry);
             }
         }
-        if doc.lost > 0 || doc.unparsed > 0 || doc.omitted.cleared > 0 || self.mem.starved() {
+        if doc.lost > 0
+            || doc.unparsed > 0
+            || doc.omitted.cleared > 0
+            || self.over_removals > 0
+            || self.mem.starved()
+        {
             doc.state = TraceState::WatchedWithGaps;
         }
         doc
