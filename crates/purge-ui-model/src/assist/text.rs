@@ -19,6 +19,7 @@ pub const MODE_ONLINE: &str = "Online service";
 pub const MODE_CLIENT: &str = "Outside client";
 pub const MCP_UNAVAILABLE: &str = "Purge could not start the outside client bridge.";
 pub const MCP_COPY_FAILED: &str = "Purge could not copy the MCP config.";
+pub const MCP_EXE_MISSING: &str = "Purge cannot find purge-mcp.exe in the Purge folder.";
 pub const MCP_COPIED: &str = "MCP config copied.";
 pub const MCP_SENT: &str = "The leftover list includes the program's name, publisher and version. It describes each leftover's shortened location, rating, rough size and age, and why Purge kept or offered it.";
 pub const MCP_TERMS: &str = "The outside client decides where it sends the leftover list and what it keeps. Purge keeps a copy in the outbox.";

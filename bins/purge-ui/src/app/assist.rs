@@ -428,16 +428,12 @@ impl PurgeApp {
         }
         match control.0 {
             "CopyMcpConfigButton" if a.settings.mode() == AssistMode::OutsideClient => {
-                let copied = crate::mcp_bridge::config()
-                    .is_some_and(|config| platform::set_clipboard_text(&config));
-                self.toast(
-                    cx,
-                    if copied {
-                        text::MCP_COPIED
-                    } else {
-                        text::MCP_COPY_FAILED
-                    },
-                );
+                let message = match crate::mcp_bridge::config() {
+                    Some(config) if platform::set_clipboard_text(&config) => text::MCP_COPIED,
+                    Some(_) => text::MCP_COPY_FAILED,
+                    None => text::MCP_EXE_MISSING,
+                };
+                self.toast(cx, message);
             }
             "OpenAssistantSettings" => {
                 let v = &mut self.view;
