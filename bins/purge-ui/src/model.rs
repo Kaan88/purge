@@ -864,6 +864,7 @@ pub struct Model {
     pub history: History,
     pub quarantine: Quarantine,
     pub settings: Settings,
+    pub assist: crate::link::assist::AssistantUi,
     /// M4-EXT-UI: the records card and the one-time bar.
     pub records: Records,
     /// Where the window's data comes from (`link` sets it once the startup has answered).
@@ -934,6 +935,7 @@ impl Model {
                 },
                 packs: Packs::Reading,
             },
+            assist: crate::link::assist::AssistantUi::new(sample),
             records: Records::new(crate::clock::now, |_| false, prefs.records_bar_seen),
             mode: if sample { Mode::Sample } else { Mode::Starting },
             level: None,

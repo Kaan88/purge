@@ -34,6 +34,7 @@ use purge_ui_model::pipeline::{LaunchResult, LaunchState, RemovedRequest};
 use purge_ui_model::programs::page::{IconWanted, ProgramsRequest};
 use purge_ui_model::programs::{EngineState, ProgramEntry, ProgramIcon};
 
+pub(crate) mod assist;
 mod flow;
 // ---- UI-PAGES2: the History and Quarantine pages (`pages2`) ----
 mod pages2;
@@ -356,6 +357,7 @@ pub struct Link {
     flow: flow::Seen,
     /// UI-PAGES2: the History and Quarantine pages' calls.
     pages: pages2::Pages,
+    assist: assist::Work,
 }
 
 impl Link {
@@ -364,14 +366,12 @@ impl Link {
         let (tx, rx) = channel();
         // The host's proxy may not be shareable across threads: one at a time is enough.
         let wake = Mutex::new(wake);
-        let sink = Sink::new(
-            tx,
-            Arc::new(move || {
-                if let Ok(w) = wake.lock() {
-                    w();
-                }
-            }),
-        );
+        let wake: purge_client::Wake = Arc::new(move || {
+            if let Ok(w) = wake.lock() {
+                w();
+            }
+        });
+        let sink = Sink::new(tx, wake.clone());
         Link {
             rx,
             sink,
@@ -385,6 +385,7 @@ impl Link {
             broker: BrokerHub::default(),
             flow: flow::Seen::default(),
             pages: pages2::Pages::default(),
+            assist: assist::Work::new(wake),
         }
     }
 
@@ -427,6 +428,7 @@ impl Link {
             busy |= self.flow_pump(model);
             // UI-PAGES2.
             busy |= self.pages_pump(model);
+            busy |= self.assist_pump(model);
             if !busy {
                 break;
             }
@@ -574,6 +576,9 @@ impl Link {
     }
 
     fn on_reply(&mut self, model: &mut Model, call: CallId, result: Result<Answer, ClientError>) {
+        let Some(result) = self.assist_reply(model, call, result) else {
+            return;
+        };
         if self.icons.in_flight == Some(call) {
             self.icons.in_flight = None;
         }

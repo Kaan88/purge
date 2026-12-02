@@ -2383,12 +2383,14 @@ version = "0.2.0-beta.3"
 dependencies = [
  "mdshared-app",
  "mdshared-ui",
+ "purge-assist",
  "purge-client",
  "purge-model",
  "purge-rpc",
  "purge-ui-model",
  "serde",
  "serde_json",
+ "sha2",
  "windows-sys 0.61.2",
 ]
 
