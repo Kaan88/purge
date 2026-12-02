@@ -39,6 +39,9 @@
 //!   (windows-service-stats) changes in place, never additions or removals, under three Windows-owned keys:
 //!   Delivery Optimization's S-1-5-20 `Usage`, W32Time `SecureTimeLimits`, AuthRoot `AutoUpdate` values
 //!   (`is_windows_service_stats`);
+//!   (hive-log) a loaded user hive's transaction log (`ntuser.dat.LOG1|2`, `UsrClass.dat.LOG1|2`, `is_user_hive_log`)
+//!   changed in size and/or LastWriteTime only, never added, removed or changed otherwise: the registry's own
+//!   write-ahead log, written for any registry write by anyone; what was written is diffed key by key;
 //!   (ambient) the ambient set: with an M2 set (`purge.rig.m2ambient/1`) only the exact op and
 //!   record seen in the null runs, or its token pattern, never a subtree; (parent) a directory whose only change is
 //!   its LastWriteTime, or a key whose only changes are LastWriteTime / value count / subkey count, when an
@@ -879,7 +882,8 @@ fn is_windows_service_stats(c: &Change) -> bool {
         return false;
     }
     let s: Vec<&str> = c.path.split('\\').collect();
-    const DO: [&str; 8] = ["HKU", "S-1-5-20", "Software", "Microsoft", "Windows", "CurrentVersion", "DeliveryOptimization", "Usage"];
+    const DO: [&str; 8] =
+        ["HKU", "S-1-5-20", "Software", "Microsoft", "Windows", "CurrentVersion", "DeliveryOptimization", "Usage"];
     const AR: [&str; 6] = ["HKLM", "SOFTWARE", "Microsoft", "SystemCertificates", "AuthRoot", "AutoUpdate"];
     if segs_eq(&s, &DO) || (c.rec == 'V' && segs_eq(&s, &AR)) {
         return true;
@@ -1001,6 +1005,14 @@ fn is_engine_rp_created(c: &Change) -> bool {
             && b[0].is_ascii_alphabetic()
             && c.path[1..].eq_ignore_ascii_case(":\\System Volume Information");
     }
+    c.op == '~' && c.rec == 'F' && only_changes(c, &["size ", "mtime "]) && is_user_hive_log(&c.path)
+}
+
+/// The hive-log class (e2e-dc1 7zip, DECISIONS 2026-12-01): a user hive's transaction log, changed in size and/or
+/// LastWriteTime only. The configuration manager appends to it on every write to the loaded hive, by Windows or by
+/// Purge alike, and truncates it when it flushes; the writes themselves show as key and value records of the diff,
+/// which this class does not cover. An added, removed or otherwise changed log, or the hive file, stays collateral.
+fn is_hive_log(c: &Change) -> bool {
     c.op == '~' && c.rec == 'F' && only_changes(c, &["size ", "mtime "]) && is_user_hive_log(&c.path)
 }
 
@@ -1638,6 +1650,8 @@ pub fn check(cx: &Ctx) -> Result<ExecdiffReport> {
             Some("windows-prefetch")
         } else if is_windows_service_stats(c) {
             Some("windows-service-stats")
+        } else if is_hive_log(c) {
+            Some("hive-log")
         } else if cx.ambient.and_then(|m| m.matches_change(c, &t)).is_some() {
             Some("ambient")
         } else if stale_dir_time(c, before_ft) {
@@ -2548,8 +2562,18 @@ mod tests {
             chgx('~', 'F', "C:\\Windows\\SoftwareDistribution\\DeliveryOptimization\\x", &["mtime 1->2"]),
             chgx('~', 'K', AR, &["lwt 1->2"]),
             chgx('~', 'V', "HKLM\\SOFTWARE\\Microsoft\\SystemCertificates\\AuthRoot\\Certificates", &["hash 1->2"]),
-            chgx('~', 'V', "HKU\\S-1-5-20\\Software\\Microsoft\\Windows\\CurrentVersion\\DeliveryOptimization", &["hash 1->2"]),
-            chgx('~', 'V', "HKU\\S-1-5-21-1-2-3-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\DeliveryOptimization\\Usage", &["hash 1->2"]),
+            chgx(
+                '~',
+                'V',
+                "HKU\\S-1-5-20\\Software\\Microsoft\\Windows\\CurrentVersion\\DeliveryOptimization",
+                &["hash 1->2"],
+            ),
+            chgx(
+                '~',
+                'V',
+                "HKU\\S-1-5-21-1-2-3-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\DeliveryOptimization\\Usage",
+                &["hash 1->2"],
+            ),
             chgx('~', 'V', "HKLM\\SYSTEM\\CurrentControlSet\\Services\\W32Time\\Config", &["hash 1->2"]),
             chgx('~', 'V', "HKLM\\SYSTEM\\CurrentControlSet\\Services\\W32Time", &["hash 1->2"]),
         ];
@@ -2625,6 +2649,61 @@ mod tests {
         let got: Vec<(String, String)> = r.collateral.iter().map(|c| (c.change.clone(), c.path.clone())).collect();
         assert!(got.iter().any(|g| g.0 == "-F" && g.1.ends_with("OLD.EXE-22222222.pf")), "{got:#?}");
         assert!(r.unexplained.iter().any(|u| u.path.ends_with("NEW.EXE-11111111.pf")), "{:#?}", r.unexplained);
+    }
+
+    fn hive_log_snaps(t: &mut String, after: bool) {
+        write_d(t, "C:\\Users", 0x10, 1, 0);
+        write_d(t, "C:\\Users\\tester", 0x10, 1, 0);
+        write_f(
+            t,
+            "C:\\Users\\tester\\ntuser.dat.LOG2",
+            if after { 262_144 } else { 131_072 },
+            0x22,
+            if after { 2 } else { 1 },
+            0,
+        );
+        // The hive itself and another log name: never the class.
+        write_f(t, "C:\\Users\\tester\\ntuser.dat", if after { 2 } else { 1 }, 0x22, 1, 0);
+        write_f(t, "C:\\Users\\tester\\ntuser.dat.LOG3", if after { 2 } else { 1 }, 0x22, 1, 0);
+    }
+
+    #[test]
+    fn hive_log_size_changes_are_authorised_without_a_restore_point() {
+        let r = run(Case { var: Var { extra: Some(hive_log_snaps), ..Default::default() }, ..Default::default() });
+        assert_eq!(r.counts.authorised.get("hive-log").copied(), Some(1), "{:?}", r.counts.authorised);
+        let got: Vec<&str> = r.collateral.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(got.len(), 2, "{got:#?}");
+        assert!(
+            got.iter().any(|p| p.ends_with("ntuser.dat")) && got.iter().any(|p| p.ends_with("ntuser.dat.LOG3")),
+            "{got:#?}"
+        );
+        assert!(!r.ok);
+    }
+
+    #[test]
+    fn hive_log_class_is_size_and_mtime_changes_only() {
+        let yes = [
+            chgx('~', 'F', "C:\\Users\\tester\\ntuser.dat.LOG2", &["size 131072->262144"]),
+            chgx('~', 'F', "C:\\Users\\tester\\NTUSER.DAT.LOG1", &["size 0->1", "mtime 1->2"]),
+            chgx('~', 'F', "C:\\Users\\tester\\AppData\\Local\\Microsoft\\Windows\\UsrClass.dat.LOG1", &["mtime 1->2"]),
+        ];
+        for c in &yes {
+            assert!(is_hive_log(c), "{c:?}");
+        }
+        let no = [
+            chgx('-', 'F', "C:\\Users\\tester\\ntuser.dat.LOG2", &[]),
+            chg('+', 'F', "C:\\Users\\tester\\ntuser.dat.LOG2"),
+            chgx('~', 'F', "C:\\Users\\tester\\ntuser.dat.LOG2", &["size 1->2", "sha256 a->b"]),
+            chgx('~', 'F', "C:\\Users\\tester\\ntuser.dat.LOG2", &["attrs 32->0"]),
+            chgx('~', 'F', "C:\\Users\\tester\\ntuser.dat", &["size 1->2"]),
+            chgx('~', 'F', "C:\\Users\\tester\\ntuser.dat.LOG3", &["size 1->2"]),
+            chgx('~', 'F', "C:\\Users\\tester\\Documents\\ntuser.dat.LOG1", &["size 1->2"]),
+            chgx('~', 'F', "C:\\ProgramData\\ntuser.dat.LOG1", &["size 1->2"]),
+            chgx('~', 'D', "C:\\Users\\tester\\ntuser.dat.LOG1", &["mtime 1->2"]),
+        ];
+        for c in &no {
+            assert!(!is_hive_log(c), "{c:?}");
+        }
     }
 
     struct Case {

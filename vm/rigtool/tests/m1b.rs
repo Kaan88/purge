@@ -891,9 +891,12 @@ fn execdiff_restore_point_records_only_when_created() {
         for s in ["HarddiskVolumeSnapshot2", "0001", "134395554330118898"] {
             assert!(u.contains(s), "{rp}: {s} not unexplained: {u}");
         }
-        for s in ["SPP", "SystemRestore", "SessionNumber", "System Volume Information", "ntuser.dat.LOG2"] {
+        for s in ["SPP", "SystemRestore", "SessionNumber", "System Volume Information"] {
             assert!(c.contains(s), "{rp}: {s} not collateral: {c}");
         }
+        // A hive log's size change is its own class, restore point or not (DECISIONS 2026-12-01).
+        assert!(!c.contains("ntuser.dat.LOG2"), "{rp}: {c}");
+        assert_eq!(rep["counts"]["authorised"]["hive-log"], 1, "{rp}: {rep:#}");
         assert!(!c.contains("Epoch") && !c.contains("wfpdiag"), "{rp}: {c}");
     }
     // Created, but a record removed: a removal is never the restore point's.

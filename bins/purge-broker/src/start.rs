@@ -4,9 +4,10 @@
 //! | Order | Check | Failure |
 //! |---|---|---|
 //! | 0 | [`restrict_dll_search`] is the first call of `main`; a failure is [`StartFailure::InstallUntrusted`] | [`StartFailure::InstallUntrusted`] |
+//! | 0b | [`pin_machine_environment`], right after the working-directory restriction: the caller's environment is dropped whole, then replaced by the machine block (`purge_inventory::runner::uninstaller_environment`, with `SystemRoot`/`windir`/`SystemDrive` from the running Windows and `USERNAME` from the token), `TEMP`/`TMP` in `<Windows>\SystemTemp` or else the Windows directory (either admin-only), and read back (T7) | [`StartFailure::InstallUntrusted`] |
 //! | 1 | The process token is elevated | [`StartFailure::NotElevated`] |
 //! | 2 | Own directory (of the running executable): plain drive path, no reparse point on it, on the system volume, every ancestor writable by administrators only (`purge_win::secure::trusted_install_dir`); the executable itself admin-only writable; `<own directory>\kb` passes the directory rule too | [`StartFailure::InstallUntrusted`] |
-//! | 3 | Data root `<ProgramData>\Purge`, `ProgramData` from the machine (`purge_win::known_folders::machine_program_data`), passes the same directory rule, and `StorageRoots::check` passes on it | [`StartFailure::StoreIntegrity`] |
+//! | 3 | Data root `<ProgramData>\Purge`, `ProgramData` from the machine (`purge_win::known_folders::machine_program_data`), passes the same directory rule, `StorageRoots::check` passes on it, and `sessions\index.json`, if present, passes the `Index` rule (`StorageRoots::check_index_at_start`, nothing renamed aside) | [`StartFailure::StoreIntegrity`] |
 //! | 2b | The client image `<own directory>\Purge.exe` (what the pipe peer check compares with, design 3.3) is admin-only writable, and so is every file directly in `<own directory>\kb\baselines` (review M3-R1 S7: a file moved into a checked directory keeps its own descriptor) | [`StartFailure::InstallUntrusted`] |
 //! | 4 | KB and baselines are `<own directory>\kb`; `PURGE_KB_DIR` is not read | (none) |
 //!
@@ -235,6 +236,8 @@ impl StartFacts for LiveFacts {
     fn open_store(&self, data_root: &Path) -> Result<StorageRoots, String> {
         let roots = StorageRoots::new(data_root).map_err(|e| e.to_string())?;
         roots.check().map_err(|e| e.to_string())?;
+        // The index too, without renaming it aside (a refused start writes nothing).
+        roots.check_index_at_start().map_err(|e| e.to_string())?;
         // What `fp`, `fp\msitables` and `baseline` renamed aside more than 30 days ago goes
         // (DECISIONS 2026-11-22, "fp checked" review follow-ups); failures change nothing.
         roots.prune_rejected(REJECTED_KEPT);
@@ -276,6 +279,130 @@ pub fn restrict_working_directory() -> Result<(), StartFailure> {
             dir.display()
         ))
     })
+}
+
+/// Replaces the broker's whole environment, before anything else reads it (M3_DESIGN 3.4, threat T7).
+/// An elevated process gets the caller's environment, including `HKCU\Environment`, so a caller could
+/// point `ProgramData`, `TEMP`, `LOCALAPPDATA` and the like at a tree it writes. Purge's own paths never
+/// read them (known folders and the registry); the pin is defence in depth for Windows components
+/// loaded into the broker. (m3-broker 2026-11-25 found the shell's `Caches` databases in a planted
+/// `ProgramData`, but those were written by the caller's `ShellExecuteEx`, before the broker existed.)
+/// Uninstallers are not affected: the runner gives each one this same block, rebuilt.
+///
+/// Steps: the caller's block is dropped whole first (`replace_process_environment` with a placeholder, so
+/// a repeated or non-Unicode name goes too and nothing below can read a planted value); then the
+/// block is built: the uninstaller environment (`purge_inventory::runner::uninstaller_environment`:
+/// the machine block from the registry, `PATH` reduced to admin-only directories, the interactive
+/// user's profile variables from `ProfileList`), with `SystemRoot`, `windir` and `SystemDrive` from the
+/// running Windows, `USERNAME` from the token, and `TEMP` / `TMP` in `<Windows>\SystemTemp`, or the
+/// Windows directory itself where that folder is missing (Windows 10 before it, Server 2016/2019);
+/// either must be admin-only writable. Then it is set, and read back: the start fails unless the
+/// environment is exactly the block.
+pub fn pin_machine_environment() -> Result<(), StartFailure> {
+    use purge_win::env::{current_user_name, replace_process_environment};
+    use std::collections::BTreeMap;
+
+    let fail = |what: &str, e: String| {
+        StartFailure::InstallUntrusted(format!(
+            "the broker's environment could not be set ({what}): {e}"
+        ))
+    };
+    // Windows refuses an empty block, so the caller's goes for a one-name placeholder; the final
+    // block replaces it.
+    let placeholder = BTreeMap::from([("PURGE_BROKER_PIN".to_string(), "1".to_string())]);
+    replace_process_environment(&placeholder).map_err(|e| fail("clearing it", e.to_string()))?;
+
+    let windows = purge_win::known_folders::system_windows_dir()
+        .map_err(|e| fail("the Windows directory", e.to_string()))?;
+    let unicode = |p: &Path, what: &str| {
+        p.to_str()
+            .map(|s| s.trim_end_matches('\\').to_string())
+            .ok_or_else(|| fail(what, format!("{} is not Unicode", p.display())))
+    };
+    let admin_only =
+        |p: &Path| p.is_dir() && purge_win::sid::is_admin_only_writable(p).unwrap_or(false);
+    let system_temp = windows.join("SystemTemp");
+    let temp = if admin_only(&system_temp) {
+        system_temp
+    } else if admin_only(&windows) {
+        windows.clone()
+    } else {
+        return Err(fail(
+            "TEMP",
+            format!(
+                "neither {} nor {} is an admin-only directory",
+                system_temp.display(),
+                windows.display()
+            ),
+        ));
+    };
+    let temp = unicode(&temp, "TEMP")?;
+    let windows = unicode(&windows, "the Windows directory")?;
+    let drive: String = windows.chars().take(2).collect();
+    if drive.len() != 2 || !drive.ends_with(':') {
+        return Err(fail(
+            "SystemDrive",
+            format!("{windows} has no drive letter"),
+        ));
+    }
+
+    let live = purge_source::live::Live::new();
+    let built = purge_inventory::runner::uninstaller_environment(&live.system, &live.fs);
+    if !built.keys().any(|k| k.eq_ignore_ascii_case("USERPROFILE")) {
+        return Err(fail(
+            "the profile",
+            "the user's profile is not in ProfileList".into(),
+        ));
+    }
+    // One entry per name, case-insensitively; the values set here replace the built ones.
+    let mut block: BTreeMap<String, String> = BTreeMap::new();
+    let put = |block: &mut BTreeMap<String, String>, name: &str, value: String| {
+        block.retain(|k, _| !k.eq_ignore_ascii_case(name));
+        block.insert(name.to_string(), value);
+    };
+    for (name, value) in built {
+        put(&mut block, &name, value);
+    }
+    put(&mut block, "SystemRoot", windows.clone());
+    put(&mut block, "windir", windows);
+    put(&mut block, "SystemDrive", drive);
+    put(&mut block, "TEMP", temp.clone());
+    put(&mut block, "TMP", temp);
+    match current_user_name() {
+        Ok(name) => put(&mut block, "USERNAME", name),
+        Err(e) => return Err(fail("USERNAME", e.to_string())),
+    }
+    replace_process_environment(&block).map_err(|e| fail("setting it", e.to_string()))?;
+
+    // Read it back: exactly the block, each name once (the per-drive `=C:` entries aside).
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let (Ok(k), Ok(v)) = (k.into_string(), v.into_string()) else {
+            return Err(fail("checking it", "a non-Unicode variable is set".into()));
+        };
+        if k.starts_with('=') {
+            continue;
+        }
+        seen.push((k, v));
+    }
+    let same = seen.len() == block.len()
+        && seen.iter().all(|(k, v)| {
+            block
+                .iter()
+                .filter(|(bk, _)| bk.eq_ignore_ascii_case(k))
+                .count()
+                == 1
+                && block
+                    .iter()
+                    .any(|(bk, bv)| bk.eq_ignore_ascii_case(k) && bv == v)
+        });
+    if !same {
+        return Err(fail(
+            "checking it",
+            format!("{} variables set, {} expected", seen.len(), block.len()),
+        ));
+    }
+    Ok(())
 }
 
 /// The start checks on the live machine ([`check_with`] of [`LiveFacts`]).
@@ -365,6 +492,122 @@ pub fn check_with<F: StartFacts>(facts: &F) -> Result<Started<F::Store>, StartFa
 
 #[cfg(test)]
 mod tests {
+    /// The child half of `a_planted_environment_is_replaced_at_start`.
+    #[test]
+    fn child_pins_and_prints() {
+        if std::env::var_os("PURGE_START_PIN_CHILD").is_none() {
+            return;
+        }
+        pin_machine_environment().unwrap();
+        let show = |n: &str| std::env::var(n).unwrap_or_else(|_| "<unset>".into());
+        let kf = purge_win::known_folders::known_folder(
+            purge_win::known_folders::KnownFolder::ProgramData,
+        )
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|e| format!("error {e}"));
+        println!("KF={kf}");
+        for n in [
+            "ProgramData",
+            "ALLUSERSPROFILE",
+            "SystemDrive",
+            "TEMP",
+            "TMP",
+            "LOCALAPPDATA",
+            "SystemRoot",
+            "windir",
+            "PATH",
+            "USERPROFILE",
+            "USERNAME",
+            "PURGE_KB_DIR",
+            "PURGE_PLANTED_X",
+            "PURGE_START_PIN_CHILD",
+        ] {
+            println!("{n}={}", show(n));
+        }
+    }
+
+    /// M3 design T7, m3-broker `env-planted`: a broker started with machine-wide variables, temp and
+    /// profile folders pointing at a planted tree (in mixed case), and an unrelated variable, ends its
+    /// start with none of them: the machine values, TEMP in `<Windows>\SystemTemp`, the rest removed.
+    #[test]
+    fn a_planted_environment_is_replaced_at_start() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "start::tests::child_pins_and_prints",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PURGE_START_PIN_CHILD", "1")
+            .env("SYSTEMDRIVE", "Q:")
+            .env("SystemRoot", r"Q:\planted\Windows")
+            .env("windir", r"Q:\planted\Windows")
+            .env("programdata", r"Q:\planted\ProgramData")
+            .env("ALLUSERSPROFILE", r"Q:\planted\ProgramData")
+            .env("TEMP", r"Q:\planted\Temp")
+            .env("TMP", r"Q:\planted\Temp")
+            .env("LOCALAPPDATA", r"Q:\planted\Local")
+            .env("PURGE_KB_DIR", r"Q:\planted\kb")
+            .env("PURGE_PLANTED_X", "1")
+            .env("PATH", r"Q:\plantedin")
+            .env("USERPROFILE", r"Q:\planted\home")
+            .env("USERNAME", "planted")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}");
+        let line = |key: &str| {
+            text.lines()
+                .find_map(|l| l.split_once(&format!("{key}=")).map(|(_, v)| v))
+                .unwrap_or_else(|| panic!("no {key} line in {text}"))
+                .to_owned()
+        };
+        let machine = purge_win::known_folders::machine_program_data().unwrap();
+        let machine = machine
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_lowercase();
+        for key in ["KF", "ProgramData", "ALLUSERSPROFILE"] {
+            assert_eq!(
+                line(key).trim_end_matches('\\').to_lowercase(),
+                machine,
+                "{key}: {text}"
+            );
+        }
+        let windows = purge_win::known_folders::system_windows_dir().unwrap();
+        let windows = windows.to_string_lossy().to_lowercase();
+        assert_eq!(line("SystemDrive").to_lowercase(), windows[..2], "{text}");
+        // `SystemTemp` when this token can read its descriptor (elevated), else the Windows directory.
+        let windows_dir = windows.trim_end_matches('\\').to_string();
+        let system_temp = format!(r"{windows_dir}\systemtemp");
+        for key in ["TEMP", "TMP"] {
+            let value = line(key).to_lowercase();
+            assert!(
+                value == system_temp || value == windows_dir,
+                "{key}: {text}"
+            );
+        }
+        for key in ["LOCALAPPDATA", "PATH", "USERPROFILE"] {
+            assert!(!line(key).contains("planted"), "{key}: {text}");
+            assert_ne!(line(key), "<unset>", "{key}: {text}");
+        }
+        for key in ["SystemRoot", "windir"] {
+            assert_eq!(
+                line(key).to_lowercase(),
+                windows.trim_end_matches('\\'),
+                "{key}: {text}"
+            );
+        }
+        assert_eq!(
+            line("USERNAME"),
+            purge_win::env::current_user_name().unwrap(),
+            "{text}"
+        );
+        for key in ["PURGE_KB_DIR", "PURGE_PLANTED_X", "PURGE_START_PIN_CHILD"] {
+            assert_eq!(line(key), "<unset>", "{key}: {text}");
+        }
+    }
+
     use super::*;
     use std::cell::RefCell;
 

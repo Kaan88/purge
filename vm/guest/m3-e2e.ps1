@@ -162,19 +162,105 @@ $E2eBackgroundTasks = @(
     @{ path = '\Microsoft\Windows\Application Experience\'; name = '*' }
     # e2e-final4: vscode-user's 25 collateral were one Defender cache-maintenance / cleanup / signature-fallback burst.
     @{ path = '\Microsoft\Windows\Windows Defender\'; name = '*' }
+    # e2e-branch1 / -branch2 / -lt1 and null-lt1 (DECISIONS 2026-11-28): the 720 s settle floor parks every exec window at
+    # the start of Windows Automatic Maintenance (about 730-810 s uptime), when some 45 tasks fire within 30 s (NGEN roots,
+    # CBS ApplicabilityEvaluationCache, MuiCache, INetCache removals). Their families are disabled here, and Automatic
+    # Maintenance itself is switched off ($E2eMaintenanceValue below).
+    @{ path = '\Microsoft\Windows\.NET Framework\'; name = '*' }
+    @{ path = '\Microsoft\Windows\Servicing\'; name = 'StartComponentCleanup' }
+    @{ path = '\Microsoft\Windows\Kernel\'; name = 'La57Cleanup' }
+    @{ path = '\Microsoft\Windows\Registry\'; name = 'RegIdleBackup' }
+    @{ path = '\Microsoft\Windows\DiskCleanup\'; name = 'SilentCleanup' }
+    @{ path = '\Microsoft\Windows\Defrag\'; name = 'ScheduledDefrag' }
+    @{ path = '\Microsoft\Windows\Maintenance\'; name = 'WinSAT' }
+    @{ path = '\Microsoft\Windows\SystemRestore\'; name = 'SR' }
+    @{ path = '\Microsoft\Windows\Diagnosis\'; name = 'Scheduled' }
+    @{ path = '\Microsoft\Windows\DiskFootprint\'; name = '*' }
+    @{ path = '\Microsoft\Windows\AppxDeploymentClient\'; name = '*' }
+    @{ path = '\Microsoft\Windows\LanguageComponentsInstaller\'; name = '*' }
+    @{ path = '\Microsoft\Windows\MUI\'; name = 'LPRemove' }
+    @{ path = '\Microsoft\Windows\Chkdsk\'; name = 'ProactiveScan' }
+    @{ path = '\Microsoft\Windows\Sysmain\'; name = '*' }
+    # null-mt13 (DECISIONS 2026-11-28, second entry): \Microsoft\Windows\Management\Provisioning\Logon ({17C2E7E1-51B3-4F45-
+    # 8EA8-3D8334DB66CF}) wrote some 2,000 PolicyManager / Provisioning / Control\Power / Multivariant records into a window
+    # with maintenance already off; the rest of the reviewed burst list with it. Time Synchronization\* and Time Zone\* are
+    # left out: W32Time is stopped and Disabled below.
+    @{ path = '\Microsoft\Windows\Management\Provisioning\'; name = '*' }
+    @{ path = '\Microsoft\Windows\Sustainability\'; name = 'SustainabilityTelemetry' }
+    @{ path = '\Microsoft\Windows\Work Folders\'; name = '*' }
+    @{ path = '\Microsoft\Windows\AppListBackup\'; name = 'Backup' }
+    @{ path = '\Microsoft\Windows\Device Setup\'; name = 'Metadata Refresh' }
+    @{ path = '\Microsoft\Windows\InstallService\'; name = '*' }
+    @{ path = '\Microsoft\Windows\Shell\'; name = 'ThemesSyncedImageDownload' }
+    @{ path = '\Microsoft\Windows\Shell\'; name = 'IndexerAutomaticMaintenance' }
+    @{ path = '\Microsoft\Windows\DiskDiagnostic\'; name = '*' }
+    @{ path = '\Microsoft\Windows\FileHistory\'; name = '*' }
+    @{ path = '\Microsoft\Windows\License Manager\'; name = '*' }
+    @{ path = '\Microsoft\Windows\Security\Pwdless\'; name = '*' }
+    @{ path = '\Microsoft\Windows\ApplicationData\'; name = 'CleanupTemporaryState' }
+    @{ path = '\Microsoft\Windows\ApplicationData\'; name = 'DsSvcCleanup' }
+    @{ path = '\Microsoft\Windows\Customer Experience Improvement Program\'; name = 'UsbCeip' }
+    @{ path = '\Microsoft\Windows\StateRepository\'; name = 'MaintenanceTasks' }
+    @{ path = '\Microsoft\Windows\CapabilityAccessManager\'; name = 'MaintenanceTasks' }
+    @{ path = '\Microsoft\Windows\Feedback\Siuf\'; name = 'DmClient' }
+    @{ path = '\Microsoft\Windows\RecoveryEnvironment\'; name = 'VerifyWinRE' }
+    @{ path = '\Microsoft\Windows\WOF\'; name = 'WIM-Hash-Validation' }
+    @{ path = '\Microsoft\Windows\Power Efficiency Diagnostics\'; name = 'AnalyzeSystem' }
+    @{ path = '\Microsoft\Windows\Device Information\'; name = 'Device User' }
+    # e2e-dc2 (DECISIONS 2026-12-01, third entry): vscode's only collateral was this task's TaskCache LastWriteTime and
+    # DynamicInfo (it ran); it was also in e2e-dc1's npp and execapp bursts.
+    @{ path = '\Microsoft\Windows\AppID\'; name = 'VerifiedPublisherCertStoreCheck' }
 )
 
+# Automatic Maintenance off for the run (DECISIONS 2026-11-28): Schedule\Maintenance\MaintenanceDisabled = 1 (DWORD), set
+# in setup next to the task pause, for gate and null runs alike; the snapshot restore of the next run undoes it.
+$E2eMaintenanceValue = @{ key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance'; name = 'MaintenanceDisabled'; value = 1; type = 'DWord' }
+
+# Boot-file optimisation off for the run (DECISIONS 2026-11-28, second entry): not a scheduled task but the prefetcher's
+# idle `defrag -b` (null-mt13: Dfrg\Statistics, Prefetcher BootFilesOptimized / LastDiskLayoutTime, Prefetch\DEFRAG.EXE-*.pf).
+# Dfrg\BootOptimizeFunction Enable = "N" (REG_SZ) is its documented switch; set like MaintenanceDisabled.
+$E2eBootOptimizeValue = @{ key = 'HKLM:\SOFTWARE\Microsoft\Dfrg\BootOptimizeFunction'; name = 'Enable'; value = 'N'; type = 'String' }
+
+# Sets one rig registry value ($E2eMaintenanceValue, $E2eBootOptimizeValue): the value before (null when absent) and after,
+# the key created when missing; a refusal is recorded in the returned record's error, never thrown.
+function Set-E2eRigValue($Spec) {
+    $m = [ordered]@{ key = ($Spec.key -replace '^HKLM:', 'HKLM'); name = $Spec.name; type = $(if ($Spec.type -eq 'DWord') { 'REG_DWORD' } else { 'REG_SZ' }); value_before = $null; value_after = $null; error = $null }
+    try {
+        $p = Get-ItemProperty -LiteralPath $Spec.key -Name $Spec.name -ErrorAction SilentlyContinue
+        if ($p) { $m.value_before = $p.($Spec.name) }
+        if (-not (Test-Path -LiteralPath $Spec.key)) { $null = New-Item -Path $Spec.key -Force -ErrorAction Stop }
+        $null = New-ItemProperty -LiteralPath $Spec.key -Name $Spec.name -PropertyType $Spec.type -Value $Spec.value -Force -ErrorAction Stop
+        $m.value_after = (Get-ItemProperty -LiteralPath $Spec.key -Name $Spec.name -ErrorAction Stop).($Spec.name)
+    } catch { $m.error = $_.Exception.Message }
+    [pscustomobject]$m
+}
+
 # Services stopped for the run besides UsoSvc and W32Time (DECISIONS 2026-11-24, e2e-final6).
-$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc')
+# e2e-dc1 (DECISIONS 2026-12-01): with ScheduledDefrag disabled and BootOptimizeFunction off, the Optimize Drives service
+# (defragsvc, demand-start) still started mid-window, re-registered ScheduledDefrag from its own Dfrg\TaskSettings under a
+# new TaskCache GUID (undoing the task pause) and ran an optimisation (Dfrg\Statistics, DEFRAG.EXE-*.pf). Disabled, it
+# cannot be started by anyone. SysMain (the prefetcher) is what writes OptimalLayout, Prefetcher and Prefetch\Layout.ini
+# and asks for that boot optimisation: stopped with it. Both are restored by the next run's snapshot restore.
+# e2e-dc3 (DECISIONS 2026-12-02): the Windows Search indexer wrote its gather database's WAL into execapp's window.
+$E2eBackgroundServices = @('DoSvc', 'wuauserv', 'WaaSMedicSvc', 'defragsvc', 'SysMain', 'WSearch')
 
 # Disables $E2eBackgroundTasks, stops their running instances, and stops the Update Orchestrator service (UsoSvc, set to
 # Disabled where Windows allows it: its startup type is protected on some builds, which is recorded, not fatal). Never
 # throws; returns the record for setup.json / e2e.json `background`.
 function Suspend-E2eBackgroundTasks {
-    $r = [ordered]@{ t = (NowIso); tasks = @(); service = $null; time_service = $null; services = @(); errors = @() }
+    $r = [ordered]@{ t = (NowIso); tasks = @(); maintenance = $null; boot_optimize = $null; service = $null; time_service = $null; services = @(); errors = @() }
+    # Automatic Maintenance and boot-file optimisation (DECISIONS 2026-11-28): each value before and after; a refusal is
+    # recorded, never fatal.
+    $m = Set-E2eRigValue $E2eMaintenanceValue
+    if ($m.error) { $r.errors += "maintenance $($m.key)\$($m.name): $($m.error)" }
+    $r.maintenance = $m
+    $bo = Set-E2eRigValue $E2eBootOptimizeValue
+    if ($bo.error) { $r.errors += "boot optimize $($bo.key)\$($bo.name): $($bo.error)" }
+    $r.boot_optimize = $bo
     foreach ($spec in $E2eBackgroundTasks) {
         $found = @(Get-ScheduledTask -TaskPath $spec.path -TaskName $spec.name -ErrorAction SilentlyContinue)
-        if (-not $found.Count -and $spec.name -ne '*') { $r.tasks += [pscustomobject][ordered]@{ path = "$($spec.path)$($spec.name)"; present = $false; state_before = $null; state_after = $null; error = $null } }
+        # A family that is not there (the task, or for '*' any task in its folder) is recorded as absent, never fatal.
+        if (-not $found.Count) { $r.tasks += [pscustomobject][ordered]@{ path = "$($spec.path)$($spec.name)"; present = $false; state_before = $null; state_after = $null; error = $null } }
         foreach ($t in $found) {
             $rec = [ordered]@{ path = "$($t.TaskPath)$($t.TaskName)"; present = $true; state_before = "$($t.State)"; state_after = $null; error = $null }
             try {
@@ -235,7 +321,7 @@ function Suspend-E2eBackgroundTasks {
         $r.services += [pscustomobject]$x
     }
     $dis = @($r.tasks | Where-Object { $_.state_after -eq 'Disabled' })
-    Log "background pause: $($dis.Count) of $(@($r.tasks | Where-Object { $_.present }).Count) tasks disabled ($(@($dis | ForEach-Object { $_.path }) -join ', ')); UsoSvc $($svc.state_before)/$($svc.start_before) -> $($svc.state_after)/$($svc.start_after); W32Time $($tsvc.state_before) -> $($tsvc.state_after); $(@($r.services | ForEach-Object { "$($_.name) $($_.state_before) -> $($_.state_after)" }) -join '; ')$(if ($r.errors.Count) { ' !! ' + ($r.errors -join ' | ') })"
+    Log "background pause: $($dis.Count) of $(@($r.tasks | Where-Object { $_.present }).Count) tasks disabled ($(@($dis | ForEach-Object { $_.path }) -join ', ')); absent: $(@($r.tasks | Where-Object { -not $_.present } | ForEach-Object { $_.path }) -join ', '); MaintenanceDisabled $($m.value_before) -> $($m.value_after); BootOptimizeFunction\Enable $($bo.value_before) -> $($bo.value_after); UsoSvc $($svc.state_before)/$($svc.start_before) -> $($svc.state_after)/$($svc.start_after); W32Time $($tsvc.state_before) -> $($tsvc.state_after); $(@($r.services | ForEach-Object { "$($_.name) $($_.state_before) -> $($_.state_after)" }) -join '; ')$(if ($r.errors.Count) { ' !! ' + ($r.errors -join ' | ') })"
     $r
 }
 
@@ -798,7 +884,12 @@ switch ($Phase) {
             $rec.cli = [ordered]@{ plan = 'run\plan-purge.json'; items = $si.Count; preselected_n = $ids.Count; preselected_keys = $keys; plan_keys = $planKeys; safe_default_n = $safeDefault.Count }
             Set-StateValue $st 'cli' $rec.cli
             Write-JsonFile (New-E2eDeepScope @($items | ForEach-Object { $_.target })) (Join-Path $W 'deepscope.json') 12
-            $rec.settle = Wait-M2BootSettle -MaxSec 300 -MinUptimeSec 180
+            # e2e-dc3 (DECISIONS 2026-12-02): at 720 s the exec window still caught the maintenance start (~737 s: five
+            # TaskCache entries' LastWriteTime and DynamicInfo rewritten within 40 ms, one of them a task setup disabled), so
+            # the floor moves past the burst (730-810 s), as the 2026-11-28 row's revisit clause says. e2e-dc4 (DECISIONS
+            # 2026-12-02, second entry): at 840 s, vscode, vscode-user and git caught the firewall policy epoch bump
+            # (SharedAccess\Epoch2 27 -> 28) at 910-911 s uptime in all three; 960 s clears both.
+            $rec.settle = Wait-M2BootSettle -MaxSec 900 -MinUptimeSec 960
             $null = Invoke-M2Snap (Join-Path $W 'snap-a.tsv.gz')
             $null = Invoke-M2Deep @((Join-Path $W 'deepscope.json')) (Join-Path $AD 'deep-a.json')
             Set-StateValue $st 'sessions_before' @(Get-M2Sessions)
