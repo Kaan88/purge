@@ -2031,6 +2031,48 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
     other end of its pipe) and times what follows: the dialog gone within 5 s (the toolkit window hidden), the
     broker ended within 30 s with exit code 0, and the uninstaller did not run. Nobody is left to read the answer
     the request got; the agent judges that nothing ran.
+  - *S-F, `sf-start` to `sf-end`* (M3_DESIGN 8.3; prepared 2026-12-02, **not yet run**; after `kill-run`, before the
+    main client); record `m3-consent-panic.json` (in `m3-consent.json` as `panic`), screenshots `f01-shown`,
+    `f02-after-panic`, `f03-taskdialog`. A panic on the window's thread with a real window, the toolkit's loop running
+    and a dialog up. The trigger is the file `rig-consent-panic.json` beside the broker (`C:\Program Files\Purge`),
+    `{"dialog":1,"after_shown_ms":45000}`, owner Administrators, no inherited entries, Users read only. Only a broker
+    built with `--features toolkit-consent` has the code that reads it (`consent/toolkit/rig.rs`;
+    `tests/staging_marker.rs` checks that a release broker does not even hold the name). It reads it once at its
+    start and takes it only when it and every directory above it are admin-only. The window's thread then panics
+    during the first frame 45 s after the first dialog was on screen. `sf-shown` reads the dialog (`m3sec sfpanic`,
+    stage `before`: the toolkit window, a `WM_NULL` sent to it answered) and removes the file, so no later broker
+    sees it; `consent-start` removes it again and records that it is gone (`start.sf_trigger_present`).
+    `sf-panic` (stage `after`, no UI Automation) wants:
+    - the window hidden 43 to 150 s after it was found, still a window;
+    - no visible dialog of the broker;
+    - a `WM_NULL` sent to it timing out (1460: nobody pumps the thread);
+    - the thread alive (the hook parks it) and using at most 50 ms over 3 s;
+    - the broker alive and the request `consent_declined`.
+
+    `sf-next`: the same broker asks the next dialog with the TaskDialog (no `ui` in `consent.shown`). `sf-end`
+    cancels it, and the client's `broker.shutdown` ends the broker with 0. The journal is unchanged, the uninstaller
+    did not run and the program is still installed.
+  - *S-G, `sg-start`, `sg-run`, `sg-exec`, `sg-recover`, `sg-recover-end` with `-Tag client | rollback | resume`*
+    (M3_DESIGN 8.3; prepared 2026-12-02, **not yet run**; after `client-end`, which leaves `m3-consent.json` as it
+    was); one record each, `m3-consent-sg-<case>.json`, read by the scorer beside `m3-consent.json`; screenshots
+    `g-<case>-1-cut`, `-2-declined`, `-3-end`. A toolkit run builds `m3sec.exe` from `m3sec.cs` and `m3rec.cs`
+    (section 16): the journal watcher and the `call` / `consent` client steps.
+    - *Setup.* Each case installs fixture `lookalike45` again. A client of its own approves the uninstall dialog and
+      the plan dialog through the toolkit (`m3sec press`: the end of the list scrolled to, the box ticked, the arming
+      waited for, the button invoked). The fixture's content is taken before the plan's approval: files with SHA-256,
+      keys with values. The watcher (`m3rec watch`, high, armed before the approval on the new session) acts at the
+      journal's first `"rec":"done"` line.
+    - *client.* The watcher ends the client (`kill-client`) and follows the broker. The broker must finish the plan
+      (its `commit` after the kill), end with 0 within 300 s, and leave the session `Committed` with nothing pending.
+    - *rollback, resume.* The watcher suspends and ends the broker (`suspend-kill`). The cut must be a half state:
+      at least one `done`, no `commit` or `aborted`, content unlike before. A fresh client (`--consent toolkit`) then
+      calls `journal.pending` (the session must be listed) and `history.get`. It asks `journal.<case>` twice. The
+      first ask is cancelled through the toolkit dialog: `consent_declined`, and the content and the journal's lines
+      are as at the cut, so nothing runs unapproved, at the fresh broker's start or after the no. The second ask is
+      approved: outcome `complete`.
+    - *End state.* Nothing pending; history and index `Undone` (rollback) or `Committed` (resume, client). The
+      content is as before the plan (rollback) or as the client case's finished plan (resume). Every broker has
+      ended with 0.
   A toolkit test made on a TaskDialog (the broker fell back) is left alone by the tool, cancelled by the agent so
   that the client goes on, and failed by the scorer. The numbers are `consent.toolkit` in `m3-sec-expect.json`.
   Before the VM run, `vm\guest\tests\consent-ui-probe.ps1` runs the same tool against the preview harness on the
@@ -2080,8 +2122,9 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   only on the last page, at least 2 pages and 41 attention entries, the dialog in front; the execute result with a
   journal; the standard-user row; the named screenshots. `--self-test` builds a passing synthetic evidence directory
   per mode from the expectations and checks it passes, that an empty or missing directory fails, that a toolkit run
-  passes only under `-ConsentUi toolkit` (and a TaskDialog run only without it, 81 toolkit defects fail, an Enter that cancelled a dialog before it was shown passes), and
-  that 40 single defects each fail (134 checks).
+  passes only under `-ConsentUi toolkit` (and a TaskDialog run only without it, 123 toolkit defects fail, 42 of them
+  S-F and S-G, an Enter that cancelled a dialog before it was shown passes), and that 40 single defects each fail
+  (181 checks).
 - **Not settled without a run**: whether the scan of the fixture yields the look-alike files as absorbed children
   with their own attention entries (the scorer fails the paging row otherwise); whether the first-elevation dialog and
   the program row of the real UI are found by name; whether the credential prompt of this build focuses the password

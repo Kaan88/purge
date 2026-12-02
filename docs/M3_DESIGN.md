@@ -781,10 +781,24 @@ the rig changes above:
 - **S-F**: a panic test with a real window: the panic hook on the window's thread ("Threads": answer, mark dead,
   hide the window, stop the thread) shown with the toolkit's loop running and a dialog up. **Deferred until after
   1.0** (coordinator, 2026-11-28): it needs a real elevated broker or the VM; the service's handling of a dead window
-  thread is unit-tested without a window (`service::tests`), and 1.0 ships the TaskDialog only.
+  thread is unit-tested without a window (`service::tests`), and 1.0 ships the TaskDialog only. **Prepared
+  2026-12-02** (branch `gate/consent-sfg`, not run): `m3-consent -ConsentUi toolkit` phases `sf-*` (vm/RIG.md 14).
+  The trigger is `rig-consent-panic.json` beside the broker (`consent/toolkit/rig.rs`). It exists only in a build with
+  `toolkit-consent`, and that build checks the file admin-only along its path. It is read once at the start, and
+  the window's thread panics in a frame of the n-th dialog, a set time after it was on screen. The run wants the
+  request declined and the window hidden but still a window. The thread must be parked: it answers no message and
+  uses no time. The broker must stay alive, ask the next dialog with the TaskDialog and end with 0, and nothing
+  may run. Unit-tested without a window: the hook moved into `stop_on_panic`, and a panic on a marked thread
+  declines, takes the window and parks the thread (`service::tests`).
 - **S-G**: a kill in the middle of a plan: the client or the broker ended while a plan the toolkit dialog approved
   executes. **Deferred until after 1.0** (coordinator, 2026-11-28), for the same reason; the journal's recovery after
-  a kill is the same for both dialogs and is covered by `m3-recover`.
+  a kill is the same for both dialogs and is covered by `m3-recover`. **Prepared 2026-12-02** (branch
+  `gate/consent-sfg`, not run): `m3-consent -ConsentUi toolkit` phases `sg-*` (vm/RIG.md 14). `m3-recover`'s
+  watcher cuts a plan the toolkit dialog approved at its first finished item, in three ways:
+  - The client is killed. The broker must finish the plan, commit and end with 0.
+  - The broker is killed, then rolled back. A fresh broker must list the session and change nothing until its
+    toolkit dialog is approved; the first ask is declined. The content ends as before the plan.
+  - The broker is killed, then resumed, under the same rule. The content ends as the client case's finished plan.
 
 - **Decided** (the four items the review of TK-1's adoption left to decide, coordinator, 2026-11-28; "The text rules
   of 2026-11-28" above has the ranges, and DECISIONS the rows):
