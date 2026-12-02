@@ -420,12 +420,12 @@ fn in_ranges(c: char, ranges: &[(u32, u32)]) -> bool {
 }
 
 /// Unicode 15.1 Mn/Me, Mc with a nonzero combining class (including musical stems and several
-/// viramas), Tibetan rnam bcad, and any spacing operands of the script-specific pairs.
+/// viramas), Tibetan rnam bcad, and spacing signs in the script-specific sequences.
 fn combining(c: char) -> bool {
     c == '\u{f7f}'
         || in_ranges(c, combining_marks::NON_SPACING_AND_ENCLOSING)
         || in_ranges(c, combining_marks::ATTACHING_SPACING)
-        || mark_budget::pair_mark(c)
+        || mark_budget::script_mark(c)
 }
 
 /// Enclosing marks are escaped even as the first mark, as is U+20E1 (the left-right arrow above).
@@ -572,7 +572,9 @@ fn component(comp: &str, kind: Kind, flags: &mut Flags, cut: bool) -> Vec<String
         };
         let soft = kind == Kind::Path && (right_to_left(c) || pictographic(c));
         if combining(c) {
-            strict |= !base.is_some_and(|b| mark_budget::draws(chars[b], &chars[b + 1..i], c));
+            strict |= !base.is_some_and(|b| {
+                mark_budget::draws(chars[b], &chars[b + 1..i], c, chars.get(i + 1).copied())
+            });
             // Never let a mark attach to the closing brace of an escape.
             if strict || soft {
                 base = None;
@@ -1347,6 +1349,76 @@ mod tests {
             words
         );
         assert!(rendered.iter().all(|sh| sh.flags.is_plain()));
+    }
+
+    #[test]
+    fn everyday_words_keep_their_ordered_script_marks() {
+        let words = [
+            "မှာ",
+            "သွား",
+            "နေ့",
+            "ရှိ",
+            "ကျော်",
+            "ပြော",
+            "ကြွေ",
+            "မင်္ဂလာပါ",
+            "ਵਿੱਚ",
+            "ਸਿੱਖ",
+            "ਦਿੱਲੀ",
+            "ਪੁੱਤ",
+            "ज़िंदगी",
+            "पढ़ें",
+            "बड़ों",
+            "ਜ਼ਿੰਦਗੀ",
+            "שָּׁ",
+            "ש\u{5c1}\u{5bc}\u{5b8}",
+        ];
+        let rendered: Vec<_> = words.iter().map(|word| shown_name(word)).collect();
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|sh| sh.text.as_str())
+                .collect::<Vec<_>>(),
+            words
+        );
+        assert!(rendered.iter().all(|sh| sh.flags.is_plain()));
+    }
+
+    #[test]
+    fn extended_script_stacks_reject_repeats_and_chaining() {
+        for (drawn, escaped) in [
+            ("ज़िं", "\u{902}\u{901}"),
+            ("ज़िं", "\u{901}\u{947}"),
+            ("ज़ि", "\u{903}\u{902}"),
+            ("ज़ि", "\u{a70}\u{902}"),
+            ("ਜ਼ਿ", "\u{a71}\u{a70}"),
+            ("ਵਿੱ", "\u{a71}\u{a70}"),
+            ("ကျော်", "\u{1037}\u{103d}"),
+            ("က\u{103b}", "\u{103b}\u{1031}"),
+            ("က\u{103e}", "\u{103d}\u{1031}"),
+            ("နေ့", "\u{103a}\u{102c}"),
+            ("ပြော", "\u{102d}\u{1036}"),
+            ("င\u{103a}", "\u{1039}\u{1039}"),
+            ("שָּׁ", "\u{5c2}\u{5b9}"),
+            ("שָּׁ", "\u{5bc}\u{5b8}"),
+            ("בַּ", "\u{5c1}\u{5b9}"),
+        ] {
+            let sh = shown_name(&format!("{drawn}{escaped}"));
+            assert_eq!(
+                sh.text,
+                format!("{drawn}{}", escaped.chars().map(escape).collect::<String>())
+            );
+            assert!(sh.flags.escaped, "{drawn}{escaped}");
+        }
+
+        for (input, expected) in [
+            ("တ\u{103a}\u{1039}ဂ", "တ\u{103a}\\u{1039}ဂ"),
+            ("င\u{103a}\u{1039}င်္ဂ", "င\u{103a}\\u{1039}င်္ဂ"),
+        ] {
+            let sh = shown_name(input);
+            assert_eq!(sh.text, expected);
+            assert!(sh.flags.escaped);
+        }
     }
 
     #[test]

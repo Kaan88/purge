@@ -5,8 +5,10 @@ const TIBETAN_A_CHUNG: char = '\u{f71}';
 
 enum BrahmicMark {
     Vowel,
-    NasalOrVisarga,
+    Nasal,
+    Visarga,
     Nukta,
+    Addak,
 }
 
 /// Dependent vowels, bindus and visarga, and nukta in the Indic blocks with these pairs.
@@ -54,39 +56,126 @@ fn brahmic_mark(c: u32) -> Option<BrahmicMark> {
         | 0x0DD6
         | 0x0DD8..=0x0DDF
         | 0x0DF2..=0x0DF3 => Vowel,
-        0x0900..=0x0903
-        | 0x0981..=0x0983
-        | 0x0A01..=0x0A03
+        0x0900..=0x0902
+        | 0x0981..=0x0982
+        | 0x0A01..=0x0A02
         | 0x0A70
-        | 0x0A81..=0x0A83
-        | 0x0B01..=0x0B03
+        | 0x0A81..=0x0A82
+        | 0x0B01..=0x0B02
         | 0x0B82
-        | 0x0C00..=0x0C04
-        | 0x0C81..=0x0C83
-        | 0x0D00..=0x0D03
-        | 0x0D81..=0x0D83 => NasalOrVisarga,
+        | 0x0C00..=0x0C02
+        | 0x0C04
+        | 0x0C81..=0x0C82
+        | 0x0D00..=0x0D02
+        | 0x0D81..=0x0D82 => Nasal,
+        0x0903 | 0x0983 | 0x0A03 | 0x0A83 | 0x0B03 | 0x0C03 | 0x0C83 | 0x0D03 | 0x0D83 => Visarga,
         0x093C | 0x09BC | 0x0A3C | 0x0ABC | 0x0B3C | 0x0C3C | 0x0CBC => Nukta,
+        0x0A71 => Addak,
         _ => return None,
     })
 }
 
-/// Some operands of a permitted pair are Mc with combining class zero. Count them as marks
-/// too, so a spacing vowel cannot reset the budget and a spacing visarga cannot bypass it.
-pub(super) fn pair_mark(c: char) -> bool {
+/// Some signs in these sequences are Mc with combining class zero. Count them as marks too,
+/// so a spacing vowel or medial cannot reset the budget.
+pub(super) fn script_mark(c: char) -> bool {
     let c = c as u32;
-    matches!(c, 0x102B..=0x1031 | 0x17B6..=0x17C6) || brahmic_mark(c).is_some()
+    matches!(c, 0x102B..=0x1031 | 0x103B..=0x103E | 0x17B6..=0x17C6) || brahmic_mark(c).is_some()
+}
+
+fn brahmic_extension(base: char, marks: &[char], c: char) -> bool {
+    use BrahmicMark::*;
+    let base = base as u32;
+    // Each of these ten Indic blocks has 128 code points. Every operand shares the
+    // consonant's block.
+    if !matches!(
+        base,
+        0x0915..=0x0939 | 0x0958..=0x095F | 0x0978..=0x097F
+        | 0x0995..=0x09B9 | 0x09DC..=0x09DF | 0x09F0..=0x09F1
+        | 0x0A15..=0x0A39 | 0x0A59..=0x0A5E
+        | 0x0A95..=0x0AB9 | 0x0AF9
+        | 0x0B15..=0x0B39 | 0x0B5C..=0x0B5F | 0x0B71
+        | 0x0B95..=0x0BB9
+        | 0x0C15..=0x0C39 | 0x0C58..=0x0C5A
+        | 0x0C95..=0x0CB9 | 0x0CDE
+        | 0x0D15..=0x0D3A
+        | 0x0D9A..=0x0DC6
+    ) || std::iter::once(c)
+        .chain(marks.iter().copied())
+        .any(|m| m as u32 / 0x80 != base / 0x80)
+    {
+        return false;
+    }
+    let kind = |c: char| brahmic_mark(c as u32);
+    match (marks, kind(c)) {
+        ([first], Some(Vowel)) => matches!(kind(*first), Some(Nukta)),
+        ([first], Some(Nasal | Visarga | Addak)) => matches!(kind(*first), Some(Vowel)),
+        ([nukta, vowel], Some(Nasal)) => {
+            matches!((kind(*nukta), kind(*vowel)), (Some(Nukta), Some(Vowel)))
+        }
+        _ => false,
+    }
+}
+
+/// One vowel, one dagesh, and on shin one shin or sin dot. Accept canonical order and
+/// typing order alike.
+fn hebrew_extension(base: char, marks: &[char], c: char) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum Point {
+        Vowel,
+        Dagesh,
+        ShinOrSin,
+    }
+    let point = |c: char| match c as u32 {
+        0x05B0..=0x05BB | 0x05C7 => Some(Point::Vowel),
+        0x05BC => Some(Point::Dagesh),
+        0x05C1 | 0x05C2 if base == '\u{5e9}' => Some(Point::ShinOrSin),
+        _ => None,
+    };
+    let Some(new) = point(c) else {
+        return false;
+    };
+    marks.iter().all(|&m| point(m).is_some_and(|p| p != new))
+}
+
+fn myanmar_consonant(c: char) -> bool {
+    matches!(c as u32, 0x1000..=0x1021 | 0x103F)
+}
+
+/// Parse the drawn medials, then extend the vowel or final-sign stage. Kinzi is the
+/// bounded exception for nga followed by asat and virama before another consonant.
+fn myanmar_extension(base: char, marks: &[char], c: char, next: Option<char>) -> bool {
+    const NGA: char = '\u{1004}';
+    const ASAT: char = '\u{103a}';
+    if c == '\u{1039}' {
+        return base == NGA
+            && marks == [ASAT]
+            && next.is_some_and(|n| n != NGA && myanmar_consonant(n));
+    }
+    let medial = |c: char| matches!(c as u32, 0x103B..=0x103E);
+    let vowel = |c: char| matches!(c as u32, 0x102B..=0x1031);
+    let terminal = matches!(c as u32, 0x1036 | 0x1037 | 0x103A);
+    let medials = marks.iter().take_while(|&&m| medial(m)).count();
+    if medial(c) {
+        return medials == marks.len() && marks.last().is_none_or(|&m| m < c);
+    }
+    match &marks[medials..] {
+        [] => vowel(c) || terminal,
+        [first] if vowel(*first) => {
+            terminal
+                || matches!(
+                    (*first as u32, c as u32),
+                    (0x102D, 0x102F) | (0x1031, 0x102B..=0x102C)
+                )
+        }
+        [first, second] if vowel(*first) && vowel(*second) => terminal,
+        _ => false,
+    }
 }
 
 fn second_mark(base: char, first: char, second: char) -> bool {
     let (first, second) = (first as u32, second as u32);
     let (low, high) = (first.min(second), first.max(second));
     match base as u32 {
-        // Some spellings put the points in canonical combining-class order.
-        0x05D0..=0x05EA => {
-            let vowel = |c| matches!(c, 0x05B0..=0x05BB | 0x05C7);
-            let point = |c| c == 0x05BC || base == '\u{5e9}' && matches!(c, 0x05C1 | 0x05C2);
-            (vowel(first) && point(second)) || (point(first) && vowel(second))
-        }
         0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08C8 => {
             base.is_alphabetic() && matches!(low, 0x064B..=0x0650) && high == 0x0651
         }
@@ -96,37 +185,11 @@ fn second_mark(base: char, first: char, second: char) -> bool {
         0x0E81..=0x0EAE => {
             matches!(first, 0x0EB1 | 0x0EB4..=0x0EBB) && matches!(second, 0x0EC8..=0x0ECD)
         }
-        0x1000..=0x1021 | 0x103F => matches!(
-            (first, second),
-            (0x102D, 0x102F) | (0x1031, 0x102B..=0x102C)
-        ),
         0x1780..=0x17A2 => matches!(
             (first, second),
             (0x17C9 | 0x17CA, 0x17B6..=0x17C5) | (0x17B6 | 0x17BB, 0x17C6)
         ),
-        b => {
-            // Each of these ten Indic blocks has 128 code points. Select only consonant
-            // bases within the marks' own block.
-            matches!(
-                b,
-                0x0915..=0x0939 | 0x0958..=0x095F | 0x0978..=0x097F
-                | 0x0995..=0x09B9 | 0x09DC..=0x09DF | 0x09F0..=0x09F1
-                | 0x0A15..=0x0A39 | 0x0A59..=0x0A5E
-                | 0x0A95..=0x0AB9 | 0x0AF9
-                | 0x0B15..=0x0B39 | 0x0B5C..=0x0B5F | 0x0B71
-                | 0x0B95..=0x0BB9
-                | 0x0C15..=0x0C39 | 0x0C58..=0x0C5A
-                | 0x0C95..=0x0CB9 | 0x0CDE
-                | 0x0D15..=0x0D3A
-                | 0x0D9A..=0x0DC6
-            ) && b / 0x80 == first / 0x80
-                && b / 0x80 == second / 0x80
-                && matches!(
-                    (brahmic_mark(first), brahmic_mark(second)),
-                    (Some(BrahmicMark::Vowel), Some(BrahmicMark::NasalOrVisarga))
-                        | (Some(BrahmicMark::Nukta), Some(BrahmicMark::Vowel))
-                )
-        }
+        _ => false,
     }
 }
 
@@ -157,9 +220,8 @@ fn tibetan_extension(marks: &[char], c: char) -> bool {
 }
 
 /// Extending a contiguous stack on a drawn base. Lao subjoined lo is part of the consonant
-/// once, before the vowel and tone. Every other exception is capped at two marks or uses the
-/// Tibetan order and budget above.
-pub(super) fn draws(base: char, marks: &[char], c: char) -> bool {
+/// once, before the vowel and tone. Each script's extension checks the marks drawn so far.
+pub(super) fn draws(base: char, marks: &[char], c: char, next: Option<char>) -> bool {
     if c == LAO_LO {
         return marks.is_empty() && matches!(base as u32, 0x0E81..=0x0EAE);
     }
@@ -168,10 +230,14 @@ pub(super) fn draws(base: char, marks: &[char], c: char) -> bool {
     }
     match marks.strip_prefix(&[LAO_LO]).unwrap_or(marks) {
         [] => true,
+        marks if myanmar_consonant(base) => myanmar_extension(base, marks, c, next),
         marks if matches!(base as u32, 0x0F40..=0x0F6C | 0x0F88..=0x0F8C) => {
             tibetan_extension(marks, c)
         }
-        [first] => second_mark(base, *first, c),
-        _ => false,
+        marks if matches!(base as u32, 0x05D0..=0x05EA) => hebrew_extension(base, marks, c),
+        marks => {
+            matches!(marks, [first] if second_mark(base, *first, c))
+                || brahmic_extension(base, marks, c)
+        }
     }
 }
