@@ -1354,6 +1354,7 @@ mod api_tests {
             "bridge.bridge.annotate.result",
             v(BridgeAnnotateResult {
                 rev: 3,
+                audit_warning: None,
                 applied: vec![vid(1)],
                 dropped: vec![BridgeDropped {
                     id: vid(2),
@@ -1370,6 +1371,7 @@ mod api_tests {
             "bridge.bridge.probes_submit.result",
             v(BridgeProbesResult {
                 rev: 4,
+                audit_warning: None,
                 verdicts: vec![
                     BridgeProbeOutcome {
                         probe_id: 1,
@@ -1389,6 +1391,7 @@ mod api_tests {
         put(
             "bridge.bridge.flag.result",
             v(FlagResult {
+                audit_warning: None,
                 unticked: vec![vid(1)],
                 ignored: vec![],
             }),

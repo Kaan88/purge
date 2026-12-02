@@ -199,6 +199,7 @@ impl Outside {
                 }));
                 encoded(BridgeAnnotateResult {
                     rev: result.rev,
+                    audit_warning: None,
                     applied: result
                         .applied
                         .iter()
@@ -226,7 +227,9 @@ impl Outside {
             _ => return,
         };
         let reply = match &self.pending {
-            Some(request) => reply.and_then(|value| record(a, request.call.method().name(), value)),
+            Some(request) => {
+                reply.map(|value| record_outcome(a, request.call.method().name(), value))
+            }
             None => reply,
         };
         if queued && reply.is_ok() {
@@ -345,6 +348,10 @@ impl Link {
         } else if let Err(message) = outside.check_proposal(call.1, view.map(|v| v.view.rev)) {
             request.respond(Err(ErrorObject::runtime(message)));
         } else if let Some(view) = view {
+            if let Err(error) = record_proposal(a, &request.call) {
+                request.respond(Err(error));
+                return;
+            }
             let mut out = AssistOut {
                 schema: AssistOutSchema,
                 advice: None,
@@ -405,7 +412,14 @@ impl Link {
                         (!seen.insert(flag.id) || !unticked.contains(&flag.id)).then_some(flag.id)
                     })
                     .collect();
-                request.respond(logged(a, "bridge.flag", FlagResult { unticked, ignored }));
+                request.respond(
+                    encoded(FlagResult {
+                        unticked,
+                        ignored,
+                        audit_warning: None,
+                    })
+                    .map(|value| record_outcome(a, "bridge.flag", value)),
+                );
             } else if requests.is_empty() {
                 request.respond(Err(ErrorObject::runtime(
                     "Purge did not accept a proposal for this leftover list.",
@@ -527,22 +541,41 @@ fn logged(a: &AssistantUi, kind: &str, value: impl Serialize) -> Reply {
     record(a, kind, encoded(value)?)
 }
 
+fn record_proposal(a: &AssistantUi, call: &BridgeCall) -> Result<(), ErrorObject> {
+    let (kind, args) = match call {
+        BridgeCall::BridgeAnnotate(args) => ("bridge.annotate.request", encoded(args)?),
+        BridgeCall::BridgeProbesSubmit(args) => ("bridge.probes_submit.request", encoded(args)?),
+        BridgeCall::BridgeFlag(args) => ("bridge.flag.request", encoded(args)?),
+        _ => unreachable!("only proposals reach the outbox preflight"),
+    };
+    audit(a, kind, &args)
+}
+
 fn record(a: &AssistantUi, kind: &str, result: serde_json::Value) -> Reply {
-    if a.outbox
-        .as_ref()
-        .is_some_and(|outbox| outbox.record_outside(kind, result.to_string()).is_ok())
-    {
-        Ok(result)
-    } else {
-        Err(ErrorObject::runtime(
-            purge_ui_model::assist::text::FAILED_OUTBOX,
-        ))
+    audit(a, kind, &result)?;
+    Ok(result)
+}
+
+fn record_outcome(a: &AssistantUi, kind: &str, mut result: serde_json::Value) -> serde_json::Value {
+    if audit(a, kind, &result).is_err() {
+        result["audit_warning"] =
+            "Purge processed the proposal but could not save its outcome to the outbox.".into();
     }
+    result
+}
+
+fn audit(a: &AssistantUi, kind: &str, value: &serde_json::Value) -> Result<(), ErrorObject> {
+    a.outbox
+        .as_ref()
+        .filter(|outbox| outbox.record_outside(kind, value.to_string()).is_ok())
+        .map(|_| ())
+        .ok_or_else(|| ErrorObject::runtime(purge_ui_model::assist::text::FAILED_OUTBOX))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp_bridge::tests::{McpSession, Profile, WAIT};
     use purge_rpc::assist::{AgentViewResult, BridgeViewParams};
     use purge_rpc::error::ErrorData;
     use purge_ui_model::assist::AssistMode;
@@ -797,6 +830,52 @@ mod tests {
         assert!(!model.assist.mcp_unavailable);
         assert!(link.assist.outside.host.is_some());
         assert!(link.outside_retry_at().is_none());
+    }
+
+    #[test]
+    fn proposal_intent_is_required_and_a_late_outbox_failure_preserves_the_outcome() {
+        let (mut outside, mut assistant, replies) = sharing(Instant::now(), WAIT);
+        let view = assistant.pane.view().unwrap();
+        let scan_id: ScanId = view.view.scan_id.parse().unwrap();
+        let rev = view.view.rev;
+        outside.answer_consent(&assistant, true, true);
+        replies.try_recv().unwrap().unwrap();
+        assistant.dialog.take();
+        let mut model = model();
+        model.assist = assistant;
+        let mut link = Link::new(|| {});
+        link.assist.scan = Some((scan_id, 1));
+        link.assist.outside = outside;
+        let flag = BridgeCall::BridgeFlag(
+            serde_json::from_value(serde_json::json!({
+                "scan_id": scan_id, "rev": rev, "flags": [{"id": "i1", "reason": "user_data"}]
+            }))
+            .unwrap(),
+        );
+
+        let outbox = model.assist.outbox.take().unwrap();
+        let (request, refused) = Request::for_test(flag.clone(), CONNECTION, Instant::now() + WAIT);
+        link.outside_request(&mut model, request);
+        refusal(&refused, purge_ui_model::assist::text::FAILED_OUTBOX);
+        assert!(model.assist.requests.is_empty());
+        assert_eq!(outbox.entries().unwrap().len(), 1);
+
+        model.assist.outbox = Some(outbox.clone());
+        let (request, accepted) = Request::for_test(flag, CONNECTION, Instant::now() + WAIT);
+        link.outside_request(&mut model, request);
+        let outcome = accepted.try_recv().unwrap().unwrap();
+        let entries = outbox.entries().unwrap();
+        assert_eq!(entries[0].kind, "bridge.flag");
+        assert_eq!(entries[0].body, outcome.to_string());
+        assert_eq!(entries[1].kind, "bridge.flag.request");
+        assert_eq!(entries[2].kind, "bridge.view");
+
+        model.assist.outbox = None;
+        let applied = serde_json::json!({"unticked": ["i1"], "ignored": []});
+        let result: FlagResult =
+            serde_json::from_value(record_outcome(&model.assist, "bridge.flag", applied)).unwrap();
+        assert_eq!(result.unticked, vec![ViewId::new(1).unwrap()]);
+        assert!(result.audit_warning.is_some());
     }
 
     #[test]

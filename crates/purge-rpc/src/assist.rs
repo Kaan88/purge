@@ -476,6 +476,9 @@ pub struct BridgeAnnotateResult {
     pub dropped: Vec<BridgeDropped>,
     /// The items whose band went down.
     pub changed: Vec<ViewId>,
+    /// The result was served but its outbox entry could not be saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_warning: Option<String>,
 }
 
 /// One probe's outcome on the bridge.
@@ -497,6 +500,9 @@ pub struct BridgeProbesResult {
     pub rev: u32,
     /// One verdict per probe, in the order sent.
     pub verdicts: Vec<BridgeProbeOutcome>,
+    /// The result was served but its outbox entry could not be saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_warning: Option<String>,
 }
 
 impl From<&ProbesResult> for BridgeProbesResult {
@@ -505,6 +511,7 @@ impl From<&ProbesResult> for BridgeProbesResult {
     fn from(result: &ProbesResult) -> Self {
         Self {
             rev: result.rev,
+            audit_warning: None,
             verdicts: result
                 .verdicts
                 .iter()
@@ -537,6 +544,9 @@ pub struct FlagResult {
     pub unticked: Vec<ViewId>,
     /// The items it left as they were (not ticked, not in the view, or named twice).
     pub ignored: Vec<ViewId>,
+    /// The result was served but its outbox entry could not be saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_warning: Option<String>,
 }
 
 #[cfg(test)]
@@ -662,6 +672,7 @@ mod tests {
         ];
         let probes = BridgeProbesResult {
             rev: 4,
+            audit_warning: None,
             verdicts: verdicts
                 .iter()
                 .zip(1..)
