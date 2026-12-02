@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use purge_client::Wake;
 use purge_rpc::assist::{
-    BRIDGE_FILE, BRIDGE_OFF, BRIDGE_REQUEST_BYTES, BRIDGE_RESPONSE_BYTES, probe_answer_delay,
+    BRIDGE_FILE, BRIDGE_OFF, BRIDGE_PROTOCOL, BRIDGE_REQUEST_BYTES, BRIDGE_RESPONSE_BYTES,
+    BridgeHello, bridge_hex, bridge_proof, probe_answer_delay,
 };
 use purge_rpc::error::ErrorObject;
 use purge_rpc::frame::{FrameReader, FrameWriter, RequestId, Response};
@@ -20,7 +22,7 @@ use purge_win::pipe::{PipeError, PipeOptions, PipeServer};
 use serde_json::{Value, json};
 
 const POLL: Duration = Duration::from_millis(200);
-const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(50);
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub type Reply = Result<Value, ErrorObject>;
@@ -34,11 +36,33 @@ pub struct Request {
 
 impl Request {
     pub fn current(&self) -> bool {
-        Instant::now() < self.deadline
+        self.current_at(Instant::now())
+    }
+
+    pub fn current_at(&self, time: Instant) -> bool {
+        time < self.deadline
     }
 
     pub fn respond(self, reply: Reply) {
         let _ = self.reply.send(reply);
+    }
+
+    #[cfg(test)]
+    pub fn for_test(
+        call: BridgeCall,
+        connection: u64,
+        deadline: Instant,
+    ) -> (Self, Receiver<Reply>) {
+        let (reply, rx) = mpsc::channel();
+        (
+            Self {
+                call,
+                connection,
+                deadline,
+                reply,
+            },
+            rx,
+        )
     }
 }
 
@@ -46,8 +70,63 @@ pub struct Host {
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicU64>,
     pub requests: Receiver<Request>,
-    announcement: PathBuf,
-    descriptor: Vec<u8>,
+    _announcement: Announcement,
+}
+
+/// An exclusive share-mode lease keeps startup cleanup from removing a live window's descriptor.
+struct Announcement {
+    path: PathBuf,
+    _lease: fs::File,
+}
+
+impl Announcement {
+    fn claim(dir: &Path) -> io::Result<Self> {
+        let lease = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join("bridge.lock"))?;
+        let path = dir.join(BRIDGE_FILE);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(Self {
+            path,
+            _lease: lease,
+        })
+    }
+
+    fn publish(&self, staging: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = purge_win::secure::create_private_file(staging)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let published = written.and_then(|()| fs::rename(staging, &self.path));
+        if published.is_err() {
+            let _ = fs::remove_file(staging);
+        }
+        published
+    }
+}
+
+impl Drop for Announcement {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn clear_stale_at_start() {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
+        let outbox = purge_assist::Outbox::default_path(Path::new(&local));
+        if let Some(dir) = outbox
+            .parent()
+            .filter(|dir| dir.join(BRIDGE_FILE).is_file())
+        {
+            let _ = Announcement::claim(dir);
+        }
+    }
 }
 
 impl Host {
@@ -58,6 +137,12 @@ impl Host {
             purge_win::os::random_u64()?
         );
         let sid = purge_win::sid::current_user_sid()?;
+        let mut secret = [0; 32];
+        for block in secret.chunks_exact_mut(8) {
+            block.copy_from_slice(&purge_win::os::random_u64()?.to_le_bytes());
+        }
+        fs::create_dir_all(dir)?;
+        let announcement = Announcement::claim(dir)?;
         let pipe = PipeServer::create_assist(
             &name,
             &sid,
@@ -66,29 +151,25 @@ impl Host {
                 ..PipeOptions::default()
             },
         )?;
-        let descriptor = serde_json::to_vec(&json!({"pipe": pipe.path()}))?;
-        let announcement = dir.join(BRIDGE_FILE);
+        let descriptor =
+            serde_json::to_vec(&json!({"pipe": pipe.path(), "secret": bridge_hex(&secret)}))?;
         let staging = dir.join(format!("bridge-{name}.tmp"));
-        fs::create_dir_all(dir)?;
-        fs::write(&staging, &descriptor)?;
-        if let Err(error) = fs::rename(&staging, &announcement) {
-            let _ = fs::remove_file(&staging);
-            return Err(error);
-        }
+        announcement.publish(&staging, &descriptor)?;
         let (tx, requests) = mpsc::channel();
         let host = Self {
             stop: Arc::new(AtomicBool::new(false)),
             connected: Arc::new(AtomicU64::new(0)),
             requests,
-            announcement,
-            descriptor,
+            _announcement: announcement,
         };
         let stop = host.stop.clone();
         let connected = host.connected.clone();
         std::thread::Builder::new()
             .name("purge-mcp-bridge".into())
             .spawn(move || {
-                listen(pipe, &stop, &connected, &tx, &wake);
+                listen(pipe, &stop, &connected, &tx, &wake, &secret);
+                drop(tx);
+                wake();
             })?;
         Ok(host)
     }
@@ -102,10 +183,6 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // A second Purge window can have replaced the announcement.
-        if fs::read(&self.announcement).is_ok_and(|bytes| bytes == self.descriptor) {
-            let _ = fs::remove_file(&self.announcement);
-        }
     }
 }
 
@@ -115,6 +192,7 @@ fn listen(
     connected: &AtomicU64,
     tx: &Sender<Request>,
     wake: &Wake,
+    secret: &[u8; 32],
 ) {
     let mut next = 0_u64;
     while !stop.load(Ordering::Acquire) {
@@ -123,7 +201,7 @@ fn listen(
                 next = next.wrapping_add(1).max(1);
                 connected.store(next, Ordering::Release);
                 wake();
-                serve(&pipe, stop, next, tx, wake);
+                serve(&pipe, stop, next, tx, wake, secret);
                 connected.store(0, Ordering::Release);
                 wake();
                 if pipe.disconnect().is_err() {
@@ -168,7 +246,14 @@ impl Write for PipeWriter<'_> {
     }
 }
 
-fn serve(pipe: &PipeServer, stop: &AtomicBool, connection: u64, tx: &Sender<Request>, wake: &Wake) {
+fn serve(
+    pipe: &PipeServer,
+    stop: &AtomicBool,
+    connection: u64,
+    tx: &Sender<Request>,
+    wake: &Wake,
+    secret: &[u8; 32],
+) {
     // Reuse one buffered reader per client and set a whole-frame deadline, even for partial input.
     let reader = PipeReader {
         pipe,
@@ -177,6 +262,7 @@ fn serve(pipe: &PipeServer, stop: &AtomicBool, connection: u64, tx: &Sender<Requ
     };
     let mut reader = FrameReader::new(BufReader::new(reader), BRIDGE_REQUEST_BYTES);
     let mut writer = FrameWriter::new(PipeWriter(pipe), BRIDGE_RESPONSE_BYTES);
+    let mut challenged = false;
     while !stop.load(Ordering::Acquire) {
         reader.get_mut().get_mut().deadline = Instant::now() + READ_TIMEOUT;
         let Ok(Some(line)) = reader.read_line() else {
@@ -184,9 +270,31 @@ fn serve(pipe: &PipeServer, stop: &AtomicBool, connection: u64, tx: &Sender<Requ
         };
         let started = Instant::now();
         let (response, probe) = match route::<BridgeCall>(line) {
+            Routed::Call {
+                id,
+                call: BridgeCall::BridgeHello(params),
+            } => {
+                let body = serde_json::to_value(BridgeHello {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    protocol: BRIDGE_PROTOCOL,
+                    ready: !stop.load(Ordering::Acquire),
+                    proof: bridge_hex(&bridge_proof(secret, &params.nonce)),
+                })
+                .map_err(|_| ErrorObject::runtime(BRIDGE_OFF));
+                challenged = body.is_ok();
+                (Response { id: Some(id), body }, false)
+            }
             Routed::Call { id, call } => {
                 let probe = matches!(call, BridgeCall::BridgeProbesSubmit(_));
-                (dispatch(id, call, stop, connection, tx, wake, pipe), probe)
+                let response = if challenged {
+                    dispatch(id, call, stop, connection, tx, wake, pipe)
+                } else {
+                    Response {
+                        id: Some(id),
+                        body: Err(ErrorObject::runtime(BRIDGE_OFF)),
+                    }
+                };
+                (response, probe)
             }
             Routed::Reply(reply) => {
                 let probes = serde_json::from_slice::<Value>(line).is_ok_and(|v| {
@@ -254,15 +362,18 @@ pub fn config() -> Option<String> {
     let exe = std::env::current_exe()
         .ok()?
         .with_file_name("purge-mcp.exe");
+    if !exe.is_file() {
+        return None;
+    }
     serde_json::to_string_pretty(&json!({"mcpServers": {"purge": {"command": exe}}})).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use purge_rpc::assist::bridge_unhex;
     use purge_rpc::frame::{RequestLine, ServerMessage, parse_server_line};
     use std::fs::OpenOptions;
-    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn local_pipe_routes_a_view_to_the_window_and_delivers_its_refusal() {
@@ -273,14 +384,43 @@ mod tests {
         let host = Host::start(&dir, Arc::new(|| {})).unwrap();
         let path: Value =
             serde_json::from_slice(&fs::read(dir.join(BRIDGE_FILE)).unwrap()).unwrap();
-        let path = path["pipe"].as_str().unwrap();
-        assert!(path.starts_with(purge_rpc::assist::BRIDGE_PIPE_PREFIX));
+        let secret = bridge_unhex(path["secret"].as_str().unwrap()).unwrap();
+        let pipe = path["pipe"].as_str().unwrap();
+        assert!(pipe.starts_with(purge_rpc::assist::BRIDGE_PIPE_PREFIX));
+        let sd = purge_win::secure::open_for_security(&dir.join(BRIDGE_FILE)).unwrap();
+        let sd = purge_win::secure::handle_security(&sd).unwrap();
+        let sid = purge_win::sid::current_user_sid().unwrap();
+        assert!(sd.dacl_protected);
+        assert_eq!(sd.owner.as_deref(), Some(sid.as_str()));
+        assert_eq!(sd.aces().len(), 1);
+        assert!(sd.aces()[0].is_allow());
+        assert_eq!(sd.aces()[0].sid.as_deref(), Some(sid.as_str()));
+        assert!(
+            Announcement::claim(&dir).is_err(),
+            "startup respects the live lease"
+        );
         let file = OpenOptions::new()
-            .access_mode(purge_win::pipe::CLIENT_ACCESS)
+            .access_mode(purge_win::pipe::CLIENT_ACCESS & !4)
             .security_qos_flags(0x0010_0000)
-            .open(path)
+            .open(pipe)
             .unwrap();
-        let id = RequestId(1);
+        let nonce = [11; 32];
+        FrameWriter::new(&file, BRIDGE_REQUEST_BYTES)
+            .send(&RequestLine {
+                id: RequestId(1),
+                method: "bridge.hello",
+                params: Some(&json!({"nonce": nonce})),
+            })
+            .unwrap();
+        let mut reader = FrameReader::new(BufReader::new(&file), BRIDGE_RESPONSE_BYTES);
+        let ServerMessage::Response(hello) =
+            parse_server_line(reader.read_line().unwrap().unwrap()).unwrap()
+        else {
+            panic!("hello response")
+        };
+        let hello: BridgeHello = serde_json::from_value(hello.body.unwrap()).unwrap();
+        assert_eq!(hello.proof, bridge_hex(&bridge_proof(&secret, &nonce)));
+        let id = RequestId(2);
         FrameWriter::new(&file, BRIDGE_REQUEST_BYTES)
             .send(&RequestLine {
                 id,
@@ -293,7 +433,6 @@ mod tests {
         assert_eq!(host.connection(), Some(request.connection));
         let error = ErrorObject::runtime("Scan sharing was declined.");
         request.respond(Err(error.clone()));
-        let mut reader = FrameReader::new(BufReader::new(file), BRIDGE_RESPONSE_BYTES);
         let response = parse_server_line(reader.read_line().unwrap().unwrap()).unwrap();
         assert_eq!(
             response,
@@ -302,8 +441,36 @@ mod tests {
                 body: Err(error)
             })
         );
+        // Cancellation in purge-mcp closes its pipe while the view request is still waiting.
+        FrameWriter::new(&file, BRIDGE_REQUEST_BYTES)
+            .send(&RequestLine {
+                id: RequestId(3),
+                method: "bridge.view",
+                params: Some(&json!({"scan_id": "s-0123456789abcdef"})),
+            })
+            .unwrap();
+        let waiting = host.requests.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(file);
+        let by = Instant::now() + Duration::from_secs(3);
+        while host.connection().is_some() {
+            assert!(
+                Instant::now() < by,
+                "the cancelled request kept the pipe connected"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(waiting);
+        host.stop.store(true, Ordering::Release);
+        assert!(matches!(
+            host.requests.recv_timeout(Duration::from_secs(3)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
         drop(host);
         assert!(!dir.join(BRIDGE_FILE).exists());
+        fs::write(dir.join(BRIDGE_FILE), "stale").unwrap();
+        drop(Announcement::claim(&dir).unwrap());
+        assert!(!dir.join(BRIDGE_FILE).exists());
+        fs::remove_file(dir.join("bridge.lock")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }

@@ -692,6 +692,7 @@ impl Link {
                 let rev = p.rev;
                 if !self.assist_call(PipeCall::AgentAnnotate(p), BrokerWork::Annotate(rev)) {
                     a.pane.on_annotated(Err("Scan closed".into()));
+                    self.assist.outside.fail_proposal();
                 }
             }
             AssistRequest::SubmitProbes(p) => {
@@ -712,6 +713,7 @@ impl Link {
                     },
                 ) {
                     a.pane.on_probes(Err("Scan closed".into()));
+                    self.assist.outside.fail_proposal();
                 }
             }
             AssistRequest::Untick { id } => {

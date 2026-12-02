@@ -7,7 +7,7 @@ mod mcp;
 
 fn main() -> std::process::ExitCode {
     match mcp::serve(
-        std::io::stdin().lock(),
+        std::io::BufReader::new(std::io::stdin()),
         std::io::stdout().lock(),
         bridge::Client::default(),
     ) {

@@ -1,6 +1,9 @@
 //! MCP 2026-07-28 stdio, with the 2025-11-25 initialization path for legacy clients.
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use purge_rpc::assist::{BRIDGE_REQUEST_BYTES, BRIDGE_RESPONSE_BYTES};
 use purge_rpc::error::{
@@ -13,6 +16,8 @@ use serde_json::{Map, Value, json};
 
 const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
+const JUNE: &str = "2025-06-18";
+const SUPPORTED: [&str; 3] = [MODERN, LEGACY, JUNE];
 const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
@@ -46,30 +51,118 @@ const TOOLS: [(&str, Method, &str); 5] = [
 ];
 
 pub fn serve(
-    input: impl BufRead,
+    input: impl BufRead + Send + 'static,
     output: impl Write,
     mut bridge: crate::bridge::Client,
 ) -> Result<(), FrameError> {
-    exchange(input, output, |method, args| bridge.call(method, args))
+    exchange(input, output, |method, args, cancelled| {
+        bridge.call(method, args, cancelled)
+    })
+}
+
+type Active = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+struct InputLine {
+    bytes: Vec<u8>,
+    id: Option<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+fn id_key(id: &Value) -> Option<String> {
+    (id.is_string() || id.is_i64() || id.is_u64()).then(|| id.to_string())
+}
+
+fn read_input(
+    input: impl BufRead,
+    active: Active,
+    tx: mpsc::SyncSender<Result<InputLine, FrameError>>,
+) {
+    let mut reader = FrameReader::new(input, BRIDGE_REQUEST_BYTES);
+    loop {
+        let bytes = match reader.read_line() {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                let _ = tx.send(Err(error));
+                break;
+            }
+        };
+        let value = serde_json::from_slice::<Value>(bytes).ok();
+        if let Some(message) = &value
+            && message.get("jsonrpc").and_then(Value::as_str) == Some(JSONRPC)
+            && message.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+            && message.get("id").is_none()
+            && message.get("result").is_none()
+            && message.get("error").is_none()
+        {
+            if let Some(id) = message.pointer("/params/requestId").and_then(id_key)
+                && let Ok(active) = active.lock()
+                && let Some(cancelled) = active.get(&id)
+            {
+                cancelled.store(true, Ordering::Release);
+            }
+            continue;
+        }
+        let id = value
+            .as_ref()
+            .and_then(|message| message.get("id"))
+            .and_then(id_key);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Some(id) = &id
+            && let Ok(mut active) = active.lock()
+        {
+            active.insert(id.clone(), cancelled.clone());
+        }
+        if tx
+            .send(Ok(InputLine {
+                bytes: bytes.to_vec(),
+                id,
+                cancelled,
+            }))
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 fn exchange(
-    input: impl BufRead,
+    input: impl BufRead + Send + 'static,
     output: impl Write,
-    mut bridge: impl FnMut(Method, Value) -> Result<Value, String>,
+    mut bridge: impl FnMut(Method, Value, &Arc<AtomicBool>) -> Result<Value, String>,
 ) -> Result<(), FrameError> {
     let mut server = Server::new();
-    let mut reader = FrameReader::new(input, BRIDGE_REQUEST_BYTES);
+    let (tx, rx) = mpsc::sync_channel(16);
+    let active = Active::default();
+    let reading = active.clone();
+    std::thread::Builder::new()
+        .name("purge-mcp-stdio".into())
+        .spawn(move || read_input(input, reading, tx))?;
     // The text fallback is a JSON string containing the already serialized redacted view.
     let mut writer = FrameWriter::new(output, BRIDGE_RESPONSE_BYTES * 3);
-    loop {
-        match reader.read_line() {
-            Ok(Some(line)) => {
-                if let Some(reply) = server.message(line, &mut bridge) {
+    for message in rx {
+        match message {
+            Ok(line) => {
+                let mut call = |method, args| bridge(method, args, &line.cancelled);
+                let reply = if line.cancelled.load(Ordering::Acquire) {
+                    None
+                } else {
+                    server.message(&line.bytes, &mut call)
+                };
+                if let Some(id) = line.id
+                    && let Ok(mut active) = active.lock()
+                    && active
+                        .get(&id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &line.cancelled))
+                {
+                    active.remove(&id);
+                }
+                if let Some(reply) = reply
+                    && !line.cancelled.load(Ordering::Acquire)
+                {
                     writer.send(&reply)?;
                 }
             }
-            Ok(None) => return Ok(()),
             Err(error @ (FrameError::Oversize { .. } | FrameError::Truncated)) => {
                 writer.send(&error_response(
                     Value::Null,
@@ -82,6 +175,7 @@ fn exchange(
             Err(error) => return Err(error),
         }
     }
+    Ok(())
 }
 
 #[derive(PartialEq, Eq)]
@@ -167,6 +261,7 @@ impl Server {
             && method.is_some()
             && (id.is_none() || valid_id.is_some());
         if !valid {
+            id?;
             return Some(error_response(
                 valid_id.cloned().unwrap_or(Value::Null),
                 rpc_error(INVALID_REQUEST, "Invalid request"),
@@ -214,14 +309,14 @@ impl Server {
                 .get(VERSION)
                 .and_then(Value::as_str)
                 .ok_or_else(invalid_params)?;
-            if !meta.get(CAPABILITIES).is_some_and(Value::is_object) {
-                return Err(invalid_params());
-            }
             if version != MODERN {
                 return Err(json!({
                     "code": -32022, "message": "Unsupported protocol version",
-                    "data": {"supported": [MODERN, LEGACY], "requested": version}
+                    "data": {"supported": SUPPORTED, "requested": version}
                 }));
+            }
+            if !meta.get(CAPABILITIES).is_some_and(Value::is_object) {
+                return Err(invalid_params());
             }
         } else if method == "initialize" {
             return self.initialize(params);
@@ -234,7 +329,7 @@ impl Server {
 
         let mut result = match method {
             "server/discover" if empty_params(params) => json!({
-                "supportedVersions": [MODERN, LEGACY], "capabilities": {"tools": {}}
+                "supportedVersions": SUPPORTED, "capabilities": {"tools": {}}
             }),
             "ping" if !modern && empty_params(params) => json!({}),
             "tools/list" if empty_params(params) => self.list(),
@@ -283,8 +378,9 @@ impl Server {
             ));
         }
         self.legacy = Legacy::Initializing;
+        let negotiated = if version == JUNE { JUNE } else { LEGACY };
         Ok(json!({
-            "protocolVersion": LEGACY, "capabilities": {"tools": {}}, "serverInfo": server_info()
+            "protocolVersion": negotiated, "capabilities": {"tools": {}}, "serverInfo": server_info()
         }))
     }
 
@@ -390,14 +486,19 @@ mod tests {
 
     fn raw(
         input: &[u8],
-        bridge: impl FnMut(Method, Value) -> Result<Value, String> + Send,
+        mut bridge: impl FnMut(Method, Value) -> Result<Value, String> + Send,
     ) -> Vec<Value> {
         use std::io::{BufReader, Read};
         let (from_client, mut to_server) = std::io::pipe().unwrap();
         let (mut from_server, to_client) = std::io::pipe().unwrap();
         let output = std::thread::scope(|scope| {
             scope.spawn(move || to_server.write_all(input).unwrap());
-            scope.spawn(move || exchange(BufReader::new(from_client), to_client, bridge).unwrap());
+            scope.spawn(move || {
+                exchange(BufReader::new(from_client), to_client, |method, args, _| {
+                    bridge(method, args)
+                })
+                .unwrap()
+            });
             let mut output = String::new();
             from_server.read_to_string(&mut output).unwrap();
             output
@@ -417,7 +518,11 @@ mod tests {
         let responses = send(
             [
                 request(json!("first"), "tools/list", modern(MODERN)),
-                request(json!(2), "server/discover", modern("1900-01-01")),
+                request(
+                    json!(2),
+                    "server/discover",
+                    json!({"_meta": {VERSION: "1900-01-01"}}),
+                ),
                 request(json!(3), "server/discover", modern(MODERN)),
                 request(json!(4), "tools/list", json!({"_meta": {VERSION: MODERN}})),
                 request(json!(5), "ping", modern(MODERN)),
@@ -429,14 +534,11 @@ mod tests {
         assert_eq!(responses[0]["result"]["cacheScope"], "public");
         assert!(responses[0]["result"]["ttlMs"].is_u64());
         assert_eq!(responses[1]["error"]["code"], -32022);
-        assert_eq!(
-            responses[1]["error"]["data"]["supported"],
-            json!([MODERN, LEGACY])
-        );
+        assert_eq!(responses[1]["error"]["data"]["supported"], json!(SUPPORTED));
         assert_eq!(responses[1]["error"]["data"]["requested"], "1900-01-01");
         assert_eq!(
             responses[2]["result"]["supportedVersions"],
-            json!([MODERN, LEGACY])
+            json!(SUPPORTED)
         );
         assert_eq!(responses[2]["result"]["capabilities"], json!({"tools": {}}));
         assert_eq!(
@@ -449,7 +551,12 @@ mod tests {
 
     #[test]
     fn legacy_negotiates_its_own_revision_and_waits_for_initialized() {
-        for version in [LEGACY, "2025-06-18"] {
+        for (version, expected) in [
+            (LEGACY, LEGACY),
+            (JUNE, JUNE),
+            ("2025-03-26", LEGACY),
+            ("1900-01-01", LEGACY),
+        ] {
             let responses = send(
                 [
                     initialize(version),
@@ -462,7 +569,7 @@ mod tests {
             );
             assert_eq!(responses.len(), 4);
             assert_eq!(responses[0]["id"], -1);
-            assert_eq!(responses[0]["result"]["protocolVersion"], LEGACY);
+            assert_eq!(responses[0]["result"]["protocolVersion"], expected);
             assert_eq!(responses[1]["error"]["code"], INVALID_REQUEST);
             assert_eq!(responses[2]["result"], json!({}));
             assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 5);
@@ -495,14 +602,30 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
         }
+        fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+            schema
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|reference| root.pointer(reference.strip_prefix('#')?))
+                .unwrap_or(schema)
+        }
         let schema = &tools[3]["inputSchema"];
-        let probes = &schema["properties"]["probes"];
-        let probes = probes
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| schema.pointer(reference.strip_prefix('#')?))
-            .unwrap_or(probes);
+        let probes = resolve(schema, &schema["properties"]["probes"]);
         assert_eq!(probes["maxItems"], 16);
+        let probe = resolve(schema, &probes["items"]);
+        assert_eq!(probe["additionalProperties"], false);
+        let rest = resolve(schema, &probe["properties"]["rest"]);
+        assert_eq!(rest["maxItems"], 6);
+        assert_eq!(resolve(schema, &rest["items"])["maxLength"], 128);
+        for (tool, array) in [(2, "advice"), (4, "flags")] {
+            let schema = &tools[tool]["inputSchema"];
+            let array = resolve(schema, &schema["properties"][array]);
+            assert_eq!(array["maxItems"], 500);
+            let item = resolve(schema, &array["items"]);
+            assert_eq!(item["additionalProperties"], false);
+            let id = resolve(schema, &item["properties"]["id"]);
+            assert_eq!(id["pattern"], "^i[1-9][0-9]{0,3}$");
+        }
     }
 
     #[test]
@@ -535,14 +658,55 @@ mod tests {
 
     #[test]
     fn malformed_json_recovers_and_oversized_frames_close() {
-        let mut lines = b"{oops\n[]\n".to_vec();
+        let mut lines =
+            b"{oops\n[]\n{\"method\":\"notifications/initialized\"}\n{\"id\":3}\n".to_vec();
         lines.extend(format!("{}\n", request(json!(1), "tools/list", modern(MODERN))).bytes());
         lines.extend(std::iter::repeat_n(b' ', BRIDGE_REQUEST_BYTES + 1));
         let responses = raw(&lines, no_bridge);
         assert_eq!(responses[0]["error"]["code"], PARSE_ERROR);
         assert_eq!(responses[1]["error"]["code"], INVALID_REQUEST);
+        assert_eq!(responses[1]["id"], 3);
         assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 5);
         assert_eq!(responses[3]["error"]["code"], PARSE_ERROR);
+    }
+
+    #[test]
+    fn cancellation_reaches_an_in_flight_tool_without_a_reply() {
+        use std::io::{BufReader, Read};
+        use std::time::{Duration, Instant};
+        let (input, mut sender) = std::io::pipe().unwrap();
+        let (mut output, replies) = std::io::pipe().unwrap();
+        let (started, running) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            exchange(BufReader::new(input), replies, |_, _, cancelled| {
+                started.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !cancelled.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "in-flight call was not cancelled"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(json!({"scans": []}))
+            })
+            .unwrap();
+        });
+        writeln!(sender, "{}", tool(7, "list_scans", json!({}))).unwrap();
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        writeln!(sender, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})).unwrap();
+        writeln!(
+            sender,
+            "{}",
+            request(json!(8), "server/discover", modern(MODERN))
+        )
+        .unwrap();
+        drop(sender);
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        server.join().unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["id"], 8);
     }
 
     #[test]

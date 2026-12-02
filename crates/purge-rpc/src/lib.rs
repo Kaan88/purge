@@ -1306,13 +1306,17 @@ mod api_tests {
             }),
         );
 
-        put("bridge.bridge.hello.params", json!({}));
+        put(
+            "bridge.bridge.hello.params",
+            json!({"nonce": vec![171; 32]}),
+        );
         put(
             "bridge.bridge.hello.result",
             v(BridgeHello {
                 version: "0.4.0".into(),
                 protocol: BRIDGE_PROTOCOL,
                 ready: true,
+                proof: "cd".repeat(32),
             }),
         );
         put("bridge.bridge.scans.params", json!({}));

@@ -53,7 +53,7 @@ pub fn probe_answer_delay(elapsed: Duration) -> Duration {
 /// Most opinions in one `annotate` call: one per item of a full view.
 pub const MAX_ADVICE: usize = MAX_VIEW_ITEMS + MAX_VIEW_KEPT;
 /// The bridge protocol's version, in `bridge.hello`.
-pub const BRIDGE_PROTOCOL: u32 = 1;
+pub const BRIDGE_PROTOCOL: u32 = 2;
 /// Only this namespace may be opened from the per-user bridge announcement.
 pub const BRIDGE_PIPE_PREFIX: &str = r"\\.\pipe\purge-assist-";
 /// Maximum proposal request size, including JSON escaping.
@@ -64,6 +64,8 @@ pub const BRIDGE_RESPONSE_BYTES: usize = purge_model::agent::MAX_VIEW_BYTES + 40
 pub const BRIDGE_OFF: &str = "Open Purge and choose Settings → Assistant → Outside client";
 /// The assistant directory is shared with the outbox.
 pub const BRIDGE_FILE: &str = "bridge.json";
+/// Maximum size of the discovery record, including any whitespace.
+pub const BRIDGE_ANNOUNCEMENT_BYTES: usize = 512;
 
 // ---------------------------------------------------------------------------------------------------
 // Bounded wire forms.
@@ -331,6 +333,54 @@ pub struct ProbesResult {
 // bridge.* on Purge.exe's assistant pipe.
 // ---------------------------------------------------------------------------------------------------
 
+/// A fresh client challenge. The shared secret never crosses the pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeHelloParams {
+    /// 32 random bytes.
+    pub nonce: [u8; 32],
+}
+
+/// Hex encoding of the fixed-size bridge secret and proof.
+pub fn bridge_hex(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Accept exactly 32 bytes in hex.
+pub fn bridge_unhex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// HMAC-SHA256 over the challenge, using the fixed 32-byte key and SHA-256 already in the tree.
+pub fn bridge_proof(secret: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut inner = [0x36; 64];
+    let mut outer = [0x5c; 64];
+    for (i, byte) in secret.iter().enumerate() {
+        inner[i] ^= byte;
+        outer[i] ^= byte;
+    }
+    let mut hash = Sha256::new();
+    hash.update(inner);
+    hash.update(nonce);
+    let digest = hash.finalize_reset();
+    hash.update(outer);
+    hash.update(digest);
+    hash.finalize().into()
+}
+
 /// Result of `bridge.hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -342,6 +392,8 @@ pub struct BridgeHello {
     /// Whether the assistant's mode is Outside client now; when not, every other bridge method answers
     /// a `runtime` error that says where to switch it on.
     pub ready: bool,
+    /// Hex HMAC-SHA256 of the request nonce.
+    pub proof: String,
 }
 
 /// One scan the bridge offers.
@@ -491,6 +543,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn bridge_proof_matches_hmac_sha256() {
+        assert_eq!(
+            bridge_hex(&bridge_proof(&[5; 32], &[6; 32])),
+            "243afb87a7386e6faec6b8970db0ad5856f58b4440eedc0739db624dc879a156"
+        );
+    }
 
     #[test]
     fn probe_replies_wait_until_a_whole_second() {
