@@ -1378,27 +1378,78 @@ fn standard_aliases<'a>(sources: &[(&Source, Vec<(usize, &'a str)>)]) -> BTreeSe
     }
 }
 
-/// Cargo can link a native library without a Rust `#[link]` or a Cargo dependency. No elevated-side
-/// workspace member needs this directive. Deny it even when the library name is computed.
+/// Cargo can link a native library without a Rust `#[link]` or a Cargo dependency. Check the
+/// build scripts and their one shared, reviewed include. Refuse other includes rather than
+/// guessing their expansion, which may depend on the build environment.
 fn network_build_violations(members: &[Member], crates: &BTreeSet<&str>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for member in members.iter().filter(|m| crates.contains(m.name.as_str())) {
         for path in &member.build_scripts {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            for literal in lex::rust_literals(&text) {
-                if literal.text.contains("rustc-link-lib=") {
-                    out.push(format!(
-                        "{} {}:{} emits rustc-link-lib; elevated-side build scripts may not link native libraries",
-                        member.name,
-                        path.strip_prefix(&member.dir).unwrap_or(path).display(),
-                        literal.line,
-                    ));
-                }
+            let allow_version = matches!(member.name.as_str(), BROKER | ENGINE)
+                && path.parent() == Some(member.dir.as_path());
+            if check_network_build_file(member, path, allow_version, &mut out)? {
+                let version = member.dir.join("../versioninfo.rs");
+                check_network_build_file(member, &version, false, &mut out)?;
             }
         }
     }
     Ok(out)
+}
+
+fn check_network_build_file(
+    member: &Member,
+    path: &Path,
+    allow_version: bool,
+    out: &mut Vec<String>,
+) -> Result<bool> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let file = path
+        .strip_prefix(&member.dir)
+        .unwrap_or(path)
+        .display()
+        .to_string();
+    let mut report = |line: usize, reason: &str| {
+        out.push(format!("{} {file}:{line} {reason}", member.name));
+    };
+    let literals = lex::rust_literals(&text);
+    let has_link_arg = literals
+        .iter()
+        .any(|lit| lit.text.contains("rustc-link-arg"));
+    for lit in literals {
+        let text = lit.text.to_ascii_lowercase();
+        if let Some(directive) = ["rustc-link-lib", "rustc-flags"]
+            .into_iter()
+            .find(|name| text.contains(name))
+        {
+            report(
+                lit.line,
+                &format!(
+                    "emits {directive}; elevated-side build scripts may not link native libraries"
+                ),
+            );
+        } else if has_link_arg && (text.contains(".lib") || text.contains("defaultlib")) {
+            report(
+                lit.line,
+                "names a library with rustc-link-arg; elevated-side build scripts may not link native libraries",
+            );
+        }
+    }
+    let (source, _) = Source::new(&member.name, &file, &text);
+    let mut version = false;
+    for (at, name) in idents(&source.code) {
+        if name == "include" && source.code[at + name.len()..].trim_start().starts_with('!') {
+            if allow_version && source.line_text(at) == r#"include!("../versioninfo.rs");"# {
+                version = true;
+            } else {
+                report(
+                    source.line_of(at) + 1,
+                    "uses an unreviewed include! in an elevated-side build script",
+                );
+            }
+        }
+    }
+    Ok(version)
 }
 
 /// The capitalised words of an identifier (`CandidateRef` → `Candidate`, `Ref`; `MAX_TARGET` →
@@ -4603,23 +4654,42 @@ mod tests {
         let fixture = FixtureWorkspace::new("network-build", "", "");
         fixture.append(
             "purge-broker/build.rs",
-            "fn main() {\n  println!(\"cargo:rustc-link-lib=dylib=winhttp\");\n  \
+            "include!(\"../versioninfo.rs\");\nfn main() {\n  println!(\"cargo:rustc-link-lib=dylib=winhttp\");\n  \
              println!(r\"cargo::rustc-link-lib={library}\");\n  \
              // println!(\"cargo:rustc-link-lib=not_emitted\");\n  \
-             println!(\"cargo:rustc-link-arg=/MANIFEST:EMBED\");\n}\n",
+             println!(\"cargo:rustc-link-arg=/MANIFEST:EMBED\");\n  \
+             println!(\"cargo:rustc-flags=-l winhttp\");\n  \
+             println!(\"cargo:rustc-link-arg-bins=winhttp.LIB\");\n  \
+             println!(\"cargo:rustc-link-arg-bin=purge-broker=/DEFAULTLIB:winhttp\");\n  \
+             println!(\"cargo:{}={}\", \"rustc-link-lib\", library);\n  \
+             include!(concat!(env!(\"OUT_DIR\"), \"/unchecked.rs\"));\n}\n",
+        );
+        fixture.append(
+            "versioninfo.rs",
+            "fn resource() { println!(\"cargo:rustc-flags=-l winhttp\"); }\n",
         );
         fixture.append(
             "purge-other/build.rs",
             "fn main() { println!(\"cargo:rustc-link-lib=ws2_32\"); }\n",
         );
         let found = fixture.found();
-        assert_eq!(found.len(), 2, "{found:?}");
-        assert!(
-            found
-                .iter()
-                .all(|line| line.contains("purge-broker build.rs:")
-                    && line.contains("emits rustc-link-lib"))
-        );
+        assert_eq!(found.len(), 8, "{found:?}");
+        for (file, reason, count) in [
+            ("build.rs:", "emits rustc-link-lib", 3),
+            ("build.rs:", "emits rustc-flags", 1),
+            ("build.rs:", "names a library with rustc-link-arg", 2),
+            ("build.rs:", "unreviewed include!", 1),
+            ("versioninfo.rs:", "emits rustc-flags", 1),
+        ] {
+            assert_eq!(
+                found
+                    .iter()
+                    .filter(|line| line.contains(file) && line.contains(reason))
+                    .count(),
+                count,
+                "{found:?}"
+            );
+        }
     }
 
     /// Asserts that each of `wanted` is a violation in `found`.
