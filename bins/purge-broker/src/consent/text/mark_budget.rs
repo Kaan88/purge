@@ -146,6 +146,7 @@ fn myanmar_consonant(c: char) -> bool {
 fn myanmar_extension(base: char, marks: &[char], c: char, next: Option<char>) -> bool {
     const NGA: char = '\u{1004}';
     const ASAT: char = '\u{103a}';
+    const DOT_BELOW: char = '\u{1037}';
     if c == '\u{1039}' {
         return base == NGA
             && marks == [ASAT]
@@ -168,6 +169,10 @@ fn myanmar_extension(base: char, marks: &[char], c: char, next: Option<char>) ->
                 )
         }
         [first, second] if vowel(*first) && vowel(*second) => terminal,
+        // The tone dot precedes asat on a final consonant, after medial ya or ha
+        // in loanwords, and in the creaky form of the E+AA vowel.
+        [DOT_BELOW] if matches!(&marks[..medials], [] | ['\u{103b}' | '\u{103e}']) => c == ASAT,
+        ['\u{1031}', '\u{102b}' | '\u{102c}', DOT_BELOW] => c == ASAT,
         _ => false,
     }
 }
