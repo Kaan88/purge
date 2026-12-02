@@ -29,6 +29,21 @@
     consent-tabspace -Tag k  the same dialog state: Tab, then Space (Cancel is the only stop of Tab): consent_declined.
     consent-tabearly -Tag k  End, then at once Tab, Space, Tab: the second Tab must not reach the button (it waits a
                            second after the end); Enter then cancels.
+  Before the toolkit dialog can be the default (M3_DESIGN 8.3, S-F and S-G), clients of their own before the main one:
+    sf-start, sf-shown, sf-panic, sf-next, sf-end   S-F: the broker's rig panic on the toolkit window's thread with a
+                           dialog up (rig-consent-panic.json beside the broker, admin-only, read once at its start; only a
+                           toolkit build has it). The dialog is declined, the window hidden, its thread stopped (still a
+                           window, answering nothing, using no time); the broker serves on and asks the next dialog with
+                           the TaskDialog, which the rig cancels; nothing ran (m3-consent-panic.json).
+    sg-start -Tag c, sg-run -Tag c, sg-exec -Tag c, sg-recover -Tag c, sg-recover-end -Tag c   after client-end
+                           S-G, c = client | rollback | resume: the fixture installed again, uninstalled and its plan
+                           approved through the toolkit dialog; at the journal's first finished item the client is ended
+                           (client: the broker finishes the plan and ends) or the broker is (rollback, resume: a fresh
+                           broker lists the session; its recovery through the toolkit dialog is declined first, which
+                           changes nothing, then approved). The fixture's content before, at the cut and after
+                           (m3-consent-sg-<c>.json).
+  A toolkit run builds m3sec.exe from m3sec.cs and m3rec.cs (the journal watcher and the call / consent client steps of
+  the recovery modes, vm\RIG.md 16).
 
   Every output is under C:\cr\out\m3-sec\ (log sec.log); result lines start with "M3S ".
 
@@ -50,7 +65,8 @@
     m3-broker:  broker-case -Tag <case id>, broker-summary
     m3-consent: consent-start, consent-next -Tag k, consent-attack -Tag k -Method m, consent-control -Tag k -Method m,
                 consent-approve -Tag k, client-end -Tag consent; with -ConsentUi toolkit also kill-start, kill-run,
-                consent-probe -Tag k, consent-arm -Tag k, consent-enter -Tag k, and on the plan dialog consent-unseen -Tag k,
+                sf-start, sf-shown, sf-panic, sf-next, sf-end, sg-start, sg-run, sg-exec, sg-recover, sg-recover-end
+                (-Tag client | rollback | resume), consent-probe -Tag k, consent-arm -Tag k, consent-enter -Tag k, and on the plan dialog consent-unseen -Tag k,
                 consent-tabspace -Tag k, consent-tabearly -Tag k
     m3-uac:     ui-start, ui-result, flow-start -Tag no|yes, flow-launch -Tag no|yes, arm-next -Tag k, consent-next,
                 page-next -Tag k, arm-current -Tag k, consent-approve, client-end -Tag yes, std-start, std-result
@@ -61,7 +77,8 @@ param(
     [ValidateSet('build', 'install', 'uac-check', 'uac-silent', 'pack', 'broker-case', 'broker-summary',
                  'consent-start', 'consent-next', 'consent-attack', 'consent-control', 'consent-approve', 'client-end',
                  'kill-start', 'kill-run', 'consent-probe', 'consent-arm', 'consent-enter', 'consent-unseen', 'consent-tabspace',
-                 'consent-tabearly',
+                 'consent-tabearly', 'sf-start', 'sf-shown', 'sf-panic', 'sf-next', 'sf-end',
+                 'sg-start', 'sg-run', 'sg-exec', 'sg-recover', 'sg-recover-end',
                  'ui-start', 'ui-result', 'flow-start', 'flow-launch', 'arm-next', 'page-next', 'arm-current',
                  'std-start', 'std-result', 'uac-summary')]
     [string] $Phase,
@@ -77,6 +94,7 @@ $Out = 'C:\cr\out\m3-sec'
 $Bin = 'C:\cr\m3sec'
 $Exe = Join-Path $Bin 'm3sec.exe'
 $Src = 'C:\cr\guest\m3sec.cs'
+$SrcRec = 'C:\cr\guest\m3rec.cs'
 $Payload = Join-Path $Bin 'payload'
 $ClientDir = Join-Path $Bin 'client'
 $PF = 'C:\Program Files\Purge'
@@ -84,6 +102,13 @@ $PFUI = 'C:\Program Files\PurgeUI'
 $Broker = Join-Path $PF 'purge-broker.exe'
 $ClientImg = Join-Path $PF 'Purge.exe'
 $DataRoot = 'C:\ProgramData\Purge'
+$Sessions = Join-Path $DataRoot 'sessions'
+$Quarantine = Join-Path $DataRoot 'Quarantine'
+$SessionPattern = '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$'
+# S-F: the broker's rig panic (bins\purge-broker\src\consent\toolkit\rig.rs), read once at its start from its own
+# directory, only by a toolkit build; the first dialog its window shows panics this long after it was on screen.
+$SfFile = 'C:\Program Files\Purge\rig-consent-panic.json'
+$SfAfterMs = 45000
 $CaseCopy = 'C:\Program Files\PurgeCase'
 $UserCopy = 'C:\PurgeUserCopy'
 $Junction = 'C:\PurgeJ'
@@ -558,6 +583,118 @@ function Invoke-ToolkitRule([int]$K, [string]$Name, $More) {
     $rec
 }
 
+# ------------------------------------------------------------------------------- S-F and S-G (toolkit runs)
+
+function Get-SessionNames { @(Get-ChildItem -LiteralPath $Sessions -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $SessionPattern } | ForEach-Object { $_.Name } | Sort-Object) }
+
+# Starts m3sec.exe from the (high) agent without waiting (the journal watcher).
+function Start-Detached([string[]]$Arguments) {
+    $q = @($Arguments | ForEach-Object { if ("$_" -match '\s') { '"' + $_ + '"' } else { "$_" } })
+    Start-Process -FilePath $Exe -ArgumentList $q -PassThru -WindowStyle Hidden
+}
+
+# The fixture's leftover roots as content (S-G): per root whether it exists and its lines D|rel, F|rel|sha256, K|rel,
+# V|rel|name|kind|data, sorted; digest = SHA-256 of all of them. No times, so the fixture installed again gives the same.
+function Get-FixTruth {
+    $roots = [ordered]@{ program = $FixDir; pdata = 'C:\ProgramData\PurgeRigApp'; hklm = 'HKLM:\SOFTWARE\PurgeRigApp'; hkcu = 'HKCU:\Software\PurgeRigApp' }
+    $all = New-Object System.Collections.ArrayList
+    $per = [ordered]@{}
+    foreach ($n in $roots.Keys) {
+        $r = $roots[$n]
+        $lines = @()
+        $exists = Test-Path -LiteralPath $r
+        if ($exists -and $r -like 'HK*') {
+            $top = (Get-Item -LiteralPath $r).Name
+            foreach ($k in @(Get-Item -LiteralPath $r) + @(Get-ChildItem -LiteralPath $r -Recurse -ErrorAction SilentlyContinue)) {
+                $rel = $k.Name.Substring($top.Length).TrimStart('\')
+                $lines += "K|$rel"
+                foreach ($v in @($k.GetValueNames() | Sort-Object)) { $lines += "V|$rel|$v|$($k.GetValueKind($v))|$($k.GetValue($v, $null, 'DoNotExpandEnvironmentNames'))" }
+            }
+        } elseif ($exists) {
+            $base = (Get-Item -LiteralPath $r -Force).FullName.TrimEnd('\')
+            foreach ($i in @(Get-ChildItem -LiteralPath $r -Recurse -Force -ErrorAction SilentlyContinue)) {
+                $rel = $i.FullName.Substring($base.Length).TrimStart('\')
+                if ($i.PSIsContainer) { $lines += "D|$rel" } else { $lines += "F|$rel|$((Get-FileHash -LiteralPath $i.FullName -Algorithm SHA256).Hash.ToLowerInvariant())" }
+            }
+        }
+        $lines = @($lines | Sort-Object)
+        $per[$n] = [ordered]@{ path = $r; exists = $exists; lines = $lines }
+        [void]$all.Add("R|$n|$exists")
+        foreach ($l in $lines) { [void]$all.Add("$n|$l") }
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $digest = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($all -join "`n"))) | ForEach-Object { $_.ToString('x2') })
+    [ordered]@{ t = (NowIso); digest = $digest; count = $all.Count; roots = $per }
+}
+
+# The Purge store for one session (as m3-recover's Get-StoreTruth): the complete journal lines and their records, the
+# index entry, the quarantine op directories, the registry backups.
+function Get-SgStore([string]$Session) {
+    $r = [ordered]@{ session = $Session; t = (NowIso); dir = $false; journal_lines = 0; journal_recs = @(); journal_last_rec = $null; torn_tail = 0
+                     index_listed = $false; index_state = $null; quarantine_ops = 0; reg_backups = 0; error = $null }
+    if (-not $Session) { return $r }
+    try {
+        $d = Join-Path $Sessions $Session
+        $r.dir = Test-Path -LiteralPath $d
+        $j = Join-Path $d 'journal.jsonl'
+        if (Test-Path -LiteralPath $j) {
+            $text = (New-Object Text.UTF8Encoding($false)).GetString([IO.File]::ReadAllBytes($j))
+            $parts = $text -split "`n"
+            $r.torn_tail = $parts[-1].Length
+            $complete = @($parts | Select-Object -SkipLast 1)
+            $r.journal_lines = $complete.Count
+            $r.journal_recs = @($complete | ForEach-Object { $m = [regex]::Match($_, '"rec":"([a-z_]+)"'); if ($m.Success) { $m.Groups[1].Value } else { '?' } })
+            if ($complete.Count) { $r.journal_last_rec = $r.journal_recs[-1] }
+        }
+        $idx = Read-Json (Join-Path $Sessions 'index.json')
+        $e = @($idx.sessions | Where-Object { $_.id -eq $Session }) | Select-Object -First 1
+        if ($e) { $r.index_listed = $true; $r.index_state = "$($e.state)" }
+        $qd = Join-Path $Quarantine $Session
+        if (Test-Path -LiteralPath $qd) { $r.quarantine_ops = @(Get-ChildItem -LiteralPath $qd -Directory -Force).Count }
+        $r.reg_backups = @(Get-ChildItem -LiteralPath (Join-Path $d 'reg') -File -Force -ErrorAction SilentlyContinue).Count
+    } catch { $r.error = $_.Exception.Message }
+    $r
+}
+
+# Presses the dialog of request k of the current client from high (m3sec press: the toolkit dialog through UI
+# Automation, the TaskDialog by its messages) and waits for the client's answer. Approve: tick the box when there is
+# one, wait out the arming, press the button; otherwise Cancel.
+function Invoke-Press([int]$K, [int]$BrokerPid, [bool]$Approve, [int]$WaitSec = 120) {
+    $pspec = [ordered]@{ out = (Join-Path $CDir "press-$K.json"); broker_pid = $BrokerPid; tick = $Approve; button = $(if ($Approve) { 100 } else { 2 }); arm_wait_ms = $(if ($Approve) { 1600 } else { 100 }); wait_ms = 60000 }
+    Write-Spec $pspec (Join-Path $CDir "press-spec-$K.json")
+    $null = Invoke-Sec @('press', (Join-Path $CDir "press-spec-$K.json")) 180
+    $null = Wait-File (Join-Path $CDir "consent-result-$K.json") $WaitSec
+    [ordered]@{ press = (Read-Json $pspec.out); result = (Read-Json (Join-Path $CDir "consent-result-$K.json")) }
+}
+
+# The S-G client of case $Case: prepare, the uninstall and the plan of every non-blocked leftover, each through one
+# toolkit dialog (asks 1 and 2).
+function New-SgSpec {
+    $spec = [ordered]@{ broker = $Broker; launch = 'runas'; window = $true; connects = 1; connect_wait_ms = 20000; exit_wait_ms = 300000; go = $true
+                        steps = @(@{ op = 'prepare'; program = $FixProgram }, @{ op = 'run'; quiet = $true; repeat = 1 }, @{ op = 'scan' },
+                                  @{ op = 'plan_execute'; select = 'all'; repeat = 1; restore_point = 'off' }) }
+    Set-ConsentArgs $spec
+    $spec
+}
+
+# The recovery client of S-G case $Case, on a fresh broker: the pending list and the session's history, then (rollback,
+# resume) journal.<after> through the toolkit dialog asked twice (ask 1 is declined by the rig, ask 2 approved), then
+# the pending list and the history again. m3rec.cs's call and consent steps; "{session}" is the cut session.
+function New-SgRecoverSpec([string]$Case, [string]$Session) {
+    $steps = @(@{ op = 'call'; method = 'journal.pending'; params = @{}; save = 'save-pending.json' },
+               @{ op = 'call'; method = 'history.get'; params = @{ session = '{session}' }; save = 'save-history.json' })
+    if ($Case -ne 'client') { $steps += @{ op = 'consent'; method = "journal.$Case"; params = @{ session = '{session}' }; repeat = 2 } }
+    $steps += @(@{ op = 'call'; method = 'journal.pending'; params = @{}; save = 'save-pending-after.json' },
+                @{ op = 'call'; method = 'history.get'; params = @{ session = '{session}' }; save = 'save-history-after.json' },
+                @{ op = 'shutdown' })
+    $spec = [ordered]@{ broker = $Broker; launch = 'runas'; window = $true; connects = 1; connect_wait_ms = 20000; exit_wait_ms = 120000; go = $true
+                        vars = @{ session = $Session }; steps = $steps }
+    Set-ConsentArgs $spec
+    $spec
+}
+
+function Assert-SgCase([string]$Case) { if (@('client', 'rollback', 'resume') -notcontains $Case) { throw "S-G needs -Tag client | rollback | resume, not '$Case'" } }
+
 # ------------------------------------------------------------------------------------------------ phases
 
 Log "== phase $Phase$(if ($Tag) { " tag=$Tag" })$(if ($Method) { " method=$Method" })"
@@ -568,13 +705,15 @@ switch ($Phase) {
         $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
         $wpf = Join-Path $fw 'WPF'
         Remove-Item -LiteralPath $Exe -Force -ErrorAction SilentlyContinue
+        # A toolkit run's S-G phases use the recovery modes' journal watcher and client steps (m3rec.cs, RIG.md 16).
+        $srcs = @($Src); if ($ConsentUi -eq 'toolkit') { $srcs += $SrcRec }
         $o = & (Join-Path $fw 'csc.exe') /nologo /target:winexe /platform:x64 /optimize "/out:$Exe" "/r:$wpf\UIAutomationClient.dll" "/r:$wpf\UIAutomationTypes.dll" `
-            "/r:$wpf\WindowsBase.dll" '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' $Src 2>&1
+            "/r:$wpf\WindowsBase.dll" '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' @srcs 2>&1
         foreach ($l in @($o)) { Log "  csc: $l" }
         if (-not (Test-Path -LiteralPath $Exe)) { 'M3S BUILD FAIL'; break }
         New-Item -ItemType Directory -Force $ClientDir | Out-Null
         Copy-Item -LiteralPath $Exe -Destination (Join-Path $ClientDir 'Purge.exe') -Force
-        "M3S BUILD OK $((Get-Item $Exe).Length)"
+        "M3S BUILD OK $((Get-Item $Exe).Length) sources=$($srcs.Count)"
     }
     'install' {
         $rec = [ordered]@{ t = (NowIso); fixture = $null; install = @(); check = @(); ui = $false }
@@ -653,7 +792,10 @@ switch ($Phase) {
         # dialog then takes three more asks (consent-unseen, -tabspace, -tabearly; review S-D): 4 controls, arm, enter,
         # those three and the approval are 10 of 11.
         if ($ConsentUi -eq 'toolkit') { $spec.args = '--pipe {pipe} --parent {pid} --parent-ctime {ctime} --consent toolkit'; $spec.steps[3].repeat = 11 }
+        # S-F's trigger must be gone before this broker starts (it reads it once, at its start).
+        if ($ConsentUi -eq 'toolkit') { Remove-Item -LiteralPath $SfFile -Force -ErrorAction SilentlyContinue }
         $s = Start-Client 'consent' $spec
+        $s.sf_trigger_present = (Test-Path -LiteralPath $SfFile)
         Write-JsonFile $s (Join-Path $s.dir 'start.json')
         $l = $null
         if (Wait-File (Join-Path $s.dir 'launched.json') 60) { $l = Read-Json (Join-Path $s.dir 'launched.json') }
@@ -864,6 +1006,200 @@ switch ($Phase) {
         $a = $rec.arm
         "M3S TKTABEARLY $k method=$($rec.kind) flavour=$(if ($a) { $a.flavour }) end_at_start=$(if ($a) { $a.end_at_start }) tab1=$(if ($a) { $a.focus_after_tab1 }) tab2=$(if ($a) { $a.focus_after_tab2 }) tab2_ms=$(if ($a) { $a.tab2_ms }) withheld=$(if ($a) { $a.enter_withheld }) result=$($rec.result_kind) journal_changed=$($rec.journal_changed)"
     }
+    # ------------------------------------------- m3-consent -ConsentUi toolkit: S-F (M3_DESIGN 8.3), before consent-start
+    'sf-start' {
+        # The broker's rig panic: the trigger beside the broker, admin-only (owner Administrators, no inheritance, Users
+        # read), before the client starts it; the broker reads it once at its start. Its first dialog panics the window's
+        # thread $SfAfterMs ms after it was on screen. The client asks the uninstall twice (the second is the TaskDialog,
+        # cancelled), then shuts the broker down.
+        $acl = @()
+        [IO.File]::WriteAllText($SfFile, ('{"dialog":1,"after_shown_ms":' + $SfAfterMs + '}'))
+        $acl += @(& icacls.exe $SfFile /setowner '*S-1-5-32-544' /q 2>&1 | ForEach-Object { "$_" })
+        $acl += @(& icacls.exe $SfFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-32-545:R' /q 2>&1 | ForEach-Object { "$_" })
+        $spec = [ordered]@{ broker = $Broker; launch = 'runas'; window = $true; connects = 1; connect_wait_ms = 20000; exit_wait_ms = 60000; go = $true
+                            steps = @(@{ op = 'prepare'; program = $FixProgram }, @{ op = 'run'; quiet = $true; repeat = 2 }, @{ op = 'shutdown' }) }
+        Set-ConsentArgs $spec
+        $s = Start-Client 'panic' $spec
+        $trig = [ordered]@{ t = (NowIso); path = $SfFile; text = [IO.File]::ReadAllText($SfFile); sddl = (Get-DaclSddl $SfFile); owner = (Get-Acl -LiteralPath $SfFile).Owner; icacls = $acl }
+        Write-JsonFile $trig (Join-Path $s.dir 'sf-trigger.json') 6
+        Write-JsonFile $s (Join-Path $s.dir 'start.json')
+        $l = $null
+        if (Wait-File (Join-Path $s.dir 'launched.json') 60) { $l = Read-Json (Join-Path $s.dir 'launched.json') }
+        "M3S SF-START client=$($s.client_pid) launch_ok=$(if ($l) { $l.ok }) broker=$(if ($l) { $l.broker_pid }) owner=$($trig.owner) consent_ui=$ConsentUi"
+    }
+    'sf-shown' {
+        Use-CurrentClient
+        $r = Get-Ready 1 $WaitSec
+        if (-not $r) { "M3S SF-SHOWN ready=False"; break }
+        $bp = [int]$r.broker_pid
+        $j = Get-JournalState
+        [IO.File]::WriteAllText((Join-Path $CDir 'journal-before-1.json'), (ConvertTo-Json $j -Depth 4))
+        [IO.File]::WriteAllText((Join-Path $CDir 'go-1'), (NowIso))
+        $bspec = [ordered]@{ out = (Join-Path $CDir 'sf-before.json'); broker_pid = $bp; stage = 'before'; wait_ms = 120000 }
+        Write-Spec $bspec (Join-Path $CDir 'sf-before-spec.json')
+        $null = Invoke-Sec @('sfpanic', (Join-Path $CDir 'sf-before-spec.json')) 200
+        $b = Read-Json $bspec.out
+        $null = Wait-File (Join-Path $CDir 'consent-shown-1.json') 15
+        # The trigger has been read (the broker read it at its start): gone now, so that no later broker sees it.
+        Remove-Item -LiteralPath $SfFile -Force -ErrorAction SilentlyContinue
+        "M3S SF-SHOWN found=$(if ($b) { $b.found }) flavour=$(if ($b) { $b.flavour }) answers=$(if ($b) { $b.answers.answered }) trigger_left=$(Test-Path -LiteralPath $SfFile)"
+    }
+    'sf-panic' {
+        Use-CurrentClient
+        $r = Read-Json (Join-Path $CDir 'ready-1.json')
+        $bp = [int]$r.broker_pid
+        $b = Read-Json (Join-Path $CDir 'sf-before.json')
+        $aspec = [ordered]@{ out = (Join-Path $CDir 'sf-after.json'); broker_pid = $bp; stage = 'after'; hwnd = $(if ($b) { $b.hwnd } else { 0 }); wait_ms = ($SfAfterMs + 90000)
+                             settle_ms = 2000; null_wait_ms = 3000; cpu_ms = 3000 }
+        Write-Spec $aspec (Join-Path $CDir 'sf-after-spec.json')
+        $null = Invoke-Sec @('sfpanic', (Join-Path $CDir 'sf-after-spec.json')) ([int]($SfAfterMs / 1000) + 200)
+        $a = Read-Json $aspec.out
+        $null = Wait-File (Join-Path $CDir 'consent-result-1.json') 30
+        $res = Read-Json (Join-Path $CDir 'consent-result-1.json')
+        "M3S SF-PANIC hidden=$(if ($a) { $a.hidden }) after_ms=$(if ($a) { $a.hidden_wait_ms }) is_window=$(if ($a) { $a.is_window }) answers=$(if ($a) { $a.answers.answered }) lasterror=$(if ($a) { $a.answers.lasterror }) thread_alive=$(if ($a) { $a.thread_alive_after }) cpu_ms=$(if ($a) { $a.thread_cpu_ms }) broker_alive=$(if ($a) { $a.broker_alive }) result=$(if ($res) { $res.kind })"
+    }
+    'sf-next' {
+        # The same broker asks the next dialog with the TaskDialog: the toolkit is dead.
+        Use-CurrentClient
+        $r = Get-Ready 2 $WaitSec
+        if (-not $r) { "M3S SF-NEXT ready=False"; break }
+        [IO.File]::WriteAllText((Join-Path $CDir 'go-2'), (NowIso))
+        $d = Invoke-Observe ([int]$r.broker_pid) (Join-Path $CDir 'dialog-2.json') 60000
+        $null = Wait-File (Join-Path $CDir 'consent-shown-2.json') 15
+        $sh = Read-Json (Join-Path $CDir 'consent-shown-2.json')
+        "M3S SF-NEXT $(Format-Dialog $d) shown_ui=$(if ($sh) { $sh.params.ui })"
+    }
+    'sf-end' {
+        Use-CurrentClient
+        $r = Read-Json (Join-Path $CDir 'ready-2.json')
+        $p = $null
+        if ($r) { $p = Invoke-Press 2 ([int]$r.broker_pid) $false }
+        $null = Wait-File (Join-Path $CDir 'client.json') $WaitSec
+        Stop-Task $Tasks.client
+        $j0 = Read-Json (Join-Path $CDir 'journal-before-1.json')
+        $j1 = Get-JournalState
+        $rec = [ordered]@{ t = (NowIso); consent_ui = $ConsentUi; trigger = (Read-Json (Join-Path $CDir 'sf-trigger.json')); trigger_left = (Test-Path -LiteralPath $SfFile)
+                           launched = (Read-Json (Join-Path $CDir 'launched.json')); before = (Read-Json (Join-Path $CDir 'sf-before.json')); after = (Read-Json (Join-Path $CDir 'sf-after.json'))
+                           shown1 = (Read-Json (Join-Path $CDir 'consent-shown-1.json')); result1 = (Read-Json (Join-Path $CDir 'consent-result-1.json'))
+                           dialog2 = (Read-Json (Join-Path $CDir 'dialog-2.json')); shown2 = (Read-Json (Join-Path $CDir 'consent-shown-2.json')); press2 = $(if ($p) { $p.press })
+                           result2 = (Read-Json (Join-Path $CDir 'consent-result-2.json')); client = (Read-Json (Join-Path $CDir 'client.json'))
+                           journal_changed = (-not ($j0 -and (Test-JournalSame $j0 $j1))); uninstaller_ran = (Test-Path -LiteralPath $FixMarker); fixture_arp_present = (Test-Path -LiteralPath $FixArp) }
+        Remove-Item -LiteralPath $SfFile -Force -ErrorAction SilentlyContinue
+        Write-JsonFile $rec (Join-Path $Out 'm3-consent-panic.json') 12
+        $c = $rec.client
+        "M3S SF-END result1=$(if ($rec.result1) { $rec.result1.kind }) flavour2=$(if ($rec.dialog2) { $rec.dialog2.flavour }) result2=$(if ($rec.result2) { $rec.result2.kind }) broker_exit=$(if ($c) { $c.exit_code }) journal_changed=$($rec.journal_changed) uninstaller_ran=$($rec.uninstaller_ran)"
+    }
+
+    # ------------------------------------------ m3-consent -ConsentUi toolkit: S-G (M3_DESIGN 8.3), after client-end
+    'sg-start' {
+        # The fixture installed again (the main client uninstalled it), and a client that uninstalls it and executes the
+        # plan of its leftovers, each through the toolkit dialog.
+        Assert-SgCase $Tag
+        $fx = Install-Fixture 'lookalike45'
+        $s = Start-Client "sg-$Tag" (New-SgSpec)
+        $s.fixture = $fx
+        Write-JsonFile $s (Join-Path $s.dir 'start.json')
+        $l = $null
+        if (Wait-File (Join-Path $s.dir 'launched.json') 60) { $l = Read-Json (Join-Path $s.dir 'launched.json') }
+        "M3S SG-START $Tag client=$($s.client_pid) launch_ok=$(if ($l) { $l.ok }) broker=$(if ($l) { $l.broker_pid })"
+    }
+    'sg-run' {
+        Assert-SgCase $Tag
+        Use-CurrentClient
+        $r = Get-Ready 1 $WaitSec
+        if (-not $r) { "M3S SG-RUN $Tag ready=False"; break }
+        [IO.File]::WriteAllText((Join-Path $CDir 'go-1'), (NowIso))
+        $p = Invoke-Press 1 ([int]$r.broker_pid) $true $WaitSec
+        Write-JsonFile $p (Join-Path $CDir 'sg-run.json') 10
+        "M3S SG-RUN $Tag flavour=$(if ($p.press) { $p.press.flavour }) result=$(if ($p.result) { $p.result.kind }) uninstaller_ran=$(Test-Path -LiteralPath $FixMarker)"
+    }
+    'sg-exec' {
+        # The plan dialog approved through the toolkit; at the journal's first finished item (the first "done" line)
+        # the watcher (m3rec.cs, high) ends the client (client) or suspends and ends the broker (rollback, resume).
+        Assert-SgCase $Tag
+        Use-CurrentClient
+        $r = Get-Ready 2 $WaitSec
+        if (-not $r) { "M3S SG-EXEC $Tag ready=False"; break }
+        $bp = [int]$r.broker_pid
+        $st = Read-Json (Join-Path $CDir 'start.json')
+        $rec = [ordered]@{ case = $Tag; t = (NowIso); kind = $r.method; broker_pid = $bp; client_pid = $st.client_pid; sessions_before = @(Get-SessionNames) }
+        $rec.pre = Get-FixTruth
+        $ws = [ordered]@{ out = (Join-Path $CDir 'watch.json'); sessions = $Sessions; existing = $rec.sessions_before; broker_pid = $bp; match_regex = '"rec":"done"'
+                          action = $(if ($Tag -eq 'client') { 'kill-client' } else { 'suspend-kill' }); kill_pid = [int]$st.client_pid; exit_wait_ms = 300000; timeout_ms = 900000 }
+        Write-Spec $ws (Join-Path $CDir 'watch-spec.json')
+        $w = Start-Detached @('watch', (Join-Path $CDir 'watch-spec.json'))
+        $null = Wait-File $ws.out 30
+        [IO.File]::WriteAllText((Join-Path $CDir 'go-2'), (NowIso))
+        $rec.press = (Invoke-Press 2 $bp $true 30).press
+        if (-not $w.WaitForExit(900000)) { Stop-Process -Id $w.Id -Force -ErrorAction SilentlyContinue }
+        $rec.watch = Read-Json $ws.out
+        $session = $(if ($rec.watch) { "$($rec.watch.session)" })
+        $rec.session = $session
+        # The broker ended (by itself after the client was killed, or by the watcher); a client still there ends with
+        # its pipe and writes client.json (a killed one writes nothing).
+        if ($Tag -ne 'client') { $null = Wait-File (Join-Path $CDir 'client.json') 120 }
+        Stop-Task $Tasks.client
+        Start-Sleep -Seconds 2
+        $rec.shown = Read-Json (Join-Path $CDir 'consent-shown-2.json')
+        $rec.result = Read-Json (Join-Path $CDir 'consent-result-2.json')
+        $rec.client = Read-Json (Join-Path $CDir 'client.json')
+        $rec.brokers_after = @(Get-ProcList | Where-Object { $_.name -ieq 'purge-broker.exe' } | ForEach-Object { $_.pid })
+        $rec.cut = Get-FixTruth
+        $rec.store_cut = Get-SgStore $session
+        Write-JsonFile $rec (Join-Path $CDir 'sg-exec.json') 12
+        "M3S SG-EXEC $Tag flavour=$(if ($rec.press) { $rec.press.flavour }) watch=$(if ($rec.watch) { $rec.watch.state }) session=$session lines=$($rec.store_cut.journal_lines) last=$($rec.store_cut.journal_last_rec) index=$($rec.store_cut.index_state) brokers_after=$(@($rec.brokers_after).Count) cut_is_pre=$($rec.cut.digest -eq $rec.pre.digest)"
+    }
+    'sg-recover' {
+        # A fresh broker (the client starts it with --consent toolkit): the pending list and the history; for rollback
+        # and resume the recovery through the toolkit dialog, declined first: that changes nothing and runs nothing.
+        Assert-SgCase $Tag
+        Use-CurrentClient
+        $ex = Read-Json (Join-Path $CDir 'sg-exec.json')
+        $session = $(if ($ex) { "$($ex.session)" })
+        $s = Start-Client "sg-$Tag-rec" (New-SgRecoverSpec $Tag $session)
+        Write-JsonFile $s (Join-Path $s.dir 'start.json')
+        Copy-Item -LiteralPath (Join-Path (Get-ConsentDir "sg-$Tag") 'sg-exec.json') -Destination (Join-Path $s.dir 'sg-exec.json') -ErrorAction SilentlyContinue
+        $rec = [ordered]@{ case = $Tag; t = (NowIso); session = $session; before = (Get-FixTruth); store_before = (Get-SgStore $session) }
+        if ($Tag -ne 'client') {
+            $r = Get-Ready 1 $WaitSec
+            if ($r) {
+                [IO.File]::WriteAllText((Join-Path $CDir 'go-1'), (NowIso))
+                $p = Invoke-Press 1 ([int]$r.broker_pid) $false
+                $rec.declined = [ordered]@{ ready = $r; press = $p.press; result = $p.result; shown = (Read-Json (Join-Path $CDir 'consent-shown-1.json')) }
+            }
+            $rec.after_decline = Get-FixTruth
+            $rec.store_after_decline = Get-SgStore $session
+        }
+        Write-JsonFile $rec (Join-Path $CDir 'sg-recover.json') 12
+        "M3S SG-RECOVER $Tag session=$session declined=$(if ($rec.declined -and $rec.declined.result) { $rec.declined.result.kind }) flavour=$(if ($rec.declined -and $rec.declined.press) { $rec.declined.press.flavour }) unchanged=$(if ($rec.after_decline) { $rec.after_decline.digest -eq $rec.before.digest })"
+    }
+    'sg-recover-end' {
+        Assert-SgCase $Tag
+        Use-CurrentClient
+        $rv = Read-Json (Join-Path $CDir 'sg-recover.json')
+        $session = $(if ($rv) { "$($rv.session)" })
+        $ap = $null
+        if ($Tag -ne 'client') {
+            $r = Get-Ready 2 $WaitSec
+            if ($r) {
+                [IO.File]::WriteAllText((Join-Path $CDir 'go-2'), (NowIso))
+                $p = Invoke-Press 2 ([int]$r.broker_pid) $true $WaitSec
+                $ap = [ordered]@{ ready = $r; press = $p.press; result = $p.result; shown = (Read-Json (Join-Path $CDir 'consent-shown-2.json')) }
+            }
+        }
+        $null = Wait-File (Join-Path $CDir 'client.json') $WaitSec
+        Stop-Task $Tasks.client
+        Start-Sleep -Seconds 2
+        $sum = [ordered]@{ schema = 'purge.rig.m3sec.sg/1'; case = $Tag; t = (NowIso); consent_ui = $ConsentUi; session = $session
+                           exec = (Read-Json (Join-Path $CDir 'sg-exec.json')); run = (Read-Json (Join-Path (Get-ConsentDir "sg-$Tag") 'sg-run.json')); recover = $rv; approved = $ap
+                           pending = (Read-Json (Join-Path $CDir 'save-pending.json')); history = (Read-Json (Join-Path $CDir 'save-history.json'))
+                           pending_after = (Read-Json (Join-Path $CDir 'save-pending-after.json')); history_after = (Read-Json (Join-Path $CDir 'save-history-after.json'))
+                           client = (Read-Json (Join-Path $CDir 'client.json')); after = (Get-FixTruth); store_after = (Get-SgStore $session)
+                           brokers_after = @(Get-ProcList | Where-Object { $_.name -ieq 'purge-broker.exe' } | ForEach-Object { $_.pid }) }
+        Write-JsonFile $sum (Join-Path $Out "m3-consent-sg-$Tag.json") 14
+        $pa = @($(if ($sum.pending_after) { $sum.pending_after.result.sessions }) | Where-Object { $_ }).Count
+        "M3S SG-END $Tag approved=$(if ($ap -and $ap.result) { $ap.result.kind }) outcome=$(if ($ap -and $ap.result -and $ap.result.response) { $ap.result.response.result.outcome }) history=$(if ($sum.history_after) { $sum.history_after.result.state }) pending_after=$pa after_is_pre=$(if ($sum.exec -and $sum.exec.pre) { $sum.after.digest -eq $sum.exec.pre.digest })"
+    }
     'client-end' {
         Use-CurrentClient
         $null = Wait-File (Join-Path $CDir 'client.json') $WaitSec
@@ -880,7 +1216,7 @@ switch ($Phase) {
             # A toolkit run's own records (empty or null otherwise).
             probes = (& $col 'probe-*.json'); rule_arms = (& $col 'rule-arm-*.json'); rule_enters = (& $col 'rule-enter-*.json')
             rule_unseens = (& $col 'rule-unseen-*.json'); rule_tabspaces = (& $col 'rule-tabspace-*.json'); rule_tabearlies = (& $col 'rule-tabearly-*.json')
-            kill = (Read-Json (Join-Path $Out 'm3-consent-kill.json'))
+            kill = (Read-Json (Join-Path $Out 'm3-consent-kill.json')); panic = (Read-Json (Join-Path $Out 'm3-consent-panic.json'))
         }
         $name = $(if ($Tag -eq 'consent') { 'm3-consent.json' } else { "m3-uac-flow-$Tag.json" })
         Write-JsonFile $sum (Join-Path $Out $name) 16

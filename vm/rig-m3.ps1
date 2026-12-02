@@ -375,7 +375,8 @@ function New-M3SecPayload {
 
 function Push-M3SecFiles {
     foreach ($d in 'C:\cr\guest', 'C:\cr\m3sec', 'C:\cr\out') { $null = Invoke-Guest @('mkdir', '--parents', $d) }
-    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
+    # m3rec.cs too: a toolkit run's S-G phases build m3sec.exe with the recovery modes' watcher and client steps.
+    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
     $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\guest\') + $files)
     if ($r.code -ne 0) { throw "copy guest scripts failed: $($r.out -join ' ')" }
     Push-M2Install
@@ -385,7 +386,7 @@ function Push-M3SecFiles {
         $r = Invoke-Guest @('copyto', $zip, 'C:\cr\m3sec\payload.zip')
         if ($r.code -ne 0) { throw "copy payload failed: $($r.out -join ' ')" }
     } finally { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue }
-    Write-RigLog '  pushed riglib.ps1, m3-sec.ps1, m3sec.cs, install.ps1, payload.zip'
+    Write-RigLog '  pushed riglib.ps1, m3-sec.ps1, m3sec.cs, m3rec.cs, install.ps1, payload.zip'
 }
 
 # One guest phase of m3-sec.ps1; keeps the job log and returns the "M3S ..." lines (also kept for summary.json).
@@ -536,12 +537,37 @@ function Invoke-M3SecConsent {
         Save-M3SecShot 'k00-client'
         $null = Invoke-M3SecPhase 'kill-run' -WaitSec 900
         Save-M3SecShot 'k01-after-kill'
+        # S-F (M3_DESIGN 8.3): the broker's rig panic on the window's thread with the uninstall dialog up (the trigger
+        # file panics it 45 s after the dialog is on screen); the next dialog is the TaskDialog, cancelled.
+        $null = Invoke-M3SecPhase 'sf-start' -WaitSec 120
+        $null = Invoke-M3SecPhase 'sf-shown' -WaitSec 900
+        Save-M3SecShot 'f01-shown'
+        $null = Invoke-M3SecPhase 'sf-panic' -WaitSec 300
+        Save-M3SecShot 'f02-after-panic'
+        $null = Invoke-M3SecPhase 'sf-next' -WaitSec 300
+        Save-M3SecShot 'f03-taskdialog'
+        $null = Invoke-M3SecPhase 'sf-end' -WaitSec 180
     }
     $null = Invoke-M3SecPhase 'consent-start' -WaitSec 120
     Save-M3SecShot 'c00-client'
     $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
     $null = Invoke-M3SecDialogMatrix $k 'plan' 1800
     $null = Invoke-M3SecPhase 'client-end' 'consent' -WaitSec 300
+    if ("$ConsentUi" -eq 'toolkit') {
+        # S-G (M3_DESIGN 8.3): a plan the toolkit dialog approved, cut at the journal's first finished item; the client
+        # killed (the broker finishes and ends), or the broker killed and its session rolled back or resumed by a fresh
+        # broker through the toolkit dialog (declined once first: nothing runs unapproved).
+        foreach ($c in 'client', 'rollback', 'resume') {
+            $null = Invoke-M3SecPhase 'sg-start' $c -WaitSec 120
+            $null = Invoke-M3SecPhase 'sg-run' $c -WaitSec 900
+            $null = Invoke-M3SecPhase 'sg-exec' $c -WaitSec 1800 -TimeoutSec 3000
+            Save-M3SecShot "g-$c-1-cut"
+            $null = Invoke-M3SecPhase 'sg-recover' $c -WaitSec 600
+            Save-M3SecShot "g-$c-2-declined"
+            $null = Invoke-M3SecPhase 'sg-recover-end' $c -WaitSec 900
+            Save-M3SecShot "g-$c-3-end"
+        }
+    }
     Complete-M3Sec $base
 }
 

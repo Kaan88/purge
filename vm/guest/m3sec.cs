@@ -21,6 +21,9 @@
 //                           On the toolkit dialog also: a press held across the arming moment, and Enter as it opens.
 //   orphan <spec.json>      high: ends the broker's client while a dialog is up, and times the window going and the
 //                           broker ending (the parent is lost: the dialog is Cancel, design 3.6).
+//   sfpanic <spec.json>     high: the toolkit dialog's window before and after the broker's rig panic on its thread
+//                           (M3_DESIGN 8.3 S-F): found, answering messages; then hidden, still a window, its thread
+//                           alive but answering nothing and using no time, the broker alive. No UI Automation after.
 //   press <spec.json>       high: ticks the box and presses a button by TDM messages (approval of a dialog).
 //   ui <spec.json>          high: drives the real Purge UI through UI Automation (Uninstall click, cancelled bar).
 //   inputdesk <out>         the name of the input desktop now.
@@ -139,6 +142,11 @@ static partial class M3Sec {
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+    // OpenThread under another name: m3rec.cs, compiled with this file for m3rec.exe, declares OpenThread itself.
+    [DllImport("kernel32.dll", EntryPoint = "OpenThread", SetLastError = true)] static extern IntPtr SfOpenThread(uint access, bool inherit, uint tid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeThread(IntPtr h, out uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetThreadTimes(IntPtr h, out long creation, out long exit, out long kernel, out long user);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(int flags, bool inherit, uint access);
@@ -166,6 +174,7 @@ static partial class M3Sec {
                 case "procinfo": return ProcInfo(int.Parse(a[1]), a[2]);
                 case "arm": return Arm(a[1]);
                 case "orphan": return Orphan(a[1]);
+                case "sfpanic": return SfPanic(a[1]);
                 case "press": return Press(a[1]);
                 case "ui": return Ui(a[1]);
                 case "inputdesk": return InputDesk(a[1]);
@@ -1321,6 +1330,93 @@ static partial class M3Sec {
         rec["broker_exit_ms"] = exitAt;
         rec["exit_code"] = exitAt >= 0 ? (object)(long)code : null;
         CloseHandle(broker);
+        WriteJson(outPath, rec);
+        return 0;
+    }
+
+    // S-F (M3_DESIGN 8.3): the broker's rig panic on the toolkit window's thread, with the dialog up. spec: {out, broker_pid,
+    // stage: before | after, wait_ms, hwnd (after: the window the before stage found), cpu_ms (after: how long the
+    // thread's time is watched)}. before: the dialog found, its flavour, and a WM_NULL sent to it answered (the thread
+    // pumps). after: the window hidden (polled up to wait_ms), still a window, no visible dialog of the broker; a WM_NULL
+    // sent to it times out (nobody pumps its thread); the thread exists and used no time over cpu_ms; the broker alive.
+    // Nothing here touches the window through UI Automation after the panic: its provider is on the stopped thread.
+    const uint THREAD_QUERY_LIMITED_INFORMATION = 0x0800, STILL_ACTIVE = 259;
+    const int SMTO_BLOCK = 0x1, ERROR_TIMEOUT = 1460;
+
+    static Dictionary<string, object> SendNull(IntPtr h, int ms) {
+        IntPtr res;
+        var sw = Stopwatch.StartNew();
+        IntPtr ok = SendMessageTimeout(h, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_BLOCK, ms, out res);
+        int err = Marshal.GetLastWin32Error();
+        return new Dictionary<string, object> { { "answered", ok != IntPtr.Zero }, { "lasterror", ok != IntPtr.Zero ? 0 : err }, { "ms", sw.ElapsedMilliseconds } };
+    }
+
+    static long ThreadTime(IntPtr th) {
+        long c, e, k, u;
+        return GetThreadTimes(th, out c, out e, out k, out u) ? (k + u) / 10000 : -1;
+    }
+
+    static int SfPanic(string specPath) {
+        var spec = ReadJson(specPath);
+        string outPath = S(spec, "out", null), stage = S(spec, "stage", "before");
+        uint pid = (uint)I(spec, "broker_pid", 0);
+        var rec = new Dictionary<string, object> { { "t", Now() }, { "stage", stage }, { "tool_il", MyIl() }, { "broker_pid", (long)pid } };
+        if (stage == "before") {
+            IntPtr h = WaitDialog(pid, I(spec, "wait_ms", 120000), 50);
+            rec["found"] = h != IntPtr.Zero;
+            if (h != IntPtr.Zero) {
+                rec["t_found"] = Now();
+                rec["hwnd"] = h.ToInt64();
+                rec["flavour"] = Flavour(h);
+                rec["broker_il"] = IntegrityOf(pid);
+                rec["visible"] = IsWindowVisible(h);
+                uint owner;
+                rec["thread_id"] = (long)GetWindowThreadProcessId(h, out owner);
+                rec["answers"] = SendNull(h, 3000);
+                rec["dialog"] = Observe(pid, h);
+                rec["visible_after_observe"] = IsWindowVisible(h);
+            }
+            WriteJson(outPath, rec);
+            return 0;
+        }
+        IntPtr w = new IntPtr(Convert.ToInt64(spec.ContainsKey("hwnd") ? spec["hwnd"] : 0));
+        rec["hwnd"] = w.ToInt64();
+        if (w == IntPtr.Zero) { rec["error"] = "no window from the before stage"; WriteJson(outPath, rec); return 0; }
+        rec["visible_at_start"] = IsWindow(w) && IsWindowVisible(w);
+        var sw = Stopwatch.StartNew();
+        int wait = I(spec, "wait_ms", 90000);
+        while (IsWindow(w) && IsWindowVisible(w) && sw.ElapsedMilliseconds < wait) Thread.Sleep(25);
+        rec["hidden"] = !(IsWindow(w) && IsWindowVisible(w));
+        rec["hidden_wait_ms"] = sw.ElapsedMilliseconds;
+        rec["t_hidden"] = Now();
+        rec["is_window"] = IsWindow(w);
+        rec["visible_dialog_of_broker"] = FindDialog(pid) != IntPtr.Zero;
+        uint owner2;
+        uint tid = GetWindowThreadProcessId(w, out owner2);
+        rec["thread_id"] = (long)tid;
+        rec["window_pid"] = (long)owner2;
+        // Settle first, so that the hide itself and what the system sends with it are done.
+        Thread.Sleep(I(spec, "settle_ms", 2000));
+        rec["answers"] = SendNull(w, I(spec, "null_wait_ms", 3000));
+        rec["hung"] = IsHungAppWindow(w);
+        IntPtr th = tid == 0 ? IntPtr.Zero : SfOpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid);
+        rec["thread_opened"] = th != IntPtr.Zero;
+        if (th != IntPtr.Zero) {
+            uint code;
+            rec["thread_alive"] = GetExitCodeThread(th, out code) && code == STILL_ACTIVE;
+            long t0 = ThreadTime(th);
+            Thread.Sleep(I(spec, "cpu_ms", 3000));
+            long t1 = ThreadTime(th);
+            rec["thread_cpu_ms"] = (t0 < 0 || t1 < 0) ? (object)null : (t1 - t0);
+            rec["thread_cpu_watch_ms"] = I(spec, "cpu_ms", 3000);
+            rec["thread_alive_after"] = GetExitCodeThread(th, out code) && code == STILL_ACTIVE;
+            CloseHandle(th);
+        }
+        IntPtr bp = OpenProcess(0x1000, false, pid);
+        uint bc = 0;
+        rec["broker_alive"] = bp != IntPtr.Zero && GetExitCodeProcess(bp, out bc) && bc == STILL_ACTIVE;
+        if (bp != IntPtr.Zero) CloseHandle(bp);
+        rec["t_end"] = Now();
         WriteJson(outPath, rec);
         return 0;
     }

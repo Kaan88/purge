@@ -6,7 +6,10 @@
 //   watch <spec.json>        high: follows one session journal (C:\ProgramData\Purge\sessions\<id>\journal.jsonl) and, at
 //                            a step (the n-th line, or a new line matching match_regex or holding every string of
 //                            match_all), suspends the broker
-//                            (NtSuspendProcess) and/or ends it (TerminateProcess); "record" only counts the lines.
+//                            (NtSuspendProcess) and/or ends it (TerminateProcess); "record" only counts the lines;
+//                            "kill-client" ends the process kill_pid (the broker's client) and follows the broker to its
+//                            own end (m3-consent -ConsentUi toolkit, S-G). broker_pid names the broker instead of a
+//                            search by image and start time.
 //   privmon <spec.json>      high: samples the broker's process token and every thread's impersonation token for
 //                            SeRestorePrivilege (design T10: on only inside purge-win's closure) until the broker exits.
 //   hold <path> <stop>       a running app that holds <path> open without delete sharing until <stop> exists.
@@ -134,9 +137,11 @@ static partial class M3Sec {
 
     // ------------------------------------------------------------------------------------------ watch
 
-    // spec: {out, sessions, session?, existing[], broker_image, target, match_all[], action: suspend|kill|suspend-kill|record,
+    // spec: {out, sessions, session?, existing[], broker_image, broker_pid?, target, match_all[], match_regex?,
+    //        action: suspend|kill|suspend-kill|record|kill-client, kill_pid (kill-client), exit_wait_ms (kill-client),
     //        timeout_ms}. Without "session" the journal is the first session directory not in existing[]. "target" counts
     //        the journal's complete lines (a new journal) and match_all looks at lines written after the watch began.
+    //        broker_pid > 0: that process is the broker (it may have started long before the watch).
     static int Watch(string specPath) {
         var spec = ReadJson(specPath);
         string outPath = S(spec, "out", null);
@@ -176,7 +181,12 @@ static partial class M3Sec {
         var buf = new byte[65536];
         int startLines = -1;
         // The broker is looked up before the first line is read, so the step itself costs no process walk.
-        Process broker = FindBroker(image, started);
+        int brokerPid = I(spec, "broker_pid", 0);
+        Func<Process> findBroker = () => {
+            if (brokerPid <= 0) return FindBroker(image, started);
+            try { var bp = Process.GetProcessById(brokerPid); return bp.HasExited ? null : bp; } catch { return null; }
+        };
+        Process broker = findBroker();
         using (var fs = new FileStream(journal, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
             Func<int> drain = () => {
                 int got = 0, n;
@@ -206,10 +216,10 @@ static partial class M3Sec {
                 }
                 if (!hit && target > 0 && lines.Count >= target) { hit = true; rec["hit_line"] = target; }
                 if (hit || action == "record") {
-                    if (broker == null) broker = FindBroker(image, started);
+                    if (broker == null) broker = findBroker();
                 }
                 if (hit) break;
-                if (broker == null && (++spin % 200) == 0) broker = FindBroker(image, started);
+                if (broker == null && (++spin % 200) == 0) broker = findBroker();
                 if (action == "record" && broker != null) {
                     try { if (broker.HasExited) { drain(); break; } } catch { }
                 } else if (broker != null && (spin % 50) == 0) {
@@ -219,8 +229,32 @@ static partial class M3Sec {
                 if (spin % 64 == 0) Thread.Sleep(0); else Thread.SpinWait(400);
                 spin++;
             }
-            if (hit && action != "record") {
-                if (broker == null) broker = FindBroker(image, started);
+            if (hit && action == "kill-client") {
+                // The client is ended at the step; the broker is left alone and followed to its own end.
+                if (broker == null) broker = findBroker();
+                rec["broker_pid"] = broker == null ? (object)null : (long)broker.Id;
+                rec["lines_seen_at_hit"] = lines.Count;
+                uint kill = (uint)I(spec, "kill_pid", 0);
+                IntPtr bh = broker == null ? IntPtr.Zero : OpenProcess(PROCESS_QUERY_LIMITED, false, (uint)broker.Id);
+                IntPtr ch = kill == 0 ? IntPtr.Zero : OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED, false, kill);
+                rec["kill_pid"] = (long)kill;
+                rec["client_open_error"] = ch == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+                bool k = ch != IntPtr.Zero && TerminateProcess(ch, 0xDEAD);
+                var sw = Stopwatch.StartNew();
+                rec["t_client_killed"] = Now(); rec["client_killed"] = k;
+                if (ch != IntPtr.Zero) CloseHandle(ch);
+                drain();
+                rec["lines_at_kill"] = lines.Count;
+                long code = -1;
+                bool exited = bh != IntPtr.Zero && WaitExit(bh, I(spec, "exit_wait_ms", 300000), out code);
+                rec["broker_exited"] = exited;
+                rec["broker_exit_ms"] = exited ? sw.ElapsedMilliseconds : -1;
+                rec["broker_exit_code"] = exited ? (object)code : null;
+                if (bh != IntPtr.Zero) CloseHandle(bh);
+                drain();
+                rec["state"] = !k ? "client_kill_failed" : (exited ? "client_killed" : "client_killed_broker_running");
+            } else if (hit && action != "record") {
+                if (broker == null) broker = findBroker();
                 rec["broker_pid"] = broker == null ? (object)null : (long)broker.Id;
                 if (broker == null) rec["state"] = "no_broker";
                 else {
