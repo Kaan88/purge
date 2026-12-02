@@ -146,11 +146,11 @@ jobs:
           "ISCC=$($iscc.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           & $iscc.FullName /? | Select-Object -First 2
 
-      # cargo build --release --locked -p purge-engine, then -p purge-broker, then -p purge-ui (three
-      # builds, never one), cargo xtask check-deps, cargo xtask notices --check (THIRD-PARTY-NOTICES.txt
-      # matches Cargo.lock; the setup installs it), check-version.ps1 on the three exes, ISCC with
+      # Separate release builds for engine, broker, UI and MCP, cargo xtask check-deps,
+      # cargo xtask notices --check (THIRD-PARTY-NOTICES.txt matches Cargo.lock; the setup installs it),
+      # check-version.ps1 on the four exes, ISCC with
       # /DAppVersion and /DAppFileVersion from Cargo.toml, check-version.ps1 on the setup.
-      - name: Build (engine, broker, UI, setup)
+      - name: Build (engine, broker, UI, MCP, setup)
         shell: powershell
         run: |
           Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
@@ -168,7 +168,7 @@ jobs:
         shell: pwsh
         run: |
           $v = $env:PURGE_VERSION
-          $exes = @("$env:CARGO_TARGET_DIR\release\purge-engine.exe", "$env:CARGO_TARGET_DIR\release\purge-broker.exe", "$env:CARGO_TARGET_DIR\release\Purge.exe")
+          $exes = @("$env:CARGO_TARGET_DIR\release\purge-engine.exe", "$env:CARGO_TARGET_DIR\release\purge-broker.exe", "$env:CARGO_TARGET_DIR\release\Purge.exe", "$env:CARGO_TARGET_DIR\release\purge-mcp.exe")
           foreach ($e in $exes) { (Get-Item $e).VersionInfo | Format-List FileName, FileVersion, ProductVersion }
           $global:LASTEXITCODE = 0
           & ./install/inno/check-version.ps1 -Expect $v -Exe $exes -Setup "target\installer\Purge-Setup-$v.exe"
@@ -207,7 +207,7 @@ jobs:
           # In-process (&), not a child pwsh: the file list is hashtables, which a child would get as text.
           & ./tools/write-hub-txt.ps1 -App purge -Repo purge -Version $v -Notes $oneLine -NotesFile $notesName `
             -Kind setup -Exe Purge.exe -Uninstall '{7C1B9E64-2D58-4F1A-9B03-6E4C5A8D7F21}_is1' `
-            -Wait 'Purge.exe,purge-engine.exe,purge-broker.exe,RestartAgent.exe' -Files $files -Out dist/hub.txt
+            -Wait 'Purge.exe,purge-engine.exe,purge-broker.exe,purge-mcp.exe,RestartAgent.exe' -Files $files -Out dist/hub.txt
           if ($LASTEXITCODE) { throw 'write-hub-txt failed' }
           Get-Content dist/hub.txt
 
@@ -223,7 +223,7 @@ jobs:
             "hub: 1", "app: purge", "version: $v", "notes.file: release-notes-$v.md",
             "windows-x86_64.kind: setup", "windows-x86_64.exe: Purge.exe",
             "windows-x86_64.uninstall: {7C1B9E64-2D58-4F1A-9B03-6E4C5A8D7F21}_is1",
-            "windows-x86_64.wait: Purge.exe, purge-engine.exe, purge-broker.exe, RestartAgent.exe",
+            "windows-x86_64.wait: Purge.exe, purge-engine.exe, purge-broker.exe, purge-mcp.exe, RestartAgent.exe",
             "windows-x86_64.setup: Purge-Setup-$v.exe",
             "windows-x86_64.setup.url: https://github.com/Kaan88/purge/releases/download/v$v/Purge-Setup-$v.exe",
             "windows-x86_64.setup.sha256: $sha", "windows-x86_64.setup.size: $size",

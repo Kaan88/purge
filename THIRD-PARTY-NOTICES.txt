@@ -3,10 +3,10 @@ Third-party notices for Purge
 
 Purge itself is under the MIT licence (LICENSE); NOTICE holds the notices of
 the code it ports. This file lists the other software that purge-engine.exe,
-purge-broker.exe, Purge.exe contain: (1) the Rust standard library, which
-every Rust program links statically, with the 9 crates of the toolchain that
-it links (rustc 1.99.1 (58cf8f9c3 2026-10-13)); (2) the 137 third-party Rust
-crates of Cargo.lock that the exes depend on.
+purge-broker.exe, Purge.exe, purge-mcp.exe contain: (1) the Rust standard
+library, which every Rust program links statically, with the 9 crates of the
+toolchain that it links (rustc 1.99.1 (58cf8f9c3 2026-10-13)); (2) the 137
+third-party Rust crates of Cargo.lock that the exes depend on.
 
 Not listed here: the Microsoft C runtime, which the exes link statically
 (crt-static) as Microsoft's redistributable runtime under Microsoft's own

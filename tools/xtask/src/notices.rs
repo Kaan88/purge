@@ -51,6 +51,7 @@ const SHIPPED: &[(&str, &str)] = &[
     ("purge-engine", "purge-engine.exe"),
     ("purge-broker", "purge-broker.exe"),
     ("purge-ui", "Purge.exe"),
+    ("purge-mcp", "purge-mcp.exe"),
 ];
 
 /// The installer script, read to check that [`SHIPPED`] names every exe it installs.
@@ -1150,7 +1151,8 @@ mod tests {
         let iss = "; #define Old RepoRoot + \"\\target\\release\\old.exe\"\n\
                    #define EngineExe RepoRoot + \"\\target\\release\\purge-engine.exe\"\n\
                    #define BrokerExe RepoRoot + \"\\target\\release\\purge-broker.exe\"\n\
-                   #define UiExe RepoRoot + \"\\target\\release\\Purge.exe\"\n";
+                   #define UiExe RepoRoot + \"\\target\\release\\Purge.exe\"\n\
+                   #define McpExe RepoRoot + \"\\target\\release\\purge-mcp.exe\"\n";
         check_shipped(iss).unwrap();
         let more = format!("{iss}#define X RepoRoot + \"\\target\\release\\x.exe\"\n");
         assert!(check_shipped(&more).is_err());
@@ -1173,6 +1175,7 @@ mod tests {
                 { "id": "e", "name": "purge-engine" },
                 { "id": "b", "name": "purge-broker" },
                 { "id": "u", "name": "purge-ui" },
+                { "id": "m", "name": "purge-mcp" },
                 { "id": "x", "name": "xtask" },
                 { "id": "normal", "name": "normal" },
                 { "id": "mixed", "name": "mixed" },
@@ -1181,11 +1184,12 @@ mod tests {
                 { "id": "deep", "name": "deep" },
                 { "id": "xonly", "name": "xonly" },
             ],
-            "workspace_members": ["e", "b", "u", "x"],
+            "workspace_members": ["e", "b", "u", "m", "x"],
             "resolve": { "nodes": [
                 { "id": "e", "deps": [dep("normal", &[None]), dep("build", &[Some("build")])] },
                 { "id": "b", "deps": [dep("mixed", &[Some("build"), None]), dep("dev", &[Some("dev")])] },
                 { "id": "u", "deps": [dep("e", &[None])] },
+                { "id": "m", "deps": [dep("normal", &[None])] },
                 { "id": "x", "deps": [dep("xonly", &[None])] },
                 { "id": "normal", "deps": [dep("deep", &[None])] },
                 { "id": "mixed", "deps": [] },
@@ -1196,7 +1200,7 @@ mod tests {
             ]},
         });
         let got = shipped_ids(&meta).unwrap();
-        let want: BTreeSet<String> = ["e", "b", "u", "normal", "mixed", "deep"]
+        let want: BTreeSet<String> = ["e", "b", "u", "m", "normal", "mixed", "deep"]
             .iter()
             .map(|s| s.to_string())
             .collect();
