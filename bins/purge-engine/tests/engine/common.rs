@@ -20,7 +20,7 @@ use purge_source::filesystem::FileSystemSource;
 use purge_source::fixture::Fixture;
 use purge_source::registry::RegistrySource;
 use purge_source::sysobj::{MsiTables, TaskInfo};
-use purge_source::system::SystemSource;
+use purge_source::system::{ProfileHive, SystemSource};
 use purge_source::types::{
     DirEntry, ExistsState, FileMeta, KeyInfo, KnownFolder, MsiContextState, MsiProduct, OsInfo,
     PackageInfo, ProcessInfo, ProfileInfo, RegData, RegValue, ShortcutInfo, SourceResult,
@@ -211,6 +211,11 @@ impl SystemSource for Switch {
     }
     fn now(&self) -> FileTime {
         SystemSource::now(Switch::now(self))
+    }
+    // Forwarded, not left to the trait's "not captured" default: another user's hive is how the
+    // engine sees that user's programs and leftovers (M4-PROFILES).
+    fn profile_hive(&self, profile: &ProfileInfo) -> SourceResult<ProfileHive<'_>> {
+        self.now().profile_hive(profile)
     }
 }
 
