@@ -1,5 +1,5 @@
 plan tidynotes: tool purge, mode post, 16 item(s) (6 preselected)
-hash 265d7b0d627deb248fef5d2f75a5e532c4b960842736d3fd87438387bd8040fc (policy m6.2)
+hash 05f63b234902acd9523431f9c9b670fc736af923c8bc87b1c1658928a0995d5f (policy m6.2)
 
 Safe (6)
   [x] RegValue HKLM\SOFTWARE\Classes\TidyNotes.Document\shell\open\command : (default)
@@ -32,7 +32,7 @@ Likely (6)
       REF-ANY, Registration
       Named in Tidy Notes 2.4's uninstall log
   [ ] RegKey HKLM\SOFTWARE\Acme Tools
-      REG-SOFTWARE, Registration, absorbs 1, also REF-ANY
+      REG-SOFTWARE, Registration, also REF-ANY
       Named in Tidy Notes 2.4's uninstall log
   [ ] Path C:\Users\tester\AppData\Local\Acme Tools\Tidy Notes
       FS-APPDATA, UserData
