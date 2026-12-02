@@ -41,6 +41,11 @@ pub const MAX_TRACE_ENTRIES: usize = 20_000;
 pub const MAX_TRACE_PATH_CHARS: usize = 32_767;
 /// Most characters of an image name (`by`): a file name, not a path.
 pub const MAX_TRACE_IMAGE_CHARS: usize = 260;
+/// Most bytes of a trace document as JSON. The entry caps alone allow far more (20 000 paths of
+/// 32 767 characters), so an uninstaller that makes many long names cannot push the fingerprint it
+/// is stored in past the broker's read limit (64 MiB): `purge-trace` stops adding entries before
+/// this and counts the rest in [`TraceDoc::omitted`]; [`TraceDoc::validate`] refuses a larger one.
+pub const MAX_TRACE_BYTES: usize = 4 << 20;
 /// Most open key objects `purge-trace` remembers while it reduces a stream (§2.4). Not part of the
 /// document; here so the reducer and its tests share the one number.
 pub const MAX_TRACE_KEY_OBJECTS: usize = 100_000;
@@ -221,7 +226,7 @@ pub struct TraceDoc {
 pub enum TraceError {
     /// `reason` is set while the state is a watched one, or missing while it is `not_watched`.
     ReasonMismatch,
-    /// The state says "watched" but `lost` is above zero, or "watched with gaps" with nothing lost.
+    /// The state says "watched" but `lost` is above zero.
     GapsMismatch,
     /// A `not_watched` trace carries entries, counts of lost events or processes.
     NotWatchedWithData,
@@ -232,12 +237,14 @@ pub enum TraceError {
         /// What the document holds.
         got: usize,
     },
-    /// A target's path is empty, too long or holds a control character.
+    /// A target is not canonical (see [`TraceTarget`]), is too long or holds a control character.
     BadPath(&'static str),
     /// An image name is empty, too long, or holds a control character or a path separator.
     BadImage(&'static str),
     /// A `cleared` entry removed nothing.
     NothingRemoved,
+    /// The document is longer than [`MAX_TRACE_BYTES`] as JSON (its length).
+    TooLarge(usize),
 }
 
 impl std::fmt::Display for TraceError {
@@ -247,7 +254,7 @@ impl std::fmt::Display for TraceError {
                 f.write_str("reason must be set exactly when the state is not_watched")
             }
             Self::GapsMismatch => {
-                f.write_str("state must be watched_with_gaps exactly when events were lost")
+                f.write_str("state must be watched_with_gaps when events were lost")
             }
             Self::NotWatchedWithData => {
                 f.write_str("a not_watched trace holds no entries, losses or processes")
@@ -258,8 +265,9 @@ impl std::fmt::Display for TraceError {
             ),
             Self::BadPath(field) => write!(
                 f,
-                "a target of {field} is empty, longer than {MAX_TRACE_PATH_CHARS} characters or \
-                 holds a control character"
+                "a target of {field} is not a canonical absolute path (`X:\\...`, no `.` or `..`, \
+                 no empty part, no second `:`) or key (`HKLM\\...`, `HKU\\<sid>\\...`), is longer \
+                 than {MAX_TRACE_PATH_CHARS} characters or holds a control character"
             ),
             Self::BadImage(field) => write!(
                 f,
@@ -267,6 +275,10 @@ impl std::fmt::Display for TraceError {
                  or holds a control character or a path separator"
             ),
             Self::NothingRemoved => f.write_str("a cleared entry removed nothing"),
+            Self::TooLarge(got) => write!(
+                f,
+                "the trace is {got} bytes as JSON, at most {MAX_TRACE_BYTES} are allowed"
+            ),
         }
     }
 }
@@ -277,13 +289,62 @@ impl std::error::Error for TraceError {}
 /// characters.
 fn check_target(field: &'static str, target: &TraceTarget) -> Result<(), TraceError> {
     let path = target.path();
-    if path.is_empty()
+    let canonical = match target {
+        TraceTarget::Path { path } => canonical_path(path),
+        TraceTarget::RegKey { path } => canonical_key(path),
+    };
+    if !canonical
         || path.chars().count() > MAX_TRACE_PATH_CHARS
         || path.chars().any(char::is_control)
     {
         return Err(TraceError::BadPath(field));
     }
     Ok(())
+}
+
+/// `X:\` alone, or `X:\` and parts that are not empty, `.` or `..`, with no second `:` (no stream)
+/// and no `/`, `*`, `?`, `"`, `<`, `>` or `|`. A `\\?\` or `\Device\` name, a UNC path and a
+/// relative one all fail the drive.
+fn canonical_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    let rest = &path[3..];
+    if rest.is_empty() {
+        return true;
+    }
+    rest.split('\\').all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && !part.contains([':', '/', '*', '?', '"', '<', '>', '|'])
+    })
+}
+
+/// `HKLM\<key>…` or `HKU\<sid>\<key>…` (a SID's hive, `_Classes` included), with no empty part.
+fn canonical_key(path: &str) -> bool {
+    let mut parts = path.split('\\');
+    let rest_from = match parts.next() {
+        Some("HKLM") => 1,
+        Some("HKU") => {
+            let Some(sid) = parts.next() else {
+                return false;
+            };
+            let hive = sid.strip_suffix("_Classes").unwrap_or(sid);
+            if !(hive.starts_with("S-1-")
+                && hive[4..]
+                    .split('-')
+                    .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+            {
+                return false;
+            }
+            2
+        }
+        _ => return false,
+    };
+    let rest: Vec<&str> = path.split('\\').skip(rest_from).collect();
+    !rest.is_empty() && rest.iter().all(|part| !part.is_empty())
 }
 
 /// An image name: non-empty, at most [`MAX_TRACE_IMAGE_CHARS`] characters, a file name only.
@@ -323,10 +384,17 @@ impl TraceDoc {
         self.state != TraceState::NotWatched
     }
 
-    /// Whether Windows dropped events: by the count or by the state, so neither alone can hide a loss.
+    /// Whether the trace may be missing changes: Windows dropped events (by the count or by the state,
+    /// so neither alone can hide a loss), events of an unknown layout were skipped (`unparsed`, which
+    /// may be a process of the tree), or cleared entries were left out by the caps
+    /// (`omitted.cleared`, whose removals are unknown). The `watched_with_gaps` state is required for
+    /// a loss and allowed for the others (T9).
     #[must_use]
     pub fn has_gaps(&self) -> bool {
-        self.lost > 0 || self.state == TraceState::WatchedWithGaps
+        self.lost > 0
+            || self.state == TraceState::WatchedWithGaps
+            || self.unparsed > 0
+            || self.omitted.cleared > 0
     }
 
     /// The trust of this trace's evidence ([`TraceRoute::trust`]).
@@ -350,7 +418,9 @@ impl TraceDoc {
             {
                 return Err(TraceError::NotWatchedWithData);
             }
-        } else if (self.state == TraceState::WatchedWithGaps) != (self.lost > 0) {
+        } else if self.lost > 0 && self.state != TraceState::WatchedWithGaps {
+            // A loss is never filed under "watched"; "with gaps" may also stand for skipped events
+            // or left-out entries (`has_gaps`).
             return Err(TraceError::GapsMismatch);
         }
         for (field, got) in [
@@ -372,7 +442,29 @@ impl TraceDoc {
                 return Err(TraceError::NothingRemoved);
             }
         }
+        let bytes = self.json_len_bound();
+        if bytes > MAX_TRACE_BYTES {
+            return Err(TraceError::TooLarge(bytes));
+        }
         Ok(())
+    }
+
+    /// An upper bound of this document's length as JSON, in bytes: what [`MAX_TRACE_BYTES`] is held
+    /// against, so `purge-trace` can stop adding entries before the cap. Each string counts twice (an
+    /// escape doubles a `\` or `"`; control characters are refused), each entry and the document
+    /// a fixed amount more than their members and numbers can take.
+    #[must_use]
+    pub fn json_len_bound(&self) -> usize {
+        const DOC: usize = 512;
+        const ENTRY: usize = 96;
+        let entry = |target: &TraceTarget, by: &str| {
+            ENTRY
+                .saturating_add(target.path().len().saturating_mul(2))
+                .saturating_add(by.len().saturating_mul(2))
+        };
+        let created = self.created.iter().map(|e| entry(&e.target, &e.by));
+        let cleared = self.cleared.iter().map(|e| entry(&e.target, &e.by));
+        created.chain(cleared).fold(DOC, usize::saturating_add)
     }
 
     /// The counts the UI shows ([`TraceSummary`]). `changes` is every creation and every removal the
@@ -612,9 +704,21 @@ mod tests {
         });
         assert_eq!(gaps.validate(), Ok(()));
         assert!(gaps.has_gaps());
+        // "With gaps" may stand for skipped events or left-out entries as well (review S3).
         let no_loss = doc(&|d| d.state = TraceState::WatchedWithGaps);
-        assert_eq!(no_loss.validate(), Err(TraceError::GapsMismatch));
+        assert_eq!(no_loss.validate(), Ok(()));
         assert!(no_loss.has_gaps(), "the state alone shows the gap");
+        for (what, d) in [
+            ("unparsed", doc(&|d| d.unparsed = 2)),
+            ("omitted cleared", doc(&|d| d.omitted.cleared = 1)),
+        ] {
+            assert_eq!(d.validate(), Ok(()), "{what}");
+            assert!(d.has_gaps(), "{what} is a gap");
+            assert_eq!(d.summary().state, TraceState::WatchedWithGaps, "{what}");
+            assert!(d.summary().has_gaps(), "{what}");
+        }
+        // Left-out created entries are counted as changes, not gaps: what was made is known by count.
+        assert!(!doc(&|d| d.omitted.created = 5).has_gaps());
         assert_eq!(
             doc(&|d| d.reason = Some(TraceReason::Failed)).validate(),
             Err(TraceError::ReasonMismatch)
@@ -651,11 +755,69 @@ mod tests {
             "C:\\a\u{0}b".to_owned(),
             "C:\\a\nb".to_owned(),
             format!("C:\\{}", "a".repeat(MAX_TRACE_PATH_CHARS)),
+            // Review S1: only a canonical absolute path.
+            r"a\b".to_owned(),
+            r"C:a\b".to_owned(),
+            r"C:".to_owned(),
+            r"C:/a".to_owned(),
+            r"C:\a\".to_owned(),
+            r"C:\a\\b".to_owned(),
+            r"C:\a\.\b".to_owned(),
+            r"C:\a\..\b".to_owned(),
+            r"C:\a\file.txt:stream".to_owned(),
+            r"C:\a\b?".to_owned(),
+            r"\\?\C:\a".to_owned(),
+            r"\Device\HarddiskVolume1\a".to_owned(),
+            r"\\server\share\a".to_owned(),
+            r"\a".to_owned(),
+            r"1:\a".to_owned(),
         ] {
             assert_eq!(
                 doc(&|d| d.created[0].target = TraceTarget::Path { path: bad.clone() }),
                 Err(TraceError::BadPath("created")),
                 "{bad:?}"
+            );
+        }
+        for bad in [
+            "",
+            "HKLM",
+            r"HKLM\",
+            r"HKLM\SOFTWARE\\x",
+            r"HKLM\SOFTWARE\",
+            r"HKCU\Software\x",
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\x",
+            r"SOFTWARE\x",
+            r"\Registry\Machine\SOFTWARE\x",
+            "HKU",
+            r"HKU\S-1-5-21-1-2-3-1001",
+            r"HKU\S-1-5-21-1-2-3-1001\",
+            r"HKU\.DEFAULT\Software",
+            r"HKU\S-1-x\Software",
+            r"HKU\S-1-\Software",
+            r"HKU\Sam\Software",
+        ] {
+            assert_eq!(
+                doc(&|d| d.cleared[1].target = TraceTarget::RegKey { path: bad.into() }),
+                Err(TraceError::BadPath("cleared")),
+                "{bad:?}"
+            );
+        }
+        for good in [
+            r"HKLM\SOFTWARE\x",
+            r"HKU\S-1-5-18\Software\x",
+            r"HKU\S-1-5-21-1-2-3-1001_Classes\CLSID\{x}",
+        ] {
+            assert_eq!(
+                doc(&|d| d.cleared[1].target = TraceTarget::RegKey { path: good.into() }),
+                Ok(()),
+                "{good:?}"
+            );
+        }
+        for good in [r"C:\", r"d:\a b\c.d", r"C:\Users\u\AppData\Local\{5E1A}"] {
+            assert_eq!(
+                doc(&|d| d.created[0].target = TraceTarget::Path { path: good.into() }),
+                Ok(()),
+                "{good:?}"
             );
         }
         // At the cap exactly, a path is accepted.
@@ -713,9 +875,34 @@ mod tests {
             TraceError::BadPath("created"),
             TraceError::BadImage("created"),
             TraceError::NothingRemoved,
+            TraceError::TooLarge(1),
         ] {
             assert!(!e.to_string().is_empty());
         }
+        // Review S2: the byte cap, against a bound that is never below the real length.
+        let sample_doc: TraceDoc = serde_json::from_value(sample()).unwrap();
+        let mut worst = sample_doc.clone();
+        worst.created[0].by = "\"\\".repeat(40);
+        for d in [&sample_doc, &worst] {
+            assert!(serde_json::to_vec(d).unwrap().len() <= d.json_len_bound());
+        }
+        let long = TraceCreated {
+            target: TraceTarget::Path {
+                path: format!("C:\\{}", "a".repeat(MAX_TRACE_PATH_CHARS - 3)),
+            },
+            by: "a.exe".into(),
+        };
+        let fits = MAX_TRACE_BYTES / (2 * MAX_TRACE_PATH_CHARS + 200);
+        assert_eq!(doc(&|d| d.created = vec![long.clone(); fits]), Ok(()));
+        let over = MAX_TRACE_BYTES / (2 * MAX_TRACE_PATH_CHARS) + 1;
+        assert!(
+            over < MAX_TRACE_ENTRIES,
+            "the entry cap alone would allow it"
+        );
+        assert!(matches!(
+            doc(&|d| d.created = vec![long.clone(); over]),
+            Err(TraceError::TooLarge(_))
+        ));
     }
 
     #[test]
@@ -724,10 +911,11 @@ mod tests {
         doc.omitted.created = 5;
         doc.omitted.cleared = 9;
         let s = doc.summary();
+        // Left-out cleared entries are a gap (review S3): their removals are unknown.
         assert_eq!(
             s,
             TraceSummary {
-                state: TraceState::Watched,
+                state: TraceState::WatchedWithGaps,
                 reason: None,
                 lost: 0,
                 processes: 3,
@@ -738,7 +926,7 @@ mod tests {
         let v = serde_json::to_value(s).unwrap();
         assert_eq!(
             v,
-            json!({"state": "watched", "lost": 0, "processes": 3, "changes": 24,
+            json!({"state": "watched_with_gaps", "lost": 0, "processes": 3, "changes": 24,
                    "foreign_children": 1})
         );
         assert_eq!(serde_json::from_value::<TraceSummary>(v).unwrap(), s);
