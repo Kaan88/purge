@@ -72,7 +72,7 @@ pub struct StartValues {
     pub restore_point: RestorePoint,
     /// Scan at once, or ask first.
     pub after_uninstall: AfterUninstall,
-    /// M5, the switch "Watch what the uninstaller changes" (on by default): off, `uninstall.run`
+    /// M5, the switch "Watch what the uninstaller changes" (off by default): off, `uninstall.run`
     /// says `watch: false` and the medium route sends no `uninstall.watch`. `None` while this
     /// build's broker does not watch (the switch is absent): nothing is asked and nothing said.
     pub watch: Option<bool>,
@@ -84,7 +84,7 @@ impl Default for StartValues {
             quiet: true,
             restore_point: RestorePoint::HighRisk,
             after_uninstall: AfterUninstall::Scan,
-            watch: Some(true),
+            watch: Some(false),
         }
     }
 }
@@ -425,8 +425,9 @@ enum Waiting {
     Confirm,
     Run,
     Watch,
-    RunUser,
+    RunUser { watch_attempted: bool },
     Observed { run: RunUserResult },
+    ObserveFailedRun { error: CallError },
     Scan,
 }
 
@@ -847,11 +848,12 @@ impl UninstallController {
     /// The window could not send `uninstall.run_user` because the administrator part is no longer
     /// running: the medium route needs the broker's observation afterwards, so nothing is run.
     pub fn on_run_user_without_broker(&mut self) -> Vec<PipelineRequest> {
-        if self.waiting != Some(Waiting::RunUser) {
+        if !matches!(self.waiting, Some(Waiting::RunUser { .. })) {
             return vec![];
         }
         self.waiting = None;
         self.has_broker = false;
+        self.take_trace(None);
         self.fail(
             CallError::link(strings::BROKER_NOT_RUNNING, true),
             Side::Broker,
@@ -951,7 +953,7 @@ impl UninstallController {
                 );
                 return;
             }
-            Some(Waiting::Run | Waiting::Watch | Waiting::RunUser) => {
+            Some(Waiting::Run | Waiting::Watch | Waiting::RunUser { .. }) => {
                 if progress.phase == Progress::PHASE_WATCHING {
                     // M5: the broker's word that it watches; the watch line says it, the step's
                     // own line stays.
@@ -1148,7 +1150,7 @@ impl UninstallController {
             )),
         };
         let mut out = vec![];
-        self.run_user_stage(&mut out);
+        self.run_user_stage(&mut out, true);
         out
     }
 
@@ -1157,18 +1159,23 @@ impl UninstallController {
         &mut self,
         result: Result<RunUserResult, CallError>,
     ) -> Vec<PipelineRequest> {
-        if self.waiting != Some(Waiting::RunUser) {
+        let Some(Waiting::RunUser { watch_attempted }) = self.waiting else {
             return vec![];
-        }
+        };
         self.waiting = None;
         let result = match result {
             Ok(r) => r,
-            Err(e) if e.kind() == Some("wrong_route") => {
-                self.fail_wrong_route(Route::Broker);
-                self.end();
-                return vec![];
+            Err(error) => {
+                if watch_attempted && let Some(prepared) = &self.prepared {
+                    // Even an error replying to uninstall.watch could follow a successful start.
+                    self.waiting = Some(Waiting::ObserveFailedRun { error });
+                    return vec![PipelineRequest::Observed {
+                        session_id: prepared.session_id,
+                        outcome: Some(RunOutcome::Failed),
+                    }];
+                }
+                return self.fail_run_user(error);
             }
-            Err(e) => return self.fail(e, Side::Engine),
         };
         let failed = is_failed(result.outcome);
         let detail = exit_detail(result.exit_code, self.quiet);
@@ -1196,11 +1203,24 @@ impl UninstallController {
         }]
     }
 
+    fn fail_run_user(&mut self, error: CallError) -> Vec<PipelineRequest> {
+        if error.kind() == Some("wrong_route") {
+            self.fail_wrong_route(Route::Broker);
+            self.end();
+            return vec![];
+        }
+        self.fail(error, Side::Engine)
+    }
+
     /// The answer of `uninstall.observed` (medium route).
     pub fn on_observed(
         &mut self,
         result: Result<ObservedResult, CallError>,
     ) -> Vec<PipelineRequest> {
+        if let Some(Waiting::ObserveFailedRun { error }) = self.waiting.clone() {
+            self.take_trace(result.ok().and_then(|observed| observed.trace));
+            return self.fail_run_user(error);
+        }
         let Some(Waiting::Observed { run }) = self.waiting.clone() else {
             return vec![];
         };
@@ -1446,7 +1466,7 @@ impl UninstallController {
                 out.push(PipelineRequest::Watch { session_id });
                 return;
             }
-            self.run_user_stage(out);
+            self.run_user_stage(out, false);
         } else {
             // The broker asks its own dialog before it starts anything: wait for it, and say nothing has run.
             self.set_step(
@@ -1467,13 +1487,13 @@ impl UninstallController {
 
     /// The medium route's `uninstall.run_user`, after the watch was asked for (or not, the switch
     /// being off).
-    fn run_user_stage(&mut self, out: &mut Vec<PipelineRequest>) {
+    fn run_user_stage(&mut self, out: &mut Vec<PipelineRequest>, watch_attempted: bool) {
         let Some(target) = &self.target else {
             self.end();
             return;
         };
         let program_id = target.program_id.clone();
-        self.waiting = Some(Waiting::RunUser);
+        self.waiting = Some(Waiting::RunUser { watch_attempted });
         out.push(PipelineRequest::RunUser {
             program_id,
             quiet: self.quiet,

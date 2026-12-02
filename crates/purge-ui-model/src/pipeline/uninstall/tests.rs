@@ -732,6 +732,10 @@ fn the_wire_fixtures_carry_a_broker_run_to_the_end() {
 #[test]
 fn the_medium_fixtures_show_the_running_process_and_observe_a_partial_removal() {
     let mut c = UninstallController::new();
+    c.set_start_values(StartValues {
+        watch: Some(true),
+        ..StartValues::default()
+    });
     c.begin(UninstallTarget::new(
         id("HKU:S-1-5-21-1-2-3-1001|64|VSCode"),
         "VS Code",
@@ -752,7 +756,7 @@ fn the_medium_fixtures_show_the_running_process_and_observe_a_partial_removal() 
     assert_eq!(confirmation.running[0].name, "Code.exe");
     assert_eq!(c.route_text(), Some("This user's level"));
 
-    // M5: the watch starts first (on by default), then the uninstaller runs.
+    // M5: the opted-in watch starts before the uninstaller.
     let watch = c.answer(UninstallAnswer::new(true, false, RestorePoint::Off));
     assert!(matches!(watch[..], [PipelineRequest::Watch { .. }]));
     let run = c.on_watch(Ok(fixture("pipe.uninstall.watch.result")));
@@ -888,6 +892,10 @@ fn run_user_refused_by_the_window_fails_as_the_broker_ending() {
         Medium::with(route_of(Route::Medium, local, None)),
     );
     let mut c = UninstallController::new();
+    c.set_start_values(StartValues {
+        watch: Some(true),
+        ..StartValues::default()
+    });
     begin(&mut rig, &mut c);
     rig.next_confirmation();
     // Answered without the rig: the RunUser request is the window's to refuse.
@@ -896,6 +904,7 @@ fn run_user_refused_by_the_window_fails_as_the_broker_ending() {
     let requests = c.on_watch(Ok(fixture("pipe.uninstall.watch.result")));
     assert!(matches!(requests[..], [PipelineRequest::RunUser { .. }]));
     assert!(c.on_run_user_without_broker().is_empty());
+    assert!(c.watch().text().is_none());
     assert!(!c.is_busy());
     assert!(
         c.notices()
@@ -1170,7 +1179,7 @@ mod watch {
         rig.broker.hold_run = true;
         let watched = summary(TraceState::Watched, 0, 3, 214);
         rig.broker.run.trace = Some(watched);
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(true));
         run_through(&mut rig, &mut c);
 
         assert_eq!(
@@ -1206,7 +1215,7 @@ mod watch {
         let mut rig = medium_rig();
         let watched = summary(TraceState::Watched, 0, 2, 46);
         rig.broker.observed_trace = Some(watched);
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(true));
         run_through(&mut rig, &mut c);
 
         assert_eq!(rig.broker.watch_calls, 1);
@@ -1242,7 +1251,7 @@ mod watch {
         ] {
             let mut rig = medium_rig();
             rig.broker.watch = answer;
-            let mut c = UninstallController::new();
+            let mut c = with_watch(Some(true));
             run_through(&mut rig, &mut c);
             assert_eq!(rig.medium.run_calls, 1, "{line}");
             assert_eq!(rig.broker.observed_calls, 1, "{line}");
@@ -1258,21 +1267,71 @@ mod watch {
         // afterwards needs it.
         let mut rig = medium_rig();
         rig.broker.watch = Err(CallError::link("pipe closed", false));
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(true));
         run_through(&mut rig, &mut c);
         assert_eq!(rig.medium.run_calls, 0);
         assert_eq!(text(&c), None);
     }
 
     #[test]
-    fn with_the_switch_off_nothing_is_watched_and_the_line_says_why() {
+    fn run_user_errors_end_the_watch_and_keep_the_engine_error() {
+        let errors = [
+            (
+                fixture_error("error.wrong_route"),
+                strings::WRONG_PART_TITLE,
+            ),
+            (
+                rpc_error(json!({"kind":"runtime", "message":"could not run"})),
+                strings::ENGINE_REFUSED_TITLE,
+            ),
+            (
+                CallError::link("engine closed", false),
+                strings::ENGINE_ENDED_TITLE,
+            ),
+            (CallError::Cancelled, strings::STOPPED_TITLE),
+        ];
+        for (error, title) in errors {
+            for response_lost in [false, true] {
+                let mut rig = medium_rig();
+                if response_lost {
+                    rig.broker.watch =
+                        Err(CallError::Other("watch reply could not be decoded".into()));
+                }
+                rig.medium.run_error = Some(error.clone());
+                let mut c = with_watch(Some(true));
+                run_through(&mut rig, &mut c);
+
+                assert_eq!(rig.broker.watch_calls, 1);
+                assert_eq!(rig.broker.observed_calls, 1);
+                assert_eq!(rig.broker.observed_outcome, Some(RunOutcome::Failed));
+                assert_eq!(rig.broker.scan_calls, 0);
+                assert_eq!(single(&c).title, title);
+                assert!(c.completed_outcome().is_none());
+                assert!(!c.is_busy());
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_watch_attempt_a_run_user_error_needs_no_observation() {
+        let mut rig = medium_rig();
+        rig.medium.run_error = Some(fixture_error("error.wrong_route"));
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+        assert_eq!(rig.broker.watch_calls, 0);
+        assert_eq!(rig.broker.observed_calls, 0);
+        assert_eq!(single(&c).title, strings::WRONG_PART_TITLE);
+    }
+
+    #[test]
+    fn by_default_nothing_is_watched_and_the_line_says_why() {
         // The broker route says watch: false and the broker reports `setting_off`.
         let mut rig = Rig::new(
             Broker::new(prepared_for(Route::Broker, Some(QUIET))),
             Medium::new(),
         );
         rig.broker.run.trace = Some(TraceSummary::not_watched(TraceReason::SettingOff));
-        let mut c = with_watch(Some(false));
+        let mut c = UninstallController::new();
         run_through(&mut rig, &mut c);
         assert_eq!(rig.broker.run_watch, Some(false));
         assert_eq!(
@@ -1291,7 +1350,7 @@ mod watch {
 
         // The medium route sends no uninstall.watch; the broker has nothing to say.
         let mut rig = medium_rig();
-        let mut c = with_watch(Some(false));
+        let mut c = UninstallController::new();
         run_through(&mut rig, &mut c);
         assert_eq!(rig.broker.watch_calls, 0);
         assert_eq!(rig.medium.run_calls, 1);
@@ -1335,7 +1394,7 @@ mod watch {
         );
         let gaps = summary(TraceState::WatchedWithGaps, 37, 1, 12);
         rig.broker.run.trace = Some(gaps);
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(true));
         run_through(&mut rig, &mut c);
         assert_eq!(
             text(&c).as_deref(),
@@ -1347,7 +1406,7 @@ mod watch {
             Broker::new(prepared_for(Route::Broker, Some(QUIET))),
             Medium::new(),
         );
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(true));
         run_through(&mut rig, &mut c);
         assert_eq!(c.watch(), WatchStatus::Unknown);
         assert_eq!(text(&c), None);

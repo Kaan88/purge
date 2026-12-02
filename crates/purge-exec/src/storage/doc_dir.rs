@@ -486,6 +486,11 @@ pub struct DocDir {
 }
 
 impl DocDir {
+    /// Takes the machine-wide watch lock in the checked fingerprint store, without waiting.
+    /// It does not contend with the cleanup writer lock.
+    pub fn try_lock_trace(&self) -> Result<Option<super::WriterLock>, StorageError> {
+        self.roots.try_lock_file(&self.dir, "trace.lock")
+    }
     /// The path the directory was checked at, for messages.
     pub fn path(&self) -> &Path {
         self.dir.path()

@@ -57,6 +57,7 @@ pub mod session;
 pub mod start;
 pub mod store_caches;
 pub mod timing;
+pub mod trace;
 pub mod uninstall;
 pub mod wire;
 

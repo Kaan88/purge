@@ -2923,3 +2923,54 @@ fn pruning_creates_no_cache_directory() {
     assert!(!roots.baseline_path().exists());
     assert_eq!(names(roots.data_root()), ["Quarantine", "fp", "sessions"]);
 }
+
+#[test]
+fn trace_absence_probes_look_through_handles_but_stop_at_junctions() {
+    let scratch = Scratch::new("trace-probe");
+    let plain = scratch.path("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let link = scratch.path("link");
+    junction(&link, &plain);
+    let existing = plain.join("present.txt");
+    std::fs::write(&existing, b"present").unwrap();
+    assert!(trace_path_may_exist(existing.to_str().unwrap()));
+    assert!(!trace_path_may_exist(
+        plain.join("absent.txt").to_str().unwrap()
+    ));
+    assert!(trace_path_may_exist(
+        link.join("absent.txt").to_str().unwrap()
+    ));
+}
+
+#[test]
+fn the_checked_store_replaces_an_oversized_watch_marker() {
+    let s = Scratch::new("trace-marker");
+    let store = StorageRoots::install_relaxed(&s.path("data")).unwrap();
+    let fp = store.fp_dir().unwrap();
+    let _lease = fp.try_lock_trace().unwrap().unwrap();
+    let marker = "trace-session.txt";
+    let temp = "trace-session.tmp";
+    fp.replace(marker, temp, &[b'x'; 65]).unwrap();
+    assert!(matches!(
+        fp.read(marker, 64),
+        Err(StorageError::TooLarge { .. })
+    ));
+    let name = b"PurgeTrace-0000000000000000000000000000000f";
+    fp.replace(marker, temp, name).unwrap();
+    assert_eq!(
+        fp.read(marker, 64).unwrap().as_deref(),
+        Some(name.as_slice())
+    );
+}
+
+#[test]
+fn the_watch_lease_is_exclusive_and_independent_from_cleanup() {
+    let s = Scratch::new("trace-lease");
+    let store = StorageRoots::install_relaxed(&s.path("data")).unwrap();
+    let fp = store.fp_dir().unwrap();
+    let _cleanup = store.lock_writer_within(Duration::ZERO).unwrap();
+    let trace = fp.try_lock_trace().unwrap().unwrap();
+    assert!(store.fp_dir().unwrap().try_lock_trace().unwrap().is_none());
+    drop(trace);
+    assert!(fp.try_lock_trace().unwrap().is_some());
+}

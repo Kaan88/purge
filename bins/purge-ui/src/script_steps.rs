@@ -4962,7 +4962,7 @@ fn watch_steps() -> Vec<Step> {
     use purge_ui_model::pipeline::WatchStatus;
     use purge_ui_model::pipeline::watch::WATCHING;
     vec![
-        // The switch, on by default (the sample's broker watches).
+        // Watching starts off. Turn it on for the sample uninstalls.
         Step {
             name: "watch-settings",
             act: |app, cx| {
@@ -4977,11 +4977,23 @@ fn watch_steps() -> Vec<Step> {
             settle: 700,
         },
         Step {
-            name: "watch-switch-on",
+            name: "watch-switch-default-off",
             act: |app, _| uninstalling_into_view(app),
             check: |app| {
-                has(app, "PrefWatchSwitch")?;
-                want(app.model.prefs.watch, "watching starts on")?;
+                want(!app.model.prefs.watch, "watching starts off")?;
+                let c = app.ctl(id("PrefWatchSwitch")).ok_or("no switch")?;
+                want(c.role == Role::Switch(false), format!("{:?}", c.role))?;
+                Ok("PrefWatchSwitch off by default".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "watch-switch-on",
+            act: |app, cx| {
+                app.click(cx, id("PrefWatchSwitch"));
+            },
+            check: |app| {
+                want(app.model.prefs.watch, "watching was turned on")?;
                 let c = app.ctl(id("PrefWatchSwitch")).ok_or("no switch")?;
                 want(c.role == Role::Switch(true), format!("{:?}", c.role))?;
                 Ok("PrefWatchSwitch on".to_string())
@@ -5296,7 +5308,6 @@ fn watch_steps() -> Vec<Step> {
             },
             settle: 900,
         },
-        // The switch back on, as the walk found it.
         Step {
             name: "watch-settings-last",
             act: |app, cx| {
@@ -5306,26 +5317,19 @@ fn watch_steps() -> Vec<Step> {
             },
             check: |app| {
                 want(app.model.page == Page::Settings, "on Settings")?;
-                Ok("Settings".to_string())
+                Ok("Settings".into())
             },
             settle: 700,
         },
         Step {
-            name: "watch-switch-in-view-again",
+            name: "watch-switch-restored",
             act: |app, _| uninstalling_into_view(app),
-            check: |app| has(app, "PrefWatchSwitch").map(|()| "in view".to_string()),
-            settle: 700,
-        },
-        Step {
-            name: "watch-switch-on-again",
-            act: |app, cx| {
-                app.click(cx, id("PrefWatchSwitch"));
-            },
             check: |app| {
-                want(app.model.prefs.watch, "watching is on again")?;
-                Ok("PrefWatchSwitch on".to_string())
+                let c = app.ctl(id("PrefWatchSwitch")).ok_or("no switch")?;
+                want(c.role == Role::Switch(false), "the switch is still off")?;
+                Ok("PrefWatchSwitch off".into())
             },
-            settle: 600,
+            settle: 700,
         },
     ]
 }

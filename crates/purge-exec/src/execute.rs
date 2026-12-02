@@ -1180,6 +1180,10 @@ impl<'a> Run<'a> {
                 allow_irreversible: plan.allow_irreversible(),
                 volumes: volume_records(env.roots, session.id(), &volumes),
                 program_roots,
+                trace: fingerprint
+                    .filter(|_| plan.scan().mode != purge_model::ScanMode::External)
+                    .and_then(Fingerprint::valid_trace)
+                    .map(purge_model::TraceDoc::summary),
             };
             // The selected ids in op order go into the settings record, so that a run stopped in its
             // validation is bound to its selection again without a search (`rebind_interrupted`).

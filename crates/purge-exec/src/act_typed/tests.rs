@@ -95,6 +95,7 @@ impl Session {
             allow_irreversible: true,
             volumes: Vec::new(),
             program_roots: Vec::new(),
+            trace: None,
         };
         let mut journal = JournalWriter::create(&session, header).unwrap();
         for (i, name) in names.iter().enumerate() {

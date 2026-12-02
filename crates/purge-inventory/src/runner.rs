@@ -75,6 +75,12 @@ pub struct SpawnContext<'a> {
 /// There is deliberately no method to terminate or close anything: M1a never kills an uninstaller or an
 /// app process.
 pub trait ProcessHost {
+    /// Optional observation before the runner starts its clock for this command.
+    fn before_spawn(&mut self) {}
+
+    /// Optional observation when the runner has finished waiting for the command.
+    fn after_wait(&mut self, _end: WaitEnd) {}
+
     /// Starts `command_line` (passed verbatim to `CreateProcessW`) inside a new Job object that does not
     /// allow breakaway, with `context`'s environment and working directory.
     fn spawn_in_job(&mut self, command_line: &str, context: SpawnContext<'_>) -> io::Result<JobId>;
@@ -569,6 +575,7 @@ pub fn run_uninstall(
         current_dir: working_dir.as_deref().map(Path::new),
     };
 
+    host.before_spawn();
     let t_start = host.now();
     let (wait_end, t_end, exit_code) = match host.spawn_in_job(&cmd, spawn) {
         Err(e) => {
@@ -588,6 +595,7 @@ pub fn run_uninstall(
             (waited.end, waited.t_end, exit_code)
         }
     };
+    host.after_wait(wait_end);
     let outcome = match (wait_end, exit_code) {
         (WaitEnd::TimedOut, _) => RunOutcome::TimedOut,
         (WaitEnd::NotStarted, _) | (_, None) => RunOutcome::Failed,
@@ -674,6 +682,13 @@ impl LiveHost {
     pub fn with_hidden_console(mut self, hide: bool) -> Self {
         self.hide_console = hide;
         self
+    }
+
+    /// The id and creation time of this job's root, even if it already exited. Both facts
+    /// come from the job's own process, with no PID lookup or change to how it was started.
+    pub fn job_root(&self, job: JobId) -> Option<(u32, FileTime)> {
+        let process = self.job(job).ok()?;
+        Some((process.pid(), FileTime(process.creation_time().ok()?)))
     }
 
     fn job(&self, job: JobId) -> io::Result<&JobProcess> {

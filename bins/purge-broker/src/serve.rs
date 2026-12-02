@@ -49,7 +49,7 @@ use purge_rpc::error::{ErrorData, ErrorObject, INVALID_REQUEST, IdKind};
 use purge_rpc::frame::{FrameError, FrameReader, FrameWriter, RequestId, Response};
 use purge_rpc::methods::{
     BaselineChanged, ConfirmCode, ConsentRenderer, ConsentShown, LeftoversScanParams, PipeCall,
-    ServerNotification, ShutdownResult,
+    Progress, ServerNotification, ShutdownResult,
 };
 use purge_rpc::sets::{CapSet, OUT_LIMIT, PIPE_IN_LIMIT, Transport};
 use purge_rpc::table::{Method, Routed, route, write_notification, write_response};
@@ -219,6 +219,7 @@ enum Event {
         completed_change: bool,
     },
     PipeBroken,
+    WatchStarted(Progress),
 }
 
 /// Writes whole lines to the client, one at a time.
@@ -282,6 +283,8 @@ struct Shared<H: Handler> {
     build: Option<Arc<dyn BuildHandle>>,
     settings: Settings,
     user_sid: String,
+    client: (u32, u64),
+    watch: Arc<crate::trace::ClientWatch>,
     /// The client or the parent is gone: nothing is sent, nothing is asked.
     lost: AtomicBool,
     /// Stops the reader.
@@ -400,6 +403,28 @@ impl<H: Handler> Ctx<'_, H> {
     /// The account the client was checked as (`HKU:<sid>` ids of this account are served).
     pub fn user_sid(&self) -> &str {
         &self.shared.user_sid
+    }
+
+    pub(crate) fn watch_client(&self) -> (u32, u64) {
+        self.shared.client
+    }
+
+    pub(crate) fn watch_lifetime(&self) -> Arc<crate::trace::ClientWatch> {
+        Arc::clone(&self.shared.watch)
+    }
+
+    pub(crate) fn watch_progress(&self, program: ProgramId) -> Box<dyn FnOnce()> {
+        let events = self.shared.events.clone();
+        let request = self.request;
+        Box::new(move || {
+            let _ = events.try_send(Event::WatchStarted(Progress {
+                request,
+                program_id: Some(program),
+                phase: Progress::PHASE_WATCHING.to_owned(),
+                done: 0,
+                total: None,
+            }));
+        })
     }
 
     /// The engine settings of the pipeline steps; `local_build` is the build this broker started.
@@ -698,6 +723,8 @@ pub fn run_timed<L: Link, H: Handler>(mut w: Wiring<L, H>, timings: Arc<Timings>
         build: build.clone(),
         settings,
         user_sid: expected.user_sid.clone(),
+        client: (expected.pid, expected.creation_time),
+        watch: Arc::default(),
         lost: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         broken: AtomicBool::new(false),
@@ -731,6 +758,7 @@ pub fn run_timed<L: Link, H: Handler>(mut w: Wiring<L, H>, timings: Arc<Timings>
         drain: None,
     };
     let reason = core.serve(&rx, hello_at);
+    core.shared.watch.wait_closed();
     finish(&build, &core.limits, reason, refusals)
 }
 
@@ -857,6 +885,13 @@ impl<H: Handler> Core<H> {
                         lost_at = now;
                     }
                 }
+                Ok(Event::WatchStarted(progress)) => {
+                    if lost.is_none() && self.jobs.contains_key(&progress.request) {
+                        let _ = self
+                            .shared
+                            .notify(&ServerNotification::UninstallProgress(progress));
+                    }
+                }
                 Ok(Event::JobDone {
                     id,
                     completed_change,
@@ -889,6 +924,7 @@ impl<H: Handler> Core<H> {
             }
             if let Some(reason) = &lost {
                 if !self.shared.lost.swap(true, Ordering::SeqCst) {
+                    self.shared.watch.close();
                     self.shared.closer.fire();
                     for job in self.jobs.values().filter(|j| j.cancellable) {
                         job.cancel.store(true, Ordering::SeqCst);

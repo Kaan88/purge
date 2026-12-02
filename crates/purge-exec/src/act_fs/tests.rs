@@ -261,6 +261,7 @@ impl Env {
             allow_irreversible: false,
             volumes: Vec::new(),
             program_roots: Vec::new(),
+            trace: None,
         };
         let mut journal = JournalWriter::create(&session, header).unwrap();
         // As the executor does: write each `validated` record, then hand the written record to the

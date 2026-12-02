@@ -349,7 +349,7 @@ mod job {
         SYNCHRONIZATION_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
     };
 
-    use super::{last_error, own, raw};
+    use super::{Win32Error, last_error, own, raw};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -508,6 +508,11 @@ mod job {
         /// Process id of the root process.
         pub fn pid(&self) -> u32 {
             self.pid
+        }
+
+        /// Creation time of the root, read from the job's retained process handle.
+        pub fn creation_time(&self) -> Result<u64, Win32Error> {
+            super::creation_time_of(&self.process)
         }
 
         /// Ids of the processes currently in the job (the root included while it runs).

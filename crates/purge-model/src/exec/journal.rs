@@ -203,6 +203,9 @@ pub struct Header {
     /// ops (empty: every object delete and re-create is refused).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub program_roots: Vec<String>,
+    /// The evidence-only watch summary from this cleanup's uninstall fingerprint, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<crate::TraceSummary>,
 }
 
 /// When a run asks for a restore point (Settings S5, "Restore point"), as the journal records it.

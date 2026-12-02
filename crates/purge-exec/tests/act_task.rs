@@ -332,6 +332,7 @@ impl Bench {
             allow_irreversible: false,
             volumes: Vec::new(),
             program_roots: Vec::new(),
+            trace: None,
         };
         let journal = JournalWriter::create(&session, header).unwrap();
         let deny = DenyList::compile(&live_env(roots.data_root().to_str().unwrap()));
