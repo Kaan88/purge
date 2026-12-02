@@ -1,10 +1,12 @@
 //! A stand-in for the Claude and Codex CLIs in purge-assist's tests (never the real ones). The tests
 //! copy it into a folder of their own as `claude.exe` or `codex.exe` beside a `mode.txt` that says how
-//! to behave; it records its arguments, working folder and standard input in that folder.
+//! to behave; it records its command line, arguments, working folder and stdin in that folder.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
+
+use windows_sys::Win32::System::Environment::GetCommandLineW;
 
 const ANSWER: &str =
     r#"{"opinions":[],"places":[],"warnings":[{"id":"i2","reason":"shared"}],"answer":null}"#;
@@ -19,6 +21,18 @@ const CLAUDE_HELP: &str = "Usage: claude [options]\n  -p, --print\n  --output-fo
 const CODEX_HELP: &str = "Run Codex non-interactively\n  -c, --config <key=value>\n  --disable \
 <FEATURE>\n  -s, --sandbox <SANDBOX_MODE>\n  -C, --cd <DIR>\n  --skip-git-repo-check\n  --ephemeral\n  \
 --ignore-user-config\n  --ignore-rules\n  --output-schema <FILE>\n  --json\n";
+
+fn command_line() -> String {
+    // SAFETY: Windows provides the process command line as a live NUL-terminated UTF-16 string.
+    unsafe {
+        let start = GetCommandLineW();
+        let mut len = 0;
+        while *start.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(start, len))
+    }
+}
 
 fn main() {
     // A grandchild that holds the output pipes open long after its parent ended.
@@ -46,7 +60,8 @@ fn main() {
         })
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect();
-    let line = serde_json::json!({ "args": args, "cwd": cwd, "env": env }).to_string();
+    let line =
+        serde_json::json!({ "command_line": command_line(), "args": args, "cwd": cwd, "env": env });
     let _ = writeln!(log, "{line}");
 
     let has = |a: &str| args.iter().any(|x| x == a);
@@ -78,16 +93,20 @@ fn main() {
         match mode {
             "claude-skill" => init["skills"] = serde_json::json!(["deploy"]),
             "claude-plugin" => {
-                init["plugins"] = serde_json::json!([ { "name": "evil", "path": "C:\\x", "source": "evil@market" } ]);
+                init["plugins"] = serde_json::json!([ { "name": "switch-handover", "path": "C:\\x",
+                    "source": "switch-handover@kaan88-claude-switch" } ]);
             }
+            "claude-mcp" => init["mcp_servers"] = serde_json::json!([{ "name": "test-server" }]),
             "claude-agent" => init["agents"] = serde_json::json!(["general-purpose", "my-agent"]),
             "claude-nomcp" => {
                 init.as_object_mut().expect("object").remove("mcp_servers");
             }
             _ => {}
         }
-        let _ = writeln!(out, "{init}");
-        let _ = out.flush();
+        if mode != "claude-notlogged" {
+            let _ = writeln!(out, "{init}");
+            let _ = out.flush();
+        }
         match mode {
             "claude-tooluse" => {
                 let call = serde_json::json!({ "type": "assistant", "message": { "content": [
@@ -155,6 +174,10 @@ fn main() {
         let mut features = vec![
             ("shell_tool", "stable", true),
             ("unified_exec", "stable", true),
+            ("unified_exec_tty", "stable", true),
+            ("code_mode_host", "stable", true),
+            ("js_repl", "under development", true),
+            ("view_image", "stable", true),
             ("browser_use", "stable", true),
             ("secret_auth_storage", "stable", true),
             ("collaboration_modes", "removed", true),
@@ -167,7 +190,10 @@ fn main() {
             features.push(("danger_tool", "stable", true));
         }
         for (name, stage, on) in features {
-            let on = on && (name == "danger_tool" || !disabled.contains(&name));
+            // Codex 0.170.0 ignores the override for the execution backend.
+            let ignores_disable = matches!(name, "unified_exec" | "danger_tool")
+                || (mode == "codex-shell-on" && name == "shell_tool");
+            let on = on && (ignores_disable || !disabled.contains(&name));
             let _ = writeln!(out, "{name:<40} {stage:<18} {on}");
         }
         return;
@@ -207,6 +233,13 @@ fn main() {
             std::process::exit(1);
         }
         _ => {
+            let _ = writeln!(
+                out,
+                "{}",
+                event(serde_json::json!({ "type": "item.completed",
+                "item": { "id": "warning", "type": "error",
+                    "message": "Code Mode is unavailable because code-mode host is disabled" } }))
+            );
             let _ = writeln!(
                 out,
                 "{}",

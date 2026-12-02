@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::testdata::{TempDir, sample_view};
-use crate::{Assistant, Cancel, CliKind, FailState, Failure, Outbox, ProviderConfig, Task};
+use crate::{
+    Assistant, Cancel, ClaudeRefusal, CliKind, FailState, Failure, Outbox, ProviderConfig, Task,
+};
 
 /// The stand-in, built by `cargo test` as an example: `<target>/<profile>/examples/fake_cli.exe`.
 fn fake_exe() -> PathBuf {
@@ -46,15 +48,8 @@ fn assistant(kind: CliKind, exe: &Path, dir: &TempDir) -> Assistant {
 
 /// Every call the stand-in recorded: (arguments, working folder).
 fn calls(dir: &TempDir) -> Vec<(Vec<String>, String)> {
-    records(dir).into_iter().map(|(a, c, _)| (a, c)).collect()
-}
-
-/// Every call the stand-in recorded: (arguments, working folder, `CLAUDE_CODE_*` environment).
-fn records(dir: &TempDir) -> Vec<(Vec<String>, String, Value)> {
-    std::fs::read_to_string(dir.0.join("calls.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    records(dir)
+        .into_iter()
         .map(|v| {
             let args = v["args"]
                 .as_array()
@@ -62,12 +57,17 @@ fn records(dir: &TempDir) -> Vec<(Vec<String>, String, Value)> {
                 .iter()
                 .map(|a| a.as_str().unwrap().to_owned())
                 .collect();
-            (
-                args,
-                v["cwd"].as_str().unwrap_or("").to_owned(),
-                v["env"].clone(),
-            )
+            (args, v["cwd"].as_str().unwrap_or("").to_owned())
         })
+        .collect()
+}
+
+/// Every call as recorded by the child process, including the raw Windows command line.
+fn records(dir: &TempDir) -> Vec<Value> {
+    std::fs::read_to_string(dir.0.join("calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("recorded command"))
         .collect()
 }
 
@@ -105,7 +105,7 @@ fn claude_runs_without_tools_and_answers() {
     assert!(follows(args, "--mcp-config", "{\"mcpServers\":{}}"));
     assert!(follows(args, "--permission-mode", "dontAsk"));
     assert!(follows(args, "--output-format", "stream-json"));
-    assert!(follows(args, "--setting-sources", "user"));
+    assert!(follows(args, "--setting-sources", ""));
     assert!(follows(
         args,
         "--settings",
@@ -124,7 +124,14 @@ fn claude_runs_without_tools_and_answers() {
     assert!(!args.iter().any(|a| a.contains("dangerously")));
     // The working folder only administrators can write, with no user name in it.
     assert_system_folder(cwd);
-    let env = &records(&dir)[1].2;
+    let records = records(&dir);
+    let raw = records[1]["command_line"].as_str().unwrap();
+    assert!(raw.contains(r#" --tools "" --strict-mcp-config "#), "{raw}");
+    assert!(
+        raw.contains(r#" --setting-sources "" --settings "#),
+        "{raw}"
+    );
+    let env = &records[1]["env"];
     assert_eq!(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1");
     assert_eq!(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
@@ -180,9 +187,9 @@ fn a_claude_that_offers_tools_is_ended_and_its_answer_dropped() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("Bash")),
-        "{e:?}"
+    assert_eq!(
+        e,
+        Failure::ClaudeRefused(ClaudeRefusal::ToolOffered("Bash".into()))
     );
 }
 
@@ -194,10 +201,7 @@ fn a_claude_that_calls_a_tool_is_ended_at_once() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("Bash")),
-        "{e:?}"
-    );
+    assert_eq!(e, Failure::ToolUse("Bash".into()));
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "it was not left running"
@@ -277,7 +281,7 @@ fn missing_and_unusable_programs_are_clear_states() {
 }
 
 #[test]
-fn codex_runs_with_every_tool_feature_off() {
+fn codex_runs_with_unified_exec_on_but_its_front_tools_off() {
     let (dir, exe) = install(CliKind::Codex, "codex-ok");
     let a = assistant(CliKind::Codex, &exe, &dir);
     let prepared = a.prepare(&Task::Review, &sample_view()).unwrap();
@@ -285,6 +289,7 @@ fn codex_runs_with_every_tool_feature_off() {
     assert_eq!(answer.out.flags.len(), 1);
 
     let log = calls(&dir);
+    assert_eq!(log.len(), 4);
     assert_eq!(log[0].0, ["exec", "--help"]);
     assert_eq!(&log[1].0[..2], ["features", "list"]);
     let verify = &log[2].0;
@@ -297,6 +302,10 @@ fn codex_runs_with_every_tool_feature_off() {
     for name in [
         "shell_tool",
         "unified_exec",
+        "unified_exec_tty",
+        "code_mode_host",
+        "js_repl",
+        "view_image",
         "browser_use",
         "multi_agent",
         "memories",
@@ -322,8 +331,13 @@ fn codex_runs_with_every_tool_feature_off() {
         assert!(args.iter().any(|a| a == flag), "{flag} missing");
     }
     assert!(follows(args, "--sandbox", "read-only"));
-    assert!(follows(args, "-c", "web_search=\"disabled\""));
     assert!(follows(args, "-c", "mcp_servers={}"));
+    for (args, _) in &log[1..] {
+        assert!(follows(args, "-c", "web_search=\"disabled\""));
+        assert!(follows(args, "-c", "tools.web_search=false"));
+        assert!(follows(args, "-c", "tools.view_image=false"));
+        assert!(follows(args, "-c", "include_apply_patch_tool=false"));
+    }
     assert_system_folder(cwd);
     let system = super::neutral_dir().unwrap().display().to_string();
     assert!(follows(args, "--cd", &system));
@@ -332,17 +346,77 @@ fn codex_runs_with_every_tool_feature_off() {
 }
 
 #[test]
-fn a_codex_that_keeps_a_feature_on_is_refused() {
-    let (dir, exe) = install(CliKind::Codex, "codex-stubborn");
-    let a = assistant(CliKind::Codex, &exe, &dir);
-    let e = a
-        .run(&Task::Review, &sample_view(), &Cancel::new())
-        .unwrap_err();
-    assert!(
-        matches!(&e, Failure::CliRefused(why) if why.contains("danger_tool")),
-        "{e:?}"
+fn codex_refuses_an_enabled_front_tool_or_unknown_feature_before_sending() {
+    for (mode, feature) in [
+        ("codex-shell-on", "shell_tool"),
+        ("codex-stubborn", "danger_tool"),
+    ] {
+        let (dir, exe) = install(CliKind::Codex, mode);
+        let a = assistant(CliKind::Codex, &exe, &dir);
+        let e = a
+            .run(&Task::Review, &sample_view(), &Cancel::new())
+            .unwrap_err();
+        assert_eq!(e, Failure::CodexFeatureOn(feature.into()), "{mode}");
+        assert_eq!(e.state(), FailState::Setup);
+        assert_eq!(calls(&dir).len(), 3, "only help and feature listings");
+        assert!(!dir.0.join("stdin.txt").exists());
+    }
+}
+
+#[test]
+fn codex_needs_the_front_tools_accounted_for_to_accept_an_enabled_backend() {
+    let disabled = ["unified_exec".into()];
+    let after = super::parse_features(
+        "unified_exec stable true\nshell_tool stable false\ncode_mode_host stable false\n\
+         unified_exec_tty stable false",
     );
-    assert!(!dir.0.join("stdin.txt").exists());
+    assert_eq!(super::verify_codex_features(&disabled, &after), Ok(()));
+    for name in ["shell_tool", "code_mode_host", "unified_exec_tty"] {
+        let missing: Vec<_> = after.iter().filter(|f| f.name != name).cloned().collect();
+        assert_eq!(
+            super::verify_codex_features(&disabled, &missing),
+            Err(Failure::CodexFeatureUnverified(name.into()))
+        );
+    }
+    let removed = super::parse_features(
+        "unified_exec stable true\nshell_tool removed false\ncode_mode_host stable false\n\
+         unified_exec_tty stable false",
+    );
+    assert_eq!(
+        super::verify_codex_features(&disabled, &removed),
+        Err(Failure::CodexFeatureUnverified("shell_tool".into()))
+    );
+}
+
+#[test]
+fn codex_requires_every_feature_it_asked_to_disable_to_be_live_and_off() {
+    let disabled = ["view_image".into(), "unified_exec".into()];
+    for (row, expected) in [
+        ("view_image stable false", Ok(())),
+        (
+            "",
+            Err(Failure::CodexFeatureUnverified("view_image".into())),
+        ),
+        (
+            "view_image removed false",
+            Err(Failure::CodexFeatureUnverified("view_image".into())),
+        ),
+        (
+            "view_image stable true",
+            Err(Failure::CodexFeatureOn("view_image".into())),
+        ),
+        (
+            "view_image stable false\nnew_tool stable true",
+            Err(Failure::CodexFeatureOn("new_tool".into())),
+        ),
+    ] {
+        let after = super::parse_features(&format!("secret_auth_storage stable true\n{row}"));
+        assert_eq!(
+            super::verify_codex_features(&disabled, &after),
+            expected,
+            "{row}"
+        );
+    }
 }
 
 #[test]
@@ -353,10 +427,7 @@ fn a_codex_that_starts_a_command_is_ended_at_once() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("command_execution")),
-        "{e:?}"
-    );
+    assert_eq!(e, Failure::CodexItem("command_execution".into()));
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 
@@ -385,20 +456,22 @@ fn features_are_parsed_with_spaced_stages() {
 
 #[test]
 fn a_claude_that_loads_a_customisation_is_ended() {
-    for (mode, word) in [
-        ("claude-skill", "skill deploy"),
-        ("claude-plugin", "plugin evil"),
-        ("claude-nomcp", "MCP servers"),
+    for (mode, refusal) in [
+        ("claude-skill", ClaudeRefusal::Skill("deploy".into())),
+        (
+            "claude-plugin",
+            ClaudeRefusal::Plugin("switch-handover".into()),
+        ),
+        ("claude-mcp", ClaudeRefusal::McpServer("test-server".into())),
+        ("claude-nomcp", ClaudeRefusal::McpServersNotListed),
     ] {
         let (dir, exe) = install(CliKind::Claude, mode);
         let a = assistant(CliKind::Claude, &exe, &dir);
         let e = a
             .run(&Task::Review, &sample_view(), &Cancel::new())
             .unwrap_err();
-        assert!(
-            matches!(&e, Failure::ToolUse(why) if why.contains(word)),
-            "{mode}: {e:?}"
-        );
+        assert_eq!(e, Failure::ClaudeRefused(refusal), "{mode}");
+        assert!(!std::fs::read(dir.0.join("stdin.txt")).unwrap().is_empty());
     }
 }
 
@@ -410,9 +483,9 @@ fn a_tool_result_for_no_structured_output_call_is_refused() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("tool result")),
-        "{e:?}"
+    assert_eq!(
+        e,
+        Failure::ClaudeRefused(ClaudeRefusal::UnexpectedToolResult)
     );
     assert!(started.elapsed() < Duration::from_secs(20));
 }
@@ -450,11 +523,40 @@ fn the_watch_follows_structured_output_calls() {
     let text = r#"{"type":"user","message":{"content":[{"type":"text","text":"more"}]}}"#;
     assert!(w.line(text).is_err());
     let mut w = super::ClaudeWatch::default();
-    assert!(w.line(back).is_err(), "nothing before init");
+    assert_eq!(
+        w.line(back),
+        Err(Failure::ClaudeRefused(ClaudeRefusal::ToolsNotListed)),
+        "nothing before init"
+    );
     let mut w = super::ClaudeWatch::default();
     assert!(w.line(init).is_ok());
     let hook = r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart"}"#;
-    assert!(w.line(hook).is_err());
+    assert_eq!(
+        w.line(hook),
+        Err(Failure::ClaudeRefused(ClaudeRefusal::Hook(
+            "SessionStart".into()
+        )))
+    );
+}
+
+#[test]
+fn claude_refuses_malformed_startup_lists() {
+    for (field, refusal) in [
+        ("tools", ClaudeRefusal::ToolsNotListed),
+        ("mcp_servers", ClaudeRefusal::McpServersNotListed),
+        ("skills", ClaudeRefusal::SkillsNotReadable),
+        ("plugins", ClaudeRefusal::PluginsNotReadable),
+    ] {
+        let mut init = serde_json::json!({
+            "type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []
+        });
+        init[field] = Value::Null;
+        assert_eq!(
+            super::ClaudeWatch::default().line(&init.to_string()),
+            Err(Failure::ClaudeRefused(refusal)),
+            "{field}"
+        );
+    }
 }
 
 #[test]
@@ -483,5 +585,8 @@ fn a_reported_name_is_reduced_to_an_identifier() {
     assert!(w.line(init).is_ok());
     let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read the file C:\\Users\\someone please","input":{}}]}}"#;
     let why = w.line(call).unwrap_err();
-    assert_eq!(why, "claude called the tool ReadthefileCUserssomeoneplease");
+    assert_eq!(
+        why,
+        Failure::ToolUse("ReadthefileCUserssomeoneplease".into())
+    );
 }

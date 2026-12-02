@@ -137,8 +137,6 @@ pub const FAILED_OUTBOX: &str = "Purge could not write to the outbox. Nothing wa
 pub const FAILED_CLI_MISSING: &str = "Purge could not find the program at the path in Settings.";
 pub const FAILED_CLI_REFUSED: &str =
     "Purge could not verify that this program can run with its tools disabled.";
-pub const FAILED_CLI_TOOL: &str =
-    "The program tried to use a tool. Purge stopped it and discarded its answer.";
 pub const FAILED_CLI: &str =
     "The program did not finish successfully. Check that it works and that you are signed in.";
 pub const FAILED_SCAN_CLOSED: &str = "The leftover scan is no longer open.";
@@ -147,6 +145,75 @@ pub const FAILED_SCAN_VIEW: &str =
 pub const FAILED_REFRESH: &str =
     "Purge could not refresh the leftover list. Check again to see the current list.";
 pub const FAILED_DRAFT_CHANGED: &str = "The request changed. Open a fresh preview.";
+
+pub const CLAUDE_TOOLS_NOT_LISTED: &str = "Claude did not list its tools at startup.";
+pub const CLAUDE_MCP_NOT_LISTED: &str = "Claude did not list its MCP servers at startup.";
+pub const CLAUDE_SKILLS_NOT_READABLE: &str = "Purge could not read Claude's list of skills.";
+pub const CLAUDE_PLUGINS_NOT_READABLE: &str = "Purge could not read Claude's list of plugins.";
+pub const CLAUDE_TOOL_ID_MISSING: &str = "Claude reported a tool call without an ID.";
+pub const CLAUDE_UNEXPECTED_INPUT: &str = "Claude reported unexpected input.";
+pub const CLAUDE_UNEXPECTED_TOOL_RESULT: &str =
+    "Claude reported a user event that did not match an expected tool result.";
+
+pub fn failed_claude(reason: &str) -> String {
+    format!(
+        "{reason} Purge stopped the run and discarded any answer. Claude may already have received the request."
+    )
+}
+
+pub fn failed_cli_during_run(reason: &str) -> String {
+    format!(
+        "{reason} Purge stopped the run and discarded any answer. The request had already been sent."
+    )
+}
+
+pub fn failed_claude_plugin(name: &str) -> String {
+    failed_claude(&format!(
+        "Claude started with a plugin Purge doesn't allow ({name})."
+    ))
+}
+
+pub fn failed_claude_skill(name: &str) -> String {
+    failed_claude(&format!(
+        "Claude started with a skill Purge doesn't allow ({name})."
+    ))
+}
+
+pub fn failed_claude_mcp(name: &str) -> String {
+    failed_claude(&format!(
+        "Claude listed an MCP server Purge doesn't allow ({name})."
+    ))
+}
+
+pub fn failed_claude_tool_offered(name: &str) -> String {
+    failed_claude(&format!(
+        "Claude offered a tool Purge doesn't allow ({name})."
+    ))
+}
+
+pub fn failed_claude_hook(name: &str) -> String {
+    failed_claude(&format!("Claude reported running a hook ({name})."))
+}
+
+pub fn failed_claude_tool_call(name: &str) -> String {
+    failed_cli_during_run(&format!(
+        "Claude tried to use a tool Purge doesn't allow ({name})."
+    ))
+}
+
+pub fn failed_codex_feature_on(name: &str) -> String {
+    format!("Codex keeps a feature on that Purge can't turn off ({name}). Nothing was sent.")
+}
+
+pub fn failed_codex_feature_unverified(name: &str) -> String {
+    format!("Purge couldn't verify that Codex turned off a feature ({name}). Nothing was sent.")
+}
+
+pub fn failed_codex_item(name: &str) -> String {
+    failed_cli_during_run(&format!(
+        "Codex reported an activity Purge doesn't allow ({name})."
+    ))
+}
 
 pub fn failed_service(status: u16, message: &str) -> String {
     if message.is_empty() {

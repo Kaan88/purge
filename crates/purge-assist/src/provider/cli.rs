@@ -8,42 +8,54 @@
 //!
 //! 1. **Flags.** Claude: `-p --tools "" --strict-mcp-config --mcp-config {"mcpServers":{}}
 //!    --safe-mode --disable-slash-commands --permission-mode dontAsk --no-session-persistence
-//!    --setting-sources user --settings {"disableAllHooks":true,"autoMemoryEnabled":false}`, with
+//!    --setting-sources "" --settings {"disableAllHooks":true,"autoMemoryEnabled":false}`, with
 //!    `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (no memory file is
 //!    read), and its own short `--system-prompt` (which also replaces the default prompt and its
-//!    per-machine sections). `--bare` is not used: it would also skip the user's own login. Codex:
+//!    per-machine sections). The empty setting sources exclude user, project and local settings.
+//!    The user's saved OAuth login is still used. Sign-in that depends on settings, such as an
+//!    `apiKeyHelper` or a base URL in `env`, can fail. `--bare` would also skip OAuth. Codex:
 //!    `exec --ephemeral --ignore-user-config --ignore-rules --sandbox read-only
-//!    --skip-git-repo-check`, every feature it lists `--disable`d (whatever its state, since the list
-//!    is read with the user's config and the run ignores it) except a short list that has nothing
-//!    to do with tools or that enforces the sandbox ([`CODEX_KEEP`]), and `-c` overrides for the
-//!    tools that are not features (web search, image viewing, apply_patch, MCP servers, project
-//!    docs). Both run in the Windows system folder (`System32`): only administrators can write there,
-//!    so no other account can plant a project's settings, hooks or memory files in it or above it
+//!    --skip-git-repo-check`, `--disable` for every live feature it lists (whatever its state,
+//!    since the list is read with the user's config and the run ignores it) except the auth,
+//!    connection and sandbox features in [`CODEX_KEEP`], and `-c` overrides for web search, MCP
+//!    servers and project docs. The feature loop disables `view_image`. The image-viewing and
+//!    apply_patch overrides also cover builds that honor them. The sandbox is read-only.
+//!    Both run in the Windows system folder (`System32`). Only administrators can
+//!    write there, so no other account can plant settings, hooks or memory files in it or above it
 //!    under a folder the CLI reads, and its name holds no user name. The process starts suspended and
 //!    is put into a job object before it runs, so its whole tree ends on "Stop", at the time limit,
 //!    or when it exits (a leftover child holding the output pipes is ended with it).
 //! 2. **A check of the version before every run** (cached while the program file is unchanged):
 //!    Claude's `--help` must list every flag above, or the provider refuses with the missing flag
-//!    named; Codex's `exec --help` likewise, and `features list` under the final flags must show no
-//!    enabled feature outside [`CODEX_KEEP`], or the provider refuses naming it.
+//!    named; Codex's `exec --help` likewise. Codex's second `features list` must show every
+//!    live feature from the first listing as live and off, outside [`CODEX_KEEP`] and [`CODEX_INERT`].
+//!    Newly reported enabled features outside those lists are also refused. Codex 0.170.0 keeps
+//!    `unified_exec` enabled even when asked to disable it. Purge accepts it only if its named
+//!    front tools are live and off.
+//!    Codex 0.170.0 rejects `--ignore-user-config` on `features list`, so the listings still
+//!    use the user's configuration even though the run ignores it.
+//!    Under these flags, the coordinator saw no command item and the CLI logged that the code-mode
+//!    host was disabled.
 //! 3. **A watch on the answer stream.** Claude runs with `--output-format stream-json`: its `init`
 //!    event must list its tools (none but `StructuredOutput`, how `--json-schema` answers), its MCP
 //!    servers (none), and no skill and no plugin but Claude Code's built-in ones (agents are not
 //!    checked: with no tools none can start); any `tool_use` of another tool, a tool result that does
 //!    not answer a `StructuredOutput` call, or a hook event ends the process tree at once. Hooks set
 //!    by managed (administrator) policy still run under these flags: on such a PC the watch ends
-//!    every run as "a claude hook ran", so the provider cannot be used there.
+//!    every run with a hook refusal, so the provider cannot be used there.
 //!
 //!    The reason a run was ended names what the CLI reported only as a short identifier (at most 32
-//!    of `A-Z a-z 0-9 _ -`), since a tool or item name can be chosen by the model. Codex runs with `--json`: any item
-//!    that is not an agent message, reasoning, a plan list or a reported error (a command, a file
-//!    change, an MCP call, a web search, an unknown kind) ends it at once. Either way the answer is
-//!    dropped and the failure is [`Failure::ToolUse`].
+//!    of `A-Z a-z 0-9 _ -`), since a name can be chosen by the model. The watch distinguishes a
+//!    refused startup configuration or stream event ([`Failure::ClaudeRefused`]) from a disallowed
+//!    tool call ([`Failure::ToolUse`]). Codex runs with `--json`: any item that is not an agent
+//!    message, reasoning, a plan list or a reported error (a command, a file change, an MCP call,
+//!    a web search, an unknown kind) ends it at once ([`Failure::CodexItem`]). Any answer is discarded.
 //!
 //! **What is sent.** The request text on standard input is what the preview shows and the outbox
 //! holds (A8). Besides it, Claude gets [`CLI_SYSTEM`] and the answer schema as arguments and Codex
 //! gets the schema as a file: fixed texts of Purge's own, the same for every request, with nothing
-//! from the PC in them.
+//! from the PC in them. The stdin writer starts before the stdout watch, so a refusal can happen
+//! after the CLI has received the request.
 //!
 //! Only `.exe` files on a drive are run: a `.cmd` or `.bat` launcher would hand the arguments (which
 //! hold `%`) to `cmd.exe`'s parser, and a network path would run whatever that share holds today.
@@ -72,7 +84,7 @@ use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUS
 use super::{Provider, Run};
 use crate::http::MAX_RESPONSE_BYTES;
 use crate::prompt::{Prompt, answer_schema};
-use crate::task::{Failure, plain_line};
+use crate::task::{ClaudeRefusal, Failure, plain_line};
 
 /// Which CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -131,7 +143,7 @@ const CLAUDE_REQUIRED: [&str; 17] = [
     "--settings",
 ];
 
-/// Settings given on Claude's command line: no hook of any settings file runs, no auto-memory.
+/// Settings given on Claude's command line to disable hooks and auto-memory.
 const CLAUDE_SETTINGS: &str = r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#;
 
 /// Environment for Claude's CLI: no CLAUDE.md or other memory file is read, no auto-memory.
@@ -162,8 +174,7 @@ const CODEX_REQUIRED: [&str; 10] = [
 ];
 
 /// Codex features left as they are: sign-in storage, the connection's own plumbing, and the features
-/// that enforce its sandbox (turning one off would only weaken it). Every other feature it lists is
-/// turned off for the run.
+/// that enforce its sandbox (turning one off would only weaken it).
 pub const CODEX_KEEP: [&str; 9] = [
     "secret_auth_storage",
     "enable_request_compression",
@@ -176,7 +187,14 @@ pub const CODEX_KEEP: [&str; 9] = [
     "use_legacy_landlock",
 ];
 
-/// `-c` overrides for Codex's tools that are not features.
+/// Backends that may remain on only when their front tools are verified off. Purge still asks
+/// Codex to disable these along with the other features outside `CODEX_KEEP`.
+const CODEX_INERT: [&str; 1] = ["unified_exec"];
+
+/// The front tools that must be listed as off to accept `unified_exec` on.
+const CODEX_EXEC_FRONT_TOOLS: [&str; 3] = ["shell_tool", "code_mode_host", "unified_exec_tty"];
+
+/// Codex configuration overrides, including tool settings that some versions still honor.
 const CODEX_CONFIG: [&str; 8] = [
     "approval_policy=\"never\"",
     "web_search=\"disabled\"",
@@ -309,14 +327,7 @@ impl Cli {
                     args.push(name.clone());
                 }
                 let after = parse_features(&self.capture_owned(&args, &run)?);
-                if let Some(f) = after.iter().find(|f| {
-                    f.on && f.stage != "removed" && !CODEX_KEEP.contains(&f.name.as_str())
-                }) {
-                    return Err(Failure::CliRefused(format!(
-                        "codex keeps the feature {} on, so it cannot be held to no tools",
-                        plain_line(&f.name, 64)
-                    )));
-                }
+                verify_codex_features(&disable, &after)?;
                 disable
             }
         };
@@ -394,6 +405,36 @@ pub(crate) fn parse_features(text: &str) -> Vec<Feature> {
             })
         })
         .collect()
+}
+
+fn verify_codex_features(disabled: &[String], after: &[Feature]) -> Result<(), Failure> {
+    let live = after.iter().filter(|f| f.stage != "removed");
+    if live.clone().next().is_none() {
+        return Err(Failure::CliRefused(
+            "Codex listed no active features after Purge applied its overrides".into(),
+        ));
+    }
+    // Any enabled non-kept feature other than the named backend fails, even if the CLI added it
+    // after the first listing and Purge did not know to pass `--disable` for it.
+    if let Some(feature) = live.clone().filter(|f| f.on).find(|f| {
+        let name = f.name.as_str();
+        !CODEX_KEEP.contains(&name) && !CODEX_INERT.contains(&name)
+    }) {
+        return Err(Failure::CodexFeatureOn(ident(&feature.name)));
+    }
+    let inert_on = live
+        .clone()
+        .any(|f| f.on && CODEX_INERT.contains(&f.name.as_str()));
+    let unverified = disabled
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !CODEX_INERT.contains(name))
+        .chain(CODEX_EXEC_FRONT_TOOLS.into_iter().filter(|_| inert_on))
+        .find(|name| !live.clone().any(|f| f.name == *name && !f.on));
+    if let Some(name) = unverified {
+        return Err(Failure::CodexFeatureUnverified(ident(name)));
+    }
+    Ok(())
 }
 
 fn codex_config_args() -> Vec<String> {
@@ -489,7 +530,7 @@ impl Provider for Cli {
                     "dontAsk",
                     "--no-session-persistence",
                     "--setting-sources",
-                    "user",
+                    "",
                     "--settings",
                     CLAUDE_SETTINGS,
                     "--system-prompt",
@@ -513,7 +554,7 @@ impl Provider for Cli {
                     run,
                     &mut |line| watch.line(line),
                 )?;
-                finish(out, watch.violation.take(), watch.result.take(), "claude")
+                finish(out, watch.result, "claude")
             }
             CliKind::Codex => {
                 let work = WorkDir::new()?;
@@ -559,7 +600,7 @@ impl Provider for Cli {
                     &mut |line| watch.line(line),
                 )?;
                 drop(work);
-                finish(out, watch.violation.take(), watch.result.take(), "codex")
+                finish(out, watch.result, "codex")
             }
         }
     }
@@ -573,16 +614,9 @@ impl Provider for Cli {
 /// The answer, or the failure, from a finished run.
 fn finish(
     out: Finished,
-    violation: Option<String>,
     result: Option<Result<String, String>>,
     what: &str,
 ) -> Result<String, Failure> {
-    if let Some(v) = violation {
-        return Err(Failure::ToolUse(plain_line(&v, 120)));
-    }
-    if let Some(v) = out.violation {
-        return Err(Failure::BadAnswer(v));
-    }
     if let Some(stopped) = out.stopped {
         return Err(stopped);
     }
@@ -601,7 +635,6 @@ fn finish(
 #[derive(Default)]
 struct ClaudeWatch {
     init: bool,
-    violation: Option<String>,
     result: Option<Result<String, String>>,
     /// Ids of `StructuredOutput` calls not yet answered by their tool result.
     open_calls: Vec<String>,
@@ -618,56 +651,56 @@ fn ident(name: &str) -> String {
 }
 
 /// Why an `init` event shows a customisation or a tool, if it does.
-fn init_breach(event: &Value) -> Option<String> {
+fn init_breach(event: &Value) -> Option<ClaudeRefusal> {
     let Some(tools) = event.get("tools").and_then(Value::as_array) else {
-        return Some("claude did not list its tools".into());
+        return Some(ClaudeRefusal::ToolsNotListed);
     };
     for tool in tools {
         let name = tool.as_str().unwrap_or("?");
         if !CLAUDE_TOOLS_ALLOWED.contains(&name) {
-            return Some(format!("claude offered the tool {}", ident(name)));
+            return Some(ClaudeRefusal::ToolOffered(ident(name)));
         }
     }
-    match event.get("mcp_servers").and_then(Value::as_array) {
-        None => return Some("claude did not list its MCP servers".into()),
-        Some(s) if !s.is_empty() => return Some("claude connected an MCP server".into()),
-        Some(_) => {}
+    match event
+        .get("mcp_servers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    {
+        None => return Some(ClaudeRefusal::McpServersNotListed),
+        Some([server, ..]) => {
+            let name = server.get("name").and_then(Value::as_str).unwrap_or("?");
+            return Some(ClaudeRefusal::McpServer(ident(name)));
+        }
+        Some([]) => {}
     }
     // The lists below may be left out by a version that has no such thing; when present they must
     // be lists and hold nothing outside Claude Code's own.
-    let list = |key: &str| -> Result<Vec<Value>, String> {
-        match event.get(key) {
-            None => Ok(Vec::new()),
-            Some(Value::Array(a)) => Ok(a.clone()),
-            Some(_) => Err(format!("claude listed its {key} in an unknown form")),
+    match event.get("skills") {
+        Some(Value::Array(skills)) => {
+            if let Some(skill) = skills.first() {
+                return Some(ClaudeRefusal::Skill(ident(skill.as_str().unwrap_or("?"))));
+            }
         }
-    };
-    let skills = match list("skills") {
-        Ok(s) => s,
-        Err(e) => return Some(e),
-    };
-    if let Some(skill) = skills.first() {
-        return Some(format!(
-            "claude loaded the skill {}",
-            ident(skill.as_str().unwrap_or("?"))
-        ));
+        None => {}
+        Some(_) => return Some(ClaudeRefusal::SkillsNotReadable),
     }
-    let plugins = match list("plugins") {
-        Ok(p) => p,
-        Err(e) => return Some(e),
+    let plugins = match event.get("plugins") {
+        Some(Value::Array(plugins)) => plugins,
+        None => return None,
+        Some(_) => return Some(ClaudeRefusal::PluginsNotReadable),
     };
-    for plugin in &plugins {
+    for plugin in plugins {
         let source = plugin.get("source").and_then(Value::as_str).unwrap_or("");
         if !(source == "builtin" || source.ends_with("@builtin")) {
             let name = plugin.get("name").and_then(Value::as_str).unwrap_or("?");
-            return Some(format!("claude loaded the plugin {}", ident(name)));
+            return Some(ClaudeRefusal::Plugin(ident(name)));
         }
     }
     None
 }
 
 impl ClaudeWatch {
-    fn line(&mut self, line: &str) -> Result<(), String> {
+    fn line(&mut self, line: &str) -> Result<(), Failure> {
         let line = line.trim();
         if line.is_empty() {
             return Ok(());
@@ -676,14 +709,10 @@ impl ClaudeWatch {
             return Ok(());
         };
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-        let fail = |this: &mut Self, why: String| {
-            this.violation = Some(why.clone());
-            Err(why)
-        };
         match kind {
             "system" if event.get("subtype").and_then(Value::as_str) == Some("init") => {
                 if let Some(why) = init_breach(&event) {
-                    return fail(self, why);
+                    return Err(Failure::ClaudeRefused(why));
                 }
                 self.init = true;
             }
@@ -694,15 +723,19 @@ impl ClaudeWatch {
                     .and_then(Value::as_str)
                     .is_some_and(|s| s.starts_with("hook")) =>
             {
-                return fail(self, "a claude hook ran".into());
+                let name = event
+                    .get("hook_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                return Err(Failure::ClaudeRefused(ClaudeRefusal::Hook(ident(name))));
             }
             "assistant" | "user" if !self.init => {
-                return fail(self, "claude answered before listing its tools".into());
+                return Err(Failure::ClaudeRefused(ClaudeRefusal::ToolsNotListed));
             }
             "result"
                 if !self.init && event.get("is_error").and_then(Value::as_bool) != Some(true) =>
             {
-                return fail(self, "claude answered before listing its tools".into());
+                return Err(Failure::ClaudeRefused(ClaudeRefusal::ToolsNotListed));
             }
             "assistant" => {
                 let blocks = event
@@ -715,11 +748,11 @@ impl ClaudeWatch {
                     if t.contains("tool_use") {
                         let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
                         if t != "tool_use" || !CLAUDE_TOOLS_ALLOWED.contains(&name) {
-                            return fail(self, format!("claude called the tool {}", ident(name)));
+                            return Err(Failure::ToolUse(ident(name)));
                         }
                         match block.get("id").and_then(Value::as_str) {
                             Some(id) if !id.is_empty() => self.open_calls.push(id.to_owned()),
-                            _ => return fail(self, "claude called a tool with no id".into()),
+                            _ => return Err(Failure::ClaudeRefused(ClaudeRefusal::ToolIdMissing)),
                         }
                     }
                 }
@@ -734,7 +767,7 @@ impl ClaudeWatch {
                     .cloned()
                     .unwrap_or_default();
                 if blocks.is_empty() {
-                    return fail(self, "claude received input during the run".into());
+                    return Err(Failure::ClaudeRefused(ClaudeRefusal::UnexpectedInput));
                 }
                 for block in blocks {
                     let t = block.get("type").and_then(Value::as_str).unwrap_or("");
@@ -747,7 +780,11 @@ impl ClaudeWatch {
                         ("tool_result", Some(i)) => {
                             self.open_calls.remove(i);
                         }
-                        _ => return fail(self, "claude received a tool result".into()),
+                        _ => {
+                            return Err(Failure::ClaudeRefused(
+                                ClaudeRefusal::UnexpectedToolResult,
+                            ));
+                        }
                     }
                 }
             }
@@ -779,13 +816,12 @@ impl ClaudeWatch {
 /// Layer 3 for Codex: reads `--json` events.
 #[derive(Default)]
 struct CodexWatch {
-    violation: Option<String>,
     result: Option<Result<String, String>>,
     last_message: Option<String>,
 }
 
 impl CodexWatch {
-    fn line(&mut self, line: &str) -> Result<(), String> {
+    fn line(&mut self, line: &str) -> Result<(), Failure> {
         let line = line.trim();
         if line.is_empty() {
             return Ok(());
@@ -803,9 +839,7 @@ impl CodexWatch {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             if !CODEX_ITEMS_ALLOWED.contains(&item_kind) {
-                let why = format!("codex started a {}", ident(item_kind));
-                self.violation = Some(why.clone());
-                return Err(why);
+                return Err(Failure::CodexItem(ident(item_kind)));
             }
             if item_kind == "agent_message" && kind == "item.completed" {
                 let text = item
@@ -899,8 +933,6 @@ struct Finished {
     stderr: String,
     /// "Stop" or the time limit.
     stopped: Option<Failure>,
-    /// The output passed its cap.
-    violation: Option<String>,
 }
 
 /// Starts the suspended process's one thread (`pid`'s), after it was put into its job object.
@@ -944,7 +976,7 @@ fn spawn_and_wait(
     env: &[(&str, &str)],
     input: Option<&[u8]>,
     run: &Run<'_>,
-    watch: &mut (dyn FnMut(&str) -> Result<(), String> + Send),
+    watch: &mut (dyn FnMut(&str) -> Result<(), Failure> + Send),
 ) -> Result<Finished, Failure> {
     if let Some(stopped) = run.cancel.failure() {
         return Err(stopped);
@@ -996,8 +1028,6 @@ fn spawn_and_wait(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let input = input.map(<[u8]>::to_vec);
-    let overflow: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
     let result = std::thread::scope(|scope| {
         if let (Some(mut pipe), Some(bytes)) = (stdin, input) {
             scope.spawn(move || {
@@ -1015,36 +1045,31 @@ fn spawn_and_wait(
             })
         });
         let job_for_reader = job.clone();
-        let overflow_for_reader = overflow.clone();
         let out_reader = stdout.map(|pipe| {
             scope.spawn(move || {
                 let mut lines = Vec::new();
                 let mut reader = BufReader::new(pipe.take(MAX_RESPONSE_BYTES as u64 + 1));
                 let mut total = 0usize;
                 let mut buf = Vec::new();
-                loop {
+                let failure = loop {
                     buf.clear();
                     match reader.read_until(b'\n', &mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) | Err(_) => break None,
                         Ok(n) => total += n,
                     }
                     if total > MAX_RESPONSE_BYTES {
-                        *overflow_for_reader
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner) =
-                            Some("the CLI's output passed 4 MB".to_owned());
                         job_for_reader.terminate();
-                        break;
+                        break Some(Failure::BadAnswer("the CLI's output passed 4 MB".into()));
                     }
                     let line = String::from_utf8_lossy(&buf).into_owned();
-                    if watch(&line).is_err() {
+                    if let Err(failure) = watch(&line) {
                         job_for_reader.terminate();
-                        break;
+                        break Some(failure);
                     }
                     lines.push(line.trim_end().to_owned());
-                }
+                };
                 let _ = std::io::copy(&mut reader, &mut std::io::sink());
-                lines
+                (lines, failure)
             })
         });
 
@@ -1068,26 +1093,24 @@ fn spawn_and_wait(
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+        let (stdout, failure) = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
         let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-        (status, stdout, stderr, timed_out)
+        (status, stdout, stderr, timed_out, failure)
     });
     run.cancel.disarm();
-    let (status, stdout, stderr, timed_out) = result;
+    let (status, stdout, stderr, timed_out, failure) = result;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
     let stopped = run
         .cancel
         .failure()
         .or_else(|| timed_out.then_some(Failure::TimedOut));
-    let violation = overflow
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
     Ok(Finished {
         code: status.and_then(|s| s.code()),
         stdout,
         stderr,
         stopped,
-        violation,
     })
 }
 

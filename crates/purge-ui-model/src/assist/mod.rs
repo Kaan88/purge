@@ -79,9 +79,9 @@ pub enum FailReason {
     /// The request is too large for the service.
     TooLarge,
     /// Purge could not use the configured service or local outbox.
-    Setup(&'static str),
+    Setup(std::borrow::Cow<'static, str>),
     /// The request failed for another reason.
-    Error(&'static str),
+    Error(std::borrow::Cow<'static, str>),
     /// An HTTP error with a separately attributed message from the service.
     Service {
         /// The HTTP status.
@@ -101,7 +101,7 @@ impl FailReason {
             FailReason::BadAnswer => text::FAILED_BAD_ANSWER.into(),
             FailReason::Busy => text::FAILED_BUSY.into(),
             FailReason::TooLarge => text::FAILED_TOO_LARGE.into(),
-            FailReason::Setup(message) | FailReason::Error(message) => (*message).to_owned(),
+            FailReason::Setup(message) | FailReason::Error(message) => message.to_string(),
             FailReason::Service { status, message } => text::failed_service(*status, message),
         }
     }
