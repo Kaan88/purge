@@ -11,8 +11,8 @@ use super::{LeftoverItem, LeftoversModel, LeftoversPhase};
 use crate::assist::AssistMark;
 
 impl LeftoversModel {
-    /// Refresh the current scan after a broker revision. Keep the current ticks and visibility;
-    /// newly discovered rows never inherit the broker's default ticks.
+    /// Refresh after a broker revision. New rows start unticked and at most Likely. A row that
+    /// loses its default tick needs a new user tick.
     pub fn assist_refresh(
         &mut self,
         rows: Vec<CandidateRow>,
@@ -34,9 +34,10 @@ impl LeftoversModel {
         let mut items = Vec::with_capacity(rows.len());
         for mut row in rows {
             let previous = old.get(&row.candidate_id);
-            if marks
-                .get(&row.candidate_id)
-                .is_some_and(|mark| mark.suggested)
+            if previous.is_none()
+                || marks
+                    .get(&row.candidate_id)
+                    .is_some_and(|mark| mark.suggested)
             {
                 if row.band == purge_model::Band::Safe {
                     row.band = purge_model::Band::Likely;
@@ -49,16 +50,17 @@ impl LeftoversModel {
                 self.options.current_user_sid.as_deref(),
             );
             item.kept = self.options.keep.keeps(item.kind, &item.display_name);
+            item.checked = false;
             if let Some(previous) = previous {
                 item.refused = previous.refused;
                 item.refusal_reason.clone_from(&previous.refusal_reason);
-                item.evidence.clone_from(&previous.evidence);
-                item.blockers.clone_from(&previous.blockers);
-                item.checked = previous.checked && item.selectable();
+                let lost_default_tick = previous.preselected && !item.preselected;
+                item.checked = previous.checked && item.selectable() && !lost_default_tick;
             }
             items.push(item);
         }
         self.items = items;
+        self.explaining = false;
         if self.selected.is_some_and(|id| self.item(&id).is_none()) {
             self.selected = None;
         }
@@ -230,13 +232,35 @@ mod tests {
                 row(1, Band::Likely, Category::AppFiles, true),
                 row(2, Band::Safe, Category::AppFiles, false),
                 row(9, Band::Safe, Category::AppFiles, true),
+                row(10, Band::Safe, Category::AppFiles, true),
             ],
             &marks,
         );
         assert_eq!(ticked(&model), [2]);
         let suggested = model.item(&id(9)).unwrap();
         assert_eq!(suggested.wire_band, Band::Likely);
+        let unmarked = model.item(&id(10)).unwrap();
+        assert_eq!(unmarked.wire_band, Band::Likely);
+        assert!(!unmarked.checked);
         assert!(model.assist_can_retick(&id(1)));
+    }
+
+    #[test]
+    fn an_opinion_that_ends_preselection_requires_a_new_click() {
+        let mut model = page();
+        model.phase = super::LeftoversPhase::Review;
+        model.items[0].evidence.push("old explanation".into());
+        model.items[0].blockers.push("old blocker".into());
+        model.assist_refresh(
+            vec![row(1, Band::Likely, Category::AppFiles, false)],
+            &HashMap::new(),
+        );
+        let item = model.item(&id(1)).unwrap();
+        assert!(!item.checked);
+        assert!(item.evidence.is_empty() && item.blockers.is_empty());
+        assert!(!model.assist_can_retick(&id(1)));
+        model.click_row(id(1));
+        assert_eq!(ticked(&model), [1]);
     }
 
     #[test]

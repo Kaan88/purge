@@ -7,11 +7,11 @@ use mdshared_ui::keys::KeyName;
 use mdshared_ui::platform;
 use mdshared_ui::textfield::FieldOutcome;
 use purge_ui_model::assist::{
-    AssistMode, Endpoint, EndpointId, Preset, ProviderKind, SettingsEffect,
+    AssistMode, AssistRequest, Endpoint, EndpointId, Preset, ProviderKind, SettingsEffect, text,
 };
 
 use super::PurgeApp;
-use crate::link::assist::{Dialog, credential, test_ready};
+use crate::link::assist::{Destination, Dialog, credential, test_ready};
 use crate::model::Page;
 use crate::screens::assist::{self, ADDRESS, CLOSE, KEY, MODEL, NAME, PRIMARY, PROMPT};
 use crate::ui::{Id, Key};
@@ -253,6 +253,14 @@ impl PurgeApp {
 
     pub(super) fn assist_close_dialog(&mut self, cx: &mut Cx<'_, ()>, allow: bool) {
         let a = &mut self.model.assist;
+        if allow
+            && a.dialog
+                .as_ref()
+                .and_then(Dialog::destination)
+                .is_some_and(|destination| !destination.opened.armed(cx.now()))
+        {
+            return;
+        }
         self.view.assist.reset_modal();
         match a.dialog.take() {
             Some(Dialog::Consent(_)) => {
@@ -280,7 +288,7 @@ impl PurgeApp {
                         .is_none_or(|outbox| outbox.clear().is_err());
                 a.show_outbox();
                 if failed {
-                    self.toast(cx, "Purge could not clear the assistant outbox.");
+                    self.toast(cx, text::OUTBOX_CLEAR_FAILED);
                 }
             }
             Some(Dialog::Outbox) => {
@@ -307,9 +315,17 @@ impl PurgeApp {
             }
             "AssistReviewButton" if !a.refreshing && !a.testing => a.pane.review(&a.settings),
             "AssistLookButton" if !a.refreshing && !a.testing => a.pane.look(&a.settings),
-            "AssistSendButton" if !a.refreshing && !a.testing && a.open => a
-                .pane
-                .ask(self.view.assist.edit(PROMPT).field.text(), &a.settings),
+            "AssistSendButton" if !a.refreshing && !a.testing && a.open => {
+                let field = &mut self.view.assist.edit(PROMPT).field;
+                let requests = a.pane.ask(field.text(), &a.settings);
+                if requests
+                    .iter()
+                    .any(|r| matches!(r, AssistRequest::GetView(_) | AssistRequest::Prepare { .. }))
+                {
+                    field.clear();
+                }
+                requests
+            }
             "DAskButton" if !a.refreshing && !a.testing => {
                 let Some(Key::Candidate(id)) = key else {
                     return true;
@@ -320,6 +336,12 @@ impl PurgeApp {
                 a.open = true;
                 a.pane.ask_about(&id, &a.settings)
             }
+            "AssistStopButton" if a.can_stop_probe => {
+                if let Some(link) = &mut self.link {
+                    link.stop_assist_probe();
+                }
+                Vec::new()
+            }
             "AssistStopButton" => a.pane.stop(),
             "AssistRetick" if control.1 != 0 => a.pane.tick_again(control.1 as usize - 1),
             "AssistOpinionItem" => {
@@ -329,7 +351,7 @@ impl PurgeApp {
                 }
                 Vec::new()
             }
-            "AssistOpenSettings" => vec![purge_ui_model::assist::AssistRequest::OpenSettings],
+            "AssistOpenSettings" => vec![AssistRequest::OpenSettings],
             "AssistOutboxLink" => {
                 a.show_outbox();
                 self.view.assist.reset_modal();
@@ -408,7 +430,7 @@ impl PurgeApp {
                         0 => Some(a.settings.add_anthropic()),
                         1 => a.settings.add_cli(ProviderKind::ClaudeCli),
                         2 => a.settings.add_cli(ProviderKind::CodexCli),
-                        3 => Some(a.settings.add_custom("Custom service", "", "")),
+                        3 => Some(a.settings.add_custom(text::CUSTOM_SERVICE, "", "")),
                         _ => None,
                     }
                 };
@@ -471,7 +493,7 @@ impl PurgeApp {
                     && let Some(e) = &ready.endpoint
                 {
                     a.dialog = Some(Dialog::Test {
-                        service: e.consent_key(),
+                        destination: Destination::new(e, None),
                         ready,
                     });
                 }
@@ -508,42 +530,34 @@ impl PurgeApp {
         let mut save = false;
         for effect in effects {
             match effect {
-                SettingsEffect::AskConsent { service } => {
-                    let shown = a
-                        .settings
-                        .consent_endpoint()
-                        .map_or(service, |e| format!("{} ({})", e.name, e.consent_key()));
-                    a.dialog = Some(Dialog::Consent(shown));
+                SettingsEffect::AskConsent { .. } => {
+                    if let Some(endpoint) = a.settings.consent_endpoint() {
+                        a.dialog = Some(Dialog::Consent(Destination::new(endpoint, None)));
+                    }
                 }
                 SettingsEffect::StoreKey(id) => {
                     if let Some(e) = a.settings.endpoint(id) {
                         // The form is a draft. A key must never be installed for the old address
                         // when the user has already typed a different address into it.
-                        let address = self.view.assist.edits[1].field.text();
+                        let address = self.view.assist.edit(ADDRESS).field.text();
                         if e.address_problem().is_some() || e.address != address.trim() {
-                            a.message =
-                                Some("Save the service address before saving a key.".into());
+                            a.message = Some(text::SAVE_ADDRESS_FIRST.into());
                             continue;
                         }
                         let field = &mut self.view.assist.edit(KEY).field;
                         let key = purge_assist::Secret::new(field.text());
                         field.clear();
-                        let result = key.and_then(|key| {
-                            if a.sample {
-                                Ok(())
-                            } else {
-                                purge_assist::save_key(&credential(e), &key)
-                            }
-                        });
-                        match result {
-                            Ok(()) => {
+                        match key {
+                            Ok(key)
+                                if a.sample
+                                    || purge_assist::save_key(&credential(e), &key).is_ok() =>
+                            {
                                 a.settings.on_key_stored(id);
                                 a.message = None;
                                 save = true;
                             }
-                            Err(e) => {
-                                a.message = Some(format!("Purge could not save that key: {e}"))
-                            }
+                            Ok(_) => a.message = Some(text::KEY_SAVE_FAILED.into()),
+                            Err(_) => a.message = Some(text::KEY_INVALID.into()),
                         }
                     } else {
                         self.view.assist.edit(KEY).field.clear();
@@ -554,10 +568,7 @@ impl PurgeApp {
                         && let Some(e) = previous.filter(|e| e.id == id)
                         && purge_assist::remove_key(&credential(e)).is_err()
                     {
-                        a.message = Some(
-                            "Purge could not remove the saved key from Windows Credential Manager."
-                                .into(),
-                        );
+                        a.message = Some(text::KEY_REMOVE_FAILED.into());
                         if a.settings
                             .endpoint(id)
                             .is_some_and(|current| current.consent_key() == e.consent_key())
@@ -584,23 +595,16 @@ impl PurgeApp {
                             .field
                             .set_text(&path.to_string_lossy());
                         self.focus.focus(ADDRESS);
-                        a.message = Some("Confirm the program path by saving this service.".into());
+                        a.message = Some(text::CONFIRM_CLI_PATH.into());
                     } else {
-                        a.message = Some("Purge did not find the program on PATH.".into());
+                        a.message = Some(text::CLI_NOT_ON_PATH.into());
                     }
                 }
                 SettingsEffect::Save => save = true,
-                SettingsEffect::Test(_) => {}
             }
         }
-        if save
-            && !a.sample
-            && let Err(e) = self.store.save_assistant(&a.settings)
-        {
-            self.toast(
-                cx,
-                &format!("Purge could not save the assistant settings: {e}"),
-            );
+        if save && !a.sample && self.store.save_assistant(&a.settings).is_err() {
+            self.toast(cx, text::SAVE_SETTINGS_FAILED);
         }
     }
 }

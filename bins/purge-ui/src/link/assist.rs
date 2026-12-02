@@ -5,27 +5,80 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use purge_assist::{Assistant, Cancel, FailState, Failure, Outbox, OutboxEntry, Prepared};
+use purge_assist::{Assistant, Cancel, Failure, Outbox, OutboxEntry, Prepared};
 use purge_model::agent::{ProbeVerdict, plain_text};
 use purge_rpc::methods::{CandidateRow, CandidatesParams, PageLimit};
 use purge_ui_model::assist::{
-    AssistPane, AssistRequest, AssistSettings, Card, Endpoint, EndpointId, FailReason, Reach,
-    Ready, Task, TestOutcome, text,
+    AssistPane, AssistRequest, AssistSettings, Card, Endpoint, EndpointId, FailReason,
+    ProviderKind, Reach, Ready, Task, text,
 };
 use purge_ui_model::leftovers::LeftoversPhase;
 use sha2::{Digest, Sha256};
 
-use super::{Link, Owner};
-use crate::model::{Model, Page};
+use super::{Link, Owner, Pending, flow};
+use crate::flow::Opened;
+use crate::model::Model;
 use purge_client::{Answer, CallId, ClientError, Wake};
 use purge_rpc::methods::{PipeCall, ScanId};
 
 pub enum Dialog {
-    Consent(String),
-    Preview { service: String, body: String },
-    Test { service: String, ready: Ready },
+    Consent(Destination),
+    Preview {
+        destination: Destination,
+        body: String,
+    },
+    Test {
+        destination: Destination,
+        ready: Ready,
+    },
     Outbox,
     ClearOutbox,
+}
+
+pub struct Destination {
+    pub name: String,
+    pub address: String,
+    /// Present for CLIs only: their model is passed as an argument rather than in the body.
+    pub cli_model: Option<String>,
+    pub opened: Opened,
+}
+
+impl Destination {
+    pub fn new(endpoint: &Endpoint, address: Option<&str>) -> Self {
+        let name = match endpoint.kind {
+            ProviderKind::ClaudeCli => text::CLAUDE_CLI.to_owned(),
+            ProviderKind::CodexCli => text::CODEX_CLI.to_owned(),
+            _ => endpoint.name.clone(),
+        };
+        let cli = endpoint.kind.is_cli();
+        Self {
+            name,
+            address: if cli {
+                endpoint.address.clone()
+            } else {
+                address.map_or_else(|| endpoint.consent_key(), str::to_owned)
+            },
+            cli_model: cli.then(|| {
+                if endpoint.model.is_empty() {
+                    text::DEFAULT_MODEL.to_owned()
+                } else {
+                    endpoint.model.clone()
+                }
+            }),
+            opened: Opened::default(),
+        }
+    }
+}
+
+impl Dialog {
+    pub fn destination(&self) -> Option<&Destination> {
+        match self {
+            Self::Consent(destination)
+            | Self::Preview { destination, .. }
+            | Self::Test { destination, .. } => Some(destination),
+            _ => None,
+        }
+    }
 }
 
 pub struct AssistantUi {
@@ -39,6 +92,8 @@ pub struct AssistantUi {
     pub models: Vec<String>,
     pub testing: bool,
     pub refreshing: bool,
+    pub can_stop_probe: bool,
+    pub open_settings: bool,
     pub message: Option<String>,
     pub entries: Vec<OutboxEntry>,
     pub entry: Option<usize>,
@@ -78,6 +133,8 @@ impl AssistantUi {
             models: Vec::new(),
             testing: false,
             refreshing: false,
+            can_stop_probe: false,
+            open_settings: false,
             message: None,
             entries: Vec::new(),
             entry: None,
@@ -94,7 +151,7 @@ impl AssistantUi {
         self.message = None;
         match self.outbox.as_deref().map(Outbox::entries) {
             Some(Ok(entries)) => self.entries = entries,
-            _ => self.message = Some("Purge could not read the assistant outbox.".into()),
+            _ => self.message = Some(text::OUTBOX_READ_FAILED.into()),
         }
         self.dialog = Some(Dialog::Outbox);
     }
@@ -128,7 +185,6 @@ fn provider(
     listing: bool,
 ) -> Result<Assistant, Failure> {
     use purge_assist::{CliKind, FakeReply, FakeScript, ProviderConfig};
-    use purge_ui_model::assist::ProviderKind;
 
     let assistant = if sample {
         let mut script = FakeScript::sample()
@@ -199,9 +255,7 @@ fn provider(
         Assistant::new(config, outbox)?
     };
     if assistant.leaves_pc() != (reach == Reach::Online) {
-        return Err(Failure::Config(
-            "This model can send data off this PC. Use a model that runs locally or an online service you have allowed.".into(),
-        ));
+        return Err(Failure::Config(text::FAILED_CONFIG.into()));
     }
     Ok(assistant)
 }
@@ -217,7 +271,7 @@ struct Draft {
 enum BrokerWork {
     View,
     Annotate(u32),
-    Probes(u32),
+    Probes { rev: u32, stopping: bool },
     Page(u32),
 }
 
@@ -299,7 +353,7 @@ impl Work {
                 let _ = tx.send((id, result));
                 wake();
             })
-            .map_err(|_| Failure::Config("Purge could not start the assistant request.".into()))?;
+            .map_err(|_| Failure::Config(text::FAILED_CONFIG.into()))?;
         self.flight = Some(flight);
         Ok(())
     }
@@ -319,23 +373,43 @@ pub fn test_ready(settings: &AssistSettings) -> Option<Ready> {
     .then(|| Ready {
         endpoint: Some(endpoint.clone()),
         reach,
-        preview: true,
     })
 }
 
 fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
-    Some(match error.state() {
-        FailState::Offline => FailReason::Offline {
+    Some(match error {
+        Failure::Offline {
+            service: address, ..
+        } => FailReason::Offline {
+            address: if service.is_empty() {
+                address
+            } else {
+                service.to_owned()
+            },
+        },
+        Failure::TimedOut => FailReason::Offline {
             address: service.to_owned(),
         },
-        FailState::KeyRefused => FailReason::KeyRefused,
-        FailState::Declined => FailReason::Declined,
-        FailState::BadAnswer => FailReason::BadAnswer,
-        FailState::Busy => FailReason::Busy,
-        FailState::TooLarge => FailReason::TooLarge,
-        FailState::Cancelled => return None,
-        FailState::Setup => FailReason::Setup(error.to_string()),
-        FailState::Error => FailReason::Error(error.to_string()),
+        Failure::Tls { .. } => FailReason::Error(text::FAILED_TLS),
+        Failure::KeyMissing => FailReason::Setup(text::FAILED_KEY_MISSING),
+        Failure::KeyRefused => FailReason::KeyRefused,
+        Failure::Declined => FailReason::Declined,
+        Failure::BadAnswer(_) => FailReason::BadAnswer,
+        Failure::Busy { .. } => FailReason::Busy,
+        Failure::TooLarge => FailReason::TooLarge,
+        Failure::Cancelled => return None,
+        Failure::Redirected { .. } => FailReason::Error(text::FAILED_REDIRECT),
+        Failure::Service { status, message } => FailReason::Service {
+            status,
+            message: plain_text(&message, 200).0,
+        },
+        Failure::Config(_) => FailReason::Setup(text::FAILED_CONFIG),
+        Failure::BadView(_) => FailReason::Setup(text::FAILED_VIEW),
+        Failure::Outbox(_) => FailReason::Setup(text::FAILED_OUTBOX),
+        Failure::CliMissing { .. } => FailReason::Setup(text::FAILED_CLI_MISSING),
+        Failure::CliRefused(_) => FailReason::Setup(text::FAILED_CLI_REFUSED),
+        Failure::ToolUse(_) => FailReason::Error(text::FAILED_CLI_TOOL),
+        Failure::CliFailed(_) => FailReason::Error(text::FAILED_CLI),
     })
 }
 
@@ -395,21 +469,21 @@ impl Link {
             };
             match result {
                 Completed::Answer(result) => match result {
-                    Ok(answer) => a.requests.extend(a.pane.on_outcome(Ok(answer.out))),
+                    Ok(answer) => {
+                        a.requests.extend(a.pane.on_outcome(Ok(answer.out)));
+                        a.pane.report_dropped(answer.dropped.len());
+                    }
                     Err(error) => a.pane.on_failure(pane_failure(error, &flight.service)),
                 },
                 Completed::Test(result) => {
                     a.testing = false;
-                    if let Some(endpoint) = flight.ready.endpoint {
-                        match result {
-                            Ok((millis, models)) => {
-                                a.models = models;
-                                a.settings
-                                    .on_test(endpoint.id, TestOutcome::Answered { millis });
-                            }
-                            Err(error) => {
-                                a.message = pane_failure(error, &flight.service).map(|e| e.text())
-                            }
+                    match result {
+                        Ok((millis, models)) => {
+                            a.models = models;
+                            a.message = Some(text::test_answered(millis));
+                        }
+                        Err(error) => {
+                            a.message = pane_failure(error, &flight.service).map(|e| e.text())
                         }
                     }
                 }
@@ -423,6 +497,18 @@ impl Link {
         let refreshing = self.assist_refreshing();
         changed |= model.assist.refreshing != refreshing;
         model.assist.refreshing = refreshing;
+        let can_stop_probe = matches!(
+            self.assist.broker,
+            Some((
+                _,
+                BrokerWork::Probes {
+                    stopping: false,
+                    ..
+                }
+            ))
+        );
+        changed |= model.assist.can_stop_probe != can_stop_probe;
+        model.assist.can_stop_probe = can_stop_probe;
         changed
     }
 
@@ -431,9 +517,8 @@ impl Link {
         match request {
             AssistRequest::GetView(p) => {
                 if !self.assist_call(PipeCall::AgentView(p), BrokerWork::View) {
-                    a.pane.on_failure(Some(FailReason::Setup(
-                        "The leftover scan is no longer open.".into(),
-                    )));
+                    a.pane
+                        .on_failure(Some(FailReason::Setup(text::FAILED_SCAN_CLOSED)));
                 }
             }
             AssistRequest::Prepare { task } => {
@@ -472,19 +557,25 @@ impl Link {
                     })();
                 match draft {
                     Ok(draft) => {
-                        a.requests.extend(
-                            a.pane
-                                .on_prepared_for_preview(draft.prepared.text(), &a.settings),
-                        );
+                        a.requests
+                            .extend(a.pane.on_prepared(draft.prepared.text(), &a.settings));
                         self.assist.draft = Some(draft);
                     }
-                    Err(e) => a.pane.on_failure(pane_failure(e, "")),
+                    Err(e) => {
+                        let address = a.settings.active().map_or("", |e| e.address.as_str());
+                        a.pane.on_failure(pane_failure(e, address));
+                    }
                 }
             }
             AssistRequest::ShowPreview { text } => {
-                if let Some(draft) = &self.assist.draft {
+                if let Some(draft) = &self.assist.draft
+                    && let Some(endpoint) = &draft.ready.endpoint
+                {
                     a.dialog = Some(Dialog::Preview {
-                        service: draft.prepared.service().to_owned(),
+                        destination: Destination::new(
+                            endpoint,
+                            (!a.sample).then_some(draft.prepared.service()),
+                        ),
                         body: text,
                     });
                 }
@@ -500,18 +591,17 @@ impl Link {
                 });
                 if let Some(draft) = draft.filter(|_| self.assist.flight.is_none()) {
                     let service = draft.prepared.service().to_owned();
-                    if let Err(e) = self
-                        .assist
-                        .spawn(draft.ready, service, false, move |cancel| {
-                            Completed::Answer(draft.assistant.send(&draft.prepared, cancel))
-                        })
+                    if let Err(e) =
+                        self.assist
+                            .spawn(draft.ready, service.clone(), false, move |cancel| {
+                                Completed::Answer(draft.assistant.send(&draft.prepared, cancel))
+                            })
                     {
-                        a.pane.on_failure(pane_failure(e, ""));
+                        a.pane.on_failure(pane_failure(e, &service));
                     }
                 } else {
-                    a.pane.on_failure(Some(FailReason::Setup(
-                        "The request changed. Open a fresh preview.".into(),
-                    )));
+                    a.pane
+                        .on_failure(Some(FailReason::Setup(text::FAILED_DRAFT_CHANGED)));
                 }
             }
             AssistRequest::Stop => {
@@ -531,7 +621,13 @@ impl Link {
             }
             AssistRequest::SubmitProbes(p) => {
                 let rev = p.rev;
-                if !self.assist_call(PipeCall::AgentProbesSubmit(p), BrokerWork::Probes(rev)) {
+                if !self.assist_call(
+                    PipeCall::AgentProbesSubmit(p),
+                    BrokerWork::Probes {
+                        rev,
+                        stopping: false,
+                    },
+                ) {
                     a.pane.on_probes(Err("Scan closed".into()));
                 }
             }
@@ -543,8 +639,7 @@ impl Link {
                 model.flow.leftovers.assist_undo_untick(&id);
             }
             AssistRequest::OpenSettings => {
-                model.page = Page::Settings;
-                a.scroll_to_settings = true;
+                a.open_settings = true;
             }
         }
     }
@@ -592,9 +687,8 @@ impl Link {
                 false
             }
             (BrokerWork::View, _) => {
-                a.pane.on_failure(Some(FailReason::Setup(
-                    "The administrator part could not describe this scan for the assistant.".into(),
-                )));
+                a.pane
+                    .on_failure(Some(FailReason::Setup(text::FAILED_SCAN_VIEW)));
                 false
             }
             (BrokerWork::Annotate(rev), Ok(Answer::AgentAnnotated(result))) => {
@@ -602,7 +696,7 @@ impl Link {
                 a.pane.on_annotated(Ok(result));
                 refresh
             }
-            (BrokerWork::Probes(rev), Ok(Answer::AgentProbes(result))) => {
+            (BrokerWork::Probes { rev, .. }, Ok(Answer::AgentProbes(result))) => {
                 let answers = result.verdicts.into_iter().map(|o| {
                     match &o.verdict {
                         ProbeVerdict::Candidate { id } => {
@@ -613,7 +707,7 @@ impl Link {
                                 matches!(card, Card::Suggestion { probe_id, verdict: purge_ui_model::assist::SuggestionVerdict::Checking, .. } if *probe_id == o.probe_id)
                             }) {
                                 let line = app.as_ref().map_or_else(|| text::suggestion_refused(rule_id.as_str()),
-                                    |app| format!("Refused: still used by {}", plain_text(&app.text, 260).0));
+                                    |app| text::suggestion_other_app(&plain_text(&app.text, 260).0));
                                 a.probe_lines.insert(index, line);
                             }
                         }
@@ -628,7 +722,11 @@ impl Link {
                 a.pane.on_annotated(Err("Opinions not applied".into()));
                 false
             }
-            (BrokerWork::Probes(_), _) => {
+            (BrokerWork::Probes { stopping: true, .. }, _) => {
+                a.pane.on_probes_stopped();
+                true
+            }
+            (BrokerWork::Probes { .. }, _) => {
                 a.pane.on_probes(Err("Suggestions not checked".into()));
                 false
             }
@@ -637,10 +735,23 @@ impl Link {
                     offset.saturating_add(u32::try_from(page.items.len()).unwrap_or(u32::MAX));
                 self.assist.rows.extend(page.items);
                 if next >= page.total {
-                    model
-                        .flow
-                        .leftovers
-                        .assist_refresh(std::mem::take(&mut self.assist.rows), a.pane.marks());
+                    model.flow.lout.retain(|call| {
+                        !matches!(call, purge_ui_model::leftovers::LeftoversCall::Explain(_))
+                    });
+                    let leftovers = &mut model.flow.leftovers;
+                    for row in &self.assist.rows {
+                        if leftovers.item(&row.candidate_id).is_none() {
+                            a.pane.mark_suggested(row.candidate_id);
+                        }
+                    }
+                    // Explanations requested before this snapshot may still be in flight.
+                    self.pending
+                        .retain(|_, work| !matches!(work, Pending::Flow(flow::Call::Explain(_))));
+                    leftovers.assist_refresh(std::mem::take(&mut self.assist.rows), a.pane.marks());
+                    if let Some(id) = leftovers.selected().copied() {
+                        let calls = leftovers.select(id);
+                        model.flow.ltake(calls);
+                    }
                 } else if next == offset || !self.assist_page(next) {
                     Self::assist_reload_failed(a);
                 }
@@ -675,10 +786,8 @@ impl Link {
     }
 
     fn assist_reload_failed(a: &mut AssistantUi) {
-        a.pane.on_failure(Some(FailReason::Error(
-            "Purge could not refresh the leftover list. Check again to see the current list."
-                .into(),
-        )));
+        a.pane
+            .on_failure(Some(FailReason::Error(text::FAILED_REFRESH)));
     }
 
     pub(crate) fn assist_refreshing(&self) -> bool {
@@ -686,9 +795,19 @@ impl Link {
             self.assist.broker,
             Some((
                 _,
-                BrokerWork::Annotate(_) | BrokerWork::Probes(_) | BrokerWork::Page(_)
+                BrokerWork::Annotate(_) | BrokerWork::Probes { .. } | BrokerWork::Page(_)
             ))
         )
+    }
+
+    pub(crate) fn stop_assist_probe(&mut self) {
+        if let Some((call, BrokerWork::Probes { stopping, .. })) = &mut self.assist.broker
+            && !*stopping
+            && let Some(broker) = self.broker.session(Owner::Leftovers)
+        {
+            *stopping = true;
+            broker.stop_probe(*call);
+        }
     }
 
     pub(crate) fn discard_assist_preview(&mut self) {
@@ -706,9 +825,14 @@ impl Link {
         if self.assist.flight.is_some() || test_ready(&a.settings).as_ref() != Some(&ready) {
             return;
         }
-        let (Some(endpoint), Some(outbox)) = (&ready.endpoint, a.outbox.clone()) else {
+        let Some(endpoint) = &ready.endpoint else {
             return;
         };
+        let Some(outbox) = a.outbox.clone() else {
+            a.message = Some(text::FAILED_OUTBOX.into());
+            return;
+        };
+        let address = endpoint.address.clone();
         let start = provider(endpoint, ready.reach, a.sample, outbox, true).and_then(|assistant| {
             self.assist
                 .spawn(ready, assistant.service(), true, move |cancel| {
@@ -726,7 +850,56 @@ impl Link {
                 a.message = None;
                 a.models.clear();
             }
-            Err(e) => a.message = pane_failure(e, "").map(|e| e.text()),
+            Err(e) => a.message = pane_failure(e, &address).map(|e| e.text()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_attribute_remote_text_and_distinguish_missing_keys() {
+        let service_error = Failure::Service {
+            status: 502,
+            message: "A\u{202e} reply".into(),
+        };
+        assert_eq!(
+            pane_failure(service_error, "").unwrap().text(),
+            "The service could not handle the request (HTTP 502).\nThe service said: A reply"
+        );
+        assert_ne!(
+            pane_failure(Failure::KeyMissing, ""),
+            pane_failure(Failure::KeyRefused, "")
+        );
+        assert!(
+            !pane_failure(Failure::TimedOut, "")
+                .unwrap()
+                .text()
+                .contains("from .")
+        );
+    }
+
+    #[test]
+    fn command_line_destinations_name_the_program_path_and_model() {
+        let mut settings = AssistSettings::new();
+        let id = settings.add_cli(ProviderKind::ClaudeCli).unwrap();
+        let path = r"C:\Tools\My Claude\claude.exe";
+        settings.set_address(id, path);
+        settings.set_model(id, "example-model");
+        let endpoint = settings.endpoint(id).unwrap();
+        let mut ui = AssistantUi::new(true);
+        ui.dialog = Some(Dialog::Preview {
+            destination: Destination::new(endpoint, Some(&endpoint.consent_key())),
+            body: "example body".into(),
+        });
+        assert_eq!(
+            crate::screens::assist::dialog_title(&ui),
+            "Send this to Claude command line?"
+        );
+        let destination = ui.dialog.as_ref().and_then(Dialog::destination).unwrap();
+        assert_eq!(destination.address, path);
+        assert_eq!(destination.cli_model.as_deref(), Some("example-model"));
     }
 }

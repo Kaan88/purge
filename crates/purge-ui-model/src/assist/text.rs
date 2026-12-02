@@ -28,27 +28,36 @@ pub const KEY_SAVED: &str = "A key is saved in Windows Credential Manager.";
 pub const KEY_NONE: &str = "No key saved.";
 pub const TEST_BUTTON: &str = "Test";
 pub const PREVIEW_SWITCH: &str = "Show me what will be sent, every time";
-pub const PREVIEW_LOCAL: &str = "Requests stay on this PC, so there is nothing to preview.";
 pub const OPEN_OUTBOX: &str = "See what was sent";
 pub const COPY_MCP_CONFIG: &str = "Copy MCP config";
 pub const NO_CLIENT: &str = "No client connected";
 pub const CLIENT_CONNECTED: &str = "A client is connected";
 pub const ADD_ENDPOINT: &str = "Add a service";
 pub const REMOVE_ENDPOINT: &str = "Remove this service";
-pub const NO_ONLINE_SERVICE: &str = "Add an online service first.";
+pub const CLAUDE_CLI: &str = "Claude command line";
+pub const CODEX_CLI: &str = "Codex command line";
+pub const CUSTOM_ENDPOINT: &str = "Custom endpoint";
+pub const CUSTOM_SERVICE: &str = "Custom service";
+pub const SERVICE_NAME: &str = "Service name";
+pub const SAVE_SERVICE: &str = "Save service";
+pub const USE_SERVICE: &str = "Use this service";
+pub const SERVICE_IN_USE: &str = "In use";
+pub const SERVICE_SAVED: &str = "Saved service";
+pub const DEFAULT_MODEL: &str = "Default model";
+pub const TEST_WAITING: &str = "Waiting for the service…";
+pub const PREVIEW_REQUIRED: &str = "Review each request before sending.";
+pub const SAVE_ADDRESS_FIRST: &str = "Save the service address before saving a key.";
+pub const KEY_SAVE_FAILED: &str = "Purge could not save that key in Windows Credential Manager.";
+pub const KEY_INVALID: &str = "Enter a key with printable characters and no line breaks.";
+pub const KEY_REMOVE_FAILED: &str =
+    "Purge could not remove the saved key from Windows Credential Manager.";
+pub const CONFIRM_CLI_PATH: &str = "Confirm the program path by saving this service.";
+pub const CLI_NOT_ON_PATH: &str = "Purge did not find the program on PATH.";
+pub const SAVE_SETTINGS_FAILED: &str = "Purge could not save the assistant settings.";
 
 pub fn test_answered(millis: u64) -> String {
     format!("Answered in {}.{} s", millis / 1000, (millis % 1000) / 100)
 }
-
-pub fn test_no_answer(address: &str) -> String {
-    format!("No answer from {address}")
-}
-
-pub const TEST_KEY_REFUSED: &str = "The key was refused";
-pub const TEST_CLI_MISSING: &str = "The program was not found at that path";
-pub const TEST_CLI_NO_TOOLS: &str =
-    "This version of the program cannot be run without its tools, so Purge will not use it";
 
 // Address checks.
 pub const ADDRESS_EMPTY: &str = "Enter the service's address.";
@@ -65,11 +74,12 @@ pub fn consent_title(service: &str) -> String {
     format!("Send leftover lists to {service}?")
 }
 
-pub const CONSENT_SENT: &str = "What is sent: the program's name, publisher and version, and for each leftover item its kind, \
-     its place written as %APPDATA%\\… or similar, its band, size and age as rough steps, and why Purge kept or offered it. \
+pub const CONSENT_SENT: &str = "The request includes the program's name, publisher and version, and each leftover's kind, \
+     folder name or other shortened location, rating, rough size and age, and why Purge kept or offered it. \
+     It can include another program's name when that program still uses an item. \
      When you ask a question, your own words are included as shown in the preview.";
-pub const CONSENT_NEVER: &str = "The leftover list never includes file contents, registry data, your user name, the computer's name, \
-     account ids, e-mail addresses, full paths, or the list of your other programs.";
+pub const CONSENT_REDACTION: &str = "Purge leaves out file contents, registry value data and your full list of installed programs. \
+     It shortens full paths and removes recognizable user names, computer names, account IDs and e-mail addresses from the list.";
 pub const CONSENT_TERMS: &str = "What the service keeps is decided by its own terms. Purge keeps a copy of every request in the outbox.";
 pub const CONSENT_ALLOW: &str = "Allow";
 pub const CONSENT_NOT_NOW: &str = "Not now";
@@ -104,14 +114,49 @@ pub const WAITING_ENGINE: &str = "Purge is checking the assistant's suggestions�
 pub const DONE: &str = "Done. Every suggestion went through Purge's own rules.";
 
 pub fn failed_offline(address: &str) -> String {
-    format!("No answer from {address}. The rest of Purge works without it.")
+    if address.is_empty() {
+        "The assistant did not answer. The rest of Purge works without it.".into()
+    } else {
+        format!("No answer from {address}. The rest of Purge works without it.")
+    }
 }
 
 pub const FAILED_KEY_REFUSED: &str = "The service refused the key. Check it in Settings.";
+pub const FAILED_KEY_MISSING: &str =
+    "There is no saved key for this service. Save one in Settings.";
 pub const FAILED_DECLINED: &str = "The service declined to answer.";
 pub const FAILED_BAD_ANSWER: &str = "The answer did not fit the expected form and was dropped.";
 pub const FAILED_BUSY: &str = "The service is busy. Try again in a moment.";
 pub const FAILED_TOO_LARGE: &str = "The list is too large for this service.";
+pub const FAILED_TLS: &str = "Purge could not open a secure connection to the service.";
+pub const FAILED_REDIRECT: &str =
+    "The service sent Purge to another address. Purge did not follow it.";
+pub const FAILED_CONFIG: &str = "Purge could not use this setup. Check the service address, model and whether the model runs on this PC.";
+pub const FAILED_VIEW: &str = "Purge could not prepare the leftover list for this request.";
+pub const FAILED_OUTBOX: &str = "Purge could not write to the outbox. Nothing was sent.";
+pub const FAILED_CLI_MISSING: &str = "Purge could not find the program at the path in Settings.";
+pub const FAILED_CLI_REFUSED: &str =
+    "Purge could not verify that this program can run with its tools disabled.";
+pub const FAILED_CLI_TOOL: &str =
+    "The program tried to use a tool. Purge stopped it and discarded its answer.";
+pub const FAILED_CLI: &str =
+    "The program did not finish successfully. Check that it works and that you are signed in.";
+pub const FAILED_SCAN_CLOSED: &str = "The leftover scan is no longer open.";
+pub const FAILED_SCAN_VIEW: &str =
+    "The administrator part could not describe this scan for the assistant.";
+pub const FAILED_REFRESH: &str =
+    "Purge could not refresh the leftover list. Check again to see the current list.";
+pub const FAILED_DRAFT_CHANGED: &str = "The request changed. Open a fresh preview.";
+
+pub fn failed_service(status: u16, message: &str) -> String {
+    if message.is_empty() {
+        format!("The service could not handle the request (HTTP {status}).")
+    } else {
+        format!(
+            "The service could not handle the request (HTTP {status}).\nThe service said: {message}"
+        )
+    }
+}
 
 // The preview.
 pub fn preview_title(service: &str) -> String {
@@ -121,6 +166,35 @@ pub fn preview_title(service: &str) -> String {
 pub fn preview_size(bytes: usize) -> String {
     format!("{bytes} bytes")
 }
+
+pub fn destination(address: &str, program: bool) -> String {
+    if program {
+        format!("Program: {address}")
+    } else {
+        format!("Address: {address}")
+    }
+}
+
+pub fn cli_model(model: &str) -> String {
+    format!("Model: {model}")
+}
+
+pub fn test_title(service: &str) -> String {
+    format!("Request a model list from {service}?")
+}
+
+pub const TEST_PREVIEW: &str = "Purge will ask for the service's model list. The request body is empty (0 bytes). No leftover list or question is included.";
+pub const COPY_TEXT: &str = "Copy text";
+pub const CLOSE: &str = "Close";
+pub const OUTBOX_TITLE: &str = "Assistant outbox";
+pub const OUTBOX_LIST: &str = "Assistant requests, newest first";
+pub const OUTBOX_EMPTY: &str = "There are no requests in the outbox.";
+pub const BACK_TO_REQUESTS: &str = "Back to requests";
+pub const CLEAR_OUTBOX: &str = "Clear outbox";
+pub const CLEAR_OUTBOX_TITLE: &str = "Clear the assistant outbox?";
+pub const CLEAR_OUTBOX_DETAIL: &str = "This removes Purge's local copies of the requests.";
+pub const OUTBOX_READ_FAILED: &str = "Purge could not read the assistant outbox.";
+pub const OUTBOX_CLEAR_FAILED: &str = "Purge could not clear the assistant outbox.";
 
 pub const PREVIEW_SEND: &str = "Send";
 pub const PREVIEW_DONT_SEND: &str = "Don't send";
@@ -170,6 +244,8 @@ pub fn moved_down(n: usize) -> String {
 }
 
 pub const SUGGESTION_CHECKING: &str = "Purge is checking this place…";
+pub const SUGGESTION_REFUSED: &str = "Refused by Purge";
+pub const SUGGESTION_STOPPED: &str = "The check was stopped.";
 pub const SUGGESTION_ADDED: &str =
     "Added, unticked: Purge found its own evidence that this belongs to the program";
 pub const SUGGESTION_DUPLICATE: &str = "Already listed";
@@ -177,6 +253,22 @@ pub const SUGGESTION_MISSING: &str = "Refused: there is nothing at this place";
 pub const SUGGESTION_NO_EVIDENCE: &str = "Refused: nothing ties this place to the program";
 pub const SUGGESTION_FORM: &str = "Refused: Purge does not look at places written like this";
 pub const SUGGESTION_NOT_CHECKED: &str = "Not checked: Purge could not take the suggestions";
+
+pub fn suggestion(place: &str, verdict: &str) -> String {
+    format!("The assistant suggested:\n{place}\n{verdict}")
+}
+
+pub fn suggestion_other_app(app: &str) -> String {
+    format!("Refused: still used by {app}")
+}
+
+pub fn parts_dropped(count: usize) -> String {
+    if count == 1 {
+        "Purge discarded 1 part of the assistant's answer.".into()
+    } else {
+        format!("Purge discarded {count} parts of the assistant's answer.")
+    }
+}
 
 /// The engine's verdict on a refused suggestion, by its rule id. A guard or blocker id is Purge's own
 /// code, shown as it is.

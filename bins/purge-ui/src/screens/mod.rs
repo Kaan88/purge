@@ -209,9 +209,18 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         } else if m.flow.force.is_some() {
             // M4 F1, F2: the force-remove dialogs (`programs::force_dialog`).
             programs::force_dialog(ui, m, v);
-        } else if m.assist.dialog.is_some() {
+        } else if m.assist.dialog.is_some() && v.palette.is_none() {
             assist::dialog(ui, &m.assist, &mut v.assist);
         }
+    }
+    if (m.flow.dialog_open() || v.palette.is_some())
+        && let Some(destination) = m
+            .assist
+            .dialog
+            .as_ref()
+            .and_then(crate::link::assist::Dialog::destination)
+    {
+        destination.opened.reset();
     }
     // A force-remove dialog another dialog covers waits its ARM_DELAY again when it shows.
     if let Some(d) = &m.flow.force

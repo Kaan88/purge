@@ -25,6 +25,8 @@ pub enum SuggestionVerdict {
     Refused,
     /// The broker did not take the suggestions (an error, or the scan's limit).
     NotChecked,
+    /// The user stopped the check before the broker returned verdicts.
+    Stopped,
 }
 
 /// Where a warning stands.
@@ -89,6 +91,8 @@ pub enum Card {
     },
     /// One of Purge's own lines (a limit reached).
     Notice(&'static str),
+    /// Parts of a provider answer that did not pass validation.
+    Dropped(usize),
 }
 
 impl Card {
@@ -146,10 +150,11 @@ impl Card {
                     SuggestionVerdict::Checking => text::SUGGESTION_CHECKING.to_owned(),
                     SuggestionVerdict::Added => text::SUGGESTION_ADDED.to_owned(),
                     SuggestionVerdict::Duplicate => text::SUGGESTION_DUPLICATE.to_owned(),
-                    SuggestionVerdict::Refused => "Refused by Purge".to_owned(),
+                    SuggestionVerdict::Refused => text::SUGGESTION_REFUSED.to_owned(),
                     SuggestionVerdict::NotChecked => text::SUGGESTION_NOT_CHECKED.to_owned(),
+                    SuggestionVerdict::Stopped => text::SUGGESTION_STOPPED.to_owned(),
                 };
-                format!("{place}\n{verdict}")
+                text::suggestion(place, &verdict)
             }
             Card::Warning {
                 place,
@@ -171,6 +176,7 @@ impl Card {
             },
             Card::Answer { lines, .. } => format!("{}\n{}", text::ANSWER_LABEL, lines.join("\n")),
             Card::Notice(line) => (*line).to_owned(),
+            Card::Dropped(count) => text::parts_dropped(*count),
         }
     }
 

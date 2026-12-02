@@ -312,7 +312,12 @@ impl Store {
                     .ok()
                     .flatten()
             })
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|text| {
+                let mut settings: serde_json::Value = serde_json::from_str(&text).ok()?;
+                // M6's first settings writer saved a preview flag. Preview is now unconditional.
+                settings.as_object_mut()?.remove("preview");
+                serde_json::from_value(settings).ok()
+            })
             .unwrap_or_default()
     }
 

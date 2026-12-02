@@ -1,6 +1,6 @@
 //! The Settings card "Assistant" (docs/M6_PLAN.md §1.1, §1.2, and the user decisions of 2026-11-28):
 //! the mode, the saved services (presets, custom endpoints, Anthropic, the Claude and Codex command
-//! lines), the consent per service address and the preview switch.
+//! lines) and consent per service address.
 //!
 //! The model holds no key: it only knows whether one is saved, and asks the UI to store or remove it
 //! ([`SettingsEffect::StoreKey`], [`SettingsEffect::RemoveKey`]); the UI hands the field's text to
@@ -336,8 +336,6 @@ pub enum SettingsEffect {
     StoreKey(EndpointId),
     /// Remove this endpoint's key from Credential Manager.
     RemoveKey(EndpointId),
-    /// Run "Test" for this endpoint; answer with [`AssistSettings::on_test`].
-    Test(EndpointId),
     /// Look for the command line on PATH once and show the path for the user to confirm; answer with
     /// [`AssistSettings::on_found`].
     FindCli(ProviderKind),
@@ -345,33 +343,13 @@ pub enum SettingsEffect {
     Save,
 }
 
-/// The result of "Test".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TestOutcome {
-    /// The service answered.
-    Answered {
-        /// How long it took.
-        millis: u64,
-    },
-    /// Nothing answered at the address.
-    NoAnswer,
-    /// The key was refused.
-    KeyRefused,
-    /// The command line is not at its path.
-    CliMissing,
-    /// The command line cannot be held to no tools.
-    CliNoTools,
-}
-
-/// What the pane may use now: the active endpoint, with its consent and preview settled.
+/// What the pane may use now: the active endpoint, with its consent settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
     /// The endpoint (`None` for the outside client).
     pub endpoint: Option<Endpoint>,
     /// Where requests go.
     pub reach: Reach,
-    /// Whether every request is shown before it is sent.
-    pub preview: bool,
 }
 
 /// A mode change waiting for the consent dialog.
@@ -391,12 +369,9 @@ pub struct AssistSettings {
     active: Option<EndpointId>,
     consents: BTreeSet<String>,
     client_consent: bool,
-    preview: bool,
     next_id: u32,
     #[serde(skip)]
     pending: Option<PendingConsent>,
-    #[serde(skip)]
-    test_text: Option<String>,
 }
 
 impl Default for AssistSettings {
@@ -406,7 +381,7 @@ impl Default for AssistSettings {
 }
 
 impl AssistSettings {
-    /// Off, no service saved, the preview switch on.
+    /// Off, with no service saved.
     pub fn new() -> Self {
         Self {
             mode: AssistMode::Off,
@@ -414,10 +389,8 @@ impl AssistSettings {
             active: None,
             consents: BTreeSet::new(),
             client_consent: false,
-            preview: true,
             next_id: 1,
             pending: None,
-            test_text: None,
         }
     }
 
@@ -445,16 +418,6 @@ impl AssistSettings {
     pub fn has_consent(&self, id: EndpointId) -> bool {
         self.endpoint(id)
             .is_some_and(|e| e.reach() == Reach::ThisPc || self.consents.contains(&e.consent_key()))
-    }
-
-    /// The preview switch as the user set it (it applies to online services only).
-    pub fn preview_switch(&self) -> bool {
-        self.preview
-    }
-
-    /// The line under "Test".
-    pub fn test_text(&self) -> Option<&str> {
-        self.test_text.as_deref()
     }
 
     /// Whether the consent dialog is up.
@@ -528,8 +491,8 @@ impl AssistSettings {
         }
         let id = self.take_id();
         let name = match kind {
-            ProviderKind::ClaudeCli => "Claude command line",
-            _ => "Codex command line",
+            ProviderKind::ClaudeCli => text::CLAUDE_CLI,
+            _ => text::CODEX_CLI,
         };
         Some(self.push(Endpoint {
             id,
@@ -579,7 +542,6 @@ impl AssistSettings {
         if in_use {
             self.mode = AssistMode::Off;
         }
-        self.test_text = None;
         out.push(SettingsEffect::Save);
         out
     }
@@ -691,10 +653,7 @@ impl AssistSettings {
                 let id = match (id, mode) {
                     (Some(id), _) => id,
                     (None, AssistMode::Local) => self.add_preset(Preset::Ollama),
-                    (None, _) => {
-                        self.test_text = Some(text::NO_ONLINE_SERVICE.into());
-                        return Vec::new();
-                    }
+                    (None, _) => return Vec::new(),
                 };
                 self.change(mode, Some(id))
             }
@@ -752,37 +711,6 @@ impl AssistSettings {
         self.change(pending.mode, pending.endpoint)
     }
 
-    /// The preview switch. It applies to online services; local requests are never previewed.
-    pub fn set_preview(&mut self, on: bool) -> Vec<SettingsEffect> {
-        self.preview = on;
-        vec![SettingsEffect::Save]
-    }
-
-    /// "Test".
-    pub fn test(&mut self) -> Vec<SettingsEffect> {
-        match self.active {
-            Some(id) => {
-                self.test_text = None;
-                vec![SettingsEffect::Test(id)]
-            }
-            None => Vec::new(),
-        }
-    }
-
-    /// The test's result.
-    pub fn on_test(&mut self, id: EndpointId, outcome: TestOutcome) {
-        let Some(e) = self.endpoint(id) else {
-            return;
-        };
-        self.test_text = Some(match outcome {
-            TestOutcome::Answered { millis } => text::test_answered(millis),
-            TestOutcome::NoAnswer => text::test_no_answer(&e.address),
-            TestOutcome::KeyRefused => text::TEST_KEY_REFUSED.into(),
-            TestOutcome::CliMissing => text::TEST_CLI_MISSING.into(),
-            TestOutcome::CliNoTools => text::TEST_CLI_NO_TOOLS.into(),
-        });
-    }
-
     /// What the pane may use now, or `None` (the pane shows `not_set_up`): a mode other than Off, and
     /// for Local and Online an active service whose address works, whose consent is given (online),
     /// whose key is saved when its kind needs one online, and that is of the mode's reach.
@@ -792,7 +720,6 @@ impl AssistSettings {
             AssistMode::OutsideClient => self.client_consent.then_some(Ready {
                 endpoint: None,
                 reach: Reach::OutsideClient,
-                preview: false,
             }),
             AssistMode::Local | AssistMode::Online => {
                 let e = self.active()?;
@@ -812,7 +739,6 @@ impl AssistSettings {
                 ok.then(|| Ready {
                     endpoint: Some(e.clone()),
                     reach,
-                    preview: reach == Reach::Online && self.preview,
                 })
             }
         }

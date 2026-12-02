@@ -208,7 +208,12 @@ pub const MODES: [(Id, AssistMode, &str); 3] = [
     ),
 ];
 
-pub const EXTRA_SERVICES: [&str; 4] = ["Anthropic", "Claude CLI", "Codex CLI", "Custom endpoint"];
+pub const EXTRA_SERVICES: [&str; 4] = [
+    "Anthropic",
+    text::CLAUDE_CLI,
+    text::CODEX_CLI,
+    text::CUSTOM_ENDPOINT,
+];
 
 pub fn settings_height(a: &AssistantUi) -> f32 {
     let endpoint = a.editing.and_then(|id| a.settings.endpoint(id));
@@ -298,7 +303,7 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
     }
     if let Some(e) = endpoint {
         for (control, label) in [
-            (NAME, "Service name"),
+            (NAME, text::SERVICE_NAME),
             (
                 ADDRESS,
                 if e.kind.is_cli() {
@@ -336,8 +341,8 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
             y += ROW;
         }
         if visible(y) {
-            let bx = x + button(ui, id("AssistApply"), x, y, "Save service", false, true);
-            let bx = bx + button(ui, id("AssistUse"), bx, y, "Use this service", false, true);
+            let bx = x + button(ui, id("AssistApply"), x, y, text::SAVE_SERVICE, false, true);
+            let bx = bx + button(ui, id("AssistUse"), bx, y, text::USE_SERVICE, false, true);
             button(
                 ui,
                 id("AssistRemoveService"),
@@ -353,9 +358,9 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
             let status = if a.settings.active().is_some_and(|active| active.id == e.id)
                 && a.settings.mode() != AssistMode::Off
             {
-                "In use"
+                text::SERVICE_IN_USE
             } else {
-                "Saved service"
+                text::SERVICE_SAVED
             };
             line(
                 ui,
@@ -445,15 +450,11 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
     }
     y += ROW;
     if visible(y) {
-        let status = a
-            .message
-            .as_deref()
-            .or(a.settings.test_text())
-            .unwrap_or(if a.testing {
-                "Waiting for the service…"
-            } else {
-                "Review each request before sending."
-            });
+        let status = a.message.as_deref().unwrap_or(if a.testing {
+            text::TEST_WAITING
+        } else {
+            text::PREVIEW_REQUIRED
+        });
         line(
             ui,
             id("AssistTestText"),
@@ -526,7 +527,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
             id("AssistModelText"),
             Rect::new(x + cw + 8.0, y, (w - cw - 8.0).max(1.0), 20.0),
             if model.is_empty() {
-                "Default model"
+                text::DEFAULT_MODEL
             } else {
                 model
             },
@@ -540,8 +541,8 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
         )
         && !a.pane.broker_busy()
         && !a.refreshing;
-    let stop = matches!(state, PaneState::Waiting) && !a.pane.broker_busy();
-    if state == PaneState::NotSetUp {
+    let stop = a.can_stop_probe || (matches!(state, PaneState::Waiting) && !a.pane.broker_busy());
+    if state == PaneState::NotSetUp && !stop {
         button(
             ui,
             id("AssistOpenSettings"),
@@ -609,7 +610,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
     let mut rendered = Vec::new();
     for (i, card) in a.pane.cards().iter().enumerate() {
         let text = match (card, a.probe_lines.get(&i)) {
-            (Card::Suggestion { place, .. }, Some(line)) => format!("{place}\n{line}"),
+            (Card::Suggestion { place, .. }, Some(line)) => text::suggestion(place, line),
             _ => card.text(),
         };
         let mut links = Vec::new();
@@ -740,11 +741,11 @@ fn bar(ui: &mut Ui, area: Rect, total: f32, off: f32) {
 
 pub fn dialog_title(a: &AssistantUi) -> String {
     match &a.dialog {
-        Some(Dialog::Consent(service)) => text::consent_title(service),
-        Some(Dialog::Preview { service, .. }) => text::preview_title(service),
-        Some(Dialog::Test { service, .. }) => format!("Request a model list from {service}?"),
-        Some(Dialog::ClearOutbox) => "Clear the assistant outbox?".into(),
-        Some(Dialog::Outbox) => "Assistant outbox".into(),
+        Some(Dialog::Consent(destination)) => text::consent_title(&destination.name),
+        Some(Dialog::Preview { destination, .. }) => text::preview_title(&destination.name),
+        Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
+        Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
+        Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
         None => String::new(),
     }
 }
@@ -753,14 +754,35 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     let Some(dialog) = &a.dialog else {
         return;
     };
-    let pal = ui.pal;
     let cw = (ui.size.0 - 130.0).clamp(320.0, 760.0);
-    let large = matches!(dialog, Dialog::Preview { .. } | Dialog::Outbox);
-    let h = if large {
-        (ui.size.1 - 100.0).clamp(260.0, 595.0)
-    } else {
-        290.0
+    let max_h = match dialog {
+        Dialog::Preview { .. } | Dialog::Outbox => 595.0,
+        Dialog::Consent(_) => 480.0,
+        Dialog::Test { .. } => 370.0,
+        Dialog::ClearOutbox => 290.0,
     };
+    let h = (ui.size.1 - 100.0).clamp(260.0, max_h);
+    let destination = dialog.destination();
+    let armed = destination.is_none_or(|destination| {
+        let now = ui.cx.now();
+        let opened = destination.opened.drawn(now);
+        let armed = destination.opened.armed(now);
+        if !armed {
+            ui.cx.anim().wake_at(opened + super::ARM_DELAY);
+        }
+        armed
+    });
+    let address = destination.map(|d| text::destination(&d.address, d.cli_model.is_some()));
+    let model = destination
+        .and_then(|d| d.cli_model.as_deref())
+        .map(text::cli_model);
+    let mut header = Vec::new();
+    if let Some(address) = &address {
+        header.push((id("AssistDestination"), address.as_str()));
+    }
+    if let Some(model) = &model {
+        header.push((id("AssistDestinationModel"), model.as_str()));
+    }
     let o = super::open_dialog(ui, "assist-dialog", cw, h);
     let x = o.card.x + 24.0;
     let y = o.card.y + 20.0;
@@ -772,50 +794,39 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     );
     let mut body = Rect::new(x, y + 43.0, cw, (o.footer.y - y - 58.0).max(1.0));
     let mut buttons = Vec::new();
-    let mut close = "Close";
+    let mut close = text::CLOSE;
     v.modal_area = Rect::default();
     match dialog {
         Dialog::Consent(_) => {
-            let body_text =
-                [text::CONSENT_SENT, text::CONSENT_NEVER, text::CONSENT_TERMS].join("\n\n");
-            let h =
-                ui.p.paragraph(Face::Ui, 13.0, body.x, body.y, body.w, &body_text, pal.text);
-            ui.reg(
-                id("DialogText"),
-                Rect::new(body.x, body.y, body.w, h),
-                Role::Text,
-                &body_text,
-                false,
-            );
-            buttons.push((PRIMARY, text::CONSENT_ALLOW, Style::Accent, None, true));
+            let body_text = [
+                text::CONSENT_SENT,
+                text::CONSENT_REDACTION,
+                text::CONSENT_TERMS,
+            ]
+            .join("\n\n");
+            header.push((id("DialogText"), &body_text));
+            dialog_text(ui, v, body, &header, None);
+            buttons.push((PRIMARY, text::CONSENT_ALLOW, Style::Accent, None, armed));
             close = text::CONSENT_NOT_NOW;
         }
         Dialog::Preview { body: exact, .. } => {
-            line(
-                ui,
-                id("AssistPreviewSize"),
-                Rect::new(body.x, body.y, body.w, 22.0),
-                &text::preview_size(exact.len()),
-            );
-            body.y += 26.0;
-            body.h -= 26.0;
-            exact_text(ui, v, body, exact);
-            buttons.push((id("AssistCopyBody"), "Copy text", Style::Subtle, None, true));
-            buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, true));
+            let size = text::preview_size(exact.len());
+            header.push((id("AssistPreviewSize"), &size));
+            dialog_text(ui, v, body, &header, Some(exact));
+            buttons.push((
+                id("AssistCopyBody"),
+                text::COPY_TEXT,
+                Style::Subtle,
+                None,
+                true,
+            ));
+            buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, armed));
             close = text::PREVIEW_DONT_SEND;
         }
         Dialog::Test { .. } => {
-            let line_text = "Purge will ask for the service's model list. The request body is empty (0 bytes). No leftover list or question is included.";
-            let h =
-                ui.p.paragraph(Face::Ui, 13.0, body.x, body.y, body.w, line_text, pal.text);
-            ui.reg(
-                id("AssistTestPreview"),
-                Rect::new(body.x, body.y, body.w, h),
-                Role::Text,
-                line_text,
-                false,
-            );
-            buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, true));
+            header.push((id("AssistTestPreview"), text::TEST_PREVIEW));
+            dialog_text(ui, v, body, &header, None);
+            buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, armed));
             close = text::PREVIEW_DONT_SEND;
         }
         Dialog::Outbox => {
@@ -835,31 +846,29 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                 );
                 body.y += 26.0;
                 body.h -= 26.0;
-                exact_text(ui, v, body, &entry.body);
+                dialog_text(ui, v, body, &[], Some(&entry.body));
                 buttons.push((
                     id("OutboxBack"),
-                    "Back to requests",
+                    text::BACK_TO_REQUESTS,
                     Style::Standard,
                     None,
                     true,
                 ));
-                buttons.push((id("AssistCopyBody"), "Copy text", Style::Subtle, None, true));
+                buttons.push((
+                    id("AssistCopyBody"),
+                    text::COPY_TEXT,
+                    Style::Subtle,
+                    None,
+                    true,
+                ));
             } else {
-                ui.reg(
-                    id("OutboxList"),
-                    body,
-                    Role::Text,
-                    "Assistant requests, newest first",
-                    false,
-                );
+                ui.reg(id("OutboxList"), body, Role::Text, text::OUTBOX_LIST, false);
                 if a.entries.is_empty() {
                     line(
                         ui,
                         id("OutboxEmpty"),
                         Rect::new(body.x, body.y, body.w, 24.0),
-                        a.message
-                            .as_deref()
-                            .unwrap_or("There are no requests in the outbox."),
+                        a.message.as_deref().unwrap_or(text::OUTBOX_EMPTY),
                     );
                 } else {
                     v.modal_area = body;
@@ -897,7 +906,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                 }
                 buttons.push((
                     id("ClearOutboxButton"),
-                    "Clear outbox",
+                    text::CLEAR_OUTBOX,
                     Style::Standard,
                     None,
                     !a.entries.is_empty(),
@@ -909,9 +918,9 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                 ui,
                 id("DialogText"),
                 Rect::new(body.x, body.y, body.w, 24.0),
-                "This removes Purge's local copies of the requests.",
+                text::CLEAR_OUTBOX_DETAIL,
             );
-            buttons.push((PRIMARY, "Clear outbox", Style::Accent, None, true));
+            buttons.push((PRIMARY, text::CLEAR_OUTBOX, Style::Accent, None, true));
             close = text::CONSENT_NOT_NOW;
         }
     }
@@ -924,13 +933,28 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     super::close_dialog(ui, o);
 }
 
-fn exact_text(ui: &mut Ui, v: &mut AssistView, area: Rect, exact: &str) {
-    if v.body_source != exact {
+fn dialog_text(
+    ui: &mut Ui,
+    v: &mut AssistView,
+    area: Rect,
+    header: &[(Id, &str)],
+    exact: Option<&str>,
+) {
+    let width = area.w - 20.0;
+    let heights: Vec<_> = header
+        .iter()
+        .map(|(_, text)| {
+            ui.p.paragraph_height_wrapped(Face::Ui, 13.0, width, text, Wrap::Anywhere) + 8.0
+        })
+        .collect();
+    let head: f32 = heights.iter().sum();
+    let exact_body = exact.unwrap_or_default();
+    if v.body_source != exact_body {
         // HTTP JSON is usually one long line. Give LongText bounded paragraphs to shape;
         // only the layout sees these wrapping breaks. UIA, copy and Send use the original.
-        let mut display = String::with_capacity(exact.len());
+        let mut display = String::with_capacity(exact_body.len());
         let mut line = 0;
-        for c in exact.chars() {
+        for c in exact_body.chars() {
             if line >= 4096 && c != '\n' {
                 display.push('\n');
                 line = 0;
@@ -940,40 +964,66 @@ fn exact_text(ui: &mut Ui, v: &mut AssistView, area: Rect, exact: &str) {
         }
         v.body.set_text(&display);
         v.body_source.clear();
-        v.body_source.push_str(exact);
+        v.body_source.push_str(exact_body);
     }
     v.modal_area = area;
-    let offset = v
-        .modal
-        .offset(ui.cx.anim(), "assist-modal", v.modal_height, area.h);
+    let offset = v.modal.offset(
+        ui.cx.anim(),
+        "assist-modal",
+        v.modal_height.max(head),
+        area.h,
+    );
     let frame = v.long.frame(
         ui.p,
         &ui.pal,
-        area.w - 20.0,
+        width,
         Face::Mono,
         12.0,
         &v.body,
-        f64::from(offset),
+        f64::from((offset - head).max(0.0)),
         f64::from(area.h),
     );
-    v.modal_height = frame.height as f32;
+    v.modal_height = head + frame.height as f32;
+    let offset = if offset < head {
+        offset
+    } else {
+        head + frame.top as f32
+    };
     let old = ui.clip(area);
-    ui.p.fill(area, ui.pal.field);
-    v.long.draw(
-        ui.p,
-        &ui.pal,
-        Rect::new(
-            area.x + 6.0,
-            area.y - frame.top as f32,
-            area.w - 20.0,
-            v.modal_height,
-        ),
-        Face::Mono,
-        12.0,
-        &v.body,
-        false,
-    );
+    let mut y = area.y - offset;
+    for ((control, message), height) in header.iter().zip(heights) {
+        let block = Rect::new(area.x, y, width, height);
+        if let Some(hit) = within(block, area) {
+            ui.p.paragraph_wrapped(
+                Face::Ui,
+                13.0,
+                block.x,
+                block.y,
+                block.w,
+                message,
+                ui.pal.text,
+                Wrap::Anywhere,
+            );
+            ui.reg(*control, hit, Role::Text, message, false);
+        }
+        y += height;
+    }
+    if let Some(exact) = exact {
+        let rect = Rect::new(area.x, y, area.w - 12.0, frame.height as f32);
+        if let Some(hit) = within(rect, area) {
+            ui.p.fill(hit, ui.pal.field);
+            v.long.draw(
+                ui.p,
+                &ui.pal,
+                Rect::new(rect.x + 4.0, y, width, rect.h),
+                Face::Mono,
+                12.0,
+                &v.body,
+                false,
+            );
+            ui.reg(BODY, hit, Role::Text, exact, true);
+        }
+    }
     ui.p.restore(old);
-    ui.reg(BODY, area, Role::Text, exact, true);
-    bar(ui, area, v.modal_height, frame.top as f32);
+    bar(ui, area, v.modal_height, offset);
 }

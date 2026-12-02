@@ -1,6 +1,6 @@
 //! Tests of the assistant's models: every state of §1.2, every path to `Send` (A8, the model's half),
 //! the selected set never growing on the assistant's word (A3), the note rules of §1.4, and the
-//! Settings card (consent per address, keys that never follow an address, the preview switch).
+//! Settings card (consent per address and keys that never follow an address).
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -59,8 +59,8 @@ fn view(rev: u32) -> AgentViewResult {
     .unwrap()
 }
 
-/// Settings with one online service, consented, preview `preview`.
-fn online(preview: bool) -> AssistSettings {
+/// Settings with one consented online service.
+fn online() -> AssistSettings {
     let mut s = AssistSettings::new();
     let id = s.add_anthropic();
     s.on_key_stored(id);
@@ -71,7 +71,6 @@ fn online(preview: bool) -> AssistSettings {
         }]
     );
     assert_eq!(s.on_consent(true), [SettingsEffect::Save]);
-    s.set_preview(preview);
     assert!(s.ready().is_some());
     s
 }
@@ -114,7 +113,7 @@ fn advice(items: &[(&str, AdviceVerdict, AdviceReason)]) -> AdviceDoc {
     }
 }
 
-/// A pane with the view in hand and a request sent (no preview), waiting for the answer.
+/// A pane waiting for a confirmed request's answer.
 fn waiting(settings: &AssistSettings) -> AssistPane {
     let mut pane = AssistPane::new();
     pane.show_scan(scan());
@@ -128,7 +127,8 @@ fn waiting(settings: &AssistSettings) -> AssistPane {
         pane.on_view(Ok(view(1))),
         [AssistRequest::Prepare { task: Task::Review }]
     );
-    let sent = pane.on_prepared("REQUEST", settings);
+    pane.on_prepared("REQUEST", settings);
+    let sent = pane.preview_send(settings);
     assert!(
         matches!(sent.as_slice(), [AssistRequest::Send { .. }]),
         "{sent:?}"
@@ -152,7 +152,7 @@ fn every_state_of_the_pane() {
     assert_eq!(pane.review(&off), [AssistRequest::OpenSettings]);
 
     // idle.
-    let s = online(true);
+    let s = online();
     let mut pane = AssistPane::new();
     pane.show_scan(scan());
     assert!(pane.toggle_visible(&s));
@@ -199,7 +199,7 @@ fn every_state_of_the_pane() {
     assert!(pane.on_outcome(Ok(out())).is_empty());
 
     // done.
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     assert!(pane.on_outcome(Ok(out())).is_empty());
     assert_eq!(pane.state(&s), PaneState::Done);
@@ -233,7 +233,7 @@ fn every_state_of_the_pane() {
     assert!(pane.ask("why?", &s).is_empty());
 
     // Turning the assistant Off shows not_set_up at once.
-    let mut s2 = online(false);
+    let mut s2 = online();
     let pane = AssistPane::new();
     s2.set_mode(AssistMode::Off);
     assert_eq!(pane.state(&s2), PaneState::NotSetUp);
@@ -241,7 +241,7 @@ fn every_state_of_the_pane() {
 
 #[test]
 fn a_view_of_another_scan_or_an_error_is_a_bad_answer() {
-    let s = online(false);
+    let s = online();
     let mut pane = AssistPane::new();
     pane.show_scan("s-ffffffffffffffff".parse().unwrap());
     pane.review(&s);
@@ -290,7 +290,7 @@ fn send_needs_consent_and_is_exactly_what_the_preview_showed() {
         for _ in 0..60 {
             let preview_was_up = pane.state(&settings) == PaneState::Preview;
             let ready_before = settings.ready();
-            let (event, requests) = match rng.below(17) {
+            let (event, requests) = match rng.below(16) {
                 0 => ("review", pane.review(&settings)),
                 1 => ("look", pane.look(&settings)),
                 2 => ("ask", pane.ask("Why was it kept?", &settings)),
@@ -326,14 +326,10 @@ fn send_needs_consent_and_is_exactly_what_the_preview_showed() {
                     ("consent", Vec::new())
                 }
                 13 => {
-                    let _ = settings.set_preview(rng.below(2) == 0);
-                    ("preview", Vec::new())
-                }
-                14 => {
                     let _ = settings.set_mode(AssistMode::Off);
                     ("off", Vec::new())
                 }
-                15 => {
+                14 => {
                     settings.on_key_stored(anthropic);
                     ("key", Vec::new())
                 }
@@ -360,19 +356,12 @@ fn send_needs_consent_and_is_exactly_what_the_preview_showed() {
                             "seed {seed}: Send without consent for {}",
                             e.address
                         );
-                        if ready.preview {
-                            assert_eq!(
-                                event, "preview_send",
-                                "seed {seed}: Send around the preview"
-                            );
-                            assert!(preview_was_up, "seed {seed}");
-                            assert_eq!(shown.as_deref(), Some(text.as_str()), "seed {seed}");
-                        } else {
-                            assert!(
-                                matches!(event, "prepared" | "preview_send"),
-                                "seed {seed}: Send after {event}"
-                            );
-                        }
+                        assert_eq!(
+                            event, "preview_send",
+                            "seed {seed}: Send around the preview"
+                        );
+                        assert!(preview_was_up, "seed {seed}");
+                        assert_eq!(shown.as_deref(), Some(text.as_str()), "seed {seed}");
                     }
                     AssistRequest::UndoUntick { .. } => panic!("seed {seed}: a tick"),
                     _ => {}
@@ -384,7 +373,7 @@ fn send_needs_consent_and_is_exactly_what_the_preview_showed() {
 
 #[test]
 fn turning_consent_or_the_mode_off_while_a_preview_is_up_sends_nothing() {
-    let mut s = online(true);
+    let mut s = online();
     let mut pane = AssistPane::new();
     pane.show_scan(scan());
     pane.review(&s);
@@ -399,7 +388,6 @@ fn turning_consent_or_the_mode_off_while_a_preview_is_up_sends_nothing() {
     let id = s.add_custom("Mine", "https://a.example.net/v1", "m");
     s.select(id);
     s.on_consent(true);
-    s.set_preview(false);
     let mut pane = AssistPane::new();
     pane.show_scan(scan());
     pane.review(&s);
@@ -463,7 +451,7 @@ fn generated_answers_never_grow_the_selection() {
         FlagReason::System,
         FlagReason::Unsure,
     ];
-    let s = online(false);
+    let s = online();
     for seed in 1..=200u64 {
         let mut rng = Rng(seed * 0x2545_F491_4F6C_DD1D);
         let mut ticks = Ticks {
@@ -533,7 +521,7 @@ fn generated_answers_never_grow_the_selection() {
 
 #[test]
 fn a_warning_about_an_unticked_item_offers_no_tick_again() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let mut answer = out();
     answer.flags = vec![
@@ -585,7 +573,7 @@ fn a_warning_about_an_unticked_item_offers_no_tick_again() {
 
 #[test]
 fn opinions_go_to_the_broker_by_candidate_and_come_back_as_notes() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let mut answer = out();
     answer.advice = Some(advice(&[
@@ -635,7 +623,7 @@ fn opinions_go_to_the_broker_by_candidate_and_come_back_as_notes() {
 
 #[test]
 fn suggestions_show_the_engines_verdict() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let probe = |id: u8, rest: &str| {
         serde_json::from_value::<purge_model::agent::Probe>(json!({
@@ -657,7 +645,10 @@ fn suggestions_show_the_engines_verdict() {
     assert_eq!(params.probes.as_slice().len(), 4);
     assert_eq!(
         pane.cards()[0].text(),
-        format!("%APPDATA%\\A\n{}", text::SUGGESTION_CHECKING)
+        format!(
+            "The assistant suggested:\n%APPDATA%\\A\n{}",
+            text::SUGGESTION_CHECKING
+        )
     );
     pane.on_probes(Ok((
         1,
@@ -673,10 +664,10 @@ fn suggestions_show_the_engines_verdict() {
     assert_eq!(
         texts,
         [
-            format!("%APPDATA%\\A\n{}", text::SUGGESTION_ADDED),
-            format!("%APPDATA%\\B\n{}", text::SUGGESTION_DUPLICATE),
-            "%APPDATA%\\C\nRefused by Purge".to_owned(),
-            "%APPDATA%\\D\nRefused by Purge".to_owned(),
+            text::suggestion("%APPDATA%\\A", text::SUGGESTION_ADDED),
+            text::suggestion("%APPDATA%\\B", text::SUGGESTION_DUPLICATE),
+            text::suggestion("%APPDATA%\\C", text::SUGGESTION_REFUSED),
+            text::suggestion("%APPDATA%\\D", text::SUGGESTION_REFUSED),
         ]
     );
     let added = pane.mark(&cand(7)).unwrap();
@@ -687,7 +678,7 @@ fn suggestions_show_the_engines_verdict() {
 
 #[test]
 fn a_broker_error_leaves_suggestions_unchecked_and_opinions_unused() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let mut answer = out();
     answer.advice = Some(advice(&[(
@@ -722,7 +713,7 @@ fn a_broker_error_leaves_suggestions_unchecked_and_opinions_unused() {
 
 #[test]
 fn the_scans_limits_hold_in_the_pane_too() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let mut sent = 0;
     for round in 0..6 {
@@ -735,6 +726,7 @@ fn the_scans_limits_hold_in_the_pane_too() {
         if round > 0 {
             pane.review(&s);
             pane.on_prepared("R", &s);
+            pane.preview_send(&s);
         }
         let requests = pane.on_outcome(Ok(answer));
         sent += requests
@@ -756,7 +748,7 @@ fn the_scans_limits_hold_in_the_pane_too() {
 
 #[test]
 fn an_answer_is_plain_text_under_its_label() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let mut answer = out();
     answer.answer = Some(
@@ -775,8 +767,26 @@ fn an_answer_is_plain_text_under_its_label() {
 }
 
 #[test]
+fn an_answer_without_a_view_fails_and_dropped_parts_are_counted() {
+    let s = local();
+    let mut pane = waiting(&s);
+    pane.view = None;
+    assert!(pane.on_outcome(Ok(out())).is_empty());
+    assert_eq!(pane.state(&s), PaneState::Failed(FailReason::BadAnswer));
+    let mut pane = waiting(&s);
+    pane.on_outcome(Ok(out()));
+    pane.report_dropped(0);
+    pane.report_dropped(2);
+    assert_eq!(pane.cards(), &[Card::Dropped(2)]);
+    assert_eq!(
+        pane.cards()[0].text(),
+        "Purge discarded 2 parts of the assistant's answer."
+    );
+}
+
+#[test]
 fn ask_about_an_item_uses_its_view_id_and_a_typed_question_is_cleaned() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     pane.on_outcome(Ok(out()));
     assert_eq!(
@@ -804,7 +814,7 @@ fn ask_about_an_item_uses_its_view_id_and_a_typed_question_is_cleaned() {
 
 #[test]
 fn a_new_scan_drops_everything_of_the_last() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let mut answer = out();
     answer.flags = vec![Flag {
@@ -901,7 +911,7 @@ fn notes_are_fixed_sentences_and_only_keep_side_on_likely_or_user_data() {
 
 #[test]
 fn the_models_own_note_never_reaches_a_mark() {
-    let s = online(false);
+    let s = online();
     let mut pane = waiting(&s);
     let mut answer = out();
     answer.advice = Some(advice(&[("i1", AdviceVerdict::App, AdviceReason::Other)]));
@@ -1126,15 +1136,18 @@ fn a_key_never_follows_its_endpoint_to_another_address() {
 }
 
 #[test]
-fn the_preview_applies_online_only_and_is_on_by_default() {
-    let s = online(true);
-    assert!(AssistSettings::new().preview_switch());
-    assert!(s.ready().unwrap().preview);
-    let s = online(false);
-    assert!(!s.ready().unwrap().preview);
-    let mut l = local();
-    l.set_preview(true);
-    assert!(!l.ready().unwrap().preview);
+fn a_local_request_also_has_to_be_previewed() {
+    let settings = local();
+    let mut pane = AssistPane::new();
+    pane.show_scan(scan());
+    pane.review(&settings);
+    pane.on_view(Ok(view(1)));
+    assert_eq!(
+        pane.on_prepared("local", &settings),
+        [AssistRequest::ShowPreview {
+            text: "local".into()
+        }]
+    );
 }
 
 #[test]
@@ -1173,29 +1186,26 @@ fn ready_needs_a_model_a_key_online_for_anthropic_and_a_working_address() {
     ));
     s.on_consent(true);
     assert_eq!(s.ready().unwrap().reach, Reach::Online);
-    // Online mode without a service says so.
+    // Online mode without a service stays Off.
     let mut empty = AssistSettings::new();
     assert!(empty.set_mode(AssistMode::Online).is_empty());
-    assert_eq!(empty.test_text(), Some(text::NO_ONLINE_SERVICE));
     assert_eq!(empty.mode(), AssistMode::Off);
 }
 
 #[test]
-fn test_results_read_as_the_plan_says() {
-    let mut s = local();
-    let id = s.active().unwrap().id;
-    assert_eq!(s.test(), [SettingsEffect::Test(id)]);
-    for (outcome, line) in [
-        (TestOutcome::Answered { millis: 1234 }, "Answered in 1.2 s"),
-        (
-            TestOutcome::NoAnswer,
-            "No answer from http://127.0.0.1:11434",
-        ),
-        (TestOutcome::KeyRefused, text::TEST_KEY_REFUSED),
-        (TestOutcome::CliMissing, text::TEST_CLI_MISSING),
-        (TestOutcome::CliNoTools, text::TEST_CLI_NO_TOOLS),
-    ] {
-        s.on_test(id, outcome);
-        assert_eq!(s.test_text(), Some(line));
-    }
+fn outside_answers_require_outside_mode_and_consent() {
+    let mut pane = AssistPane::new();
+    pane.show_scan(scan());
+    pane.view = Some(view(1));
+    let mut settings = online();
+    let mut answer = out();
+    answer.answer = Some("A plain answer.".into());
+    pane.on_outside(&settings, &answer);
+    assert!(pane.cards().is_empty());
+    settings.set_mode(AssistMode::OutsideClient);
+    pane.on_outside(&settings, &answer);
+    assert!(pane.cards().is_empty());
+    settings.on_consent(true);
+    pane.on_outside(&settings, &answer);
+    assert_eq!(pane.cards().len(), 1);
 }

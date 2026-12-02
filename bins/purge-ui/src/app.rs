@@ -2231,9 +2231,18 @@ impl PurgeApp {
         let Some(link) = &mut self.link else {
             return;
         };
+        let had_assist_dialog = self.model.assist.dialog.is_some();
         if link.pump(&mut self.model) {
             self.view.page_dirty = true;
             cx.request_redraw_all();
+        }
+        if had_assist_dialog && self.model.assist.dialog.is_none() {
+            self.view.assist.reset_modal();
+        }
+        if std::mem::take(&mut self.model.assist.open_settings) {
+            self.go(Page::Settings);
+            self.model.assist.scroll_to_settings = true;
+            self.view.assist.reveal_settings = false;
         }
         if let Some(id) = self.model.programs.scroll_to.take()
             && let Some(row) = self.model.programs.row_of(&id)

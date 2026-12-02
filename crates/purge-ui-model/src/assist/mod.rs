@@ -35,7 +35,7 @@ use purge_rpc::methods::{CandidateRef, ScanId};
 pub use cards::{Card, SuggestionVerdict, WarningState};
 pub use settings::{
     AssistMode, AssistSettings, Endpoint, EndpointId, Preset, ProviderKind, Reach, Ready,
-    SettingsEffect, TestOutcome,
+    SettingsEffect,
 };
 
 /// Most characters of a typed question.
@@ -79,9 +79,16 @@ pub enum FailReason {
     /// The request is too large for the service.
     TooLarge,
     /// Purge could not use the configured service or local outbox.
-    Setup(String),
+    Setup(&'static str),
     /// The request failed for another reason.
-    Error(String),
+    Error(&'static str),
+    /// An HTTP error with a separately attributed message from the service.
+    Service {
+        /// The HTTP status.
+        status: u16,
+        /// The service's plain, key-scrubbed text.
+        message: String,
+    },
 }
 
 impl FailReason {
@@ -94,7 +101,8 @@ impl FailReason {
             FailReason::BadAnswer => text::FAILED_BAD_ANSWER.into(),
             FailReason::Busy => text::FAILED_BUSY.into(),
             FailReason::TooLarge => text::FAILED_TOO_LARGE.into(),
-            FailReason::Setup(message) | FailReason::Error(message) => message.clone(),
+            FailReason::Setup(message) | FailReason::Error(message) => (*message).to_owned(),
+            FailReason::Service { status, message } => text::failed_service(*status, message),
         }
     }
 }
@@ -452,45 +460,22 @@ impl AssistPane {
         }
     }
 
-    /// The request text is built. With the preview on it is shown first; otherwise it is sent, if the
-    /// settings still allow it.
+    /// The request text is built. Show it before sending, if the settings still allow it.
     pub fn on_prepared(&mut self, request: &str, settings: &AssistSettings) -> Vec<AssistRequest> {
-        self.prepared(request, settings, false)
-    }
-
-    /// Require a preview even for local services and previously saved preferences.
-    pub fn on_prepared_for_preview(
-        &mut self,
-        request: &str,
-        settings: &AssistSettings,
-    ) -> Vec<AssistRequest> {
-        self.prepared(request, settings, true)
-    }
-
-    fn prepared(
-        &mut self,
-        request: &str,
-        settings: &AssistSettings,
-        required: bool,
-    ) -> Vec<AssistRequest> {
         let Some(Pending::Prepare(task)) = self.pending.clone() else {
             return Vec::new();
         };
-        let Some(ready) = settings.ready() else {
+        if settings
+            .ready()
+            .is_none_or(|ready| ready.reach == Reach::OutsideClient)
+        {
             self.pending = None;
             self.state = Some(PaneState::NotSetUp);
             return Vec::new();
-        };
-        if required || ready.preview {
-            self.pending = Some(Pending::Preview(task, request.to_owned()));
-            self.state = Some(PaneState::Preview);
-            return vec![AssistRequest::ShowPreview {
-                text: request.to_owned(),
-            }];
         }
-        self.pending = Some(Pending::Answer(task.clone()));
-        vec![AssistRequest::Send {
-            task,
+        self.pending = Some(Pending::Preview(task, request.to_owned()));
+        self.state = Some(PaneState::Preview);
+        vec![AssistRequest::ShowPreview {
             text: request.to_owned(),
         }]
     }
@@ -500,7 +485,10 @@ impl AssistPane {
         let Some(Pending::Preview(task, shown)) = self.pending.clone() else {
             return Vec::new();
         };
-        if settings.ready().is_none() {
+        if settings
+            .ready()
+            .is_none_or(|ready| ready.reach == Reach::OutsideClient)
+        {
             self.pending = None;
             self.state = Some(PaneState::NotSetUp);
             return Vec::new();
@@ -554,6 +542,7 @@ impl AssistPane {
         };
         let mut requests = Vec::new();
         let (Some(scan), Some(rev)) = (self.scan, self.view.as_ref().map(|v| v.view.rev)) else {
+            self.state = Some(PaneState::Failed(FailReason::BadAnswer));
             return requests;
         };
         if let Some(advice) = &out.advice {
@@ -570,6 +559,13 @@ impl AssistPane {
         }
         self.state = Some(PaneState::Done);
         requests
+    }
+
+    /// Count parts of the provider answer that did not pass validation.
+    pub fn report_dropped(&mut self, count: usize) {
+        if count != 0 && self.state == Some(PaneState::Done) {
+            self.cards.push(Card::Dropped(count));
+        }
     }
 
     fn take_advice(
@@ -780,11 +776,23 @@ impl AssistPane {
             }
             self.refresh(rev);
         }
+        self.finish_suggestions(SuggestionVerdict::NotChecked);
+    }
+
+    /// A stopped check has no verdicts; the next request must use a fresh view.
+    pub fn on_probes_stopped(&mut self) {
+        self.open_broker_calls = self.open_broker_calls.saturating_sub(1);
+        self.view = None;
+        self.finish_suggestions(SuggestionVerdict::Stopped);
+        self.state = Some(PaneState::Idle);
+    }
+
+    fn finish_suggestions(&mut self, finish: SuggestionVerdict) {
         for card in &mut self.cards {
             if let Card::Suggestion { verdict, .. } = card
                 && *verdict == SuggestionVerdict::Checking
             {
-                *verdict = SuggestionVerdict::NotChecked;
+                *verdict = finish.clone();
             }
         }
     }
@@ -804,8 +812,12 @@ impl AssistPane {
 
     /// Opinions, places and warnings from the outside client (`bridge.*`, M6-MCP), already in the
     /// view's ids: the same paths as the built-in assistant's answer, without a request of the pane's.
-    pub fn on_outside(&mut self, out: &AssistOut) -> Vec<AssistRequest> {
-        if self.busy() {
+    pub fn on_outside(&mut self, settings: &AssistSettings, out: &AssistOut) -> Vec<AssistRequest> {
+        if self.busy()
+            || settings
+                .ready()
+                .is_none_or(|ready| ready.reach != Reach::OutsideClient)
+        {
             return Vec::new();
         }
         self.pending = Some(Pending::Answer(Task::Review));
