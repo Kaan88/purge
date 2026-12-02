@@ -853,6 +853,8 @@ fn a_full_event_channel_does_not_block_the_pipe_broken_signal() {
         build: None,
         settings: Settings::default(),
         user_sid: "S-1-5-21-1-2-3-1001".into(),
+        client: (4242, 7),
+        watch: Arc::default(),
         lost: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         broken: AtomicBool::new(false),

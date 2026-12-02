@@ -35,7 +35,7 @@ use purge_broker::serve::Consent;
 use purge_broker::serve::{Limits, Wiring, run_timed};
 use purge_broker::timing::{ChannelSink, FLUSH_WAIT, ProcessTimer, Timings};
 use purge_broker::undo::UndoMethods;
-use purge_broker::uninstall::{Flow, LiveMachine};
+use purge_broker::uninstall::Flow;
 use purge_broker::wire::{PipeLink, ProcessParent, TaskDialogConsent};
 use purge_broker::{args, start};
 use purge_engine::pipeline::{self, Sources};
@@ -227,7 +227,7 @@ fn serve(parts: Parts, consent: Arc<dyn Consent>) -> ! {
             Wiring {
                 link: parts.link,
                 handler: BrokerHandler::new(
-                    Flow::new(Arc::new(LiveMachine::new(parts.started.store.clone()))),
+                    Flow::live(parts.started.store.clone()),
                     Purger::from_store(parts.started.store.clone()),
                     UndoMethods::new(LiveBackend::new(
                         parts.started.store.clone(),

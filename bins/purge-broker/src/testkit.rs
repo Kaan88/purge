@@ -724,3 +724,110 @@ pub fn kind(reply: &Value) -> &str {
         .as_str()
         .unwrap_or_else(|| panic!("no error kind in {reply}"))
 }
+
+/// A capture failure injected independently of the scripted uninstaller.
+#[derive(Clone, Copy, Default)]
+pub enum ReplayFault {
+    #[default]
+    None,
+    Refuse,
+    StartPanic,
+    StartTimeout,
+    ConsumePanic,
+    ConsumeTimeout,
+    StopPanic,
+    StopTimeout,
+}
+
+/// A trace session fed entirely from a purge.etw-rec/1 recording. Stop and consume can be
+/// faulted independently, while the production controller and reducer still run.
+#[derive(Clone)]
+pub struct ReplayTracer {
+    recording: Arc<[u8]>,
+    fault: ReplayFault,
+    pub stopped: Arc<Gate>,
+    pub release: Arc<Gate>,
+    pub starts: Arc<AtomicU64>,
+    pub running: Vec<(u32, u32)>,
+}
+
+impl ReplayTracer {
+    pub fn new(recording: Vec<u8>) -> Self {
+        Self {
+            recording: recording.into(),
+            fault: ReplayFault::None,
+            stopped: Arc::default(),
+            release: Arc::default(),
+            starts: Arc::default(),
+            running: Vec::new(),
+        }
+    }
+
+    pub fn fault(mut self, fault: ReplayFault) -> Self {
+        self.fault = fault;
+        self
+    }
+}
+
+impl crate::trace::Tracer for ReplayTracer {
+    fn open(
+        &self,
+        hint: crate::trace::Hint,
+        aborted: &AtomicBool,
+    ) -> crate::trace::ResultOf<crate::trace::Capture> {
+        use crate::trace::{Capture, Sink};
+        use purge_model::TraceReason;
+        use purge_trace::Rules;
+        use purge_trace::record::Reader;
+
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        match self.fault {
+            ReplayFault::Refuse => return Err(TraceReason::StartRefused),
+            ReplayFault::StartPanic => panic!("fake start panicked"),
+            ReplayFault::StartTimeout => {
+                assert!(self.release.wait(SECS));
+                assert!(aborted.load(Ordering::Acquire));
+                return Err(TraceReason::Failed);
+            }
+            _ => {}
+        }
+        let stop = self.clone();
+        let consume = self.clone();
+        Ok(Capture {
+            stop: Box::new(move || {
+                stop.stopped.open();
+                match stop.fault {
+                    ReplayFault::StopTimeout => assert!(stop.release.wait(SECS)),
+                    ReplayFault::StopPanic => panic!("fake stop panicked"),
+                    _ => {}
+                }
+                Ok(())
+            }),
+            run: Box::new(move |identity| {
+                assert!(consume.stopped.wait(SECS));
+                match consume.fault {
+                    ReplayFault::ConsumeTimeout => assert!(consume.release.wait(SECS)),
+                    ReplayFault::ConsumePanic => panic!("fake consumer panicked"),
+                    _ => {}
+                }
+                let mut reader = Reader::new(io::Cursor::new(&*consume.recording)).unwrap();
+                let header = reader.header();
+                let mut sink = Sink::new(
+                    hint.root,
+                    identity,
+                    header.devices.clone(),
+                    Rules {
+                        roots: hint.roots,
+                        system_root: header.system_root.clone().unwrap_or_default(),
+                    },
+                    consume.running,
+                );
+                while let Some(event) = reader.next_event().unwrap() {
+                    sink.push(&event.raw());
+                }
+                let stats = reader.stats().unwrap();
+                sink.captured(stats.events_lost.saturating_add(stats.buffers_lost))
+            }),
+        })
+    }
+}

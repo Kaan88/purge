@@ -1,4 +1,4 @@
-//! `uninstall.prepare`, `uninstall.run`, `uninstall.observed` and `leftovers.stored` (M3 design 3.2,
+//! `uninstall.prepare`, `uninstall.run`, `uninstall.watch`, `uninstall.observed` and `leftovers.stored` (M3 design 3.2,
 //! 3.6; package M3-BROKER-FLOW).
 //!
 //! # What the broker decides, and what the client decides
@@ -55,18 +55,21 @@ use purge_identity::kbdata::Kb;
 use purge_inventory::quiet::QuietCommand;
 use purge_inventory::runner::{LiveHost, RunOptions};
 use purge_inventory::verify_gone::{self, VerifyTarget};
-use purge_model::{Candidate, FileTime, Fingerprint, ProgramId, Target, VerifyGone};
+use purge_model::{
+    Candidate, FileTime, Fingerprint, ProgramId, RunOutcome, Target, TraceDoc, TraceReason,
+    TraceRoute, TraceTarget, VerifyGone,
+};
 use purge_rpc::error::{ErrorData, ErrorObject, IdKind, Refusal};
 use purge_rpc::methods::PipeCall;
 use purge_rpc::methods::{
     CoProduct, FingerprintSummary, ObservedParams, ObservedResult, PrepareResult, Prepared,
     ProgramsParams, Progress, Route, RunParams, RunResult, RunningProcess, ServerNotification,
-    StoredResult, UninstallerState,
+    StoredResult, UninstallerState, WatchParams, WatchResult, WatchState,
 };
 use purge_rpc::table::CallSet;
 use purge_rpc::timing::TimingName;
 use purge_source::live::Live;
-use purge_source::types::ProcessInfo;
+use purge_source::types::{ExistsState, ProcessInfo};
 use purge_win::taskdialog::Outcome as Answer;
 use serde_json::Value;
 
@@ -74,6 +77,7 @@ use crate::consent::dialog;
 use crate::consent::view::{self, UninstallFacts};
 use crate::serve::{Ctx, Handler};
 use crate::session::gone;
+use crate::trace::{Hint, LiveTracer, RootHint, RunWatch, Running, Tracer, WatchingHost};
 
 /// Largest stored fingerprint the broker reads back.
 const MAX_FP_BYTES: u64 = 64 << 20;
@@ -81,6 +85,7 @@ const MAX_FP_BYTES: u64 = 64 << 20;
 /// What one uninstall run is given: the program, the fingerprint it updates and the exact command line
 /// `prepare` showed.
 pub struct RunRequest<'a> {
+    pub(crate) watch: Option<&'a mut RunWatch>,
     /// The program being uninstalled.
     pub program: &'a ProgramId,
     /// The session's fingerprint; the run adds the uninstall window, verify-gone and co-removed products.
@@ -97,6 +102,15 @@ pub struct RunRequest<'a> {
 pub trait Machine: Send + Sync + 'static {
     /// The machine's three sources for one call.
     fn sources(&self) -> Sources<'_>;
+
+    /// A read-only post-watch probe. An uncertain result counts as potentially present.
+    fn trace_exists(&self, target: &TraceTarget) -> bool {
+        let sources = self.sources();
+        match target {
+            TraceTarget::Path { path } => sources.fs.exists(path) != ExistsState::Absent,
+            TraceTarget::RegKey { path } => sources.reg.key_exists(path) != ExistsState::Absent,
+        }
+    }
 
     /// Runs `request.command` for `request.program` and updates its fingerprint, exactly as the engine's
     /// `uninstall` verb does.
@@ -258,6 +272,14 @@ impl LiveMachine {
 }
 
 impl Machine for LiveMachine {
+    fn trace_exists(&self, target: &TraceTarget) -> bool {
+        match target {
+            TraceTarget::Path { path } => purge_exec::storage::trace_path_may_exist(path),
+            TraceTarget::RegKey { path } => {
+                self.sources().reg.key_exists(path) != ExistsState::Absent
+            }
+        }
+    }
     fn sources(&self) -> Sources<'_> {
         Sources {
             reg: &self.live.registry,
@@ -267,7 +289,10 @@ impl Machine for LiveMachine {
     }
 
     fn run_uninstall(&self, request: RunRequest<'_>) -> Result<Uninstalled, PipelineError> {
-        let mut host = LiveHost::new();
+        let mut host = WatchingHost {
+            host: LiveHost::new(),
+            watch: request.watch,
+        };
         pipeline::uninstall_with_command(
             self.sources(),
             &mut host,
@@ -442,6 +467,7 @@ pub struct Session {
     window_start: FileTime,
     /// The fingerprint, updated by the run and the observation.
     fingerprint: Mutex<Fingerprint>,
+    watch: Mutex<MediumWatch>,
     /// The broker's own verify-gone, once the uninstaller ran or was observed.
     verify_gone: Mutex<Option<VerifyGone>>,
     /// Whether this session's uninstaller ran in the broker or the medium engine.
@@ -449,6 +475,14 @@ pub struct Session {
     /// Whether it reported success (or, for an observation, the broker's verify-gone passed). A failed
     /// uninstaller always scans forced, even when the program did vanish.
     uninstaller_ok: AtomicBool,
+}
+
+#[derive(Default)]
+enum MediumWatch {
+    #[default]
+    Ready,
+    Attempted(Result<Running, TraceReason>),
+    Observed,
 }
 
 impl Session {
@@ -535,12 +569,33 @@ impl<H> FlowHandler for H where
 /// The broker's methods of this package over one machine.
 pub struct Flow {
     machine: Arc<dyn Machine>,
+    tracer: Option<Arc<dyn Tracer>>,
 }
 
 impl Flow {
     /// A handler over `machine`. The tables stay the broker's.
     pub fn new(machine: Arc<dyn Machine>) -> Self {
-        Flow { machine }
+        Flow {
+            machine,
+            tracer: None,
+        }
+    }
+
+    /// A live handler with a best-effort stale-session sweep under the trace-store lock.
+    pub fn live(store: StorageRoots) -> Self {
+        LiveTracer(store.clone()).sweep_at_start();
+        Self {
+            machine: Arc::new(LiveMachine::new(store.clone())),
+            tracer: Some(Arc::new(LiveTracer(store))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tracer(machine: Arc<dyn Machine>, tracer: Arc<dyn Tracer>) -> Self {
+        Self {
+            machine,
+            tracer: Some(tracer),
+        }
     }
 
     /// The machine, for the other modules of this package.
@@ -558,6 +613,7 @@ impl Flow {
         match call {
             PipeCall::UninstallPrepare(params) => prepare(self, ctx, &params),
             PipeCall::UninstallRun(params) => run(self, ctx, &params),
+            PipeCall::UninstallWatch(params) => watch(self, ctx, params),
             PipeCall::UninstallObserved(params) => observed(self, ctx, &params),
             PipeCall::LeftoversStored(params) => stored(self, ctx, &params),
             PipeCall::LeftoversScan(params) => crate::scan::handle(self, ctx, params),
@@ -736,6 +792,7 @@ fn prepare<H: FlowHandler>(
             machine_product: pipeline::machine_only_product(entry, sources.reg, sources.sys),
             window_start,
             fingerprint: Mutex::new(fingerprint),
+            watch: Mutex::new(MediumWatch::Ready),
             verify_gone: Mutex::new(None),
             ran: AtomicBool::new(false),
             uninstaller_ok: AtomicBool::new(false),
@@ -938,7 +995,7 @@ fn run<H: FlowHandler>(
         )));
     }
 
-    let uninstalled = {
+    let (uninstalled, trace) = {
         let mut fingerprint = session
             .fingerprint
             .lock()
@@ -949,14 +1006,40 @@ fn run<H: FlowHandler>(
             done: 0,
             failed: false,
         };
+        let watching = params.watch && flow.tracer.is_some();
+        let mut watch = RunWatch {
+            client: ctx.watch_lifetime(),
+            started: watching.then(|| ctx.watch_progress(program.clone())),
+            tracer: flow.tracer.clone(),
+            hint: params.watch.then(|| Hint {
+                root: RootHint::Broker {
+                    image: command.exe.clone(),
+                },
+                roots: trace_roots(&fingerprint),
+            }),
+            running: Err(if params.watch {
+                TraceReason::StartRefused
+            } else {
+                TraceReason::SettingOff
+            }),
+        };
         let result = machine.run_uninstall(RunRequest {
+            watch: watching.then_some(&mut watch),
             program: &program,
             fingerprint: &mut fingerprint,
             command: &command,
             progress: &mut |line| progress.line(line),
         });
+        let capture = if result.is_err() && watching {
+            Err(TraceReason::Failed)
+        } else {
+            watch.running
+        };
+        let trace = finish_trace(capture, TraceRoute::Broker, machine);
+        let summary = trace.summary();
+        fingerprint.trace = Some(trace);
         let _ = machine.write_fingerprint(&program, &fingerprint);
-        result.map_err(pipeline_error)?
+        (result.map_err(pipeline_error)?, summary)
     };
     let doc = &uninstalled.report.doc;
     session.set_ran(doc.outcome.is_success());
@@ -971,8 +1054,7 @@ fn run<H: FlowHandler>(
         exit_code: doc.exit_code,
         outcome: doc.outcome,
         verify_gone: doc.verify_gone,
-        // M5-BROKER: the watch's summary.
-        trace: None,
+        trace: Some(trace),
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
@@ -1010,6 +1092,100 @@ fn msiexec_still_machine_only(
     }
 }
 
+fn trace_roots(fingerprint: &Fingerprint) -> Vec<String> {
+    fingerprint
+        .roots
+        .iter()
+        .map(|r| r.path.clone())
+        .chain(fingerprint.exes.iter().map(|e| e.path.clone()))
+        .collect()
+}
+
+fn finish_trace(
+    running: Result<Running, TraceReason>,
+    route: TraceRoute,
+    machine: &dyn Machine,
+) -> TraceDoc {
+    match running {
+        Ok(running) => running.finish(|target| machine.trace_exists(target)),
+        Err(why) => TraceDoc::not_watched(route, why),
+    }
+}
+
+/// The watch request carries only the prepared session ID. With different quiet and
+/// interactive executables there is no unique root image in this request.
+fn medium_image(commands: &UninstallCommands) -> Option<String> {
+    let command = commands.command.as_ref().or(commands.quiet.as_ref())?;
+    let image = command.exe.replace('/', "\\");
+    if commands
+        .quiet
+        .as_ref()
+        .is_some_and(|q| !q.exe.replace('/', "\\").eq_ignore_ascii_case(&image))
+    {
+        return None;
+    }
+    purge_model::TraceTarget::Path {
+        path: image.clone(),
+    }
+    .is_canonical()
+    .then_some(image)
+}
+
+/// Starts a medium-route watch once, using only the broker's prepared command and verified peer.
+fn watch<H: FlowHandler>(
+    flow: &Flow,
+    ctx: &Ctx<'_, H>,
+    params: WatchParams,
+) -> Result<Value, ErrorObject> {
+    let session = ctx.tables().sessions.get(params.session_id)?;
+    refuse_without_uninstaller(&session)?;
+    if session.route != Route::Medium {
+        return Err(ErrorObject::server(ErrorData::WrongRoute {
+            route: session.route,
+        }));
+    }
+    let mut watch = session.watch.lock().unwrap_or_else(|e| e.into_inner());
+    if session.ran() || !matches!(*watch, MediumWatch::Ready) {
+        return Err(ErrorObject::runtime(
+            "this uninstall session already attempted a watch or ran",
+        ));
+    }
+
+    let attempt = (|| {
+        let tracer = flow.tracer.clone().ok_or(TraceReason::StartRefused)?;
+        let image = medium_image(&session.commands).ok_or(TraceReason::RootNotFound)?;
+        let (client, created) = ctx.watch_client();
+        let roots = trace_roots(
+            &session
+                .fingerprint
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        tracer.start(
+            &ctx.watch_lifetime(),
+            Hint {
+                root: RootHint::Medium {
+                    image,
+                    client,
+                    created,
+                },
+                roots,
+            },
+        )
+    })();
+    let reason = attempt.as_ref().err().copied();
+    *watch = MediumWatch::Attempted(attempt);
+    serde_json::to_value(WatchResult {
+        state: if reason.is_none() {
+            WatchState::Watching
+        } else {
+            WatchState::NotWatched
+        },
+        reason,
+    })
+    .map_err(|e| ErrorObject::runtime(e.to_string()))
+}
+
 /// `uninstall.observed`: the broker's own verify-gone after a medium-route run.
 ///
 /// The medium engine may report how its run ended (`params.outcome`). A run it reports as failed,
@@ -1040,7 +1216,22 @@ fn observed<H: FlowHandler>(
     }
     let machine = flow.machine();
     let reported_ok = params.outcome.is_none_or(|outcome| outcome.is_success());
-    let verify = {
+    let watch = {
+        let mut watch = session.watch.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *watch, MediumWatch::Observed)
+    };
+    let trace_doc = match watch {
+        MediumWatch::Ready => Some(TraceDoc::not_watched(
+            TraceRoute::Medium,
+            TraceReason::SettingOff,
+        )),
+        MediumWatch::Observed => None,
+        MediumWatch::Attempted(Ok(_)) if params.outcome == Some(RunOutcome::TimedOut) => Some(
+            TraceDoc::not_watched(TraceRoute::Medium, TraceReason::TimedOut),
+        ),
+        MediumWatch::Attempted(capture) => Some(finish_trace(capture, TraceRoute::Medium, machine)),
+    };
+    let (verify, trace) = {
         let mut fingerprint = session
             .fingerprint
             .lock()
@@ -1059,8 +1250,11 @@ fn observed<H: FlowHandler>(
                 fingerprint.window.t_end = Some(FileTime(end.0.max(start.0)));
             }
         }
+        if let Some(doc) = trace_doc {
+            fingerprint.trace = Some(doc);
+        }
         let _ = machine.write_fingerprint(&session.program, &fingerprint);
-        verify
+        (verify, fingerprint.valid_trace().map(TraceDoc::summary))
     };
     let window_recorded = {
         let fingerprint = session
@@ -1073,8 +1267,7 @@ fn observed<H: FlowHandler>(
     session.set_verify(verify);
     serde_json::to_value(ObservedResult {
         verify_gone: verify,
-        // M5-BROKER: the watch's summary.
-        trace: None,
+        trace,
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }
@@ -1159,6 +1352,7 @@ mod tests {
             machine_product: None,
             window_start: FileTime(0),
             fingerprint: Mutex::new(fingerprint),
+            watch: Mutex::new(MediumWatch::Ready),
             verify_gone: Mutex::new(None),
             ran: AtomicBool::new(ran),
             uninstaller_ok: AtomicBool::new(uninstaller_ok),

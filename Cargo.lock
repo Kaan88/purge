@@ -2157,6 +2157,7 @@ dependencies = [
  "purge-rpc",
  "purge-scan",
  "purge-source",
+ "purge-trace",
  "purge-win",
  "serde",
  "serde_json",

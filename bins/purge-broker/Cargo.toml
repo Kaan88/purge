@@ -22,7 +22,8 @@ purge-harvest.workspace = true
 purge-index.workspace = true
 purge-rpc.workspace = true
 purge-scan.workspace = true
-purge-win = { workspace = true, features = ["write"] }
+purge-trace.workspace = true
+purge-win = { workspace = true, features = ["write", "etw"] }
 serde_json.workspace = true
 # The consent dialog drawn with Purge's own toolkit (src/consent/toolkit; `--consent toolkit`): the
 # toolkit and the two crates of it the dialog has to name. Optional, and linked only with the
@@ -45,6 +46,7 @@ name = "consent_preview"
 required-features = ["toolkit-consent"]
 
 [dev-dependencies]
+purge-trace = { workspace = true, features = ["fixture"] }
 purge-plan.workspace = true
 serde.workspace = true
 

@@ -17,7 +17,7 @@ use purge_inventory::verify_gone::{MsiCheck, VerifyGoneCheck};
 use purge_model::exec::op::resolve;
 use purge_model::{
     Action, Band, Candidate, CandidateId, FileTime, Fingerprint, ProgramId, RunDoc, RunOutcome,
-    RunSchema, ScanMode, VerifyGone, View,
+    RunSchema, ScanMode, TraceReason, TraceRoute, TraceState, VerifyGone, View,
 };
 use purge_rpc::BaselineBuild;
 use purge_rpc::error::{ErrorData, ErrorObject, Refusal};
@@ -31,8 +31,8 @@ use crate::baseline::BuildHandle;
 use crate::lifetime::{Exit, ExitReason};
 use crate::serve::{Ctx, Handler, Wiring};
 use crate::testkit::{
-    FakeBuild, FakeClock, FakeHost, FakeParent, HELLO, ME, SECS, ScriptedConsent, expected, kind,
-    request, test_limits,
+    FakeBuild, FakeClock, FakeHost, FakeParent, HELLO, ME, ReplayFault, ReplayTracer, SECS,
+    ScriptedConsent, expected, kind, request, test_limits,
 };
 use crate::uninstall::{Flow, Machine, RunRequest};
 
@@ -222,14 +222,25 @@ impl Machine for FixtureMachine {
 
     fn run_uninstall(
         &self,
-        request: RunRequest<'_>,
+        mut request: RunRequest<'_>,
     ) -> Result<pipeline::Uninstalled, pipeline::PipelineError> {
+        if let Some(watch) = &mut request.watch {
+            watch.start();
+            watch.root((700, FileTime(11)));
+        }
         self.runs
             .lock()
             .unwrap()
             .push(request.command.to_command_line());
         (request.progress)("uninstall: scripted");
         let script = *self.scripted.lock().unwrap();
+        if let Some(watch) = &mut request.watch {
+            watch.end(if script.outcome == RunOutcome::TimedOut {
+                WaitEnd::TimedOut
+            } else {
+                WaitEnd::Settled
+            });
+        }
         let at = FileTime::from_unix_secs(1_800_000_000);
         request.fingerprint.window.t_start = Some(at);
         request.fingerprint.window.t_end = Some(at);
@@ -417,6 +428,26 @@ impl Broker {
         build_state: BaselineBuild,
         settings: Settings,
     ) -> Broker {
+        Self::start_with_tracer(machine, build_state, settings, None)
+    }
+
+    fn start_watched(machine: FixtureMachine, tracer: ReplayTracer) -> Broker {
+        Self::start_with_tracer(
+            machine,
+            BaselineBuild::None {
+                reason: "test".into(),
+            },
+            Settings::default(),
+            Some(tracer),
+        )
+    }
+
+    fn start_with_tracer(
+        machine: FixtureMachine,
+        build_state: BaselineBuild,
+        settings: Settings,
+        tracer: Option<ReplayTracer>,
+    ) -> Broker {
         let net = crate::testkit::MemNet::default();
         let clock = Arc::new(FakeClock::default());
         let parent = Arc::new(FakeParent::default());
@@ -428,7 +459,10 @@ impl Broker {
         let wiring = Wiring {
             link: net.link(),
             handler: RecordingFlow {
-                inner: Flow::new(machine.clone()),
+                inner: match tracer {
+                    Some(tracer) => Flow::with_tracer(machine.clone(), Arc::new(tracer)),
+                    None => Flow::new(machine.clone()),
+                },
                 plans: plans.clone(),
                 scans: scans.clone(),
             },
@@ -2263,4 +2297,299 @@ fn an_unreadable_hive_is_a_warning_naming_the_user() {
     );
     c.close();
     b.exit(SECS);
+}
+
+const TRACE_DEVICE: &str = r"\Device\HarddiskVolume12";
+const TRACE_FOLDER: &str = r"C:\Users\tester\AppData\Local\Temp\PurgeM5";
+const TRACE_FILE: &str = r"C:\Users\tester\AppData\Local\Temp\PurgeM5\fresh.exe";
+
+fn recorded_events(
+    events: impl IntoIterator<Item = (u64, purge_trace::fixture::Ev)>,
+    lost: u64,
+) -> Vec<u8> {
+    use purge_trace::record::{Header, RecordedStats, Writer};
+
+    let header = Header::new(vec![(TRACE_DEVICE.into(), "C:".into())]);
+    let mut writer = Writer::new(Vec::new(), &header).unwrap();
+    for (time, event) in events {
+        let mut raw = event.raw();
+        raw.time = FileTime(time);
+        writer.write(&raw).unwrap();
+    }
+    writer
+        .finish(RecordedStats {
+            events_lost: lost,
+            buffers_lost: u64::from(lost != 0),
+        })
+        .unwrap()
+}
+
+fn kernel(path: &str) -> String {
+    format!("{TRACE_DEVICE}{}", &path[2..])
+}
+
+fn broker_recording() -> Vec<u8> {
+    use purge_trace::fixture as ev;
+    recorded_events(
+        [
+            (4, ev::new_file(700, &kernel(r"C:\old-pid.exe"), false)),
+            (
+                12,
+                ev::start(
+                    100,
+                    700,
+                    11,
+                    100,
+                    &kernel(&format!(r"{BROKER_DIR}\unins000.exe")),
+                ),
+            ),
+            (13, ev::new_file(700, &kernel(TRACE_FILE), false)),
+            (
+                14,
+                ev::delete(700, 1, &kernel(&format!(r"{TRACE_FOLDER}\gone.bin"))),
+            ),
+            (
+                15,
+                ev::delete(700, 2, &kernel(&format!(r"{TRACE_FOLDER}\unknown.bin"))),
+            ),
+            (16, ev::stop(700, 11)),
+        ],
+        7,
+    )
+}
+
+fn watched_run(
+    b: &Broker,
+    c: &crate::testkit::Client,
+    id: u64,
+    session: &str,
+    watch: bool,
+) -> Value {
+    c.send_line(&request(
+        id,
+        "uninstall.run",
+        &json!({ "session_id": session, "quiet": true, "restore_point": "off", "watch": watch }),
+    ));
+    assert!(b.consent.wait_open(SECS));
+    b.consent.answer(Answer::Approved);
+    reply_to(c, id)
+}
+
+fn session_at(prepared: &Value, at: usize) -> &str {
+    prepared["result"]["programs"][at]["session_id"]
+        .as_str()
+        .unwrap()
+}
+
+#[test]
+fn broker_watch_replays_the_retained_root_and_stores_loss_and_confirmed_removals() {
+    let mut fixture = app_fixture();
+    fixture.add_file(TRACE_FILE, 200);
+    fixture.add_denied(&format!(r"{TRACE_FOLDER}\unknown.bin"));
+    let tracer = ReplayTracer::new(broker_recording());
+    let mut b = Broker::start_watched(FixtureMachine::new(fixture), tracer.clone());
+    let c = b.client();
+    let prep = prepared(&c, 2, &[broker_id()]);
+    let session = session_at(&prep, 0);
+    let reply = watched_run(&b, &c, 3, session, true);
+    let fp = b.machine.stored(&broker_id()).unwrap();
+    let trace = fp.valid_trace().unwrap();
+    assert_eq!(trace.route, TraceRoute::Broker);
+    assert_eq!(trace.state, TraceState::WatchedWithGaps);
+    assert_eq!(trace.lost, 8);
+    assert_eq!(trace.processes, 1);
+    assert_eq!(trace.created.len(), 1);
+    assert_eq!(trace.created[0].target.path(), TRACE_FILE);
+    assert_eq!(trace.cleared.len(), 1);
+    assert_eq!(trace.cleared[0].target.path(), TRACE_FOLDER);
+    assert_eq!(
+        trace.cleared[0].removed, 1,
+        "an unknown child is not counted"
+    );
+    assert_eq!(reply["result"]["trace"], json!(trace.summary()));
+    assert!(tracer.stopped.is_open());
+    let scan = scan_session(&c, 4, session, false);
+    assert_eq!(scan["result"]["mode"], "post", "{scan}");
+    let slot = b.scan();
+    let doc = slot.scan.doc();
+    let item = doc
+        .items
+        .iter()
+        .find(|item| {
+            item.target
+                == (purge_model::Target::Path {
+                    path: TRACE_FILE.into(),
+                })
+        })
+        .unwrap();
+    let decision = item.decision.as_ref().unwrap();
+    assert_eq!(decision.band, Band::Likely);
+    assert!(!decision.preselected);
+    c.close();
+    b.exit(SECS);
+}
+
+#[test]
+fn every_watch_fault_keeps_the_command_and_uninstall_result() {
+    use std::sync::atomic::Ordering;
+    let recording = broker_recording();
+    let mut expected = None;
+    for (watch, fault, reason) in [
+        (false, ReplayFault::None, TraceReason::SettingOff),
+        (true, ReplayFault::Refuse, TraceReason::StartRefused),
+        (true, ReplayFault::StartPanic, TraceReason::Failed),
+        (true, ReplayFault::StartTimeout, TraceReason::TimedOut),
+        (true, ReplayFault::ConsumePanic, TraceReason::Failed),
+        (true, ReplayFault::ConsumeTimeout, TraceReason::TimedOut),
+        (true, ReplayFault::StopPanic, TraceReason::Failed),
+        (true, ReplayFault::StopTimeout, TraceReason::TimedOut),
+    ] {
+        let tracer = ReplayTracer::new(recording.clone()).fault(fault);
+        let mut b = Broker::start_watched(FixtureMachine::new(app_fixture()), tracer.clone());
+        let c = b.client();
+        let prep = prepared(&c, 2, &[broker_id()]);
+        let program = &prep["result"]["programs"][0];
+        let reply = watched_run(&b, &c, 3, session_at(&prep, 0), watch);
+        tracer.release.open();
+        let mut result = reply["result"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .clone();
+        let summary = result.remove("trace").unwrap();
+        assert_eq!(
+            summary,
+            json!(purge_model::TraceSummary::not_watched(reason))
+        );
+        let prior = expected.get_or_insert(result.clone());
+        assert_eq!(*prior, result);
+        assert_eq!(
+            b.machine.runs(),
+            [program["quiet_command"].as_str().unwrap()]
+        );
+        assert_eq!(
+            b.machine
+                .stored(&broker_id())
+                .unwrap()
+                .valid_trace()
+                .unwrap()
+                .reason,
+            Some(reason)
+        );
+        assert_eq!(tracer.starts.load(Ordering::Relaxed), u64::from(watch));
+        c.close();
+        b.exit(SECS);
+    }
+}
+
+#[test]
+fn medium_watch_uses_the_authenticated_ancestry_and_is_spent_by_observation() {
+    use purge_trace::fixture as ev;
+    let image = kernel(&format!(r"{MEDIUM_DIR}\unins000.exe"));
+    let recording = recorded_events(
+        [
+            (12, ev::start(111, 800, 11, 111, &image)),
+            (13, ev::new_file(800, &kernel(r"C:\foreign.exe"), false)),
+            (14, ev::start(4500, 801, 14, 4500, &image)),
+            (15, ev::new_file(801, &kernel(TRACE_FILE), false)),
+        ],
+        0,
+    );
+    // The engine already existed when watch started. Only 4500 descends from the checked peer.
+    let mut tracer = ReplayTracer::new(recording);
+    tracer.running = vec![(4500, expected().pid)];
+    let machine = FixtureMachine::new(app_fixture());
+    machine.scripted_verify(VerifyGone::new(true, true, true));
+    let mut b = Broker::start_watched(machine, tracer.clone());
+    let c = b.client();
+    let prep = prepared(&c, 2, &[medium_id(), medium_id(), broker_id()]);
+    let first = json!({ "session_id": session_at(&prep, 0) });
+    let second = json!({ "session_id": session_at(&prep, 1) });
+    let wrong = ask(
+        &c,
+        3,
+        "uninstall.watch",
+        json!({ "session_id": session_at(&prep, 2) }),
+    );
+    assert_eq!(kind(&wrong), "wrong_route");
+    assert_eq!(
+        ask(&c, 4, "uninstall.watch", first.clone())["result"]["state"],
+        "watching"
+    );
+    assert!(
+        ask(&c, 5, "uninstall.watch", first.clone())
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(
+        ask(&c, 6, "uninstall.watch", second)["result"]["reason"],
+        "too_many_sessions"
+    );
+    let observed = ask(&c, 7, "uninstall.observed", first.clone());
+    assert!(tracer.stopped.is_open());
+    let fp = b.machine.stored(&medium_id()).unwrap();
+    let doc = fp.valid_trace().unwrap();
+    assert_eq!(doc.route.trust(), purge_model::SourceTrust::UserWritable);
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), TRACE_FILE);
+    assert_eq!(observed["result"]["trace"], json!(doc.summary()));
+    assert!(
+        ask(&c, 8, "uninstall.watch", first.clone())
+            .get("error")
+            .is_some()
+    );
+    let again = ask(&c, 9, "uninstall.observed", first);
+    assert_eq!(again["result"]["trace"], observed["result"]["trace"]);
+    assert!(b.machine.runs().is_empty());
+    c.close();
+    b.exit(SECS);
+}
+
+#[test]
+fn closing_the_checked_pipe_stops_the_unobserved_medium_watch() {
+    let tracer = ReplayTracer::new(broker_recording());
+    let mut b = Broker::start_watched(FixtureMachine::new(app_fixture()), tracer.clone());
+    let c = b.client();
+    let prep = prepared(&c, 2, &[medium_id()]);
+    let reply = ask(
+        &c,
+        3,
+        "uninstall.watch",
+        json!({ "session_id": session_at(&prep, 0) }),
+    );
+    assert_eq!(reply["result"]["state"], "watching", "{reply}");
+    c.close();
+    assert!(tracer.stopped.wait(SECS));
+    assert_eq!(b.exit(SECS).reason, ExitReason::PipeLost);
+    assert!(b.machine.stored(&medium_id()).unwrap().trace.is_none());
+}
+
+#[test]
+fn sweep_uses_the_marker_even_when_listing_is_incomplete_and_skips_refused_names() {
+    use purge_win::etw::{EtwError, session_name};
+
+    let persisted = session_name(1);
+    let stale = session_name(2);
+    let refused = session_name(3);
+    let calls = Mutex::new(Vec::new());
+    crate::trace::sweep(
+        Some(&persisted),
+        || {
+            Err(EtwError::ListIncomplete(vec![
+                "unrelated".into(),
+                "PurgeTrace-wrong".into(),
+                stale.clone(),
+                refused.clone(),
+            ]))
+        },
+        |name| {
+            calls.lock().unwrap().push(name.to_owned());
+            if name == refused {
+                Err(EtwError::InvalidName(name.into()))
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(*calls.lock().unwrap(), [persisted, stale, refused]);
 }
