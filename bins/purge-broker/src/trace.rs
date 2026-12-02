@@ -1,6 +1,7 @@
 //! The controller owns the ETW stop call, the consumer owns the reducer, and the request only
 //! waits for the session within the start and stop budgets.
 
+use std::cell::Cell;
 use std::io;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use purge_exec::storage::{DocDir, StorageRoots, WriterLock};
 use purge_inventory::runner::{JobId, LiveHost, ProcessHost, SpawnContext, WaitEnd};
-use purge_model::{FileTime, TraceDoc, TraceReason, TraceRoute, TraceTarget};
+use purge_model::{FileTime, TraceDoc, TraceReason, TraceRoute, TraceState, TraceTarget};
+use purge_rpc::methods::UninstallSessionId;
 
 use purge_trace::{Config, Guid, RawEvent, Reducer, Root, Rules};
 use purge_win::etw::{self, EtwError};
@@ -20,6 +22,9 @@ use purge_win::process::{QueryProcessHandle, snapshot_processes};
 
 const START: Duration = Duration::from_millis(500);
 const STOP: Duration = Duration::from_secs(2);
+const PROBE_BUDGET: Duration = Duration::from_secs(5);
+const LEASE_RETRY: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(5);
 const ROOT_WAIT: Duration = Duration::from_secs(5);
 const LIMIT: Duration = Duration::from_secs(60 * 60);
 const MARKER: &str = "trace-session.txt";
@@ -39,6 +44,7 @@ pub(crate) enum RootHint {
         image: String,
     },
     Medium {
+        session: UninstallSessionId,
         image: String,
         client: u32,
         created: u64,
@@ -64,7 +70,7 @@ pub(crate) trait Tracer: Send + Sync + 'static {
         client.start(self, hint)
     }
 
-    fn open(&self, hint: Hint, aborted: &AtomicBool) -> ResultOf<Capture>;
+    fn open(&self, hint: Hint, aborted: &AtomicBool, deadline: Instant) -> ResultOf<Capture>;
 }
 
 pub(crate) struct Capture {
@@ -81,20 +87,26 @@ enum Stop {
 }
 
 struct Active {
+    medium_session: Option<UninstallSessionId>,
+    start_deadline: Instant,
     stop: Sender<Stop>,
     aborted: AtomicBool,
 }
 
 impl Active {
     fn abort(&self) {
-        self.aborted.store(true, Ordering::Release);
-        let _ = self.stop.send(Stop::Abort);
+        if !self.aborted.swap(true, Ordering::AcqRel) {
+            let _ = self.stop.send(Stop::Abort);
+        }
     }
 }
 
 /// One authenticated connection. An active worker that times out keeps its slot until it exits.
 #[derive(Default)]
-pub(crate) struct ClientWatch(Mutex<ClientState>);
+pub(crate) struct ClientWatch {
+    state: Mutex<ClientState>,
+    probes: Arc<AtomicBool>,
+}
 
 #[derive(Default)]
 struct ClientState {
@@ -107,20 +119,20 @@ impl ClientWatch {
         let started_at = Instant::now();
         let deadline = started_at + START;
         let route = hint.root.route();
+        let medium_session = match hint.root {
+            RootHint::Medium { session, .. } => Some(session),
+            RootHint::Broker { .. } => None,
+        };
         let (stop, commands) = mpsc::channel();
         let active = Arc::new(Active {
+            medium_session,
+            start_deadline: deadline,
             stop,
             aborted: AtomicBool::new(false),
         });
-        {
-            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if state.closed.is_some() {
-                return Err(TraceReason::Failed);
-            }
-            if state.active.upgrade().is_some() {
-                return Err(TraceReason::TooManySessions);
-            }
-            state.active = Arc::downgrade(&active);
+        self.claim(&active, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(TraceReason::TimedOut);
         }
         let (root, identity) = mpsc::channel();
         let (ready, started) = mpsc::sync_channel(1);
@@ -147,6 +159,7 @@ impl ClientWatch {
         let running = Running {
             route,
             active: Arc::downgrade(&active),
+            probes: Arc::clone(&self.probes),
             root: Some(root),
             finished,
             stopping: None,
@@ -156,8 +169,46 @@ impl ClientWatch {
         Ok(running)
     }
 
+    /// A valid new medium request supersedes an abandoned one even if the new preflight fails.
+    pub fn supersede_medium(&self, session: UninstallSessionId) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = state.active.upgrade()
+            && previous.medium_session.is_some_and(|old| old != session)
+        {
+            previous.abort();
+        }
+    }
+
+    fn claim(&self, active: &Arc<Active>, deadline: Instant) -> ResultOf<()> {
+        loop {
+            let previous = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed.is_some() {
+                    return Err(TraceReason::Failed);
+                }
+                let Some(previous) = state.active.upgrade() else {
+                    state.active = Arc::downgrade(active);
+                    return Ok(());
+                };
+                if active.medium_session.is_none()
+                    || previous.medium_session.is_none()
+                    || active.medium_session == previous.medium_session
+                {
+                    return Err(TraceReason::TooManySessions);
+                }
+                // Execute RPCs are serialized on this connection. A different medium
+                // session can replace an abandoned watch, once its worker releases the slot.
+                previous.abort();
+                state.active.clone()
+            };
+            if !wait_inactive(&previous, deadline) {
+                return Err(TraceReason::TimedOut);
+            }
+        }
+    }
+
     pub fn close(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed.is_none() {
             state.closed = Some(Instant::now());
             if let Some(active) = state.active.upgrade() {
@@ -169,21 +220,31 @@ impl ClientWatch {
     pub fn wait_closed(&self) {
         self.close();
         let (active, deadline) = {
-            let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 state.active.clone(),
                 state.closed.unwrap_or_else(Instant::now) + STOP,
             )
         };
-        while active.strong_count() != 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_inactive(&active, deadline);
     }
+}
+
+fn wait_inactive(active: &Weak<Active>, deadline: Instant) -> bool {
+    while active.strong_count() != 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(POLL));
+    }
+    true
 }
 
 pub(crate) struct Running {
     route: TraceRoute,
     active: Weak<Active>,
+    probes: Arc<AtomicBool>,
     root: Option<RootReporter>,
     finished: Receiver<ResultOf<Captured>>,
     stopping: Option<Instant>,
@@ -206,12 +267,18 @@ impl Running {
         })
     }
 
-    pub fn finish(mut self, exists: impl Fn(&TraceTarget) -> bool) -> TraceDoc {
+    pub fn finish(mut self, exists: impl Fn(&TraceTarget) -> bool + Send + 'static) -> TraceDoc {
         let deadline = self.begin_stop();
         let doc = guarded(|| {
             let Captured(reducer, lost) = receive(&self.finished, deadline)??;
             // The ETW worker has joined. Probing the removed names is outside the stop budget.
-            Ok(reducer.finish(lost, &exists))
+            Ok(finish_with_probes(
+                reducer,
+                lost,
+                Arc::clone(&self.probes),
+                exists,
+                PROBE_BUDGET,
+            ))
         });
         match doc {
             Ok(doc) if doc.route == self.route && doc.validate().is_ok() => doc,
@@ -219,6 +286,71 @@ impl Running {
             Err(why) => TraceDoc::not_watched(self.route, why),
         }
     }
+}
+
+/// A blocked file or registry read can outlive the probe budget. Keep one worker slot per
+/// broker connection until the OS call returns, so repeated watches cannot accumulate workers.
+struct ProbeSlot(Arc<AtomicBool>);
+
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn start_probes(
+    occupied: Arc<AtomicBool>,
+    deadline: Instant,
+    exists: impl Fn(&TraceTarget) -> bool + Send + 'static,
+) -> Option<(Sender<TraceTarget>, Receiver<bool>)> {
+    occupied
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    let slot = ProbeSlot(occupied);
+    let (request, targets) = mpsc::channel();
+    let (answers, reply) = mpsc::channel();
+    thread::Builder::new()
+        .name("purge-watch-probes".into())
+        .spawn(move || {
+            let _slot = slot;
+            while let Ok(target) = targets.recv() {
+                if Instant::now() >= deadline || answers.send(exists(&target)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    Some((request, reply))
+}
+
+fn finish_with_probes(
+    reducer: Reducer,
+    lost: u64,
+    occupied: Arc<AtomicBool>,
+    exists: impl Fn(&TraceTarget) -> bool + Send + 'static,
+    budget: Duration,
+) -> TraceDoc {
+    let deadline = Instant::now() + budget;
+    let probe = start_probes(occupied, deadline, exists);
+    let skipped = Cell::new(0u64);
+    let mut doc = reducer.finish(lost, &|target| {
+        if skipped.get() == 0
+            && Instant::now() < deadline
+            && let Some((request, reply)) = &probe
+            && request.send(target.clone()).is_ok()
+            && let Ok(exists) = receive(reply, deadline)
+            && Instant::now() < deadline
+        {
+            return exists;
+        }
+        skipped.set(skipped.get().saturating_add(1));
+        true
+    });
+    if skipped.get() > 0 {
+        doc.unresolved = doc.unresolved.saturating_add(skipped.get());
+        doc.state = TraceState::WatchedWithGaps;
+    }
+    doc
 }
 
 impl Drop for Running {
@@ -258,13 +390,14 @@ fn control(
     ready: SyncSender<ResultOf<()>>,
     lifetime: Instant,
 ) -> ResultOf<Captured> {
-    let Capture { stop, run } = match guarded(|| tracer.open(hint, &active.aborted)) {
-        Ok(capture) => capture,
-        Err(why) => {
-            let _ = ready.send(Err(why));
-            return Err(why);
-        }
-    };
+    let Capture { stop, run } =
+        match guarded(|| tracer.open(hint, &active.aborted, active.start_deadline)) {
+            Ok(capture) => capture,
+            Err(why) => {
+                let _ = ready.send(Err(why));
+                return Err(why);
+            }
+        };
     if active.aborted.load(Ordering::Acquire) {
         let _ = guarded(stop);
         return Err(TraceReason::Failed);
@@ -322,7 +455,7 @@ fn join_until(thread: JoinHandle<ResultOf<Captured>>, deadline: Instant) -> Resu
                 Err(TraceReason::Failed)
             });
         }
-        thread::sleep(remaining.min(Duration::from_millis(5)));
+        thread::sleep(remaining.min(POLL));
     }
 }
 
@@ -415,12 +548,11 @@ impl Sink {
 pub(crate) struct LiveTracer(pub StorageRoots);
 
 impl LiveTracer {
-    fn lease(&self) -> ResultOf<(DocDir, WriterLock)> {
+    fn lease(&self, deadline: Instant) -> ResultOf<(DocDir, WriterLock)> {
         let fp = self.0.fp_dir().map_err(|_| TraceReason::StartRefused)?;
-        let lock = fp
-            .try_lock_trace()
-            .map_err(|_| TraceReason::StartRefused)?
-            .ok_or(TraceReason::TooManySessions)?;
+        let lock = retry_lease(deadline, || {
+            fp.try_lock_trace().map_err(|_| TraceReason::StartRefused)
+        })?;
         Ok((fp, lock))
     }
 
@@ -429,7 +561,7 @@ impl LiveTracer {
         let _ = thread::Builder::new()
             .name("purge-watch-sweep".into())
             .spawn(move || {
-                if let Ok((fp, _lock)) = self.lease() {
+                if let Ok((fp, _lock)) = self.lease(Instant::now()) {
                     let _ = sweep_store(&fp);
                 }
             });
@@ -437,8 +569,8 @@ impl LiveTracer {
 }
 
 impl Tracer for LiveTracer {
-    fn open(&self, hint: Hint, aborted: &AtomicBool) -> ResultOf<Capture> {
-        let (fp, lock) = self.lease()?;
+    fn open(&self, hint: Hint, aborted: &AtomicBool, deadline: Instant) -> ResultOf<Capture> {
+        let (fp, lock) = self.lease(deadline.min(Instant::now() + LEASE_RETRY))?;
         sweep_store(&fp)?;
         let name = etw::new_session_name().map_err(|_| TraceReason::StartRefused)?;
         fp.replace(MARKER, MARKER_TEMP, name.as_bytes())
@@ -448,8 +580,8 @@ impl Tracer for LiveTracer {
             .ok()
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_default();
-        if aborted.load(Ordering::Acquire) {
-            return Err(TraceReason::Failed);
+        if aborted.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(TraceReason::TimedOut);
         }
         let session = etw::start(&name, &PROVIDERS, &etw::Config::default()).map_err(|error| {
             if error.is_too_many_sessions() {
@@ -488,20 +620,43 @@ impl Tracer for LiveTracer {
     }
 }
 
+fn retry_lease<T>(
+    deadline: Instant,
+    mut acquire: impl FnMut() -> ResultOf<Option<T>>,
+) -> ResultOf<T> {
+    loop {
+        if let Some(lock) = acquire()? {
+            return Ok(lock);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TraceReason::TooManySessions);
+        }
+        thread::sleep(remaining.min(POLL));
+    }
+}
+
 fn sweep_store(fp: &DocDir) -> ResultOf<()> {
-    let persisted = fp.read(MARKER, 64);
-    let marker = persisted
-        .as_ref()
-        .ok()
-        .and_then(|bytes| bytes.as_deref())
-        .and_then(|b| std::str::from_utf8(b).ok());
-    let swept = sweep(
-        marker,
+    sweep_saved_marker(
+        fp.read(MARKER, 64),
         || etw::sessions_named(etw::SESSION_PREFIX),
         etw::stop_named,
-    );
-    persisted.map_err(|_| TraceReason::StartRefused)?;
-    swept
+    )
+}
+
+fn sweep_saved_marker(
+    persisted: Result<Option<Vec<u8>>, purge_exec::storage::StorageError>,
+    list: impl FnOnce() -> Result<Vec<String>, EtwError>,
+    stop: impl Fn(&str) -> Result<(), EtwError>,
+) -> ResultOf<()> {
+    // A damaged marker supplies no extra name. Successful enumeration and stopping still
+    // let the next start replace it through the same checked directory.
+    let marker = persisted.ok().flatten();
+    sweep(
+        marker.as_deref().and_then(|b| std::str::from_utf8(b).ok()),
+        list,
+        stop,
+    )
 }
 
 pub(crate) fn sweep(
@@ -695,6 +850,7 @@ mod tests {
             .unwrap();
         let hint = Hint {
             root: RootHint::Medium {
+                session: UninstallSessionId::from_bits(1),
                 image: r"C:\test.exe".into(),
                 client: 100,
                 created: 1,
@@ -702,6 +858,115 @@ mod tests {
             roots: Vec::new(),
         };
         (ReplayTracer::new(recording), hint)
+    }
+
+    #[test]
+    fn unreadable_and_oversized_markers_leave_the_session_name_free_to_replace() {
+        use purge_exec::storage::StorageError;
+        let name = etw::session_name(15);
+        for unreadable in [
+            StorageError::Io {
+                op: "read",
+                path: MARKER.into(),
+                source: purge_win::fs_write::FsError::AccessDenied,
+            },
+            StorageError::TooLarge {
+                path: MARKER.into(),
+                bytes: 65,
+                max: 64,
+            },
+        ] {
+            let stopped = Cell::new(false);
+            let result = sweep_saved_marker(
+                Err(unreadable),
+                || Ok(vec![name.clone()]),
+                |stale| {
+                    assert_eq!(stale, name);
+                    stopped.set(true);
+                    Ok(())
+                },
+            );
+            assert!(stopped.get());
+            // Live open proceeds to persist the new name when the sweep succeeds.
+            assert_eq!(result, Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_briefly_held_store_lease_is_retried() {
+        let mut attempts = 0;
+        let lease = retry_lease(Instant::now() + Duration::from_millis(500), || {
+            attempts += 1;
+            Ok((attempts == 2).then_some("lease"))
+        });
+        assert_eq!(lease, Ok("lease"));
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            retry_lease::<()>(Instant::now(), || Ok(None)),
+            Err(TraceReason::TooManySessions)
+        );
+    }
+
+    #[test]
+    fn probe_deadline_keeps_confirmed_absences_and_skips_the_rest() {
+        let (_, hint) = replay();
+        let devices = vec![(r"\Device\HarddiskVolume4".into(), "C:".into())];
+        let mut reducer = Reducer::new(Config {
+            route: TraceRoute::Broker,
+            root: Root::Known {
+                pid: 101,
+                start: FileTime(0),
+                image: "test.exe".into(),
+            },
+            devices,
+            rules: Rules {
+                roots: hint.roots,
+                system_root: String::new(),
+            },
+        });
+        for i in 1..=3 {
+            let event = purge_trace::fixture::delete(
+                101,
+                i,
+                &format!(r"\Device\HarddiskVolume4\leftovers\{i}"),
+            );
+            reducer.push(&event.raw());
+        }
+
+        let release = Arc::<crate::testkit::Gate>::default();
+        let worker_release = Arc::clone(&release);
+        let occupied = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_calls = Arc::clone(&calls);
+        let doc = finish_with_probes(
+            reducer,
+            0,
+            Arc::clone(&occupied),
+            move |_| {
+                if worker_calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                    assert!(worker_release.wait(SECS));
+                }
+                false
+            },
+            Duration::from_secs(1),
+        );
+        assert!(
+            occupied.load(Ordering::Acquire),
+            "the blocked worker keeps its slot"
+        );
+        assert!(
+            start_probes(Arc::clone(&occupied), Instant::now() + PROBE_BUDGET, |_| {
+                false
+            })
+            .is_none()
+        );
+        release.open();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(doc.cleared.len(), 1);
+        assert_eq!(doc.cleared[0].removed, 1);
+        assert_eq!(doc.unresolved, 2);
+        assert_eq!(doc.state, TraceState::WatchedWithGaps);
+        assert_eq!(doc.validate(), Ok(()));
     }
 
     #[test]
@@ -719,6 +984,8 @@ mod tests {
         let (tracer, hint) = replay();
         let (stop, commands) = mpsc::channel();
         let active = Arc::new(Active {
+            medium_session: None,
+            start_deadline: Instant::now() + START,
             stop,
             aborted: AtomicBool::new(false),
         });

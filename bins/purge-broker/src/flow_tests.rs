@@ -2501,14 +2501,13 @@ fn medium_watch_uses_the_authenticated_ancestry_and_is_spent_by_observation() {
     machine.scripted_verify(VerifyGone::new(true, true, true));
     let mut b = Broker::start_watched(machine, tracer.clone());
     let c = b.client();
-    let prep = prepared(&c, 2, &[medium_id(), medium_id(), broker_id()]);
+    let prep = prepared(&c, 2, &[medium_id(), broker_id()]);
     let first = json!({ "session_id": session_at(&prep, 0) });
-    let second = json!({ "session_id": session_at(&prep, 1) });
     let wrong = ask(
         &c,
         3,
         "uninstall.watch",
-        json!({ "session_id": session_at(&prep, 2) }),
+        json!({ "session_id": session_at(&prep, 1) }),
     );
     assert_eq!(kind(&wrong), "wrong_route");
     assert_eq!(
@@ -2520,10 +2519,7 @@ fn medium_watch_uses_the_authenticated_ancestry_and_is_spent_by_observation() {
             .get("error")
             .is_some()
     );
-    assert_eq!(
-        ask(&c, 6, "uninstall.watch", second)["result"]["reason"],
-        "too_many_sessions"
-    );
+
     let observed = ask(&c, 7, "uninstall.observed", first.clone());
     assert!(tracer.stopped.is_open());
     let fp = b.machine.stored(&medium_id()).unwrap();
@@ -2540,6 +2536,69 @@ fn medium_watch_uses_the_authenticated_ancestry_and_is_spent_by_observation() {
     let again = ask(&c, 9, "uninstall.observed", first);
     assert_eq!(again["result"]["trace"], observed["result"]["trace"]);
     assert!(b.machine.runs().is_empty());
+    c.close();
+    b.exit(SECS);
+}
+
+#[test]
+fn a_new_medium_session_aborts_the_abandoned_watch_and_can_start() {
+    let tracer = ReplayTracer::new(broker_recording());
+    let mut b = Broker::start_watched(FixtureMachine::new(app_fixture()), tracer.clone());
+    let c = b.client();
+    let prep = prepared(&c, 2, &[medium_id(), medium_id()]);
+    let first = json!({ "session_id": session_at(&prep, 0) });
+    let second = json!({ "session_id": session_at(&prep, 1) });
+    assert_eq!(
+        ask(&c, 3, "uninstall.watch", first.clone())["result"]["state"],
+        "watching"
+    );
+    assert_eq!(
+        ask(&c, 4, "uninstall.watch", second.clone())["result"]["state"],
+        "watching"
+    );
+    assert!(tracer.stopped.is_open());
+    assert_eq!(tracer.starts.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(
+        ask(&c, 5, "uninstall.observed", first)["result"]["trace"]["reason"],
+        "failed"
+    );
+    assert_eq!(
+        ask(&c, 6, "uninstall.observed", second)["result"]["trace"]["reason"],
+        "root_not_found"
+    );
+    c.close();
+    b.exit(SECS);
+}
+
+#[test]
+fn a_failed_medium_run_stops_its_watch_and_an_unrequested_watch_has_no_summary() {
+    let tracer = ReplayTracer::new(broker_recording());
+    let mut b = Broker::start_watched(FixtureMachine::new(app_fixture()), tracer.clone());
+    let c = b.client();
+    let prep = prepared(&c, 2, &[medium_id(), medium_id()]);
+    let first = session_at(&prep, 0);
+    let second = session_at(&prep, 1);
+    assert_eq!(
+        ask(&c, 3, "uninstall.watch", json!({ "session_id": first }))["result"]["state"],
+        "watching"
+    );
+    let observed = ask(
+        &c,
+        4,
+        "uninstall.observed",
+        json!({ "session_id": first, "outcome": "Failed" }),
+    );
+    assert_eq!(
+        observed["result"]["trace"]["reason"], "root_not_found",
+        "{observed}"
+    );
+    assert!(tracer.stopped.is_open());
+    let scan = scan_session(&c, 5, first, false);
+    assert_eq!(scan["result"]["mode"], "forced");
+    let unwatched = ask(&c, 6, "uninstall.observed", json!({ "session_id": second }));
+    assert!(unwatched["result"].is_object());
+    assert!(unwatched["result"].get("trace").is_none());
+    assert!(b.machine.stored(&medium_id()).unwrap().trace.is_none());
     c.close();
     b.exit(SECS);
 }

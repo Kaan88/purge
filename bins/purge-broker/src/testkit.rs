@@ -774,6 +774,7 @@ impl crate::trace::Tracer for ReplayTracer {
         &self,
         hint: crate::trace::Hint,
         aborted: &AtomicBool,
+        _deadline: Instant,
     ) -> crate::trace::ResultOf<crate::trace::Capture> {
         use crate::trace::{Capture, Sink};
         use purge_model::TraceReason;
@@ -793,8 +794,11 @@ impl crate::trace::Tracer for ReplayTracer {
         }
         let stop = self.clone();
         let consume = self.clone();
+        let capture_stopped = Arc::<Gate>::default();
+        let stop_capture = Arc::clone(&capture_stopped);
         Ok(Capture {
             stop: Box::new(move || {
+                stop_capture.open();
                 stop.stopped.open();
                 match stop.fault {
                     ReplayFault::StopTimeout => assert!(stop.release.wait(SECS)),
@@ -804,7 +808,7 @@ impl crate::trace::Tracer for ReplayTracer {
                 Ok(())
             }),
             run: Box::new(move |identity| {
-                assert!(consume.stopped.wait(SECS));
+                assert!(capture_stopped.wait(SECS));
                 match consume.fault {
                     ReplayFault::ConsumeTimeout => assert!(consume.release.wait(SECS)),
                     ReplayFault::ConsumePanic => panic!("fake consumer panicked"),

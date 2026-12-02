@@ -1035,7 +1035,7 @@ fn run<H: FlowHandler>(
         } else {
             watch.running
         };
-        let trace = finish_trace(capture, TraceRoute::Broker, machine);
+        let trace = finish_trace(capture, TraceRoute::Broker, &flow.machine);
         let summary = trace.summary();
         fingerprint.trace = Some(trace);
         let _ = machine.write_fingerprint(&program, &fingerprint);
@@ -1104,10 +1104,13 @@ fn trace_roots(fingerprint: &Fingerprint) -> Vec<String> {
 fn finish_trace(
     running: Result<Running, TraceReason>,
     route: TraceRoute,
-    machine: &dyn Machine,
+    machine: &Arc<dyn Machine>,
 ) -> TraceDoc {
     match running {
-        Ok(running) => running.finish(|target| machine.trace_exists(target)),
+        Ok(running) => {
+            let machine = Arc::clone(machine);
+            running.finish(move |target| machine.trace_exists(target))
+        }
         Err(why) => TraceDoc::not_watched(route, why),
     }
 }
@@ -1151,6 +1154,8 @@ fn watch<H: FlowHandler>(
         ));
     }
 
+    let lifetime = ctx.watch_lifetime();
+    lifetime.supersede_medium(params.session_id);
     let attempt = (|| {
         let tracer = flow.tracer.clone().ok_or(TraceReason::StartRefused)?;
         let image = medium_image(&session.commands).ok_or(TraceReason::RootNotFound)?;
@@ -1162,9 +1167,10 @@ fn watch<H: FlowHandler>(
                 .unwrap_or_else(|e| e.into_inner()),
         );
         tracer.start(
-            &ctx.watch_lifetime(),
+            &lifetime,
             Hint {
                 root: RootHint::Medium {
+                    session: params.session_id,
                     image,
                     client,
                     created,
@@ -1221,15 +1227,13 @@ fn observed<H: FlowHandler>(
         std::mem::replace(&mut *watch, MediumWatch::Observed)
     };
     let trace_doc = match watch {
-        MediumWatch::Ready => Some(TraceDoc::not_watched(
-            TraceRoute::Medium,
-            TraceReason::SettingOff,
-        )),
-        MediumWatch::Observed => None,
+        MediumWatch::Ready | MediumWatch::Observed => None,
         MediumWatch::Attempted(Ok(_)) if params.outcome == Some(RunOutcome::TimedOut) => Some(
             TraceDoc::not_watched(TraceRoute::Medium, TraceReason::TimedOut),
         ),
-        MediumWatch::Attempted(capture) => Some(finish_trace(capture, TraceRoute::Medium, machine)),
+        MediumWatch::Attempted(capture) => {
+            Some(finish_trace(capture, TraceRoute::Medium, &flow.machine))
+        }
     };
     let (verify, trace) = {
         let mut fingerprint = session

@@ -2943,6 +2943,27 @@ fn trace_absence_probes_look_through_handles_but_stop_at_junctions() {
 }
 
 #[test]
+fn the_checked_store_replaces_an_oversized_watch_marker() {
+    let s = Scratch::new("trace-marker");
+    let store = StorageRoots::install_relaxed(&s.path("data")).unwrap();
+    let fp = store.fp_dir().unwrap();
+    let _lease = fp.try_lock_trace().unwrap().unwrap();
+    let marker = "trace-session.txt";
+    let temp = "trace-session.tmp";
+    fp.replace(marker, temp, &[b'x'; 65]).unwrap();
+    assert!(matches!(
+        fp.read(marker, 64),
+        Err(StorageError::TooLarge { .. })
+    ));
+    let name = b"PurgeTrace-0000000000000000000000000000000f";
+    fp.replace(marker, temp, name).unwrap();
+    assert_eq!(
+        fp.read(marker, 64).unwrap().as_deref(),
+        Some(name.as_slice())
+    );
+}
+
+#[test]
 fn the_watch_lease_is_exclusive_and_independent_from_cleanup() {
     let s = Scratch::new("trace-lease");
     let store = StorageRoots::install_relaxed(&s.path("data")).unwrap();
