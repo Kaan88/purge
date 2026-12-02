@@ -4,6 +4,7 @@
 use purge_guard::containers;
 use purge_guard::deny::{DenyList, Exemptions};
 use purge_guard::profiles::other_profile_sid;
+use purge_index::baseline_view::Absence;
 use purge_model::{Candidate, EvidenceKind, ScanMode, Target};
 
 use crate::framework::{
@@ -60,8 +61,8 @@ impl Scanner for XTrace {
                 || other_profile_sid(target, ctx.guard, Some(&ctx.fp.user_sid)).is_some()
                 || (observation.is_cleared()
                     && (ctx.in_baseline(target)
-                        || (matches!(target, Target::RegKey { .. })
-                            && ctx.baseline.holds_nothing())))
+                        || matches!(target, Target::RegKey { path }
+                            if ctx.key_absence(path) != Absence::Proven)))
                 || matches!(target, Target::Path { path } if !paths.parents_are_plain(path, ctx))
             {
                 continue;
@@ -96,7 +97,7 @@ mod tests {
 
     use super::*;
     use crate::catalog;
-    use crate::framework::testkit::{World, local_view, watched};
+    use crate::framework::testkit::{World, baseline, local_view, merged_view, watched};
     use crate::fs_appdata::{self, FsAppData};
 
     const FILE: &str = r"C:\Users\tester\AppData\Local\Temp\~nsu.tmp\Au_.exe";
@@ -210,13 +211,12 @@ mod tests {
 
     fn check_validated_containers(trust: BaselineTrust) {
         let mut world = validated_world();
-        if trust.is_inferred() {
-            world.baseline = Some(local_view(&[]));
-        }
         let mut listed = validated(&world);
         if trust.is_inferred() {
             // A non-Safe registry candidate exposes an unwanted baseline note. The cap's
             // explanation is suppressed on Safe candidates even when the cap applies.
+            // Keep the scanner's Exact view so it can produce the observation; the plan
+            // receives inferred trust separately, as when its harvest has weaker trust.
             let vendor = listed
                 .iter_mut()
                 .find(|c| c.target == key(VENDOR_KEY).to_target())
@@ -320,8 +320,6 @@ mod tests {
             .dir(FOLDER)
             .build();
         let mut world = World::new(fixture);
-        // Presence-only baseline: an unlisted key is not inferred proof of its ownership.
-        world.baseline = Some(local_view(&[]));
         for (route, trust) in [
             (TraceRoute::Broker, SourceTrust::AdminOnly),
             (TraceRoute::Medium, SourceTrust::UserWritable),
@@ -650,16 +648,31 @@ mod tests {
     }
 
     #[test]
-    fn s4_cleared_registry_keys_need_a_baseline_with_presence_data() {
+    fn s4_cleared_registry_keys_need_proven_absence() {
         let fixture = Fixture::builder().key(KEY).dir(FOLDER).build();
         let mut world = World::new(fixture);
-        world.baseline = None;
         world.fp.trace = Some(watched(&[key(KEY)], &[key(KEY), path(FOLDER)]));
-        let found = scan(&world, ScanMode::Post);
-        assert_eq!(found.len(), 2, "{found:#?}");
-        assert_eq!(found[0].target, path(FOLDER).to_target());
-        assert_eq!(found[1].target, key(KEY).to_target());
-        assert_eq!(found[1].evidence[0].kind, EvidenceKind::Traced);
+        let exact = scan(&world, ScanMode::Post);
+        assert_eq!(exact.len(), 3, "{exact:#?}");
+        assert!(exact.iter().any(|c| {
+            c.target == key(KEY).to_target()
+                && c.evidence
+                    .iter()
+                    .any(|e| e.kind == EvidenceKind::TracedCleared)
+        }));
+        for view in [
+            None,
+            Some(local_view(&[])),
+            Some(merged_view(&[], &[])),
+            Some(baseline("OtherEdition", &[])),
+        ] {
+            world.baseline = view;
+            let found = scan(&world, ScanMode::Post);
+            assert_eq!(found.len(), 2, "{found:#?}");
+            assert_eq!(found[0].target, path(FOLDER).to_target());
+            assert_eq!(found[1].target, key(KEY).to_target());
+            assert_eq!(found[1].evidence[0].kind, EvidenceKind::Traced);
+        }
     }
 
     #[test]

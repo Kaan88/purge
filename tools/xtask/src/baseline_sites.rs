@@ -56,6 +56,7 @@ pub enum Class {
     /// The exact value of the exact baseline (a restore source). `None` below Exact.
     X,
     /// The machinery itself: the capped path, the seal, what the fingerprint records.
+    /// Also covers unrelated calls with the same name that the textual check counts.
     M,
 }
 
@@ -434,6 +435,16 @@ pub const SITES: &[Site] = &[
         0,
         "object guard facts of a firewall rule: union",
     ),
+    site(
+        SCAN,
+        "framework/trace.rs",
+        "trust",
+        Class::M,
+        1,
+        0,
+        "TraceDoc::trust, not BaselineView::trust: the watch route determines source trust at every \
+         baseline trust; no baseline claim",
+    ),
     // ---- purge-scan: scanners -------------------------------------------------------------------------
     site(
         SCAN,
@@ -686,6 +697,25 @@ pub const SITES: &[Site] = &[
         1,
         0,
         "union: an empty skeleton key Windows has is not offered as tidy-up",
+    ),
+    site(
+        SCAN,
+        "x_trace.rs",
+        "in_baseline",
+        Class::P,
+        1,
+        0,
+        "union: a cleared target any set has is withheld",
+    ),
+    site(
+        SCAN,
+        "x_trace.rs",
+        "key_absence",
+        Class::A,
+        1,
+        0,
+        "replaces the nonempty-view gate: no TracedCleared on a key unless the capped path proves \
+         absence; below Exact only the presence veto and independently observed creations remain",
     ),
     site(
         SCAN,
