@@ -717,6 +717,10 @@ const fn is_watch_default(watch: &bool) -> bool {
 /// `uninstall.watch {session_id}` (M5, medium route): start watching before `uninstall.run_user` of
 /// a session this broker prepared. The broker finds the uninstaller's process itself; nothing in the
 /// request names one (T4).
+///
+/// At most one watch per prepared session: a second call, or a call for a session already run or
+/// observed, is refused. The watch ends with `uninstall.observed`, the 60-minute limit, the session
+/// being dropped, or the pipe client that started it disconnecting; nothing outlives its session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WatchParams {
@@ -1243,7 +1247,9 @@ pub enum WatchState {
     NotWatched,
 }
 
-/// `uninstall.watch`.
+/// `uninstall.watch`. A broker before M5-BROKER answers the call with its "not implemented in this
+/// build" error; a client takes that, like any error but a lost link, as "not watched" (reason
+/// `failed`) and runs the uninstaller all the same (T1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WatchResult {
     /// Whether the watch started.

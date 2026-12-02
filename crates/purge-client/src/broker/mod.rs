@@ -548,6 +548,7 @@ fn pipe_answer(method: Method, value: Value) -> Result<Answer, ClientError> {
         Method::UninstallPrepare => Answer::Prepare(decode(name, value)?),
         Method::UninstallRun => Answer::Run(decode(name, value)?),
         Method::UninstallObserved => Answer::Observed(decode(name, value)?),
+        Method::UninstallWatch => Answer::Watch(decode(name, value)?),
         Method::LeftoversStored => Answer::Stored(decode(name, value)?),
         Method::LeftoversScan => Answer::Scan(decode(name, value)?),
         Method::ScanCandidates => Answer::Candidates(decode(name, value)?),
