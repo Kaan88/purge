@@ -1,5 +1,6 @@
 {
-  "protocol": 1,
+  "proof": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "protocol": 3,
   "ready": true,
   "version": "0.4.0"
 }

@@ -84,6 +84,17 @@ impl Outbox {
         &self.path
     }
 
+    /// Records the exact redacted JSON before the UI hands it to the outside client.
+    pub fn record_outside(&self, kind: &str, body: String) -> Result<(), OutboxError> {
+        self.record(&OutboxEntry {
+            time: utc_now(),
+            service: "Outside client".into(),
+            model: String::new(),
+            kind: kind.into(),
+            body,
+        })
+    }
+
     fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> OutboxError {
         let path = path.display().to_string();
         move |source| OutboxError::Io { what, path, source }

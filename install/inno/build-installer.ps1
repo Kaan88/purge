@@ -1,4 +1,4 @@
-# Builds Purge's Inno Setup installer: the three release exes, then target\installer\
+# Builds Purge's Inno Setup installer: the four release exes, then target\installer\
 # Purge-Setup-<version>.exe (install\README.md, "Inno installer"). Windows PowerShell 5.1, 64-bit. No
 # elevation: nothing is installed here, the setup is only compiled.
 #
@@ -8,7 +8,7 @@
 #
 # The version comes from the workspace Cargo.toml ([workspace.package] version), the one version of
 # Purge: check-version.ps1 reads it, checks Cargo.lock, and checks that purge-engine.exe,
-# purge-broker.exe and Purge.exe carry it before ISCC runs and the setup after; purge.iss refuses a
+# purge-broker.exe, purge-mcp.exe and Purge.exe carry it before ISCC runs and the setup after; purge.iss refuses a
 # payload of another version too. Honours CARGO_TARGET_DIR (target\release otherwise).
 #
 # Purge.exe is the Rust UI (bins\purge-ui, bin name Purge): <cargo target>\release\Purge.exe, one file.
@@ -33,6 +33,7 @@ $outDir = Join-Path $target 'installer'
 $cargoTarget = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { $target }
 $engineExe = Join-Path $cargoTarget 'release\purge-engine.exe'
 $brokerExe = Join-Path $cargoTarget 'release\purge-broker.exe'
+$mcpExe = Join-Path $cargoTarget 'release\purge-mcp.exe'
 $uiExe = Join-Path $cargoTarget 'release\Purge.exe'
 $checkVersion = Join-Path $PSScriptRoot 'check-version.ps1'
 $kbDir = Join-Path $repo 'kb'
@@ -70,7 +71,7 @@ function Resolve-Iscc([string]$Given) {
     throw 'ISCC.exe (Inno Setup 6) was not found. Install it: winget install --id JRSoftware.InnoSetup -e, or pass -InnoCompiler <path>'
 }
 
-# The release build of install\README.md: three separate cargo builds (never one, never --workspace:
+# The release build of install\README.md: separate cargo builds (never --workspace:
 # a joint build would unify features), then the dependency check. No RUSTFLAGS (it would replace the
 # crt-static flags of .cargo\config.toml).
 if (-not $SkipBuild) {
@@ -81,7 +82,7 @@ if (-not $SkipBuild) {
     # cargo builds the workspace of the current folder: run it in this script's repository, never the caller's.
     Push-Location -LiteralPath $repo
     try {
-        foreach ($cargoArgs in @(@('build', '--release', '--locked', '-p', 'purge-engine'), @('build', '--release', '--locked', '-p', 'purge-broker'), @('build', '--release', '--locked', '-p', 'purge-ui'), @('xtask', 'check-deps'))) {
+        foreach ($cargoArgs in @(@('build', '--release', '--locked', '-p', 'purge-engine'), @('build', '--release', '--locked', '-p', 'purge-broker'), @('build', '--release', '--locked', '-p', 'purge-ui'), @('build', '--release', '--locked', '-p', 'purge-mcp'), @('xtask', 'check-deps'))) {
             $line = 'cargo ' + ($cargoArgs -join ' ')
             Write-Step $line
             & $cargo.Source @cargoArgs
@@ -91,7 +92,7 @@ if (-not $SkipBuild) {
         Pop-Location
     }
 } else {
-    Write-Step "build skipped (-SkipBuild): $cargoTarget\release must already hold the three exes"
+    Write-Step "build skipped (-SkipBuild): $cargoTarget\release must already hold the four exes"
 }
 
 # THIRD-PARTY-NOTICES.txt, which the setup installs, matches Cargo.lock and the pinned toolchain
@@ -107,7 +108,7 @@ try {
     Pop-Location
 }
 
-foreach ($file in @($engineExe, $brokerExe, $uiExe, $installPs1, $licenseTxt, $noticeTxt, $noticesTxt)) {
+foreach ($file in @($engineExe, $brokerExe, $uiExe, $mcpExe, $installPs1, $licenseTxt, $noticeTxt, $noticesTxt)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "missing artifact: $file (run without -SkipBuild)" }
 }
 if (-not (Test-Path -LiteralPath $kbDir -PathType Container)) { throw "the kb folder is missing: $kbDir" }
@@ -117,13 +118,13 @@ if (-not (Test-Path -LiteralPath $kbDir -PathType Container)) { throw "the kb fo
 & { param($Exe, $Script) . $Script; Assert-ReleaseBroker $Exe } $brokerExe $installPs1
 
 # Every shipped exe carries the version (its VERSIONINFO: bins\versioninfo.rs).
-& $checkVersion -Exe $engineExe, $brokerExe, $uiExe | Out-Null
+& $checkVersion -Exe $engineExe, $brokerExe, $uiExe, $mcpExe | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "an exe does not carry version $version (check-version.ps1 above)" }
 
 $iscc = Resolve-Iscc $InnoCompiler
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Write-Step "ISCC ($iscc), version $version (FILEVERSION $fileVersion)"
-& $iscc "/DAppVersion=$version" "/DAppFileVersion=$fileVersion" "/DRepoRoot=$repo" "/DEngineExe=$engineExe" "/DBrokerExe=$brokerExe" "/DUiExe=$uiExe" "/DKbDir=$kbDir" "/DInstallPs1=$installPs1" "/DLicenseTxt=$licenseTxt" "/DNoticeTxt=$noticeTxt" "/DNoticesTxt=$noticesTxt" "/DOutDir=$outDir" $iss
+& $iscc "/DAppVersion=$version" "/DAppFileVersion=$fileVersion" "/DRepoRoot=$repo" "/DEngineExe=$engineExe" "/DBrokerExe=$brokerExe" "/DUiExe=$uiExe" "/DMcpExe=$mcpExe" "/DKbDir=$kbDir" "/DInstallPs1=$installPs1" "/DLicenseTxt=$licenseTxt" "/DNoticeTxt=$noticeTxt" "/DNoticesTxt=$noticesTxt" "/DOutDir=$outDir" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
 $setup = Join-Path $outDir "Purge-Setup-$version.exe"

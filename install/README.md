@@ -1,7 +1,7 @@
 # install
 
 `install.ps1` is the v1 deploy script (ENGINE_PLAN.md §3.2, §7.4, §7.9; package M3-INSTALL). It builds
-the release artifacts, copies `purge-engine.exe`, `purge-broker.exe`, the UI (`Purge.exe`, the Rust UI of
+the release artifacts, copies `purge-engine.exe`, `purge-broker.exe`, `purge-mcp.exe`, the UI (`Purge.exe`, the Rust UI of
 `bins/purge-ui`, one file) and `kb\` to `%ProgramFiles%\Purge`, creates `C:\ProgramData\Purge` with protected
 DACLs, registers the `Purge` event-log source and creates one all-users Start-menu shortcut. A real
 installer is an M7 item.
@@ -14,7 +14,7 @@ This file is the **single documented source of the SDDL constants**. `purge-exec
 Windows PowerShell 5.1, 64-bit, elevated (except `-WhatIf`):
 
 ```
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 [-Engine <exe>] [-Broker <exe>] [-Ui <exe> | -UiPublishDir <dir>] [-Kb <dir>] [-SkipBuild] [-ReportPath <json>]
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 [-Engine <exe>] [-Broker <exe>] [-Mcp <exe>] [-Ui <exe> | -UiPublishDir <dir>] [-Kb <dir>] [-SkipBuild] [-ReportPath <json>]
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -WhatIf     [-ReportPath <json>]
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Check      [-ReportPath <json>]
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Uninstall  [-ReportPath <json>]
@@ -25,6 +25,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Eng
 |---|---|---|
 | `-Engine` | `<repo>\target\release\purge-engine.exe` | Engine to deploy; the file must be named `purge-engine.exe` and carry no executor marker. |
 | `-Broker` | `<repo>\target\release\purge-broker.exe` | Broker to deploy; the file must be named `purge-broker.exe` and carry the release markers: `toolkit-consent` enabled, `rig-panic` absent. |
+| `-Mcp` | `<engine dir>\purge-mcp.exe` | Outside-client stdio server to deploy beside Purge.exe. |
 | `-ToolkitBroker` | | VM rig only (`m3-consent -ConsentUi toolkit`): require a build with `--features rig-panic` for S-F. Needs `-SkipBuild` and `-Broker`; `-Check` takes it for the installed broker. |
 | `-Ui` | `<repo>\target\release\Purge.exe` | The UI to deploy (`cargo build --release -p purge-ui`); the file must be named `Purge.exe` and is copied alone. |
 | `-UiPublishDir` | | Instead of `-Ui`: a folder holding `Purge.exe`, copied as a whole (the VM rig's client folders). |
@@ -52,12 +53,13 @@ entry; the `Purge` Application event-log source is the one registry key M3-HARDE
 
 ## Release build
 
-A release is three separate Rust builds, then the dependency check:
+A release uses separate Rust builds followed by the dependency check.
 
 ```
 cargo build --release -p purge-engine
 cargo build --release -p purge-broker
 cargo build --release -p purge-ui
+cargo build --release -p purge-mcp
 cargo xtask check-deps
 cargo xtask notices --check
 ```

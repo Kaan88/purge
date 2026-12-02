@@ -98,6 +98,35 @@ pub fn content_rect(ui: &Ui) -> Rect {
     Rect::new(lk.rail_w, lk.title_h, w - lk.rail_w, h - lk.title_h)
 }
 
+fn reset_covered_assistant(dialog: Option<&crate::link::assist::Dialog>) {
+    if let Some(opened) = dialog.and_then(crate::link::assist::Dialog::opened) {
+        opened.reset();
+    }
+}
+
+#[test]
+fn covered_outside_dialogs_rearm_on_the_next_draw() {
+    use crate::link::assist::Dialog;
+    let now = std::time::Instant::now();
+    for dialog in [
+        Dialog::OutsideConsent(Default::default()),
+        Dialog::ShareScan {
+            app: "Sample".into(),
+            opened: Default::default(),
+        },
+    ] {
+        let opened = dialog.opened().unwrap();
+        opened.drawn(now);
+        assert!(opened.armed(now + ARM_DELAY));
+        reset_covered_assistant(Some(&dialog));
+        let shown = now + ARM_DELAY * 2;
+        assert!(!opened.armed(shown));
+        assert_eq!(opened.drawn(shown), shown);
+        assert!(!opened.armed(shown + ARM_DELAY / 2));
+        assert!(opened.armed(shown + ARM_DELAY));
+    }
+}
+
 /// Draws the whole window and declares its controls.
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     let (w, h) = ui.size;
@@ -213,14 +242,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
             assist::dialog(ui, &m.assist, &mut v.assist);
         }
     }
-    if (m.flow.dialog_open() || v.palette.is_some())
-        && let Some(destination) = m
-            .assist
-            .dialog
-            .as_ref()
-            .and_then(crate::link::assist::Dialog::destination)
-    {
-        destination.opened.reset();
+    if m.flow.dialog_open() || v.palette.is_some() {
+        reset_covered_assistant(m.assist.dialog.as_ref());
     }
     // A force-remove dialog another dialog covers waits its ARM_DELAY again when it shows.
     if let Some(d) = &m.flow.force

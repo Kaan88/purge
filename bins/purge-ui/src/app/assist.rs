@@ -261,17 +261,22 @@ impl PurgeApp {
                     .assist
                     .dialog
                     .as_ref()
-                    .and_then(Dialog::destination)
-                    .is_some_and(|destination| !destination.opened.armed(cx.now())))
+                    .and_then(Dialog::opened)
+                    .is_some_and(|opened| !opened.armed(cx.now())))
         {
             return;
         }
         let a = &mut self.model.assist;
         self.view.assist.reset_modal();
         match a.dialog.take() {
-            Some(Dialog::Consent(_)) => {
+            Some(Dialog::Consent(_) | Dialog::OutsideConsent(_)) => {
                 let effects = a.settings.on_consent(allow);
                 self.assist_effects(cx, effects, None);
+            }
+            Some(Dialog::ShareScan { .. }) => {
+                if let Some(link) = &mut self.link {
+                    link.outside_consent(&mut self.model, allow);
+                }
             }
             Some(Dialog::Preview { .. }) if allow => {
                 let requests = a.pane.preview_send(&a.settings);
@@ -422,6 +427,14 @@ impl PurgeApp {
             return true;
         }
         match control.0 {
+            "CopyMcpConfigButton" if a.settings.mode() == AssistMode::OutsideClient => {
+                let message = match crate::mcp_bridge::config() {
+                    Some(config) if platform::set_clipboard_text(&config) => text::MCP_COPIED,
+                    Some(_) => text::MCP_COPY_FAILED,
+                    None => text::MCP_EXE_MISSING,
+                };
+                self.toast(cx, message);
+            }
             "OpenAssistantSettings" => {
                 let v = &mut self.view;
                 v.page_scroll
@@ -543,9 +556,10 @@ impl PurgeApp {
         for effect in effects {
             match effect {
                 SettingsEffect::AskConsent { .. } => {
-                    if let Some(endpoint) = a.settings.consent_endpoint() {
-                        a.dialog = Some(Dialog::Consent(Destination::new(endpoint, None)));
-                    }
+                    a.dialog = Some(a.settings.consent_endpoint().map_or_else(
+                        || Dialog::OutsideConsent(Default::default()),
+                        |endpoint| Dialog::Consent(Destination::new(endpoint, None)),
+                    ));
                 }
                 SettingsEffect::StoreKey(id) => {
                     if let Some(e) = a.settings.endpoint(id) {

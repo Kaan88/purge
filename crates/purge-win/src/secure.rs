@@ -13,7 +13,7 @@
 //! - [`extended_path`] turns an absolute path into its `\\?\` form without normalising it, so long
 //!   paths work and names that end in a dot or a space keep their exact spelling.
 //!
-//! Nothing here changes anything: no ownership change, no ACL edit, no privilege is enabled.
+//! Existing ACLs and privileges are left alone. The private-file helper supplies its ACL at creation.
 //!
 //! # Directories an elevated process trusts (M3 design 3.4, BL-R1 S4)
 //!
@@ -38,18 +38,20 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorControl,
     GetSecurityDescriptorGroup, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED,
+    SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_GUID,
+    CREATE_NEW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, READ_CONTROL,
+    SYNCHRONIZE, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::Environment::SetCurrentDirectoryW;
 use windows_sys::Win32::System::LibraryLoader::{
@@ -251,6 +253,50 @@ impl Drop for LocalMem {
     }
 }
 
+/// Creates a new file with a protected user-only DACL and a medium no-read-up/no-write-up label.
+pub fn create_private_file(path: &Path) -> Result<std::fs::File, Win32Error> {
+    let mut path = extended_units(path)?;
+    path.push(0);
+    let sid = crate::sid::current_user_sid()?;
+    let sddl = crate::os::wide(format!("O:{sid}D:P(A;;FA;;;{sid})S:(ML;;NRNW;;;ME)"));
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: NUL-terminated SDDL built from the current token SID and a writable output pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(Win32Error::last());
+    }
+    let sd = LocalMem(sd);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: path and attributes are live. CREATE_NEW cannot open an existing file.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: the successful call returned an owned handle for a new file.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
 /// Reads the SID at `psid`.
 ///
 /// # Safety
@@ -274,7 +320,13 @@ unsafe fn sid_string(psid: PSID) -> Option<String> {
 ///
 /// For a handle on a reparse point this is the descriptor of the reparse point itself.
 pub fn handle_security(handle: &impl AsHandle) -> Result<Security, Win32Error> {
-    let info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    file_security(
+        handle,
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+    )
+}
+
+fn file_security(handle: &impl AsHandle, info: u32) -> Result<Security, Win32Error> {
     let mut psd: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: the borrowed handle is live for the call; only the descriptor out-pointer is
     // requested.
@@ -660,6 +712,30 @@ mod tests {
         for r in results {
             assert_eq!(r, Err(Win32Error::INVALID_PARAMETER));
         }
+    }
+
+    #[test]
+    fn private_file_has_a_medium_no_read_up_and_no_write_up_label() {
+        use windows_sys::Win32::Security::LABEL_SECURITY_INFORMATION;
+
+        let path = std::env::temp_dir().join(format!(
+            "purge-private-{:016x}",
+            crate::os::random_u64().unwrap()
+        ));
+        let file = create_private_file(&path).unwrap();
+        drop(file);
+        let handle = open_for_security(&path).unwrap();
+        let result = file_security(
+            &handle,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+        );
+        drop(handle);
+        std::fs::remove_file(path).unwrap();
+        let sddl = result.unwrap().sddl;
+        assert!(
+            sddl.contains("(ML;;NRNW;;;ME)") || sddl.contains("(ML;;NWNR;;;ME)"),
+            "{sddl}"
+        );
     }
 
     #[test]

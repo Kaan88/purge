@@ -1306,13 +1306,17 @@ mod api_tests {
             }),
         );
 
-        put("bridge.bridge.hello.params", json!({}));
+        put(
+            "bridge.bridge.hello.params",
+            json!({"nonce": vec![171; 32]}),
+        );
         put(
             "bridge.bridge.hello.result",
             v(BridgeHello {
                 version: "0.4.0".into(),
                 protocol: BRIDGE_PROTOCOL,
                 ready: true,
+                proof: "cd".repeat(32),
             }),
         );
         put("bridge.bridge.scans.params", json!({}));
@@ -1350,6 +1354,7 @@ mod api_tests {
             "bridge.bridge.annotate.result",
             v(BridgeAnnotateResult {
                 rev: 3,
+                audit_warning: None,
                 applied: vec![vid(1)],
                 dropped: vec![BridgeDropped {
                     id: vid(2),
@@ -1366,6 +1371,7 @@ mod api_tests {
             "bridge.bridge.probes_submit.result",
             v(BridgeProbesResult {
                 rev: 4,
+                audit_warning: None,
                 verdicts: vec![
                     BridgeProbeOutcome {
                         probe_id: 1,
@@ -1385,6 +1391,7 @@ mod api_tests {
         put(
             "bridge.bridge.flag.result",
             v(FlagResult {
+                audit_warning: None,
                 unticked: vec![vid(1)],
                 ignored: vec![],
             }),

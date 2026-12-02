@@ -301,6 +301,19 @@ impl AssistPane {
         self.view.as_ref()
     }
 
+    /// Install a fresh broker view for outside proposals, retaining cards and request limits.
+    pub fn set_outside_view(&mut self, view: AgentViewResult) -> bool {
+        if self
+            .scan
+            .is_none_or(|scan| scan.to_string() != view.view.scan_id)
+            || view.refs.len() != view.view.items.len() + view.view.kept.len()
+        {
+            return false;
+        }
+        self.view = Some(view);
+        true
+    }
+
     /// Whether the toggle "Assistant" shows on the Leftovers header: a mode other than Off and a scan.
     pub fn toggle_visible(&self, settings: &AssistSettings) -> bool {
         settings.mode() != AssistMode::Off && self.scan.is_some()

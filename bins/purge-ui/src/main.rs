@@ -24,6 +24,7 @@ mod keep_file;
 mod link;
 mod look;
 mod markers;
+mod mcp_bridge;
 mod model;
 mod paint;
 mod prefs;
@@ -246,6 +247,9 @@ fn main() {
     }
 
     // The walk starts from the defaults and writes no settings file.
+    if !script && !matches!(source, Some(link::Source::Sample { .. })) {
+        mcp_bridge::clear_stale_at_start();
+    }
     let mut store = if script { Store::none() } else { Store::user() };
     let saved = store.load();
     let mut prefs = saved;

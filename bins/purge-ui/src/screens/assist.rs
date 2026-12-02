@@ -198,13 +198,18 @@ fn line(ui: &mut Ui, id: Id, r: Rect, message: &str) {
     ui.say_whole(message);
 }
 
-pub const MODES: [(Id, AssistMode, &str); 3] = [
+pub const MODES: [(Id, AssistMode, &str); 4] = [
     (id("AssistModeOff"), AssistMode::Off, text::MODE_OFF),
     (id("AssistModeLocal"), AssistMode::Local, text::MODE_LOCAL),
     (
         id("AssistModeOnline"),
         AssistMode::Online,
         text::MODE_ONLINE,
+    ),
+    (
+        id("AssistModeClient"),
+        AssistMode::OutsideClient,
+        text::MODE_CLIENT,
     ),
 ];
 
@@ -216,6 +221,9 @@ pub const EXTRA_SERVICES: [&str; 4] = [
 ];
 
 pub fn settings_height(a: &AssistantUi) -> f32 {
+    if a.settings.mode() == AssistMode::OutsideClient {
+        return 85.0 + ROW * 3.0;
+    }
     let endpoint = a.editing.and_then(|id| a.settings.endpoint(id));
     let editor = endpoint.map_or(0, |e| 5 + usize::from(e.kind.takes_key()) * 2);
     let services = if a.service_menu {
@@ -254,6 +262,40 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
         }
     }
     y += ROW;
+    if a.settings.mode() == AssistMode::OutsideClient {
+        if visible(y) {
+            let bx = x + button(
+                ui,
+                id("CopyMcpConfigButton"),
+                x,
+                y,
+                text::COPY_MCP_CONFIG,
+                false,
+                true,
+            );
+            button(
+                ui,
+                id("OpenOutboxButton"),
+                bx,
+                y,
+                text::OPEN_OUTBOX,
+                false,
+                true,
+            );
+        }
+        y += ROW;
+        if visible(y) {
+            let status = if a.mcp_unavailable {
+                text::MCP_UNAVAILABLE
+            } else if a.mcp_connected {
+                text::CLIENT_CONNECTED
+            } else {
+                text::NO_CLIENT
+            };
+            line(ui, id("McpStatusText"), Rect::new(x, y, w, 28.0), status);
+        }
+        return;
+    }
     let endpoint = a.editing.and_then(|id| a.settings.endpoint(id));
     if visible(y) {
         let label = endpoint.map_or(text::ADD_ENDPOINT, |e| e.name.as_str());
@@ -742,6 +784,8 @@ fn bar(ui: &mut Ui, area: Rect, total: f32, off: f32) {
 pub fn dialog_title(a: &AssistantUi) -> String {
     match &a.dialog {
         Some(Dialog::Consent(destination)) => text::consent_title(&destination.name),
+        Some(Dialog::OutsideConsent(_)) => text::consent_title("the outside client"),
+        Some(Dialog::ShareScan { app, .. }) => text::client_consent_title(app),
         Some(Dialog::Preview { destination, .. }) => text::preview_title(&destination.name),
         Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
         Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
@@ -757,16 +801,17 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     let cw = (ui.size.0 - 130.0).clamp(320.0, 760.0);
     let max_h = match dialog {
         Dialog::Preview { .. } | Dialog::Outbox => 595.0,
-        Dialog::Consent(_) => 480.0,
+        Dialog::Consent(_) | Dialog::OutsideConsent(_) => 480.0,
+        Dialog::ShareScan { .. } => 340.0,
         Dialog::Test { .. } => 370.0,
         Dialog::ClearOutbox => 290.0,
     };
     let h = (ui.size.1 - 100.0).clamp(260.0, max_h);
     let destination = dialog.destination();
-    let armed = destination.is_none_or(|destination| {
+    let armed = dialog.opened().is_none_or(|dialog| {
         let now = ui.cx.now();
-        let opened = destination.opened.drawn(now);
-        let armed = destination.opened.armed(now);
+        let opened = dialog.drawn(now);
+        let armed = dialog.armed(now);
         if !armed {
             ui.cx.anim().wake_at(opened + super::ARM_DELAY);
         }
@@ -797,13 +842,13 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     let mut close = text::CLOSE;
     v.modal_area = Rect::default();
     match dialog {
-        Dialog::Consent(_) => {
-            let body_text = [
-                text::CONSENT_SENT,
-                text::CONSENT_REDACTION,
-                text::CONSENT_TERMS,
-            ]
-            .join("\n\n");
+        Dialog::Consent(_) | Dialog::OutsideConsent(_) | Dialog::ShareScan { .. } => {
+            let (sent, terms) = if matches!(dialog, Dialog::Consent(_)) {
+                (text::CONSENT_SENT, text::CONSENT_TERMS)
+            } else {
+                (text::MCP_SENT, text::MCP_TERMS)
+            };
+            let body_text = [sent, text::CONSENT_REDACTION, terms].join("\n\n");
             header.push((id("DialogText"), &body_text));
             dialog_text(ui, v, body, &header, None);
             buttons.push((PRIMARY, text::CONSENT_ALLOW, Style::Accent, None, armed));

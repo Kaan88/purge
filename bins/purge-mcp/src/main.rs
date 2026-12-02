@@ -1,14 +1,18 @@
 //! `purge-mcp`: the MCP server AI agents talk to (ENGINE_PLAN.md §8).
 //!
-//! It exposes the `Read` and `Propose` capability sets of `purge-rpc` with paths redacted, and links no
-//! executor: it depends only on `purge-model` and `purge-rpc`, which `cargo xtask check-deps` enforces.
-//!
-//! Milestone: M6 (§11.1). This is a stub until then.
+//! Five tools over stdio, backed exclusively by the medium window's assistant pipe.
 
-fn main() {
-    eprintln!(
-        "purge-mcp {}: not implemented in M0",
-        env!("CARGO_PKG_VERSION")
-    );
-    std::process::exit(1);
+fn main() -> std::process::ExitCode {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty());
+    match purge_mcp::serve(
+        std::io::BufReader::new(std::io::stdin()),
+        std::io::stdout().lock(),
+        local_app_data.as_deref().map(std::path::Path::new),
+    ) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("purge-mcp: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }

@@ -1937,7 +1937,7 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     $pw = Join-Path $Work 'm3-payload'
     $rel = Join-Path $pw 'release'; $pub = Join-Path $pw 'ui-publish'
     New-Item -ItemType Directory -Force $rel, (Join-Path $pub 'de-DE') | Out-Null
-    foreach ($n in 'purge-engine.exe', 'purge-broker.exe', 'Purge.exe', 'Purge.pdb', 'xtask.exe') { [IO.File]::WriteAllText((Join-Path $rel $n), $n) }
+    foreach ($n in 'purge-engine.exe', 'purge-broker.exe', 'purge-mcp.exe', 'Purge.exe', 'Purge.pdb', 'xtask.exe') { [IO.File]::WriteAllText((Join-Path $rel $n), $n) }
     foreach ($n in 'Purge.exe', 'Purge.pri', 'Microsoft.WindowsAppRuntime.dll', 'de-DE\Purge.resources.dll') { [IO.File]::WriteAllText((Join-Path $pub $n), "winui $n") }
     # The release broker as New-M3SecPayload checks it (install.ps1 Get-BrokerBuild, review S-A): its staging marker.
     $relMarker = [regex]::Match([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'install\install.ps1')), "BrokerToolkitMarker = '([^']+)'").Groups[1].Value
@@ -1952,6 +1952,7 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $x = Join-Path $pw ("x-" + [guid]::NewGuid().ToString('N').Substring(0, 6))
         Expand-Archive -LiteralPath $z -DestinationPath $x
         Remove-Item -LiteralPath $z -Force
+        Check 'm3 payload: the MCP server is staged beside the engine' (Test-Path -LiteralPath (Join-Path $x 'purge-mcp.exe') -PathType Leaf)
         @(Get-ChildItem -LiteralPath (Join-Path $x 'ui') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring((Join-Path $x 'ui').Length + 1) } | Sort-Object)
     }
     $a = & $uiOf (Join-Path $rel 'Purge.exe'); $b = & $uiOf $rel; $c = & $uiOf $pub

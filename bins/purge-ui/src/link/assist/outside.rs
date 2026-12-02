@@ -1,0 +1,895 @@
+//! Consent and proposal state stay tied to the visible broker scan and the pipe connection.
+
+use purge_model::agent::{AssistOut, AssistOutSchema, ProbeDoc, ProbeSchema, ViewId};
+use purge_model::{AdviceDoc, AdviceItem, AdviceSchema};
+use purge_rpc::assist::{
+    AgentViewParams, BRIDGE_OFF, BridgeAnnotateResult, BridgeDropped, BridgeProbesResult,
+    BridgeScan, BridgeScans, DropWhy, FlagResult,
+};
+use purge_rpc::error::{ErrorObject, INTERNAL_ERROR};
+use purge_rpc::methods::{BridgeCall, CandidateRef, PipeCall, ScanId};
+use purge_rpc::table::CallSet;
+use serde::Serialize;
+use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant};
+
+use super::{
+    Answer, AssistRequest, AssistantUi, BrokerWork, ClientError, Dialog, Link, Model, Reach,
+};
+use crate::mcp_bridge::{Host, Reply, Request};
+
+const SCAN_GONE: &str = "This scan is no longer open for review.";
+const CONSENT: &str = "Ask for the leftover list and wait for the user to allow it.";
+const DECLINED: &str = "The user declined to share the leftover list.";
+const STALE: &str = "The scan changed. Ask for the leftover list again.";
+const BUSY: &str = "Purge is working on this scan. Try again when it finishes.";
+const PROMPT_INTERVAL: Duration = Duration::from_secs(30);
+const LIST_INTERVAL: Duration = Duration::from_secs(1);
+const HOST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(super) struct Outside {
+    host: Option<Host>,
+    retry_at: Option<Instant>,
+    pending: Option<Request>,
+    annotation: Option<Reply>,
+    connection: Option<u64>,
+    last_prompt: Option<Instant>,
+    last_list: Option<Instant>,
+    declined: bool,
+    shared_rev: Option<u32>,
+}
+
+fn ready(a: &AssistantUi) -> bool {
+    a.ready()
+        .is_some_and(|ready| ready.reach == Reach::OutsideClient)
+}
+
+fn encoded(value: impl Serialize) -> Reply {
+    serde_json::to_value(value)
+        .map_err(|_| ErrorObject::protocol(INTERNAL_ERROR, "Could not encode the bridge reply"))
+}
+
+fn view_id(refs: &[CandidateRef], candidate: &CandidateRef) -> Option<ViewId> {
+    refs.iter()
+        .position(|id| id == candidate)
+        .and_then(|i| ViewId::new(u16::try_from(i + 1).ok()?))
+}
+
+impl Outside {
+    pub(super) fn submission_connection(&self) -> Option<u64> {
+        self.pending.as_ref().map(|request| request.connection)
+    }
+
+    pub(super) fn submission_current(&self, connection: u64) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|request| request.connection == connection && self.current(request))
+    }
+
+    fn current(&self, request: &Request) -> bool {
+        request.current()
+            && self.host.as_ref().and_then(Host::connection) == Some(request.connection)
+    }
+
+    fn finish(&mut self, body: Reply) {
+        self.annotation = None;
+        if let Some(request) = self.pending.take() {
+            request.respond(body);
+        }
+    }
+
+    pub(super) fn finish_annotation(&mut self) {
+        if let Some(reply) = self.annotation.take() {
+            self.finish(reply);
+        }
+    }
+
+    pub(super) fn fail_proposal(&mut self) {
+        if self.pending.as_ref().is_some_and(|request| {
+            matches!(
+                &request.call,
+                BridgeCall::BridgeAnnotate(_) | BridgeCall::BridgeProbesSubmit(_)
+            )
+        }) {
+            self.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+        }
+    }
+
+    pub(super) fn reset(&mut self, a: &mut AssistantUi) {
+        self.declined = false;
+        self.shared_rev = None;
+        self.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+        if matches!(a.dialog, Some(Dialog::ShareScan { .. })) {
+            a.dialog = None;
+        }
+    }
+
+    fn settle(&mut self, a: &mut AssistantUi, connection: Option<u64>, now: Instant) -> bool {
+        if self.connection != connection {
+            self.connection = connection;
+            self.shared_rev = None;
+        }
+        if self.pending.as_ref().is_some_and(|request| {
+            Some(request.connection) != connection || !request.current_at(now)
+        }) {
+            self.finish(Err(ErrorObject::runtime(CONSENT)));
+        }
+        if self.pending.is_none() && matches!(a.dialog, Some(Dialog::ShareScan { .. })) {
+            a.dialog = None;
+            return true;
+        }
+        false
+    }
+
+    fn may_ask(&self, now: Instant) -> Result<(), &'static str> {
+        if self.declined {
+            Err(DECLINED)
+        } else if self.shared_rev.is_none()
+            && self
+                .last_prompt
+                .is_some_and(|at| now.saturating_duration_since(at) < PROMPT_INTERVAL)
+        {
+            Err("Purge recently asked about sharing. Try again in a moment.")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_proposal(&self, rev: u32, view_rev: Option<u32>) -> Result<(), &'static str> {
+        match self.shared_rev {
+            None => Err(CONSENT),
+            Some(shared) if shared != rev || view_rev != Some(rev) => Err(STALE),
+            Some(_) => Ok(()),
+        }
+    }
+
+    pub(super) fn proposal_reply(
+        &mut self,
+        a: &AssistantUi,
+        work: BrokerWork,
+        result: &Result<Answer, ClientError>,
+        queued: bool,
+    ) {
+        if !ready(a)
+            || !self
+                .pending
+                .as_ref()
+                .is_some_and(|request| self.current(request))
+        {
+            return;
+        }
+        if matches!(work, BrokerWork::Probes { .. }) && self.annotation.is_some() {
+            self.finish_annotation();
+            return;
+        }
+        let reply = match (self.pending.as_ref().map(|r| &r.call), work, result) {
+            (
+                Some(BridgeCall::BridgeAnnotate(args)),
+                BrokerWork::Annotate(_),
+                Ok(Answer::AgentAnnotated(result)),
+            ) => {
+                let Some(view) = a.pane.view() else {
+                    self.finish(Err(ErrorObject::runtime(STALE)));
+                    return;
+                };
+                let refs = &view.refs;
+                let mut seen = std::collections::HashSet::new();
+                let mut dropped: Vec<_> = args
+                    .advice
+                    .as_slice()
+                    .iter()
+                    .filter_map(|opinion| {
+                        let id = opinion.id;
+                        let why = if refs.get(id.index()).is_none() {
+                            DropWhy::NotInScan
+                        } else if !seen.insert(id) {
+                            DropWhy::Repeated
+                        } else {
+                            return None;
+                        };
+                        Some(BridgeDropped { id, why })
+                    })
+                    .collect();
+                dropped.extend(result.dropped.iter().filter_map(|drop| {
+                    Some(BridgeDropped {
+                        id: view_id(refs, &drop.id)?,
+                        why: drop.why,
+                    })
+                }));
+                encoded(BridgeAnnotateResult {
+                    rev: result.rev,
+                    audit_warning: None,
+                    applied: result
+                        .applied
+                        .iter()
+                        .filter_map(|id| view_id(refs, id))
+                        .collect(),
+                    changed: result
+                        .changed
+                        .iter()
+                        .filter_map(|id| view_id(refs, id))
+                        .collect(),
+                    dropped,
+                })
+            }
+            (
+                Some(BridgeCall::BridgeProbesSubmit(_)),
+                BrokerWork::Probes { .. },
+                Ok(Answer::AgentProbes(result)),
+            ) => encoded(BridgeProbesResult::from(result)),
+            (Some(BridgeCall::BridgeAnnotate(_)), BrokerWork::Annotate(_), _)
+            | (Some(BridgeCall::BridgeProbesSubmit(_)), BrokerWork::Probes { .. }, _) => {
+                Err(ErrorObject::runtime(
+                    "Purge could not apply this proposal. Ask for the leftover list again.",
+                ))
+            }
+            _ => return,
+        };
+        let reply = match &self.pending {
+            Some(request) => {
+                reply.map(|value| record_outcome(a, request.call.method().name(), value))
+            }
+            None => reply,
+        };
+        if queued && reply.is_ok() {
+            self.annotation = Some(reply);
+        } else {
+            self.finish(reply);
+        }
+    }
+}
+
+impl Link {
+    pub(crate) fn outside_retry_at(&self) -> Option<Instant> {
+        self.assist.outside.retry_at
+    }
+
+    pub(super) fn pump_outside(&mut self, model: &mut Model) -> bool {
+        self.pump_outside_at(model, Instant::now())
+    }
+
+    fn pump_outside_at(&mut self, model: &mut Model, now: Instant) -> bool {
+        let a = &mut model.assist;
+        let outside = &mut self.assist.outside;
+        let enabled = ready(a);
+        let unavailable = a.mcp_unavailable;
+        if !enabled {
+            outside.host = None;
+            outside.retry_at = None;
+            outside.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
+            a.mcp_unavailable = false;
+        } else if !a.sample && outside.host.is_none() && outside.retry_at.is_none_or(|at| at <= now)
+        {
+            outside.host = a.outbox.as_ref().and_then(|outbox| {
+                Host::start(outbox.path().parent()?, self.assist.wake.clone()).ok()
+            });
+            a.mcp_unavailable = outside.host.is_none();
+            outside.retry_at = a.mcp_unavailable.then_some(now + HOST_RETRY_INTERVAL);
+        }
+        let request = outside.host.as_ref().map(|host| host.requests.try_recv());
+        if matches!(request, Some(Err(TryRecvError::Disconnected))) {
+            outside.host = None;
+            a.mcp_unavailable = true;
+            outside.retry_at = Some(now + HOST_RETRY_INTERVAL);
+        }
+        let connection = outside.host.as_ref().and_then(Host::connection);
+        let connected = connection.is_some();
+        let mut changed = a.mcp_connected != connected || unavailable != a.mcp_unavailable;
+        a.mcp_connected = connected;
+        changed |= outside.settle(a, connection, now);
+        if let Some(Ok(request)) = request {
+            if Some(request.connection) == connection && request.current() {
+                self.outside_request(model, request);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn outside_request(&mut self, model: &mut Model, request: Request) {
+        let a = &mut model.assist;
+        if !ready(a) {
+            request.respond(Err(ErrorObject::runtime(BRIDGE_OFF)));
+            return;
+        }
+        if matches!(request.call, BridgeCall::BridgeScans(_)) {
+            let now = Instant::now();
+            let last = &mut self.assist.outside.last_list;
+            if last.is_some_and(|at| now.saturating_duration_since(at) < LIST_INTERVAL) {
+                request.respond(Err(ErrorObject::runtime(
+                    "Wait a moment before listing scans again.",
+                )));
+                return;
+            }
+            *last = Some(now);
+        }
+        let Some((scan_id, _)) = self.assist.scan else {
+            let reply = if matches!(request.call, BridgeCall::BridgeScans(_)) {
+                logged(a, "bridge.scans", BridgeScans { scans: Vec::new() })
+            } else {
+                Err(ErrorObject::runtime(SCAN_GONE))
+            };
+            request.respond(reply);
+            return;
+        };
+        if matches!(&request.call, BridgeCall::BridgeView(p) if p.scan_id == scan_id)
+            && let Err(message) = self.assist.outside.may_ask(Instant::now())
+        {
+            request.respond(Err(ErrorObject::runtime(message)));
+            return;
+        }
+        if self.assist.broker.is_some() || self.assist.outside.pending.is_some() {
+            request.respond(Err(ErrorObject::runtime(BUSY)));
+            return;
+        }
+        let call = match &request.call {
+            BridgeCall::BridgeScans(_) => return self.fetch_outside_view(request, scan_id),
+            BridgeCall::BridgeView(p) if p.scan_id == scan_id => {
+                if a.dialog.is_some() || model.flow.dialog_open() {
+                    request.respond(Err(ErrorObject::runtime(BUSY)));
+                } else {
+                    self.fetch_outside_view(request, scan_id);
+                }
+                return;
+            }
+            BridgeCall::BridgeAnnotate(p) => (p.scan_id, p.rev),
+            BridgeCall::BridgeProbesSubmit(p) => (p.scan_id, p.rev),
+            BridgeCall::BridgeFlag(p) => (p.scan_id, p.rev),
+            _ => {
+                request.respond(Err(ErrorObject::runtime(SCAN_GONE)));
+                return;
+            }
+        };
+        let outside = &self.assist.outside;
+        let view = a.pane.view();
+        if call.0 != scan_id {
+            request.respond(Err(ErrorObject::runtime(SCAN_GONE)));
+        } else if let Err(message) = outside.check_proposal(call.1, view.map(|v| v.view.rev)) {
+            request.respond(Err(ErrorObject::runtime(message)));
+        } else if let Some(view) = view {
+            if let Err(error) = record_proposal(a, &request.call) {
+                request.respond(Err(error));
+                return;
+            }
+            let mut out = AssistOut {
+                schema: AssistOutSchema,
+                advice: None,
+                probes: None,
+                flags: Vec::new(),
+                answer: None,
+            };
+            match &request.call {
+                BridgeCall::BridgeAnnotate(p) => {
+                    out.advice = Some(AdviceDoc {
+                        schema: AdviceSchema,
+                        scan_id: scan_id.to_string(),
+                        model: "Outside client".into(),
+                        items: p
+                            .advice
+                            .as_slice()
+                            .iter()
+                            .map(|opinion| AdviceItem {
+                                id: opinion.id.to_string(),
+                                item_fp: String::new(),
+                                verdict: opinion.verdict,
+                                reason: opinion.reason,
+                                confidence: f64::from(opinion.confidence.get()) / 100.0,
+                                note: String::new(),
+                            })
+                            .collect(),
+                    });
+                }
+                BridgeCall::BridgeProbesSubmit(p) => {
+                    out.probes = Some(ProbeDoc {
+                        schema: ProbeSchema,
+                        scan_id: scan_id.to_string(),
+                        model: "Outside client".into(),
+                        probes: p.probes.as_slice().to_vec(),
+                    });
+                }
+                BridgeCall::BridgeFlag(p) => out.flags = p.flags.as_slice().to_vec(),
+                _ => return,
+            }
+            let flag_refs = (!out.flags.is_empty()).then(|| view.refs.clone());
+            let requests = a.pane.on_outside(&a.settings, &out);
+            if let Some(refs) = flag_refs {
+                let mut unticked = Vec::new();
+                for operation in requests {
+                    if let AssistRequest::Untick { id } = operation {
+                        let changed = model.flow.leftovers.assist_untick(&id);
+                        a.pane.on_untick(&id, changed);
+                        if changed && let Some(id) = view_id(&refs, &id) {
+                            unticked.push(id);
+                        }
+                    }
+                }
+                let mut seen = std::collections::HashSet::new();
+                let ignored = out
+                    .flags
+                    .iter()
+                    .filter_map(|flag| {
+                        (!seen.insert(flag.id) || !unticked.contains(&flag.id)).then_some(flag.id)
+                    })
+                    .collect();
+                request.respond(
+                    encoded(FlagResult {
+                        unticked,
+                        ignored,
+                        audit_warning: None,
+                    })
+                    .map(|value| record_outcome(a, "bridge.flag", value)),
+                );
+            } else if requests.is_empty() {
+                request.respond(Err(ErrorObject::runtime(
+                    "Purge did not accept a proposal for this leftover list.",
+                )));
+            } else {
+                self.assist.outside.pending = Some(request);
+                a.requests.extend(requests);
+            }
+        }
+    }
+
+    fn fetch_outside_view(&mut self, request: Request, scan_id: ScanId) {
+        if self.assist_call(
+            PipeCall::AgentView(AgentViewParams { scan_id }),
+            BrokerWork::OutsideView,
+        ) {
+            self.assist.outside.pending = Some(request);
+        } else {
+            request.respond(Err(ErrorObject::runtime(BUSY)));
+        }
+    }
+
+    pub(super) fn outside_view_reply(
+        &mut self,
+        model: &mut Model,
+        result: Result<Answer, ClientError>,
+    ) {
+        let a = &mut model.assist;
+        let outside = &mut self.assist.outside;
+        let Some(request) = outside.pending.as_ref() else {
+            return;
+        };
+        if !ready(a) || !outside.current(request) {
+            outside.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
+            return;
+        }
+        let (Some((scan_id, _)), Ok(Answer::AgentView(view))) = (self.assist.scan, result) else {
+            outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            return;
+        };
+        if view.view.scan_id != scan_id.to_string() || view.view.validate().is_err() {
+            outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            return;
+        }
+        if matches!(request.call, BridgeCall::BridgeScans(_)) {
+            let scan = BridgeScan {
+                scan_id,
+                rev: view.view.rev,
+                app: view.view.app.name,
+                items: (view.view.items.len() + view.view.kept.len()) as u32,
+            };
+            outside.finish(logged(a, "bridge.scans", BridgeScans { scans: vec![scan] }));
+        } else {
+            let app = view.view.app.name.text.clone();
+            if !a.pane.set_outside_view(view) {
+                outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            } else if outside.shared_rev.is_some() {
+                outside.share(a, true);
+            } else if let Err(message) = outside.may_ask(Instant::now()) {
+                outside.finish(Err(ErrorObject::runtime(message)));
+            } else if a.dialog.is_none() && !model.flow.dialog_open() {
+                outside.last_prompt = Some(Instant::now());
+                a.dialog = Some(Dialog::ShareScan {
+                    app,
+                    opened: Default::default(),
+                });
+            } else {
+                outside.finish(Err(ErrorObject::runtime(BUSY)));
+            }
+        }
+    }
+
+    pub(crate) fn outside_consent(&mut self, model: &mut Model, allow: bool) {
+        let scan = model
+            .flow
+            .leftovers
+            .scan()
+            .zip(self.broker.session(super::Owner::Leftovers))
+            .filter(|_| model.flow.leftovers.phase() == super::LeftoversPhase::Review)
+            .map(|(scan, broker)| (scan.scan_id, broker.session()));
+        let outside = &mut self.assist.outside;
+        let current = outside.pending.as_ref().is_some_and(|r| outside.current(r));
+        outside.answer_consent(
+            &model.assist,
+            allow,
+            current && scan.is_some() && self.assist.scan == scan,
+        );
+    }
+}
+
+impl Outside {
+    fn answer_consent(&mut self, a: &AssistantUi, allow: bool, current: bool) {
+        if current && !allow {
+            self.declined = true;
+            self.finish(Err(ErrorObject::runtime(DECLINED)));
+        } else {
+            self.share(a, current);
+        }
+    }
+
+    fn share(&mut self, a: &AssistantUi, current: bool) {
+        if !current || !ready(a) || self.pending.is_none() {
+            self.finish(Err(ErrorObject::runtime(CONSENT)));
+            return;
+        }
+        let Some(view) = a.pane.view() else {
+            self.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            return;
+        };
+        let body = logged(a, "bridge.view", &view.view);
+        if body.is_ok() {
+            self.shared_rev = Some(view.view.rev);
+        }
+        self.finish(body);
+    }
+}
+
+fn logged(a: &AssistantUi, kind: &str, value: impl Serialize) -> Reply {
+    record(a, kind, encoded(value)?)
+}
+
+fn record_proposal(a: &AssistantUi, call: &BridgeCall) -> Result<(), ErrorObject> {
+    let (kind, args) = match call {
+        BridgeCall::BridgeAnnotate(args) => ("bridge.annotate.request", encoded(args)?),
+        BridgeCall::BridgeProbesSubmit(args) => ("bridge.probes_submit.request", encoded(args)?),
+        BridgeCall::BridgeFlag(args) => ("bridge.flag.request", encoded(args)?),
+        _ => unreachable!("only proposals reach the outbox preflight"),
+    };
+    audit(a, kind, &args)
+}
+
+fn record(a: &AssistantUi, kind: &str, result: serde_json::Value) -> Reply {
+    audit(a, kind, &result)?;
+    Ok(result)
+}
+
+fn record_outcome(a: &AssistantUi, kind: &str, mut result: serde_json::Value) -> serde_json::Value {
+    if audit(a, kind, &result).is_err() {
+        result["audit_warning"] =
+            "Purge processed the proposal but could not save its outcome to the outbox.".into();
+    }
+    result
+}
+
+fn audit(a: &AssistantUi, kind: &str, value: &serde_json::Value) -> Result<(), ErrorObject> {
+    a.outbox
+        .as_ref()
+        .filter(|outbox| outbox.record_outside(kind, value.to_string()).is_ok())
+        .map(|_| ())
+        .ok_or_else(|| ErrorObject::runtime(purge_ui_model::assist::text::FAILED_OUTBOX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp_bridge::tests::{McpSession, Profile, WAIT};
+    use purge_rpc::assist::{AgentViewResult, BridgeViewParams};
+    use purge_rpc::error::ErrorData;
+    use purge_ui_model::assist::AssistMode;
+    use std::sync::mpsc::Receiver;
+
+    const CONNECTION: u64 = 7;
+
+    fn model() -> Model {
+        Model::new(
+            crate::prefs::Prefs::default(),
+            crate::model::tests::sample_programs(),
+            true,
+        )
+    }
+
+    fn outside_model(profile: &Profile) -> Model {
+        let mut model = model();
+        model.assist.settings.set_mode(AssistMode::OutsideClient);
+        model.assist.settings.on_consent(true);
+        model.assist.sample = false;
+        model.assist.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::new(
+            profile.outbox(),
+        )));
+        model
+    }
+
+    fn sharing(now: Instant, lifetime: Duration) -> (Outside, AssistantUi, Receiver<Reply>) {
+        let mut a = AssistantUi::new(true);
+        a.settings.set_mode(AssistMode::OutsideClient);
+        a.settings.on_consent(true);
+        let view: AgentViewResult = serde_json::from_str(include_str!(
+            "../../../../../crates/purge-rpc/fixtures/pipe.agent.view.result.json"
+        ))
+        .unwrap();
+        let scan_id = view.view.scan_id.parse().unwrap();
+        a.pane.show_scan(scan_id);
+        assert!(a.pane.set_outside_view(view));
+        a.dialog = Some(Dialog::ShareScan {
+            app: "Git".into(),
+            opened: Default::default(),
+        });
+        let (request, replies) = Request::for_test(
+            BridgeCall::BridgeView(BridgeViewParams { scan_id }),
+            CONNECTION,
+            now + lifetime,
+        );
+        let outside = Outside {
+            connection: Some(CONNECTION),
+            pending: Some(request),
+            last_prompt: Some(now),
+            ..Outside::default()
+        };
+        (outside, a, replies)
+    }
+
+    fn refusal(replies: &Receiver<Reply>, expected: &str) {
+        let error = replies.try_recv().unwrap().unwrap_err();
+        assert!(
+            matches!(error.data, Some(ErrorData::Runtime { message, .. }) if message == expected)
+        );
+    }
+
+    #[test]
+    fn allow_grants_only_the_shared_revision_and_records_the_exact_view() {
+        let (mut outside, mut a, replies) = sharing(Instant::now(), Duration::from_secs(50));
+        let rev = a.pane.view().unwrap().view.rev;
+        assert_eq!(outside.check_proposal(rev, Some(rev)), Err(CONSENT));
+        a.dialog = None;
+        outside.answer_consent(&a, true, true);
+        let received = replies.try_recv().unwrap().unwrap();
+        let entries = a.outbox.as_ref().unwrap().entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].body, received.to_string());
+        assert_eq!(outside.check_proposal(rev, Some(rev)), Ok(()));
+        assert_eq!(outside.check_proposal(rev + 1, Some(rev + 1)), Err(STALE));
+        assert_eq!(outside.check_proposal(rev, Some(rev + 1)), Err(STALE));
+    }
+
+    #[test]
+    fn not_now_and_dismissing_the_dialog_remember_the_decline_until_scan_change() {
+        let now = Instant::now();
+        let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
+        // Both the Not now button and Escape call the same consent callback with allow = false.
+        a.dialog.take();
+        outside.answer_consent(&a, false, true);
+        refusal(&replies, DECLINED);
+        assert_eq!(
+            outside.may_ask(now + Duration::from_secs(60)),
+            Err(DECLINED)
+        );
+        outside.reset(&mut a);
+        assert!(outside.may_ask(now + Duration::from_secs(29)).is_err());
+        assert_eq!(outside.may_ask(now + Duration::from_secs(30)), Ok(()));
+    }
+
+    #[test]
+    fn a_disconnect_or_expiry_closes_the_dialog() {
+        let now = Instant::now();
+        // The runtime timeout is 50 seconds. Also exercise the earlier 90-second boundary.
+        for lifetime in [Duration::from_secs(50), Duration::from_secs(90)] {
+            let (mut outside, mut a, replies) = sharing(now, lifetime);
+            assert!(!outside.settle(
+                &mut a,
+                Some(CONNECTION),
+                now + lifetime - Duration::from_millis(1)
+            ));
+            assert!(outside.settle(&mut a, Some(CONNECTION), now + lifetime));
+            assert!(a.dialog.is_none());
+            refusal(&replies, CONSENT);
+        }
+        let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
+        assert!(outside.settle(&mut a, None, now));
+        assert!(a.dialog.is_none());
+        refusal(&replies, CONSENT);
+    }
+
+    #[test]
+    fn a_reconnect_and_a_new_scan_each_drop_the_grant() {
+        let now = Instant::now();
+        for reconnect in [false, true] {
+            let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
+            let rev = a.pane.view().unwrap().view.rev;
+            outside.answer_consent(&a, true, true);
+            replies.try_recv().unwrap().unwrap();
+            if reconnect {
+                outside.settle(&mut a, Some(CONNECTION + 1), now);
+            } else {
+                outside.reset(&mut a);
+            }
+            assert_eq!(outside.check_proposal(rev, Some(rev)), Err(CONSENT));
+            assert!(outside.may_ask(now).is_err());
+            assert_eq!(outside.may_ask(now + PROMPT_INTERVAL), Ok(()));
+        }
+    }
+
+    #[test]
+    fn real_mcp_client_lists_scans_over_the_windows_bridge() {
+        let profile = Profile::new();
+        let mut model = outside_model(&profile);
+        let mut link = Link::new(|| {});
+        assert!(link.assist.outside.host.is_none());
+        link.pump_outside(&mut model);
+        let host = link.assist.outside.host.take().unwrap();
+        let mut mcp = McpSession::start(&profile);
+        mcp.tool(1, "list_scans", serde_json::json!({}));
+        let request = host.requests.recv_timeout(WAIT).unwrap();
+        link.assist.outside.host = Some(host);
+        link.outside_request(&mut model, request);
+
+        let reply = mcp.reply();
+        let scans = serde_json::json!({"scans": []});
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["structuredContent"], scans);
+        let entries = model.assist.outbox.as_ref().unwrap().entries().unwrap();
+        assert_eq!(entries[0].body, scans.to_string());
+    }
+
+    #[test]
+    fn real_mcp_client_refuses_a_wrong_announcement_secret() {
+        let profile = Profile::new();
+        let (wake, events) = std::sync::mpsc::channel();
+        let host = Host::start(
+            profile.outbox().parent().unwrap(),
+            std::sync::Arc::new(move || {
+                let _ = wake.send(());
+            }),
+        )
+        .unwrap();
+        profile.replace_secret();
+        let mut mcp = McpSession::start(&profile);
+        mcp.tool(1, "list_scans", serde_json::json!({}));
+        let reply = mcp.reply();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+        events
+            .recv_timeout(WAIT)
+            .expect("the client reached the listener");
+        assert!(matches!(host.requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn cancelling_and_reconnecting_cannot_override_a_decline() {
+        let profile = Profile::new();
+        let now = Instant::now();
+        let (mut outside, mut assistant, _) = sharing(now, WAIT);
+        let scan_id: ScanId = assistant.pane.view().unwrap().view.scan_id.parse().unwrap();
+        let host = profile.host();
+        let mut mcp = McpSession::start(&profile);
+
+        mcp.tool(1, "get_leftovers", serde_json::json!({"scan_id": scan_id}));
+        let view_request = host.requests.recv_timeout(WAIT).unwrap();
+        let old_connection = view_request.connection;
+        outside.connection = Some(old_connection);
+        outside.pending = Some(view_request);
+        assistant.dialog.take();
+        outside.answer_consent(&assistant, false, true);
+        let first = mcp.reply();
+        assert_eq!(first["id"], 1);
+        assert_eq!(first["result"]["content"][0]["text"], DECLINED);
+
+        mcp.tool(2, "list_scans", serde_json::json!({}));
+        let waiting = host.requests.recv_timeout(WAIT).unwrap();
+        assert_eq!(waiting.connection, old_connection);
+        outside.pending = Some(waiting);
+        mcp.cancel(2);
+        let deadline = Instant::now() + WAIT;
+        while host.connection().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "cancellation did not close the bridge"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        outside.settle(&mut assistant, None, Instant::now());
+        assert!(outside.pending.is_none());
+
+        mcp.tool(3, "get_leftovers", serde_json::json!({"scan_id": scan_id}));
+        let request = host.requests.recv_timeout(WAIT).unwrap();
+        assert_ne!(request.connection, old_connection);
+        outside.settle(&mut assistant, Some(request.connection), Instant::now());
+        let mut model = model();
+        model.assist = assistant;
+        let mut link = Link::new(|| {});
+        link.assist.scan = Some((scan_id, 1));
+        outside.host = Some(host);
+        link.assist.outside = outside;
+        link.outside_request(&mut model, request);
+
+        let reply = mcp.reply();
+        assert_eq!(reply["id"], 3, "the cancelled call must not get a reply");
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], DECLINED);
+        assert!(model.assist.dialog.is_none());
+    }
+
+    #[test]
+    fn a_failed_host_claim_retries_on_schedule() {
+        let profile = Profile::new();
+        let owner = profile.host();
+        let mut model = outside_model(&profile);
+        let mut link = Link::new(|| {});
+        let now = Instant::now();
+        assert!(link.pump_outside_at(&mut model, now));
+        assert!(model.assist.mcp_unavailable);
+        assert_eq!(link.outside_retry_at(), Some(now + HOST_RETRY_INTERVAL));
+
+        drop(owner);
+        assert!(!link.pump_outside_at(&mut model, now + Duration::from_secs(1)));
+        assert!(link.assist.outside.host.is_none());
+        assert!(link.pump_outside_at(&mut model, now + HOST_RETRY_INTERVAL));
+        assert!(!model.assist.mcp_unavailable);
+        assert!(link.assist.outside.host.is_some());
+        assert!(link.outside_retry_at().is_none());
+    }
+
+    #[test]
+    fn proposal_intent_is_required_and_a_late_outbox_failure_preserves_the_outcome() {
+        let (mut outside, mut assistant, replies) = sharing(Instant::now(), WAIT);
+        let view = assistant.pane.view().unwrap();
+        let scan_id: ScanId = view.view.scan_id.parse().unwrap();
+        let rev = view.view.rev;
+        outside.answer_consent(&assistant, true, true);
+        replies.try_recv().unwrap().unwrap();
+        assistant.dialog.take();
+        let mut model = model();
+        model.assist = assistant;
+        let mut link = Link::new(|| {});
+        link.assist.scan = Some((scan_id, 1));
+        link.assist.outside = outside;
+        let flag = BridgeCall::BridgeFlag(
+            serde_json::from_value(serde_json::json!({
+                "scan_id": scan_id, "rev": rev, "flags": [{"id": "i1", "reason": "user_data"}]
+            }))
+            .unwrap(),
+        );
+
+        let outbox = model.assist.outbox.take().unwrap();
+        let (request, refused) = Request::for_test(flag.clone(), CONNECTION, Instant::now() + WAIT);
+        link.outside_request(&mut model, request);
+        refusal(&refused, purge_ui_model::assist::text::FAILED_OUTBOX);
+        assert!(model.assist.requests.is_empty());
+        assert_eq!(outbox.entries().unwrap().len(), 1);
+
+        model.assist.outbox = Some(outbox.clone());
+        let (request, accepted) = Request::for_test(flag, CONNECTION, Instant::now() + WAIT);
+        link.outside_request(&mut model, request);
+        let outcome = accepted.try_recv().unwrap().unwrap();
+        let entries = outbox.entries().unwrap();
+        assert_eq!(entries[0].kind, "bridge.flag");
+        assert_eq!(entries[0].body, outcome.to_string());
+        assert_eq!(entries[1].kind, "bridge.flag.request");
+        assert_eq!(entries[2].kind, "bridge.view");
+
+        model.assist.outbox = None;
+        let applied = serde_json::json!({"unticked": ["i1"], "ignored": []});
+        let result: FlagResult =
+            serde_json::from_value(record_outcome(&model.assist, "bridge.flag", applied)).unwrap();
+        assert_eq!(result.unticked, vec![ViewId::new(1).unwrap()]);
+        assert!(result.audit_warning.is_some());
+    }
+
+    #[test]
+    fn an_outbox_failure_shares_nothing_and_does_not_grant_access() {
+        let (mut outside, mut a, replies) = sharing(Instant::now(), Duration::from_secs(50));
+        let rev = a.pane.view().unwrap().view.rev;
+        let old = a.outbox.take().unwrap();
+        a.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::with_cap(
+            old.path(),
+            1,
+        )));
+        outside.answer_consent(&a, true, true);
+        refusal(&replies, purge_ui_model::assist::text::FAILED_OUTBOX);
+        assert!(old.entries().unwrap().is_empty());
+        assert_eq!(outside.check_proposal(rev, Some(rev)), Err(CONSENT));
+    }
+}

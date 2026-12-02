@@ -4,7 +4,7 @@
 ; /D defines; the payload defaults below are the repository layout. The version has no default here:
 ; the one version of Purge is [workspace.package] version in the root Cargo.toml, and the script passes
 ; it as /DAppVersion. The preprocessor then refuses to compile a setup whose purge-engine.exe,
-; purge-broker.exe or Purge.exe carries another version (their version resources come from the same
+; purge-broker.exe, purge-mcp.exe or Purge.exe carries another version (their version resources come from the same
 ; Cargo.toml through bins\versioninfo.rs; Purge.exe is the Rust UI, bins\purge-ui).
 ;
 ; Hub (Kaan88/mdhub, docs/COMPLIANCE.md sections 1 and 4) installs and updates Purge by running this
@@ -33,6 +33,9 @@
 #endif
 #ifndef BrokerExe
   #define BrokerExe RepoRoot + "\target\release\purge-broker.exe"
+#endif
+#ifndef McpExe
+  #define McpExe RepoRoot + "\target\release\purge-mcp.exe"
 #endif
 ; Purge.exe: the release build of bins\purge-ui (cargo build --release -p purge-ui), one file.
 #ifndef UiExe
@@ -98,6 +101,8 @@
 #expr CheckExeVersion
 #define PayloadExe BrokerExe
 #expr CheckExeVersion
+#define PayloadExe McpExe
+#expr CheckExeVersion
 #define PayloadExe UiExe
 #expr CheckExeVersion
 
@@ -133,7 +138,7 @@ WizardStyle=modern
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\Purge.exe
 ; A running Purge.exe holds the files the setup replaces. PrepareToInstall (below) first stops Purge's
-; own executables in {app} (Purge.exe, purge-broker.exe, purge-engine.exe, and RestartAgent.exe of an
+; own executables in {app} (Purge.exe, purge-broker.exe, purge-engine.exe, purge-mcp.exe, and RestartAgent.exe of an
 ; earlier WinUI install), window or
 ; not, and refuses any install folder but {autopf}\Purge; Restart Manager stays as the fallback for
 ; anything else that holds a file (a silent setup lets it close those without asking).
@@ -164,13 +169,14 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Source: "{#EngineExe}"; DestDir: "{app}"; Flags: ignoreversion
 ; purge-broker.exe: the only binary that links the executor; Purge.exe starts it elevated.
 Source: "{#BrokerExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#McpExe}"; DestDir: "{app}"; Flags: ignoreversion
 ; Purge.exe: the Rust UI (bins\purge-ui), a single file with no DLLs or resource folders. The broker
 ; serves only <install dir>\Purge.exe (start.rs), so the name never changes.
 Source: "{#UiExe}"; DestDir: "{app}"; DestName: "Purge.exe"; Flags: ignoreversion
 ; The knowledge base below <install dir>\kb, which is where the broker and the engine read it.
 Source: "{#KbDir}\*"; DestDir: "{app}\kb"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; The licence texts that travel with the binaries, next to Purge.exe: Purge's MIT licence, its NOTICE
-; (ported code) and the licences of the Rust crates the three exes link. Plain text; Settings, About,
+; (ported code) and the licences of the Rust crates the exes link. Plain text; Settings, About,
 ; "Third-party notices" opens THIRD-PARTY-NOTICES.txt.
 Source: "{#LicenseTxt}"; DestDir: "{app}"; DestName: "LICENSE"; Flags: ignoreversion
 Source: "{#NoticeTxt}"; DestDir: "{app}"; DestName: "NOTICE"; Flags: ignoreversion
@@ -214,6 +220,7 @@ const
   UiImage = 'Purge.exe';
   BrokerImage = 'purge-broker.exe';
   EngineImage = 'purge-engine.exe';
+  McpImage = 'purge-mcp.exe';
   RestartAgentImage = 'RestartAgent.exe';
 
 type
@@ -377,7 +384,7 @@ begin
   end;
 end;
 
-{ The executables of Purge in its install folder: the UI, the broker and the engine, and
+{ The executables of Purge in its install folder and
   RestartAgent.exe, which the earlier WinUI app's Windows App SDK publish put next to Purge.exe (an
   update over such an install may still find it; it runs only for AppInstance.Restart, which Purge
   never called). The setup stops nothing else, so a /DIR that
@@ -385,11 +392,12 @@ end;
   folder anyway). }
 function AppImageNames: TArrayOfString;
 begin
-  SetArrayLength(Result, 4);
+  SetArrayLength(Result, 5);
   Result[0] := UiImage;
   Result[1] := BrokerImage;
   Result[2] := EngineImage;
-  Result[3] := RestartAgentImage;
+  Result[3] := McpImage;
+  Result[4] := RestartAgentImage;
 end;
 
 function IsAppImage(const Name: String; const Images: TArrayOfString): Boolean;
@@ -664,6 +672,8 @@ begin
     StopPurgeImage(BrokerImage);
   if ImageInUse(AppDir + '\' + EngineImage) then
     StopPurgeImage(EngineImage);
+  if ImageInUse(AppDir + '\' + McpImage) then
+    StopPurgeImage(McpImage);
   if not WaitImagesFree(AppDir) then
     Result := 'Purge could not be closed. Close Purge, then run Setup again.';
 end;
@@ -697,6 +707,7 @@ begin
     StopPurgeImage(UiImage);
     StopPurgeImage(BrokerImage);
     StopPurgeImage(EngineImage);
+    StopPurgeImage(McpImage);
 
     RemoveEventLogSource;
 

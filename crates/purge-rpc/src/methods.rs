@@ -46,8 +46,8 @@ use serde_json::value::RawValue;
 
 use crate::assist::{
     AgentViewParams, AgentViewResult, AnnotateParams, AnnotateResult, BridgeAnnotateParams,
-    BridgeAnnotateResult, BridgeHello, BridgeProbesResult, BridgeScans, BridgeViewParams,
-    FlagParams, FlagResult, ProbesParams, ProbesResult,
+    BridgeAnnotateResult, BridgeHello, BridgeHelloParams, BridgeProbesResult, BridgeScans,
+    BridgeViewParams, FlagParams, FlagResult, ProbesParams, ProbesResult,
 };
 use crate::error::ErrorObject;
 use crate::frame::{NotificationLine, RequestId};
@@ -1982,7 +1982,7 @@ call_set!(
     /// M6: a request to Purge.exe over its assistant pipe, from `purge-mcp.exe`. `Read` and `Propose`
     /// methods only, by view id.
     BridgeCall, Transport::Bridge, "bridge", {
-        BridgeHello(NoParams) -> BridgeHello,
+        BridgeHello(BridgeHelloParams) -> BridgeHello,
         BridgeScans(NoParams) -> BridgeScans,
         BridgeView(BridgeViewParams) -> AgentView,
         BridgeAnnotate(BridgeAnnotateParams) -> BridgeAnnotateResult,
