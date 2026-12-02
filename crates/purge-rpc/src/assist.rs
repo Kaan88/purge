@@ -35,6 +35,21 @@ pub const MAX_ANNOTATE_CALLS: u32 = 4;
 pub const MAX_PROBE_CALLS: u32 = 4;
 /// Minimum batch reply time on the broker pipe and on the outside-client bridge.
 pub const PROBE_ANSWER_MIN: Duration = Duration::from_secs(1);
+
+/// Time left until the next whole second since dispatch, with a one-second minimum.
+#[must_use]
+pub fn probe_answer_delay(elapsed: Duration) -> Duration {
+    if elapsed < PROBE_ANSWER_MIN {
+        return PROBE_ANSWER_MIN - elapsed;
+    }
+    let fraction = elapsed.subsec_nanos();
+    if fraction == 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_nanos(u64::from(1_000_000_000 - fraction))
+    }
+}
+
 /// Most opinions in one `annotate` call: one per item of a full view.
 pub const MAX_ADVICE: usize = MAX_VIEW_ITEMS + MAX_VIEW_KEPT;
 /// The bridge protocol's version, in `bridge.hello`.
@@ -264,7 +279,8 @@ pub struct AnnotateResult {
     pub applied: Vec<CandidateRef>,
     /// The opinions not applied.
     pub dropped: Vec<Dropped>,
-    /// The candidates whose band went down because of a note (a band never goes up, A1).
+    /// Reserved for wire compatibility. Broker annotations are display-only, so this is empty.
+    /// Clients should use `applied` for notes and `rev` to know when to reload the scan.
     pub changed: Vec<CandidateRef>,
 }
 
@@ -465,6 +481,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn probe_replies_wait_until_a_whole_second() {
+        for (elapsed_ms, delay_ms) in [
+            (0, 1000),
+            (750, 250),
+            (1000, 0),
+            (1001, 999),
+            (2600, 400),
+            (3000, 0),
+        ] {
+            assert_eq!(
+                probe_answer_delay(Duration::from_millis(elapsed_ms)),
+                Duration::from_millis(delay_ms),
+            );
+        }
+    }
 
     #[test]
     fn bounded_lists_refuse_empty_and_long() {
