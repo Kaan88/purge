@@ -1,5 +1,5 @@
-//! Synthetic events built from the layouts (`layouts.rs`), for tests here and in the broker: there is
-//! no real capture before the VM run (§4 M5-PARSE). A payload is written field by field as the
+//! Synthetic events built from the layouts (`layouts.rs`), for tests here and in the broker.
+//! A payload is written field by field as the
 //! layout says, so a test reads exactly what the decoder expects, and a test that breaks a payload
 //! knows where each field is.
 
@@ -82,7 +82,6 @@ pub fn sample_values(layout: &Layout) -> Vec<(&'static str, V<'static>)> {
             V::S(r"\Device\HarddiskVolume3\Windows\System32\cmd.exe"),
         ),
         ("FileKey", V::N(0xffff_a000_0000_1000)),
-        ("ExtraInformation", V::N(1)),
         ("InfoClass", V::N(13)),
         ("FilePath", V::S(r"\Device\HarddiskVolume3\Temp\a.txt")),
         ("FileName", V::S(r"\Device\HarddiskVolume3\Temp\b.txt")),
@@ -196,13 +195,13 @@ pub fn new_file(pid: u32, path: &str, dir: bool) -> Ev {
     )
 }
 
-/// `DeletePath` v1 with the delete disposition set (`FileDispositionInformation`, `TRUE`).
+/// `DeletePath` v1 for a `FileDispositionInformation` request as seen on 26100.1742.
 #[must_use]
 pub fn delete(pid: u32, key: u64, path: &str) -> Ev {
-    disposition(pid, key, path, 13, 1)
+    disposition(pid, key, path, 13, 0)
 }
 
-/// `DeletePath` v1 with a disposition of class `info_class` and value `extra`.
+/// `DeletePath` v1 of class `info_class` with the raw `ExtraInformation` field.
 #[must_use]
 pub fn disposition(pid: u32, key: u64, path: &str, info_class: u32, extra: u64) -> Ev {
     ev(
@@ -220,7 +219,7 @@ pub fn disposition(pid: u32, key: u64, path: &str, info_class: u32, extra: u64) 
     )
 }
 
-/// `SetLinkPath` v1 of the file `key`, named `path`.
+/// `SetLinkPath` v1 for file `key` with the new link at `path`.
 #[must_use]
 pub fn link(pid: u32, key: u64, path: &str) -> Ev {
     ev(
@@ -237,7 +236,7 @@ pub fn link(pid: u32, key: u64, path: &str) -> Ev {
     )
 }
 
-/// `RenamePath` v1 of the file `key`, named `path`.
+/// `RenamePath` v1 for file `key` with destination `path`.
 #[must_use]
 pub fn rename(pid: u32, key: u64, path: &str) -> Ev {
     ev(

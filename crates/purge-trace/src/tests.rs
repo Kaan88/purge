@@ -1,6 +1,8 @@
 //! Whole streams through the reducer: the made-up NSIS uninstall reduced to a golden document, and
 //! the cases of T2 (foreign events), T3 (the tree) and T7 (hostile payloads, never a panic).
 
+use std::cell::{Cell, RefCell};
+
 use purge_model::{
     FileTime, MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceDoc, TraceReason, TraceRoute, TraceState,
     TraceTarget,
@@ -10,6 +12,7 @@ use serde_json::json;
 use crate::fixture::{self, Ev, V};
 use crate::layouts::{KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, LAYOUTS};
 use crate::raw::{Guid, RawEvent};
+use crate::record::Reader;
 use crate::reduce::{Config, Reducer, reduce};
 use crate::store::{MAX_MEMORY, eq_fold};
 use crate::tree::{Root, Rules};
@@ -121,9 +124,8 @@ fn nsis() -> Vec<Ev> {
         // A key object never seen opened, and an application hive: unresolved, not guessed.
         fixture::key_delete(AU, 0xF, 0),
         fixture::key_open(AU, true, 0, 0x10, 1, "", r"\REGISTRY\A\{a}\Settings"),
-        // cmd /c del, a helper: its removal counts.
+        // cmd /c del, a helper. The VM saw no DeletePath for this route.
         fixture::start(AU, CMD, 70, AU, &v(r"Windows\System32\cmd.exe")),
-        fixture::delete(CMD, 10, &v(r"Program Files\Tool\service.log")),
         fixture::stop(CMD, 70),
         // The survey page: a foreign child, and nothing of it is recorded.
         fixture::start(
@@ -162,7 +164,7 @@ fn a_whole_nsis_uninstall_reduces_to_the_golden_trace() {
             {"target": {"type": "RegKey", "path": r"HKLM\SOFTWARE\Tool\Uninstall"}, "by": "Au_.exe"}
         ],
         "cleared": [
-            {"target": {"type": "Path", "path": r"C:\Program Files\Tool"}, "removed": 5,
+            {"target": {"type": "Path", "path": r"C:\Program Files\Tool"}, "removed": 4,
              "by": "Au_.exe"},
             {"target": {"type": "Path", "path": r"C:\Program Files\Tool\plugins"}, "removed": 1,
              "by": "Au_.exe"},
@@ -183,7 +185,7 @@ fn a_whole_nsis_uninstall_reduces_to_the_golden_trace() {
     let s = doc.summary();
     assert_eq!(
         (s.state, s.changes, s.processes),
-        (TraceState::Watched, 3 + 12, 3)
+        (TraceState::Watched, 3 + 11, 3)
     );
 }
 
@@ -302,18 +304,18 @@ fn a_foreign_child_and_its_children_are_never_in_the_tree() {
     assert_eq!((doc.foreign_children, doc.processes), (1, 1));
 }
 
-/// T3: `cmd /c del` is a helper: what it removes is recorded.
+/// T3: a Windows helper joins the tree and its observed removal is attributed to it.
 #[test]
 fn a_helper_child_is_in_the_tree() {
     let doc = run(
         &[
-            fixture::start(ROOT, CMD, 70, ROOT, &v(r"Windows\SysWOW64\cmd.exe")),
+            fixture::start(ROOT, CMD, 70, ROOT, &v(r"Windows\SysWOW64\rundll32.exe")),
             fixture::delete(CMD, 1, &v(r"Program Files\Tool\a.dll")),
         ],
         0,
     );
     assert_eq!(doc.cleared.len(), 1);
-    assert_eq!(doc.cleared[0].by, "cmd.exe");
+    assert_eq!(doc.cleared[0].by, "rundll32.exe");
     assert_eq!((doc.processes, doc.foreign_children), (2, 0));
 }
 
@@ -377,87 +379,96 @@ fn the_medium_route_without_its_root_is_not_watched() {
     assert_eq!(doc.created[0].by, "uninst.exe");
 }
 
-/// Review S2: a rename records neither name (counted unresolved) until the VM settles which name
-/// `RenamePath` carries.
 #[test]
-fn a_rename_records_neither_name() {
-    let doc = run(
-        &[
-            fixture::rename(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
-            fixture::name(ROOT, 7, &v(r"Users\u\AppData\Local\Temp\a.dll.del")),
-        ],
-        0,
+fn renames_probe_only_a_known_previous_name() {
+    let events = [
+        fixture::name(ROOT, 7, &v(r"staging\stale.dll")),
+        fixture::name(ROOT, 7, &v(r"staging\a.dll")),
+        fixture::rename(ROOT, 7, &v(r"Tool\a.dll")),
+        fixture::name(ROOT, 7, &v(r"Tool\a.dll")),
+        fixture::name(ROOT, 8, &v(r"Tool\b.dll")),
+        fixture::rename(ROOT, 8, &v(r"Temp\b.dll")),
+        // A foreign name event does not supply the old path, and a name event after the
+        // rename cannot retroactively supply it either.
+        fixture::name(OTHER, 9, &v(r"Tool\foreign.dll")),
+        fixture::rename(ROOT, 9, &v(r"Tool\c.dll")),
+        fixture::name(ROOT, 9, &v(r"Tool\c.dll")),
+    ];
+    let probes = RefCell::new(Vec::new());
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        probes.borrow_mut().push(t.path().to_owned());
+        // The source of the move into Tool could have been recreated after the rename.
+        t.path() == r"C:\staging\a.dll"
+    });
+    let paths: Vec<_> = doc.created.iter().map(|c| c.target.path()).collect();
+    assert_eq!(
+        paths,
+        [r"C:\Tool\a.dll", r"C:\Temp\b.dll", r"C:\Tool\c.dll"]
     );
-    assert!(doc.created.is_empty() && doc.cleared.is_empty());
-    assert_eq!(doc.unresolved, 1);
+    assert_eq!(probes.into_inner(), [r"C:\staging\a.dll", r"C:\Tool\b.dll"]);
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+    assert_eq!(doc.cleared[0].removed, 1);
+    assert_eq!(doc.unresolved, 0);
+    assert_eq!(doc.validate(), Ok(()));
 }
 
-/// Review S1: a hard link's new name is the `NameCreate` of the same file on the same thread
-/// before that thread's next file operation; the wait ends there, or when the process stops, so a
-/// later open is never taken for a creation.
 #[test]
-fn a_link_waits_for_its_name_only_on_its_thread_and_briefly() {
+fn a_link_records_its_own_path_immediately() {
     let doc = run(
         &[
-            fixture::link(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
-            fixture::name(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
-            fixture::name(ROOT, 9, &v(r"Users\u\other.txt")),
-            fixture::name(ROOT, 7, &v(r"Users\u\a-link.dll")),
+            fixture::name(ROOT, 7, &v(r"Tool\original.dll")),
+            fixture::link(ROOT, 7, &v(r"Tool\link.dll")),
         ],
         0,
     );
     assert_eq!(doc.created.len(), 1);
-    assert_eq!(doc.created[0].target.path(), r"C:\Users\u\a-link.dll");
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\link.dll");
+    assert!(doc.cleared.is_empty());
     assert_eq!(doc.unresolved, 0);
-    let mut other_thread = fixture::name(ROOT, 7, &v(r"Users\u\b.dll"));
-    other_thread.pid = CMD; // logged by another thread (and process): not the link's name
-    let doc = run(
-        &[
-            fixture::start(ROOT, CMD, 70, ROOT, &v(r"Windows\System32\cmd.exe")),
-            fixture::link(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
-            other_thread,
-            // The thread's next file operation ends the wait.
-            fixture::new_file(ROOT, &v(r"Users\u\made.txt"), false),
-            fixture::name(ROOT, 7, &v(r"Users\u\opened-later.dll")),
-            // And so does the process's stop.
-            fixture::link(CMD, 8, &v(r"Program Files\Tool\b.dll")),
-            fixture::stop(CMD, 70),
-        ],
-        0,
-    );
-    let paths: Vec<&str> = doc.created.iter().map(|c| c.target.path()).collect();
-    assert_eq!(paths, [r"C:\Users\u\made.txt"]);
-    assert_eq!(doc.unresolved, 2);
 }
 
-/// Review S3: a file, folder or key counts as removed only if it is gone at the end; a delete taken
-/// back does not count (class 13 `FALSE`, class 64 without bit 0), one set again does; an unknown
-/// class is unresolved.
 #[test]
-fn only_what_is_gone_counts_and_a_take_back_uncounts() {
+fn a_rename_consumes_the_name_create() {
+    let events = [
+        fixture::name(ROOT, 7, &v(r"Tool\a.dll")),
+        fixture::rename(ROOT, 7, &v(r"Tool\A.dll")),
+        // With no intervening NameCreate, the source of the second rename is unknown.
+        fixture::rename(ROOT, 7, &v(r"Temp\a.dll")),
+    ];
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        panic!("no source needs probing: {t:?}");
+    });
+    assert_eq!(doc.created.len(), 2);
+    assert!(doc.cleared.is_empty());
+}
+
+#[test]
+fn only_proven_absence_counts_for_a_disposition_request() {
     let docs = |exists: &dyn Fn(&TraceTarget) -> bool| {
         let events = [
             fixture::delete(ROOT, 1, &v(r"Users\u\Documents\Vendor\Projects")),
             fixture::delete(ROOT, 2, &v(r"Users\u\Documents\Vendor\a.txt")),
-            fixture::disposition(ROOT, 3, &v(r"Users\u\Documents\Vendor\b.txt"), 64, 0x3),
-            fixture::disposition(ROOT, 3, &v(r"Users\u\Documents\Vendor\b.txt"), 64, 0x2),
-            fixture::disposition(ROOT, 4, &v(r"Users\u\Documents\Vendor\c.txt"), 13, 1),
+            // The VM logged just the request for a set-then-cleared disposition.
+            fixture::disposition(ROOT, 3, &v(r"Users\u\Documents\Vendor\b.txt"), 64, 0),
             fixture::disposition(ROOT, 4, &v(r"Users\u\Documents\Vendor\c.txt"), 13, 0),
-            fixture::disposition(ROOT, 4, &v(r"Users\u\Documents\Vendor\c.txt"), 13, 1),
-            fixture::disposition(ROOT, 5, &v(r"Users\u\Documents\Vendor\d.txt"), 99, 1),
+            fixture::disposition(ROOT, 5, &v(r"Users\u\Documents\Vendor\d.txt"), 99, 0),
+            // A nonzero ExtraInformation field cannot override the probe either.
+            fixture::disposition(ROOT, 6, &v(r"Users\u\Documents\Vendor\e.txt"), 64, 2),
         ];
         let doc = reduce(config(), events.iter().map(Ev::raw), 0, exists);
         assert_eq!(doc.validate(), Ok(()));
         doc
     };
-    // The failed RMDir of `Projects` (it still holds files) does not count.
-    let doc = docs(&|t: &TraceTarget| t.path().ends_with("Projects"));
+    let doc = docs(&|t: &TraceTarget| {
+        // Projects still holds files, b.txt and c.txt survived the clears.
+        t.path().ends_with("Projects")
+            || t.path().ends_with(r"\b.txt")
+            || t.path().ends_with(r"\c.txt")
+    });
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].target.path(), r"C:\Users\u\Documents\Vendor");
-    assert_eq!(
-        doc.cleared[0].removed, 2,
-        "a.txt and c.txt; b.txt was taken back"
-    );
+    assert_eq!(doc.cleared[0].removed, 2, "a.txt and e.txt are absent");
     assert_eq!(doc.unresolved, 1, "class 99");
     // Nothing gone: no entry at all.
     let doc = docs(&|_: &TraceTarget| true);
@@ -468,19 +479,105 @@ fn only_what_is_gone_counts_and_a_take_back_uncounts() {
 /// attributed to the logging process.
 #[test]
 fn a_file_event_issued_by_another_thread_is_unresolved() {
-    let mut e = fixture::new_file(ROOT, &v(r"Users\u\x.txt"), false);
-    let l = e.layout;
-    e.payload = fixture::payload(
-        l,
-        8,
-        &[
-            ("IssuingThreadId", V::N(77)),
-            ("FileName", V::S(&v(r"Users\u\x.txt"))),
-        ],
+    let path = v(r"Users\u\x.txt");
+    let mut r = Reducer::new(config());
+    r.push(&fixture::name(ROOT, 7, &v(r"Users\u\old.txt")).raw());
+    for event in [
+        fixture::new_file(ROOT, &path, false),
+        fixture::delete(ROOT, 7, &path),
+        fixture::rename(ROOT, 7, &path),
+        fixture::link(ROOT, 7, &path),
+    ] {
+        let mut raw = event.raw();
+        raw.tid += 1;
+        r.push(&raw);
+    }
+    let doc = r.finish(0, &all_gone);
+    assert!(doc.created.is_empty() && doc.cleared.is_empty());
+    assert_eq!(doc.unresolved, 4);
+}
+
+fn replay_vm(recording: &[u8], exists: &dyn Fn(&TraceTarget) -> bool) -> TraceDoc {
+    let mut reader = Reader::new(recording).unwrap();
+    let events = reader.read_all().unwrap();
+    let mut config = config();
+    config.devices.clone_from(&reader.header().devices);
+    if let Root::Known { pid, .. } = &mut config.root {
+        // These excerpts only contain file events of the recording's workload process.
+        *pid = events[0].pid;
+    }
+    let doc = reduce(config, events.iter().map(|e| e.raw()), 0, exists);
+    assert_eq!(doc.validate(), Ok(()));
+    assert_eq!(
+        (doc.state, doc.unparsed, doc.unresolved),
+        (TraceState::Watched, 0, 0)
     );
-    let doc = run(&[e], 0);
+    doc
+}
+
+#[test]
+fn vm_disposition_requests_reconcile_with_dispo_json() {
+    let probes = Cell::new(0);
+    let doc = replay_vm(include_bytes!("../fixtures/vm-dispositions.rec"), &|t| {
+        probes.set(probes.get() + 1);
+        matches!(
+            t.path().rsplit('\\').next().unwrap(),
+            "a-ex-set-then-clear.txt"
+                | "c-legacy-set-then-clear.txt"
+                | "j-ex-set-then-clear-posix.txt"
+        )
+    });
+    assert_eq!(probes.get(), 9);
     assert!(doc.created.is_empty());
-    assert_eq!(doc.unresolved, 1);
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\m5dispo");
+    assert_eq!(doc.cleared[0].removed, 6);
+}
+
+#[test]
+fn vm_renames_and_link_replay_as_destinations() {
+    let probes = RefCell::new(Vec::new());
+    let doc = replay_vm(include_bytes!("../fixtures/vm-renames-links.rec"), &|t| {
+        probes
+            .borrow_mut()
+            .push(t.path().rsplit('\\').next().unwrap().to_owned());
+        false
+    });
+    let dir = r"C:\cr\out\m5\probe-a\m5probe-work\d";
+    let paths: Vec<_> = doc
+        .created
+        .iter()
+        .map(|c| c.target.path().strip_prefix(dir).unwrap())
+        .collect();
+    assert_eq!(paths, [r"\b.txt", r"\sub\b2.txt", r"\y.txt", r"\c.txt"]);
+    // The intermediate b.txt was introduced by the tree's first rename.
+    assert_eq!(probes.into_inner(), ["a.txt", "x.txt"]);
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), dir);
+    assert_eq!(doc.cleared[0].removed, 2);
+}
+
+#[test]
+fn rename_source_names_share_the_memory_budget() {
+    let mut reducer = Reducer::new(config());
+    let long = v(&"a".repeat(30_000));
+    let mut event = fixture::name(ROOT, 1, &long);
+    reducer.push(&event.raw());
+    let one_name = reducer.memory_used();
+    assert!(one_name >= 30_000);
+    reducer.push(&event.raw());
+    assert_eq!(reducer.memory_used(), one_name);
+
+    for key in 2..=2_500u64 {
+        event.payload[..8].copy_from_slice(&key.to_le_bytes());
+        reducer.push(&event.raw());
+    }
+    assert!(reducer.memory_used() <= MAX_MEMORY);
+    assert!(reducer.memory_used() + one_name > MAX_MEMORY);
+    let doc = reducer.finish(0, &all_gone);
+    assert_eq!(doc.state, TraceState::WatchedWithGaps);
+    assert!(doc.unresolved > 0);
+    assert_eq!(doc.validate(), Ok(()));
 }
 
 /// Review B1: hostile volumes of long names stay within the memory budget; past it the reducer
@@ -537,21 +634,6 @@ fn removing_what_the_tree_made_counts_nothing() {
             fixture::key_open(ROOT, true, 0, 0xA, 1, "", r"\REGISTRY\MACHINE\SOFTWARE\Tmp"),
             fixture::value_delete(ROOT, 0xA, "v", 0),
             fixture::key_delete(ROOT, 0xA, 0),
-            // A delete taken back (disposition FALSE) is no removal.
-            {
-                let mut e = fixture::delete(ROOT, 2, &v(r"Users\u\keep.txt"));
-                let l = e.layout;
-                e.payload = fixture::payload(
-                    l,
-                    8,
-                    &[
-                        ("FileKey", V::N(2)),
-                        ("ExtraInformation", V::N(0)),
-                        ("FilePath", V::S(&v(r"Users\u\keep.txt"))),
-                    ],
-                );
-                e
-            },
         ],
         0,
     );
@@ -814,11 +896,14 @@ impl Rng {
 #[test]
 fn pending_removals_bound_the_number_of_end_of_watch_probes() {
     use crate::reduce::MAX_REMOVALS;
-    use std::cell::Cell;
 
     let mut reducer = Reducer::new(config());
-    for i in 0..MAX_REMOVALS + 1 {
+    for i in 0..MAX_REMOVALS - 1 {
         reducer.push(&fixture::delete(ROOT, i as u64, &v(&format!(r"leftovers\{i}"))).raw());
+    }
+    for i in MAX_REMOVALS - 1..=MAX_REMOVALS {
+        reducer.push(&fixture::name(ROOT, i as u64, &v(&format!(r"leftovers\{i}"))).raw());
+        reducer.push(&fixture::rename(ROOT, i as u64, &v(&format!(r"moved\{i}"))).raw());
     }
     let probes = Cell::new(0);
     let doc = reducer.finish(0, &|_| {

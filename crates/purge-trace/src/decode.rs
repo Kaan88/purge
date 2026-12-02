@@ -46,37 +46,36 @@ pub enum Event {
         /// The name (`\Device\…`).
         name: Option<String>,
     },
-    /// Kernel-File `DeletePath`: a delete disposition was set or taken back on a file or directory.
+    /// Kernel-File `DeletePath`: a delete disposition was requested on a file or directory.
     FileDelete {
         /// The file's key.
         file_key: u64,
         /// `FileDispositionInformation` (13) or `FileDispositionInformationEx` (64).
         info_class: u32,
-        /// The disposition: for class 13 non-zero sets it (`DeleteFile = TRUE`); for class 64 bit 0
-        /// (`FILE_DISPOSITION_DELETE`) does.
+        /// The raw `ExtraInformation` field. On build 26100.1742 it was zero for every request,
+        /// including those that removed the target.
         extra: u64,
         /// The thread that issued the request (v1); the logging thread should be the same.
         issuing_tid: Option<u32>,
         /// The path.
         path: Option<String>,
     },
-    /// Kernel-File `RenamePath`: the file `file_key` is being renamed. Which name `path` is (old or
-    /// new) is settled in the VM run; until then the reducer records neither.
+    /// Kernel-File `RenamePath`: the file `file_key` is being renamed to `path`.
     FileRename {
         /// The file's key.
         file_key: u64,
         /// The issuing thread (v1).
         issuing_tid: Option<u32>,
-        /// The path as logged.
+        /// The destination name.
         path: Option<String>,
     },
-    /// Kernel-File `SetLinkPath`: a hard link to `path` is being made.
+    /// Kernel-File `SetLinkPath`: a hard link is being made at `path`.
     FileLink {
         /// The file's key.
         file_key: u64,
         /// The issuing thread (v1).
         issuing_tid: Option<u32>,
-        /// The path as logged (taken as the existing file).
+        /// The new link's name.
         path: Option<String>,
     },
     /// Kernel-File `CreateNewFile`: a file or directory that did not exist was created.

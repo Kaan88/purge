@@ -142,10 +142,18 @@ admin-only fp store with the fingerprint.
   "omitted":  {"created": 0, "cleared": 0} }
 ```
 
-- `created`: a file or directory from CreateNewFile, or a key from CreateKey with disposition "created new" and a
-  success status. A rename's new name counts as created, its old name as removed.
+- `created`: a file or directory from CreateNewFile, a key from a successful CreateKey with disposition
+  "created new", or the destination named by a member's RenamePath or SetLinkPath.
 - `cleared`: the direct parent (directory or key) of something the tree removed (file, directory, key, value),
-  with how many direct children were removed. Only the direct parent, never an ancestor further up.
+  with how many direct children were removed. DeletePath of class 13 or 64 requests a removal regardless of
+  ExtraInformation. RenamePath requests removal of its old name when an earlier member NameCreate supplied
+  it for the same FileKey. A file, directory or key counts only when the end-of-watch probe proves it absent.
+  A value counts on successful DeleteValueKey. A child the tree created contributes no removal.
+- On Windows build 26100.1742, delete-on-close and `cmd del` can remove files without logging DeletePath.
+  This is a coverage limit of the watch. It does not raise a trace gap.
+- The latest canonical NameCreate for a file key is held only for member events and consumed on rename.
+  Cached file names share the 64 MiB reducer budget. Target indexes store hashes and compare the stored
+  paths case-insensitively.
 - Targets are in the engine's canonical spelling. `\Device\HarddiskVolumeN\…` is mapped through the drive table
   read at session start (`QueryDosDeviceW`); `\REGISTRY\MACHINE` → `HKLM`, `\REGISTRY\USER\<SID>` → `HKU\<SID>`
   (and `<SID>_Classes`). Anything else (another device, an application hive `\REGISTRY\A\…`, a network path) is
@@ -306,7 +314,8 @@ version and counted when unknown.
 - Every measurement: recall uplift on NSIS and custom uninstallers, the danger and precision gates with trace
   evidence, the cost of watching on the uninstall's run time, losses under load.
 - Lifting `TRACE_TIER_CAP` (a decision after those numbers).
-- Real captured event streams as fixtures (recorded in the VM with `etw_record`).
+- Full recorded NSIS uninstall streams as fixtures. The post-VM reducer tests replay small excerpts of the
+  disposition and rename/link probes.
 - Following the Windows Installer service for MSI products.
 - USN bracketing (ENGINE_PLAN §6.1 puts it in the M5 row; USN as a whole is M7).
 - Watching installs (M7).

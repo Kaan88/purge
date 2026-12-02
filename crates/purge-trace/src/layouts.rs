@@ -244,7 +244,8 @@ const STOP_V2: &[Field] = &[
 ];
 
 const NAME_V0: &[Field] = &[f("FileKey", Ptr), f("FileName", Utf16)];
-/// DeletePath, RenamePath and SetLinkPath share their layouts.
+/// DeletePath, RenamePath and SetLinkPath share their layouts. On build 26100.1742 the
+/// rename and link paths were destinations, and DeletePath's ExtraInformation was always zero.
 const PATH_V0: &[Field] = &[
     f("Irp", Ptr),
     f("ThreadId", Ptr),
