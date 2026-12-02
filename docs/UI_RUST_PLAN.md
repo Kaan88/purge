@@ -147,6 +147,18 @@ What the rig relies on (UI-RIG, 2026-11-25):
   page, once the uninstaller has run, shows the bar "The uninstaller has finished. …" with a `BarButton_n` "Find
   leftovers" and no close button. Quarantine: `EmptyQuarantineButton` "Empty quarantine…" (disabled while nothing
   is held); its confirmation is the broker's own purge dialog.
+- **Leftover rows of M4 (M4-LEFTOVERS-UI, docs/M4_PLAN.md F4 to F6).** Leftovers: a click (Invoke), Space or
+  Enter on `Item_n` ticks or unticks that row and keeps the other ticks; a row that cannot be ticked (kept,
+  report-only, another user's, protected, refused) only comes into the detail pane; the arrows move without
+  ticking. Groups: "Tidy-up" (closed at first, no `GroupTick_n`), then the sections "Protected", "Report only" and
+  "Other users" (rows sorted by user, each named "In <user>'s profile"). A kept row's chip is "Kept" and its name
+  says "kept". The detail pane adds `DNote_n` (another user's, "Kept by your rule", new kind of leftover, knowledge
+  pack, Tidy-up), for a report-only row whose place Windows has a page for `DHintText` and the link
+  `DHintSettingsLink` "Open Settings" (Windows Security, Network, Apps, Default apps), and
+  `KeepAlwaysButton` "Always keep this" for a row that can be kept. Settings, under "Leftovers": the card
+  `CardKeep` "Always keep" with `KeepRuleList` ("n rules", or why there are none), `KeepRuleText_n` ("Folder ·
+  C:\…") and `KeepRuleRemove_n` "Remove"; the card `CardPacks` "Knowledge packs" with `KbPackList` ("n packs") and
+  `KbPackText_n` ("<title> · version <v> · <programs>", from `kb.list`).
 - **Still owed by UI-PAGES** (the probe's BLOCKED lines): the broker consent wait page
   (`WaitingTitleText` "Confirm ... in the Purge security prompt." and `WaitingCodeText`; today
   `WaitingTitleText` is the leftovers scan wait), the first-elevation dialog, the cancelled / error /

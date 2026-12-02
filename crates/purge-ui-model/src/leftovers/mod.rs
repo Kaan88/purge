@@ -32,10 +32,11 @@ use purge_rpc::methods::{
 };
 
 use crate::broker_link::{self, BrokerLaunch, CallError};
+use crate::keep::{KeepList, KeepRule};
 
 pub use item::{
-    AttentionRow, DescribeLabel, ItemLabel, LeftoverGroup, LeftoverItem, Look, format_size,
-    group_name_of, sample_fixture, sample_items,
+    AttentionRow, DescribeLabel, GroupKind, ItemLabel, LeftoverGroup, LeftoverItem, Look,
+    ReportHint, TIDY_UP_MARK, format_size, group_name_of, sample_fixture, sample_items,
 };
 pub use rows::{
     BandSummary, DetailPane, EvidenceGlyph, EvidenceLine, Footer, GroupHeader, ItemRow,
@@ -161,6 +162,9 @@ pub struct LeftoversOptions {
     pub can_relaunch: bool,
     /// Turns a registry path into words (the Programs model's `RegistryLabel`).
     pub describe_label: Option<DescribeLabel>,
+    /// The user's "Always keep" rules (M4 F6). Applied here only, to the page's own ticks: the
+    /// broker never sees them, and `plan.create` names only what is ticked (`selected`).
+    pub keep: KeepList,
 }
 
 /// Why the empty page is empty.
@@ -711,10 +715,11 @@ impl LeftoversModel {
             .collect()
     }
 
-    /// Group boxes tick Safe items only (design 9.4); sections have no box.
+    /// Group boxes tick Safe items only (design 9.4); only the list groups have one (not
+    /// Tidy-up, not the sections).
     pub fn group_can_tick(&self, group: usize) -> bool {
         self.groups.get(group).is_some_and(|g| {
-            !g.is_section
+            g.kind == GroupKind::List
                 && g.items.iter().any(|&i| {
                     let item = &self.items[i];
                     item.selectable() && item.look == Look::Safe
@@ -797,6 +802,61 @@ impl LeftoversModel {
                 item.checked = true;
             }
         }
+    }
+
+    /// A click on a row, or Space or Enter on it (M4, the user's request of 2026-12-02): a row that
+    /// may be ticked is ticked or unticked, and every other tick stays as it was, so plain clicks
+    /// pick several rows. A row that may not be ticked (kept, report-only, another user's,
+    /// Protected, refused) only comes into the detail pane.
+    pub fn click_row(&mut self, id: CandidateRef) -> Vec<LeftoversCall> {
+        if self.phase == LeftoversPhase::Review
+            && self.pending.is_none()
+            && let Some(item) = self.items.iter_mut().find(|i| i.candidate_id == id)
+            && item.selectable()
+        {
+            item.checked = !item.checked;
+        }
+        self.select(id)
+    }
+
+    // ---- Always keep --------------------------------------------------------------------------
+
+    /// The user's rules changed (one was added here, or removed in Settings): every row is kept or
+    /// not again. A kept row loses its tick; a row no longer kept stays unticked until the user
+    /// ticks it.
+    pub fn set_keep_rules(&mut self, keep: KeepList) {
+        self.options.keep = keep;
+        let keep = &self.options.keep;
+        for item in &mut self.items {
+            item.kept = keep.keeps(item.kind, &item.display_name);
+            if !item.selectable() {
+                item.checked = false;
+            }
+        }
+        self.list_version += 1;
+    }
+
+    /// The rules the page applies.
+    pub fn keep_rules(&self) -> &KeepList {
+        &self.options.keep
+    }
+
+    /// "Always keep this" for the item in the detail pane: the rule to save, when it may have one
+    /// (in the review; not for a row that is never removed anyway, or already kept).
+    pub fn keep_rule_for_selected(&self) -> Option<KeepRule> {
+        if self.phase != LeftoversPhase::Review {
+            return None;
+        }
+        let item = self.item(self.selected.as_ref()?)?;
+        if !can_keep(item) {
+            return None;
+        }
+        KeepRule::new(item.kind, &item.display_name)
+    }
+
+    /// Rows an "Always keep" rule keeps.
+    pub fn kept_count(&self) -> usize {
+        self.items.iter().filter(|i| i.kept).count()
     }
 
     // ---- Showing a scan -----------------------------------------------------------------------
@@ -1038,30 +1098,51 @@ impl LeftoversModel {
 
     fn build_groups(&mut self) {
         self.groups.clear();
+        let kinds: Vec<GroupKind> = self.items.iter().map(place).collect();
+        let of = |kind: GroupKind| -> Vec<usize> {
+            (0..kinds.len()).filter(|&i| kinds[i] == kind).collect()
+        };
+        let listed = of(GroupKind::List);
         for name in text::GROUP_ORDER {
-            let items: Vec<usize> = (0..self.items.len())
-                .filter(|&i| {
-                    let item = &self.items[i];
-                    item.group_name == name && !item.is_protected() && !item.is_report_only()
-                })
+            let items: Vec<usize> = listed
+                .iter()
+                .copied()
+                .filter(|&i| self.items[i].group_name == name)
                 .collect();
             if !items.is_empty() {
-                self.groups.push(group(name, false, items));
+                self.groups.push(group(name, GroupKind::List, items));
             }
         }
-        let protected: Vec<usize> = (0..self.items.len())
-            .filter(|&i| self.items[i].is_protected())
-            .collect();
-        if !protected.is_empty() {
-            self.groups
-                .push(group(text::GROUP_PROTECTED, true, protected));
-        }
-        let report_only: Vec<usize> = (0..self.items.len())
-            .filter(|&i| !self.items[i].is_protected() && self.items[i].is_report_only())
-            .collect();
-        if !report_only.is_empty() {
-            self.groups
-                .push(group(text::GROUP_REPORT_ONLY, true, report_only));
+        // Other users' rows by user, then by name: the section lists per user what is left.
+        let mut others = of(GroupKind::OtherUsers);
+        others.sort_by_cached_key(|&i| {
+            let item = &self.items[i];
+            (
+                crate::casefold::to_upper_invariant(&item.other_user()),
+                crate::casefold::to_upper_invariant(&item.display_name),
+            )
+        });
+        for (name, kind, items) in [
+            (
+                text::GROUP_TIDY_UP,
+                GroupKind::TidyUp,
+                of(GroupKind::TidyUp),
+            ),
+            (
+                text::GROUP_PROTECTED,
+                GroupKind::Protected,
+                of(GroupKind::Protected),
+            ),
+            (
+                text::GROUP_REPORT_ONLY,
+                GroupKind::ReportOnly,
+                of(GroupKind::ReportOnly),
+            ),
+            (text::GROUP_OTHER_USERS, GroupKind::OtherUsers, others),
+        ] {
+            if !items.is_empty() {
+                self.groups.push(group(name, kind, items));
+            }
         }
         self.list_version += 1;
     }
@@ -1069,11 +1150,18 @@ impl LeftoversModel {
     fn apply_ticks(&mut self, ticks: Option<&HashSet<CandidateRef>>) {
         // The broker never preselects in a forced scan; do not invent ticks if a server ever did.
         let preselects = !self.is_forced();
+        let keep = &self.options.keep;
         for item in &mut self.items {
             item.refused = false;
             item.refusal_reason.clear();
+            // Before the tick: a kept row is not selectable.
+            item.kept = keep.keeps(item.kind, &item.display_name);
             item.checked = match ticks {
-                None => preselects && item.preselected && item.selectable(),
+                // Nor does it tick what a new scanner, a pack or Tidy-up found (I5, I6), or what
+                // the user keeps, whatever the broker preselected.
+                None => {
+                    preselects && item.preselected && !item.never_preselected() && item.selectable()
+                }
                 Some(ticks) => ticks.contains(&item.candidate_id) && item.selectable(),
             };
         }
@@ -1812,13 +1900,39 @@ impl LeftoversModel {
     }
 }
 
-fn group(name: &str, is_section: bool, items: Vec<usize>) -> LeftoverGroup {
+fn group(name: &str, kind: GroupKind, items: Vec<usize>) -> LeftoverGroup {
     LeftoverGroup {
         name: name.into(),
-        is_section,
-        expanded: true,
+        kind,
+        is_section: matches!(
+            kind,
+            GroupKind::Protected | GroupKind::ReportOnly | GroupKind::OtherUsers
+        ),
+        // Tidy-up is opt-in: it starts closed.
+        expanded: kind != GroupKind::TidyUp,
         items,
     }
+}
+
+/// Where a row is listed. Another user's row is in Other users whatever else it is; Protected and
+/// report-only rows in their sections; Tidy-up rows in their group.
+fn place(item: &LeftoverItem) -> GroupKind {
+    if item.is_other_profile() {
+        GroupKind::OtherUsers
+    } else if item.is_protected() {
+        GroupKind::Protected
+    } else if item.is_report_only() {
+        GroupKind::ReportOnly
+    } else if item.is_tidy_up() {
+        GroupKind::TidyUp
+    } else {
+        GroupKind::List
+    }
+}
+
+/// Whether "Always keep this" is offered for a row: not for one Purge never removes anyway.
+fn can_keep(item: &LeftoverItem) -> bool {
+    !item.kept && !item.is_protected() && !item.is_report_only() && !item.is_other_profile()
 }
 
 fn page_call(scan_id: ScanId, offset: u32) -> LeftoversCall {

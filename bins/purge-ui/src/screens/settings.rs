@@ -30,7 +30,7 @@ use mdshared_ui::toggle::TOGGLE_W;
 
 use crate::look::ThemeChoice;
 use crate::look::{Choice, Design, Preset};
-use crate::model::Model;
+use crate::model::{Model, Packs};
 use crate::ui::{BUTTON_H, Id, Role, Style, Ui, grow, id};
 use crate::view::{DD_AFTER, DD_PREF_RESTORE};
 use crate::view::{DD_BACKDROP, DD_PRESET, DD_TRANSITION, LOOK_CHOICE, THEME_CHOICE, View};
@@ -250,6 +250,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         0.0
     };
     let records_h = records_height(ui, m, w);
+    // M4-LEFTOVERS-UI: the cards "Always keep" and "Knowledge packs".
+    let keep_h = keep_height(ui, m, w);
+    let packs_h = packs_height(ui, m, w);
     let baseline = m.settings.facts.baseline.as_deref();
     let about_h = ABOUT_H + baseline.map_or(0.0, |_| BASELINE_H);
     let total: f32 = heights
@@ -258,6 +261,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         .sum::<f32>()
         + LABEL_H
         + records_h
+        + GAP
+        + LABEL_H
+        + keep_h
+        + GAP
+        + packs_h
         + GAP
         + PREVIEW_H
         + LABEL_H
@@ -318,6 +326,19 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
                 records_card(ui, m, card, view);
             }
             y += records_h + GAP;
+            // M4-LEFTOVERS-UI: what the Leftovers page keeps and knows.
+            section_label(ui, left, y, w, "Leftovers");
+            y += LABEL_H;
+            let card = Rect::new(left, y, w, keep_h);
+            if card.bottom() > view.y && card.y < view.bottom() {
+                keep_card(ui, m, card, view);
+            }
+            y += keep_h + GAP;
+            let card = Rect::new(left, y, w, packs_h);
+            if card.bottom() > view.y && card.y < view.bottom() {
+                packs_card(ui, m, card, view);
+            }
+            y += packs_h + GAP;
         }
     }
 
@@ -1011,6 +1032,207 @@ fn records_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
                 ui.say_whole(line);
             }
             y += RECORDS_LINE;
+        }
+    }
+}
+
+// ---- M4-LEFTOVERS-UI: "Always keep" and "Knowledge packs" (docs/M4_PLAN.md F6) -----------------
+
+/// The title block of the two cards: the title and its detail paragraph start under it.
+const CARD_HEAD: f32 = 44.0;
+/// One rule of "Always keep", with its Remove button.
+const RULE_H: f32 = 40.0;
+/// One pack of "Knowledge packs".
+const PACK_H: f32 = 24.0;
+
+const KEEP_TITLE: &str = "Always keep";
+const KEEP_DETAIL: &str = "Leftovers you chose to keep: Purge never ticks them and they cannot be ticked. The rules stay in keep.json in your profile; the administrator part never reads them.";
+pub const KEEP_NONE: &str = "No rules yet. Choose \"Always keep this\" in a leftover's details.";
+const KEEP_DAMAGED: &str = "keep.json could not be read, so no rule applies. Purge leaves the file as it is; fix or delete it to make rules again.";
+const PACKS_TITLE: &str = "Knowledge packs";
+const PACKS_DETAIL: &str = "Purge knows where these programs leave things. A pack only suggests: what it finds is never ticked for you, and folders it knows hold your data stay unticked.";
+const PACKS_READING: &str = "Reading the packs…";
+const PACKS_NONE: &str = "This version has no knowledge packs.";
+
+/// The lines under the "Always keep" card's detail: the rules, or why there are none.
+fn keep_lines(m: &Model) -> Result<Vec<String>, &'static str> {
+    let keep = m.flow.leftovers.keep_rules();
+    if keep.is_unreadable() {
+        Err(KEEP_DAMAGED)
+    } else if keep.rules().is_empty() {
+        Err(KEEP_NONE)
+    } else {
+        Ok(keep.rules().iter().map(|r| r.text()).collect())
+    }
+}
+
+fn keep_height(ui: &mut Ui, m: &Model, w: f32) -> f32 {
+    let tw = w - 36.0;
+    let head = CARD_HEAD + ui.p.paragraph_height(Face::Ui, 12.0, tw, KEEP_DETAIL) + 12.0;
+    head + match keep_lines(m) {
+        Ok(rules) => rules.len() as f32 * RULE_H,
+        Err(why) => ui.p.paragraph_height(Face::Ui, 13.0, tw, why),
+    } + 18.0
+}
+
+/// The card `CardKeep`: `KeepRuleList`, each rule's `KeepRuleText_n` and `KeepRuleRemove_n`.
+/// While keep.json cannot be read it says so and offers no Remove (the file is not written over).
+fn keep_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
+    let pal = ui.pal;
+    ui.card(card);
+    ui.reg(id("CardKeep"), card, Role::Text, KEEP_TITLE, false);
+    let seen = |y: f32, h: f32| y + h > view.y + 8.0 && y < view.bottom() - 8.0;
+    let x = card.x + 18.0;
+    let tw = card.w - 36.0;
+    ui.p.text(Face::Ui, 14.0, x, card.y + 24.0, KEEP_TITLE, pal.text, tw);
+    let mut y = card.y + CARD_HEAD;
+    y +=
+        ui.p.paragraph(Face::Ui, 12.0, x, y, tw, KEEP_DETAIL, pal.muted) + 12.0;
+    let lines = keep_lines(m);
+    let list_h = match &lines {
+        Ok(rules) => rules.len() as f32 * RULE_H,
+        Err(why) => ui.p.paragraph_height(Face::Ui, 13.0, tw, why),
+    };
+    let summary = match &lines {
+        Ok(rules) if rules.len() == 1 => "1 rule".to_owned(),
+        Ok(rules) => format!("{} rules", rules.len()),
+        Err(why) => (*why).to_owned(),
+    };
+    if seen(y, list_h.max(1.0)) {
+        ui.reg(
+            id("KeepRuleList"),
+            Rect::new(x, y, tw, list_h.max(1.0)),
+            Role::Text,
+            &summary,
+            false,
+        );
+    }
+    match lines {
+        Err(why) => {
+            ui.p.paragraph(Face::Ui, 13.0, x, y, tw, why, pal.text);
+        }
+        Ok(rules) => {
+            let bw = ui.button_w("Remove", None);
+            for (k, line) in rules.iter().enumerate() {
+                let n = k as u32 + 1;
+                if seen(y, RULE_H) {
+                    let room = tw - bw - 16.0;
+                    let shown = ui.p.elide(Face::Mono, 12.0, line, room);
+                    ui.text(
+                        Id("KeepRuleText", n),
+                        Face::Mono,
+                        12.0,
+                        x,
+                        y + RULE_H / 2.0,
+                        &shown,
+                        pal.text,
+                        room,
+                    );
+                    ui.say_whole(line);
+                    let b = Rect::new(
+                        card.right() - 18.0 - bw,
+                        y + (RULE_H - BUTTON_H) / 2.0,
+                        bw,
+                        BUTTON_H,
+                    );
+                    ui.button(
+                        Id("KeepRuleRemove", n),
+                        b,
+                        "Remove",
+                        Style::Standard,
+                        None,
+                        true,
+                    );
+                }
+                y += RULE_H;
+            }
+        }
+    }
+}
+
+/// The lines under the "Knowledge packs" card's detail.
+fn pack_lines(m: &Model) -> Result<Vec<String>, String> {
+    match &m.settings.packs {
+        Packs::Reading => Err(PACKS_READING.to_owned()),
+        Packs::Failed(why) => Err(format!("The packs could not be listed: {why}")),
+        Packs::Listed(packs) if packs.is_empty() => Err(PACKS_NONE.to_owned()),
+        Packs::Listed(packs) => Ok(packs
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} \u{b7} version {} \u{b7} {}",
+                    p.title,
+                    p.version,
+                    p.programs.join(", ")
+                )
+            })
+            .collect()),
+    }
+}
+
+fn packs_height(ui: &mut Ui, m: &Model, w: f32) -> f32 {
+    let tw = w - 36.0;
+    let head = CARD_HEAD + ui.p.paragraph_height(Face::Ui, 12.0, tw, PACKS_DETAIL) + 12.0;
+    head + match pack_lines(m) {
+        Ok(packs) => packs.len() as f32 * PACK_H,
+        Err(why) => ui.p.paragraph_height(Face::Ui, 13.0, tw, &why),
+    } + 18.0
+}
+
+/// The card `CardPacks`: `KbPackList`, one `KbPackText_n` per pack the engine has (`kb.list`).
+/// Read-only: there is no per-pack switch in M4.
+fn packs_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
+    let pal = ui.pal;
+    ui.card(card);
+    ui.reg(id("CardPacks"), card, Role::Text, PACKS_TITLE, false);
+    let seen = |y: f32, h: f32| y + h > view.y + 8.0 && y < view.bottom() - 8.0;
+    let x = card.x + 18.0;
+    let tw = card.w - 36.0;
+    ui.p.text(Face::Ui, 14.0, x, card.y + 24.0, PACKS_TITLE, pal.text, tw);
+    let mut y = card.y + CARD_HEAD;
+    y +=
+        ui.p.paragraph(Face::Ui, 12.0, x, y, tw, PACKS_DETAIL, pal.muted) + 12.0;
+    let lines = pack_lines(m);
+    let list_h = match &lines {
+        Ok(packs) => packs.len() as f32 * PACK_H,
+        Err(why) => ui.p.paragraph_height(Face::Ui, 13.0, tw, why),
+    };
+    let summary = match &lines {
+        Ok(packs) if packs.len() == 1 => "1 pack".to_owned(),
+        Ok(packs) => format!("{} packs", packs.len()),
+        Err(why) => why.clone(),
+    };
+    if seen(y, list_h.max(1.0)) {
+        ui.reg(
+            id("KbPackList"),
+            Rect::new(x, y, tw, list_h.max(1.0)),
+            Role::Text,
+            &summary,
+            false,
+        );
+    }
+    match lines {
+        Err(why) => {
+            ui.p.paragraph(Face::Ui, 13.0, x, y, tw, &why, pal.text);
+        }
+        Ok(packs) => {
+            for (k, line) in packs.iter().enumerate() {
+                if seen(y, PACK_H) {
+                    let shown = ui.p.elide(Face::Ui, 13.0, line, tw);
+                    ui.text(
+                        Id("KbPackText", k as u32 + 1),
+                        Face::Ui,
+                        13.0,
+                        x,
+                        y + PACK_H / 2.0,
+                        &shown,
+                        pal.text,
+                        tw,
+                    );
+                    ui.say_whole(line);
+                }
+                y += PACK_H;
+            }
         }
     }
 }

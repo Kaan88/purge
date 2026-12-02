@@ -4,8 +4,8 @@
 
 use purge_rpc::methods::{CandidateRef, ItemKind};
 
-use super::item::{LeftoverItem, Look, format_size};
-use super::{LeftoversModel, LeftoversPhase, text};
+use super::item::{GroupKind, LeftoverItem, Look, format_size};
+use super::{LeftoversModel, LeftoversPhase, can_keep, text};
 use crate::info_bar::{InfoBar, Severity};
 
 /// One row of the flattened, virtualized list (design 9.4): a group header or a candidate.
@@ -45,8 +45,10 @@ pub struct GroupHeader {
     pub tick_enabled: bool,
     /// Why a box is disabled; `None` when it is enabled.
     pub tick_tip: Option<&'static str>,
-    /// A section (Protected, report only).
+    /// A section (Protected, report only, Other users).
     pub is_section: bool,
+    /// What the group is.
+    pub kind: GroupKind,
 }
 
 /// A candidate row as drawn.
@@ -88,6 +90,10 @@ pub struct ItemRow {
     pub refusal_text: String,
     /// The first warning's text, or empty.
     pub warning_text: String,
+    /// An "Always keep" rule keeps it (the "Kept" chip, no box).
+    pub kept: bool,
+    /// Another user's leftover (no box).
+    pub other_user: bool,
 }
 
 /// The glyph of an evidence line: ● explicit, ○ note, ⚠ warning.
@@ -148,6 +154,17 @@ pub struct DetailPane {
     pub found_by: String,
     /// "Shared with ….", for an item another program shares.
     pub owner: Option<String>,
+    /// Notes under the state line (`DNote_n`): another user's profile, the user's rule, a new
+    /// scanner, a knowledge pack, Tidy-up.
+    pub notes: Vec<String>,
+    /// What the user can do about a report-only row elsewhere (`DHintText`).
+    pub hint: Option<&'static str>,
+    /// Where "Open Settings" goes for that hint (`DHintSettingsLink`), when there is a place.
+    pub hint_uri: Option<&'static str>,
+    /// "Always keep this" is offered (`KeepAlwaysButton`).
+    pub can_keep: bool,
+    /// An "Always keep" rule keeps it.
+    pub kept: bool,
 }
 
 /// The band chips and bar above the list.
@@ -269,10 +286,13 @@ impl LeftoversModel {
                 text::of(checked_count, members.len())
             },
             expanded: g.expanded,
-            tick_visible: !g.is_section && members.iter().any(|i| i.selectable()),
+            // A list group only: Tidy-up and the sections have no box (a group box never ticks a
+            // Tidy-up, kept, report-only or other user's row).
+            tick_visible: g.kind == GroupKind::List && members.iter().any(|i| i.selectable()),
             tick_enabled: can_tick,
             tick_tip: (!can_tick).then_some(text::GROUP_TICK_TIP),
             is_section: g.is_section,
+            kind: g.kind,
         })
     }
 
@@ -286,7 +306,7 @@ impl LeftoversModel {
             location: item.location().to_owned(),
             labelled,
             raw_tip: labelled.then(|| item.display_name.clone()),
-            why: item.why().to_owned(),
+            why: item.why().into_owned(),
             size_text: item.size_text(),
             owner_text: match &item.owner_program {
                 Some(owner) if !owner.is_empty() => format!("{}{owner}", text::SHARED_WITH),
@@ -310,6 +330,8 @@ impl LeftoversModel {
                 .first()
                 .map(|w| w.message.clone())
                 .unwrap_or_default(),
+            kept: item.kept,
+            other_user: item.is_other_profile(),
         })
     }
 
@@ -330,7 +352,9 @@ impl LeftoversModel {
                 } else {
                     item.look.word()
                 };
-                let state = if !item.selectable() {
+                let state = if item.kept {
+                    text::A11Y_KEPT
+                } else if !item.selectable() {
                     text::CANNOT_BE_TICKED
                 } else if item.checked {
                     text::A11Y_TICKED
@@ -361,12 +385,30 @@ impl LeftoversModel {
             )
             .collect();
         if evidence.is_empty() {
+            let why = item.why();
             evidence.push(match item.look {
-                Look::Protected => line(EvidenceGlyph::Note, item.why()),
+                Look::Protected => line(EvidenceGlyph::Note, &why),
                 Look::Weak => line(EvidenceGlyph::Note, text::WEAK_NOTE),
-                _ => line(EvidenceGlyph::Explicit, item.why()),
+                _ => line(EvidenceGlyph::Explicit, &why),
             });
         }
+        let mut notes = Vec::new();
+        if item.is_other_profile() {
+            notes.push(text::note_other_user(&item.other_user()));
+        }
+        if item.kept {
+            notes.push(text::NOTE_KEPT.to_owned());
+        }
+        if item.is_new_scanner() {
+            notes.push(text::NOTE_NEW_SCANNER.to_owned());
+        }
+        if item.is_kb_pack() {
+            notes.push(text::NOTE_KB_PACK.to_owned());
+        }
+        if item.is_tidy_up() {
+            notes.push(text::NOTE_TIDY_UP.to_owned());
+        }
+        let hint = item.report_hint();
         let refusal = format!("{}{}", text::CANNOT_QUARANTINE, item.refusal_reason);
         let size = item.size_text();
         Some(DetailPane {
@@ -375,7 +417,11 @@ impl LeftoversModel {
             look: item.look,
             protected: item.is_protected(),
             user_data: item.is_user_data(),
-            preselect: if item.is_protected() {
+            preselect: if item.kept {
+                text::KEPT_STATE
+            } else if item.is_other_profile() || item.is_report_only() {
+                text::SHOWN_ONLY
+            } else if item.is_protected() {
                 text::NEVER_REMOVED
             } else if item.refused {
                 text::CANNOT_BE_QUARANTINED
@@ -391,7 +437,11 @@ impl LeftoversModel {
             } else {
                 size
             },
-            if_removed: if item.is_protected() {
+            if_removed: if item.is_protected()
+                || item.is_report_only()
+                || item.is_other_profile()
+                || item.kept
+            {
                 text::NEVER_REMOVES_IT.into()
             } else if item.refused {
                 refusal
@@ -403,6 +453,11 @@ impl LeftoversModel {
                 Some(owner) if !owner.is_empty() => Some(format!("{}{owner}.", text::SHARED_WITH)),
                 _ => None,
             },
+            notes,
+            hint: hint.map(|h| h.text()),
+            hint_uri: hint.and_then(|h| h.settings_uri()),
+            can_keep: self.phase == LeftoversPhase::Review && can_keep(item),
+            kept: item.kept,
         })
     }
 

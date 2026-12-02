@@ -219,6 +219,20 @@ try {
     $fc = Find-E2eById $win 'FooterCount'; $mt = Find-E2eById $win 'MoveText'
     Check 'ui-move: FooterCount and MoveText are texts with names' ((Get-Type $fc) -eq 'Text' -and (Get-E2eName $fc) -and (Get-Type $mt) -eq 'Text' -and (Get-E2eName $mt)) "footer='$(Get-E2eName $fc)' move='$(Get-E2eName $mt)'"
     Check 'ui-move: MoveButton enabled with Invoke' ($mv -and $mv.Current.IsEnabled -and (Test-Pattern $mv 'Invoke'))
+    # M4-LEFTOVERS-UI: a click (Invoke) on a leftover row ticks or unticks it, so two leave the ticks as they were
+    # and bring the row into the detail pane, with its notes and "Always keep this" when it can be kept. The kinds
+    # of rows (Tidy-up, Other users, report-only hints) are walked by `--sample --script`.
+    $it = Find-E2eById $win 'Item_1'
+    Add-Result 'INFO' 'M4: Item_1, a leftover row (a click ticks or unticks it)' (Describe $it)
+    if ($it) {
+        $null = Invoke-E2eElement $it; Start-Sleep -Milliseconds 300
+        $null = Invoke-E2eElement (Find-E2eById $win 'Item_1'); Start-Sleep -Milliseconds 600
+        Add-Result 'INFO' 'M4: KeepAlwaysButton "Always keep this" (for a row that can be kept)' (Describe (Find-E2eById $win 'KeepAlwaysButton'))
+        foreach ($id in 'DNote_1', 'DHintText', 'DHintSettingsLink') {
+            Add-Result 'INFO' "M4: $id (for a row that has one)" (Describe (Find-E2eById $win $id))
+        }
+    }
+    Check 'ui-move: two clicks on Item_1 leave MoveButton enabled' ((Find-E2eById $win 'MoveButton').Current.IsEnabled)
     # A plain run of one program has no bar on the review (the model shows one only for a held scan, a queued next
     # program or a notice); the bar's shape is checked after Not now above.
     $ib = Find-E2eById $win 'InfoBarHost'
@@ -248,7 +262,7 @@ try {
     $el = Wait-Id $win 'PrefQuietSwitch' 5
     Check 'M4: PrefQuietSwitch a toggle' ([bool]$el -and (Test-Pattern $el 'Toggle')) (Describe $el)
     # A row scrolled out of the page declares nothing, so what the others show depends on the window's size.
-    foreach ($id in 'PrefRestorePoint', 'PrefAfterUninstall', 'PrefWeakSwitch') {
+    foreach ($id in 'PrefRestorePoint', 'PrefAfterUninstall', 'PrefWeakSwitch', 'CardKeep', 'KeepRuleList', 'CardPacks', 'KbPackList') {
         Add-Result 'INFO' "M4: $id (when in view)" (Describe (Find-E2eById $win $id))
     }
     $null = Invoke-E2eElement (Find-E2eById $win 'NavVault'); Start-Sleep -Milliseconds 1200

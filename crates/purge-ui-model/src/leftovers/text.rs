@@ -427,3 +427,62 @@ pub fn bar_next_title(next: &str) -> String {
 pub const BAR_NEXT_TEXT: &str =
     "Finish here first if you like. It starts from the Uninstall page when you choose.";
 pub const BAR_GO_UNINSTALL: &str = "Go to Uninstall";
+
+// ---- M4-LEFTOVERS-UI (docs/M4_PLAN.md F4, F5, F6) ----------------------------------------------
+
+/// The opt-in group of empty keys nobody claims (X-SYSTIDY): collapsed, unticked, no group box.
+pub const GROUP_TIDY_UP: &str = "Tidy-up";
+/// The section of other users' leftovers (M4 F5): shown only, never ticked.
+pub const GROUP_OTHER_USERS: &str = "Other users";
+
+/// A Tidy-up row's reason line.
+pub const WHY_TIDY_UP: &str = "An empty key the program left; nothing else uses it";
+/// A kept row's reason line.
+pub const WHY_KEPT: &str = "Kept by your rule";
+
+/// An other user's row's reason line.
+pub fn why_other_user(user: &str) -> String {
+    format!("In {user}'s profile")
+}
+
+/// The detail pane's note of an other user's row (M4 F5).
+pub fn note_other_user(user: &str) -> String {
+    format!(
+        "In {user}'s profile. Purge does not change other users' files; that user can remove it by running Purge."
+    )
+}
+
+/// The name an other user's row has when the broker did not name the user.
+pub const ANOTHER_USER: &str = "another user";
+
+/// The detail pane's note of a row found by a scanner new in this version (I5).
+pub const NOTE_NEW_SCANNER: &str = "Not ticked: this kind of leftover is new in this version.";
+/// The detail pane's note of a row a knowledge pack found or marks (I6).
+pub const NOTE_KB_PACK: &str =
+    "Found or marked by a knowledge pack. Packs only suggest: Purge never ticks it for you.";
+/// The detail pane's note of a Tidy-up row.
+pub const NOTE_TIDY_UP: &str = "Tidy-up: an empty key the program left that nothing else claims. Purge never ticks it; tick it yourself to tidy up.";
+/// The detail pane's note of a kept row.
+pub const NOTE_KEPT: &str = "Kept by your rule: Purge never ticks it and it cannot be ticked. Remove the rule in Settings, under Always keep.";
+
+/// The detail pane's preselect line of a row that cannot be ticked.
+pub const KEPT_STATE: &str = "Kept by your rule";
+pub const SHOWN_ONLY: &str = "Shown only, never removed";
+
+/// "Always keep this" (`KeepAlwaysButton`).
+pub const KEEP_ALWAYS: &str = "Always keep this";
+
+/// The report-only hint's link (`DHintSettingsLink`).
+pub const OPEN_SETTINGS: &str = "Open Settings";
+
+pub const HINT_DEFENDER: &str = "Purge does not change Microsoft Defender's exclusions. If you no longer need this one, remove it in Windows Security, under Virus & threat protection settings, Exclusions.";
+pub const HINT_NETWORK: &str = "Windows keeps this network record. Purge does not remove it; you can forget an unused network in Settings, under Network & internet.";
+pub const HINT_CLICKONCE: &str = "ClickOnce apps are removed by Windows. Uninstall the app in Settings, under Apps; Windows then removes its store folder.";
+pub const HINT_USER_CHOICE: &str = "Windows keeps your default-app choice. Choose another default app in Settings, under Apps, Default apps.";
+pub const HINT_INSTALLER: &str =
+    "This folder belongs to Windows Installer, which Purge does not change.";
+pub const HINT_LINK: &str = "A link named like the program's. Purge does not remove links yet; delete it yourself if it no longer works.";
+/// What a screen reader says of a kept row's state.
+pub const A11Y_KEPT: &str = "kept by your rule, cannot be ticked";
+/// The chip of a kept row.
+pub const CHIP_KEPT: &str = "Kept";

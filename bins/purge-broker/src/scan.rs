@@ -586,8 +586,29 @@ fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
             message: "From a knowledge pack: Purge never ticks it for you.".to_owned(),
         });
     }
+    // M4-LEFTOVERS-UI (F4): an empty key nobody claims, for the page's opt-in Tidy-up group.
+    if candidate
+        .scanner
+        .trim()
+        .eq_ignore_ascii_case(TIDY_UP_SCANNER)
+    {
+        warnings.push(Warning {
+            code: TIDY_UP_MARK.to_owned(),
+            message: "Tidy-up: an empty key the program left; Purge never ticks it for you."
+                .to_owned(),
+        });
+    }
     warnings
 }
+
+/// The row mark of a Tidy-up row (docs/M4_PLAN.md F4). Display only, like the other marks: the
+/// UI lists such a row in its Tidy-up group and never ticks it for the user. Spelled here and in
+/// `purge_ui_model::leftovers::TIDY_UP_MARK` until `purge_rpc::methods::row_mark` takes it (one
+/// RPC writer per wave, §3.1).
+pub(crate) const TIDY_UP_MARK: &str = "TidyUp";
+
+/// The scanner whose rows go to Tidy-up (`purge_scan::x_systidy::ID`).
+const TIDY_UP_SCANNER: &str = "X-SYSTIDY";
 
 /// What kind of item a candidate is, for display.
 pub(crate) fn item_kind(candidate: &Candidate) -> ItemKind {
@@ -823,5 +844,22 @@ mod tests {
             rule: "kb.mozilla-vendor-key".into(),
         });
         assert_eq!(codes(&guard), ["DenyListed"]);
+    }
+
+    /// M4-LEFTOVERS-UI (F4): an X-SYSTIDY row carries the `TidyUp` mark after `NewScanner`, so the
+    /// page lists it in its Tidy-up group; another scanner's row does not.
+    #[test]
+    fn a_tidy_up_row_gets_the_tidy_up_mark() {
+        let codes = |c: &Candidate| -> Vec<String> {
+            super::row(c).warnings.into_iter().map(|w| w.code).collect()
+        };
+        let mut tidy = candidate(Action::DeleteKey);
+        tidy.scanner = "X-SYSTIDY".into();
+        assert_eq!(codes(&tidy), [row_mark::NEW_SCANNER, super::TIDY_UP_MARK]);
+        assert_eq!(super::TIDY_UP_MARK, "TidyUp", "the UI's spelling");
+        let mut other = candidate(Action::DeleteKey);
+        other.scanner = "REG-NOTIFY".into();
+        assert_eq!(codes(&other), [row_mark::NEW_SCANNER]);
+        assert!(codes(&candidate(Action::DeleteKey)).is_empty());
     }
 }
