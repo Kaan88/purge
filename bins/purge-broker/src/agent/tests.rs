@@ -232,6 +232,7 @@ fn an_added_probe_is_unticked_visible_and_named_in_consent_only_if_selected() {
     let mut fixture = fixture();
     let location = format!(r"{TEMP}\{TOKEN}");
     add_probe_folder(&mut fixture, &location);
+    add_probe_folder(&mut fixture, &format!(r"{location}\{TOKEN}"));
     let mut broker = Broker::start(FixtureMachine::new(fixture));
     let (client, _) = prepare(&broker);
     let scan_id = stored_scan_with_tokens(&broker, &client);
@@ -251,6 +252,7 @@ fn an_added_probe_is_unticked_visible_and_named_in_consent_only_if_selected() {
         vec![
             dir(1, "%TEMP%", &[TOKEN]),
             dir(2, "%TEMP%", &["SIDECACHEPROOF"]),
+            dir(3, "%TEMP%", &[TOKEN, TOKEN]),
         ],
     ));
     assert_eq!(output.rev, rev + 1);
@@ -260,6 +262,10 @@ fn an_added_probe_is_unticked_visible_and_named_in_consent_only_if_selected() {
     assert_eq!(
         output.verdicts[1].verdict,
         ProbeVerdict::Duplicate { id: id.clone() }
+    );
+    assert!(
+        matches!(&output.verdicts[2].verdict, ProbeVerdict::Rejected { rule_id, .. } if rule_id.as_str() == "PROBE-NESTED"),
+        "{output:?}"
     );
 
     let after = broker.scan().scan.doc();
