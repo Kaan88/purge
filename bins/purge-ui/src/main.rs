@@ -75,8 +75,8 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
 
 In the window: Ctrl+F searches, Ctrl+1..6 opens a page, Ctrl+K opens the command palette.";
 
-/// The hard limit of a `--script` run, in seconds: the walk itself takes about 90.
-const SCRIPT_LIMIT_S: u64 = 240;
+/// The hard limit of a `--script` run, in seconds: the walk itself takes about 300 (M5-UI).
+const SCRIPT_LIMIT_S: u64 = 420;
 
 /// A value of a choice on the command line, or the end of the run with a usage message.
 fn choice<C: Choice>(flag: &str, value: Option<String>) -> C {

@@ -1841,7 +1841,8 @@ pub fn steps() -> Vec<Step> {
             name: "settings-tick-rules",
             act: |app, _| {
                 let v = &mut app.view;
-                v.page_scroll.jump_to(360.0, v.page_content, v.page_area.h);
+                // M5-UI: the watch switch's row (66) is above them where watching is served.
+                v.page_scroll.jump_to(426.0, v.page_content, v.page_area.h);
             },
             check: |app| {
                 has_id(app, Id("TickRule", 1))?;
@@ -2033,6 +2034,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(force_steps());
     s.extend(records_steps());
     s.extend(settings_steps());
+    s.extend(watch_steps());
     s
 }
 
@@ -4154,6 +4156,480 @@ fn settings_steps() -> Vec<Step> {
                 Ok(error.to_string())
             },
             settle: 1500,
+        },
+    ]
+}
+
+// ---- M5-UI: watching the uninstaller ----------------------------------------------------------
+
+/// To Programs, in a step of its own: the list's rows are where the next frame draws them.
+fn to_programs(name: &'static str) -> Step {
+    Step {
+        name,
+        act: |app, cx| app.press_key(cx, KeyName::Char('1'), CTRL),
+        check: |app| {
+            want(app.model.page == Page::Programs, "on Programs")?;
+            Ok("Programs".to_string())
+        },
+        settle: 700,
+    }
+}
+
+/// On Programs: every tick is taken back, on other tabs too (as `click_row` empties the
+/// selection), the search is set to `query` and Down selects its first row.
+fn select_found(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, query: &str) {
+    app.click(cx, id("TabApps"));
+    let pr = &mut app.model.programs;
+    let ticked: Vec<_> = pr.page.ticked().iter().cloned().collect();
+    let _ = pr.page.on_selection_changed(&[], &ticked);
+    pr.sel.clear();
+    retype_search(app, cx, query);
+    app.press_key(cx, KeyName::Down, NONE);
+}
+
+/// `name` alone is selected and ticked, so Uninstall takes it alone.
+fn selected_alone(app: &PurgeApp, name: &str) -> Result<String, String> {
+    let pr = &app.model.programs;
+    let shown = label_of(app, "DName");
+    want(
+        shown.starts_with(name) && pr.sel.len() == 1 && pr.page.ticked().len() == 1,
+        format!(
+            "the pane shows {shown:?}, {} selected, {} ticked",
+            pr.sel.len(),
+            pr.page.ticked().len()
+        ),
+    )?;
+    Ok(shown)
+}
+
+/// The confirmation, or the question before another page's session, is open.
+fn uninstall_asked(app: &PurgeApp) -> Result<String, String> {
+    want(
+        app.model.flow.confirm.is_some() || app.model.flow.takeover.is_some(),
+        format!("asked: {:?}", bar_texts(app)),
+    )?;
+    Ok("asked".to_string())
+}
+
+/// The confirmation is open for `name`.
+fn confirming(app: &PurgeApp, name: &str) -> Result<String, String> {
+    let c = app.model.flow.confirm.as_ref().ok_or("no confirmation")?;
+    want(
+        c.dialog.title.contains(name),
+        format!("the confirmation is {:?}", c.dialog.title),
+    )?;
+    Ok(c.dialog.title.clone())
+}
+
+/// The run is over and waits for "Find leftovers" (the settings walk left "Ask" on), with this
+/// watch line.
+fn watched_as(app: &PurgeApp, line: &str) -> Result<String, String> {
+    let page = &app.model.flow.page;
+    want(
+        page.controller().is_asking() && !page.is_busy(),
+        format!("waiting for Find leftovers: {:?}", bar_texts(app)),
+    )?;
+    let said = label_of(app, "TraceStatusText");
+    want(said == line, format!("TraceStatusText says {said:?}"))?;
+    Ok(said)
+}
+
+/// The Leftovers review is on screen.
+fn reviewing(app: &PurgeApp) -> Result<(), String> {
+    let l = &app.model.flow.leftovers;
+    want(
+        l.phase() == LeftoversPhase::Review,
+        format!("the review is there, is {:?}", l.phase()),
+    )
+}
+
+/// The leftover the watch found whose name ends with `end`.
+fn traced_item(app: &PurgeApp, end: &str) -> Option<purge_rpc::methods::CandidateRef> {
+    app.model
+        .flow
+        .leftovers
+        .items()
+        .iter()
+        .find(|i| i.display_name.ends_with(end))
+        .map(|i| i.candidate_id)
+}
+
+/// The watch's bar on the Leftovers page, when it shows.
+fn incomplete_bar_shown(app: &PurgeApp) -> bool {
+    use purge_ui_model::pipeline::watch::{INCOMPLETE_MESSAGE, INCOMPLETE_TITLE};
+    bar_texts(app)
+        .iter()
+        .any(|t| t.contains(INCOMPLETE_TITLE) && t.contains(INCOMPLETE_MESSAGE))
+}
+
+fn watch_steps() -> Vec<Step> {
+    use purge_ui_model::pipeline::WatchStatus;
+    use purge_ui_model::pipeline::watch::WATCHING;
+    vec![
+        // The switch, on by default (the sample's broker watches).
+        Step {
+            name: "watch-settings",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('6'), CTRL);
+                let v = &mut app.view;
+                v.page_scroll.jump_to(0.0, v.page_content, v.page_area.h);
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "on Settings")?;
+                Ok("Settings".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "watch-switch-on",
+            act: |app, _| uninstalling_into_view(app),
+            check: |app| {
+                has(app, "PrefWatchSwitch")?;
+                want(app.model.prefs.watch, "watching starts on")?;
+                let c = app.ctl(id("PrefWatchSwitch")).ok_or("no switch")?;
+                want(c.role == Role::Switch(true), format!("{:?}", c.role))?;
+                Ok("PrefWatchSwitch on".to_string())
+            },
+            settle: 700,
+        },
+        // The medium route's sample: `uninstall.watch` before `uninstall.run_user`, watched in full.
+        to_programs("watch-medium-programs"),
+        Step {
+            name: "watch-medium-select",
+            act: |app, cx| select_found(app, cx, "obsidian"),
+            check: |app| selected_alone(app, "Obsidian"),
+            settle: 700,
+        },
+        Step {
+            name: "watch-medium-uninstall",
+            act: |app, cx| {
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: uninstall_asked,
+            settle: 2500,
+        },
+        Step {
+            name: "watch-medium-confirm",
+            act: end_the_other_session,
+            check: |app| {
+                let said = confirming(app, "Obsidian")?;
+                let c = app.model.flow.confirm.as_ref().ok_or("no confirmation")?;
+                want(
+                    c.dialog.steps.iter().any(|s| s.contains("at your level")),
+                    format!("the medium route: {:?}", c.dialog.steps),
+                )?;
+                Ok(said)
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "watch-medium-watched",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                let said = watched_as(app, "Watched: 46 changes by 2 processes")?;
+                want(
+                    matches!(
+                        app.model.flow.page.controller().watch(),
+                        WatchStatus::Reported(_)
+                    ),
+                    "the broker's own summary",
+                )?;
+                Ok(said)
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "watch-medium-review",
+            act: |app, cx| {
+                if let Some(b) = find_button(app) {
+                    app.click(cx, b);
+                }
+            },
+            check: |app| {
+                reviewing(app)?;
+                let l = &app.model.flow.leftovers;
+                let traced: Vec<_> = l
+                    .items()
+                    .iter()
+                    .filter(|i| {
+                        i.display_name.ends_with(r"\Un_A.exe")
+                            || i.display_name.ends_with("-updater")
+                    })
+                    .collect();
+                want(
+                    traced.len() == 2,
+                    format!("{} watched leftovers", traced.len()),
+                )?;
+                want(
+                    traced.iter().all(|i| !i.checked),
+                    "what the watch found starts unticked",
+                )?;
+                want(!incomplete_bar_shown(app), "no bar after a whole watch")?;
+                Ok(format!("{} leftovers, 2 from the watch", l.items().len()))
+            },
+            settle: 4500,
+        },
+        Step {
+            name: "watch-medium-evidence",
+            act: |app, _| {
+                if let Some(c) = traced_item(app, r"\Un_A.exe") {
+                    let calls = app.model.flow.leftovers.select(c);
+                    app.model.flow.ltake(calls);
+                }
+            },
+            check: |app| {
+                let evidence = label_of(app, "DEvidence");
+                want(
+                    evidence.contains(purge_model::TRACED_LINE),
+                    format!("DEvidence says {evidence:?}"),
+                )?;
+                let found = label_of(app, "DFoundBy");
+                want(
+                    found.contains("Watching the uninstaller"),
+                    format!("DFoundBy says {found:?}"),
+                )?;
+                Ok(evidence)
+            },
+            settle: 2000,
+        },
+        // A machine-wide NSIS sample whose watch had gaps: the watch line while it runs, the
+        // losses after, and the Leftovers page's bar.
+        to_programs("watch-gaps-programs"),
+        Step {
+            name: "watch-gaps-select",
+            act: |app, cx| select_found(app, cx, "vlc"),
+            check: |app| selected_alone(app, "VLC media player"),
+            settle: 700,
+        },
+        Step {
+            name: "watch-gaps-uninstall",
+            act: |app, cx| {
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: uninstall_asked,
+            settle: 2500,
+        },
+        Step {
+            name: "watch-gaps-confirm",
+            act: end_the_other_session,
+            check: |app| confirming(app, "VLC"),
+            settle: 2500,
+        },
+        Step {
+            name: "watch-gaps-watching",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(app.model.flow.page.is_busy(), "running")?;
+                let said = label_of(app, "TraceStatusText");
+                want(said == WATCHING, format!("TraceStatusText says {said:?}"))?;
+                Ok(said)
+            },
+            settle: 1500,
+        },
+        Step {
+            name: "watch-gaps-reported",
+            act: nothing,
+            check: |app| watched_as(app, "Watched with gaps: Windows dropped 37 events"),
+            settle: 6000,
+        },
+        Step {
+            name: "watch-gaps-review",
+            act: |app, cx| {
+                if let Some(b) = find_button(app) {
+                    app.click(cx, b);
+                }
+            },
+            check: |app| {
+                reviewing(app)?;
+                want(
+                    incomplete_bar_shown(app),
+                    format!("the watch's bar: {:?}", bar_texts(app)),
+                )?;
+                Ok(bar_texts(app).join(" | "))
+            },
+            settle: 4500,
+        },
+        // The switch off: nothing is watched and the line says why.
+        Step {
+            name: "watch-settings-again",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('6'), CTRL);
+                let v = &mut app.view;
+                v.page_scroll.jump_to(0.0, v.page_content, v.page_area.h);
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "on Settings")?;
+                Ok("Settings".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "watch-switch-in-view",
+            act: |app, _| uninstalling_into_view(app),
+            check: |app| has(app, "PrefWatchSwitch").map(|()| "in view".to_string()),
+            settle: 700,
+        },
+        Step {
+            name: "watch-switch-off",
+            act: |app, cx| {
+                app.click(cx, id("PrefWatchSwitch"));
+            },
+            check: |app| {
+                want(!app.model.prefs.watch, "watching is off now")?;
+                Ok("PrefWatchSwitch off".to_string())
+            },
+            settle: 600,
+        },
+        to_programs("watch-off-programs"),
+        Step {
+            name: "watch-off-select",
+            act: |app, cx| select_found(app, cx, "notepad++"),
+            check: |app| selected_alone(app, "Notepad++"),
+            settle: 700,
+        },
+        Step {
+            name: "watch-off-uninstall",
+            act: |app, cx| {
+                app.click(cx, id("DUninstallButton"));
+            },
+            check: uninstall_asked,
+            settle: 2500,
+        },
+        Step {
+            name: "watch-off-confirm",
+            act: end_the_other_session,
+            check: |app| confirming(app, "Notepad++"),
+            settle: 2500,
+        },
+        Step {
+            name: "watch-off-not-watched",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| watched_as(app, "Not watched: watching is off in Settings"),
+            settle: 7000,
+        },
+        Step {
+            name: "watch-off-review",
+            act: |app, cx| {
+                if let Some(b) = find_button(app) {
+                    app.click(cx, b);
+                }
+            },
+            check: |app| {
+                reviewing(app)?;
+                want(
+                    traced_item(app, r"\Un_A.exe").is_none(),
+                    "nothing from a watch",
+                )?;
+                want(!incomplete_bar_shown(app), "no bar for a watch turned off")?;
+                Ok(format!(
+                    "{} leftovers",
+                    app.model.flow.leftovers.items().len()
+                ))
+            },
+            settle: 4500,
+        },
+        // History: the watch line of a cleanup, once its items are read.
+        Step {
+            name: "watch-history",
+            act: |app, cx| {
+                app.click(cx, id("NavHistory"));
+            },
+            check: |app| {
+                want(app.model.page == Page::History, "on History")?;
+                Ok("History".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "watch-history-newest",
+            act: |app, cx| {
+                app.click(cx, Id("Op", 1));
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                let name = h.selected().map(|s| s.name.clone()).unwrap_or_default();
+                want(name == "Zoom Workplace", format!("{name:?} selected"))?;
+                Ok(name)
+            },
+            settle: 700,
+        },
+        Step {
+            name: "watch-history-show-items",
+            act: |app, cx| {
+                app.click(cx, id("ShowItems"));
+            },
+            check: |app| {
+                let asked = app.model.flow.takeover.is_some();
+                want(
+                    asked || app.model.history.page.items().is_some(),
+                    "the items are read, or the Leftovers session is to end first",
+                )?;
+                Ok(if asked {
+                    "asked to end the session"
+                } else {
+                    "read"
+                }
+                .to_string())
+            },
+            settle: 900,
+        },
+        Step {
+            name: "watch-history-items",
+            act: |app, cx| {
+                // "End it": History's read goes on by itself.
+                end_the_other_session(app, cx);
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                want(
+                    h.items().is_some(),
+                    format!("the items are read; page {:?}", app.model.page),
+                )?;
+                let said = label_of(app, "HTraceText");
+                want(
+                    said == "Watched: 214 changes by 3 processes",
+                    format!("HTraceText says {said:?}"),
+                )?;
+                Ok(said)
+            },
+            settle: 900,
+        },
+        // The switch back on, as the walk found it.
+        Step {
+            name: "watch-settings-last",
+            act: |app, cx| {
+                app.click(cx, id("NavSettings"));
+                let v = &mut app.view;
+                v.page_scroll.jump_to(0.0, v.page_content, v.page_area.h);
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "on Settings")?;
+                Ok("Settings".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "watch-switch-in-view-again",
+            act: |app, _| uninstalling_into_view(app),
+            check: |app| has(app, "PrefWatchSwitch").map(|()| "in view".to_string()),
+            settle: 700,
+        },
+        Step {
+            name: "watch-switch-on-again",
+            act: |app, cx| {
+                app.click(cx, id("PrefWatchSwitch"));
+            },
+            check: |app| {
+                want(app.model.prefs.watch, "watching is on again")?;
+                Ok("PrefWatchSwitch on".to_string())
+            },
+            settle: 600,
         },
     ]
 }
