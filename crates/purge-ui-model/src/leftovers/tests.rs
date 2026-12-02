@@ -2315,6 +2315,8 @@ fn report_hints_name_a_settings_page_only_where_one_applies() {
     let pane = model.detail().expect("pane");
     assert_eq!(pane.hint, None);
     assert!(pane.can_keep);
+}
+
 /// M5-UI: an item with trace evidence is "found by watching the uninstaller"; the evidence lines
 /// are the policy's own (`purge_model::is_trace_line`).
 #[test]
