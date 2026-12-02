@@ -371,6 +371,7 @@ fn key_location<'c>(
     }
     let mut foreign = None;
     let mut older = false;
+    // The walk and its foreign-reference test, once made.
     let mut walk = None;
     let position = software_position(ctx, &key);
     let (names, emit_named) = position
@@ -404,11 +405,15 @@ fn key_location<'c>(
     if !b.has_attributing_evidence() {
         return b;
     }
-    let walk = walk.unwrap_or_else(|| common::walk(ctx, &key));
-    if foreign.is_none() {
-        // As REG-SOFTWARE does for every key it offers, `Microsoft` ones included.
-        foreign = common::Foreign::new(ctx).in_walk(&app.refs, &walk);
-    }
+    let walk = match walk {
+        Some(walk) => walk,
+        None => {
+            let read = common::walk(ctx, &key);
+            // As REG-SOFTWARE does for every key it offers, `Microsoft` ones included.
+            foreign = common::Foreign::new(ctx).in_walk(&app.refs, &read);
+            read
+        }
+    };
     if info.lwt.0 != 0 {
         b.time_window(info.lwt);
     }

@@ -562,18 +562,43 @@ fn settle_refuses_what_the_plan_blocks_or_the_broker_altered() {
     for odd in [undecided, scanner, ticked, moved] {
         assert_eq!(rule_of(&settle(&c, &odd)), PROBE_UNSETTLED);
     }
-    // Review N4: what the plan gave back is another candidate. On the probe's place it is the one
-    // that lists it (a merge); anywhere else it is nothing the probe made.
+    // Another candidate altogether is nothing the probe made.
     let listed = w.appdata();
-    let mut merged = d.clone();
-    merged.id = listed[0].id.clone();
+    assert_ne!(listed[0].id, c.id);
+    assert_eq!(rule_of(&settle(&c, &listed[0])), PROBE_UNSETTLED);
+}
+
+/// Review N4 and re-check F1: the plan merges a probe's candidate into the scan's on the same place
+/// (the ids are equal: a hash of the folded target). The validated scanner leads the merge, and the
+/// verdict is `duplicate` of it, never `candidate`.
+#[test]
+fn settle_answers_duplicate_when_the_plan_merges_the_probes_candidate() {
+    let w = World::new();
+    let listed = w.appdata();
+    let existing = listed
+        .iter()
+        .find(|c| path_of(c) == PROFILE_DIR)
+        .expect("FS-APPDATA lists the profile folder");
+    // Made without the scan's list, as a broker that missed the duplicate would make it.
+    let c = made(w.probe(&dir(1, PlaceToken::AppData, &["Acme", "Quillstone"]), &[]));
+    assert_eq!(c.id, existing.id);
+    let all = w.decide(&listed, std::slice::from_ref(&c));
+    assert_eq!(all.len(), listed.len(), "merged, not added");
+    let d = all
+        .iter()
+        .find(|d| d.id == c.id)
+        .expect("the merged candidate keeps the id");
+    assert_eq!(d.scanner, "FS-APPDATA");
     assert_eq!(
-        settle(&c, &merged),
+        settle(&c, d),
         ProbeVerdict::Duplicate {
-            id: listed[0].id.clone()
+            id: existing.id.clone()
         }
     );
-    assert_eq!(rule_of(&settle(&c, &listed[0])), PROBE_UNSETTLED);
+    // The probe first in the plan's input: the validated scanner still leads.
+    let all = w.decide(std::slice::from_ref(&c), &listed);
+    let d = all.iter().find(|d| d.id == c.id).unwrap();
+    assert!(matches!(settle(&c, d), ProbeVerdict::Duplicate { .. }));
 }
 
 // ---- review fixes of M6-PROBE ------------------------------------------------------------------------
@@ -632,6 +657,17 @@ fn n5_the_32_bit_classes_link_windows_makes_is_passed() {
         &[],
     ));
     assert_eq!(path_of(&c), doc);
+    // The same key below the 64-bit classes base, through its `WOW6432Node` (re-check nit): below
+    // the base by hive and path, not a form error.
+    let again = made(w.probe(
+        &key(
+            1,
+            PlaceToken::HklmClasses,
+            &["WOW6432Node", "Quillstone.Note"],
+        ),
+        &[],
+    ));
+    assert_eq!(path_of(&again), doc);
     // Any other link on the way still refuses.
     assert!(
         w.probe(&key(1, PlaceToken::HklmSoftwareWow, &["Classes"]), &[])
