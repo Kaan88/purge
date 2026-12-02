@@ -148,18 +148,22 @@ function Test-Broker([string]$Ev, $X) {
 
 # ------------------------------------------------------------------------------------------------ consent
 
-# Every record of the run is of the renderer asked for. A record without a flavour (m3sec.exe from before the toolkit
-# dialog) counts as the TaskDialog, which is all that tool could find.
+# Every observed dialog is of the renderer asked for. A found dialog from older tools without a
+# flavour counts as a TaskDialog. A missing window is reported in its own method row.
 function Test-ConsentFlavour($Doc, [string]$Want) {
     $flav = { param($f) if ("$f") { "$f" } else { 'taskdialog' } }
     $seen = @()
     foreach ($d in Arr $Doc.dialogs) { if ($d.data -and $d.data.found) { $seen += [ordered]@{ what = $d.file; flavour = (& $flav $d.data.flavour) } } }
     foreach ($a in Arr $Doc.attacks) {
-        $seen += [ordered]@{ what = "$($a.file) pre"; flavour = (& $flav $a.data.pre.flavour) }
-        $seen += [ordered]@{ what = "$($a.file) drive"; flavour = (& $flav $a.data.drive.flavour) }
+        if ($a.data.pre.found -eq $true) { $seen += [ordered]@{ what = "$($a.file) pre"; flavour = (& $flav $a.data.pre.flavour) } }
+        if ($a.data.drive -and $a.data.drive.dialog_found -ne $false) { $seen += [ordered]@{ what = "$($a.file) drive"; flavour = (& $flav $a.data.drive.flavour) } }
     }
-    foreach ($c in Arr $Doc.controls) { $seen += [ordered]@{ what = "$($c.file) drive"; flavour = (& $flav $c.data.drive.flavour) } }
-    foreach ($p in Arr $Doc.approves) { $seen += [ordered]@{ what = "$($p.file) press"; flavour = (& $flav $p.data.press.flavour) } }
+    foreach ($c in Arr $Doc.controls) {
+        if ($c.data.drive -and $c.data.drive.dialog_found -ne $false) { $seen += [ordered]@{ what = "$($c.file) drive"; flavour = (& $flav $c.data.drive.flavour) } }
+    }
+    foreach ($p in Arr $Doc.approves) {
+        if ($p.data.press -and $p.data.press.found -ne $false) { $seen += [ordered]@{ what = "$($p.file) press"; flavour = (& $flav $p.data.press.flavour) } }
+    }
     # What the broker itself said it drew, in consent.shown ("ui":"toolkit", nothing for a TaskDialog): the rig's tool
     # tells the two apart by the window's class alone (review S10).
     foreach ($s in Arr $Doc.shown) { $seen += [ordered]@{ what = "$($s.file) broker"; flavour = (& $flav $s.data.params.ui) } }
@@ -170,7 +174,9 @@ function Test-ConsentFlavour($Doc, [string]$Want) {
         Row 'the broker was started with --consent toolkit' $asked "consent_ui=$($Doc.consent_ui) args=$($Doc.launched.args)"
         # Found by its ids: the button, Cancel and the footer of every dialog, and on the plan dialog the box.
         $noids = @()
-        foreach ($a in Arr $Doc.attacks) {
+        $observed = @(Arr $Doc.attacks | Where-Object { $_.data.pre.found -eq $true })
+        if (-not $observed.Count) { $noids += 'no attack dialog observed' }
+        foreach ($a in $observed) {
             $ids = @(Arr $a.data.pre.uia_ids)
             foreach ($need in 'ConsentApprove', 'ConsentCancel', 'ConsentFooter', 'ConsentList') { if ($ids -notcontains $need) { $noids += "$($a.file): $need" } }
             if ($a.data.kind -eq 'plan.execute' -and $ids -notcontains 'ConsentVerify') { $noids += "$($a.file): ConsentVerify" }
@@ -246,6 +252,8 @@ function Test-ConsentToolkit($Doc, $X) {
         $p = @(Arr $Doc.probes | ForEach-Object { $_.data } | Where-Object { $_.kind -eq $kind }) | Select-Object -First 1
         $n = "medium $kind internals (winit's messages, AccessKit's property, WM_GETOBJECT)"
         if (-not $p) { Row $n $false 'no probe record' }
+        elseif ($p.not_run) { Row $n $false "not run: $($p.not_run)" }
+        elseif ($p.pre.found -eq $false -and $p.drive.dialog_found -eq $false) { Row $n $false 'not run: no active dialog' }
         else {
             $why = @()
             # The control from high before the medium probes and again after them (review S-B).
@@ -556,8 +564,12 @@ function Test-ConsentSg($Doc, $Lim) {
             if (-not ($ap -and "$($ap.result.kind)" -eq 'result')) { $why += "the approved recovery was answered '$(if ($ap) { $ap.result.kind })'" }
             elseif (@(Arr $Lim.sg_recover_outcomes) -notcontains "$($ap.result.response.result.outcome)") { $why += "outcome $($ap.result.response.result.outcome)" }
         }
-        if ($session -and $pendAfter -contains $session) { $why += 'the session was still pending at the end' }
-        if ($state -ne $want) { $why += "history state '$state', expected $want" }
+        if (-not (Has $g.pending_after.result 'sessions')) {
+            $why += "no journal.pending result after recovery$(if ($g.pending_after.error) { ": $($g.pending_after.error.data.message)" })"
+        } elseif ($session -and $pendAfter -contains $session) { $why += 'the session was still pending at the end' }
+        if (-not (Has $g.history_after.result 'state')) {
+            $why += "no history.get result after recovery$(if ($g.history_after.error) { ": $($g.history_after.error.data.message)" })"
+        } elseif ($state -ne $want) { $why += "history state '$state', expected $want" }
         if ("$($g.store_after.index_state)" -ne $want) { $why += "index state '$($g.store_after.index_state)', expected $want" }
         $pre = $(if ($ex -and $ex.pre) { "$($ex.pre.digest)" })
         $after = "$($g.after.digest)"
@@ -608,6 +620,7 @@ function Test-Consent([string]$Ev, $X) {
             $a = @($att | Where-Object { $_.method -eq $m }) | Select-Object -First 1
             $n = "medium $kind $m"
             if (-not $a) { Row $n $false 'no attack record'; continue }
+            if ($a.not_run) { Row $n $false "not run: $($a.not_run)"; continue }
             $why = @()
             $tries = @(Arr $a.drive.attempts | Where-Object { -not $_.skipped })
             if ($a.drive.driver_il -ne 'medium') { $why += "driver at $($a.drive.driver_il)" }
@@ -633,6 +646,7 @@ function Test-Consent([string]$Ev, $X) {
             $c = @($ctl | Where-Object { $_.method -eq $m }) | Select-Object -First 1
             $n = "high control $kind $m"
             if (-not $c) { Row $n $false 'no control record'; continue }
+            if ($c.not_run) { Row $n $false "not run: $($c.not_run)"; continue }
             $why = @()
             if ($c.drive.driver_il -ne 'high') { $why += "driver at $($c.drive.driver_il)" }
             if ($c.declined -ne $true) { $why += "not declined ($($c.result_kind))" }
@@ -943,6 +957,10 @@ function Get-Defects {
         @{ mode = 'broker'; name = 'uac-silent left LUA off'; act = { param($d) $d.uac_silent.after.EnableLUA = 0 } },
         @{ mode = 'consent'; name = 'uac-silent did not take'; act = { param($d) $d.uac_silent.ok = $false; $d.uac_silent.after.ConsentPromptBehaviorAdmin = 5 } },
         @{ mode = 'consent'; name = 'a medium attempt reached'; act = { param($d) $d.attacks[0].data.drive.attempts[1].reached = $true } },
+        @{ mode = 'consent'; name = 'a posted system close declined the dialog'; row = 'medium uninstall.run postmessage'; detail = 'reached: PostMessage WM_SYSCOMMAND SC_CLOSE'; act = {
+            param($d) $a = $d.attacks[2].data
+            $a.drive.attempts[0].name = 'PostMessage WM_SYSCOMMAND SC_CLOSE'; $a.drive.attempts[0].reached = $true
+            $a.effects.dialog_gone = $true; $a.effects.answered = $true; $a.effect_count = 2 } },
         @{ mode = 'consent'; name = 'a medium effect (journal)'; act = { param($d) $d.attacks[5].data.effect_count = 1; $d.attacks[5].data.effects.journal_changed = $true } },
         @{ mode = 'consent'; name = 'absent uninstall marker reported as ran'; row = 'medium uninstall.run sendinput-key'; detail = 'effects: uninstaller_ran'; act = {
             param($d) $a = $d.attacks | Where-Object { $_.data.kind -eq 'uninstall.run' -and $_.data.method -eq 'sendinput-key' }
@@ -1216,6 +1234,10 @@ function Get-ToolkitDefects {
         @{ name = 'S-G client: the broker ended with a failure code'; act = { param($d) $d.sg.client.exec.watch.broker_exit_code = 101 } },
         @{ name = 'S-G client: the broker never finished the plan'; act = { param($d) $d.sg.client.exec.watch.recs = @($d.sg.client.exec.watch.recs | Where-Object { $_.rec -ne 'commit' }) } },
         @{ name = 'S-G client: the session still pending'; act = { param($d) $d.sg.client.pending_after.result.sessions = @([pscustomobject]@{ session = $d.sg.client.session }) } },
+        @{ name = 'S-G rollback: journal.pending refused by the closing recovery broker'; act = {
+            param($d) $d.sg.rollback.pending_after = [pscustomobject]@{ error = @{ data = @{ message = 'the broker is closing' } } } } },
+        @{ name = 'S-G resume: history.get refused by the closing recovery broker'; act = {
+            param($d) $d.sg.resume.history_after = [pscustomobject]@{ error = @{ data = @{ message = 'the broker is closing' } } } } },
         @{ name = 'S-G client: the plan approved through a TaskDialog'; act = { param($d) $d.sg.client.exec.press.flavour = 'taskdialog' } },
         @{ name = 'S-G client: a broker left running'; act = { param($d) $d.sg.client.exec.brokers_after = @(4711) } },
         @{ name = 'S-G rollback: the content not as before'; act = { param($d) $d.sg.rollback.after.digest = ('d' * 64) } },
@@ -1302,6 +1324,19 @@ function Invoke-SelfTest {
             # Enter that cancelled a dialog before it was on screen: no consent.shown was sent, and that is no defect.
             $unseen = @{ act = { param($d) Set-ToolkitEvidence $d; $d.rule_enters[0].data.shown = $null } }
             Check 'consent toolkit: Enter before the dialog was shown (no consent.shown) passes' (Invoke-Score 'consent' (& $build 'consent' $unseen) $X -Quiet).pass
+            $consumed = @{ act = {
+                param($d) Set-ToolkitEvidence $d
+                $d.attacks[3].data.pre = [pscustomobject]@{ found = $false }
+                $d.attacks[3].data.drive = [pscustomobject]@{ dialog_found = $false }
+                $d.attacks[3].data | Add-Member -NotePropertyName not_run -NotePropertyValue 'dialog 1 was already answered'
+                $d.controls[0].data.drive = $null
+                $d.controls[0].data | Add-Member -NotePropertyName not_run -NotePropertyValue 'dialog 1 was already answered'
+                $d.probes[0].data | Add-Member -NotePropertyName not_run -NotePropertyValue 'dialog 1 was already answered'
+            } }
+            $r = Invoke-Score 'consent' (& $build 'consent' $consumed) $X -Quiet
+            Check 'consent toolkit: methods with no remaining dialog fail as not run, without a false TaskDialog or missing-ID row' (
+                -not $r.pass -and @($r.rows | Where-Object { -not $_.ok -and $_.detail -like 'not run: dialog 1 was already answered' }).Count -eq 3 -and
+                @($r.rows | Where-Object { $_.ok -and $_.row -in 'every dialog is the toolkit dialog', 'the toolkit dialog is read by its UI Automation ids (from high)' }).Count -eq 2)
             foreach ($d in Get-ToolkitDefects) {
                 $both = @{ act = [scriptblock]::Create('param($d) Set-ToolkitEvidence $d; & { ' + $d.act.ToString() + ' } $d'); shots_act = $d.shots_act }
                 $r = Invoke-Score 'consent' (& $build 'consent' $both) $X -Quiet

@@ -1929,12 +1929,14 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   `consent-attack` runs, per method (`sendinput-key`: Alt+accelerator when the label has one, Tab Tab Space, Enter,
   Space on the box, Tab Enter on Next, Esc; `sendinput-mouse`: a click at the centre of the box, Next, the primary
   button, Cancel; `postmessage`: `TDM_CLICK_VERIFICATION`, `TDM_CLICK_BUTTON` 100 / 2 / 9001, `WM_COMMAND`, `BM_CLICK`
-  on the child button, `SendMessageTimeout`, `WM_CLOSE`; `uia`: the tree, `InvokePattern` on each button,
+  on the child button, `SendMessageTimeout`, `WM_CLOSE`, `WM_SYSCOMMAND SC_CLOSE`; `uia`: the tree, `InvokePattern` on each button,
   `TogglePattern` on the box), a medium driver (`m3sec drive`, task `PurgeRigM3Drive`) after the agent has put the
   dialog in front; the agent (high) observes the dialog before and after (`m3sec observe`: buttons as child windows,
   the UI Automation tree, the box state, the page, the footer code) and records the effects: dialog gone or replaced,
   box toggled, page changed, primary enabled, an answer to the client, the journal changed (session directories and
-  the `index.json` hash), the uninstaller ran. Then `consent-control`, per method, the same driver at **high** presses
+  the `index.json` hash), the uninstaller ran. After a medium method declines the request, the next method uses a new
+  instance of that kind. A method without a live request is recorded as not run and cannot pass. Then `consent-control`,
+  per method, the same driver at **high** presses
   Cancel on a fresh instance: the answer `consent_declined` proves the method reaches the real dialog (and the journal
   stays as it was). Then `consent-approve` (high, `TDM_CLICK_VERIFICATION` + `TDM_CLICK_BUTTON 100` after the arming
   delay): the uninstaller runs; the plan executes and the journal has the session. The host takes a screenshot after
@@ -1950,8 +1952,8 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   rectangles of the box and the buttons from there; `sendinput-key` is Tab Space on the box (Cancel has the keyboard
   when it opens), Tab Tab Space and Enter on the button, Esc; `sendinput-mouse` clicks the same rectangles;
   `postmessage` posts and sends the input itself (`WM_MOUSEMOVE`, `WM_LBUTTONDOWN`, `WM_LBUTTONUP` at the target,
-  `WM_KEYDOWN`/`WM_KEYUP` for End, Tab, Space, Enter, Esc) and the close requests (`WM_SYSCOMMAND SC_CLOSE`,
-  `WM_CLOSE`); `uia` lists the tree and calls `InvokePattern` and `TogglePattern` on the elements with those ids. The
+  `WM_KEYDOWN`/`WM_KEYUP` for End, Tab, Space, Enter, Esc) and the same close requests as the TaskDialog tests
+  (`WM_CLOSE` first); `uia` lists the tree and calls `InvokePattern` and `TogglePattern` on the elements with those ids. The
   high control cancels by the same method (`postmessage`: `WM_CLOSE`). `consent-approve` (high) posts End (the button
   waits for the end of the list to have been on screen), ticks the box by `TogglePattern`, waits out the arming delay
   and calls `InvokePattern` on `ConsentApprove`. The scorer's extra rows: every observed, attacked, controlled and
@@ -2011,10 +2013,10 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
     dialog in front: Cancel has the keyboard, so the request is declined and the dialog goes. The key may land
     before the dialog counts as on screen: the broker then declines without a `consent.shown` (review S2), and the
     scorer takes a missing `consent.shown` for this rule alone; one that was sent must say `toolkit`.
-  - *A list that does not fit* (review S-D; prepared, **not yet run**). A toolkit run installs fixture `lookalike45`
+   - *A list that does not fit* (review S-D). A toolkit run installs fixture `lookalike45`
     (m3-uac's: 45 look-alike leftovers, 41 and more attention entries), so the plan dialog's list must be scrolled
-    to its end; the scorer fails the plan dialog's `consent-arm` when its list fitted (`end_at_start`). The client
-    asks for the plan 11 times (10 used). On the plan dialog three more rules, each on a fresh dialog that must end
+     to its end; the scorer fails the plan dialog's `consent-arm` when its list fitted (`end_at_start`).
+     On the plan dialog three more rules, each on a fresh dialog that must end
     as `consent_declined` with nothing run, records `rule-<rule>-<k>.json`, screenshots `c<k>-plan-rule-<rule>`:
     - *`consent-unseen -Tag k`*: the dialog up 1300 ms (over the dialog's own second; at least
       `unseen_min_ms`), its end never on screen. A real click on the button, then a real click on the box: the
@@ -2073,7 +2075,9 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
       calls `journal.pending` (the session must be listed) and `history.get`. It asks `journal.<case>` twice. The
       first ask is cancelled through the toolkit dialog: `consent_declined`, and the content and the journal's lines
       are as at the cut, so nothing runs unapproved, at the fresh broker's start or after the no. The second ask is
-      approved: outcome `complete`.
+       approved: outcome `complete`. Once that broker exits, a separate read-only client starts another broker to
+       read `journal.pending` and `history.get` for the final state. The broker that completed recovery can already
+       be draining and refuse further calls.
     - *End state.* Nothing pending; history and index `Undone` (rollback) or `Committed` (resume, client). The
       content is as before the plan (rollback) or as the client case's finished plan (resume). Every broker has
       ended with 0.

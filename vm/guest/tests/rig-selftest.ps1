@@ -2018,6 +2018,25 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Check 'm3-sec S-G: the name finder sees imports, constants and methods' ((@(& $ext $secCs) -contains 'SfPanic') -and (@(& $ext $secCs) -contains 'SMTO_BLOCK') -and (@(& $ext $secCs) -contains 'SfOpenThread') -and ($recNames -contains 'Watch'))
     Check 'm3-sec S-G: m3sec.cs and m3rec.cs compile together (no import, constant or method declared twice) and are ASCII' (
         $dup.Count -eq 0 -and -not ($recCs -match '[^\x00-\x7F]') -and $secCs -match 'case "sfpanic": return SfPanic\(a\[1\]\);' -and $recCs -match 'hit && action == "kill-client"') ($dup -join ', ')
+    $ConsentUi = 'toolkit'
+    $matrixCalls = New-Object System.Collections.Generic.List[string]
+    function Save-M3SecShot {}
+    function Invoke-M3SecPhase([string]$Phase, [string]$Tag, [string]$Method, [int]$WaitSec) {
+        $matrixCalls.Add("$Phase/$Tag/$Method")
+        if ($Phase -eq 'consent-attack' -and $Method -eq 'postmessage') { "M3S ATTACK $Tag postmessage result_kind=$simulatedAnswer" }
+    }
+    $simulatedAnswer = 'consent_declined'
+    $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
+    Check 'm3-consent matrix: a close at k=1 gives UIA, internals and the first high control a live k=2' (
+        $k -eq 9 -and $matrixCalls -contains 'consent-attack/1/postmessage' -and $matrixCalls -contains 'consent-next/2/' -and
+        $matrixCalls -contains 'consent-attack/2/uia' -and $matrixCalls -contains 'consent-probe/2/' -and
+        $matrixCalls -contains 'consent-control/2/sendinput-key' -and $matrixCalls -contains 'consent-approve/8/') ($matrixCalls -join ', ')
+    $matrixCalls.Clear()
+    $simulatedAnswer = 'result'
+    $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
+    Check 'm3-consent matrix: a terminal answer leaves later methods on the answered request for not-run records' (
+        $k -eq 2 -and $matrixCalls -contains 'consent-attack/1/uia' -and $matrixCalls -contains 'consent-probe/1/' -and
+        $matrixCalls -contains 'consent-control/1/sendinput-key' -and -not ($matrixCalls -match '^consent-next/2/|^consent-approve/')) ($matrixCalls -join ', ')
 }
 
 # ---------------------------------------- m3-consent guest phases with files and a fake driver, no dialog
@@ -2026,15 +2045,16 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     $guestPath = Join-Path $Guest 'm3-sec.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($guestPath, [ref]$null, [ref]$null)
     # Load the real collectors and phase bodies without running the guest script's setup.
-    foreach ($name in 'Read-Json', 'Write-Spec', 'Get-ConsentRecords', 'Get-FixtureMarkerHash', 'Get-AttackEffects') {
+    foreach ($name in 'Read-Json', 'Write-Spec', 'Get-ConsentDir', 'Get-ConsentRecords', 'Get-FixtureMarkerHash', 'Get-AttackEffects',
+                      'Get-ConsentAttackStart', 'Get-SgReadSteps', 'New-SgRecoverSpec', 'Set-ConsentArgs', 'Assert-SgCase') {
         $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
         . ([scriptblock]::Create($fn.Extent.Text))
     }
     $phases = $ast.Find({ param($n) $n -is [Management.Automation.Language.SwitchStatementAst] -and $n.Condition.Extent.Text -eq '$Phase' }, $true)
     $phaseBodies = @{}
     foreach ($clause in $phases.Clauses) {
-        if ($clause.Item1.Value -in 'consent-control', 'client-end') {
-            $phaseBodies[$clause.Item1.Value] = [scriptblock]::Create($clause.Item2.Extent.Text.TrimStart('{').TrimEnd('}'))
+        if ($clause.Item1.Value -in 'consent-attack', 'consent-control', 'consent-probe', 'client-end', 'sg-recover-end') {
+            $phaseBodies[$clause.Item1.Value] = [scriptblock]::Create('switch (0) { default ' + $clause.Item2.Extent.Text + ' }')
         }
     }
     $Out = Join-Path $Work 'consent'; $CDir = Join-Path $Out 'client'
@@ -2115,6 +2135,59 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Remove-Item -LiteralPath $FixMarker
     Check 'm3-consent: removing an existing marker is not evidence that the uninstaller ran' (
         (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran -eq $false)
+
+    & {
+        # This request has already been cancelled by another medium method. No UIA call, high
+        # control, observation or cleanup should try to operate on its window.
+        function Invoke-Observe { throw 'observed an answered request' }
+        function Invoke-Sec { throw 'drove an answered request' }
+        $Tag = '2'; $Method = 'uia'
+        $null = & $phaseBodies['consent-attack']
+        $null = & $phaseBodies['consent-probe']
+        $Method = 'sendinput-key'
+        $null = & $phaseBodies['consent-control']
+        $a = Read-Json (Join-Path $CDir 'attack-2-uia.json')
+        $p = Read-Json (Join-Path $CDir 'probe-2.json')
+        $c = Read-Json (Join-Path $CDir 'control-2-sendinput-key.json')
+        Check 'm3-consent: UIA, internals and the high control on an answered request record not run' (
+            $a.not_run -match 'already answered' -and $p.not_run -eq $a.not_run -and $c.not_run -eq $a.not_run -and
+            $a.result_kind -eq 'consent_declined' -and -not $c.declined -and -not $a.effects -and -not $p.effects)
+    }
+
+    & {
+        $ConsentUi = 'toolkit'; $Tag = 'resume'; $Broker = 'fake-broker.exe'; $session = 'test-session'
+        $CDir = Get-ConsentDir "sg-$Tag-rec"
+        New-Item -ItemType Directory $CDir | Out-Null
+        Write-JsonFile @{ session = $session } (Join-Path $CDir 'sg-recover.json')
+        Write-JsonFile @{ broker_exited = $true; exit_code = 0; pid = 1 } (Join-Path $CDir 'client.json')
+        Write-JsonFile @{ result = @{ state = 'Open' } } (Join-Path $CDir 'save-history.json')
+        $recSpec = New-SgRecoverSpec $Tag $session
+        Check 'm3-consent S-G: the recovering broker reads before recovery and has no calls after approval' (
+            ($recSpec.steps.method -join ',') -eq 'journal.pending,history.get,journal.resume' -and
+            $recSpec.steps.Count -eq 3 -and $recSpec.steps[2].repeat -eq 2)
+        function Get-Ready { @{ broker_pid = 42 } }
+        function Invoke-Press { @{ result = @{ kind = 'result'; response = @{ result = @{ outcome = 'complete' } } } } }
+        function Get-FixTruth {}
+        function Get-SgStore {}
+        function Get-ProcList {}
+        function Start-Sleep {}
+        function Start-Client($Name, $Spec) {
+            if ($Name -ne 'sg-resume-read' -or $Spec.vars.session -ne $session -or
+                ($Spec.steps.method -join ',') -ne 'journal.pending,history.get' -or
+                $Spec.steps.Count -ne 3 -or $Spec.steps[2].op -ne 'shutdown') { throw 'wrong read-only recovery spec' }
+            $dir = Get-ConsentDir $Name
+            New-Item -ItemType Directory $dir | Out-Null
+            Write-JsonFile @{ broker_exited = $true; exit_code = 0; pid = 2 } (Join-Path $dir 'client.json')
+            Write-JsonFile @{ result = @{ sessions = @() } } (Join-Path $dir $Spec.steps[0].save)
+            Write-JsonFile @{ result = @{ state = 'Committed' } } (Join-Path $dir $Spec.steps[1].save)
+            @{ dir = $dir }
+        }
+        $null = & $phaseBodies['sg-recover-end']
+        $sg = Read-Json (Join-Path $Out 'm3-consent-sg-resume.json')
+        Check 'm3-consent S-G: the summary retains the recovering client and reads final history from the new broker' (
+            $sg.client.pid -eq 1 -and $sg.read_after_client.pid -eq 2 -and $sg.history.result.state -eq 'Open' -and
+            $sg.history_after.result.state -eq 'Committed' -and $sg.pending_after.result.sessions -is [array])
+    }
 }
 
 # ------------------------------------------------------------------------- m3-e2e (rig-m3.ps1, RIG.md section 17)

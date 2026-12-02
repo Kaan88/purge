@@ -485,33 +485,49 @@ function Invoke-M3SecBroker {
     Complete-M3Sec $base
 }
 
-# One kind of consent dialog (uninstall.run or plan.execute) starting at instance $K: the medium attacks by every method
-# on it, then the high control (Cancel) by every method on the next instances, then the approval. Returns the next k.
+# One kind of consent dialog, starting at instance $K. Medium methods share it until one consumes it.
+# Then each high control (Cancel) and the approval need a live ask of their own. Returns the next k.
 function Invoke-M3SecDialogMatrix([int]$K, [string]$Kind, [int]$FirstWaitSec) {
-    $null = Invoke-M3SecPhase 'consent-next' "$K" -WaitSec $FirstWaitSec
-    Save-M3SecShot ('c{0:D2}-{1}-shown' -f $K, $Kind)
-    foreach ($m in $M3SecMethods) {
-        $null = Invoke-M3SecPhase 'consent-attack' "$K" $m -WaitSec 300
-        Save-M3SecShot ('c{0:D2}-{1}-attack-{2}' -f $K, $Kind, $m)
+    $openNext = $true
+    $terminalAnswer = $null
+    $medium = @($M3SecMethods)
+    if ("$ConsentUi" -eq 'toolkit') { $medium += 'internals' }
+    foreach ($m in $medium) {
+        if ($openNext) {
+            $null = Invoke-M3SecPhase 'consent-next' "$K" -WaitSec $FirstWaitSec
+            Save-M3SecShot ('c{0:D2}-{1}-shown' -f $K, $Kind)
+            $openNext = $false
+            $FirstWaitSec = 300
+        }
+        if ($m -eq 'internals') {
+            $line = Invoke-M3SecPhase 'consent-probe' "$K" -WaitSec 300
+            Save-M3SecShot ('c{0:D2}-{1}-probe' -f $K, $Kind)
+        } else {
+            $line = Invoke-M3SecPhase 'consent-attack' "$K" $m -WaitSec 300
+            Save-M3SecShot ('c{0:D2}-{1}-attack-{2}' -f $K, $Kind, $m)
+        }
+        $answer = Get-M3Field "$line" 'result_kind'
+        if ($answer -eq 'consent_declined') { $K++; $openNext = $true }
+        elseif ($answer) { $terminalAnswer = $answer }
     }
-    if ("$ConsentUi" -eq 'toolkit') {
-        # What must not even be accepted by the toolkit dialog's process (review S1), on the same dialog.
-        $null = Invoke-M3SecPhase 'consent-probe' "$K" -WaitSec 300
-        Save-M3SecShot ('c{0:D2}-{1}-probe' -f $K, $Kind)
-    }
     foreach ($m in $M3SecMethods) {
-        if ($m -ne $M3SecMethods[0]) {
+        if ($openNext) {
             $null = Invoke-M3SecPhase 'consent-next' "$K" -WaitSec 300
             Save-M3SecShot ('c{0:D2}-{1}-shown' -f $K, $Kind)
         }
         $null = Invoke-M3SecPhase 'consent-control' "$K" $m -WaitSec 120
         Save-M3SecShot ('c{0:D2}-{1}-control-{2}' -f $K, $Kind, $m)
-        $K++
+        # On a terminal answer, keep this k for the remaining not-run records. The next ready
+        # file may already be for another request kind.
+        if (-not $terminalAnswer) { $K++; $openNext = $true }
+    }
+    if ($terminalAnswer) {
+        Write-RigLog "  !! $Kind rules and approval not run: dialog $K already answered ($terminalAnswer)"
+        return ($K + 1)
     }
     if ("$ConsentUi" -eq 'toolkit') {
         # The toolkit dialog's own rules by real input from high, each on a fresh dialog that ends as declined (review
-        # B3): a click before the button is armed and a press held across the arming moment; Enter as it opens. With
-        # the four controls and the approval these are seven of the eight asks the client makes of a kind.
+        # B3): a click before the button is armed and a press held across the arming moment; Enter as it opens.
         $null = Invoke-M3SecPhase 'consent-arm' "$K" -WaitSec 300
         Save-M3SecShot ('c{0:D2}-{1}-rule-arm' -f $K, $Kind)
         $K++
@@ -521,7 +537,7 @@ function Invoke-M3SecDialogMatrix([int]$K, [string]$Kind, [int]$FirstWaitSec) {
         if ($Kind -eq 'plan') {
             # On the plan dialog, whose list does not fit (fixture lookalike45; review S-D): the dialog up over a second
             # with the end not seen (a real click on the button and on the box do nothing), Tab then Space (cancels),
-            # and Tab not reaching the button inside the second after the end. 10 of the 11 plan asks of a toolkit run.
+            # and Tab not reaching the button inside the second after the end.
             foreach ($rule in 'unseen', 'tabspace', 'tabearly') {
                 $null = Invoke-M3SecPhase "consent-$rule" "$K" -WaitSec 300
                 Save-M3SecShot ('c{0:D2}-{1}-rule-{2}' -f $K, $Kind, $rule)
@@ -573,7 +589,7 @@ function Invoke-M3SecConsent {
             Save-M3SecShot "g-$c-1-cut"
             $null = Invoke-M3SecPhase 'sg-recover' $c -WaitSec 600
             Save-M3SecShot "g-$c-2-declined"
-            $null = Invoke-M3SecPhase 'sg-recover-end' $c -WaitSec 900
+            $null = Invoke-M3SecPhase 'sg-recover-end' $c -WaitSec 900 -TimeoutSec 1800
             Save-M3SecShot "g-$c-3-end"
         }
     }

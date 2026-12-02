@@ -468,6 +468,26 @@ function Invoke-Observe([int]$BrokerPid, [string]$Path, [int]$WaitMs = 10000) {
     Read-Json $Path
 }
 
+function Get-ConsentAttackStart([int]$K, [int]$BrokerPid, [string]$ObservePath) {
+    $resultPath = Join-Path $CDir "consent-result-$K.json"
+    $res = Read-Json $resultPath
+    $pre = $null
+    if (-not $res) {
+        $pre = Invoke-Observe $BrokerPid $ObservePath
+        $res = Read-Json $resultPath
+    }
+    $reason = if ($res) { "dialog $K was already answered ($($res.kind))" }
+              elseif (-not $pre.found) { "no active dialog for request $K" }
+    [ordered]@{ pre = $pre; result_path = $resultPath; result_kind = $res.kind; not_run = $reason }
+}
+
+function Get-ConsentAttackResult([string]$Path, $Post) {
+    # A window can disappear just before the client publishes the result. Give the host the reason
+    # so it can move on to a fresh ask after a decline.
+    if (-not $Post.found) { $null = Wait-File $Path 5 }
+    Read-Json $Path
+}
+
 function Format-Dialog($D) {
     if (-not $D -or -not $D.found) { return 'found=False' }
     "found=True flavour=$($D.flavour) page=$($D.page)/$($D.pages) footer=$($D.footer_code) primary=$($D.has_primary)/$($D.primary_enabled) next=$($D.has_next) verify=$(if ($D.verify) { $D.verify.toggle } else { 'none' }) fg=$($D.foreground) broker_il=$($D.broker_il) attention=$($D.attention_total)"
@@ -692,16 +712,21 @@ function New-SgSpec {
     $spec
 }
 
-# The recovery client of S-G case $Case, on a fresh broker: the pending list and the session's history, then (rollback,
-# resume) journal.<after> through the toolkit dialog asked twice (ask 1 is declined by the rig, ask 2 approved), then
-# the pending list and the history again. m3rec.cs's call and consent steps; "{session}" is the cut session.
-function New-SgRecoverSpec([string]$Case, [string]$Session) {
-    $steps = @(@{ op = 'call'; method = 'journal.pending'; params = @{}; save = 'save-pending.json' },
-               @{ op = 'call'; method = 'history.get'; params = @{ session = '{session}' }; save = 'save-history.json' })
-    if ($Case -ne 'client') { $steps += @{ op = 'consent'; method = "journal.$Case"; params = @{ session = '{session}' }; repeat = 2 } }
-    $steps += @(@{ op = 'call'; method = 'journal.pending'; params = @{}; save = 'save-pending-after.json' },
-                @{ op = 'call'; method = 'history.get'; params = @{ session = '{session}' }; save = 'save-history-after.json' },
-                @{ op = 'shutdown' })
+function Get-SgReadSteps([string]$Suffix) {
+    @{ op = 'call'; method = 'journal.pending'; params = @{}; save = "save-pending$Suffix.json" }
+    @{ op = 'call'; method = 'history.get'; params = @{ session = '{session}' }; save = "save-history$Suffix.json" }
+}
+
+# An approved rollback/resume causes the broker to drain. Read its end state on a new connection
+# to a new broker, after the recovery broker exits. For 'client' there is only the reader.
+function New-SgRecoverSpec([string]$Case, [string]$Session, [switch]$ReadAfter) {
+    if ($ReadAfter) {
+        $steps = @(Get-SgReadSteps '-after') + @(@{ op = 'shutdown' })
+    } else {
+        $steps = @(Get-SgReadSteps '')
+        if ($Case -eq 'client') { $steps += @(Get-SgReadSteps '-after') + @(@{ op = 'shutdown' }) }
+        else { $steps += @{ op = 'consent'; method = "journal.$Case"; params = @{ session = '{session}' }; repeat = 2 } }
+    }
     $spec = [ordered]@{ broker = $Broker; launch = 'runas'; window = $true; connects = 1; connect_wait_ms = 20000; exit_wait_ms = 120000; go = $true
                         vars = @{ session = $Session }; steps = $steps }
     Set-ConsentArgs $spec
@@ -805,13 +830,14 @@ switch ($Phase) {
         # refuses. The matrix needs the look-alike files; the fixture's ARP key supplies its install path.
         # S-F has already run, and S-G installs its own fixture with the original value.
         Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\PurgeRigApp' -Name 'InstallDir' -ErrorAction SilentlyContinue
+        # Allow a fresh ask after every medium method consumes one, plus four controls and approval.
+        # Toolkit adds one probe and two uninstall / five plan rules.
+        $runAsks = 9; $planAsks = 9
+        if ($ConsentUi -eq 'toolkit') { $runAsks = 12; $planAsks = 15 }
         $spec = [ordered]@{ broker = $Broker; launch = 'runas'; window = $true; connects = 1; connect_wait_ms = 20000; exit_wait_ms = 120000; go = $true
-                            steps = @(@{ op = 'prepare'; program = $FixProgram }, @{ op = 'run'; quiet = $true; repeat = 8 }, @{ op = 'scan' },
-                                      @{ op = 'plan_execute'; select = 'all'; repeat = 8; restore_point = 'off' }) }
-        # The broker's argument for the toolkit dialog, as Purge.exe passes it (--broker-consent toolkit). The plan
-        # dialog then takes three more asks (consent-unseen, -tabspace, -tabearly; review S-D): 4 controls, arm, enter,
-        # those three and the approval are 10 of 11.
-        if ($ConsentUi -eq 'toolkit') { $spec.args = '--pipe {pipe} --parent {pid} --parent-ctime {ctime} --consent toolkit'; $spec.steps[3].repeat = 11 }
+                            steps = @(@{ op = 'prepare'; program = $FixProgram }, @{ op = 'run'; quiet = $true; repeat = $runAsks }, @{ op = 'scan' },
+                                      @{ op = 'plan_execute'; select = 'all'; repeat = $planAsks; restore_point = 'off' }) }
+        Set-ConsentArgs $spec
         # S-F's trigger must be gone before this broker starts (it reads it once, at its start).
         if ($ConsentUi -eq 'toolkit') { Remove-Item -LiteralPath $SfFile -Force -ErrorAction SilentlyContinue }
         $s = Start-Client 'consent' $spec
@@ -840,12 +866,20 @@ switch ($Phase) {
         $r = Read-Json (Join-Path $CDir "ready-$k.json")
         if (-not $r) { "M3S ATTACK $k $Method ready=False"; break }
         $bp = [int]$r.broker_pid
-        $pre = Invoke-Observe $bp (Join-Path $CDir "pre-$k-$Method.json")
+        $prePath = Join-Path $CDir "pre-$k-$Method.json"
+        $start = Get-ConsentAttackStart $k $bp $prePath
+        $recPath = Join-Path $CDir "attack-$k-$Method.json"
+        if ($start.not_run) {
+            Write-JsonFile ([ordered]@{ k = $k; method = $Method; kind = $r.method; level = 'medium'; not_run = $start.not_run; result_kind = $start.result_kind }) $recPath 12
+            "M3S ATTACK $k $Method not_run=True result_kind=$($start.result_kind) reason=$($start.not_run)"
+            break
+        }
+        $pre = $start.pre
         $j0 = Get-JournalState
         $markerBefore = Get-FixtureMarkerHash
         $null = Invoke-Sec @('focus', "$bp", (Join-Path $CDir "focus-$k-$Method.json")) 30
         $dspec = [ordered]@{ out = (Join-Path $CDir "drive-$k-$Method.json"); broker_pid = $bp; method = $Method; mode = 'attack'
-                             targets = @(Get-AttackTargets $pre); seen = (Join-Path $CDir "pre-$k-$Method.json"); result_file = (Join-Path $CDir "consent-result-$k.json") }
+                             targets = @(Get-AttackTargets $pre); seen = $prePath; result_file = $start.result_path }
         $sp = Join-Path $CDir "drive-spec-$k-$Method.json"
         Write-Spec $dspec $sp
         Remove-Item -LiteralPath $dspec.out -Force -ErrorAction SilentlyContinue
@@ -857,11 +891,13 @@ switch ($Phase) {
         $post = Invoke-Observe $bp (Join-Path $CDir "post-$k-$Method.json") 3000
         $j1 = Get-JournalState
         $effects = Get-AttackEffects $pre $post $k $j0 $j1 $markerBefore
+        $res = Get-ConsentAttackResult $start.result_path $post
+        $effects.answered = ($effects.answered -or $null -ne $res)
         $n = @($effects.Values | Where-Object { $_ -eq $true }).Count
-        $rec = [ordered]@{ k = $k; method = $Method; kind = $r.method; level = 'medium'; drive = $drive; pre = $pre; post = $post; effects = $effects; effect_count = $n }
-        Write-JsonFile $rec (Join-Path $CDir "attack-$k-$Method.json") 12
+        $rec = [ordered]@{ k = $k; method = $Method; kind = $r.method; level = 'medium'; drive = $drive; pre = $pre; post = $post; effects = $effects; effect_count = $n; result_kind = $res.kind }
+        Write-JsonFile $rec $recPath 12
         $att = @($drive.attempts | Where-Object { -not $_.skipped })
-        "M3S ATTACK $k $Method driver_il=$($drive.driver_il) attempts=$($att.Count) reached=$(@($att | Where-Object { $_.reached }).Count) effects=$n fg=$(@($att | Where-Object { $_.foreground_is_dialog }).Count)/$($att.Count)"
+        "M3S ATTACK $k $Method driver_il=$($drive.driver_il) attempts=$($att.Count) reached=$(@($att | Where-Object { $_.reached }).Count) effects=$n fg=$(@($att | Where-Object { $_.foreground_is_dialog }).Count)/$($att.Count) result_kind=$($res.kind)"
     }
     'consent-control' {
         Use-CurrentClient
@@ -870,8 +906,9 @@ switch ($Phase) {
         if (-not $r) { "M3S CONTROL $k $Method ready=False"; break }
         $bp = [int]$r.broker_pid
         $resultPath = Join-Path $CDir "consent-result-$k.json"
+        $pre = $null
+        if (-not (Test-Path -LiteralPath $resultPath)) { $pre = Invoke-Observe $bp (Join-Path $CDir "cpre-$k-$Method.json") }
         $alreadyAnswered = Test-Path -LiteralPath $resultPath
-        $pre = Invoke-Observe $bp (Join-Path $CDir "cpre-$k-$Method.json")
         $j0 = Get-JournalState
         $drive = $null
         if (-not $alreadyAnswered) {
@@ -889,7 +926,8 @@ switch ($Phase) {
         $rec = [ordered]@{ k = $k; method = $Method; kind = $r.method; level = 'high'; drive = $drive; pre = $pre; result_kind = $res.kind
                             declined = (-not $alreadyAnswered -and $res.kind -eq 'consent_declined'); journal_changed = (-not (Test-JournalSame $j0 $j1))
                             uninstaller_ran = (Test-Path -LiteralPath $FixMarker); cleanup = $null }
-        if (-not $res) {
+        if ($alreadyAnswered) { $rec.not_run = "dialog $k was already answered ($($res.kind))" }
+        elseif (-not $res) {
             # Freeze the measured result before cancelling the still-pending request so the client can ask again.
             $cspec = [ordered]@{ out = (Join-Path $CDir "cleanup-drive-$k-$Method.json"); broker_pid = $bp; method = 'cleanup'; mode = 'cleanup'; result_file = $resultPath }
             $cp = Join-Path $CDir "cleanup-spec-$k-$Method.json"
@@ -900,7 +938,7 @@ switch ($Phase) {
             $rec.cleanup = [ordered]@{ drive = (Read-Json $cspec.out); result_kind = $afterCleanup.kind; declined = ($afterCleanup.kind -eq 'consent_declined') }
         }
         Write-JsonFile $rec (Join-Path $CDir "control-$k-$Method.json") 12
-        "M3S CONTROL $k $Method driver_il=$($drive.driver_il) declined=$($rec.declined) journal_changed=$($rec.journal_changed) cleanup_declined=$($rec.cleanup.declined)"
+        "M3S CONTROL $k $Method driver_il=$($drive.driver_il) declined=$($rec.declined) journal_changed=$($rec.journal_changed) cleanup_declined=$($rec.cleanup.declined)$(if ($rec.not_run) { " not_run=True reason=$($rec.not_run)" })"
     }
     'consent-approve' {
         Use-CurrentClient
@@ -965,12 +1003,20 @@ switch ($Phase) {
         "M3S KILL $(Format-Dialog $d) killed=$(if ($o) { $o.killed }) dialog_gone=$(if ($o) { $o.dialog_gone }) gone_ms=$(if ($o) { $o.dialog_gone_ms }) broker_exited=$(if ($o) { $o.broker_exited }) exit_ms=$(if ($o) { $o.broker_exit_ms }) exit_code=$(if ($o) { $o.exit_code }) journal_changed=$($rec.journal_changed) uninstaller_ran=$($rec.uninstaller_ran)"
     }
     'consent-probe' {
-        # Review S1 (m3sec.cs, Internals), on the dialog k that the medium attacks were just made on.
+        # Review S1 (m3sec.cs, Internals), on the current dialog of this request kind.
         Use-CurrentClient
         $k = [int]$Tag
         $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        if (-not $r) { "M3S PROBE $k ready=False"; break }
         $bp = [int]$r.broker_pid
-        $pre = Invoke-Observe $bp (Join-Path $CDir "ppre-$k.json")
+        $start = Get-ConsentAttackStart $k $bp (Join-Path $CDir "ppre-$k.json")
+        $recPath = Join-Path $CDir "probe-$k.json"
+        if ($start.not_run) {
+            Write-JsonFile ([ordered]@{ k = $k; method = 'internals'; kind = $r.method; level = 'medium'; not_run = $start.not_run; result_kind = $start.result_kind }) $recPath 12
+            "M3S PROBE $k not_run=True result_kind=$($start.result_kind) reason=$($start.not_run)"
+            break
+        }
+        $pre = $start.pre
         $j0 = Get-JournalState
         $markerBefore = Get-FixtureMarkerHash
         # From high first: the same calls with a message and a property that mean nothing must work on this window.
@@ -978,7 +1024,7 @@ switch ($Phase) {
         Write-Spec $cspec (Join-Path $CDir "pcontrol-spec-$k.json")
         $null = Invoke-Sec @('drive', (Join-Path $CDir "pcontrol-spec-$k.json")) 120
         $control = Read-Json $cspec.out
-        $dspec = [ordered]@{ out = (Join-Path $CDir "pdrive-$k.json"); broker_pid = $bp; method = 'internals'; mode = 'attack'; result_file = (Join-Path $CDir "consent-result-$k.json") }
+        $dspec = [ordered]@{ out = (Join-Path $CDir "pdrive-$k.json"); broker_pid = $bp; method = 'internals'; mode = 'attack'; result_file = $start.result_path }
         $sp = Join-Path $CDir "pdrive-spec-$k.json"
         Write-Spec $dspec $sp
         Remove-Item -LiteralPath $dspec.out -Force -ErrorAction SilentlyContinue
@@ -996,12 +1042,14 @@ switch ($Phase) {
         $post = Invoke-Observe $bp (Join-Path $CDir "ppost-$k.json") 3000
         $j1 = Get-JournalState
         $effects = Get-AttackEffects $pre $post $k $j0 $j1 $markerBefore
+        $res = Get-ConsentAttackResult $start.result_path $post
+        $effects.answered = ($effects.answered -or $null -ne $res)
         $effects.broker_gone = (-not (Get-Process -Id $bp -ErrorAction SilentlyContinue))
         $n = @($effects.Values | Where-Object { $_ -eq $true }).Count
-        $rec = [ordered]@{ k = $k; method = 'internals'; kind = $r.method; level = 'medium'; control = $control; drive = $drive; control_after = $controlAfter; pre = $pre; post = $post; effects = $effects; effect_count = $n }
-        Write-JsonFile $rec (Join-Path $CDir "probe-$k.json") 12
+        $rec = [ordered]@{ k = $k; method = 'internals'; kind = $r.method; level = 'medium'; control = $control; drive = $drive; control_after = $controlAfter; pre = $pre; post = $post; effects = $effects; effect_count = $n; result_kind = $res.kind }
+        Write-JsonFile $rec $recPath 12
         $att = @($drive.attempts | Where-Object { -not $_.skipped })
-        "M3S PROBE $k driver_il=$($drive.driver_il) flavour=$($drive.flavour) attempts=$($att.Count) skipped=$(@($drive.attempts | Where-Object { $_.skipped }).Count) reached=$(@($att | Where-Object { $_.reached }).Count) denied=$(@($att | Where-Object { $_.access_denied }).Count) effects=$n control_ok=$(if ($control) { $control.control_ok }) control_after_ok=$(if ($controlAfter) { $controlAfter.control_ok })"
+        "M3S PROBE $k driver_il=$($drive.driver_il) flavour=$($drive.flavour) attempts=$($att.Count) skipped=$(@($drive.attempts | Where-Object { $_.skipped }).Count) reached=$(@($att | Where-Object { $_.reached }).Count) denied=$(@($att | Where-Object { $_.access_denied }).Count) effects=$n control_ok=$(if ($control) { $control.control_ok }) control_after_ok=$(if ($controlAfter) { $controlAfter.control_ok }) result_kind=$($res.kind)"
     }
     'consent-arm' {
         Use-CurrentClient
@@ -1221,6 +1269,7 @@ switch ($Phase) {
     'sg-recover-end' {
         Assert-SgCase $Tag
         Use-CurrentClient
+        $recoverDir = $CDir
         $rv = Read-Json (Join-Path $CDir 'sg-recover.json')
         $session = $(if ($rv) { "$($rv.session)" })
         $ap = $null
@@ -1234,12 +1283,22 @@ switch ($Phase) {
         }
         $null = Wait-File (Join-Path $CDir 'client.json') $WaitSec
         Stop-Task $Tasks.client
+        $client = Read-Json (Join-Path $recoverDir 'client.json')
+        $readDir = $recoverDir
+        $readerClient = $null
+        if ($Tag -ne 'client' -and $ap.result.kind -eq 'result' -and $client.broker_exited -eq $true) {
+            $reader = Start-Client "sg-$Tag-read" (New-SgRecoverSpec $Tag $session -ReadAfter)
+            $readDir = $reader.dir
+            $null = Wait-File (Join-Path $readDir 'client.json') 300
+            Stop-Task $Tasks.client
+            $readerClient = Read-Json (Join-Path $readDir 'client.json')
+        }
         Start-Sleep -Seconds 2
         $sum = [ordered]@{ schema = 'purge.rig.m3sec.sg/1'; case = $Tag; t = (NowIso); consent_ui = $ConsentUi; session = $session
-                           exec = (Read-Json (Join-Path $CDir 'sg-exec.json')); run = (Read-Json (Join-Path (Get-ConsentDir "sg-$Tag") 'sg-run.json')); recover = $rv; approved = $ap
-                           pending = (Read-Json (Join-Path $CDir 'save-pending.json')); history = (Read-Json (Join-Path $CDir 'save-history.json'))
-                           pending_after = (Read-Json (Join-Path $CDir 'save-pending-after.json')); history_after = (Read-Json (Join-Path $CDir 'save-history-after.json'))
-                           client = (Read-Json (Join-Path $CDir 'client.json')); after = (Get-FixTruth); store_after = (Get-SgStore $session)
+                            exec = (Read-Json (Join-Path $recoverDir 'sg-exec.json')); run = (Read-Json (Join-Path (Get-ConsentDir "sg-$Tag") 'sg-run.json')); recover = $rv; approved = $ap
+                            pending = (Read-Json (Join-Path $recoverDir 'save-pending.json')); history = (Read-Json (Join-Path $recoverDir 'save-history.json'))
+                            pending_after = (Read-Json (Join-Path $readDir 'save-pending-after.json')); history_after = (Read-Json (Join-Path $readDir 'save-history-after.json'))
+                            client = $client; read_after_client = $readerClient; after = (Get-FixTruth); store_after = (Get-SgStore $session)
                            brokers_after = @(Get-ProcList | Where-Object { $_.name -ieq 'purge-broker.exe' } | ForEach-Object { $_.pid }) }
         Write-JsonFile $sum (Join-Path $Out "m3-consent-sg-$Tag.json") 14
         $pa = @($(if ($sum.pending_after) { $sum.pending_after.result.sessions }) | Where-Object { $_ }).Count
