@@ -252,6 +252,12 @@ impl Server {
                 rpc_error(PARSE_ERROR, "Parse error"),
             ));
         };
+        if value.is_array() {
+            return Some(error_response(
+                Value::Null,
+                rpc_error(INVALID_REQUEST, "Invalid request"),
+            ));
+        }
         let id = value.get("id");
         let valid_id = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64());
         let method = value.get("method").and_then(Value::as_str);
@@ -658,8 +664,7 @@ mod tests {
 
     #[test]
     fn malformed_json_recovers_and_oversized_frames_close() {
-        let mut lines =
-            b"{oops\n[]\n{\"method\":\"notifications/initialized\"}\n{\"id\":3}\n".to_vec();
+        let mut lines = b"{oops\n{\"method\":\"notifications/initialized\"}\n{\"id\":3}\n".to_vec();
         lines.extend(format!("{}\n", request(json!(1), "tools/list", modern(MODERN))).bytes());
         lines.extend(std::iter::repeat_n(b' ', BRIDGE_REQUEST_BYTES + 1));
         let responses = raw(&lines, no_bridge);
@@ -668,6 +673,21 @@ mod tests {
         assert_eq!(responses[1]["id"], 3);
         assert_eq!(responses[2]["result"]["tools"].as_array().unwrap().len(), 5);
         assert_eq!(responses[3]["error"]["code"], PARSE_ERROR);
+    }
+
+    #[test]
+    fn empty_and_nonempty_batches_get_one_invalid_request_each() {
+        let replies = send(
+            [
+                json!([]),
+                json!([request(json!(4), "tools/list", modern(MODERN)), {}]),
+            ],
+            no_bridge,
+        );
+        assert_eq!(
+            replies,
+            vec![error_response(Value::Null, rpc_error(INVALID_REQUEST, "Invalid request")); 2]
+        );
     }
 
     #[test]
