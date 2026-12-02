@@ -313,8 +313,9 @@ version and counted when unknown.
 - Evidence from value writes (recorded as a count only).
 
 The one VM run of the UI after everything is implemented should include one watched uninstall of an NSIS app on
-each route, the live tests of `purge-win::etw`, and a look at `logman query -ets` afterwards for a leftover
-session.
+each route, the live tests of `purge-win::etw`, a second real-time consumer attached to a watched session (for
+example `tracerpt -rt <name>`) to confirm it does not take events away from ours, and a look at
+`logman query -ets` afterwards for a leftover session.
 
 ## 7. Conventions for the agents
 

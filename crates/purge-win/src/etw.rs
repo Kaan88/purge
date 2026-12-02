@@ -10,12 +10,17 @@
 //!   [`Session::run`] blocks in `ProcessTrace` and hands each event to a sink; [`Stopper`] stops the
 //!   session from any thread (`ControlTraceW`), after which `ProcessTrace` delivers what is still
 //!   buffered and returns. Dropping a [`Session`] stops it.
+//! - The consumer handle is closed by `run` (or by `Drop` when `run` never ran). The one exception is
+//!   a failed stop on another thread, which may close it only while a callback has shown that
+//!   `ProcessTrace` is running and `run` has not yet left it (checked under the session's lock), so no
+//!   handle is closed twice and `ProcessTrace` is never called on a closed one.
 //! - The callbacks catch a panic (the sink's or this module's): the event callback then skips every
 //!   later event, the buffer callback returns `FALSE` so `ProcessTrace` returns, and `run` stops the
 //!   session and answers [`EtwError::SinkPanicked`]. No panic unwinds into ETW.
 //! - Losses are never hidden (T9): [`Stats`] is read from the session's final properties when it is
 //!   stopped (`EventsLost`, `RealTimeBuffersLost`, `LogBuffersLost`) and from the real-time loss notices
-//!   ETW delivers to the consumer. When the final properties cannot be read, `run` fails instead of
+//!   ETW delivers to the consumer. When the final properties cannot be read, or the watch was cut short
+//!   (a stop failed, `ProcessTrace` was cancelled by anything but this module), `run` fails instead of
 //!   answering zero.
 //! - Names: [`SESSION_PREFIX`] and 32 lower-case hex digits (128 random bits, [`new_session_name`]).
 //!   [`start`] and [`stop_named`] refuse any other name, so this module can never stop a session that
@@ -80,21 +85,24 @@ pub const KERNEL_FILE: Provider = Provider {
     level: LEVEL_VERBOSE,
 };
 
-/// Microsoft-Windows-Kernel-Registry, keywords create, open, delete key, set and delete value, close key
-/// (`0x7301`).
+/// Microsoft-Windows-Kernel-Registry, keywords create, open, delete key, delete value, close key
+/// (`0x7201`). Not SetValueKey (`0x100`): its payload carries the value's data, which is never
+/// collected (T2), and M5-PARSE does not decode it.
 pub const KERNEL_REGISTRY: Provider = Provider {
     guid: Guid(0x70eb4f03_c1de_4f73_a051_33d13d5413bd),
-    keywords: 0x7301,
+    keywords: 0x7201,
     level: LEVEL_VERBOSE,
 };
 
-/// `RTLostEvent` (evntrace.h): the class of the notices ETW delivers to a real-time consumer when
-/// events, buffers or a file were lost on the way to it. Counted in [`Stats`], never passed to the sink.
-const RT_LOST_EVENT: Guid = Guid(0x6a399ae0_4bc6_4de9_870b_3657f8947e7e);
-/// `EVENT_TRACE_TYPE_RTLOST_BUFFER`: the notice's opcode for a lost buffer.
-const RT_LOST_BUFFER_OPCODE: u8 = 0x21;
-/// `EVENT_TRACE_TYPE_RTLOST_FILE`: the notice's opcode for a lost file (counted as a lost buffer).
-const RT_LOST_FILE_OPCODE: u8 = 0x22;
+/// The MOF class `RT_LostEvent` (GUID `{6a399ae0-4bc6-4de9-870b-3657f8947e7e}`): the notices ETW
+/// delivers to a real-time consumer when events, buffers or a log file were lost on the way to it.
+/// Event types 32 `RTLostEvent`, 33 `RTLostBuffer`, 34 `RTLostFile`, carried in the opcode. Counted in
+/// [`Stats`], never passed to the sink.
+const RT_LOST_EVENT_CLASS: Guid = Guid(0x6a399ae0_4bc6_4de9_870b_3657f8947e7e);
+/// `RT_LostEvent` event type 33, `RTLostBuffer`.
+const RT_LOST_BUFFER_TYPE: u8 = 33;
+/// `RT_LostEvent` event type 34, `RTLostFile` (counted as a lost buffer).
+const RT_LOST_FILE_TYPE: u8 = 34;
 
 /// `INVALID_PROCESSTRACE_HANDLE` on 64-bit Windows (`OpenTraceW`'s failure value).
 const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
@@ -249,7 +257,8 @@ pub struct RawEvent<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Events the session could not buffer (`EventsLost`), or the count of real-time lost-event
-    /// notices if that is higher.
+    /// notices if that is higher. A notice may stand for any number of events, so a count taken from
+    /// the notices is a lower bound.
     pub events_lost: u64,
     /// Buffers that never reached the consumer (`RealTimeBuffersLost` + `LogBuffersLost`), or the count
     /// of real-time lost-buffer and lost-file notices if that is higher.
@@ -288,6 +297,15 @@ pub enum EtwError {
     /// The session was stopped but its final counters could not be read, so the losses are unknown.
     #[error("the ETW session stopped but its loss counters could not be read: {0}")]
     StatsUnavailable(Win32Error),
+    /// The watch ended early: a stop failed (the consumer was told to end, the session may have run
+    /// on), `ProcessTrace` was cancelled by something other than this module, or there was no consumer
+    /// to run. Events may be missing and the losses are unknown, even if a later stop counted them.
+    #[error("the ETW watch was cut short; events may be missing and the losses are unknown")]
+    CutShort,
+    /// [`sessions_named`] could not list every session (more than one `QueryAllTracesW` call returns on
+    /// this build); the names it did read, all starting with the prefix, are here.
+    #[error("the ETW session list is incomplete ({} matching names read)", .0.len())]
+    ListIncomplete(Vec<String>),
 }
 
 impl EtwError {
@@ -484,10 +502,14 @@ enum Stopped {
     Gone,
 }
 
-/// The part of a session a [`Stopper`] shares.
+/// Everything a session's callbacks, its [`Stopper`]s and the [`Session`] share. In an `Arc`, so the
+/// callback context (`ctx`) keeps one address for as long as anyone holds the session, whatever moves.
 struct Shared {
     /// The session name, NUL-terminated.
     name: Vec<u16>,
+    /// What the callbacks reach through `Context` / `UserContext` (atomics only: the callbacks never
+    /// take `state`'s lock).
+    ctx: Ctx,
     state: Mutex<State>,
 }
 
@@ -497,6 +519,8 @@ struct State {
     consumer: Option<u64>,
     /// Set by the first stop that ended the session; later stops return it unchanged.
     stopped: Option<Stopped>,
+    /// A stop failed at some point: whatever a later stop counts, the watch was cut short.
+    cut_short: bool,
 }
 
 impl Shared {
@@ -505,8 +529,9 @@ impl Shared {
     }
 
     /// Stops the session by name once. A stop that fails otherwise (the session may still run) is not
-    /// remembered, so a later stop (the `Drop`) tries again, and it closes the consumer so `run`'s
-    /// `ProcessTrace` returns anyway.
+    /// remembered as a stop, so a later one (the `Drop`) tries again; it marks the watch cut short,
+    /// tells the buffer callback to end `ProcessTrace` (`abort`), and, when a callback has shown that
+    /// `ProcessTrace` is running, closes the consumer so it returns even if no buffer comes.
     fn stop(&self) -> Result<Stopped, Win32Error> {
         let mut state = self.lock();
         if let Some(done) = state.stopped {
@@ -528,22 +553,23 @@ impl Shared {
             ERROR_MORE_DATA => Stopped::Uncounted(Win32Error(rc)),
             ERROR_WMI_INSTANCE_NOT_FOUND => Stopped::Gone,
             _ => {
-                if let Some(consumer) = state.consumer.take() {
-                    close_trace(consumer);
+                state.cut_short = true;
+                self.ctx.abort.store(true, Ordering::Relaxed);
+                // `inside` is set by a callback (so `ProcessTrace` was entered) and cleared by `run`
+                // under this lock after `ProcessTrace` returned; while it is set, `run` has not yet
+                // taken the handle, so closing it here is the only close and cannot race a later
+                // `ProcessTrace` on it.
+                if self.ctx.inside.load(Ordering::Acquire) {
+                    if let Some(consumer) = state.consumer.take() {
+                        self.ctx.cancel_asked.store(true, Ordering::Relaxed);
+                        close_trace(consumer);
+                    }
                 }
                 return Err(Win32Error(rc));
             }
         };
         state.stopped = Some(done);
         Ok(done)
-    }
-
-    /// Closes the consuming handle if it is still open (once: it is taken under the lock).
-    fn close_consumer(&self) {
-        let consumer = self.lock().consumer.take();
-        if let Some(consumer) = consumer {
-            close_trace(consumer);
-        }
     }
 }
 
@@ -554,15 +580,22 @@ fn close_trace(consumer: u64) {
     unsafe { CloseTrace(PROCESSTRACE_HANDLE { Value: consumer }) };
 }
 
-/// What the callbacks reach through `Context` / `UserContext`. Boxed by the [`Session`], so its address
-/// holds while ETW may call back (until `ProcessTrace` returns, which `run` waits for). Atomics only,
-/// so the session can be started on one thread and run on another.
+/// The callbacks' view of the session. Atomics only, so it can be shared with the [`Stopper`]s and the
+/// session can be started on one thread and run on another.
 #[derive(Default)]
 struct Ctx {
     /// During `ProcessTrace` only: points to `run`'s `&mut dyn FnMut(&RawEvent<'_>)`.
     sink: AtomicPtr<c_void>,
+    /// Set by any callback: `ProcessTrace` is running. Cleared by `run` (under the lock) after it
+    /// returned.
+    inside: AtomicBool,
     /// A callback panicked: deliver nothing more and end `ProcessTrace` at the end of the buffer.
     panicked: AtomicBool,
+    /// A stop failed: end `ProcessTrace` at the end of the buffer.
+    abort: AtomicBool,
+    /// This module asked `ProcessTrace` to end early (buffer callback `FALSE`, or the close of a failed
+    /// stop), so `ERROR_CANCELLED` from it is expected.
+    cancel_asked: AtomicBool,
     notices_events: AtomicU64,
     notices_buffers: AtomicU64,
 }
@@ -583,9 +616,9 @@ impl Ctx {
         let header = &record.EventHeader;
         let provider = Guid::from_win(&header.ProviderId);
         let descriptor = &header.EventDescriptor;
-        if provider == RT_LOST_EVENT {
+        if provider == RT_LOST_EVENT_CLASS {
             let counter = match descriptor.Opcode {
-                RT_LOST_BUFFER_OPCODE | RT_LOST_FILE_OPCODE => &self.notices_buffers,
+                RT_LOST_BUFFER_TYPE | RT_LOST_FILE_TYPE => &self.notices_buffers,
                 _ => &self.notices_events,
             };
             counter.fetch_add(1, Ordering::Relaxed);
@@ -634,6 +667,10 @@ fn pointer_size(flags: u16) -> u8 {
 }
 
 /// `EventRecordCallback`. Never unwinds: a panic is caught and recorded.
+///
+/// A record without a context cannot be delivered or counted; it cannot happen (every record carries
+/// the `Context` given to `OpenTraceW`), and if it did, the buffer callback, which sees the same null
+/// `Context`, ends `ProcessTrace` and `run` reports the watch cut short.
 unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     if record.is_null() {
         return;
@@ -644,10 +681,12 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     if ctx.is_null() {
         return;
     }
-    // SAFETY: `UserContext` is the `Context` given to `OpenTraceW`: the session's boxed `Ctx`, which
-    // lives until after the consumer is closed and `ProcessTrace` has returned.
+    // SAFETY: `UserContext` is the `Context` given to `OpenTraceW`: the `Ctx` inside the session's
+    // `Arc<Shared>`, which the `Session` holds until after the consumer is closed and `ProcessTrace`
+    // has returned.
     let ctx = unsafe { &*ctx };
-    if ctx.panicked.load(Ordering::Relaxed) {
+    ctx.inside.store(true, Ordering::Release);
+    if ctx.panicked.load(Ordering::Relaxed) || ctx.abort.load(Ordering::Relaxed) {
         return;
     }
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| ctx.deliver(record))) {
@@ -658,41 +697,34 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     }
 }
 
-/// `BufferCallback`: `TRUE` (go on) unless a callback panicked, then `FALSE`, which makes
-/// `ProcessTrace` return.
+/// `BufferCallback`: `TRUE` (go on) unless a callback panicked or a stop failed, then `FALSE`, which
+/// makes `ProcessTrace` return (`ERROR_CANCELLED`). Without a logfile or a context nothing can be
+/// delivered or counted, so it answers `FALSE` too, without marking the cancel as asked for: `run`
+/// then reports the watch cut short.
 unsafe extern "system" fn on_buffer(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
     if logfile.is_null() {
-        return 1;
+        return 0;
     }
-    // SAFETY: ETW passes its copy of the logfile structure, valid for this call; `Context` is the boxed
-    // `Ctx` of the session (see `on_event`).
+    // SAFETY: ETW passes its copy of the logfile structure, valid for this call; `Context` is the
+    // session's `Ctx` (see `on_event`).
     let ctx = unsafe { (*logfile).Context } as *const Ctx;
     if ctx.is_null() {
-        return 1;
+        return 0;
     }
     // SAFETY: as in `on_event`.
-    let panicked = unsafe { &*ctx }.panicked.load(Ordering::Relaxed);
-    u32::from(!panicked)
+    let ctx = unsafe { &*ctx };
+    ctx.inside.store(true, Ordering::Release);
+    if ctx.panicked.load(Ordering::Relaxed) || ctx.abort.load(Ordering::Relaxed) {
+        ctx.cancel_asked.store(true, Ordering::Relaxed);
+        0
+    } else {
+        1
+    }
 }
-
-/// The `EVENT_TRACE_LOGFILEW` given to `OpenTraceW`, kept for the session's life in case ETW reads it
-/// later (its documentation does not promise a copy).
-struct Logfile {
-    _keep: Box<EVENT_TRACE_LOGFILEW>,
-}
-
-// SAFETY: the raw pointers inside point to the session's own heap data (the name in `Shared`, the boxed
-// `Ctx`), which moves with the `Session`; nothing reads them but ETW, from `OpenTraceW` and
-// `ProcessTrace`, which only the thread that owns the `Session` at that moment calls.
-unsafe impl Send for Logfile {}
 
 /// A running real-time session. Dropping it stops the session and closes the consumer.
 pub struct Session {
     shared: Arc<Shared>,
-    /// The callbacks' context. `Drop::drop` closes the consumer before the fields are freed.
-    ctx: Box<Ctx>,
-    /// Only kept alive, never read here.
-    _logfile: Option<Logfile>,
 }
 
 /// Stops a [`Session`] from any thread; cheap to clone. Stopping twice, or after the session ended, does
@@ -715,8 +747,8 @@ impl fmt::Debug for Session {
 }
 
 impl Stopper {
-    /// Stops the session. `Ok` once the session no longer runs, whoever ended it; an error means it
-    /// may still run (the consumer is closed anyway, so [`Session::run`] returns).
+    /// Stops the session. `Ok` once the session no longer runs, whoever ended it. An error means it may
+    /// still run; [`Session::run`] is told to end anyway and then answers [`EtwError::CutShort`].
     pub fn stop(&self) -> Result<(), EtwError> {
         self.shared
             .stop()
@@ -751,13 +783,12 @@ pub fn start(name: &str, providers: &[Provider], config: &Config) -> Result<Sess
         _ => return Err(EtwError::win32("StartTraceW", rc)),
     }
     // From here on, dropping `session` on an error path stops the session.
-    let mut session = Session {
+    let session = Session {
         shared: Arc::new(Shared {
             name: wide_name,
+            ctx: Ctx::default(),
             state: Mutex::new(State::default()),
         }),
-        ctx: Box::default(),
-        _logfile: None,
     };
     session.open_consumer()?;
     for provider in providers {
@@ -786,20 +817,20 @@ pub fn start(name: &str, providers: &[Provider], config: &Config) -> Result<Sess
 }
 
 impl Session {
-    /// Opens the real-time consumer, with the callbacks and the boxed context.
-    fn open_consumer(&mut self) -> Result<(), EtwError> {
+    /// Opens the real-time consumer, with the callbacks and the shared context.
+    fn open_consumer(&self) -> Result<(), EtwError> {
         // SAFETY: all-zero is a valid EVENT_TRACE_LOGFILEW (pointers null, callbacks `None`).
-        let mut logfile: Box<EVENT_TRACE_LOGFILEW> = Box::new(unsafe { mem::zeroed() });
+        let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { mem::zeroed() };
         logfile.LoggerName = self.shared.name.as_ptr() as *mut u16;
         logfile.Anonymous1.ProcessTraceMode =
             PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         logfile.Anonymous2.EventRecordCallback = Some(on_event);
         logfile.BufferCallback = Some(on_buffer);
-        logfile.Context = &*self.ctx as *const Ctx as *mut c_void;
-        // SAFETY: `logfile` is fully initialised; the name it points to lives in `self.shared` and the
-        // context in `self.ctx`, both as long as the consumer (closed in `run` or `Drop` before they go).
-        let handle = unsafe { OpenTraceW(&mut *logfile) };
-        self._logfile = Some(Logfile { _keep: logfile });
+        logfile.Context = &self.shared.ctx as *const Ctx as *mut c_void;
+        // SAFETY: `logfile` is fully initialised and lives for the call (`OpenTraceW` copies it into
+        // the consumer it opens). The context it names is in `self.shared`, which outlives the consumer
+        // (closed in `run` or `Drop`).
+        let handle = unsafe { OpenTraceW(&mut logfile) };
         if handle.Value == INVALID_PROCESSTRACE_HANDLE {
             return Err(EtwError::Win32 {
                 call: "OpenTraceW",
@@ -820,72 +851,155 @@ impl Session {
     /// Delivers every event to `sink` until the session is stopped (by a [`Stopper`]), then stops it if
     /// it still runs and returns what Windows dropped. Blocks; call it on the session's own thread.
     ///
-    /// Fails, after stopping the session, when the sink panicked ([`EtwError::SinkPanicked`]),
-    /// `ProcessTrace` failed, another process stopped the session ([`EtwError::StoppedElsewhere`]) or
-    /// the final counters could not be read ([`EtwError::StatsUnavailable`]): in each case the events
-    /// delivered may be incomplete and the losses are not known.
+    /// Fails, after stopping the session, when the sink panicked ([`EtwError::SinkPanicked`]), the
+    /// watch was cut short ([`EtwError::CutShort`]), `ProcessTrace` failed, another process stopped
+    /// the session ([`EtwError::StoppedElsewhere`]) or the final counters could not be read
+    /// ([`EtwError::StatsUnavailable`]): in each case the events delivered may be incomplete and the
+    /// losses are not known.
     pub fn run(self, sink: &mut dyn FnMut(&RawEvent<'_>)) -> Result<Stats, EtwError> {
-        // Copied, not taken: a failing stop on another thread takes and closes it so this returns.
+        let ctx = &self.shared.ctx;
+        // Copied, not taken: only a failed stop on another thread may take it, and only while a
+        // callback has shown `ProcessTrace` is running (see `Shared::stop`), so it is still open here.
         let consumer = self.shared.lock().consumer;
-        let rc = match consumer {
+        let ran = match consumer {
             Some(consumer) => {
                 let mut sink: Sink<'_> = sink;
-                self.ctx
-                    .sink
+                ctx.sink
                     .store(&mut sink as *mut Sink<'_> as *mut c_void, Ordering::Release);
                 let handle = PROCESSTRACE_HANDLE { Value: consumer };
-                // SAFETY: one consuming handle from `OpenTraceW`; no time bounds. The callbacks run on
-                // this thread inside this call only, and reach `self.ctx` and the local `sink`, both of
-                // which outlive it.
+                // SAFETY: one consuming handle from `OpenTraceW`, open (see above); no time bounds. The
+                // callbacks run on this thread inside this call only, and reach `self.shared.ctx` and
+                // the local `sink`, both of which outlive it.
                 let rc = unsafe { ProcessTrace(&handle, 1, ptr::null(), ptr::null()) };
-                self.ctx.sink.store(ptr::null_mut(), Ordering::Release);
-                rc
+                ctx.sink.store(ptr::null_mut(), Ordering::Release);
+                Some(rc)
             }
-            None => 0,
+            None => None,
         };
-        self.shared.close_consumer();
+        let taken = {
+            let mut state = self.shared.lock();
+            ctx.inside.store(false, Ordering::Release);
+            state.consumer.take()
+        };
+        if let Some(consumer) = taken {
+            close_trace(consumer);
+        }
         let stopped = self.shared.stop();
-        if self.ctx.panicked.load(Ordering::Relaxed) {
-            return Err(EtwError::SinkPanicked);
-        }
-        if rc != 0 && rc != ERROR_CANCELLED {
-            return Err(EtwError::win32("ProcessTrace", rc));
-        }
-        match stopped {
-            Ok(Stopped::Counted(loss)) => Ok(combine(loss, self.ctx.notices())),
-            Ok(Stopped::Uncounted(err)) => Err(EtwError::StatsUnavailable(err)),
-            Ok(Stopped::Gone) => Err(EtwError::StoppedElsewhere),
-            Err(err) => Err(EtwError::Win32 {
-                call: "ControlTraceW",
-                err,
-            }),
-        }
+        let cut_short = self.shared.lock().cut_short;
+        outcome(&Ending {
+            panicked: ctx.panicked.load(Ordering::Relaxed),
+            cut_short,
+            ran,
+            cancel_asked: ctx.cancel_asked.load(Ordering::Relaxed),
+            stopped,
+            notices: ctx.notices(),
+        })
+    }
+}
+
+/// What `run` knows when `ProcessTrace` is over and the session stopped.
+#[derive(Debug, Clone, Copy)]
+struct Ending {
+    panicked: bool,
+    cut_short: bool,
+    /// `ProcessTrace`'s answer; `None` when there was no consumer to run.
+    ran: Option<u32>,
+    cancel_asked: bool,
+    stopped: Result<Stopped, Win32Error>,
+    notices: Notices,
+}
+
+/// `run`'s answer. `Ok` only for a watch that ran to a stop of ours with readable counters and was
+/// never cut short.
+fn outcome(end: &Ending) -> Result<Stats, EtwError> {
+    if end.panicked {
+        return Err(EtwError::SinkPanicked);
+    }
+    if end.cut_short {
+        return Err(EtwError::CutShort);
+    }
+    match end.ran {
+        None => return Err(EtwError::CutShort),
+        Some(0) => {}
+        Some(ERROR_CANCELLED) if end.cancel_asked => {}
+        Some(ERROR_CANCELLED) => return Err(EtwError::CutShort),
+        Some(rc) => return Err(EtwError::win32("ProcessTrace", rc)),
+    }
+    match end.stopped {
+        Ok(Stopped::Counted(loss)) => Ok(combine(loss, end.notices)),
+        Ok(Stopped::Uncounted(err)) => Err(EtwError::StatsUnavailable(err)),
+        Ok(Stopped::Gone) => Err(EtwError::StoppedElsewhere),
+        Err(err) => Err(EtwError::Win32 {
+            call: "ControlTraceW",
+            err,
+        }),
     }
 }
 
 impl Drop for Session {
     /// Closes the consumer and stops the session if `run` did not. After `run`, both are no-ops; before
     /// it, no `ProcessTrace` is running (it runs only inside `run`, which owns the session), so no
-    /// callback can reach `ctx` once this returns and the box is freed.
+    /// callback runs once the consumer is closed.
     fn drop(&mut self) {
-        self.shared.close_consumer();
+        let taken = self.shared.lock().consumer.take();
+        if let Some(consumer) = taken {
+            close_trace(consumer);
+        }
         let _ = self.shared.stop();
     }
 }
 
 // ---- the sweep ----
 
+/// What one `QueryAllTracesW` answer means for the listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListStep {
+    /// Every session was listed.
+    Done,
+    /// More sessions than the array held: ask again with this many.
+    Retry(u32),
+    /// The names read are not all there are, and asking again will not help.
+    Incomplete,
+    /// Nothing usable.
+    Failed,
+}
+
+/// Reads `QueryAllTracesW`'s answer `rc` for an array of `count` that reported `found` sessions, on
+/// attempt `attempt` (0-based) of [`QUERY_ATTEMPTS`], `had_partial` when an earlier attempt read names.
+fn list_step(rc: u32, found: u32, count: u32, attempt: u32, had_partial: bool) -> ListStep {
+    match rc {
+        0 => ListStep::Done,
+        ERROR_MORE_DATA
+            if found > count && count < QUERY_SESSIONS_MAX && attempt + 1 < QUERY_ATTEMPTS =>
+        {
+            ListStep::Retry(found.min(QUERY_SESSIONS_MAX))
+        }
+        ERROR_MORE_DATA => ListStep::Incomplete,
+        _ if had_partial => ListStep::Incomplete,
+        _ => ListStep::Failed,
+    }
+}
+
+/// How often [`sessions_named`] asks (a session may start between two calls).
+const QUERY_ATTEMPTS: u32 = 3;
+
 /// The names of the running sessions that start with `prefix` (exact, case-sensitive), as
-/// `QueryAllTracesW` lists them. Read-only. With more sessions than Windows lets one call list (64 on
-/// older builds) the list can be partial: the broker never reuses a name, so a missed stale session
-/// costs only its resources until the next sweep or restart.
+/// `QueryAllTracesW` lists them. Read-only.
+///
+/// When not every session could be listed (more sessions than this Windows build lets one call return;
+/// a larger array is refused with `ERROR_INVALID_PARAMETER` on builds capped at 64), the answer is
+/// [`EtwError::ListIncomplete`] with the matching names that were read, never a short `Ok`.
+///
+/// The broker's sweep skips a listed name that [`stop_named`] refuses (a name with the prefix but not
+/// the exact form is not one this module made). Because the list can be incomplete, M5-BROKER also
+/// keeps the name of each session before starting it and calls [`stop_named`] on it at its next start
+/// (DECISIONS 2026-12-02, M5-ETW review).
 pub fn sessions_named(prefix: &str) -> Result<Vec<String>, EtwError> {
     let mut count = QUERY_SESSIONS;
-    let mut room = 1;
     let mut partial: Option<Vec<String>> = None;
-    for _ in 0..3 {
+    for attempt in 0..QUERY_ATTEMPTS {
         let mut bufs: Vec<PropsBuf> = (0..count)
-            .map(|_| PropsBuf::new(NAME_ROOM * room, FILE_ROOM * room))
+            .map(|_| PropsBuf::new(NAME_ROOM, FILE_ROOM))
             .collect();
         let mut ptrs: Vec<*mut EVENT_TRACE_PROPERTIES> =
             bufs.iter_mut().map(PropsBuf::as_mut_ptr).collect();
@@ -901,24 +1015,24 @@ pub fn sessions_named(prefix: &str) -> Result<Vec<String>, EtwError> {
                 .filter(|n| n.starts_with(prefix))
                 .collect::<Vec<_>>()
         };
-        match rc {
-            0 => return Ok(names()),
-            ERROR_MORE_DATA => {
-                // Either more sessions than `count` (the array is filled up to `count`) or a name that
-                // did not fit: keep what was read and ask again with more of both.
+        match list_step(rc, found, count, attempt, partial.is_some()) {
+            ListStep::Done => return Ok(names()),
+            ListStep::Retry(next) => {
                 partial = Some(names());
-                count = found.clamp(count, QUERY_SESSIONS_MAX);
-                room *= 2;
+                count = next;
             }
-            _ => {
-                return match partial {
-                    Some(names) => Ok(names),
-                    None => Err(EtwError::win32("QueryAllTracesW", rc)),
+            ListStep::Incomplete => {
+                let names = if rc == ERROR_MORE_DATA {
+                    names()
+                } else {
+                    partial.unwrap_or_default()
                 };
+                return Err(EtwError::ListIncomplete(names));
             }
+            ListStep::Failed => return Err(EtwError::win32("QueryAllTracesW", rc)),
         }
     }
-    partial.ok_or_else(|| EtwError::win32("QueryAllTracesW", ERROR_MORE_DATA))
+    Err(EtwError::ListIncomplete(partial.unwrap_or_default()))
 }
 
 /// Stops the session `name`, which must pass [`is_session_name`] (no other session can be named here).
@@ -951,6 +1065,10 @@ pub fn stop_named(name: &str) -> Result<(), EtwError> {
 /// `("\Device\HarddiskVolume3", "C:")`, in letter order. A letter whose target is anything else (a
 /// `subst` path, `\??\…`) or cannot be read is left out. Read with the caller's DOS device map: the
 /// global letters plus the caller's own logon session's.
+///
+/// A caller mapping a kernel path must match the device as a whole path component: the path is the
+/// device exactly or the device followed by `\`. A bare prefix test would map
+/// `\Device\HarddiskVolume10\x` through `\Device\HarddiskVolume1`.
 pub fn device_map() -> Vec<(String, String)> {
     // SAFETY: no arguments; returns a bit mask.
     let drives = unsafe { GetLogicalDrives() };
@@ -1211,7 +1329,7 @@ mod tests {
             "{70eb4f03-c1de-4f73-a051-33d13d5413bd}"
         );
         assert_eq!(
-            RT_LOST_EVENT.to_string(),
+            RT_LOST_EVENT_CLASS.to_string(),
             "{6a399ae0-4bc6-4de9-870b-3657f8947e7e}"
         );
     }
@@ -1221,7 +1339,12 @@ mod tests {
     fn etw_plan_providers() {
         assert_eq!(KERNEL_PROCESS.keywords, 0x10);
         assert_eq!(KERNEL_FILE.keywords, 0x10 | 0x400 | 0x800 | 0x1000);
-        assert_eq!(KERNEL_REGISTRY.keywords, 0x7301);
+        assert_eq!(KERNEL_REGISTRY.keywords, 0x7201);
+        assert_eq!(
+            KERNEL_REGISTRY.keywords & 0x100,
+            0,
+            "SetValueKey carries value data (T2)"
+        );
         for p in [KERNEL_PROCESS, KERNEL_FILE, KERNEL_REGISTRY] {
             assert_eq!(p.level, 5);
         }
@@ -1402,7 +1525,13 @@ mod tests {
         }
         assert_eq!(ctx.notices(), Notices::default());
         // SAFETY: a null logfile is answered without a dereference.
-        assert_eq!(unsafe { on_buffer(ptr::null_mut()) }, 1);
+        assert_eq!(unsafe { on_buffer(ptr::null_mut()) }, 0);
+        // A logfile without a context ends `ProcessTrace` without marking the cancel as asked for.
+        // SAFETY: all-zero is a valid EVENT_TRACE_LOGFILEW; its null Context is never dereferenced.
+        let mut lf: EVENT_TRACE_LOGFILEW = unsafe { mem::zeroed() };
+        // SAFETY: as above.
+        assert_eq!(unsafe { on_buffer(&mut lf) }, 0);
+        assert!(!ctx.cancel_asked.load(Ordering::Relaxed));
     }
 
     /// A panic in the sink is caught: nothing after it is delivered, the buffer callback ends
@@ -1441,9 +1570,9 @@ mod tests {
         let ctx = Ctx::default();
         let mut delivered = 0;
         let mut sink = |_: &RawEvent<'_>| delivered += 1;
-        let mut lost_event = record(&ctx, RT_LOST_EVENT, 0x20, 0, &[]);
-        let mut lost_buffer = record(&ctx, RT_LOST_EVENT, RT_LOST_BUFFER_OPCODE, 0, &[]);
-        let mut lost_file = record(&ctx, RT_LOST_EVENT, RT_LOST_FILE_OPCODE, 0, &[]);
+        let mut lost_event = record(&ctx, RT_LOST_EVENT_CLASS, 32, 0, &[]);
+        let mut lost_buffer = record(&ctx, RT_LOST_EVENT_CLASS, 33, 0, &[]);
+        let mut lost_file = record(&ctx, RT_LOST_EVENT_CLASS, 34, 0, &[]);
         with_sink(&ctx, &mut sink, || {
             // SAFETY: valid records whose UserContext is a live Ctx.
             unsafe {
@@ -1468,6 +1597,160 @@ mod tests {
                 buffers_lost: 2
             }
         );
+    }
+
+    /// A failed stop's `abort` ends `ProcessTrace` at the next buffer, delivers nothing more, and marks
+    /// the cancel as this module's; any callback marks `ProcessTrace` as entered.
+    #[test]
+    fn etw_callback_abort_ends_processing() {
+        let ctx = Ctx::default();
+        let mut delivered = 0;
+        let mut sink = |_: &RawEvent<'_>| delivered += 1;
+        let mut r = record(&ctx, KERNEL_FILE.guid, 0, 0, &[1]);
+        assert!(!ctx.inside.load(Ordering::Relaxed));
+        with_sink(&ctx, &mut sink, || {
+            // SAFETY: a valid record whose UserContext is a live Ctx.
+            unsafe { on_event(&mut r) };
+            assert!(ctx.inside.load(Ordering::Relaxed));
+            assert_eq!(buffer_callback(&ctx), 1);
+            assert!(!ctx.cancel_asked.load(Ordering::Relaxed));
+            ctx.abort.store(true, Ordering::Relaxed);
+            // SAFETY: as above.
+            unsafe { on_event(&mut r) };
+            assert_eq!(buffer_callback(&ctx), 0);
+        });
+        assert_eq!(delivered, 1);
+        assert!(ctx.cancel_asked.load(Ordering::Relaxed));
+    }
+
+    fn ending(stopped: Result<Stopped, Win32Error>) -> Ending {
+        Ending {
+            panicked: false,
+            cut_short: false,
+            ran: Some(0),
+            cancel_asked: false,
+            stopped,
+            notices: Notices::default(),
+        }
+    }
+
+    /// `run` answers `Ok` only for a watch that ran to a stop of ours with readable counters and was
+    /// never cut short (review S1): a failed stop, a cancel this module did not ask for, or no
+    /// consumer is `CutShort` even when a later stop counted zero losses.
+    #[test]
+    fn etw_run_outcome_never_hides_a_cut_short_watch() {
+        let counted = Ok(Stopped::Counted(Loss {
+            events: 0,
+            buffers: 0,
+        }));
+        assert_eq!(outcome(&ending(counted)), Ok(Stats::default()));
+        let lossy = Ok(Stopped::Counted(Loss {
+            events: 5,
+            buffers: 1,
+        }));
+        assert_eq!(
+            outcome(&ending(lossy)),
+            Ok(Stats {
+                events_lost: 5,
+                buffers_lost: 1
+            })
+        );
+        let cases: [(Ending, EtwError); 9] = [
+            (
+                Ending {
+                    cut_short: true,
+                    ..ending(counted)
+                },
+                EtwError::CutShort,
+            ),
+            (
+                Ending {
+                    ran: None,
+                    ..ending(counted)
+                },
+                EtwError::CutShort,
+            ),
+            (
+                Ending {
+                    ran: Some(ERROR_CANCELLED),
+                    ..ending(counted)
+                },
+                EtwError::CutShort,
+            ),
+            (
+                Ending {
+                    ran: Some(ERROR_CANCELLED),
+                    cancel_asked: true,
+                    cut_short: true,
+                    ..ending(counted)
+                },
+                EtwError::CutShort,
+            ),
+            (
+                Ending {
+                    panicked: true,
+                    ran: Some(ERROR_CANCELLED),
+                    cancel_asked: true,
+                    ..ending(counted)
+                },
+                EtwError::SinkPanicked,
+            ),
+            (
+                Ending {
+                    ran: Some(5),
+                    ..ending(counted)
+                },
+                EtwError::win32("ProcessTrace", 5),
+            ),
+            (ending(Ok(Stopped::Gone)), EtwError::StoppedElsewhere),
+            (
+                ending(Ok(Stopped::Uncounted(Win32Error(ERROR_MORE_DATA)))),
+                EtwError::StatsUnavailable(Win32Error(ERROR_MORE_DATA)),
+            ),
+            (
+                ending(Err(Win32Error(5))),
+                EtwError::win32("ControlTraceW", 5),
+            ),
+        ];
+        for (end, want) in cases {
+            assert_eq!(outcome(&end), Err(want), "{end:?}");
+        }
+        // A cancel this module asked for, without a cut short or panic, is not itself an error (it
+        // cannot happen alone today, since every reason to ask also sets one of them).
+        assert_eq!(
+            outcome(&Ending {
+                ran: Some(ERROR_CANCELLED),
+                cancel_asked: true,
+                ..ending(counted)
+            }),
+            Ok(Stats::default())
+        );
+    }
+
+    /// The listing never answers a short `Ok` (review S3).
+    #[test]
+    fn etw_list_steps() {
+        assert_eq!(list_step(0, 3, 64, 0, false), ListStep::Done);
+        assert_eq!(
+            list_step(ERROR_MORE_DATA, 70, 64, 0, false),
+            ListStep::Retry(70)
+        );
+        assert_eq!(
+            list_step(ERROR_MORE_DATA, 5000, 64, 0, false),
+            ListStep::Retry(QUERY_SESSIONS_MAX)
+        );
+        // The array was big enough but the answer still says more: retrying will not help.
+        assert_eq!(
+            list_step(ERROR_MORE_DATA, 64, 64, 0, false),
+            ListStep::Incomplete
+        );
+        assert_eq!(
+            list_step(ERROR_MORE_DATA, 80, 70, QUERY_ATTEMPTS - 1, true),
+            ListStep::Incomplete
+        );
+        // A build capped at 64 refuses the larger array: incomplete, not `Ok`.
+        assert_eq!(list_step(87, 0, 70, 1, true), ListStep::Incomplete);
+        assert_eq!(list_step(5, 0, 64, 0, false), ListStep::Failed);
     }
 
     #[test]
@@ -1501,6 +1784,11 @@ mod tests {
 /// Live tests: each starts a real ETW session, which needs an administrator's token. Never run on the
 /// dev PC (Claude Code runs unelevated there, M5_PLAN §7); the one VM run after 1.0 runs them
 /// elevated with `cargo test -p purge-win --features etw -- --ignored --test-threads=1`.
+///
+/// Checked by hand in the same VM run (no test can open a second consumer through this API): while
+/// `etw_live_sees_own_file_create` runs, attach a second real-time consumer to the session (for
+/// example `tracerpt -rt <name>`) and confirm ours still receives every event: a second consumer must
+/// not take events away from ours.
 #[cfg(test)]
 mod live {
     use super::*;
