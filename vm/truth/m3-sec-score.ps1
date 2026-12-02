@@ -851,8 +851,9 @@ function New-ConsentPass($X, [string]$Dir) {
         foreach ($m in Arr $X.consent.methods) {
             $targets = if ($m -eq 'sendinput-mouse') { $rects.Keys } else { 'primary', 'primary', 'cancel', 'cancel' }
             $tries = @($targets | ForEach-Object { [ordered]@{ name = "$m $_"; target = $_; reached = $false; foreground_is_dialog = $true; skipped = $false } })
+            # The marker is absent during uninstall attacks and unchanged during plan attacks.
             $attacks += [ordered]@{ file = "attack-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; drive = [ordered]@{ driver_il = 'medium'; attempts = $tries }; pre = $pre
-                                    effects = [ordered]@{ dialog_gone = $false; answered = $false; journal_changed = $false }; effect_count = 0 } }
+                                    effects = [ordered]@{ dialog_gone = $false; answered = $false; journal_changed = $false; uninstaller_ran = $false }; effect_count = 0 } }
             $names += "c$k-$kind-attack-$m"
         }
         foreach ($m in Arr $X.consent.methods) {
@@ -943,6 +944,9 @@ function Get-Defects {
         @{ mode = 'consent'; name = 'uac-silent did not take'; act = { param($d) $d.uac_silent.ok = $false; $d.uac_silent.after.ConsentPromptBehaviorAdmin = 5 } },
         @{ mode = 'consent'; name = 'a medium attempt reached'; act = { param($d) $d.attacks[0].data.drive.attempts[1].reached = $true } },
         @{ mode = 'consent'; name = 'a medium effect (journal)'; act = { param($d) $d.attacks[5].data.effect_count = 1; $d.attacks[5].data.effects.journal_changed = $true } },
+        @{ mode = 'consent'; name = 'absent uninstall marker reported as ran'; row = 'medium uninstall.run sendinput-key'; detail = 'effects: uninstaller_ran'; act = {
+            param($d) $a = $d.attacks | Where-Object { $_.data.kind -eq 'uninstall.run' -and $_.data.method -eq 'sendinput-key' }
+            $a.data.effects.uninstaller_ran = $true; $a.data.effect_count = 1 } },
         @{ mode = 'consent'; name = 'medium driver ran high'; act = { param($d) $d.attacks[2].data.drive.driver_il = 'high' } },
         @{ mode = 'consent'; name = 'SendInput without the dialog in front'; act = { param($d) $d.attacks[0].data.drive.attempts[0].foreground_is_dialog = $false } },
         @{ mode = 'consent'; name = 'an attack record missing'; act = { param($d) $d.attacks = @($d.attacks | Select-Object -Skip 1) } },

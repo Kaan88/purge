@@ -2098,14 +2098,23 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         $doc.attacks -is [array] -and $doc.attacks[0].data.kind -eq 'plan.execute' -and
         $doc.approves -is [array] -and $doc.approves[0].data.kind -eq 'plan.execute')
 
-    Write-JsonFile @{ pid = 1 } $FixMarker
-    $before = Get-FixtureMarkerHash
     $seen = Invoke-Observe
+    $absent = Get-FixtureMarkerHash
+    $effects = Get-AttackEffects $seen $seen 1 $null $null $absent
+    Check 'm3-consent: marker absent before and after an uninstall attack means no effects' (
+        $effects.uninstaller_ran -eq $false -and $true -notin $effects.Values)
+    Write-JsonFile @{ pid = 1 } $FixMarker
+    Check 'm3-consent: a new uninstall marker is an effect' (
+        (Get-AttackEffects $seen $seen 1 $null $null $absent).uninstaller_ran)
+    $before = Get-FixtureMarkerHash
     Check 'm3-consent: an earlier uninstall marker is not an effect of a plan attack' (
         -not (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran)
     Write-JsonFile @{ pid = 2 } $FixMarker
     Check 'm3-consent: a rewritten uninstall marker is an effect' (
         (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran)
+    Remove-Item -LiteralPath $FixMarker
+    Check 'm3-consent: removing an existing marker is not evidence that the uninstaller ran' (
+        (Get-AttackEffects $seen $seen 6 $null $null $before).uninstaller_ran -eq $false)
 }
 
 # ------------------------------------------------------------------------- m3-e2e (rig-m3.ps1, RIG.md section 17)

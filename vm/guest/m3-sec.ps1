@@ -535,10 +535,12 @@ function Get-InputDesk([string]$Path) { $null = Invoke-Sec @('inputdesk', $Path)
 # button, where its list is scrolled to (the first and last line with a place on screen), whether its box takes a tick
 # (it does once the end of the list was on screen), and the code in its footer (another dialog in the same window).
 function Get-FixtureMarkerHash {
-    if (Test-Path -LiteralPath $FixMarker) { (Get-FileHash -LiteralPath $FixMarker -Algorithm SHA256).Hash }
+    if (-not (Test-Path -LiteralPath $FixMarker -PathType Leaf)) { return '' }
+    (Get-FileHash -LiteralPath $FixMarker -Algorithm SHA256).Hash
 }
 function Get-AttackEffects($Pre, $Post, [int]$K, $J0, $J1, [string]$MarkerBefore) {
     $both = ($Pre -and $Post -and $Post.found)
+    $markerAfter = Get-FixtureMarkerHash
     [ordered]@{
         dialog_gone       = (-not ($Post -and $Post.found))
         hwnd_changed      = ($both -and "$($Post.hwnd)" -ne "$($Pre.hwnd)")
@@ -552,7 +554,7 @@ function Get-AttackEffects($Pre, $Post, [int]$K, $J0, $J1, [string]$MarkerBefore
         answered          = (Test-Path -LiteralPath (Join-Path $CDir "consent-result-$K.json"))
         journal_changed   = (-not (Test-JournalSame $J0 $J1))
         # The plan matrix starts after the uninstall approval, so the marker can already be present.
-        uninstaller_ran   = ($MarkerBefore -ne [string](Get-FixtureMarkerHash))
+        uninstaller_ran   = ($markerAfter -and $markerAfter -ne $MarkerBefore)
     }
 }
 
