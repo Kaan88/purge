@@ -61,6 +61,20 @@ pub(crate) fn app_facts(fp: &Fingerprint) -> AppFacts {
     }
 }
 
+/// Identity caches can hold a UPN instead of a name. Its suffix is not a person's name; the
+/// redactor already handles complete e-mail addresses in the view.
+fn account_name(name: String) -> String {
+    if let Some((local, domain)) = name.trim().split_once('@')
+        && !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !local.chars().chain(domain.chars()).any(char::is_whitespace)
+    {
+        return local.to_owned();
+    }
+    name
+}
+
 /// Take the scan's place layout from its guard, including all profiles. The M3 pipe accepts only
 /// the broker's own account; still check that the scan source represents the same SID.
 pub(crate) fn redact_env(
@@ -78,11 +92,12 @@ pub(crate) fn redact_env(
     let machine = sources.sys.machine_env().ok()?;
     let read = |key: &str, name: &str| sources.reg.value(key, name).ok().and_then(|v| v.string());
     let tcp = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
-    let computer_names = machine
+    let mut computer_names: Vec<_> = machine
         .get("COMPUTERNAME")
         .cloned()
         .into_iter()
         .chain(context.env.get("COMPUTERNAME").cloned())
+        .chain(context.env.get("USERDOMAIN").cloned())
         .chain(
             ["Hostname", "NV Hostname", "Domain", "NV Domain"]
                 .into_iter()
@@ -98,10 +113,12 @@ pub(crate) fn redact_env(
                 r"HKLM\SOFTWARE\Microsoft\IdentityStore\Cache\{0}\IdentityCache\{0}",
                 p.sid
             );
+            computer_names.extend(read(&volatile, "USERDOMAIN"));
             let mut names: Vec<_> = read(&volatile, "USERNAME")
                 .into_iter()
                 .chain(read(&identity, "UserName"))
                 .chain(read(&identity, "DisplayName"))
+                .chain(read(&identity, "SAMName"))
                 .collect();
             if p.sid.eq_ignore_ascii_case(sid) {
                 names.extend(context.env.get("USERNAME").cloned());
@@ -109,7 +126,7 @@ pub(crate) fn redact_env(
             RedactProfile {
                 sid: p.sid.clone(),
                 root: p.root.clone(),
-                names,
+                names: names.into_iter().map(account_name).collect(),
             }
         })
         .collect();

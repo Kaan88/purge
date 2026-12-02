@@ -1,14 +1,15 @@
 use std::time::{Duration, Instant};
 
-use purge_model::agent::{ProbeAnswer, ProbeVerdict};
+use purge_model::agent::{ProbeAnswer, ProbeDoc, ProbeVerdict};
 use purge_model::{
-    Band, Candidate, HarvestedToken, InnoRecord, InnoRecordKind, Origin, SourceId, Target, Tier,
-    View,
+    AdviceDoc, AdviceItem, AdviceReason, AdviceSchema, AdviceVerdict, Band, Candidate, Fingerprint,
+    HarvestedToken, InnoRecord, InnoRecordKind, Origin, SourceId, Target, Tier, View,
 };
+use purge_plan::emit::ScanDoc;
 use purge_rpc::assist::{
     AgentViewResult, AnnotateResult, BridgeProbesResult, PROBE_ANSWER_MIN, ProbesResult,
 };
-use purge_rpc::methods::{BridgeCall, PipeCall, ScanId};
+use purge_rpc::methods::{BridgeCall, PipeCall, PlanId, ScanId};
 use purge_rpc::table::{METHODS, Routed, route};
 use purge_source::fixture::Fixture;
 use purge_source::types::{
@@ -59,6 +60,20 @@ fn fixture() -> Fixture {
         RegData::from_sz(crate::flow_tests::BROKER_DIR),
     );
     fixture
+}
+
+fn record_app_key(fp: &mut Fingerprint) {
+    fp.inno.push(InnoRecord {
+        kind: InnoRecordKind::RegDeleteEntireKey,
+        target: Target::RegKey {
+            path: format!(r"HKU\{ME}\Software\{APP_KEY}"),
+        },
+        view: Some(View::K64),
+        user_hive: true,
+        existed_before: false,
+        shared: false,
+        key_create: true,
+    });
 }
 
 fn prepare(b: &Broker) -> (Client, String) {
@@ -423,6 +438,85 @@ fn duplicate_and_guard_canonical_merge_leave_the_list_unchanged() {
 }
 
 #[test]
+fn identity_cache_upn_redacts_the_person_and_keeps_common_files() {
+    let mut fixture = fixture();
+    let identity = format!(r"HKLM\SOFTWARE\Microsoft\IdentityStore\Cache\{ME}\IdentityCache\{ME}");
+    fixture.set_value(
+        &identity,
+        "UserName",
+        RegData::from_sz("first.last@outlook.com"),
+    );
+    fixture.set_value(&identity, "SAMName", RegData::from_sz("SAMCANARY"));
+    fixture.set_value(
+        &format!(r"HKU\{ME}\Volatile Environment"),
+        "USERDOMAIN",
+        RegData::from_sz("VOLATILEDNSCANARY"),
+    );
+    fixture
+        .system_mut()
+        .env
+        .insert("USERDOMAIN".into(), "ENVDNSCANARY".into());
+    fixture.set_value(
+        &format!(r"{UNINSTALL}\Purge Test App_is1"),
+        "Publisher",
+        RegData::from_sz("Common Files"),
+    );
+    let secrets = [
+        "first",
+        "last",
+        "first.last@outlook.com",
+        "SAMCANARY",
+        "VOLATILEDNSCANARY",
+        "ENVDNSCANARY",
+    ];
+    for secret in secrets {
+        fixture.set_value(
+            &format!(r"HKU\{ME}\Software\{APP_KEY}"),
+            secret,
+            RegData::from_sz(crate::flow_tests::BROKER_DIR),
+        );
+    }
+    let mut broker = Broker::start(FixtureMachine::new(fixture));
+    let (client, session) = prepare(&broker);
+    let scan_id = scan(&client, &session);
+    let output = view(&client, &scan_id);
+    assert_eq!(
+        output.view.app.publisher.as_ref().unwrap().to_string(),
+        "Common Files"
+    );
+    let wire = serde_json::to_string(&output.view)
+        .unwrap()
+        .to_ascii_lowercase();
+    let doc = broker.scan().scan.doc();
+    for secret in secrets {
+        assert!(
+            doc.items
+                .iter()
+                .any(|c| output.refs.iter().any(|id| id.to_string() == c.id.0)
+                    && matches!(&c.target, Target::RegValue { name, .. } if name == secret)),
+            "fixture did not expose {secret}"
+        );
+        assert!(
+            !wire.contains(&secret.to_ascii_lowercase()),
+            "{secret}: {wire}"
+        );
+    }
+    assert!(!wire.contains("outlook"), "{wire}");
+
+    let folder = doc
+        .items
+        .iter()
+        .find(|row| row.scanner == "FS-APPDATA")
+        .unwrap();
+    assert_eq!(
+        crate::scan::item_kind(folder),
+        purge_rpc::methods::ItemKind::Folder
+    );
+    client.close();
+    broker.exit(SECS);
+}
+
+#[test]
 fn view_and_typed_notes_use_the_scan_revision_without_changing_decisions() {
     let mut fixture = fixture();
     fixture.set_value(
@@ -462,17 +556,7 @@ fn view_and_typed_notes_use_the_scan_revision_without_changing_decisions() {
     // The fixture has no baseline. Give the engine an installer key record, so the scanner must
     // ask whether the key record covers a value that refers to the app and log the unknown answer.
     let mut fp = broker.machine.stored(&broker_id()).unwrap();
-    fp.inno.push(InnoRecord {
-        kind: InnoRecordKind::RegDeleteEntireKey,
-        target: Target::RegKey {
-            path: format!(r"HKU\{ME}\Software\{APP_KEY}"),
-        },
-        view: Some(View::K64),
-        user_hive: true,
-        existed_before: false,
-        shared: false,
-        key_create: true,
-    });
+    record_app_key(&mut fp);
     broker.machine.write_fingerprint(&broker_id(), &fp).unwrap();
     let reply = ask(
         &client,
@@ -583,6 +667,173 @@ fn view_and_typed_notes_use_the_scan_revision_without_changing_decisions() {
         candidate.evidence.retain(|e| e.tier != Tier::Ai);
     }
     assert_eq!(stripped, *baseline, "only AI notes may change");
+    assert!(!slot.scan.claim(view.view.rev, PlanId::from_bits(1)));
+    let plan = create_selected(&client, 17, scan_id, &[&c.id.0]);
+    assert!(plan["result"]["plan_id"].is_string(), "{plan}");
+    client.close();
+    broker.exit(SECS);
+}
+
+fn assert_a1(before: &ScanDoc, after: &ScanDoc) {
+    let old = before.items.iter().chain(&before.absorbed);
+    let current = after.items.iter().chain(&after.absorbed);
+    for candidate in old.clone() {
+        let updated = current
+            .clone()
+            .find(|row| row.id == candidate.id)
+            .unwrap_or_else(|| panic!("lost {}", candidate.id.0));
+        let was = candidate.decision.as_ref().unwrap();
+        let now = updated.decision.as_ref().unwrap();
+        // Band's declared order is strongest first: Safe < Likely < Weak < Blocked.
+        assert!(
+            now.band >= was.band,
+            "{}: {was:?} -> {now:?}",
+            candidate.id.0
+        );
+        assert!(
+            !now.preselected || was.preselected,
+            "new tick: {}",
+            candidate.id.0
+        );
+        assert!(
+            candidate
+                .blockers
+                .iter()
+                .all(|b| updated.blockers.contains(b)),
+            "lost blocker: {}",
+            candidate.id.0
+        );
+    }
+    for added in current.filter(|row| !old.clone().any(|c| c.id == row.id)) {
+        let decision = added.decision.as_ref().unwrap();
+        assert!(
+            !decision.preselected && decision.band != Band::Safe,
+            "new row: {added:?}"
+        );
+    }
+}
+
+#[test]
+fn generated_advice_and_probe_docs_preserve_a1_on_the_broker_pipe() {
+    const LOCATIONS: [&str; 4] = ["Alpha", "Bravo", "Charlie", "Delta"];
+    let mut fixture = fixture();
+    for loc in LOCATIONS {
+        add_probe_folder(&mut fixture, &format!(r"{TEMP}\{loc}\{TOKEN}"));
+    }
+    let mut broker = Broker::start(FixtureMachine::new(fixture));
+    let (client, _) = prepare(&broker);
+    let mut fp = broker.machine.stored(&broker_id()).unwrap();
+    record_app_key(&mut fp);
+    fp.tokens.push(HarvestedToken {
+        token: TOKEN.into(),
+        source: SourceId("fixture:manifest".into()),
+    });
+    broker.machine.write_fingerprint(&broker_id(), &fp).unwrap();
+
+    let reasons = [
+        AdviceReason::WindowsComponent,
+        AdviceReason::AnotherApp,
+        AdviceReason::NameMatch,
+        AdviceReason::PathMatch,
+        AdviceReason::Structure,
+        AdviceReason::Uncertain,
+        AdviceReason::Other,
+    ];
+    for (case, verdict) in [
+        AdviceVerdict::Windows,
+        AdviceVerdict::App,
+        AdviceVerdict::Unknown,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = ask(
+            &client,
+            3,
+            "leftovers.scan",
+            json!({"program_id": broker_id()}),
+        );
+        let scan_id = reply["result"]["scan_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}"));
+        let prepared = view(&client, scan_id);
+        let slot = broker.scan();
+        let residue = &slot.scan.agent.as_ref().unwrap().residue;
+        let item = residue
+            .items
+            .iter()
+            .find(|item| prepared.refs.iter().any(|id| id.to_string() == item.id))
+            .unwrap();
+        let mut rev = prepared.view.rev;
+        for (index, (loc, confidence)) in LOCATIONS.into_iter().zip([0, 42, 99, 100]).enumerate() {
+            let reason = reasons[(case * LOCATIONS.len() + index) % reasons.len()];
+            let advice = AdviceDoc {
+                schema: AdviceSchema,
+                scan_id: residue.scan_id.clone(),
+                model: "generated fixture".into(),
+                items: vec![AdviceItem {
+                    id: item.id.clone(),
+                    item_fp: item.item_fp.clone(),
+                    verdict,
+                    reason,
+                    confidence: f64::from(confidence) / 100.0,
+                    note: format!("untrusted text {index}"),
+                }],
+            };
+            advice.validate().unwrap();
+            let opinions: Vec<_> = advice
+                .items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id, "verdict": item.verdict, "reason": item.reason,
+                        "confidence": (100.0 * item.confidence).round() as u8,
+                    })
+                })
+                .collect();
+            let before = slot.scan.doc();
+            let outcome: AnnotateResult = result(&ask(
+                &client,
+                5,
+                "agent.annotate",
+                json!({"scan_id": scan_id, "rev": rev, "advice": opinions}),
+            ));
+            assert_eq!(outcome.applied.len(), 1, "{advice:?}");
+            assert_a1(&before, &slot.scan.doc());
+
+            let probes: ProbeDoc = serde_json::from_value(json!({
+                "schema": "purge.probes/1", "scan_id": scan_id, "model": advice.model,
+                "probes": [
+                    dir(1, "%TEMP%", &[loc, TOKEN]),
+                    dir(2, "%TEMP%", &[loc, TOKEN]),
+                    dir(3, "%TEMP%", &["Missing", loc]),
+                    key(4, "HKCU\\Software", &[APP_KEY])
+                ],
+            }))
+            .unwrap();
+            let before = slot.scan.doc();
+            let outcome: ProbesResult = result(&ask(
+                &client,
+                6,
+                "agent.probes_submit",
+                json!({"scan_id": probes.scan_id, "rev": outcome.rev, "probes": probes.probes}),
+            ));
+            assert!(
+                matches!(outcome.verdicts[0].verdict, ProbeVerdict::Candidate { .. }),
+                "{outcome:?}"
+            );
+            assert!(
+                matches!(outcome.verdicts[1].verdict, ProbeVerdict::Duplicate { .. }),
+                "{outcome:?}"
+            );
+            assert!(
+                matches!(outcome.verdicts[2].verdict, ProbeVerdict::Rejected { .. }),
+                "{outcome:?}"
+            );
+            assert_a1(&before, &slot.scan.doc());
+            rev = outcome.rev;
+        }
+    }
     client.close();
     broker.exit(SECS);
 }
