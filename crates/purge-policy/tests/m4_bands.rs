@@ -186,8 +186,9 @@ fn lines(d: &Decision) -> Vec<&str> {
 // Version
 
 #[test]
-fn policy_version_is_m4_1() {
-    assert_eq!(POLICY_VERSION, "m4.1");
+fn policy_version_is_m6_1() {
+    // m6.1 (M6-PROBE) appends `PROBE-AGENT` to the unvalidated scanners; the M4 rules stand.
+    assert_eq!(POLICY_VERSION, "m6.1");
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1033,7 +1034,7 @@ impl MaxWithLikely for Band {
 
 /// The unvalidated ids written out by hand, independent of `is_unvalidated_scanner`: the M4 scanners
 /// and the M4 locations of older scanners.
-const ORACLE: [&str; 22] = [
+const ORACLE: [&str; 23] = [
     "REG-EXEKEYED",
     "REG-NOTIFY",
     "REG-ACTIVESETUP",
@@ -1056,6 +1057,8 @@ const ORACLE: [&str; 22] = [
     "REG-PRIVACY/M4",
     "REG-DIAG/M4",
     "COM-SHELLEX/M4",
+    // M6 (policy m6.1): the scanner id of a suggested place.
+    "PROBE-AGENT",
 ];
 
 fn oracle(id: &str) -> bool {

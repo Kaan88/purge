@@ -14,7 +14,7 @@ use purge_model::{
 use purge_policy::band::{POLICY_VERSION, PolicyCtx, TargetScope, decide, effective_tier, rank};
 
 /// The policy version the rows below were written for.
-const GOLDEN_VERSION: &str = "m4.1";
+const GOLDEN_VERSION: &str = "m6.1";
 
 const ADMIN: SourceTrust = SourceTrust::AdminOnly;
 const USER: SourceTrust = SourceTrust::UserWritable;
