@@ -1,0 +1,9 @@
+{
+  "code": -32000,
+  "data": {
+    "kind": "runtime",
+    "level": "above_shell",
+    "message": "start Purge normally: the engine runs as S-1-5-21-1-2-3-1001 (elevated) but the shell as S-1-5-21-1-2-3-1001 (medium); Purge runs a medium-route uninstaller only at the user's level"
+  },
+  "message": "runtime"
+}

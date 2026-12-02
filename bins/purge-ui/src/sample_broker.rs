@@ -277,6 +277,7 @@ fn runtime(message: &str, refused: Option<PathRefusal>) -> ClientError {
         data: Some(ErrorData::Runtime {
             message: message.to_owned(),
             refused,
+            level: None,
         }),
     })
 }
@@ -1375,6 +1376,7 @@ mod tests {
             let Some(ErrorData::Runtime {
                 refused: Some(refused),
                 message,
+                ..
             }) = error.data
             else {
                 panic!("{path}: a reason code")

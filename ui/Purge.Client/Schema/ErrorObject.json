@@ -272,9 +272,31 @@
               "type": "string",
               "const": "runtime"
             },
+            "level": {
+              "description": "For `uninstall.run_user`: why the level rule of design 3.5 refused the run (UI-LEVEL), so\nthe window can say it in its own words and offer a restart at the user's level. Absent for\nevery other runtime error.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LevelRefusal"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "message": {
               "description": "What happened.",
               "type": "string"
+            },
+            "refused": {
+              "description": "For `leftovers.scan {path}`: why the broker refused the folder before it scanned (M4 F2).\nAbsent for every other runtime error.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PathRefusal"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -321,6 +343,106 @@
           "description": "A program id.",
           "type": "string",
           "const": "program"
+        }
+      ]
+    },
+    "LevelRefusal": {
+      "description": "Why the medium engine refused `uninstall.run_user` by the level rule (M3 design 3.5): its token\nand the shell owner's token must have the same user and the same elevation. Carried in\n[`ErrorData::Runtime::level`]; the rule itself is the engine's and does not change with it.",
+      "oneOf": [
+        {
+          "description": "There is no shell window, so the engine cannot show that it is not above the user.",
+          "type": "string",
+          "const": "no_shell"
+        },
+        {
+          "description": "The engine runs as another user than the shell (a \"run as different user\" start).",
+          "type": "string",
+          "const": "other_user"
+        },
+        {
+          "description": "Same user, but the engine is elevated and the shell is not: Purge was started as\nadministrator. A start at the user's level fixes it.",
+          "type": "string",
+          "const": "above_shell"
+        },
+        {
+          "description": "Same user, but the shell is elevated and the engine is not.",
+          "type": "string",
+          "const": "below_shell"
+        }
+      ]
+    },
+    "PathRefusal": {
+      "description": "Why the broker refused the folder of `leftovers.scan {path}`: the `refused` member of the\n`runtime` error it answers (M4 F2). Serialised as an object tagged by `\"code\"`.",
+      "oneOf": [
+        {
+          "description": "The folder is, holds or lies in a place the deny list protects (a Windows folder, a volume\nroot, `Program Files`, Purge's own directories).",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "deny_listed"
+            }
+          },
+          "required": [
+            "code"
+          ]
+        },
+        {
+          "description": "The folder is, holds or lies inside the root of a program that is installed.",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "other_app"
+            },
+            "name": {
+              "description": "That program's display name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "name"
+          ]
+        },
+        {
+          "description": "The folder is a known folder of the user (Documents, Desktop, a sync root) or lies in one.",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "known_folder"
+            }
+          },
+          "required": [
+            "code"
+          ]
+        },
+        {
+          "description": "The path is not a folder (missing, a file, a link or another reparse point).",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "not_a_folder"
+            }
+          },
+          "required": [
+            "code"
+          ]
+        },
+        {
+          "description": "The path does not name itself: its canonical form differs (an 8.3 name, `..`, a trailing dot).",
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "const": "not_canonical"
+            }
+          },
+          "required": [
+            "code"
+          ]
         }
       ]
     },

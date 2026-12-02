@@ -85,6 +85,23 @@ pub struct Refusal {
     pub reason: String,
 }
 
+/// Why the medium engine refused `uninstall.run_user` by the level rule (M3 design 3.5): its token
+/// and the shell owner's token must have the same user and the same elevation. Carried in
+/// [`ErrorData::Runtime::level`]; the rule itself is the engine's and does not change with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelRefusal {
+    /// There is no shell window, so the engine cannot show that it is not above the user.
+    NoShell,
+    /// The engine runs as another user than the shell (a "run as different user" start).
+    OtherUser,
+    /// Same user, but the engine is elevated and the shell is not: Purge was started as
+    /// administrator. A start at the user's level fixes it.
+    AboveShell,
+    /// Same user, but the shell is elevated and the engine is not.
+    BelowShell,
+}
+
 /// `error.data` of a [`SERVER_ERROR`]: the kind, and what the client needs to show it. Serialised as an
 /// object tagged by `"kind"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -152,6 +169,11 @@ pub enum ErrorData {
         /// Absent for every other runtime error.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<PathRefusal>,
+        /// For `uninstall.run_user`: why the level rule of design 3.5 refused the run (UI-LEVEL), so
+        /// the window can say it in its own words and offer a restart at the user's level. Absent for
+        /// every other runtime error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<LevelRefusal>,
     },
 }
 
@@ -241,6 +263,7 @@ impl ErrorObject {
         Self::server(ErrorData::Runtime {
             message: message.into(),
             refused: None,
+            level: None,
         })
     }
 
@@ -256,6 +279,17 @@ impl ErrorObject {
         Self::server(ErrorData::Runtime {
             message: message.into(),
             refused: Some(refused),
+            level: None,
+        })
+    }
+
+    /// The [`ErrorData::Runtime`] error of an `uninstall.run_user` the level rule refused (design
+    /// 3.5): the message for logs, and the reason the client switches on.
+    pub fn level_refused(message: impl Into<String>, level: LevelRefusal) -> Self {
+        Self::server(ErrorData::Runtime {
+            message: message.into(),
+            refused: None,
+            level: Some(level),
         })
     }
 }
@@ -300,6 +334,7 @@ mod tests {
             ErrorData::Runtime {
                 message: String::new(),
                 refused: None,
+                level: None,
             },
         ];
         for data in all {
