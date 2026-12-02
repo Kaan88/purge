@@ -1,0 +1,336 @@
+//! The CLI providers against the stand-in `examples/fake_cli.rs` (never the real `claude` or
+//! `codex`): the flags that hold them to no tools, the version checks that refuse, the stream watch
+//! that ends a CLI that reaches for a tool, the time limit, "Stop", and missing or failing CLIs.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::testdata::{TempDir, sample_view};
+use crate::{Assistant, Cancel, CliKind, FailState, Failure, Outbox, ProviderConfig, Task};
+
+/// The stand-in, built by `cargo test` as an example: `<target>/<profile>/examples/fake_cli.exe`.
+fn fake_exe() -> PathBuf {
+    let me = std::env::current_exe().expect("test exe");
+    let profile = me.parent().and_then(Path::parent).expect("profile folder");
+    let exe = profile.join("examples").join("fake_cli.exe");
+    assert!(
+        exe.is_file(),
+        "{} is missing: cargo test builds the examples",
+        exe.display()
+    );
+    exe
+}
+
+/// The stand-in copied as `<name>.exe` into its own folder, behaving as `mode`.
+fn install(kind: CliKind, mode: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new(&format!("cli-{mode}"));
+    let exe = dir.0.join(format!("{}.exe", kind.name()));
+    std::fs::copy(fake_exe(), &exe).expect("copy the stand-in");
+    std::fs::write(dir.0.join("mode.txt"), mode).expect("mode");
+    (dir, exe)
+}
+
+fn assistant(kind: CliKind, exe: &Path, dir: &TempDir) -> Assistant {
+    Assistant::new(
+        ProviderConfig::Cli {
+            kind,
+            exe: exe.to_path_buf(),
+            model: None,
+        },
+        Outbox::new(dir.0.join("outbox.jsonl")),
+    )
+    .expect("a CLI assistant")
+}
+
+/// Every call the stand-in recorded: (arguments, working folder).
+fn calls(dir: &TempDir) -> Vec<(Vec<String>, String)> {
+    std::fs::read_to_string(dir.0.join("calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|v| {
+            let args = v["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect();
+            (args, v["cwd"].as_str().unwrap_or("").to_owned())
+        })
+        .collect()
+}
+
+fn follows(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2).any(|w| w[0] == flag && w[1] == value)
+}
+
+#[test]
+fn claude_runs_without_tools_and_answers() {
+    let (dir, exe) = install(CliKind::Claude, "claude-ok");
+    let a = assistant(CliKind::Claude, &exe, &dir);
+    assert!(a.leaves_pc());
+    assert!(a.service().starts_with("cli:claude:"));
+    let prepared = a.prepare(&Task::Review, &sample_view()).unwrap();
+    let answer = a.send(&prepared, &Cancel::new()).unwrap();
+    assert_eq!(answer.out.flags.len(), 1);
+
+    let log = calls(&dir);
+    assert_eq!(log.len(), 2, "a version check, then the run");
+    assert_eq!(log[0].0, ["--help"]);
+    let (args, cwd) = &log[1];
+    assert_eq!(args[0], "-p");
+    assert!(follows(args, "--tools", ""));
+    assert!(follows(args, "--mcp-config", "{\"mcpServers\":{}}"));
+    assert!(follows(args, "--permission-mode", "dontAsk"));
+    assert!(follows(args, "--output-format", "stream-json"));
+    for flag in [
+        "--strict-mcp-config",
+        "--safe-mode",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--system-prompt",
+        "--json-schema",
+    ] {
+        assert!(args.iter().any(|a| a == flag), "{flag} missing");
+    }
+    assert!(!args.iter().any(|a| a.contains("dangerously")));
+    // The neutral working folder: the system drive's root, nothing named after the user.
+    assert!(cwd.ends_with(":\\"), "{cwd}");
+    // A8 for a CLI: standard input is exactly the outbox entry and the preview's text.
+    let stdin = std::fs::read_to_string(dir.0.join("stdin.txt")).unwrap();
+    assert_eq!(stdin, prepared.text());
+    assert_eq!(a.outbox().entries().unwrap()[0].body, stdin);
+
+    // The version check is cached while the program is unchanged.
+    a.run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap();
+    assert_eq!(calls(&dir).len(), 3);
+}
+
+#[test]
+fn claude_result_text_is_read_when_there_is_no_structured_output() {
+    let (dir, exe) = install(CliKind::Claude, "claude-result-text");
+    let a = assistant(CliKind::Claude, &exe, &dir);
+    let answer = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap();
+    assert_eq!(answer.out.flags.len(), 1);
+}
+
+#[test]
+fn a_claude_without_the_no_tools_flags_is_refused_before_anything_is_sent() {
+    let (dir, exe) = install(CliKind::Claude, "claude-old");
+    let a = assistant(CliKind::Claude, &exe, &dir);
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::CliRefused(why) if why.contains("--safe-mode")),
+        "{e:?}"
+    );
+    assert_eq!(e.state(), FailState::Setup);
+    assert!(
+        !dir.0.join("stdin.txt").exists(),
+        "the request was never given to it"
+    );
+    // "Test" runs the same check.
+    assert!(matches!(
+        a.test(&Cancel::new()),
+        Err(Failure::CliRefused(_))
+    ));
+}
+
+#[test]
+fn a_claude_that_offers_tools_is_ended_and_its_answer_dropped() {
+    let (dir, exe) = install(CliKind::Claude, "claude-tools");
+    let a = assistant(CliKind::Claude, &exe, &dir);
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::ToolUse(why) if why.contains("Bash")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_claude_that_calls_a_tool_is_ended_at_once() {
+    let (dir, exe) = install(CliKind::Claude, "claude-tooluse");
+    let a = assistant(CliKind::Claude, &exe, &dir);
+    let started = std::time::Instant::now();
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::ToolUse(why) if why.contains("Bash")),
+        "{e:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "it was not left running"
+    );
+}
+
+#[test]
+fn a_claude_that_is_not_logged_in_fails_clearly() {
+    let (dir, exe) = install(CliKind::Claude, "claude-notlogged");
+    let a = assistant(CliKind::Claude, &exe, &dir);
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::CliFailed(why) if why.contains("Not logged in")),
+        "{e:?}"
+    );
+    assert_eq!(e.state(), FailState::Error);
+}
+
+#[test]
+fn a_slow_cli_runs_into_the_time_limit_and_stop_ends_it() {
+    let (dir, exe) = install(CliKind::Claude, "claude-slow");
+    let a = assistant(CliKind::Claude, &exe, &dir).with_time_limit(Duration::from_secs(3));
+    let started = std::time::Instant::now();
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert_eq!(e, Failure::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    let a = assistant(CliKind::Claude, &exe, &dir);
+    let cancel = Cancel::new();
+    let stopper = cancel.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        stopper.cancel();
+    });
+    let started = std::time::Instant::now();
+    let e = a.run(&Task::Review, &sample_view(), &cancel).unwrap_err();
+    t.join().unwrap();
+    assert_eq!(e, Failure::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn missing_and_unusable_programs_are_clear_states() {
+    let dir = TempDir::new("cli-missing");
+    let gone = dir.0.join("claude.exe");
+    let a = assistant(CliKind::Claude, &gone, &dir);
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(matches!(e, Failure::CliMissing { .. }), "{e:?}");
+
+    for (path, why) in [
+        (PathBuf::from("claude.exe"), "full path"),
+        (dir.0.join("claude.cmd"), ".exe"),
+        (dir.0.join("claude"), ".exe"),
+    ] {
+        let e = Assistant::new(
+            ProviderConfig::Cli {
+                kind: CliKind::Claude,
+                exe: path,
+                model: None,
+            },
+            Outbox::new(dir.0.join("o.jsonl")),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, Failure::CliRefused(w) if w.contains(why)),
+            "{e:?}"
+        );
+    }
+}
+
+#[test]
+fn codex_runs_with_every_tool_feature_off() {
+    let (dir, exe) = install(CliKind::Codex, "codex-ok");
+    let a = assistant(CliKind::Codex, &exe, &dir);
+    let prepared = a.prepare(&Task::Review, &sample_view()).unwrap();
+    let answer = a.send(&prepared, &Cancel::new()).unwrap();
+    assert_eq!(answer.out.flags.len(), 1);
+
+    let log = calls(&dir);
+    assert_eq!(log[0].0, ["exec", "--help"]);
+    assert_eq!(&log[1].0[..2], ["features", "list"]);
+    let verify = &log[2].0;
+    assert!(follows(verify, "--disable", "shell_tool"));
+    let (args, cwd) = log.last().unwrap();
+    assert_eq!(args[0], "exec");
+    assert_eq!(args.last().map(String::as_str), Some("-"));
+    for name in ["shell_tool", "unified_exec", "browser_use", "multi_agent"] {
+        assert!(follows(args, "--disable", name), "{name} not disabled");
+    }
+    for name in ["secret_auth_storage", "collaboration_modes", "memories"] {
+        assert!(!follows(args, "--disable", name), "{name} disabled");
+    }
+    for flag in [
+        "--json",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--output-schema",
+    ] {
+        assert!(args.iter().any(|a| a == flag), "{flag} missing");
+    }
+    assert!(follows(args, "--sandbox", "read-only"));
+    assert!(follows(args, "-c", "web_search=\"disabled\""));
+    assert!(follows(args, "-c", "mcp_servers={}"));
+    assert!(cwd.ends_with(":\\"), "{cwd}");
+    let stdin = std::fs::read_to_string(dir.0.join("stdin.txt")).unwrap();
+    assert_eq!(stdin, prepared.text());
+}
+
+#[test]
+fn a_codex_that_keeps_a_feature_on_is_refused() {
+    let (dir, exe) = install(CliKind::Codex, "codex-stubborn");
+    let a = assistant(CliKind::Codex, &exe, &dir);
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::CliRefused(why) if why.contains("danger_tool")),
+        "{e:?}"
+    );
+    assert!(!dir.0.join("stdin.txt").exists());
+}
+
+#[test]
+fn a_codex_that_starts_a_command_is_ended_at_once() {
+    let (dir, exe) = install(CliKind::Codex, "codex-command");
+    let a = assistant(CliKind::Codex, &exe, &dir);
+    let started = std::time::Instant::now();
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::ToolUse(why) if why.contains("command_execution")),
+        "{e:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_failing_codex_says_why() {
+    let (dir, exe) = install(CliKind::Codex, "codex-fail");
+    let a = assistant(CliKind::Codex, &exe, &dir);
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::CliFailed(why) if why.contains("not signed in")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn features_are_parsed_with_spaced_stages() {
+    let f = super::parse_features(
+        "shell_tool        stable              true\ncode_mode  under development  false\nnoise\n",
+    );
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[1].stage, "under development");
+    assert!(f[0].on && !f[1].on);
+}
