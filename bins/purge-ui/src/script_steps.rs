@@ -104,7 +104,16 @@ fn search_said(app: &PurgeApp) -> (String, String) {
 const LONG_QUERY: &str = "a query far too long for the search field so that its start scrolls out of \
                           sight on the left and a drag past the left end has to bring it back again";
 
+/// Selects `row` alone: the selection is emptied, then the row is clicked. A click adds to the
+/// selection (2026-12-02), and most steps want one program picked, as a first click picks it.
 fn click_row(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
+    app.model.programs.sel.clear();
+    click_row_adding(app, cx, row);
+}
+
+/// A plain click on `row`, as the user makes it: the row joins the selection, or leaves it when
+/// it was in.
+fn click_row_adding(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
     let (x, y) = row_middle(app, row);
     app.click_at(cx, x, y);
 }
@@ -254,19 +263,52 @@ pub fn steps() -> Vec<Step> {
             settle: 300,
         },
         Step {
-            name: "ctrl-and-shift-click",
+            // The user's choice (2026-12-02): plain clicks pick several programs one after
+            // another, and a second click on a picked one takes it out again.
+            name: "clicks-add-and-remove",
             act: |app, cx| {
-                app.fake_mods = Some(CTRL);
-                click_row(app, cx, 5);
-                app.fake_mods = Some(SHIFT);
-                click_row(app, cx, 8);
-                app.fake_mods = None;
+                click_row_adding(app, cx, 5);
+                click_row_adding(app, cx, 8);
+                app.note = format!("{:?}", app.model.programs.sel.iter().collect::<Vec<_>>());
+                click_row_adding(app, cx, 3);
             },
             check: |app| {
+                want(
+                    app.note == "[3, 5, 8]",
+                    format!("clicks on 5 and 8 after 3 gave {}", app.note),
+                )?;
+                let got: Vec<usize> = app.model.programs.sel.iter().collect();
+                want(
+                    got == vec![5, 8],
+                    format!("a second click on 3 gave {got:?}"),
+                )?;
+                Ok(format!("{} then {got:?}", app.note))
+            },
+            settle: 300,
+        },
+        Step {
+            // Shift+click adds the run from the last click and keeps the rest; Ctrl+click is
+            // the same as a plain click.
+            name: "ctrl-and-shift-click",
+            act: |app, cx| {
+                click_row(app, cx, 1);
+                app.fake_mods = Some(CTRL);
+                click_row_adding(app, cx, 5);
+                app.fake_mods = Some(SHIFT);
+                click_row_adding(app, cx, 8);
+                app.fake_mods = None;
+                app.note = format!("{:?}", app.model.programs.sel.iter().collect::<Vec<_>>());
+                click_row_adding(app, cx, 1);
+            },
+            check: |app| {
+                want(
+                    app.note == "[1, 5, 6, 7, 8]",
+                    format!("1, Ctrl 5, Shift 8 gave {}", app.note),
+                )?;
                 let got: Vec<usize> = app.model.programs.sel.iter().collect();
                 want(
                     got == vec![5, 6, 7, 8],
-                    format!("Ctrl+click 5 then Shift+click 8 gave {got:?}"),
+                    format!("then a click on 1 gave {got:?}"),
                 )?;
                 Ok(format!("selection {got:?}"))
             },

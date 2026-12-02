@@ -127,6 +127,9 @@ pub struct Prefs {
     pub show_weak: bool,
     /// "Include other user profiles" ([`OTHER_PROFILES_SERVED`]).
     pub other_profiles: bool,
+    /// The Programs list's sort and whether it runs backwards, as the user last left it
+    /// (`sort=`, `sort_order=`); `None` until they change it, so the list starts by name.
+    pub sort: Option<(crate::model::SortKey, bool)>,
 }
 
 impl Default for Prefs {
@@ -145,6 +148,7 @@ impl Default for Prefs {
             after_uninstall: AfterUninstall::Scan,
             show_weak: false,
             other_profiles: false,
+            sort: None,
         }
     }
 }
@@ -196,6 +200,21 @@ impl Prefs {
                 "other_profiles" => {
                     p.other_profiles = parse_switch(&v).unwrap_or(p.other_profiles);
                 }
+                // A word that names no key leaves the list sorted by name.
+                "sort" => {
+                    let descending = p.sort.is_some_and(|(_, d)| d);
+                    p.sort = crate::model::SortKey::parse(&v).map(|k| (k, descending));
+                }
+                // Written after `sort`, so it finds the key there.
+                "sort_order" => {
+                    if let Some((_, d)) = p.sort.as_mut() {
+                        match v.as_str() {
+                            "descending" => *d = true,
+                            "ascending" => *d = false,
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -226,6 +245,17 @@ impl Prefs {
         w.line("after_uninstall", after_name(self.after_uninstall));
         w.line("weak_matches", switch_name(self.show_weak));
         w.line("other_profiles", switch_name(self.other_profiles));
+        if let Some((key, descending)) = self.sort {
+            w.line("sort", key.name());
+            w.line(
+                "sort_order",
+                if descending {
+                    "descending"
+                } else {
+                    "ascending"
+                },
+            );
+        }
         if let Some(state) = window {
             w.line(WINDOW, &state.to_setting());
         }
@@ -439,6 +469,38 @@ mod tests {
         };
         assert_eq!(Prefs::parse(&p.text()), p);
         assert!(p.text().starts_with("[purge-ui]\nversion=1\n"));
+    }
+
+    /// The Programs list's sort comes back as the user left it; an unknown word or a missing
+    /// key keeps the default (by name).
+    #[test]
+    fn the_sort_is_remembered() {
+        use crate::model::SortKey;
+        for key in SortKey::ALL {
+            for descending in [false, true] {
+                let p = Prefs {
+                    sort: Some((key, descending)),
+                    ..Prefs::default()
+                };
+                assert_eq!(Prefs::parse(&p.text()).sort, Some((key, descending)));
+            }
+        }
+        assert_eq!(Prefs::default().sort, None);
+        assert!(!Prefs::default().text().contains("sort"));
+        let unknown = r"[purge-ui]
+sort=colour
+sort_order=descending
+";
+        assert_eq!(Prefs::parse(unknown).sort, None);
+        let no_key = r"[purge-ui]
+sort_order=descending
+";
+        assert_eq!(Prefs::parse(no_key).sort, None);
+        let odd_order = r"[purge-ui]
+sort=size
+sort_order=sideways
+";
+        assert_eq!(Prefs::parse(odd_order).sort, Some((SortKey::Size, false)));
     }
 
     #[test]

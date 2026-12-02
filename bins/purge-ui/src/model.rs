@@ -202,6 +202,22 @@ impl SortKey {
     fn model(self) -> ModelSort {
         ModelSort::MENU[self.index()]
     }
+
+    /// The word the settings file keeps for the key (`sort=`).
+    pub fn name(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Publisher => "publisher",
+            SortKey::Size => "size",
+            SortKey::Junk => "leftovers",
+            SortKey::Date => "date",
+        }
+    }
+
+    /// The key a settings-file word names; `None` for any other word.
+    pub fn parse(word: &str) -> Option<SortKey> {
+        SortKey::ALL.into_iter().find(|k| k.name() == word)
+    }
 }
 
 /// One row of the list as the drawing reads it: the texts `purge-ui-model`'s row made, and the
@@ -550,6 +566,13 @@ impl Programs {
     pub fn sort_by(&mut self, key: SortKey) {
         self.commit_sel();
         let r = self.page.sort_by_header(key.model());
+        self.take(r);
+    }
+
+    /// The sort saved by an earlier run (`Prefs::sort`), put back at start.
+    pub fn restore_sort(&mut self, key: SortKey, descending: bool) {
+        self.commit_sel();
+        let r = self.page.restore_sort(key.model(), descending);
         self.take(r);
     }
 

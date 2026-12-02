@@ -218,7 +218,11 @@ impl PurgeApp {
             })
         };
         let removed_probe = probe.clone();
-        let programs = Programs::new(crate::clock::programs(), move |id| removed_probe(id));
+        let mut programs = Programs::new(crate::clock::programs(), move |id| removed_probe(id));
+        // The sort the user left the list in last time.
+        if let Some((key, descending)) = o.prefs.sort {
+            programs.restore_sort(key, descending);
+        }
         let mut model = Model::new(o.prefs, programs, sample);
         // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
         // steps keep the layout they were written for; its records steps show it again
@@ -973,10 +977,16 @@ impl PurgeApp {
                 self.model.programs.set_tab(tab);
                 self.view.list.jump_top();
             }
-            "SortName" => self.model.programs.sort_by(SortKey::Name),
-            "SortSize" => self.model.programs.sort_by(SortKey::Size),
-            "SortJunk" => self.model.programs.sort_by(SortKey::Junk),
-            "SortDate" => self.model.programs.sort_by(SortKey::Date),
+            "SortName" | "SortSize" | "SortJunk" | "SortDate" => {
+                let key = match id.0 {
+                    "SortName" => SortKey::Name,
+                    "SortSize" => SortKey::Size,
+                    "SortJunk" => SortKey::Junk,
+                    _ => SortKey::Date,
+                };
+                self.model.programs.sort_by(key);
+                self.sort_changed();
+            }
             "FilterButton" => {
                 let on = !self.model.programs.only_junk;
                 self.model.programs.set_filter(Filter::Leftovers, on);
@@ -1236,6 +1246,7 @@ impl PurgeApp {
                 let key = SortKey::ALL[i.min(SortKey::ALL.len() - 1)];
                 if self.model.programs.sort != key {
                     self.model.programs.sort_menu(key);
+                    self.sort_changed();
                 }
             }
             DD_TRANSITION => self.set_transition(cx, Transition::at(i)),
@@ -1547,15 +1558,13 @@ impl PurgeApp {
         let mods = self.fake_mods.unwrap_or(cx.mods());
         match l.row_at(x, y) {
             Some(row) => {
-                // The box at the left adds or removes its row, like Ctrl+click: the whole cell
-                // of the check column takes the press.
-                let cell = self.view.table.cell(l.rows().rect(l.area, row), 0);
-                let in_box = mdshared_ui::table::check_hit(cell, x, y);
-                if in_box && !mods.shift {
-                    self.model.programs.sel.toggle(row);
-                } else {
-                    self.model.programs.click(row, mods);
-                }
+                // A click adds its row to the selection or takes it out, and the rows picked
+                // before stay picked (the user's choice, 2026-12-02: several programs are picked
+                // by clicking them one after another, no Ctrl needed). It is Ctrl+click, the
+                // check box's own meaning, anywhere on the row; Shift+click adds the run from
+                // the last click without dropping the rest. A press on empty space still clears.
+                let mods = Mods { ctrl: true, ..mods };
+                self.model.programs.click(row, mods);
             }
             None if !mods.ctrl && !mods.shift => self.model.programs.sel.clear(),
             None => {}
@@ -2505,6 +2514,16 @@ impl PurgeApp {
     /// Programs page that uses those ids (`screens::programs`).
     fn records_bar_shown(&self) -> bool {
         self.model.page == Page::Programs && self.model.records.page.programs_bar().is_some()
+    }
+
+    /// The Programs list's sort changed: it is saved, so the next run starts sorted the same way.
+    fn sort_changed(&mut self) {
+        let now = Some((self.model.programs.sort, self.model.programs.descending));
+        if self.saved.sort != now {
+            self.saved.sort = now;
+            self.model.prefs.sort = now;
+            self.store.save(&self.saved);
+        }
     }
 
     fn records_bar_answered(&mut self) {

@@ -941,6 +941,15 @@ impl ProgramsModel {
         self.take()
     }
 
+    /// The sort the user chose in an earlier run (the settings file's `sort` and `sort_order`):
+    /// the key and its order as they were, not the key's starting order.
+    pub fn restore_sort(&mut self, key: SortKey, descending: bool) -> Vec<ProgramsRequest> {
+        self.sort = key;
+        self.descending = descending;
+        self.refresh();
+        self.take()
+    }
+
     /// An item of the Sort menu.
     pub fn sort_by_menu(&mut self, key: SortKey) -> Vec<ProgramsRequest> {
         self.sort = key;
