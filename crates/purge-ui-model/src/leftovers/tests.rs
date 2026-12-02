@@ -1908,3 +1908,411 @@ fn a_retry_that_finds_nothing_held_says_so() {
     broker.run(&mut model, calls);
     assert_eq!(model.info(), Some(text::RETRY_MOVED));
 }
+
+// ---- M4-LEFTOVERS-UI (docs/M4_PLAN.md F4, F5, F6; package 16) -----------------------------------
+
+fn marked(mut row: CandidateRow, code: &str, message: &str) -> CandidateRow {
+    row.warnings.push(purge_rpc::methods::Warning {
+        code: code.into(),
+        message: message.into(),
+    });
+    row
+}
+
+fn named(mut row: CandidateRow, name: &str) -> CandidateRow {
+    row.display_name = name.into();
+    row
+}
+
+fn other_user(n: u64, user: &str) -> CandidateRow {
+    let row = named(
+        row(n, Band::Blocked, Category::AppData, ItemKind::Folder, false),
+        &format!(r"C:\Users\{user}\AppData\Roaming\Vendor"),
+    );
+    let row = marked(
+        row,
+        purge_rpc::methods::row_mark::OTHER_PROFILE,
+        &format!(
+            "Kept: in {user}'s profile. Purge does not change other users' files; that user can remove it by running Purge"
+        ),
+    );
+    marked(
+        row,
+        purge_rpc::methods::row_mark::REPORT_ONLY,
+        "Shown only: Purge does not remove this kind of item.",
+    )
+}
+
+fn keep(rules: &[(ItemKind, &str)]) -> crate::keep::KeepList {
+    let mut list = crate::keep::KeepList::default();
+    for (kind, name) in rules {
+        let rule = crate::keep::KeepRule::new(*kind, name).expect("a rule");
+        assert_eq!(list.add(rule), Ok(true));
+    }
+    list
+}
+
+fn selected_of(calls: &[LeftoversCall]) -> Vec<CandidateRef> {
+    match calls.first() {
+        Some(LeftoversCall::CreatePlan(PlanCreateParams::Selected(p))) => {
+            p.selected.as_slice().to_vec()
+        }
+        other => panic!("not a plan.create with its selection: {other:?}"),
+    }
+}
+
+fn group_of(model: &LeftoversModel, n: u64) -> &LeftoverGroup {
+    model
+        .groups()
+        .iter()
+        .find(|g| {
+            g.items
+                .iter()
+                .any(|&i| model.items()[i].candidate_id == id(n))
+        })
+        .expect("the row's group")
+}
+
+/// Package 16, I10: a kept row is never in `selected`, also when the broker preselected it; the
+/// rules reach no broker call (the page sends its own selection).
+#[test]
+fn a_kept_row_is_never_in_selected_even_when_the_broker_preselected_it() {
+    let kept_name = r"C:\Users\tester\AppData\Roaming\Notepad++\backup";
+    let mut broker = Broker::with_rows(vec![
+        safe(1, true),
+        named(safe(2, true), kept_name),
+        named(safe(3, true), &format!(r"{kept_name}\inside.txt")),
+        row(4, Band::Likely, Category::AppFiles, ItemKind::File, false),
+    ]);
+    let options = LeftoversOptions {
+        keep: keep(&[(ItemKind::Folder, kept_name)]),
+        ..LeftoversOptions::default()
+    };
+    // A file rule does not keep the folder of that name, a folder rule keeps what is inside it.
+    let mut model = scanned(&mut broker, options, false);
+    assert!(checked(&model, 1));
+    assert!(!checked(&model, 2), "kept although preselected");
+    assert!(!checked(&model, 3), "inside a kept folder");
+    let kept = model.item(&id(2)).expect("kept");
+    assert!(kept.kept && !kept.selectable());
+    assert_eq!(kept.why(), text::WHY_KEPT);
+    assert_eq!(model.kept_count(), 2);
+
+    // Nothing ticks it: its box, a click, the group box.
+    model.set_checked(&id(2), true);
+    let _ = model.click_row(id(3));
+    let files = model.group_named(text::GROUP_FILES).expect("files");
+    model.toggle_group(files);
+    if !checked(&model, 1) {
+        model.toggle_group(files);
+    }
+    assert!(!checked(&model, 2) && !checked(&model, 3));
+    let row = model.item_row(1).expect("row");
+    assert!(row.kept && !row.check_visible);
+
+    model.set_checked(&id(4), true);
+    let calls = model.click_move();
+    assert_eq!(selected_of(&calls), [id(1), id(4)]);
+}
+
+/// A rule made during the review takes the row's tick at once and stays over a re-scan; a rule
+/// removed leaves the row unticked until the user ticks it.
+#[test]
+fn a_rule_added_in_the_review_unticks_the_row_and_holds_over_a_rescan() {
+    let mut broker = Broker::with_rows(vec![safe(1, true), safe(2, true)]);
+    let mut model = scanned_default(&mut broker);
+    assert!(checked(&model, 2));
+    let _ = model.select(id(2));
+    let rule = model.keep_rule_for_selected().expect("offered");
+    assert_eq!(rule.kind, ItemKind::File);
+    let mut list = model.keep_rules().clone();
+    assert_eq!(list.add(rule), Ok(true));
+    model.set_keep_rules(list.clone());
+    assert!(!checked(&model, 2));
+    assert!(model.keep_rule_for_selected().is_none(), "already kept");
+    assert!(
+        model
+            .detail()
+            .expect("pane")
+            .notes
+            .contains(&text::NOTE_KEPT.to_owned())
+    );
+
+    let calls = model.rescan();
+    broker.run(&mut model, calls);
+    assert!(checked(&model, 1));
+    assert!(
+        !checked(&model, 2),
+        "the re-scan's ticks leave the kept row out"
+    );
+
+    let only = list.rules()[0].clone();
+    assert_eq!(list.remove(0), Ok(Some(only)));
+    model.set_keep_rules(list);
+    assert!(!model.item(&id(2)).expect("row").kept);
+    assert!(!checked(&model, 2), "no tick comes back on its own");
+    let _ = model.click_row(id(2));
+    assert!(checked(&model, 2));
+}
+
+/// Package 16: a group box never ticks an Other-users, report-only, Tidy-up or kept row, even a
+/// Safe one the broker preselected.
+#[test]
+fn a_group_box_never_ticks_other_users_report_only_tidy_up_or_kept_rows() {
+    use purge_rpc::methods::row_mark;
+    let mut other = other_user(2, "alex");
+    other.band = Band::Safe;
+    other.preselected = true;
+    let rows = vec![
+        safe(1, false),
+        other,
+        marked(safe(3, true), row_mark::REPORT_ONLY, "Shown only"),
+        marked(safe(4, true), TIDY_UP_MARK, "Not ticked: new"),
+        named(safe(5, true), r"C:\kept"),
+    ];
+    let mut broker = Broker::with_rows(rows);
+    let options = LeftoversOptions {
+        keep: keep(&[(ItemKind::File, r"C:\kept")]),
+        ..LeftoversOptions::default()
+    };
+    let mut model = scanned(&mut broker, options, false);
+    for n in 2..=5 {
+        assert!(!checked(&model, n), "row {n} starts unticked");
+    }
+    assert_eq!(group_of(&model, 2).kind, GroupKind::OtherUsers);
+    assert_eq!(group_of(&model, 3).kind, GroupKind::ReportOnly);
+    assert_eq!(group_of(&model, 4).kind, GroupKind::TidyUp);
+    assert_eq!(group_of(&model, 5).kind, GroupKind::List);
+    for g in 0..model.groups().len() {
+        model.toggle_group(g);
+        model.toggle_group(g);
+        model.toggle_group(g);
+        let header = model.group_header(g, 0).expect("header");
+        if header.kind != GroupKind::List {
+            assert!(!header.tick_visible, "{} has no box", header.name);
+            assert!(!model.group_can_tick(g));
+        }
+    }
+    assert!(
+        checked(&model, 1),
+        "the list group's box ticked its Safe row"
+    );
+    for n in 2..=5 {
+        assert!(!checked(&model, n), "row {n} was ticked by a group box");
+    }
+    // Tidy-up rows are ticked one at a time; the others never.
+    for n in [2, 3, 5] {
+        let _ = model.click_row(id(n));
+        assert!(!checked(&model, n), "row {n}");
+    }
+    let _ = model.click_row(id(4));
+    assert!(checked(&model, 4), "a Tidy-up row takes its own tick");
+}
+
+/// I5, I6: what a new scanner, a pack or Tidy-up found is never ticked for you, whatever the
+/// broker said, and the detail pane says why.
+#[test]
+fn new_scanner_and_pack_rows_are_never_ticked_for_you_and_say_why() {
+    use purge_rpc::methods::row_mark;
+    let mut broker = Broker::with_rows(vec![
+        marked(safe(1, true), row_mark::NEW_SCANNER, "Not ticked: new"),
+        marked(
+            marked(safe(2, true), row_mark::NEW_SCANNER, "Not ticked: new"),
+            row_mark::KB_PACK,
+            "From a knowledge pack",
+        ),
+        safe(3, true),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    assert!(!checked(&model, 1));
+    assert!(!checked(&model, 2));
+    assert!(checked(&model, 3));
+    let _ = model.select(id(2));
+    let notes = model.detail().expect("pane").notes;
+    assert_eq!(
+        notes,
+        [
+            text::NOTE_NEW_SCANNER.to_owned(),
+            text::NOTE_KB_PACK.to_owned()
+        ]
+    );
+    // The user may still tick them.
+    let _ = model.click_row(id(1));
+    assert!(checked(&model, 1));
+}
+
+/// M4 F5: other users' rows are one section, by user, with no box, and the pane names the user.
+#[test]
+fn other_users_rows_are_a_section_by_user_that_names_them() {
+    let mut odd = other_user(4, "x");
+    odd.warnings[0].message = "Kept: somewhere else".into();
+    let mut broker = Broker::with_rows(vec![
+        safe(1, true),
+        other_user(2, "Zoe"),
+        other_user(3, "alex"),
+        odd,
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let g = model
+        .group_named(text::GROUP_OTHER_USERS)
+        .expect("the section");
+    let section = &model.groups()[g];
+    assert!(section.is_section);
+    assert_eq!(
+        model.groups().last().map(|g| g.kind),
+        Some(GroupKind::OtherUsers)
+    );
+    let order: Vec<String> = section
+        .items
+        .iter()
+        .map(|&i| model.items()[i].other_user())
+        .collect();
+    assert_eq!(order, ["alex", text::ANOTHER_USER, "Zoe"]);
+    assert!(model.group_named(text::GROUP_PROTECTED).is_none());
+    assert!(model.group_named(text::GROUP_REPORT_ONLY).is_none());
+    let row = model.item_row(1).expect("Zoe's row");
+    assert!(row.other_user && !row.check_visible);
+    assert_eq!(row.why, "In Zoe's profile");
+    let _ = model.click_row(id(2));
+    assert!(!checked(&model, 2));
+    let pane = model.detail().expect("pane");
+    assert_eq!(pane.notes, [text::note_other_user("Zoe")]);
+    assert_eq!(pane.preselect, text::SHOWN_ONLY);
+    assert!(!pane.can_keep);
+    assert!(model.keep_rule_for_selected().is_none());
+}
+
+/// The user's request of 2026-12-02: a plain click ticks or unticks a row and keeps the others;
+/// a row that cannot be ticked only comes into the pane.
+#[test]
+fn a_click_toggles_one_row_and_keeps_the_earlier_picks() {
+    let mut broker = Broker::with_rows(vec![
+        safe(1, true),
+        row(2, Band::Likely, Category::AppFiles, ItemKind::File, false),
+        row(3, Band::Likely, Category::Cache, ItemKind::Folder, false),
+        row(4, Band::Blocked, Category::AppFiles, ItemKind::File, false),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let _ = model.click_row(id(2));
+    let _ = model.click_row(id(3));
+    assert!(checked(&model, 1) && checked(&model, 2) && checked(&model, 3));
+    let _ = model.click_row(id(2));
+    assert!(checked(&model, 1) && !checked(&model, 2) && checked(&model, 3));
+    assert_eq!(model.selected(), Some(&id(2)));
+    let _ = model.click_row(id(4));
+    assert!(!checked(&model, 4));
+    assert_eq!(
+        model.selected(),
+        Some(&id(4)),
+        "it still comes into the pane"
+    );
+    assert_eq!(model.selected_count(), 2);
+}
+
+#[test]
+fn the_tidy_up_group_starts_closed_after_the_list_groups() {
+    let mut broker = Broker::with_rows(vec![
+        safe(1, true),
+        marked(
+            row(
+                2,
+                Band::Likely,
+                Category::Registration,
+                ItemKind::RegistryKey,
+                false,
+            ),
+            TIDY_UP_MARK,
+            "Not ticked: new",
+        ),
+        row(3, Band::Blocked, Category::AppFiles, ItemKind::File, false),
+    ]);
+    let model = scanned_default(&mut broker);
+    let names: Vec<&str> = model.groups().iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            text::GROUP_FILES,
+            text::GROUP_TIDY_UP,
+            text::GROUP_PROTECTED
+        ]
+    );
+    let tidy = &model.groups()[1];
+    assert!(!tidy.expanded && !tidy.is_section);
+    let rows = model.rows();
+    assert!(!rows.contains(&LeftoversRow::Item(1)), "closed at first");
+    assert_eq!(model.item(&id(2)).expect("row").why(), text::WHY_TIDY_UP);
+}
+
+#[test]
+fn report_hints_name_a_settings_page_only_where_one_applies() {
+    use purge_rpc::methods::row_mark;
+    let cases = [
+        (
+            r"HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\Program Files\Vendor",
+            Some(ReportHint::Defender),
+        ),
+        (
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles\{1}",
+            Some(ReportHint::Network),
+        ),
+        (
+            r"C:\Users\t\AppData\Local\Apps\2.0\AB\CD\app..tion_1",
+            Some(ReportHint::ClickOnce),
+        ),
+        (
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.x\UserChoice",
+            Some(ReportHint::UserChoice),
+        ),
+        (r"C:\Windows\Installer\{GUID}", Some(ReportHint::Installer)),
+        (
+            r"C:\Users\t\AppData\Local\Microsoft\WinGet\Links\tool.exe",
+            Some(ReportHint::Link),
+        ),
+        (r"C:\Somewhere\else", None),
+    ];
+    for (name, want) in cases {
+        assert_eq!(ReportHint::of(name), want, "{name}");
+    }
+    assert!(ReportHint::Defender.settings_uri().is_some());
+    assert!(ReportHint::Installer.settings_uri().is_none());
+    assert!(ReportHint::Link.settings_uri().is_none());
+
+    let defender = cases[0].0;
+    let mut broker = Broker::with_rows(vec![
+        marked(
+            named(
+                row(
+                    1,
+                    Band::Likely,
+                    Category::System,
+                    ItemKind::RegistryValue,
+                    false,
+                ),
+                defender,
+            ),
+            row_mark::REPORT_ONLY,
+            "Shown only",
+        ),
+        // Not report-only: no hint, whatever its name.
+        named(
+            row(
+                2,
+                Band::Likely,
+                Category::System,
+                ItemKind::RegistryValue,
+                false,
+            ),
+            defender,
+        ),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let _ = model.select(id(1));
+    let pane = model.detail().expect("pane");
+    assert_eq!(pane.hint, Some(text::HINT_DEFENDER));
+    assert_eq!(pane.hint_uri, Some("windowsdefender://threatsettings"));
+    assert!(!pane.can_keep, "a report-only row is never removed anyway");
+    let _ = model.select(id(2));
+    let pane = model.detail().expect("pane");
+    assert_eq!(pane.hint, None);
+    assert!(pane.can_keep);
+}

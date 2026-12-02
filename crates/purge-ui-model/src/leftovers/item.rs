@@ -2,10 +2,20 @@
 //! and the `--sample` rows (the port of `LeftoverItemModel`, `LeftoverGroup`, `AttentionModel` and
 //! `LeftoversSample`).
 
+use std::borrow::Cow;
+
 use purge_model::{Band, Category};
-use purge_rpc::methods::{AttentionReason, CandidateRef, CandidateRow, ItemKind, Warning};
+use purge_rpc::methods::{
+    AttentionReason, CandidateRef, CandidateRow, ItemKind, Warning, row_mark,
+};
 
 use super::text;
+use crate::casefold;
+
+/// The row mark of a Tidy-up row (X-SYSTIDY, M4 F4): the broker's `scan::row` adds it. It is
+/// spelled here and in the broker until `purge_rpc::methods::row_mark` takes it (one RPC writer per
+/// wave, docs/M4_PLAN.md §3.1).
+pub const TIDY_UP_MARK: &str = "TidyUp";
 
 /// The band a row is shown in: the wire's `Blocked` is "Protected" in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,6 +116,9 @@ pub struct LeftoverItem {
     pub evidence: Vec<String>,
     /// The blocker lines of `candidate.explain` (or the explain call's failure).
     pub blockers: Vec<String>,
+    /// An "Always keep" rule of the user names it (M4 F6): unticked and not tickable. Set by the
+    /// page from the rules the UI holds; the broker never knows them.
+    pub kept: bool,
 }
 
 impl LeftoverItem {
@@ -136,6 +149,7 @@ impl LeftoverItem {
             attention: false,
             evidence: Vec::new(),
             blockers: Vec::new(),
+            kept: false,
         }
     }
 
@@ -172,9 +186,58 @@ impl LeftoverItem {
         self.warning_code_has("reportonly")
     }
 
-    /// Whether the user may tick it.
+    /// Another user's leftover (M4 F5, `OtherProfile`): shown only, never ticked.
+    pub fn is_other_profile(&self) -> bool {
+        self.has_mark(row_mark::OTHER_PROFILE)
+    }
+
+    /// The user whose profile holds it, as the broker's line names them; "another user" when it
+    /// does not.
+    pub fn other_user(&self) -> String {
+        self.warnings
+            .iter()
+            .find(|w| w.code.trim().eq_ignore_ascii_case(row_mark::OTHER_PROFILE))
+            .and_then(|w| user_of(&w.message))
+            .unwrap_or_else(|| text::ANOTHER_USER.to_owned())
+    }
+
+    /// Found by a scanner (or a place of one) without rig coverage yet (I5): at most Likely.
+    pub fn is_new_scanner(&self) -> bool {
+        self.has_mark(row_mark::NEW_SCANNER)
+    }
+
+    /// Found or marked by a knowledge pack (I6): it only suggests.
+    pub fn is_kb_pack(&self) -> bool {
+        self.has_mark(row_mark::KB_PACK)
+    }
+
+    /// An empty key nobody claims, for the opt-in Tidy-up group (X-SYSTIDY).
+    pub fn is_tidy_up(&self) -> bool {
+        self.has_mark(TIDY_UP_MARK)
+    }
+
+    /// Whether the user may tick it. Protected, report-only, other users' and kept rows never.
     pub fn selectable(&self) -> bool {
-        !self.is_protected() && !self.is_report_only() && !self.refused
+        !self.is_protected()
+            && !self.is_report_only()
+            && !self.is_other_profile()
+            && !self.kept
+            && !self.refused
+    }
+
+    /// Purge never ticks it for you, whatever the broker said: a scanner or pack without its VM
+    /// gate (I5, I6), a Tidy-up row, or a kept row. The page's second guard after the policy's.
+    pub fn never_preselected(&self) -> bool {
+        self.is_new_scanner() || self.is_kb_pack() || self.is_tidy_up() || self.kept
+    }
+
+    /// What the user can do about a report-only row elsewhere, when Purge knows; read from the
+    /// broker's name of it, display only.
+    pub fn report_hint(&self) -> Option<ReportHint> {
+        if !self.is_report_only() || self.is_other_profile() {
+            return None;
+        }
+        ReportHint::of(&self.display_name)
     }
 
     /// Its size, or empty.
@@ -191,21 +254,28 @@ impl LeftoverItem {
         )
     }
 
-    /// The row's reason line.
-    pub fn why(&self) -> &str {
-        if let Some(blocker) = self.blockers.first() {
-            blocker
+    /// The row's reason line: the user's rule, another user's profile or the Tidy-up group first,
+    /// then the broker's words.
+    pub fn why(&self) -> Cow<'_, str> {
+        if self.kept {
+            Cow::Borrowed(text::WHY_KEPT)
+        } else if self.is_other_profile() {
+            Cow::Owned(text::why_other_user(&self.other_user()))
+        } else if self.is_tidy_up() && self.blockers.is_empty() {
+            Cow::Borrowed(text::WHY_TIDY_UP)
+        } else if let Some(blocker) = self.blockers.first() {
+            Cow::Borrowed(blocker)
         } else if let Some(warning) = self.warnings.first() {
-            &warning.message
+            Cow::Borrowed(&warning.message)
         } else if self.refused && !self.refusal_reason.is_empty() {
-            &self.refusal_reason
+            Cow::Borrowed(&self.refusal_reason)
         } else {
-            match self.look {
+            Cow::Borrowed(match self.look {
                 Look::Safe => text::WHY_SAFE,
                 Look::Likely => text::WHY_LIKELY,
                 Look::Weak => text::WHY_WEAK,
                 Look::Protected => text::WHY_PROTECTED,
-            }
+            })
         }
     }
 
@@ -213,6 +283,90 @@ impl LeftoverItem {
         self.warnings
             .iter()
             .any(|w| w.code.to_ascii_lowercase().contains(needle))
+    }
+
+    fn has_mark(&self, mark: &str) -> bool {
+        self.warnings
+            .iter()
+            .any(|w| w.code.trim().eq_ignore_ascii_case(mark))
+    }
+}
+
+/// The user of the broker's `OtherProfile` line ("Kept: in <user>'s profile. …").
+fn user_of(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("Kept: in ")?;
+    let user = rest[..rest.find("'s profile")?].trim();
+    (!user.is_empty() && user.chars().count() <= 256 && !user.chars().any(char::is_control))
+        .then(|| user.to_owned())
+}
+
+/// What a report-only row's detail pane says the user can do elsewhere (ENGINE_PLAN §9: "each has
+/// an Open Settings link where it applies"). Known from the broker's name of the row only; a row
+/// Purge cannot place has no hint, never a wrong one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReportHint {
+    /// A Microsoft Defender exclusion (SYS-DEFENDER).
+    Defender,
+    /// A network profile, signature, name-resolution rule or adapter (SYS-NETWORK).
+    Network,
+    /// A folder of the ClickOnce store (X-CLICKONCE).
+    ClickOnce,
+    /// A default-app choice (`UserChoice`).
+    UserChoice,
+    /// A folder of `Windows\Installer` (FS-INSTALLERICONS).
+    Installer,
+    /// A link in WinGet's `Links` folder (FS-DANGLINGLINKS).
+    Link,
+}
+
+impl ReportHint {
+    /// The hint of a report-only row named `name`, when Purge knows the place.
+    pub fn of(name: &str) -> Option<ReportHint> {
+        let has = |needle: &str| casefold::contains_ignore_case(name, needle);
+        if has(r"\Windows Defender\Exclusions\") {
+            Some(ReportHint::Defender)
+        } else if has(r"\NetworkList\")
+            || has(r"\DnsPolicyConfig")
+            || has(r"\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\")
+        {
+            Some(ReportHint::Network)
+        } else if has(r"\Apps\2.0\") {
+            Some(ReportHint::ClickOnce)
+        } else if has(r"\UserChoice\")
+            || casefold::to_upper_invariant(name).ends_with(r"\USERCHOICE")
+        {
+            Some(ReportHint::UserChoice)
+        } else if has(r"\Windows\Installer\") {
+            Some(ReportHint::Installer)
+        } else if has(r"\WinGet\Links\") {
+            Some(ReportHint::Link)
+        } else {
+            None
+        }
+    }
+
+    /// The hint's words (`DHintText`).
+    pub fn text(self) -> &'static str {
+        match self {
+            ReportHint::Defender => text::HINT_DEFENDER,
+            ReportHint::Network => text::HINT_NETWORK,
+            ReportHint::ClickOnce => text::HINT_CLICKONCE,
+            ReportHint::UserChoice => text::HINT_USER_CHOICE,
+            ReportHint::Installer => text::HINT_INSTALLER,
+            ReportHint::Link => text::HINT_LINK,
+        }
+    }
+
+    /// The Windows page "Open Settings" opens (`DHintSettingsLink`), where there is one. Fixed
+    /// strings only: nothing of the row goes into what is opened.
+    pub fn settings_uri(self) -> Option<&'static str> {
+        match self {
+            ReportHint::Defender => Some("windowsdefender://threatsettings"),
+            ReportHint::Network => Some("ms-settings:network-status"),
+            ReportHint::ClickOnce => Some("ms-settings:appsfeatures"),
+            ReportHint::UserChoice => Some("ms-settings:defaultapps"),
+            ReportHint::Installer | ReportHint::Link => None,
+        }
     }
 }
 
@@ -281,13 +435,30 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-/// One group header: the eight list groups, then the Protected and report-only sections. Holds the
-/// indexes of its items in the page's item list.
+/// What a group is. Only a [`GroupKind::List`] group's box ticks anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupKind {
+    /// One of the eight list groups.
+    List,
+    /// Tidy-up (M4 F4): opt-in, collapsed at first, no group box; its rows are ticked one by one.
+    TidyUp,
+    /// Protected: never removed.
+    Protected,
+    /// Report only: shown, never removed.
+    ReportOnly,
+    /// Other users' leftovers (M4 F5): shown, never removed.
+    OtherUsers,
+}
+
+/// One group header: the eight list groups, Tidy-up, then the Protected, report-only and Other
+/// users sections. Holds the indexes of its items in the page's item list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftoverGroup {
     /// Its name.
     pub name: String,
-    /// A section (Protected, report only): no tick box.
+    /// What it is.
+    pub kind: GroupKind,
+    /// A section (Protected, report only, Other users): no tick box.
     pub is_section: bool,
     /// Whether its rows are shown.
     pub expanded: bool,
@@ -536,5 +707,6 @@ fn sample_item(
         } else {
             vec![why.into()]
         },
+        kept: false,
     }
 }
