@@ -35,6 +35,8 @@ pub const VERSION: u32 = 1;
 const SECTION: &str = "purge-ui";
 /// The key of the window's place.
 const WINDOW: &str = "window";
+// The beta builds wrote `watch=on` even when the watch switch was hidden.
+const WATCH_OPT_IN: &str = "watch_opt_in";
 
 /// "Include other user profiles" (M4 F5): false until the broker serves
 /// `leftovers.scan {other_profiles}` (package M4-PROFILES). While it is false the Settings page
@@ -213,7 +215,7 @@ impl Prefs {
                 "other_profiles" => {
                     p.other_profiles = parse_switch(&v).unwrap_or(p.other_profiles);
                 }
-                "watch" => p.watch = parse_switch(&v).unwrap_or(p.watch),
+                WATCH_OPT_IN => p.watch = parse_switch(&v).unwrap_or(p.watch),
                 // A word that names no key leaves the list sorted by name.
                 "sort" => {
                     let descending = p.sort.is_some_and(|(_, d)| d);
@@ -259,7 +261,7 @@ impl Prefs {
         w.line("after_uninstall", after_name(self.after_uninstall));
         w.line("weak_matches", switch_name(self.show_weak));
         w.line("other_profiles", switch_name(self.other_profiles));
-        w.line("watch", switch_name(self.watch));
+        w.line(WATCH_OPT_IN, switch_name(self.watch));
         if let Some((key, descending)) = self.sort {
             w.line("sort", key.name());
             w.line(
@@ -690,7 +692,6 @@ sort_order=sideways
         assert_eq!(d.start_values(true), StartValues::default());
         assert_eq!(d.start_values(false).watch, Some(false));
         assert_eq!(d.start_values(true).watch, Some(false));
-        assert!(Prefs::parse("watch=on\n").watch);
         let cases = [
             (
                 Prefs {
@@ -734,17 +735,35 @@ sort_order=sideways
                 },
                 "other_profiles=on\n",
             ),
-            (Prefs { watch: true, ..d }, "watch=on\n"),
+            (Prefs { watch: true, ..d }, "watch_opt_in=on\n"),
+            (Prefs { watch: false, ..d }, "watch_opt_in=off\n"),
         ];
         let dir = std::env::temp_dir().join(format!("purge-ui-start-{}", std::process::id()));
         let path = dir.join("ui-settings.ini");
         for (prefs, line) in cases {
-            assert!(prefs.text().contains(line), "{line}: {}", prefs.text());
-            assert_eq!(Prefs::parse(&prefs.text()), prefs, "{line}");
+            let text = prefs.text();
+            assert!(text.contains(line), "{line}: {text}");
+            assert!(!text.lines().any(|line| line.starts_with("watch=")));
+            assert_eq!(Prefs::parse(&text), prefs, "{line}");
             Store::at(path.clone()).save(&prefs);
             assert_eq!(Store::at(path.clone()).load(), prefs, "{line}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_beta_settings_file_does_not_opt_in_to_watching() {
+        let prefs =
+            Prefs::parse("[purge-ui]\nversion=1\nquiet=off\nafter_uninstall=ask\nwatch=on\n");
+        assert_eq!(
+            prefs,
+            Prefs {
+                prefer_quiet: false,
+                after_uninstall: AfterUninstall::Ask,
+                ..Prefs::default()
+            }
+        );
+        assert_eq!(prefs.start_values(false).watch, Some(false));
     }
 
     #[test]
@@ -755,7 +774,7 @@ sort_order=sideways
             "after_uninstall",
             "weak_matches",
             "other_profiles",
-            "watch",
+            WATCH_OPT_IN,
         ] {
             for bad in ["", "maybe", "OFF ASK", "1", "\u{0}"] {
                 let text = format!("[purge-ui]\nversion=1\n{key}={bad}\n");
