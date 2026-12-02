@@ -38,7 +38,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use mdshared_text::FixedFonts;
-use mdshared_ui::gfx::{Gfx, Painter};
+use mdshared_ui::gfx::Painter;
 use mdshared_ui::host::{self, Proxy};
 use mdshared_ui::platform;
 use purge_rpc::methods::ConsentRenderer;
@@ -46,8 +46,7 @@ use purge_win::taskdialog::{Outcome, Page};
 use purge_win::topwindow;
 
 use super::super::sheet::Sheet;
-use super::app::{ConsentApp, Desk, Msg, opening_size, window_config, work_height};
-use super::draw::{MIN_HEIGHT, WIDTH};
+use super::app::{ConsentApp, Desk, Msg, window_config};
 use super::fonts;
 use super::look::Look;
 #[cfg(feature = "rig-panic")]
@@ -430,6 +429,7 @@ pub struct ToolkitConsent {
 /// The window's side of a [`ToolkitConsent`]: run it on the thread the process started on.
 pub struct UiThread {
     core: Arc<Core>,
+    client_pid: Option<u32>,
     /// The rig's panic (S-F, `super::rig`, feature `rig-panic`); `None` but in a rig run.
     #[cfg(feature = "rig-panic")]
     rig: Option<RigPanic>,
@@ -442,15 +442,16 @@ thread_local! {
 
 impl ToolkitConsent {
     /// The consent to wire into the broker, and what its first thread must run.
-    pub fn new() -> (ToolkitConsent, UiThread) {
+    pub fn new(client_pid: Option<u32>) -> (ToolkitConsent, UiThread) {
         let core = Arc::new(Core::new());
         (
             ToolkitConsent {
                 core: core.clone(),
-                fallback: TaskDialogConsent,
+                fallback: TaskDialogConsent::new(client_pid),
             },
             UiThread {
                 core,
+                client_pid,
                 #[cfg(feature = "rig-panic")]
                 rig: None,
             },
@@ -527,13 +528,14 @@ impl UiThread {
     ///
     /// Call it on the thread the process started on.
     pub fn run(self) {
-        #[cfg(feature = "rig-panic")]
-        let UiThread { core, rig } = self;
-        #[cfg(not(feature = "rig-panic"))]
-        let UiThread { core } = self;
-        let first = core.wait(None, |state| match state.ui {
-            Ui::Idle if !core.is_dead() => None,
-            _ => Some(state.job.as_ref().map(|j| j.sheet.clone())),
+        let UiThread {
+            core,
+            client_pid,
+            #[cfg(feature = "rig-panic")]
+            rig,
+        } = self;
+        core.wait(None, |state| {
+            (!matches!(state.ui, Ui::Idle) || core.is_dead()).then_some(())
         });
         // A job is posted only after the fonts were read; without them (or with the toolkit
         // already dead) there is no window to make.
@@ -546,22 +548,13 @@ impl UiThread {
         };
         IS_UI.with(|f| f.set(true));
         stop_on_panic(core.clone());
-        // Everything from here on is inside the catch (review S3): text is shaped with the fonts
-        // (read by the serving thread, `Core::fonts`) before the loop is made, and a panic there
-        // is this window's failure like any other. The hook above stops the thread before the
-        // catch sees anything; the catch is for a panic hook that somebody replaced.
+        // Everything from here on, including measuring the first sheet, is inside the catch
+        // (review S3). The hook above stops the thread before the catch sees anything; the catch
+        // is for a panic hook that somebody replaced.
         let run = std::panic::AssertUnwindSafe(|| {
-            let size = {
-                let scale = platform::system_scale();
-                let mut gfx = Gfx::with_fonts(&fonts);
-                match first.flatten() {
-                    Some(sheet) => opening_size(&mut gfx, &sheet, scale, work_height(scale)),
-                    None => (WIDTH, MIN_HEIGHT),
-                }
-            };
             let look = Look::system(platform::system_high_contrast());
-            let config = window_config(size, look.pal.dark, &fonts);
-            let app = ConsentApp::new(core.clone(), None, &fonts);
+            let config = window_config(look.pal.dark, &fonts);
+            let app = ConsentApp::new(core.clone(), None, &fonts, client_pid);
             #[cfg(feature = "rig-panic")]
             let app = app.with_rig_panic(rig);
             let _ = host::run(config, app);
@@ -636,7 +629,7 @@ pub fn rehearse(
     shot: Option<std::path::PathBuf>,
     report: impl Fn(&str) + Send + Sync + 'static,
 ) -> ! {
-    let (consent, window) = ToolkitConsent::new();
+    let (consent, window) = ToolkitConsent::new(None);
     let report = Arc::new(report);
     if let Some(path) = shot {
         // The first armed frame of each dialog, as the window drew it after `ask_sheet`: `path`

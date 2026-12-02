@@ -1,5 +1,5 @@
-//! Operations on top-level windows of this process. Both consent renderers centre themselves on the
-//! cursor's monitor, ask for the foreground and filter queued close commands.
+//! Window placement and protection for the two consent renderers. The client window supplies
+//! geometry only. Each consent window is an independent top-level window of this process.
 //!
 //! Nothing here takes the foreground by a trick: [`raise`] is a plain `SetForegroundWindow`, which
 //! works when the UI called `AllowSetForegroundWindow` for this process, and flashes the taskbar
@@ -14,7 +14,8 @@ use std::{
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_F4};
@@ -22,36 +23,35 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CWPSTRUCT, CallNextHookEx, CreateWindowExW, DestroyWindow, EnumChildWindows, EnumWindows,
     FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FindWindowExW, FlashWindowEx, GA_PARENT, GA_ROOT,
-    GetAncestor, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HCBT_CREATEWND,
-    HHOOK, HOOKPROC, HWND_MESSAGE, ISMEX_NOSEND, InSendMessageEx, MSG, SC_CLOSE, SMTO_ABORTIFHUNG,
+    GW_OWNER, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, HC_ACTION, HCBT_CREATEWND, HHOOK, HOOKPROC, HWND_MESSAGE,
+    ISMEX_NOSEND, InSendMessageEx, IsIconic, IsWindowVisible, MSG, SC_CLOSE, SMTO_ABORTIFHUNG,
     SMTO_BLOCK, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
     SendMessageW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow,
     UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CBT, WH_GETMESSAGE, WH_KEYBOARD, WINDOWS_HOOK_ID,
-    WM_CLOSE, WM_NCDESTROY, WM_NULL, WM_SYSCOMMAND,
+    WM_CLOSE, WM_NCDESTROY, WM_NULL, WM_SYSCOMMAND, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
 /// A work area or a window, device px: `(left, top, right, bottom)`.
 pub type Area = (i32, i32, i32, i32);
 
-/// Top-left corner that centres a `w` x `h` window on `work` and, when it is larger than the work area,
-/// keeps its top left corner (title bar and first lines) on screen.
-pub fn centered(work: Area, w: i32, h: i32) -> (i32, i32) {
-    let (left, top, right, bottom) = work;
-    let x = left + ((right - left) - w) / 2;
-    let y = top + ((bottom - top) - h) / 2;
-    (x.max(left), y.max(top))
+/// Centre on the anchor and keep the whole window in the work area where it fits. An oversized
+/// axis starts at the work-area edge so the title bar and first lines remain on screen.
+fn centered(anchor: Area, work: Area, (w, h): (i32, i32)) -> (i32, i32) {
+    fn axis(start: i32, end: i32, work_start: i32, work_end: i32, size: i32) -> i32 {
+        let ideal = (i64::from(start) + i64::from(end) - i64::from(size)).div_euclid(2);
+        let lo = i64::from(work_start);
+        let hi = (i64::from(work_end) - i64::from(size)).max(lo);
+        ideal.clamp(lo, hi) as i32
+    }
+    (
+        axis(anchor.0, anchor.2, work.0, work.2, w),
+        axis(anchor.1, anchor.3, work.1, work.3, h),
+    )
 }
 
-/// Work area of the monitor that holds the cursor, nearest monitor when it is in none.
-pub fn cursor_work_area() -> Option<Area> {
-    let mut pt = POINT { x: 0, y: 0 };
-    // SAFETY: `pt` is a valid out pointer.
-    if unsafe { GetCursorPos(&mut pt) } == 0 {
-        return None;
-    }
-    // SAFETY: plain value argument.
-    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+fn work_area(monitor: HMONITOR) -> Option<Area> {
     if monitor.is_null() {
         return None;
     }
@@ -67,30 +67,179 @@ pub fn cursor_work_area() -> Option<Area> {
     Some((w.left, w.top, w.right, w.bottom))
 }
 
-/// Moves window `hwnd` to the centre of `work` without resizing, restacking or activating it. False
-/// when the window's rectangle cannot be read or it cannot be moved.
-pub fn center_on(hwnd: isize, work: Area) -> bool {
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+fn window_rect(hwnd: HWND) -> Option<Area> {
+    let mut rect = RECT::default();
     // SAFETY: `rect` is a valid out pointer; a stale handle just fails.
-    if unsafe { GetWindowRect(hwnd as HWND, &mut rect) } == 0 {
-        return false;
+    (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some((
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    pid: u32,
+    visible: bool,
+    owned: bool,
+    minimized: bool,
+    tool: bool,
+    bounds: Area,
+}
+
+impl Candidate {
+    fn score(self, client_pid: u32) -> Option<u64> {
+        let (left, top, right, bottom) = self.bounds;
+        (self.pid == client_pid
+            && self.visible
+            && !self.owned
+            && !self.minimized
+            && !self.tool
+            && right > left
+            && bottom > top)
+            .then(|| {
+                let width = (i64::from(right) - i64::from(left)) as u64;
+                let height = (i64::from(bottom) - i64::from(top)) as u64;
+                width * height
+            })
     }
-    let (x, y) = centered(work, rect.right - rect.left, rect.bottom - rect.top);
-    // SAFETY: moves a window of this process; a stale handle just fails.
+}
+
+fn client_window(client_pid: u32) -> Option<(HWND, Area)> {
+    struct Search {
+        client_pid: u32,
+        largest: Option<(HWND, Area, u64)>,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: EnumWindows is synchronous and passes our live Search pointer back to us.
+        let search = unsafe { &mut *(data as *mut Search) };
+        let mut pid = 0;
+        // SAFETY: system-provided handle and a valid out pointer.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == search.client_pid
+            && let Some(bounds) = window_rect(hwnd)
+        {
+            // SAFETY: queries of Win32 window metadata; no messages are sent to the client.
+            let candidate = unsafe {
+                Candidate {
+                    pid,
+                    visible: IsWindowVisible(hwnd) != 0,
+                    owned: !GetWindow(hwnd, GW_OWNER).is_null(),
+                    minimized: IsIconic(hwnd) != 0,
+                    // Winit marks its invisible event target WS_VISIBLE so it gets WM_PAINT.
+                    tool: GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0,
+                    bounds,
+                }
+            };
+            if let Some(score) = candidate.score(search.client_pid)
+                && search.largest.is_none_or(|(_, _, best)| score > best)
+            {
+                search.largest = Some((hwnd, bounds, score));
+            }
+        }
+        1
+    }
+
+    let mut search = Search {
+        client_pid,
+        largest: None,
+    };
+    // SAFETY: the callback and stack context are valid throughout this synchronous enumeration.
+    if unsafe { EnumWindows(Some(visit), (&mut search as *mut Search) as LPARAM) } == 0 {
+        return None;
+    }
+    search.largest.map(|(hwnd, bounds, _)| (hwnd, bounds))
+}
+
+/// The anchor and work area for one prompt, in device pixels on a per-monitor-DPI-aware thread.
+#[derive(Clone, Copy)]
+pub struct Placement {
+    anchor: Area,
+    work: Area,
+    monitor: HMONITOR,
+}
+
+impl Placement {
+    /// Finds the largest eligible window of the verified pipe client. Without one, uses the
+    /// cursor's monitor (or the primary monitor if the cursor is inaccessible).
+    pub fn for_client(client_pid: Option<u32>) -> Option<Self> {
+        if let Some((hwnd, anchor)) = client_pid.and_then(client_window) {
+            // SAFETY: plain window query on the enumerated handle.
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if let Some(work) = work_area(monitor) {
+                return Some(Self {
+                    anchor,
+                    work,
+                    monitor,
+                });
+            }
+        }
+        let mut point = POINT::default();
+        // SAFETY: valid out pointer and plain monitor query. (0, 0) is on the primary monitor.
+        let monitor = unsafe {
+            if GetCursorPos(&mut point) == 0 {
+                point = POINT::default();
+            }
+            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+        };
+        let work = work_area(monitor)?;
+        Some(Self {
+            anchor: work,
+            work,
+            monitor,
+        })
+    }
+
+    /// Work-area height in device pixels.
+    pub fn work_height(self) -> i32 {
+        self.work.3 - self.work.1
+    }
+
+    /// Before sizing the hidden toolkit window, put it on the destination monitor so winit
+    /// handles any DPI transition. Its DPI handler can resize and reposition it synchronously.
+    pub fn prepare_hidden(self, hwnd: isize) -> bool {
+        // SAFETY: plain query on the toolkit's own window.
+        if unsafe { MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST) } == self.monitor {
+            return true;
+        }
+        let size = (1, 1);
+        set_position(hwnd, centered(self.work, self.work, size), size, 0)
+    }
+
+    /// Positions and sizes the broker's own window in one call using its final physical size.
+    pub fn size_and_center(self, hwnd: isize, size: (i32, i32)) -> bool {
+        set_position(hwnd, centered(self.anchor, self.work, size), size, 0)
+    }
+
+    /// Centres an already sized native dialog. A monitor change can cause Windows to resize it
+    /// during the move, so read back the resulting bounds and correct the position if needed.
+    pub(crate) fn center_window(self, hwnd: isize) {
+        for _ in 0..2 {
+            let Some((left, top, right, bottom)) = window_rect(hwnd as HWND) else {
+                return;
+            };
+            let size = (right - left, bottom - top);
+            let position = centered(self.anchor, self.work, size);
+            if position == (left, top) || !set_position(hwnd, position, (0, 0), SWP_NOSIZE) {
+                return;
+            }
+        }
+    }
+}
+
+fn set_position(hwnd: isize, (x, y): (i32, i32), (w, h): (i32, i32), flags: u32) -> bool {
+    // SAFETY: moves only the caller's own dialog window. A stale handle fails.
     unsafe {
         SetWindowPos(
             hwnd as HWND,
-            std::ptr::null_mut(),
+            null_mut(),
             x,
             y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            w,
+            h,
+            flags | SWP_NOZORDER | SWP_NOACTIVATE,
         ) != 0
     }
 }
@@ -557,17 +706,85 @@ pub(crate) mod tests {
     #[test]
     fn centring_on_a_work_area() {
         // A second monitor to the left, with a negative origin.
-        assert_eq!(centered((-1920, 0, 0, 1040), 520, 400), (-1220, 320));
-        assert_eq!(centered((0, 0, 1920, 1040), 520, 400), (700, 320));
-        // Taller than the work area: the top stays on screen.
-        assert_eq!(centered((0, 40, 1280, 760), 600, 1500), (340, 40));
-        // Wider than the work area: the left edge stays on screen.
-        assert_eq!(centered((100, 0, 900, 700), 1000, 300), (100, 200));
+        let work = (-1920, 0, 0, 1040);
+        assert_eq!(centered(work, work, (520, 400)), (-1220, 320));
+    }
+
+    #[test]
+    fn centring_over_the_client_window() {
+        assert_eq!(
+            centered((200, 140, 1000, 740), (0, 40, 1280, 800), (520, 400)),
+            (340, 240)
+        );
+    }
+
+    #[test]
+    fn clamping_to_the_right_and_bottom_of_the_work_area() {
+        assert_eq!(
+            centered((900, 540, 1380, 940), (0, 40, 1280, 760), (520, 400)),
+            (760, 360)
+        );
+    }
+
+    #[test]
+    fn clamping_a_client_window_off_screen_left() {
+        assert_eq!(
+            centered((-900, 100, -200, 700), (0, 40, 1280, 760), (520, 400)),
+            (0, 200)
+        );
+    }
+
+    #[test]
+    fn a_tall_dialog_starts_at_the_top_of_the_work_area() {
+        let work = (0, 40, 1280, 760);
+        assert_eq!(centered(work, work, (600, 1500)), (340, 40));
+    }
+
+    #[test]
+    fn the_largest_visible_unowned_unminimized_client_window_wins() {
+        let small = Candidate {
+            pid: 42,
+            visible: true,
+            owned: false,
+            minimized: false,
+            tool: false,
+            bounds: (0, 0, 400, 200),
+        };
+        let large = Candidate {
+            bounds: (-600, 0, 0, 400),
+            ..small
+        };
+        assert!(large.score(42) > small.score(42));
+        for ineligible in [
+            Candidate { pid: 43, ..large },
+            Candidate {
+                visible: false,
+                ..large
+            },
+            Candidate {
+                owned: true,
+                ..large
+            },
+            Candidate {
+                minimized: true,
+                ..large
+            },
+            Candidate {
+                tool: true,
+                ..large
+            },
+            Candidate {
+                bounds: (0, 0, 0, 1),
+                ..large
+            },
+        ] {
+            assert_eq!(ineligible.score(42), None);
+        }
     }
 
     #[test]
     fn a_window_that_is_not_there_is_neither_moved_nor_raised() {
-        assert!(!center_on(0, (0, 0, 800, 600)));
+        assert!(!set_position(0, (0, 0), (800, 600), 0));
         assert!(!raise(0));
         hide(0);
     }

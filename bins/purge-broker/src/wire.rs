@@ -97,7 +97,16 @@ const CREATE_WAIT: Duration = Duration::from_secs(30);
 /// The consent dialog: `purge_win::taskdialog` on its own thread, closed as Cancel through the
 /// [`Closer`] when the parent or the pipe is lost.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct TaskDialogConsent;
+pub struct TaskDialogConsent {
+    client_pid: Option<u32>,
+}
+
+impl TaskDialogConsent {
+    /// In the broker, `client_pid` is the same PID the pipe must verify before serving requests.
+    pub fn new(client_pid: Option<u32>) -> Self {
+        Self { client_pid }
+    }
+}
 
 impl Consent for TaskDialogConsent {
     fn ask(
@@ -107,7 +116,7 @@ impl Consent for TaskDialogConsent {
         closer: &Closer,
         shown: &(dyn Fn(ConsentRenderer) + Sync),
     ) -> io::Result<Outcome> {
-        let dialog = Dialog::open(pages, primary)?;
+        let dialog = Dialog::open_for_client(pages, primary, self.client_pid)?;
         let handle = dialog.close_handle();
         closer.arm(move || handle.close());
         if dialog.wait_created(CREATE_WAIT) {

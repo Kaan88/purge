@@ -22,14 +22,14 @@ use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::host::{App, Button, Config, Cx, Event, Proxy};
 use mdshared_ui::scroll::offset_for_thumb;
 use purge_win::taskdialog::Outcome;
-use purge_win::topwindow;
+use purge_win::topwindow::{self, Placement};
 use winit::dpi::LogicalSize;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::WindowButtons;
 
 use super::super::sheet::Sheet;
 use super::access;
-use super::draw::{Frame, Hit, Layout, MAX_HEIGHT, MIN_HEIGHT, Metrics, WIDTH, draw, measure, saw};
+use super::draw::{Frame, Hit, Layout, MIN_HEIGHT, Metrics, WIDTH, draw, measure, saw};
 use super::look::Look;
 #[cfg(feature = "rig-panic")]
 use super::rig::{self, RigPanic};
@@ -103,6 +103,7 @@ impl Open {
 /// The window's application.
 pub struct ConsentApp<D: Desk> {
     desk: D,
+    client_pid: Option<u32>,
     /// Measures a sheet before its first frame, to size the window.
     gfx: Gfx,
     look: Look,
@@ -125,17 +126,15 @@ pub struct ConsentApp<D: Desk> {
     rig: Option<RigPanic>,
 }
 
-/// The host's configuration for the consent window, opening at `size` (logical px), dark or not,
-/// and drawing with `fonts` and nothing else (`Config::fonts`, TK-1). The one place it is made: the
-/// broker's window thread (`service::UiThread::run`) and the preview harness both call it, so the
-/// preview's window and the planted-font test see what the broker's window does.
-pub fn window_config(size: (f32, f32), dark: bool, fonts: &FixedFonts) -> Config {
+/// The host's configuration for the initially hidden consent window, including the fonts (TK-1).
+/// The window gets its final size and position when the application takes a prompt from the desk.
+pub fn window_config(dark: bool, fonts: &FixedFonts) -> Config {
     // The toolkit rasterises glyphs with DirectWrite from `f70174e` on, unless the environment
     // (`MDSHARED_DIRECTWRITE`, the caller's, T7) says otherwise. Said here, the environment no
     // longer counts: the elevated window draws the same way whoever started it.
     mdshared_text::text::set_directwrite_default(true);
     Config::new(super::super::text::TITLE)
-        .size(size.0, size.1)
+        .size(WIDTH, MIN_HEIGHT)
         .min_size(WIDTH, MIN_HEIGHT)
         .app_id("Purge")
         .dark(dark)
@@ -143,7 +142,7 @@ pub fn window_config(size: (f32, f32), dark: bool, fonts: &FixedFonts) -> Config
 }
 
 /// The size a dialog for `sheet` opens at, logical px, on a screen whose work area is `work_h` high.
-pub fn opening_size(gfx: &mut Gfx, sheet: &Sheet, scale: f32, work_h: Option<f32>) -> (f32, f32) {
+fn opening_size(gfx: &mut Gfx, sheet: &Sheet, scale: f32, work_h: f32) -> (f32, f32) {
     let mut scratch = mdshared_text::Bitmap::new(1, 1);
     let m = measure(
         &mut Painter::new(&mut scratch, gfx, scale),
@@ -151,25 +150,17 @@ pub fn opening_size(gfx: &mut Gfx, sheet: &Sheet, scale: f32, work_h: Option<f32
         WIDTH,
         scale,
     );
-    (
-        WIDTH,
-        m.window_height(work_h.map_or(MAX_HEIGHT, |h| h - 48.0)),
-    )
-}
-
-/// The height of the work area the cursor is on, logical px at `scale`.
-pub fn work_height(scale: f32) -> Option<f32> {
-    let (_, top, _, bottom) = topwindow::cursor_work_area()?;
-    Some((bottom - top) as f32 / scale.max(0.25))
+    (WIDTH, m.window_height(work_h - 48.0))
 }
 
 impl<D: Desk> ConsentApp<D> {
     /// An application that shows the desk's dialogs. `look`: a look given by hand, or `None` for
     /// the system's. `fonts`: what it measures with, the files the host draws with
     /// (`Config::fonts`, [`super::fonts`]).
-    pub fn new(desk: D, look: Option<Look>, fonts: &FixedFonts) -> ConsentApp<D> {
+    pub fn new(desk: D, look: Option<Look>, fonts: &FixedFonts, client_pid: Option<u32>) -> Self {
         ConsentApp {
             desk,
+            client_pid,
             gfx: Gfx::with_fonts(fonts),
             look: look.unwrap_or_else(|| Look::of(false, false)),
             fixed_look: look,
@@ -216,10 +207,8 @@ impl<D: Desk> ConsentApp<D> {
         cx.request_redraw_all();
     }
 
-    /// Takes dialog `id` (or whichever waits) from the desk and puts it in the window: sized to
-    /// what it says, centred on the monitor the cursor is on. `first`: the host shows the window
-    /// itself after the first frame.
-    fn show(&mut self, cx: &mut Cx<'_, Msg>, id: Option<u64>, first: bool) {
+    /// Takes a prompt from the desk and computes its placement before making the window visible.
+    fn show(&mut self, cx: &mut Cx<'_, Msg>, id: Option<u64>) {
         let Some((id, sheet)) = self.desk.take(id) else {
             return;
         };
@@ -227,11 +216,12 @@ impl<D: Desk> ConsentApp<D> {
             // Never two at once: the one before is closed as Cancel.
             self.desk.answered(old.id, Outcome::Declined);
         }
-        let scale = cx.scale();
-        let (w, h) = opening_size(&mut self.gfx, &sheet, scale, work_height(scale));
-        let _ = cx.window().request_inner_size(LogicalSize::new(w, h));
-        if let (Some(hwnd), Some(work)) = (Self::hwnd(cx), topwindow::cursor_work_area()) {
-            topwindow::center_on(hwnd, work);
+        Self::restore(cx);
+        cx.hide_window();
+        if !self.place(cx, &sheet) {
+            // The toolkit did not show this prompt. The service can use the TaskDialog.
+            cx.exit();
+            return;
         }
         self.open = Some(Open {
             id,
@@ -248,11 +238,38 @@ impl<D: Desk> ConsentApp<D> {
         self.pressed = None;
         self.grip = None;
         self.hide = false;
-        if !first {
-            cx.window().set_visible(true);
+        self.reveal_if_sized(cx);
+    }
+
+    fn place(&mut self, cx: &Cx<'_, Msg>, sheet: &Sheet) -> bool {
+        let (Some(hwnd), Some(placement)) =
+            (Self::hwnd(cx), Placement::for_client(self.client_pid))
+        else {
+            return false;
+        };
+        if !placement.prepare_hidden(hwnd) {
+            return false;
         }
-        Self::restore(cx);
-        cx.request_redraw_all();
+        let scale = cx.window().scale_factor();
+        let work_h = placement.work_height() as f32 / scale as f32;
+        let (w, h) = opening_size(&mut self.gfx, sheet, scale as f32, work_h);
+        let size = LogicalSize::new(w, h).to_physical::<i32>(scale);
+        // The host's non-resizable frameless window has the specified client size.
+        placement.size_and_center(hwnd, (size.width, size.height))
+    }
+
+    /// SetWindowPos runs synchronously, but the host learns the new size and scale from winit
+    /// events. Wait for that layout before asking the host to paint and reveal the prompt.
+    fn reveal_if_sized(&self, cx: &mut Cx<'_, Msg>) {
+        if self.open.is_some() && cx.hidden() {
+            let (w, h) = cx.size();
+            let scale = f64::from(cx.scale());
+            if scale as f32 == cx.window().scale_factor() as f32
+                && LogicalSize::new(w, h).to_physical::<u32>(scale) == cx.window().inner_size()
+            {
+                cx.show_window();
+            }
+        }
     }
 
     /// Brings the window back from the taskbar if it is there (review S8). The host draws nothing
@@ -435,6 +452,7 @@ impl<D: Desk> App for ConsentApp<D> {
     type Message = Msg;
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        cx.hide_window();
         // The pinned toolkit's host owns the EventLoopBuilder and does not expose with_msg_hook.
         // Guard the consent thread before showing a prompt. Start the contrast watcher here
         // so its separate thread is guarded too; the host supplies its actual wake after start.
@@ -458,7 +476,7 @@ impl<D: Desk> App for ConsentApp<D> {
         // drawn (review S8), and it has one size.
         cx.window().set_enabled_buttons(WindowButtons::CLOSE);
         self.retheme(cx);
-        self.show(cx, None, true);
+        self.show(cx, None);
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
@@ -508,6 +526,7 @@ impl<D: Desk> App for ConsentApp<D> {
                 if let Some(open) = self.open.as_mut() {
                     open.remeasure();
                 }
+                self.reveal_if_sized(cx);
                 cx.request_redraw_all();
             }
             Event::Theme { .. } | Event::Contrast(_) => self.retheme(cx),
@@ -515,9 +534,7 @@ impl<D: Desk> App for ConsentApp<D> {
                 if self.hide && self.open.is_none() {
                     // The blank frame is on screen: nothing more is drawn until the next dialog.
                     self.hide = false;
-                    if cx.window().is_visible().unwrap_or(true) {
-                        cx.window().set_visible(false);
-                    }
+                    cx.hide_window();
                     return;
                 }
                 // The button arms by the clock, and a first frame drawn before the window was
@@ -555,8 +572,6 @@ impl<D: Desk> App for ConsentApp<D> {
             // Blank, so that nothing of the last dialog is in the window when it is hidden, nor
             // when it is next shown.
             p.fill(Rect::new(0.0, 0.0, size.0, size.1), self.look.pal.popup);
-            // Also for a first frame drawn before the window was shown (the dialog it started for
-            // was withdrawn meanwhile): the host shows the window next, and the wake hides it.
             self.hide = true;
             cx.wake_at(now);
             cx.accessibility_changed();
@@ -642,7 +657,7 @@ impl<D: Desk> App for ConsentApp<D> {
 
     fn message(&mut self, cx: &mut Cx<'_, Msg>, message: Msg) {
         match message {
-            Msg::Show(id) => self.show(cx, Some(id), false),
+            Msg::Show(id) => self.show(cx, Some(id)),
             Msg::Close(id) => {
                 if self.open.as_ref().is_some_and(|o| o.id == id) {
                     self.take_down(cx);
@@ -677,7 +692,7 @@ mod tests {
     #[test]
     fn the_window_draws_with_the_fixed_fonts() {
         let fonts = super::super::fonts::system().unwrap();
-        let config = format!("{:?}", window_config((WIDTH, MIN_HEIGHT), false, &fonts));
+        let config = format!("{:?}", window_config(false, &fonts));
         assert!(
             config.contains(
                 r#"fonts: Some(FixedFonts { files: 3, families: ["Segoe UI", "Segoe UI Symbol"] })"#

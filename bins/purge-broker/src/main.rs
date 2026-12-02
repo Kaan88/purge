@@ -138,7 +138,10 @@ fn main() -> ExitCode {
         timings,
     };
     match args.consent {
-        ConsentUi::TaskDialog => serve(parts, Arc::new(TaskDialogConsent)),
+        ConsentUi::TaskDialog => {
+            let consent = TaskDialogConsent::new(Some(parts.parent_pid));
+            serve(parts, Arc::new(consent))
+        }
         #[cfg(feature = "toolkit-consent")]
         ConsentUi::Toolkit => serve_beside_the_window(parts),
     }
@@ -180,6 +183,7 @@ impl Drop for EndsTheProcess {
 /// broker, in a build with `rig-panic` only. When it is found, one line in the event log says so.
 #[cfg(feature = "toolkit-consent")]
 fn serve_beside_the_window(parts: Parts) -> ! {
+    let client_pid = Some(parts.parent_pid);
     #[cfg(feature = "rig-panic")]
     let rig = RigPanic::read(&parts.started.install_dir);
     #[cfg(feature = "rig-panic")]
@@ -205,9 +209,9 @@ fn serve_beside_the_window(parts: Parts) -> ! {
             }
         });
     if spawned.is_err() {
-        serve(parts, Arc::new(TaskDialogConsent));
+        serve(parts, Arc::new(TaskDialogConsent::new(client_pid)));
     }
-    let (consent, window) = ToolkitConsent::new();
+    let (consent, window) = ToolkitConsent::new(client_pid);
     let job: Job = Box::new(move || serve(parts, Arc::new(consent)));
     if hand.send(job).is_ok() {
         #[cfg(feature = "rig-panic")]
@@ -224,6 +228,8 @@ fn serve_beside_the_window(parts: Parts) -> ! {
 
 /// Serves the pipe until the broker ends, and ends the process.
 fn serve(parts: Parts, consent: Arc<dyn Consent>) -> ! {
+    // Both consent renderers use this PID for placement only after run_timed accepts this peer.
+    // ProcessParent holds the process whose creation time was checked at startup.
     let expected = ExpectedPeer {
         pid: parts.parent_pid,
         creation_time: parts.parent_ctime,
