@@ -12,6 +12,7 @@
 //! `on_consent_shown`, `on_baseline_changed`). Only one change runs at a time; an answer the model
 //! is not waiting for is ignored.
 
+mod assist;
 mod item;
 mod rows;
 pub mod text;
@@ -262,6 +263,8 @@ pub struct LeftoversModel {
     held_lines: Vec<String>,
     failed_lines: Vec<String>,
     undo_conflict_lines: Vec<String>,
+    /// M6: the items an assistant warning unticked, which "Tick again" may tick back (`assist.rs`).
+    assist_unticked: HashSet<CandidateRef>,
 }
 
 impl LeftoversModel {
@@ -313,6 +316,7 @@ impl LeftoversModel {
             held_lines: Vec::new(),
             failed_lines: Vec::new(),
             undo_conflict_lines: Vec::new(),
+            assist_unticked: HashSet::new(),
         }
     }
 
