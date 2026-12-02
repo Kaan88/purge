@@ -34,7 +34,7 @@
 //! served), every candidate id must have the wire form `c-<16 hex>` and name exactly one candidate
 //! (review M3-R1 M2). A scan that fails is refused with `plan_refused`; it is never served.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use purge_engine::pipeline;
 use purge_identity::kbdata::Kb;
@@ -83,7 +83,7 @@ pub struct Scan {
     pub fingerprint: Arc<Fingerprint>,
     pub(crate) agent: Option<crate::agent::Facts>,
     /// A probe uses the scanner's scratch state. Only one proposal can use a scan at a time.
-    pub(crate) proposing: Mutex<()>,
+    proposing: Mutex<()>,
 }
 
 pub(crate) struct Review {
@@ -109,6 +109,14 @@ impl Review {
 }
 
 impl Scan {
+    pub(crate) fn begin_proposal(&self) -> Result<MutexGuard<'_, ()>, ErrorObject> {
+        match self.proposing.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(ErrorData::Busy.into()),
+        }
+    }
+
     pub(crate) fn review(&self) -> MutexGuard<'_, Review> {
         self.review.lock().unwrap_or_else(|e| e.into_inner())
     }

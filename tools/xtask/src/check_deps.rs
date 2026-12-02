@@ -1379,8 +1379,8 @@ fn standard_aliases<'a>(sources: &[(&Source, Vec<(usize, &'a str)>)]) -> BTreeSe
 }
 
 /// Cargo can link a native library without a Rust `#[link]` or a Cargo dependency. Check the
-/// build scripts and their one shared, reviewed include. Refuse other includes rather than
-/// guessing their expansion, which may depend on the build environment.
+/// build scripts and their one shared, reviewed include. Refuse other includes and external
+/// modules rather than guessing which source the build will load.
 fn network_build_violations(members: &[Member], crates: &BTreeSet<&str>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for member in members.iter().filter(|m| crates.contains(m.name.as_str())) {
@@ -1438,18 +1438,48 @@ fn check_network_build_file(
     let (source, _) = Source::new(&member.name, &file, &text);
     let mut version = false;
     for (at, name) in idents(&source.code) {
-        if name == "include" && source.code[at + name.len()..].trim_start().starts_with('!') {
-            if allow_version && source.line_text(at) == r#"include!("../versioninfo.rs");"# {
-                version = true;
-            } else {
+        let rest = source.code[at + name.len()..].trim_start();
+        let line = source.line_of(at) + 1;
+        match name {
+            "include" if rest.starts_with('!') => {
+                if allow_version && source.line_text(at) == r#"include!("../versioninfo.rs");"# {
+                    version = true;
+                } else {
+                    report(
+                        line,
+                        "uses an unreviewed include! in an elevated-side build script",
+                    );
+                }
+            }
+            "mod" if external_module(rest) => {
                 report(
-                    source.line_of(at) + 1,
-                    "uses an unreviewed include! in an elevated-side build script",
+                    line,
+                    "declares an out-of-line module in an elevated-side build script",
                 );
             }
+            "path"
+                if rest.starts_with('=')
+                    && source.code[..at]
+                        .trim_end()
+                        .strip_suffix('[')
+                        .is_some_and(|before| before.trim_end().ends_with('#')) =>
+            {
+                report(
+                    line,
+                    "uses a #[path] attribute in an elevated-side build script",
+                );
+            }
+            _ => {}
         }
     }
     Ok(version)
+}
+
+/// `rest` starts after the `mod` keyword in source with comments and string contents removed.
+fn external_module(rest: &str) -> bool {
+    let name = rest.strip_prefix("r#").unwrap_or(rest);
+    let len = name.bytes().take_while(|&b| is_ident_byte(b)).count();
+    len > 0 && name[len..].trim_start().starts_with(';')
 }
 
 /// The capitalised words of an identifier (`CandidateRef` → `Candidate`, `Ref`; `MAX_TARGET` →
@@ -4687,6 +4717,36 @@ mod tests {
                     .filter(|line| line.contains(file) && line.contains(reason))
                     .count(),
                 count,
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_7_refuses_unreviewed_modules_in_elevated_build_scripts() {
+        let fixture = FixtureWorkspace::new("network-build-modules", "", "");
+        fixture.append(
+            "purge-broker/build.rs",
+            "mod helper;\n\
+             pub(crate) mod r#type /* actual source */\n;\n\
+             #[path = \"outside.rs\"]\nmod redirected {}\n\
+             mod inline { fn ok() {} }\n\
+             // mod comment;\n\
+             fn main() { let _ = \"mod string;\"; }\n",
+        );
+        fixture.append("purge-other/build.rs", "mod unrelated;\n");
+        let found = fixture.found();
+        assert_eq!(found.len(), 3, "{found:?}");
+        for (line, reason) in [
+            (1, "out-of-line module"),
+            (2, "out-of-line module"),
+            (4, "#[path] attribute"),
+        ] {
+            assert!(
+                found.iter().any(
+                    |msg| msg.contains(&format!("purge-broker build.rs:{line} "))
+                        && msg.contains(reason)
+                ),
                 "{found:?}"
             );
         }

@@ -62,11 +62,11 @@ fn fixture() -> Fixture {
     fixture
 }
 
-fn record_app_key(fp: &mut Fingerprint) {
+fn record_app_key(fp: &mut Fingerprint, key: &str) {
     fp.inno.push(InnoRecord {
         kind: InnoRecordKind::RegDeleteEntireKey,
         target: Target::RegKey {
-            path: format!(r"HKU\{ME}\Software\{APP_KEY}"),
+            path: format!(r"HKU\{ME}\Software\{key}"),
         },
         view: Some(View::K64),
         user_hive: true,
@@ -517,6 +517,87 @@ fn identity_cache_upn_redacts_the_person_and_keeps_common_files() {
 }
 
 #[test]
+fn generic_userdomain_labels_do_not_redact_unrelated_app_text() {
+    let mut fixture = fixture();
+    fixture
+        .system_mut()
+        .env
+        .insert("USERDOMAIN".into(), "aZuReAd".into());
+    fixture.set_value(
+        &format!(r"HKU\{ME}\Volatile Environment"),
+        "USERDOMAIN",
+        RegData::from_sz("WoRkGrOuP"),
+    );
+    fixture.set_value(
+        &format!(r"{UNINSTALL}\Purge Test App_is1"),
+        "Publisher",
+        RegData::from_sz("AzureAD Workgroup Tools"),
+    );
+    let mut broker = Broker::start(FixtureMachine::new(fixture));
+    let (client, session) = prepare(&broker);
+    let scan_id = scan(&client, &session);
+    assert_eq!(
+        view(&client, &scan_id)
+            .view
+            .app
+            .publisher
+            .unwrap()
+            .to_string(),
+        "AzureAD Workgroup Tools",
+    );
+    client.close();
+    broker.exit(SECS);
+}
+
+#[test]
+fn busy_proposals_are_refused_but_a_poisoned_lock_can_be_reused() {
+    let mut broker = Broker::start(FixtureMachine::new(fixture()));
+    let (client, session) = prepare(&broker);
+    let scan_id = scan(&client, &session);
+    let rev = view(&client, &scan_id).view.rev;
+    let slot = broker.scan();
+    let probe = |id| {
+        submit(
+            &client,
+            id,
+            &scan_id,
+            rev,
+            vec![dir(1, "%TEMP%", &["Missing"])],
+        )
+    };
+    let guard = slot.scan.begin_proposal().unwrap();
+    let reply = probe(5);
+    assert_eq!(kind(&reply), "busy", "{reply}");
+    drop(guard);
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = slot.scan.begin_proposal().unwrap();
+        panic!("poison the proposal lock");
+    }));
+    assert!(unwound.is_err());
+
+    let response: ProbesResult = result(&probe(6));
+    assert_eq!(response.rev, rev);
+    assert_eq!(response.verdicts[0].verdict.answer(), ProbeAnswer::Refused);
+    let annotated: AnnotateResult = result(&ask(
+        &client,
+        7,
+        "agent.annotate",
+        json!({
+            "scan_id": scan_id, "rev": rev,
+            "advice": [{"id": "c-9999999999999999", "verdict": "app", "reason": "name_match", "confidence": 100}]
+        }),
+    ));
+    assert_eq!(annotated.rev, rev);
+    assert_eq!(
+        annotated.dropped[0].why,
+        purge_rpc::assist::DropWhy::NotInScan
+    );
+    client.close();
+    broker.exit(SECS);
+}
+
+#[test]
 fn view_and_typed_notes_use_the_scan_revision_without_changing_decisions() {
     let mut fixture = fixture();
     fixture.set_value(
@@ -556,7 +637,7 @@ fn view_and_typed_notes_use_the_scan_revision_without_changing_decisions() {
     // The fixture has no baseline. Give the engine an installer key record, so the scanner must
     // ask whether the key record covers a value that refers to the app and log the unknown answer.
     let mut fp = broker.machine.stored(&broker_id()).unwrap();
-    record_app_key(&mut fp);
+    record_app_key(&mut fp, APP_KEY);
     broker.machine.write_fingerprint(&broker_id(), &fp).unwrap();
     let reply = ask(
         &client,
@@ -716,14 +797,26 @@ fn assert_a1(before: &ScanDoc, after: &ScanDoc) {
 #[test]
 fn generated_advice_and_probe_docs_preserve_a1_on_the_broker_pipe() {
     const LOCATIONS: [&str; 4] = ["Alpha", "Bravo", "Charlie", "Delta"];
+    const KEYS: [&str; 3] = [APP_KEY, "Purge Test App Settings", "Purge Test App Extra"];
     let mut fixture = fixture();
+    for key in KEYS {
+        fixture.set_value(
+            &format!(r"HKU\{ME}\Software\{key}"),
+            "Reference",
+            RegData::from_sz(crate::flow_tests::BROKER_DIR),
+        );
+    }
     for loc in LOCATIONS {
-        add_probe_folder(&mut fixture, &format!(r"{TEMP}\{loc}\{TOKEN}"));
+        for kind in ["Cache", "Logs"] {
+            add_probe_folder(&mut fixture, &format!(r"{TEMP}\{loc}\{kind}\{TOKEN}"));
+        }
     }
     let mut broker = Broker::start(FixtureMachine::new(fixture));
     let (client, _) = prepare(&broker);
     let mut fp = broker.machine.stored(&broker_id()).unwrap();
-    record_app_key(&mut fp);
+    for key in KEYS {
+        record_app_key(&mut fp, key);
+    }
     fp.tokens.push(HarvestedToken {
         token: TOKEN.into(),
         source: SourceId("fixture:manifest".into()),
@@ -739,14 +832,12 @@ fn generated_advice_and_probe_docs_preserve_a1_on_the_broker_pipe() {
         AdviceReason::Uncertain,
         AdviceReason::Other,
     ];
-    for (case, verdict) in [
+    let verdicts = [
         AdviceVerdict::Windows,
         AdviceVerdict::App,
         AdviceVerdict::Unknown,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    for case in 0..verdicts.len() {
         let reply = ask(
             &client,
             3,
@@ -759,26 +850,35 @@ fn generated_advice_and_probe_docs_preserve_a1_on_the_broker_pipe() {
         let prepared = view(&client, scan_id);
         let slot = broker.scan();
         let residue = &slot.scan.agent.as_ref().unwrap().residue;
-        let item = residue
-            .items
-            .iter()
-            .find(|item| prepared.refs.iter().any(|id| id.to_string() == item.id))
-            .unwrap();
+        let items = KEYS.map(|key| {
+            let path = format!(r"HKU\{ME}\Software\{key}");
+            residue
+                .items
+                .iter()
+                .find(|item| {
+                    item.key.eq_ignore_ascii_case(&path)
+                        && prepared.refs.iter().any(|id| id.to_string() == item.id)
+                })
+                .unwrap_or_else(|| panic!("no exposed residue for {path}: {residue:?}"))
+        });
         let mut rev = prepared.view.rev;
         for (index, (loc, confidence)) in LOCATIONS.into_iter().zip([0, 42, 99, 100]).enumerate() {
-            let reason = reasons[(case * LOCATIONS.len() + index) % reasons.len()];
             let advice = AdviceDoc {
                 schema: AdviceSchema,
                 scan_id: residue.scan_id.clone(),
                 model: "generated fixture".into(),
-                items: vec![AdviceItem {
-                    id: item.id.clone(),
-                    item_fp: item.item_fp.clone(),
-                    verdict,
-                    reason,
-                    confidence: f64::from(confidence) / 100.0,
-                    note: format!("untrusted text {index}"),
-                }],
+                items: items
+                    .iter()
+                    .enumerate()
+                    .map(|(at, item)| AdviceItem {
+                        id: item.id.clone(),
+                        item_fp: item.item_fp.clone(),
+                        verdict: verdicts[(case + at) % verdicts.len()],
+                        reason: reasons[(case * LOCATIONS.len() + index + at) % reasons.len()],
+                        confidence: f64::from(confidence) / 100.0,
+                        note: format!("untrusted text {index}/{at}"),
+                    })
+                    .collect(),
             };
             advice.validate().unwrap();
             let opinions: Vec<_> = advice
@@ -798,16 +898,17 @@ fn generated_advice_and_probe_docs_preserve_a1_on_the_broker_pipe() {
                 "agent.annotate",
                 json!({"scan_id": scan_id, "rev": rev, "advice": opinions}),
             ));
-            assert_eq!(outcome.applied.len(), 1, "{advice:?}");
+            assert_eq!(outcome.applied.len(), KEYS.len(), "{advice:?}: {outcome:?}");
             assert_a1(&before, &slot.scan.doc());
 
             let probes: ProbeDoc = serde_json::from_value(json!({
                 "schema": "purge.probes/1", "scan_id": scan_id, "model": advice.model,
                 "probes": [
-                    dir(1, "%TEMP%", &[loc, TOKEN]),
-                    dir(2, "%TEMP%", &[loc, TOKEN]),
-                    dir(3, "%TEMP%", &["Missing", loc]),
-                    key(4, "HKCU\\Software", &[APP_KEY])
+                    dir(1, "%TEMP%", &[loc, "Cache", TOKEN]),
+                    key(2, "HKLM\\SOFTWARE", &["Microsoft", "Windows", "CurrentVersion", "Run"]),
+                    dir(3, "%TEMP%", &[loc, "Logs", TOKEN]),
+                    dir(4, "%TEMP%", &["Missing", loc]),
+                    dir(5, "%TEMP%", &[loc, "Cache", TOKEN]),
                 ],
             }))
             .unwrap();
@@ -818,17 +919,20 @@ fn generated_advice_and_probe_docs_preserve_a1_on_the_broker_pipe() {
                 "agent.probes_submit",
                 json!({"scan_id": probes.scan_id, "rev": outcome.rev, "probes": probes.probes}),
             ));
-            assert!(
-                matches!(outcome.verdicts[0].verdict, ProbeVerdict::Candidate { .. }),
-                "{outcome:?}"
-            );
-            assert!(
-                matches!(outcome.verdicts[1].verdict, ProbeVerdict::Duplicate { .. }),
-                "{outcome:?}"
-            );
-            assert!(
-                matches!(outcome.verdicts[2].verdict, ProbeVerdict::Rejected { .. }),
-                "{outcome:?}"
+            assert_eq!(
+                outcome
+                    .verdicts
+                    .iter()
+                    .map(|out| out.verdict.answer())
+                    .collect::<Vec<_>>(),
+                [
+                    ProbeAnswer::Added,
+                    ProbeAnswer::Refused,
+                    ProbeAnswer::Added,
+                    ProbeAnswer::Refused,
+                    ProbeAnswer::Duplicate
+                ],
+                "{outcome:?}",
             );
             assert_a1(&before, &slot.scan.doc());
             rev = outcome.rev;

@@ -75,6 +75,12 @@ fn account_name(name: String) -> String {
     name
 }
 
+/// These default domain labels describe a sign-in or workgroup type, not a specific host.
+fn is_identity_domain(domain: &str) -> bool {
+    let domain = domain.trim();
+    !domain.eq_ignore_ascii_case("AzureAD") && !domain.eq_ignore_ascii_case("WORKGROUP")
+}
+
 /// Take the scan's place layout from its guard, including all profiles. The M3 pipe accepts only
 /// the broker's own account; still check that the scan source represents the same SID.
 pub(crate) fn redact_env(
@@ -97,7 +103,13 @@ pub(crate) fn redact_env(
         .cloned()
         .into_iter()
         .chain(context.env.get("COMPUTERNAME").cloned())
-        .chain(context.env.get("USERDOMAIN").cloned())
+        .chain(
+            context
+                .env
+                .get("USERDOMAIN")
+                .filter(|name| is_identity_domain(name))
+                .cloned(),
+        )
         .chain(
             ["Hostname", "NV Hostname", "Domain", "NV Domain"]
                 .into_iter()
@@ -113,7 +125,8 @@ pub(crate) fn redact_env(
                 r"HKLM\SOFTWARE\Microsoft\IdentityStore\Cache\{0}\IdentityCache\{0}",
                 p.sid
             );
-            computer_names.extend(read(&volatile, "USERDOMAIN"));
+            computer_names
+                .extend(read(&volatile, "USERDOMAIN").filter(|name| is_identity_domain(name)));
             let mut names: Vec<_> = read(&volatile, "USERNAME")
                 .into_iter()
                 .chain(read(&identity, "UserName"))
@@ -295,7 +308,7 @@ pub(crate) fn annotate<H: FlowHandler>(
     let slot = ctx.tables().scans.get(params.scan_id)?;
     let scan = &slot.scan;
     let facts = available(scan)?;
-    let _proposal = scan.proposing.try_lock().map_err(|_| ErrorData::Busy)?;
+    let _proposal = scan.begin_proposal()?;
     let doc = {
         let mut review = scan.review();
         editable(&review, params.rev)?;
@@ -367,7 +380,7 @@ pub(crate) fn probes<H: FlowHandler>(
     let slot = ctx.tables().scans.get(params.scan_id)?;
     let scan = &slot.scan;
     let facts = available(scan)?;
-    let _proposal = scan.proposing.try_lock().map_err(|_| ErrorData::Busy)?;
+    let _proposal = scan.begin_proposal()?;
     let doc = {
         let mut review = scan.review();
         editable(&review, params.rev)?;
