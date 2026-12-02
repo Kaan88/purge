@@ -226,9 +226,6 @@
       "value_name": {
         "text": "Path"
       },
-      "segment": {
-        "text": "%PROGRAMFILES%\\Acme Notes\\bin"
-      },
       "band": "Likely",
       "category": "Registration",
       "harm": "Medium",
