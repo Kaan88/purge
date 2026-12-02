@@ -585,7 +585,10 @@ end;
   - The install folder is fixed (Program Files\Purge; the broker refuses a folder a non-administrator
     could write). DisableDirPage does not stop a /DIR on the command line, so a setup run for another
     folder is refused here, before it copies, re-protects or stops anything.
-  - Normally: the app's processes in the install folder, by path (WMI), killed by process id.
+  - If no installed image is in use, continue immediately. A running executable maps its image
+    file and prevents opening it for writing.
+  - If an image is in use: find the app's processes in the install folder by path (WMI) and kill
+    them by process id.
   - Without WMI: the three Purge images whose installed file is in use, by name, then a wait until
     the files are free.
   Either way the result says "could not be closed" when a file of the app is still in use. }
@@ -594,7 +597,7 @@ var
   AppDir, Expected, Names: String;
   Pids: TPidList;
   Count: Integer;
-  Listed: Boolean;
+  InUse, Listed: Boolean;
   Started: Cardinal;
 begin
   Result := '';
@@ -607,6 +610,12 @@ begin
     Exit;
   end;
   if not DirExists(AppDir) then
+    Exit;
+
+  Started := GetTickCount;
+  InUse := ImagesInUse(AppDir, Names);
+  Log('Initial ImagesInUse check took ' + IntToStr(Cardinal(GetTickCount - Started)) + ' ms');
+  if not InUse then
     Exit;
 
   Listed := True;
