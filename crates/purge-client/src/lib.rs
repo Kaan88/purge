@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use purge_rpc::EngineHello;
+use purge_rpc::assist::{AgentViewResult, AnnotateResult, ProbesResult};
 use purge_rpc::error::ErrorData;
 use purge_rpc::methods::{
     BaselineChanged, CandidatesPage, ConsentShown, ExecResult, ExpiringList, Explanation,
@@ -151,6 +152,12 @@ pub enum Answer {
     Scan(ScanResult),
     /// `scan.candidates`.
     Candidates(CandidatesPage),
+    /// `agent.view`: the redacted view and the UI-only candidate mapping.
+    AgentView(AgentViewResult),
+    /// `agent.annotate`.
+    AgentAnnotated(AnnotateResult),
+    /// `agent.probes_submit`; detailed verdicts are UI-only.
+    AgentProbes(ProbesResult),
     /// `candidate.explain`.
     Explanation(Explanation),
     /// `plan.create`.

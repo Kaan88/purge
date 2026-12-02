@@ -45,10 +45,11 @@ use purge_client::{Answer, Broker, CallId, ClientError, ClientEvent, RpcError, S
 use purge_model::ProgramId;
 use purge_model::{TraceReason, TraceState, TraceSummary};
 use purge_rpc::EngineHello;
+use purge_rpc::assist::{AnnotateResult, DropWhy, Dropped, ProbeOutcome, ProbesResult};
 use purge_rpc::error::ErrorData;
 use purge_rpc::methods::{
-    LeftoversScanParams, NonEmpty, PathRefusal, PipeCall, PlanCreateParams, StoredResult,
-    WatchResult, WatchState,
+    CandidateRow, LeftoversScanParams, NonEmpty, PathRefusal, PipeCall, PlanCreateParams, ScanId,
+    StoredResult, WatchResult, WatchState,
 };
 use purge_rpc::table::CallSet;
 use serde::de::DeserializeOwned;
@@ -134,6 +135,7 @@ struct State {
     program: SampleProgram,
     /// The candidates the last scan made, by id.
     items: Vec<Value>,
+    agent_rev: u32,
     /// How many items the last plan holds.
     planned: usize,
     /// The sample's programs with a made-up record (`fingerprints.state`, M4 F3).
@@ -321,6 +323,7 @@ impl SampleBroker {
                 cancelled: HashSet::new(),
                 program: SampleProgram::default(),
                 items: Vec::new(),
+                agent_rev: 0,
                 planned: 0,
                 recorded,
                 current: HashSet::new(),
@@ -494,7 +497,7 @@ impl SampleBroker {
                 });
                 let name = self.lock().program.name.clone();
                 v["app_name"] = json!(name);
-                self.lock().items = items;
+                self.set_scan(items);
                 (
                     false,
                     phases(&["Comparing with the recording", "Checking the registry"]),
@@ -508,6 +511,9 @@ impl SampleBroker {
                 let v = json!({"total": items.len(), "offset": p.offset, "items": page});
                 (false, vec![], decode(v).map(Answer::Candidates))
             }
+            PipeCall::AgentView(_)
+            | PipeCall::AgentAnnotate(_)
+            | PipeCall::AgentProbesSubmit(_) => (false, vec![], self.agent_answer(request)),
             PipeCall::CandidateExplain(p) => {
                 let traced = self.lock().traced.get(&p.candidate_id.to_string()).cloned();
                 if let Some(lines) = traced {
@@ -586,6 +592,137 @@ impl SampleBroker {
                     other.method().name()
                 ))),
             ),
+        }
+    }
+
+    fn set_scan(&self, items: Vec<Value>) {
+        let mut state = self.lock();
+        state.items = items;
+        state.agent_rev = 1;
+    }
+
+    fn agent_answer(&self, request: &PipeCall) -> Result<Answer, ClientError> {
+        use purge_model::agent::{ProbeVerdict, RuleId, UntrustedString};
+        use purge_model::{AdviceVerdict, CandidateId};
+
+        let scan: ScanId = decode(fixture("scan")["scan_id"].clone())?;
+        let mut state = self.lock();
+        let (asked, rev) = match request {
+            PipeCall::AgentView(p) => (p.scan_id, state.agent_rev),
+            PipeCall::AgentAnnotate(p) => (p.scan_id, p.rev),
+            PipeCall::AgentProbesSubmit(p) => (p.scan_id, p.rev),
+            _ => return Err(runtime("Unknown sample assistant request.", None)),
+        };
+        if asked != scan || rev != state.agent_rev || state.items.len() < 2 {
+            return Err(runtime("The sample scan has changed.", None));
+        }
+        match request {
+            PipeCall::AgentView(_) => {
+                let first = state
+                    .items
+                    .iter()
+                    .find(|row| row["band"] == "Weak")
+                    .or_else(|| state.items.iter().find(|row| row["band"] == "Likely"))
+                    .unwrap_or(&state.items[0]);
+                let second = state
+                    .items
+                    .iter()
+                    .find(|row| row["preselected"] == true && *row != first)
+                    .or_else(|| {
+                        state
+                            .items
+                            .iter()
+                            .find(|row| *row != first && row["band"] != "Blocked")
+                    })
+                    .ok_or_else(|| runtime("There is no second sample item.", None))?;
+                let first: CandidateRow = decode(first.clone())?;
+                let second: CandidateRow = decode(second.clone())?;
+                purge_client::sample::agent_view(scan, rev, &first, &second).map(Answer::AgentView)
+            }
+            PipeCall::AgentAnnotate(p) => {
+                let mut answer = AnnotateResult {
+                    rev,
+                    applied: Vec::new(),
+                    dropped: Vec::new(),
+                    changed: Vec::new(),
+                };
+                for advice in p.advice.as_slice() {
+                    if let Some(row) = state
+                        .items
+                        .iter_mut()
+                        .find(|row| row["candidate_id"] == advice.id.to_string())
+                    {
+                        answer.applied.push(advice.id);
+                        if advice.verdict == AdviceVerdict::Windows {
+                            let lower = match row["band"].as_str() {
+                                Some("Safe") => Some("Likely"),
+                                Some("Likely") => Some("Weak"),
+                                _ => None,
+                            };
+                            if let Some(lower) = lower {
+                                row["band"] = json!(lower);
+                                row["preselected"] = json!(false);
+                                answer.changed.push(advice.id);
+                            }
+                        }
+                    } else {
+                        answer.dropped.push(Dropped {
+                            id: advice.id,
+                            why: DropWhy::NotInScan,
+                        });
+                    }
+                }
+                if !answer.applied.is_empty() {
+                    state.agent_rev += 1;
+                }
+                answer.rev = state.agent_rev;
+                Ok(Answer::AgentAnnotated(answer))
+            }
+            PipeCall::AgentProbesSubmit(p) => {
+                const ID: &str = "c-5a5a00000000a551";
+                let mut verdicts = Vec::new();
+                for probe in p.probes.as_slice() {
+                    let verdict = match probe.render().as_str() {
+                        r"%LOCALAPPDATA%\SampleApp\Cache" => {
+                            let id = CandidateId(ID.to_owned());
+                            if state.items.iter().any(|r| r["candidate_id"] == ID) {
+                                ProbeVerdict::Duplicate { id }
+                            } else {
+                                state.items.push(json!({
+                                    "candidate_id": ID, "band": "Likely", "kind": "folder",
+                                    "category": "Cache", "display_name": r"%LOCALAPPDATA%\SampleApp\Cache",
+                                    "warnings": [], "preselected": false
+                                }));
+                                state.agent_rev += 1;
+                                ProbeVerdict::Candidate { id }
+                            }
+                        }
+                        place => {
+                            let other = place == r"%APPDATA%\Thunderbird";
+                            let rule = if other {
+                                "fs.other-app-root"
+                            } else {
+                                "PROBE-NO-EVIDENCE"
+                            };
+                            ProbeVerdict::Rejected {
+                                rule_id: RuleId::new(rule)
+                                    .ok_or_else(|| runtime("Invalid sample rule.", None))?,
+                                app: other
+                                    .then(|| UntrustedString::unscrubbed("Mozilla Thunderbird")),
+                            }
+                        }
+                    };
+                    verdicts.push(ProbeOutcome {
+                        probe_id: probe.id,
+                        verdict,
+                    });
+                }
+                Ok(Answer::AgentProbes(ProbesResult {
+                    rev: state.agent_rev,
+                    verdicts,
+                }))
+            }
+            _ => Err(runtime("Unknown sample assistant request.", None)),
         }
     }
 
@@ -668,7 +805,7 @@ impl SampleBroker {
             "preselected": items.iter().filter(|i| i["preselected"] == true).count(),
         });
         v["app_name"] = json!(name);
-        self.lock().items = items;
+        self.set_scan(items);
         (
             false,
             phases(&["Reading Purge's record", "Checking the registry"]),
@@ -737,6 +874,7 @@ impl SampleBroker {
         {
             let mut s = self.lock();
             s.items = items;
+            s.agent_rev = 1;
             s.program = SampleProgram {
                 name,
                 location: folder.to_owned(),

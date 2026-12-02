@@ -537,7 +537,6 @@ fn pipe_params(request: &PipeCall) -> Option<Value> {
         PipeCall::QuarantineExpiring(p) => json(p),
         PipeCall::QuarantinePurge(p) => json(p),
         PipeCall::FingerprintsRefresh(p) => json(p),
-        // M6: the wire form only; their answers come with M6-UI (until then "not available").
         PipeCall::AgentView(p) => json(p),
         PipeCall::AgentAnnotate(p) => json(p),
         PipeCall::AgentProbesSubmit(p) => json(p),
@@ -556,6 +555,9 @@ fn pipe_answer(method: Method, value: Value) -> Result<Answer, ClientError> {
         Method::LeftoversStored => Answer::Stored(decode(name, value)?),
         Method::LeftoversScan => Answer::Scan(decode(name, value)?),
         Method::ScanCandidates => Answer::Candidates(decode(name, value)?),
+        Method::AgentView => Answer::AgentView(decode(name, value)?),
+        Method::AgentAnnotate => Answer::AgentAnnotated(decode(name, value)?),
+        Method::AgentProbesSubmit => Answer::AgentProbes(decode(name, value)?),
         Method::CandidateExplain => Answer::Explanation(decode(name, value)?),
         Method::PlanCreate => Answer::Plan(decode(name, value)?),
         Method::PlanExecute => Answer::Exec(decode(name, value)?),

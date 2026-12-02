@@ -457,6 +457,35 @@ impl Engine for SampleEngine {
     fn close(&self) {}
 }
 
+/// The sample assistant sees only two synthetic places. The sample broker supplies the scan
+/// revision and the real references of its made-up rows; those references stay in the UI.
+pub fn agent_view(
+    scan: purge_rpc::methods::ScanId,
+    rev: u32,
+    first: &purge_rpc::methods::CandidateRow,
+    second: &purge_rpc::methods::CandidateRow,
+) -> Result<purge_rpc::assist::AgentViewResult, crate::ClientError> {
+    let item = |id, name, row: &purge_rpc::methods::CandidateRow| {
+        serde_json::json!({
+            "id": id, "kind": "path",
+            "place": {"base": "%LOCALAPPDATA%", "rest": [{"text": name}]},
+            "band": row.band, "category": row.category, "harm": "Low",
+            "size_step": "unknown", "age_step": "unknown", "evidence": [], "blockers": [],
+            "ticked_by_default": row.preselected
+        })
+    };
+    serde_json::from_value(serde_json::json!({
+        "view": {
+            "schema": "purge.agent-view/1", "scan_id": scan, "rev": rev,
+            "app": {"name": {"text": "SampleApp"}, "installer": "Inno"},
+            "items": [item("i1", "SampleApp Settings", first), item("i2", "SampleApp Data", second)],
+            "kept": [], "omitted": 0
+        },
+        "refs": [first.candidate_id, second.candidate_id]
+    }))
+    .map_err(|e| crate::ClientError::BadReply(format!("sample assistant view: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
