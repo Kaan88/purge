@@ -78,6 +78,10 @@ pub enum BarAction {
     ForceRemove,
     /// "Find leftovers" on the bar of a run that asks first: [`UninstallPage::find`] (M4 F7).
     FindLeftovers,
+    /// "Restart normally" on the bar of a run the engine refused because Purge was started as
+    /// administrator: the window starts Purge again at the user's level (UI-LEVEL,
+    /// [`crate::level`]). Nothing on the page changes.
+    RestartNormally,
 }
 
 /// One button of a bar.
@@ -1261,6 +1265,15 @@ fn notice_bar(notice: &UninstallNotice, env: PageEnv) -> Bar {
     }
     if notice.can_start_over {
         buttons.push(button(BarAction::StartOver, strings::ACTION_START_OVER));
+    }
+    if notice.can_restart_normally {
+        // Not held back by a running check: it starts no broker, it ends this copy of Purge.
+        buttons.push(BarButton {
+            action: BarAction::RestartNormally,
+            label: crate::level::text::RESTART_NORMALLY,
+            enabled: true,
+            tooltip: None,
+        });
     }
     Bar {
         kind: notice.kind,
