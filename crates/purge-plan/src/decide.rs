@@ -941,8 +941,8 @@ pub fn colliding_ids(candidates: &[Candidate], ctx: &DecideCtx<'_>) -> BTreeSet<
     out
 }
 
-/// Step 1 of the module docs: folds candidates on the same target into one, in order of first appearance.
-/// Stored decisions and any `EmptyAfterPlan` evidence are dropped.
+/// Step 1 of the module docs: settles trace observations, then folds candidates on the same target
+/// into one, in order of first appearance. Stored decisions and any `EmptyAfterPlan` evidence are dropped.
 ///
 /// A typed object (service, task, firewall rule) keeps the `object_fp` of the first candidate. When the
 /// candidates of its group do not all carry the same one (absent included), it gets the hard blocker
@@ -951,7 +951,8 @@ pub fn colliding_ids(candidates: &[Candidate], ctx: &DecideCtx<'_>) -> BTreeSet<
 /// A candidate whose id names more than one target ([`colliding_ids`]) is dropped, all of that id: an id
 /// that cannot select exactly one target is not a usable key (review M3-R1 M2).
 #[must_use]
-pub fn merge(candidates: Vec<Candidate>, ctx: &DecideCtx<'_>) -> Vec<Candidate> {
+pub fn merge(mut candidates: Vec<Candidate>, ctx: &DecideCtx<'_>) -> Vec<Candidate> {
+    settle_trace(&mut candidates, ctx);
     let colliding = colliding_ids(&candidates, ctx);
     let mut groups: Vec<Vec<Candidate>> = Vec::new();
     let mut index: HashMap<Vec<String>, usize> = HashMap::new();

@@ -82,14 +82,14 @@ impl Scanner for XTrace {
 mod tests {
     use purge_guard::canon::ProfileEnv;
     use purge_model::{
-        Action, Band, Category, InnoRecord, InnoRecordKind, SourceTrust, TRACE_TIER_CAP, Tier,
-        TraceRoute, TraceState, TraceTarget, View,
+        Action, Band, BaselineTrust, Blocker, Category, InnoRecord, InnoRecordKind, SourceTrust,
+        TRACE_TIER_CAP, Tier, TraceRoute, TraceState, TraceTarget, View, is_trace_line,
     };
     use purge_plan::collapse::collapse;
-    use purge_plan::decide::{DecideCtx, decide, settle_trace};
+    use purge_plan::decide::{DecideCtx, decide};
     use purge_plan::hash::canonical_plan_json;
     use purge_policy::band::{is_new_scanner_item, is_suggestion};
-    use purge_policy::explain::{SCANNER_KEY, TRACE_REMOVED_KEY};
+    use purge_policy::explain::{SCANNER_KEY, SEPARATOR, TRACE_REMOVED_KEY};
     use purge_source::fixture::Fixture;
     use purge_source::metered::{Meter, MeteredFileSystem, MeteredRegistry, Op};
     use purge_source::types::KnownFolder;
@@ -120,12 +120,11 @@ mod tests {
         ctx.run(&*catalog::scanner(ID).unwrap(), &app)
     }
 
-    fn plan(world: &World, mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+    fn plan(world: &World, candidates: Vec<Candidate>) -> Vec<Candidate> {
         let deny = DenyList::compile(&world.guard);
         let mut ctx = DecideCtx::new(&deny, ScanMode::Post, world.verify_gone.unwrap());
         ctx.user_sid = Some(&world.fp.user_sid);
         ctx.baseline_trust = world.ctx().absence_trust();
-        settle_trace(&mut candidates, &ctx);
         decide(candidates, &ctx)
     }
 
@@ -174,6 +173,7 @@ mod tests {
     fn validated_plan(
         world: &World,
         mut found: Vec<Candidate>,
+        trust: BaselineTrust,
         trace_first: bool,
     ) -> Vec<Candidate> {
         let mut traced = scan(world, ScanMode::Post);
@@ -186,7 +186,7 @@ mod tests {
         let deny = DenyList::compile(&world.guard);
         let mut ctx = DecideCtx::new(&deny, ScanMode::Post, world.verify_gone.unwrap());
         ctx.user_sid = Some(&world.fp.user_sid);
-        settle_trace(&mut found, &ctx);
+        ctx.baseline_trust = trust;
         collapse(decide(found, &ctx), &ctx).top
     }
 
@@ -203,13 +203,32 @@ mod tests {
 
     #[test]
     fn b1_validated_container_decisions_do_not_change_when_watched() {
+        for trust in [BaselineTrust::Exact, BaselineTrust::Local] {
+            check_validated_containers(trust);
+        }
+    }
+
+    fn check_validated_containers(trust: BaselineTrust) {
         let mut world = validated_world();
-        let without = validated_plan(&world, validated(&world), false);
+        if trust.is_inferred() {
+            world.baseline = Some(local_view(&[]));
+        }
+        let mut listed = validated(&world);
+        if trust.is_inferred() {
+            // A non-Safe registry candidate exposes an unwanted baseline note. The cap's
+            // explanation is suppressed on Safe candidates even when the cap applies.
+            let vendor = listed
+                .iter_mut()
+                .find(|c| c.target == key(VENDOR_KEY).to_target())
+                .unwrap();
+            vendor.blockers.push(Blocker::TooLarge);
+        }
+        let without = validated_plan(&world, listed.clone(), trust, false);
         let observed = [path(VENDOR_FOLDER), key(VENDOR_KEY), path(GROUP)];
         world.fp.trace = Some(watched(&[], &observed));
         let mut differences = Vec::new();
         for first in [false, true] {
-            let with = validated_plan(&world, validated(&world), first);
+            let with = validated_plan(&world, listed.clone(), trust, first);
             for (target, scanner, action) in [
                 (
                     path(VENDOR_FOLDER),
@@ -223,9 +242,20 @@ mod tests {
                 let before = without.iter().find(|c| c.target == target).expect(scanner);
                 let after = with.iter().find(|c| c.target == target).expect(scanner);
                 assert_eq!(after.scanner, scanner);
+                let before_decision = before.decision.as_ref().unwrap();
+                let after_decision = after.decision.as_ref().unwrap();
+                assert_eq!(before_decision.score, after_decision.score);
+                let lines = after_decision.explanation.split(SEPARATOR);
+                assert!(lines.clone().any(is_trace_line));
                 assert_eq!(
-                    before.decision.as_ref().unwrap().score,
-                    after.decision.as_ref().unwrap().score
+                    lines
+                        .filter(|line| !is_trace_line(line))
+                        .collect::<Vec<_>>(),
+                    before_decision
+                        .explanation
+                        .split(SEPARATOR)
+                        .collect::<Vec<_>>(),
+                    "{scanner}, {trust:?}, trace first {first}",
                 );
                 assert!(
                     after
@@ -237,9 +267,15 @@ mod tests {
                 );
                 let before = validated_state(before);
                 let after = validated_state(after);
+                let (band, ticked) = if trust.is_inferred() && target == key(VENDOR_KEY).to_target()
+                {
+                    (Band::Likely, false)
+                } else {
+                    (Band::Safe, true)
+                };
                 assert_eq!(
                     (before.0, before.3, before.4),
-                    (action, Band::Safe, true),
+                    (action, band, ticked),
                     "{scanner}: {before:?}"
                 );
                 if before != after {
@@ -255,7 +291,7 @@ mod tests {
     #[test]
     fn b1_trace_only_child_does_not_demote_an_independently_safe_group() {
         let mut world = validated_world();
-        let without = validated_plan(&world, validated(&world), false);
+        let without = validated_plan(&world, validated(&world), BaselineTrust::Exact, false);
         let target = path(GROUP).to_target();
         let before = without.iter().find(|c| c.target == target).unwrap();
         assert_eq!(
@@ -264,7 +300,7 @@ mod tests {
         );
         world.fp.trace = Some(watched(&[], &[path(GROUP_CHILD)]));
         for first in [false, true] {
-            let with = validated_plan(&world, validated(&world), first);
+            let with = validated_plan(&world, validated(&world), BaselineTrust::Exact, first);
             let after = with.iter().find(|c| c.target == target).unwrap();
             assert_eq!(validated_state(after), validated_state(before));
             assert_eq!(
@@ -300,19 +336,38 @@ mod tests {
                 world.fp.trace = Some(trace);
                 let found = scan(&world, ScanMode::Post);
                 assert_eq!(found.len(), 3, "{found:#?}");
-                assert_eq!(found[0].category, Category::Cache);
-                assert_eq!(found[0].action, Action::Quarantine);
-                assert_eq!(found[0].size_bytes, Some(10));
-                assert_eq!(found[2].category, Category::UserData);
-                for c in &found[1..] {
-                    assert_eq!(c.action, Action::RemoveDirIfEmpty);
-                }
-                for (c, kind) in found.iter().zip([
-                    EvidenceKind::Traced,
-                    EvidenceKind::TracedCleared,
-                    EvidenceKind::TracedCleared,
-                ]) {
+                let file = found
+                    .iter()
+                    .find(|c| c.target == path(FILE).to_target())
+                    .unwrap();
+                assert_eq!(file.size_bytes, Some(10));
+                for (target, kind, action, category) in [
+                    (
+                        path(FILE),
+                        EvidenceKind::Traced,
+                        Action::Quarantine,
+                        Category::Cache,
+                    ),
+                    (
+                        path(FOLDER),
+                        EvidenceKind::TracedCleared,
+                        Action::RemoveDirIfEmpty,
+                        Category::UserData,
+                    ),
+                    (
+                        key(KEY),
+                        EvidenceKind::TracedCleared,
+                        Action::RemoveDirIfEmpty,
+                        Category::Registration,
+                    ),
+                ] {
+                    let c = found
+                        .iter()
+                        .find(|c| c.target == target.to_target())
+                        .unwrap();
                     assert_eq!(c.scanner, ID);
+                    assert_eq!(c.action, action);
+                    assert_eq!(c.category, category);
                     assert_eq!(c.evidence.len(), 1);
                     let e = &c.evidence[0];
                     assert_eq!(e.kind, kind);
@@ -411,17 +466,17 @@ mod tests {
         let mut paths = TracePaths::default();
         for (entry, targets) in TraceEntry::entries(ctx.fp).unwrap().zip([
             vec![
+                path(r"C:\PurgeFixture").to_target(),
+                path(&format!(r"{FOLDER}\child")).to_target(),
+                path(r"C:\PurgeFixture\OddFolderSibling").to_target(),
+            ],
+            vec![
                 key(r"HKLM\SOFTWARE\Maker").to_target(),
                 key(r"HKLM\SOFTWARE\WOW6432Node\Maker\OddKey").to_target(),
                 Target::RegValue {
                     path: KEY.into(),
                     name: "Setting".into(),
                 },
-            ],
-            vec![
-                path(r"C:\PurgeFixture").to_target(),
-                path(&format!(r"{FOLDER}\child")).to_target(),
-                path(r"C:\PurgeFixture\OddFolderSibling").to_target(),
             ],
         ]) {
             let observation = entry.bind(&ctx, &mut paths).unwrap();
@@ -528,6 +583,73 @@ mod tests {
     }
 
     #[test]
+    fn short_name_resolution_stops_at_another_users_profile() {
+        const PROFILE: &str = r"C:\Users\Other User";
+        const WORK: &str = r"C:\Users\Other User\Work Folder";
+        const SHORT_FILE: &str = r"C:\Users\OTHERU~1\WORKFO~1\leftover.tmp";
+        let fixture = Fixture::builder()
+            .short_name(PROFILE, "OTHERU~1")
+            .short_name(WORK, "WORKFO~1")
+            .file(&format!(r"{WORK}\leftover.tmp"), 1)
+            .build();
+        let mut world = World::new(fixture);
+        world.guard.profiles.push(ProfileEnv {
+            sid: "S-1-5-21-1-2-3-1002".into(),
+            root: PROFILE.into(),
+            appdata: String::new(),
+            local_appdata: String::new(),
+            known_folders: Vec::new(),
+            user_content_folders: Vec::new(),
+        });
+        world.fp.trace = Some(watched(&[path(SHORT_FILE)], &[]));
+        let meter = Meter::new();
+        let fs = MeteredFileSystem::new(&world.fixture, &meter);
+        let ctx = ScanCtx {
+            fs: &fs,
+            ..world.ctx()
+        };
+        let app = AppIdentityView::from_fingerprint(ctx.fp, ctx.env);
+        assert!(ctx.run(&XTrace, &app).is_empty());
+        let reads = meter.snapshot();
+        assert_eq!(
+            reads.get(Op::FsLongPath).calls,
+            1,
+            "only the profile alias is expanded"
+        );
+        assert_eq!(reads.get(Op::FsMetadata).calls, 1, "only C:\\Users is read");
+        assert_eq!(reads.get(Op::FsListDir).calls, 0);
+    }
+
+    #[test]
+    fn created_files_cannot_exhaust_the_budget_before_cleared_targets() {
+        let mut fixture = Fixture::builder().dir(FOLDER);
+        let mut created = Vec::new();
+        for n in 0..MAX_CANDIDATES {
+            let file = format!(r"C:\Temp\file{n}.tmp");
+            fixture = fixture.file(&file, 1);
+            created.push(path(&file));
+        }
+        let mut world = World::new(fixture.build());
+        let ext = crate::framework::ScanExt::new(Default::default(), Default::default());
+        for entries in [created, vec![path(r"C:\Gone"); MAX_CHECKS]] {
+            world.fp.trace = Some(watched(&entries, &[path(FOLDER)]));
+            let ctx = ScanCtx {
+                ext: &ext,
+                ..world.ctx()
+            };
+            let app = AppIdentityView::from_fingerprint(ctx.fp, ctx.env);
+            let found = ctx.run(&XTrace, &app);
+            assert!(found.iter().any(|c| {
+                c.target == path(FOLDER).to_target()
+                    && c.evidence
+                        .iter()
+                        .any(|e| e.kind == EvidenceKind::TracedCleared)
+            }));
+            assert_eq!(ext.take_faults().len(), 1);
+        }
+    }
+
+    #[test]
     fn s4_cleared_registry_keys_need_a_baseline_with_presence_data() {
         let fixture = Fixture::builder().key(KEY).dir(FOLDER).build();
         let mut world = World::new(fixture);
@@ -535,9 +657,9 @@ mod tests {
         world.fp.trace = Some(watched(&[key(KEY)], &[key(KEY), path(FOLDER)]));
         let found = scan(&world, ScanMode::Post);
         assert_eq!(found.len(), 2, "{found:#?}");
-        assert_eq!(found[0].target, key(KEY).to_target());
-        assert_eq!(found[0].evidence[0].kind, EvidenceKind::Traced);
-        assert_eq!(found[1].target, path(FOLDER).to_target());
+        assert_eq!(found[0].target, path(FOLDER).to_target());
+        assert_eq!(found[1].target, key(KEY).to_target());
+        assert_eq!(found[1].evidence[0].kind, EvidenceKind::Traced);
     }
 
     #[test]

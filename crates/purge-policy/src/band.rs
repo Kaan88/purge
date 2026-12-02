@@ -450,8 +450,11 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         && c.evidence
             .iter()
             .any(|e| supports_uncapped(e) && !capped(e) && is_suggestion(e));
-    // The cap is in play: some evidence that counts (not an Ai note) is capped.
-    let cap_applies = c.evidence.iter().any(|e| e.tier != Tier::Ai && capped(e));
+    // The cap is in play only for positive evidence, not a display-only observation or Ai note.
+    let cap_applies = c
+        .evidence
+        .iter()
+        .any(|e| e.tier != Tier::Ai && capped(e) && effective_weight(e) > 0);
     let cap_unstated = cap_applies
         && !c
             .blockers

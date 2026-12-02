@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use purge_guard::canon::{canon_key, canon_path};
 use purge_guard::prefix;
+use purge_guard::profiles::other_profile_sid;
 use purge_model::{
     Evidence, EvidenceKind, Facts, Fingerprint, Target, TraceCleared, TraceCreated, TraceDoc,
     TraceTarget,
@@ -25,21 +26,22 @@ pub(crate) struct TraceEntry<'a> {
 
 impl<'a> TraceEntry<'a> {
     /// Validate once, before handing out any entries, including to the evidence constructor.
+    /// Cleared containers get first use of the scan budget, ahead of temporary creations.
     pub(crate) fn entries(fp: &'a Fingerprint) -> Option<impl Iterator<Item = Self>> {
         let doc = fp.valid_trace()?;
         if doc.created.is_empty() && doc.cleared.is_empty() {
             return None;
         }
         Some(
-            doc.created
+            doc.cleared
                 .iter()
                 .map(move |entry| Self {
                     doc,
-                    entry: Entry::Created(entry),
-                })
-                .chain(doc.cleared.iter().map(move |entry| Self {
-                    doc,
                     entry: Entry::Cleared(entry),
+                })
+                .chain(doc.created.iter().map(move |entry| Self {
+                    doc,
+                    entry: Entry::Created(entry),
                 })),
         )
     }
@@ -120,8 +122,9 @@ impl TracePaths {
     }
 
     /// Expand short components through the source, from the root down. Never resolve through an
-    /// unchecked ancestor or accept an expansion that changes the parent. The caller runs the
-    /// deny, profile and baseline checks on the result before reading the target itself.
+    /// unchecked ancestor or accept an expansion that changes the parent. Stop at another user's
+    /// profile before reading its metadata or resolving anything below it. The caller runs the
+    /// remaining guard checks on the result before reading the target itself.
     fn resolve(&mut self, path: &str, ctx: &ScanCtx<'_>) -> Option<String> {
         let at = canon_path(path, ctx.guard, None).ok()?;
         if !at.needs_long_name {
@@ -144,7 +147,12 @@ impl TracePaths {
             } else {
                 resolved = next.path;
             }
-            if parts.peek().is_some() && !self.plain(&resolved, ctx) {
+            let target = Target::Path {
+                path: resolved.clone(),
+            };
+            if other_profile_sid(&target, ctx.guard, Some(&ctx.fp.user_sid)).is_some()
+                || (parts.peek().is_some() && !self.plain(&resolved, ctx))
+            {
                 return None;
             }
         }

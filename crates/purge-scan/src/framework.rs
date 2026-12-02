@@ -3829,7 +3829,7 @@ mod tests {
                 Action::Quarantine,
                 |b, _| {
                     TraceEntry::entries(b.ctx.fp)
-                        .and_then(|mut entries| entries.next())
+                        .and_then(|mut entries| entries.find(|entry| !entry.is_cleared()))
                         .and_then(|entry| entry.bind(b.ctx, &mut TracePaths::default()))
                         .is_some_and(|observation| b.trace_evidence(&observation))
                 },

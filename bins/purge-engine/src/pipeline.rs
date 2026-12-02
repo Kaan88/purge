@@ -3190,6 +3190,8 @@ fn run_scan_threads<'scope, 'env>(
         // Exact is believed only with the shipped baseline of its own Windows in hand.
         baseline_trust,
     };
+    // Settle before counting, checking ids and saving raw candidates for the caller. The plan
+    // merge also settles its input for callers that don't go through this pipeline.
     settle_trace(&mut candidates, &decide);
     if let Some((id, count)) = per_scanner.last_mut()
         && *id == purge_scan::x_trace::ID
