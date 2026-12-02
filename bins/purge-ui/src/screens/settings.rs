@@ -1047,7 +1047,7 @@ const PACK_H: f32 = 24.0;
 
 const KEEP_TITLE: &str = "Always keep";
 const KEEP_DETAIL: &str = "Leftovers you chose to keep: Purge never ticks them and they cannot be ticked. The rules stay in keep.json in your profile; the administrator part never reads them.";
-const KEEP_NONE: &str = "No rules yet. Choose \"Always keep this\" in a leftover's details.";
+pub const KEEP_NONE: &str = "No rules yet. Choose \"Always keep this\" in a leftover's details.";
 const KEEP_DAMAGED: &str = "keep.json could not be read, so no rule applies. Purge leaves the file as it is; fix or delete it to make rules again.";
 const PACKS_TITLE: &str = "Knowledge packs";
 const PACKS_DETAIL: &str = "Purge knows where these programs leave things. A pack only suggests: what it finds is never ticked for you, and folders it knows hold your data stay unticked.";

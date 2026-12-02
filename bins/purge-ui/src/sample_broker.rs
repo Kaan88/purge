@@ -1169,8 +1169,14 @@ mod tests {
         let Answer::Candidates(page) = reply(&rx, call) else {
             panic!("candidates")
         };
-        assert_eq!(page.items.len(), 9);
+        // The nine older rows, then one of each kind M4 added (`m4_rows`), all of them parsed.
+        assert_eq!(page.items.len(), 14);
         assert!(page.items[0].display_name.contains("7-Zip"));
+        assert!(
+            page.items[9..]
+                .iter()
+                .all(|i| !i.preselected && !i.warnings.is_empty())
+        );
         for stem in ["run", "observed", "plan", "exec"] {
             assert!(!fixture(stem).is_null(), "{stem}");
         }

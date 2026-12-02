@@ -10,7 +10,7 @@ use mdshared_app::backdrop::Backdrop;
 
 use crate::app::PurgeApp;
 use crate::look::{Choice, Design, Preset, ThemeChoice, Transition};
-use purge_ui_model::leftovers::LeftoversPhase;
+use purge_ui_model::leftovers::{GroupKind, LeftoverItem, LeftoversPhase, text as ltext};
 
 use crate::model::{Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
@@ -1408,6 +1408,9 @@ pub fn steps() -> Vec<Step> {
             },
             settle: 600,
         },
+    ];
+    s.extend(leftovers_m4_steps());
+    s.extend(vec![
         Step {
             name: "leftovers-expanders",
             act: |app, cx| {
@@ -2026,7 +2029,7 @@ pub fn steps() -> Vec<Step> {
             },
             settle: 600,
         },
-    ];
+    ]);
     s.extend(flow_steps());
     s.extend(appearance_steps());
     s.extend(bold_steps());
@@ -2034,6 +2037,485 @@ pub fn steps() -> Vec<Step> {
     s.extend(records_steps());
     s.extend(settings_steps());
     s
+}
+
+// ---- M4-LEFTOVERS-UI: the rows of the Leftovers page (docs/M4_PLAN.md F4-F6) --------------------
+
+/// A plain click on leftover row `n` (`Item_n`), as the user makes it: a row that can be ticked
+/// is ticked, or unticked when it was; any other row only comes into the detail pane.
+fn click_leftover(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, n: usize) {
+    app.click(cx, Id("Item", n as u32));
+}
+
+/// Unticks every leftover, so a step starts from nothing picked (as `click_row` empties the
+/// Programs selection).
+fn untick_leftovers(app: &mut PurgeApp) {
+    let l = &mut app.model.flow.leftovers;
+    let ticked: Vec<_> = l
+        .items()
+        .iter()
+        .filter(|i| i.checked)
+        .map(|i| i.candidate_id)
+        .collect();
+    for c in ticked {
+        l.set_checked(&c, false);
+    }
+}
+
+/// The ticked leftovers, as their `Item_n` numbers.
+fn ticked_leftovers(app: &PurgeApp) -> Vec<usize> {
+    let l = &app.model.flow.leftovers;
+    (0..l.items().len())
+        .filter(|&i| l.items()[i].checked)
+        .map(|i| i + 1)
+        .collect()
+}
+
+/// The `Item_n` number of the first leftover `f` takes.
+fn leftover_where(app: &PurgeApp, f: impl Fn(&LeftoverItem) -> bool) -> Option<usize> {
+    app.model
+        .flow
+        .leftovers
+        .items()
+        .iter()
+        .position(f)
+        .map(|i| i + 1)
+}
+
+/// The leftover rows the last frame drew whole enough to click, as `Item_n` numbers, top first.
+fn clickable_leftovers(app: &PurgeApp) -> Vec<usize> {
+    let area = app.view.left_area;
+    let mut rows: Vec<(f32, usize)> = app
+        .ctls
+        .iter()
+        .filter(|c| c.id.0 == "Item" && area.contains(c.rect.cx(), c.rect.cy()))
+        .map(|c| (c.rect.y, c.id.1 as usize))
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, n)| n).collect()
+}
+
+/// The leftover `Item_n`.
+fn leftover(app: &PurgeApp, n: usize) -> Result<&LeftoverItem, String> {
+    app.model
+        .flow
+        .leftovers
+        .items()
+        .get(n.wrapping_sub(1))
+        .ok_or_else(|| format!("no leftover {n}"))
+}
+
+/// The row `Item_n` is in the detail pane.
+fn in_pane(app: &PurgeApp, n: usize) -> Result<(), String> {
+    let item = leftover(app, n)?;
+    want(
+        app.model.flow.leftovers.selected() == Some(&item.candidate_id),
+        format!("{} is not in the pane", item.display_name),
+    )
+}
+
+/// Scrolls the list of leftovers to its top or its end.
+fn leftovers_scroll(app: &mut PurgeApp, end: bool) {
+    let v = &mut app.view;
+    let to = if end {
+        (v.left_content - v.left_area.h).max(0.0)
+    } else {
+        0.0
+    };
+    v.left_scroll.jump_to(to, v.left_content, v.left_area.h);
+}
+
+/// The labels of the detail pane's notes (`DNote_n`).
+fn pane_notes(app: &PurgeApp) -> Vec<String> {
+    app.ctls
+        .iter()
+        .filter(|c| c.id.0 == "DNote")
+        .map(|c| c.label.clone())
+        .collect()
+}
+
+/// The steps of package 16 in the review the walk holds: clicks and Space tick and untick rows
+/// and keep the others; rows that cannot be ticked only come into the pane; the Tidy-up group,
+/// the Other users section, the notes, a hint's "Open Settings" (never opened by the walk) and
+/// "Always keep this" with its rule on the Settings card, removed there again.
+fn leftovers_m4_steps() -> Vec<Step> {
+    vec![
+        Step {
+            // The user's choice (2026-12-02), as on the Programs list: plain clicks tick several
+            // rows one after another, and a second click on a ticked one unticks it.
+            name: "leftovers-clicks-add-and-remove",
+            act: |app, cx| {
+                untick_leftovers(app);
+                let rows: Vec<usize> = clickable_leftovers(app)
+                    .into_iter()
+                    .filter(|&n| leftover(app, n).is_ok_and(|i| i.selectable()))
+                    .take(2)
+                    .collect();
+                let [a, b] = rows[..] else {
+                    app.note = format!("two rows to click, found {rows:?}");
+                    return;
+                };
+                click_leftover(app, cx, a);
+                click_leftover(app, cx, b);
+                app.note = format!("{a} {b} {:?}", ticked_leftovers(app));
+                click_leftover(app, cx, a);
+            },
+            check: |app| {
+                let mut parts = app.note.splitn(3, ' ');
+                let a: usize = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(app.note.clone())?;
+                let b: usize = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or(app.note.clone())?;
+                let both = parts.next().unwrap_or_default();
+                want(
+                    both == format!("{:?}", [a.min(b), a.max(b)]),
+                    format!("clicks on {a} and {b} ticked {both}"),
+                )?;
+                let got = ticked_leftovers(app);
+                want(
+                    got == vec![b],
+                    format!("a second click on {a} left {got:?}"),
+                )?;
+                in_pane(app, a)?;
+                Ok(format!("{a} and {b}, then {got:?}"))
+            },
+            settle: 500,
+        },
+        Step {
+            // Space ticks the row with the keyboard; the arrows move to the next row and show
+            // it, ticking nothing.
+            name: "leftovers-space-ticks",
+            act: |app, cx| {
+                let ticked = ticked_leftovers(app);
+                let Some(n) = clickable_leftovers(app).into_iter().find(|&n| {
+                    !ticked.contains(&n) && leftover(app, n).is_ok_and(|i| i.selectable())
+                }) else {
+                    app.note = "no row to tick".to_string();
+                    return;
+                };
+                app.focus.focus(Id("Item", n as u32));
+                app.press_key(cx, KeyName::Char(' '), NONE);
+                let after_space = ticked_leftovers(app);
+                app.press_key(cx, KeyName::Down, NONE);
+                app.note = format!("{n} {after_space:?}");
+            },
+            check: |app| {
+                let (n, after_space) = app.note.split_once(' ').ok_or(app.note.clone())?;
+                let n: usize = n.parse().map_err(|_| app.note.clone())?;
+                let item = leftover(app, n)?;
+                want(
+                    after_space.contains(&n.to_string()) && item.checked,
+                    format!("Space on {n} gave {after_space}"),
+                )?;
+                want(
+                    format!("{:?}", ticked_leftovers(app)) == after_space,
+                    "the Down arrow ticked or unticked a row",
+                )?;
+                want(
+                    app.model.flow.leftovers.selected() != Some(&item.candidate_id),
+                    "the Down arrow did not move the pane",
+                )?;
+                Ok(format!("Space ticked {n}; ticked {after_space}"))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "leftovers-new-kinds",
+            act: |app, _| leftovers_scroll(app, true),
+            check: |app| {
+                let l = &app.model.flow.leftovers;
+                let kinds: Vec<String> = l.groups().iter().map(|g| g.name.clone()).collect();
+                let tidy = l
+                    .groups()
+                    .iter()
+                    .position(|g| g.kind == GroupKind::TidyUp)
+                    .ok_or(format!("no Tidy-up group in {kinds:?}"))?;
+                let g = &l.groups()[tidy];
+                want(
+                    g.name == ltext::GROUP_TIDY_UP,
+                    format!("Tidy-up is {:?}", g.name),
+                )?;
+                want(!g.expanded, "the Tidy-up group starts closed")?;
+                want(!l.group_can_tick(tidy), "the Tidy-up group has a box")?;
+                want(
+                    app.ctl(Id("GroupTick", tidy as u32 + 1)).is_none(),
+                    "a box is drawn on Tidy-up",
+                )?;
+                let others = l
+                    .groups()
+                    .iter()
+                    .position(|g| g.kind == GroupKind::OtherUsers)
+                    .ok_or(format!("no Other users section in {kinds:?}"))?;
+                want(
+                    l.groups()[others].is_section && others + 1 == l.groups().len(),
+                    "Other users is the last section",
+                )?;
+                for (what, f) in [
+                    (
+                        "new scanner",
+                        LeftoverItem::is_new_scanner as fn(&LeftoverItem) -> bool,
+                    ),
+                    ("pack", LeftoverItem::is_kb_pack),
+                    ("tidy-up", LeftoverItem::is_tidy_up),
+                    ("other user", LeftoverItem::is_other_profile),
+                    ("report only", LeftoverItem::is_report_only),
+                ] {
+                    let n = leftover_where(app, f).ok_or(format!("no {what} row"))?;
+                    want(
+                        !leftover(app, n)?.checked,
+                        format!("the {what} row is ticked"),
+                    )?;
+                }
+                Ok(kinds.join(", "))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-click-report-only",
+            act: |app, cx| {
+                let n = leftover_where(app, |i| i.is_report_only() && !i.is_other_profile())
+                    .unwrap_or(0);
+                app.note = n.to_string();
+                click_leftover(app, cx, n);
+            },
+            check: |app| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                want(
+                    !leftover(app, n)?.checked,
+                    "a click ticked a report-only row",
+                )?;
+                in_pane(app, n)?;
+                let hint = label_of(app, "DHintText");
+                want(
+                    hint == ltext::HINT_DEFENDER,
+                    format!("the hint says {hint:?}"),
+                )?;
+                want(
+                    label_of(app, "DHintSettingsLink") == ltext::OPEN_SETTINGS,
+                    "no \"Open Settings\"",
+                )?;
+                want(
+                    app.ctl(id("KeepAlwaysButton")).is_none(),
+                    "a report-only row offers Always keep",
+                )?;
+                Ok(hint)
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-hint-not-opened",
+            act: |app, cx| {
+                app.click(cx, id("DHintSettingsLink"));
+            },
+            check: |app| {
+                want(
+                    app.opened_page == Some("windowsdefender://threatsettings"),
+                    format!("the link chose {:?}", app.opened_page),
+                )?;
+                Ok("Windows Security's page, not opened by the walk".to_string())
+            },
+            settle: 300,
+        },
+        Step {
+            name: "leftovers-click-other-user",
+            act: |app, cx| {
+                let n = leftover_where(app, LeftoverItem::is_other_profile).unwrap_or(0);
+                app.note = n.to_string();
+                click_leftover(app, cx, n);
+            },
+            check: |app| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                want(
+                    !leftover(app, n)?.checked,
+                    "a click ticked another user's row",
+                )?;
+                in_pane(app, n)?;
+                let notes = pane_notes(app);
+                want(
+                    notes.first().is_some_and(|t| t.contains("Alex")),
+                    format!("the notes say {notes:?}"),
+                )?;
+                Ok(notes.join(" | "))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-pack-notes",
+            act: |app, _| {
+                let Some(n) = leftover_where(app, LeftoverItem::is_kb_pack) else {
+                    return;
+                };
+                let c = app.model.flow.leftovers.items()[n - 1].candidate_id;
+                let r = app.model.flow.leftovers.select(c);
+                app.model.flow.ltake(r);
+                app.note = n.to_string();
+            },
+            check: |app| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                in_pane(app, n)?;
+                let notes = pane_notes(app);
+                for note in [ltext::NOTE_NEW_SCANNER, ltext::NOTE_KB_PACK] {
+                    want(
+                        notes.iter().any(|t| t == note),
+                        format!("no {note:?} in {notes:?}"),
+                    )?;
+                }
+                Ok(format!("{} notes", notes.len()))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-keep-offered",
+            act: |app, _| {
+                leftovers_scroll(app, false);
+                let l = &app.model.flow.leftovers;
+                let Some(&i) = l
+                    .groups()
+                    .first()
+                    .and_then(|g| g.items.iter().find(|&&i| l.items()[i].selectable()))
+                else {
+                    return;
+                };
+                let c = l.items()[i].candidate_id;
+                let l = &mut app.model.flow.leftovers;
+                l.set_checked(&c, true);
+                let r = l.select(c);
+                app.model.flow.ltake(r);
+                app.note = (i + 1).to_string();
+            },
+            check: |app| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                in_pane(app, n)?;
+                want(
+                    label_of(app, "KeepAlwaysButton") == ltext::KEEP_ALWAYS,
+                    "no \"Always keep this\"",
+                )?;
+                Ok(leftover(app, n)?.display_name.clone())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-always-keep",
+            act: |app, cx| {
+                app.click(cx, id("KeepAlwaysButton"));
+            },
+            check: |app| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                let item = leftover(app, n)?;
+                let l = &app.model.flow.leftovers;
+                want(
+                    item.kept && !item.checked,
+                    "the row is not kept and unticked",
+                )?;
+                want(
+                    l.keep_rules().rules().len() == 1 && l.kept_count() >= 1,
+                    format!("{} rules", l.keep_rules().rules().len()),
+                )?;
+                want(
+                    app.ctl(id("KeepAlwaysButton")).is_none(),
+                    "Always keep is still offered",
+                )?;
+                Ok(l.keep_rules().rules()[0].text())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-click-kept",
+            act: |app, cx| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                click_leftover(app, cx, n);
+            },
+            check: |app| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                let item = leftover(app, n)?;
+                want(item.kept && !item.checked, "a click ticked a kept row")?;
+                in_pane(app, n)?;
+                let chip = app
+                    .ctl(Id("Item", n as u32))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    chip.contains(ltext::A11Y_KEPT),
+                    format!("the row reads {chip:?}"),
+                )?;
+                Ok(chip)
+            },
+            settle: 500,
+        },
+        page_step("keep-to-settings", |app, cx| {
+            app.press_key(cx, KeyName::Char('6'), CTRL);
+            let v = &mut app.view;
+            let content = v.page_content.max(20_000.0);
+            v.page_scroll.jump_to(content, content, v.page_area.h);
+        }),
+        Step {
+            name: "settings-keep-and-packs",
+            act: |app, _| {
+                let v = &mut app.view;
+                let to = (v.page_content - v.page_area.h).max(0.0);
+                v.page_scroll.jump_to(to, v.page_content, v.page_area.h);
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "on Settings")?;
+                has(app, "CardKeep")?;
+                has(app, "CardPacks")?;
+                let rules = label_of(app, "KeepRuleList");
+                want(rules == "1 rule", format!("KeepRuleList says {rules:?}"))?;
+                let rule = app
+                    .ctl(Id("KeepRuleText", 1))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                let kept = app.model.flow.leftovers.keep_rules().rules()[0].text();
+                want(rule == kept, format!("the rule reads {rule:?}"))?;
+                has_id(app, Id("KeepRuleRemove", 1))?;
+                let packs = label_of(app, "KbPackList");
+                let n = purge_client::sample::sample_packs().packs.len();
+                want(
+                    packs == format!("{n} packs"),
+                    format!("KbPackList says {packs:?}"),
+                )?;
+                for k in 1..=n {
+                    has_id(app, Id("KbPackText", k as u32))?;
+                }
+                Ok(format!("{rules}; {packs}"))
+            },
+            settle: 700,
+        },
+        Step {
+            name: "settings-keep-removed",
+            act: |app, cx| {
+                app.click(cx, Id("KeepRuleRemove", 1));
+            },
+            check: |app| {
+                let n: usize = app.note.parse().unwrap_or(0);
+                let item = leftover(app, n)?;
+                let l = &app.model.flow.leftovers;
+                want(l.keep_rules().rules().is_empty(), "the rule is still there")?;
+                want(!item.kept && item.selectable(), "the row is still kept")?;
+                want(!item.checked, "removing the rule ticked the row")?;
+                let rules = label_of(app, "KeepRuleList");
+                want(
+                    rules == ltext_keep_none(),
+                    format!("KeepRuleList says {rules:?}"),
+                )?;
+                Ok(rules)
+            },
+            settle: 600,
+        },
+        page_step("keep-back-to-leftovers", |app, cx| {
+            app.press_key(cx, KeyName::Char('3'), CTRL);
+            leftovers_scroll(app, false);
+        }),
+    ]
+}
+
+/// What the "Always keep" card says without a rule.
+fn ltext_keep_none() -> &'static str {
+    crate::screens::KEEP_NONE
 }
 
 fn on(app: &PurgeApp, page: Page, design: Design) -> Result<String, String> {
