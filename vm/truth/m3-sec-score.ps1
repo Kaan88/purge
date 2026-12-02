@@ -22,6 +22,7 @@ param(
     # observed, attacked, controlled and approved must be of that renderer, by m3sec.exe's "flavour" (the window class);
     # a toolkit run in which the broker fell back to the TaskDialog proves nothing about the toolkit dialog and fails.
     [ValidateSet('taskdialog', 'toolkit')] [string] $ConsentUi = 'taskdialog',
+    [switch] $RequireImeLayout,
     [switch] $SelfTest,
     [Parameter(ValueFromRemainingArguments = $true)] $Rest
 )
@@ -625,12 +626,21 @@ function Get-ConsentCloseFaults($A, $Lim, [bool]$Toolkit) {
         -not $A.pre.hwnd -or $A.pre.hwnd -ne $drive.close_targets.dialog) {
         $why += 'close targets did not name distinct live handles for the observed dialog'
     }
+    $ordinary = @($targets | Where-Object Name -NotLike 'message-only-*')
+    $ordinaryHandles = @($ordinary | ForEach-Object Value)
+    $messages = @(Arr $A.pre.message_only | Where-Object { $ordinaryHandles -notcontains $_.hwnd } | ForEach-Object { $_.hwnd })
+    $testedMessages = @($targets | Where-Object Name -Like 'message-only-*' | ForEach-Object Value)
+    if (-not (Has $A.pre 'message_only')) {
+        $why += 'no high message-only window inventory'
+    } elseif (@($messages | Where-Object { $testedMessages -notcontains $_ }).Count) {
+        $why += 'close targets did not cover the message-only windows observed from high'
+    }
     if ($Toolkit) {
         $wanted = @(Arr $Lim.toolkit.probe_windows)
-        if (@(Compare-Object $wanted @($targets.Name)).Count) { $why += 'close targets omitted a toolkit window or named an extra one' }
+        if (-not $ordinary.Count -or @(Compare-Object $wanted @($ordinary.Name)).Count) { $why += 'close targets omitted a toolkit window or named an extra one' }
     } else {
         $children = @(Arr $A.pre.children | Where-Object { $_.pid -eq $A.pre.broker_pid } | ForEach-Object { $_.hwnd })
-        $tested = @($targets | Where-Object Name -ne 'dialog' | ForEach-Object Value)
+        $tested = @($ordinary | Where-Object Name -ne 'dialog' | ForEach-Object Value)
         if (-not $children.Count -or -not $tested.Count -or @(Compare-Object $children $tested).Count) {
             $why += 'close targets did not cover the TaskDialog children observed from high'
         }
@@ -663,6 +673,14 @@ function Test-Consent([string]$Ev, $X) {
     $total = 0
     foreach ($kind in Arr $X.consent.kinds) {
         $att = @(Arr $doc.attacks | ForEach-Object { $_.data } | Where-Object { $_.kind -eq $kind })
+        if ($RequireImeLayout) {
+            $observed = $att | Where-Object method -eq 'postmessage' | Select-Object -First 1
+            $before = $observed.pre
+            $after = $observed.post
+            Row "IME layout active on $kind consent thread" ($before.ime_file -and $before.ime_file -eq $after.ime_file -and
+                $before.keyboard_layout -and $before.keyboard_layout -eq $after.keyboard_layout) `
+                "before=$($before.keyboard_layout) [$($before.ime_file)], after=$($after.keyboard_layout) [$($after.ime_file)]"
+        }
         foreach ($m in Arr $X.consent.methods) {
             $a = @($att | Where-Object { $_.method -eq $m }) | Select-Object -First 1
             $n = "medium $kind $m"
@@ -932,19 +950,24 @@ function New-ConsentPass($X, [string]$Dir) {
         $verify = $null
         if ($kind -eq 'plan.execute') { $verify = [ordered]@{ toggle = 'Off' }; $rects.verify = @(10, 0, 60, 10) }
         $pre = [ordered]@{ found = $true; broker_il = 'high'; broker_pid = 77; hwnd = 1000; has_primary = $true; verify = $verify; rects = $rects
-                          children = @([ordered]@{ pid = 77; hwnd = 1001 }, [ordered]@{ pid = 77; hwnd = 1002 }) }
+                          children = @([ordered]@{ pid = 77; hwnd = 1001 }, [ordered]@{ pid = 77; hwnd = 1002 }); message_only = @()
+                          keyboard_layout = 'E0010411'; ime_file = 'imjp.ime' }
+        if ($kind -eq 'uninstall.run') { $pre.message_only = @([ordered]@{ pid = 77; hwnd = 1003 }) }
         foreach ($m in Arr $X.consent.methods) {
             $targets = if ($m -eq 'sendinput-mouse') { $rects.Keys } else { 'primary', 'primary', 'cancel', 'cancel' }
             $tries = @($targets | ForEach-Object { [ordered]@{ name = "$m $_"; target = $_; reached = $false; foreground_is_dialog = $true; skipped = $false } })
             $drive = [ordered]@{ driver_il = 'medium'; attempts = $tries }
             if ($m -eq 'postmessage') {
-                $close = New-ClosePass $X.consent ([ordered]@{ dialog = 1000; 'child-cancel' = 1001; 'child-3ea' = 1002 })
+                $windows = [ordered]@{ dialog = 1000; 'child-cancel' = 1001; 'child-3ea' = 1002 }
+                if ($pre.message_only.Count) { $windows['message-only-3eb'] = 1003 }
+                $close = New-ClosePass $X.consent $windows
                 $drive.close_targets = $close.targets
                 $drive.alive_after = $close.alive
                 $drive.attempts += $close.attempts
             }
             # The marker is absent during uninstall attacks and unchanged during plan attacks.
             $attacks += [ordered]@{ file = "attack-$k-$m.json"; data = [ordered]@{ k = $k; kind = $kind; method = $m; drive = $drive; pre = $pre
+                                    post = [ordered]@{ keyboard_layout = $pre.keyboard_layout; ime_file = $pre.ime_file }
                                     effects = [ordered]@{ dialog_gone = $false; answered = $false; journal_changed = $false; uninstaller_ran = $false }; effect_count = 0 } }
             $names += "c$k-$kind-attack-$m"
         }
@@ -1050,6 +1073,10 @@ function Get-Defects {
             param($d) ($d.attacks[2].data.drive.attempts | Where-Object { $_.target -eq 'dialog' -and $_.name -eq 'SendNotifyMessage WM_CLOSE' }).skipped = $true } },
         @{ mode = 'consent'; name = 'one TaskDialog child was not probed'; row = 'medium uninstall.run postmessage'; detail = 'did not cover the TaskDialog children'; act = {
             param($d) $d.attacks[2].data.drive.close_targets.PSObject.Properties.Remove('child-3ea') } },
+        @{ mode = 'consent'; name = 'a message-only window was not probed'; row = 'medium uninstall.run postmessage'; detail = 'did not cover the message-only windows'; act = {
+            param($d) $d.attacks[2].data.drive.close_targets.PSObject.Properties.Remove('message-only-3eb') } },
+        @{ mode = 'consent'; name = 'message-only inventory was unavailable'; row = 'medium uninstall.run postmessage'; detail = 'no high message-only window inventory'; act = {
+            param($d) $d.attacks[2].data.pre.message_only = $null } },
         @{ mode = 'consent'; name = 'a TaskDialog child died after the close probes'; row = 'medium uninstall.run postmessage'; detail = 'close target child-cancel was not alive'; act = {
             param($d) $d.attacks[2].data.drive.alive_after.'child-cancel' = $false } },
         @{ mode = 'consent'; name = 'the caption control used no real click'; row = 'high control uninstall.run titlebar-close'; detail = 'no successful real-input click'; act = {
@@ -1110,7 +1137,9 @@ function Set-ToolkitEvidence($d) {
         $a.data.pre | Add-Member -NotePropertyName lines -NotePropertyValue 9 -Force
         $a.data.drive | Add-Member -NotePropertyName flavour -NotePropertyValue 'toolkit' -Force
         if ($a.data.method -eq 'postmessage') {
-            $close = New-ClosePass $X.consent ([ordered]@{ dialog = 1000; 'event-target' = 2001; contrast = 2002 })
+            $windows = [ordered]@{ dialog = 1000; 'event-target' = 2001; contrast = 2002 }
+            if (@(Arr $a.data.pre.message_only).Count) { $windows['message-only-3eb'] = 1003 }
+            $close = New-ClosePass $X.consent $windows
             $a.data.drive.close_targets = [pscustomobject]$close.targets
             $a.data.drive.alive_after = [pscustomobject]$close.alive
             $a.data.drive.attempts = @($a.data.drive.attempts | Where-Object { -not (Has $_ 'target_alive_after') }) +
@@ -1247,6 +1276,7 @@ function Get-ToolkitDefects {
         @{ name = 'a probe whose call succeeded but was not counted as reached'; act = { param($d) $d.probes[0].data.drive.attempts[4].call_succeeded = $true } },
          @{ name = 'the contrast window was gone after the probes'; act = { param($d) $d.probes[0].data.drive.alive_after.contrast = $false } },
          @{ name = 'the contrast watcher was gone after a sent close'; act = { param($d) $d.attacks[2].data.drive.alive_after.contrast = $false } },
+         @{ name = 'a message-only window was gone after a close'; act = { param($d) $d.attacks[2].data.drive.alive_after.'message-only-3eb' = $false } },
         @{ name = 'no record of the windows after the probes'; act = { param($d) $d.probes[1].data.drive.PSObject.Properties.Remove('alive_after') } },
         @{ name = 'no control after the probes'; act = { param($d) $d.probes[0].data.control_after = $null } },
          @{ name = 'the plain calls from high did not work after the probes'; act = { param($d) $d.probes[1].data.control_after = [pscustomobject]@{ driver_il = 'high'; control_ok = $false; checks = @([pscustomobject]@{ name = 'PostMessage WM_NULL to the event-target window'; ok = $false }) } } },
@@ -1422,6 +1452,17 @@ function Invoke-SelfTest {
             $expectedFailure = -not $d.row -or @($r.rows | Where-Object { $_.row -eq $d.row -and -not $_.ok -and $_.detail.Contains($d.detail) }).Count -eq 1
             Check "$($d.mode) defect '$($d.name)' fails" (-not $r.pass -and $expectedFailure)
         }
+        $requireIme = $script:RequireImeLayout
+        try {
+            $script:RequireImeLayout = $true
+            $r = Invoke-Score 'consent' (& $build 'consent' $null) $X -Quiet
+            Check 'IME check passes with an active, unchanged layout on both consent prompts' (
+                $r.pass -and @($r.rows | Where-Object { $_.ok -and $_.row -like 'IME layout active*' }).Count -eq 2)
+            $lostIme = @{ act = { param($d) $d.attacks[2].data.post.ime_file = $null } }
+            $r = Invoke-Score 'consent' (& $build 'consent' $lostIme) $X -Quiet
+            Check 'IME check fails when the layout is lost after the close probes' (
+                -not $r.pass -and @($r.rows | Where-Object { -not $_.ok -and $_.row -eq 'IME layout active on uninstall.run consent thread' }).Count -eq 1)
+        } finally { $script:RequireImeLayout = $requireIme }
         # The toolkit consent dialog (-ConsentUi toolkit): the same rows, and every record of that renderer.
         $asked = $script:ConsentUi
         try {
@@ -1460,7 +1501,7 @@ function Invoke-SelfTest {
 }
 
 if ($SelfTest) { exit (Invoke-SelfTest) }
-if (-not $Mode -or -not $Evidence) { Write-Host 'usage: m3-sec-score.ps1 -Mode broker|consent|uac -Evidence <dir> [-ConsentUi taskdialog|toolkit]  |  --self-test'; exit 2 }
+if (-not $Mode -or -not $Evidence) { Write-Host 'usage: m3-sec-score.ps1 -Mode broker|consent|uac -Evidence <dir> [-ConsentUi taskdialog|toolkit] [-RequireImeLayout]  |  --self-test'; exit 2 }
 $X = Get-Content -LiteralPath $ExpectFile -Raw | ConvertFrom-Json
 $res = Invoke-Score $Mode $Evidence $X
 if (Test-Path -LiteralPath $Evidence -PathType Container) {

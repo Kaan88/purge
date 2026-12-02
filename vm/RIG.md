@@ -1944,8 +1944,18 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
    every step (`c<k>-<kind>-shown|attack-<m>|control-<m>|approved.png`). Output `guest\m3-consent.json`.
    The close probes exercise `WM_CLOSE` and `WM_SYSCOMMAND/SC_CLOSE` via `PostMessage`, `SendMessageTimeout`,
    `SendNotifyMessage`, and `SendMessageCallback`. Both renderers' dialog HWNDs are tested, plus TaskDialog's
-   child HWNDs or the toolkit event target and contrast watcher. The scorer requires the complete matrix and
-   `alive_after` for every target.
+   child HWNDs or the toolkit event target and contrast watcher. The high observer also inventories message-only
+   windows on those threads; the driver probes them when present. The scorer requires the complete matrix and
+   `alive_after` for every target. On the local hidden-desktop fixtures both consent threads owned
+   `CicMarshalWndClass` and `OleMainThreadWndClass` message-only windows.
+   **Follow-up VM check (IME layout):** on a disposable guest select an installed IME with a Win32 IME file
+   (for example Microsoft Japanese IME in compatibility mode) as the guest session's active input method,
+   and run `m3-consent` once per renderer. Rescore each evidence directory with
+   `m3-sec-score.ps1 -Mode consent -ConsentUi <renderer> -Evidence <dir> -RequireImeLayout`.
+   In addition to the ordinary consent rows, this requires the same keyboard layout and its associated IME
+   file on the dialog's thread before and after the close probes for both request kinds. Check that the Cancel
+   controls still return `consent_declined` and that any observed message-only IME windows have all probes
+   and `alive_after`.
 - **`m3-consent -ConsentUi toolkit`** (package BROKER-CONSENT-UI, M3_DESIGN 8.3; prepared, **not yet run**). The same
   mode against the consent dialog drawn with Purge's own toolkit: `rig-m3.ps1 -Mode m3-consent -ConsentUi toolkit`
   passes `-ConsentUi toolkit` to every guest phase, `consent-start` starts the broker with `--consent toolkit` (the

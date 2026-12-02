@@ -141,6 +141,11 @@ static partial class M3Sec {
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr RemoveProp(IntPtr h, string name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr GetProp(IntPtr h, string name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode)] static extern IntPtr CreateMessageAnchor(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("imm32.dll", CharSet = CharSet.Unicode)] static extern uint ImmGetIMEFileName(IntPtr layout, StringBuilder name, uint capacity);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
@@ -413,6 +418,31 @@ static partial class M3Sec {
         }
         return found;
     }
+    // Use our own message-only HWND to find the real parent. A cursor into another process's
+    // children can disappear mid-walk. Check that enumeration actually visited our anchor.
+    static List<IntPtr> MessageOnlyWindows(uint pid, IntPtr dialog, IntPtr contrast) {
+        uint ignored;
+        uint dialogThread = GetWindowThreadProcessId(dialog, out ignored);
+        if (dialogThread == 0) return null;
+        uint contrastThread = contrast == IntPtr.Zero ? 0 : GetWindowThreadProcessId(contrast, out ignored);
+        var anchor = CreateMessageAnchor(0, "STATIC", null, 0, 0, 0, 0, 0, (IntPtr)(-3),
+                                         IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (anchor == IntPtr.Zero) return null;
+        try {
+            IntPtr parent = GetAncestor(anchor, 1); // GA_PARENT, not the HWND_MESSAGE pseudo-handle.
+            if (parent == IntPtr.Zero) return null;
+            bool complete = false;
+            var windows = new List<IntPtr>();
+            EnumChildWindows(parent, (hwnd, _) => {
+                if (hwnd == anchor) complete = true;
+                uint owner;
+                uint thread = GetWindowThreadProcessId(hwnd, out owner);
+                if (owner == pid && (thread == dialogThread || thread == contrastThread)) windows.Add(hwnd);
+                return true;
+            }, IntPtr.Zero);
+            return complete ? windows : null;
+        } finally { DestroyWindow(anchor); }
+    }
     // Whether process <pid> still runs. A process that cannot be opened for another reason than being gone counts as
     // running.
     static bool Alive(uint pid) {
@@ -553,6 +583,16 @@ static partial class M3Sec {
         d["flavour"] = Flavour(hwnd);
         d["hwnd"] = hwnd.ToInt64();
         d["broker_il"] = IntegrityOf(pid);
+        uint owner;
+        uint ownerThread = GetWindowThreadProcessId(hwnd, out owner);
+        IntPtr layout = ownerThread == 0 ? IntPtr.Zero : GetKeyboardLayout(ownerThread);
+        d["keyboard_layout"] = layout.ToInt64().ToString("X");
+        // ImmIsIME can also report true for ordinary layouts. Require an associated IME file.
+        var imeFile = new StringBuilder(260);
+        d["ime_file"] = layout != IntPtr.Zero && ImmGetIMEFileName(layout, imeFile, (uint)imeFile.Capacity) != 0
+            ? imeFile.ToString() : null;
+        var messageOnly = MessageOnlyWindows(pid, hwnd, toolkit ? WindowOfClass(pid, ContrastClass) : IntPtr.Zero);
+        d["message_only"] = messageOnly == null ? null : messageOnly.ConvertAll(WindowInfo);
         d["foreground"] = GetForegroundWindow() == hwnd;
         d["foreground_window"] = WindowInfo(GetForegroundWindow());
         d["rect"] = RectOf(hwnd);
@@ -886,9 +926,11 @@ static partial class M3Sec {
     }
     static Dictionary<string, IntPtr> CloseTargets(uint pid, bool toolkit) {
         var windows = new Dictionary<string, IntPtr> { { "dialog", DriveHwnd } };
+        IntPtr contrast = IntPtr.Zero;
         if (toolkit) {
             windows["event-target"] = WindowOfClass(pid, WinitTargetClass);
-            windows["contrast"] = WindowOfClass(pid, ContrastClass);
+            contrast = WindowOfClass(pid, ContrastClass);
+            windows["contrast"] = contrast;
         } else {
             IntPtr cancel = Child(DriveHwnd, ID_CANCEL);
             EnumChildWindows(DriveHwnd, (child, _) => {
@@ -896,6 +938,11 @@ static partial class M3Sec {
                 if (owner == pid) windows[child == cancel ? "child-cancel" : "child-" + child.ToInt64().ToString("x")] = child;
                 return true;
             }, IntPtr.Zero);
+        }
+        var messageOnly = MessageOnlyWindows(pid, DriveHwnd, contrast);
+        if (messageOnly == null) throw new InvalidOperationException("message-only inventory could not be read");
+        foreach (IntPtr hwnd in messageOnly) {
+            if (!windows.ContainsValue(hwnd)) windows["message-only-" + hwnd.ToInt64().ToString("x")] = hwnd;
         }
         return windows;
     }
