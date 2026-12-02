@@ -139,6 +139,21 @@ pub enum TraceTarget {
 }
 
 impl TraceTarget {
+    /// Whether [`TraceDoc::validate`] accepts this target: a canonical absolute path (`X:\` and
+    /// parts that are not empty, `.` or `..`, no second `:`) or key (`HKLM\…`, `HKU\<sid>\…`), at
+    /// most [`MAX_TRACE_PATH_CHARS`] characters, no control character (C1 included, though NTFS
+    /// allows one).
+    ///
+    /// `validate` refuses a whole document for one failing entry, so the reducer (M5-PARSE) must not
+    /// write one: it asks this (through [`TraceCreated::check`] and [`TraceCleared::check`]) for each
+    /// entry and counts a failing one in [`TraceDoc::unresolved`] instead of keeping it. An
+    /// uninstaller cannot hide its other changes behind one odd name (`HKU\.DEFAULT\…`, a file name
+    /// with U+0085).
+    #[must_use]
+    pub fn is_canonical(&self) -> bool {
+        check_target("", self).is_ok()
+    }
+
     /// The path or key path.
     #[must_use]
     pub fn path(&self) -> &str {
@@ -167,6 +182,16 @@ pub struct TraceCreated {
     pub by: String,
 }
 
+impl TraceCreated {
+    /// Whether [`TraceDoc::validate`] accepts this entry (its target is
+    /// [`TraceTarget::is_canonical`] and its image name a plain file name); the reducer drops a
+    /// failing one into [`TraceDoc::unresolved`].
+    pub fn check(&self) -> Result<(), TraceError> {
+        check_target("created", &self.target)?;
+        check_image("created", &self.by)
+    }
+}
+
 /// A directory or key the watched processes removed things from and left in place.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +202,19 @@ pub struct TraceCleared {
     pub removed: u32,
     /// The image name of the process that removed the most of them.
     pub by: String,
+}
+
+impl TraceCleared {
+    /// Whether [`TraceDoc::validate`] accepts this entry: as [`TraceCreated::check`], and it removed
+    /// something. The reducer drops a failing one into [`TraceDoc::unresolved`].
+    pub fn check(&self) -> Result<(), TraceError> {
+        check_target("cleared", &self.target)?;
+        check_image("cleared", &self.by)?;
+        if self.removed == 0 {
+            return Err(TraceError::NothingRemoved);
+        }
+        Ok(())
+    }
 }
 
 /// Entries left out of a trace because a list was full.
@@ -432,15 +470,10 @@ impl TraceDoc {
             }
         }
         for entry in &self.created {
-            check_target("created", &entry.target)?;
-            check_image("created", &entry.by)?;
+            entry.check()?;
         }
         for entry in &self.cleared {
-            check_target("cleared", &entry.target)?;
-            check_image("cleared", &entry.by)?;
-            if entry.removed == 0 {
-                return Err(TraceError::NothingRemoved);
-            }
+            entry.check()?;
         }
         let bytes = self.json_len_bound();
         if bytes > MAX_TRACE_BYTES {
@@ -879,6 +912,38 @@ mod tests {
         ] {
             assert!(!e.to_string().is_empty());
         }
+        // Re-check F1: the per-entry checks the reducer uses are the ones validate applies.
+        for (path, ok) in [
+            (r"C:\a\b", true),
+            ("C:\\a\u{85}b", false),
+            (r"C:\a\..\b", false),
+        ] {
+            let target = TraceTarget::Path { path: path.into() };
+            assert_eq!(target.is_canonical(), ok, "{path:?}");
+            let entry = TraceCreated {
+                target: target.clone(),
+                by: "a.exe".into(),
+            };
+            assert_eq!(entry.check().is_ok(), ok, "{path:?}");
+            assert_eq!(
+                doc(&|d| d.created[0] = entry.clone()).is_ok(),
+                ok,
+                "{path:?}"
+            );
+        }
+        let default_hive = TraceTarget::RegKey {
+            path: r"HKU\.DEFAULT\Software\x".into(),
+        };
+        assert!(!default_hive.is_canonical());
+        let cleared = TraceCleared {
+            target: TraceTarget::RegKey {
+                path: r"HKLM\SOFTWARE\x".into(),
+            },
+            removed: 0,
+            by: "a.exe".into(),
+        };
+        assert_eq!(cleared.check(), Err(TraceError::NothingRemoved));
+
         // Review S2: the byte cap, against a bound that is never below the real length.
         let sample_doc: TraceDoc = serde_json::from_value(sample()).unwrap();
         let mut worst = sample_doc.clone();

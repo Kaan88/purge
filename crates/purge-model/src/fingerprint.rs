@@ -533,6 +533,14 @@ pub struct Fingerprint {
 }
 
 impl Fingerprint {
+    /// The watch's trace, only when it passes [`TraceDoc::validate`] (M5, re-check F2). A reader
+    /// (X-TRACE, History) asks this, never [`Fingerprint::trace`] itself, and takes `None` as "nothing
+    /// watched": an invalid trace yields no evidence at all.
+    #[must_use]
+    pub fn valid_trace(&self) -> Option<&TraceDoc> {
+        self.trace.as_ref().filter(|t| t.validate().is_ok())
+    }
+
     /// The trust of the baseline the harvest's absence facts were made with (design §4.5).
     ///
     /// `exact_shipped`: whether the caller holds a shipped baseline that matches [`Fingerprint::os`]
@@ -1033,6 +1041,18 @@ mod tests {
         assert!(doc.has_gaps());
         assert_eq!(doc.trust(), SourceTrust::UserWritable);
         assert_eq!(serde_json::to_value(&fp).unwrap(), v);
+        // Re-check F2: readers get the trace only when it is valid.
+        assert_eq!(fp.valid_trace(), Some(doc));
+        let mut bad = fp.clone();
+        if let Some(t) = bad.trace.as_mut() {
+            t.created[0].target = crate::TraceTarget::Path {
+                path: r"C:\..".into(),
+            };
+        }
+        assert_eq!(bad.valid_trace(), None);
+        assert!(bad.trace.is_some(), "the stored document is left as it was");
+        let none: Fingerprint = serde_json::from_value(minimal("HKLM|64|Other")).unwrap();
+        assert_eq!(none.valid_trace(), None);
 
         for (path, value) in [
             ("schema", json!("purge.trace/2")),
