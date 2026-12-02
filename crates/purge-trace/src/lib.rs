@@ -27,6 +27,7 @@ pub mod keys;
 pub mod layouts;
 pub mod paths;
 pub mod raw;
+pub mod record;
 pub mod reduce;
 pub mod tree;
 
