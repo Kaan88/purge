@@ -573,10 +573,10 @@ fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
         });
     }
     // I5 (M4): found by a scanner or a location without rig coverage yet, so at most Likely.
-    if purge_policy::band::is_new_scanner_item(candidate) {
+    if let Some(note) = purge_policy::band::new_scanner_note(candidate) {
         warnings.push(Warning {
             code: row_mark::NEW_SCANNER.to_owned(),
-            message: explain::note_line(explain::Note::ScannerNotValidated).to_owned(),
+            message: explain::note_line(note).to_owned(),
         });
     }
     // M4-KB-MATCH (F6): found by a knowledge pack, or kept by one.

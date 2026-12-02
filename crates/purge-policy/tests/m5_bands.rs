@@ -11,8 +11,10 @@ use purge_model::{
     Facts, Harm, Origin, ProgramId, Reversibility, ScanMode, Scope, SourceTrust, TRACE_TIER_CAP,
     Target, Tier, VerifyGone, View,
 };
-use purge_policy::band::{PolicyCtx, TargetScope, decide, is_suggestion, rank};
-use purge_policy::explain::SCANNER_KEY;
+use purge_policy::band::{
+    PolicyCtx, TargetScope, decide, is_new_scanner_item, is_suggestion, new_scanner_note, rank,
+};
+use purge_policy::explain::{Note, SCANNER_KEY, note_line};
 
 const ADMIN: SourceTrust = SourceTrust::AdminOnly;
 const USER: SourceTrust = SourceTrust::UserWritable;
@@ -192,6 +194,38 @@ fn tier_a_five_with_trace_ten_is_not_safe() {
         with.band != Band::Safe && !with.preselected,
         "{with:?} (without the trace: {base:?})"
     );
+    assert!(
+        with.explanation
+            .contains(note_line(Note::TraceNotValidated))
+    );
+    assert!(
+        !with
+            .explanation
+            .contains(note_line(Note::ScannerNotValidated))
+    );
+}
+
+#[test]
+fn wholly_unvalidated_row_recognizes_unstamped_trace_evidence() {
+    let target = targets().remove(0);
+    for kind in TRACE_KINDS {
+        let trace = Evidence::traced(kind, Scope::Path, ADMIN, "trace", false).unwrap();
+        let mut candidate = cand(target.clone(), vec![trace.clone()]);
+        assert!(is_new_scanner_item(&candidate));
+        assert_eq!(new_scanner_note(&candidate), Some(Note::TraceNotValidated));
+
+        let ordinary =
+            Evidence::new(EvidenceKind::InsideInstallRoot, Scope::Path, ADMIN, "root").unwrap();
+        candidate.evidence.push(ordinary.clone());
+        assert!(!is_new_scanner_item(&candidate));
+
+        candidate.evidence[1] = ordinary.with_detail(Facts::new().with(SCANNER_KEY, "FS-TEMP"));
+        assert!(is_new_scanner_item(&candidate));
+        assert_eq!(
+            new_scanner_note(&candidate),
+            Some(Note::ScannerNotValidated)
+        );
+    }
 }
 
 /// T5 for every Tier A kind on every target it may speak about, in every mode and context: never

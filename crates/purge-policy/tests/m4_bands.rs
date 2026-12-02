@@ -188,9 +188,9 @@ fn lines(d: &Decision) -> Vec<&str> {
 /// Policy `m5.1` (M5-CONTRACT) keeps every row of this file: it adds only the trace evidence kinds and
 /// `X-TRACE` (checked by running this file with the version string set back to `m4.1`).
 #[test]
-fn policy_version_is_m6_2() {
-    // m6.2 (the M6 merge): M5's trace kinds and `X-TRACE`, and M6's `PROBE-AGENT`; the M4 rules stand.
-    assert_eq!(POLICY_VERSION, "m6.2");
+fn policy_version_is_m6_3() {
+    // m6.3 changes trace wording and overlap handling; the M4 rules stand.
+    assert_eq!(POLICY_VERSION, "m6.3");
 }
 
 // ---------------------------------------------------------------------------------------------------

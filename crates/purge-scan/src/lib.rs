@@ -66,3 +66,5 @@ pub mod x_clickonce;
 pub mod x_kb;
 pub mod x_squirrel;
 pub mod x_systidy;
+// M5.
+pub mod x_trace;

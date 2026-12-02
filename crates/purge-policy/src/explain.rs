@@ -163,6 +163,8 @@ pub enum Note {
     /// I5 (M4): the item comes from a scanner in [`crate::band::UNVALIDATED_SCANNERS`], or evidence of
     /// such a scanner was needed to reach Safe, so it is at most Likely and never preselected.
     ScannerNotValidated,
+    /// T5 (M5): seeing the uninstaller change this place does not make it Safe.
+    TraceNotValidated,
     /// I6 (M4): only a knowledge pack's suggestion would have carried the item to Safe; a pack never
     /// ticks anything.
     KnowledgeRuleOnly,
@@ -200,6 +202,9 @@ pub fn note_line(note: Note) -> &'static str {
         Note::BaselineInferred => BASELINE_INFERRED_LINE,
         // The text of docs/M4_PLAN.md F4.
         Note::ScannerNotValidated => "Not ticked: this kind of leftover is new in this version",
+        Note::TraceNotValidated => {
+            "Not ticked: watching the uninstaller does not prove this item is safe to remove"
+        }
         Note::KnowledgeRuleOnly => {
             "Not ticked: a knowledge pack only suggests it; packs never tick anything"
         }

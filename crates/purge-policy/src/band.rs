@@ -103,13 +103,17 @@ use crate::score::{LIKELY_MIN, SAFE_MIN, effective_weight, score, score_where};
 /// trace evidence kinds and their lines (`explain`), `X-TRACE` in [`UNVALIDATED_SCANNERS`]; no decision
 /// of an input without trace evidence or an `X-TRACE` candidate changes. `m6.1` (M6-PROBE, on its own
 /// branch): `PROBE-AGENT` in [`UNVALIDATED_SCANNERS`], no rule changes. `m6.2` (the M6 merge into
-/// ui/rust): the rules of `m5.1` and `m6.1` together.
+/// ui/rust): the rules of `m5.1` and `m6.1` together. `m6.3` (M5-SCAN review): trace wording and
+/// the post-pass separating observations from independently scanned items.
 /// A bump touches, besides this line: `GOLDEN_VERSION` in `tests/golden.rs` and the line of it that
 /// `tests/m1b_bands.rs` (`m1a_band_table_unchanged`) checks; the version assertions in
 /// `tests/{bl_bands,m1b_bands,m4_bands}.rs`; the golden hashes of `purge-plan/tests/m1b.rs`
 /// (`plan_hash_golden_unchanged`); and `bins/purge-engine/tests/golden/inno.plan-show.txt`
 /// (`PURGE_BLESS=1`). Nothing else may change with the version alone.
-pub const POLICY_VERSION: &str = "m6.2";
+pub const POLICY_VERSION: &str = "m6.3";
+
+/// The directed scanner of observed uninstall targets (M5).
+pub const TRACE_SCANNER: &str = "X-TRACE";
 
 /// I5 (docs/M4_PLAN.md §3.2, §5.1): the scanners without rig coverage yet. A candidate whose `scanner`
 /// is one of these is at most Likely and never preselected ([`Note::ScannerNotValidated`]), and evidence
@@ -150,11 +154,11 @@ pub const UNVALIDATED_SCANNERS: &[&str] = &[
     "REG-PRIVACY/M4",
     "REG-DIAG/M4",
     "COM-SHELLEX/M4",
-    // M5. Listed by M5-CONTRACT before the scanner lands (M5-SCAN), as the M4 block was: an X-TRACE
-    // candidate is at most Likely. Trace evidence is a suggestion by its kind, stamped or not
+    // M5. X-TRACE is directed and has no rig coverage: its candidates are at most Likely.
+    // Trace evidence is a suggestion by its kind, stamped or not
     // (`is_suggestion`), so wherever it is merged it never adds to the score that carries an item
     // into Safe (T5, with `purge_model::TRACE_TIER_CAP`).
-    "X-TRACE",
+    TRACE_SCANNER,
     // M6. The scanner id of a place an assistant suggested (`purge_scan::probe::SCANNER`): no rig
     // coverage yet, so a suggested item is at most Likely whatever the engine found there (review S4
     // of M6-PROBE, coordinator's choice 2026-12-02).
@@ -191,15 +195,23 @@ pub fn is_unvalidated_scanner(scanner: &str) -> bool {
 #[must_use]
 pub fn is_suggestion(evidence: &Evidence) -> bool {
     evidence.kind == EvidenceKind::KnowledgeRule
-        || (TRACE_IS_SUGGESTION
-            && matches!(
-                evidence.kind,
-                EvidenceKind::Traced | EvidenceKind::TracedCleared
-            ))
-        || evidence
-            .detail
-            .get(explain::SCANNER_KEY)
-            .is_some_and(is_unvalidated_scanner)
+        || is_trace_suggestion(evidence)
+        || has_unvalidated_stamp(evidence)
+}
+
+fn is_trace_suggestion(evidence: &Evidence) -> bool {
+    TRACE_IS_SUGGESTION
+        && matches!(
+            evidence.kind,
+            EvidenceKind::Traced | EvidenceKind::TracedCleared
+        )
+}
+
+fn has_unvalidated_stamp(evidence: &Evidence) -> bool {
+    evidence
+        .detail
+        .get(explain::SCANNER_KEY)
+        .is_some_and(is_unvalidated_scanner)
 }
 
 /// Trace evidence is a suggestion while its cap is below Tier A (docs/M5_PLAN.md §2.5, T5). Lifting
@@ -212,23 +224,32 @@ const _: () = assert!(
 
 /// Whether `candidate` is wholly the work of code without rig coverage (I5), for the broker's
 /// `NewScanner` row mark: its scanner is in [`UNVALIDATED_SCANNERS`], or it has positive evidence and
-/// every piece of it is stamped with an unvalidated scanner or location (a candidate of a new location
-/// of an older scanner). A validated scanner's candidate that merely has such evidence merged in is
+/// every positive piece is from the trace or stamped with an unvalidated scanner or location.
+/// A validated scanner's candidate that merely has such evidence merged in is
 /// not: it is decided on its own evidence, and a tick it gets is not the new code's.
 #[must_use]
 pub fn is_new_scanner_item(candidate: &Candidate) -> bool {
-    let stamped = |e: &Evidence| {
-        e.detail
-            .get(explain::SCANNER_KEY)
-            .is_some_and(is_unvalidated_scanner)
-    };
+    new_scanner_note(candidate).is_some()
+}
+
+/// The explanation for a `NewScanner` row, including evidence from a trace without a scanner stamp.
+#[must_use]
+pub fn new_scanner_note(candidate: &Candidate) -> Option<Note> {
     let mut positive = candidate
         .evidence
         .iter()
         .filter(|e| e.tier != Tier::Ai && effective_weight(e) > 0)
         .peekable();
-    is_unvalidated_scanner(&candidate.scanner)
-        || (positive.peek().is_some() && positive.all(stamped))
+    if positive.peek().is_some() && positive.clone().all(is_trace_suggestion) {
+        Some(Note::TraceNotValidated)
+    } else if is_unvalidated_scanner(&candidate.scanner)
+        || (positive.peek().is_some()
+            && positive.all(|e| is_trace_suggestion(e) || has_unvalidated_stamp(e)))
+    {
+        Some(Note::ScannerNotValidated)
+    } else {
+        None
+    }
 }
 
 /// Whether a target is machine-wide or belongs to one user, for Rule T (§5.3).
@@ -429,8 +450,11 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         && c.evidence
             .iter()
             .any(|e| supports_uncapped(e) && !capped(e) && is_suggestion(e));
-    // The cap is in play: some evidence that counts (not an Ai note) is capped.
-    let cap_applies = c.evidence.iter().any(|e| e.tier != Tier::Ai && capped(e));
+    // The cap is in play only for positive evidence, not a display-only observation or Ai note.
+    let cap_applies = c
+        .evidence
+        .iter()
+        .any(|e| e.tier != Tier::Ai && capped(e) && effective_weight(e) > 0);
     let cap_unstated = cap_applies
         && !c
             .blockers
@@ -551,11 +575,18 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         && category_ok
         && actionable;
     if safe_with_suggestions {
+        if c.evidence.iter().any(|e| {
+            e.kind != EvidenceKind::KnowledgeRule
+                && !is_trace_suggestion(e)
+                && has_unvalidated_stamp(e)
+        }) {
+            notes.push(Note::ScannerNotValidated);
+        }
         if c.evidence
             .iter()
-            .any(|e| e.kind != EvidenceKind::KnowledgeRule && is_suggestion(e))
+            .any(|e| is_trace_suggestion(e) && effective_weight(e) > 0)
         {
-            notes.push(Note::ScannerNotValidated);
+            notes.push(Note::TraceNotValidated);
         }
         if c.evidence
             .iter()

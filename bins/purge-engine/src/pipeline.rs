@@ -87,7 +87,7 @@ use purge_model::{
     InventoryDoc, InventoryEntry, MsiContext, OsInfo, ProgramId, RawFlags, ResidueDoc, RootSource,
     ScanMode, ScanWarning, Target, VerifyGone, View, WritableBy,
 };
-use purge_plan::decide::{DecideCtx, Limits, M1bDecide, bundle_known, colliding_ids};
+use purge_plan::decide::{DecideCtx, Limits, M1bDecide, bundle_known, colliding_ids, settle_trace};
 use purge_plan::emit::{Built, build};
 use purge_scan::catalog::all_scanners;
 use purge_scan::framework::{
@@ -3190,6 +3190,14 @@ fn run_scan_threads<'scope, 'env>(
         // Exact is believed only with the shipped baseline of its own Windows in hand.
         baseline_trust,
     };
+    // Settle before counting, checking ids and saving raw candidates for the caller. The plan
+    // merge also settles its input for callers that don't go through this pipeline.
+    settle_trace(&mut candidates, &decide);
+    if let Some((id, count)) = per_scanner.last_mut()
+        && *id == purge_scan::x_trace::ID
+    {
+        *count = candidates.iter().filter(|c| c.scanner == *id).count();
+    }
     // M3-R1 M2: an id is the client's selection key. Two different targets with one id would make a
     // tick name either of them, so neither is served: drop every candidate of a colliding id and say
     // so. `purge-plan::decide::merge` refuses them as well, for callers that do not come through here.

@@ -1088,9 +1088,12 @@ fn sha256(text: &str) -> String {
 /// Policy `m6.2` (the M6 merge, M5's and M6's rules together) moved only the version string again: with
 /// it set back to `m5.1` the merged code gave the `m5.1` values (`93e0447e…a315d`, `a7891119…ae1faf`)
 /// unchanged, and the plan document's value did not move.
-const GOLDEN_PLAN_HASH: &str = "823e7c27024df910d7eafcfa022b81b1c3a4693d6951b9dee57fe60f3f4f05bc";
+///
+/// With the M5-SCAN review fixes under `m6.2`, the old plan hash (`823e7c27…f05bc`) and scan JSON
+/// digest (`103353e5…517a5`) still passed. `m6.3` moves them with the version; the plan JSON is unchanged.
+const GOLDEN_PLAN_HASH: &str = "c1c7d3d184aee54adfd1a42e6382aee9d364773a27f8842482e730a8de690d93";
 const GOLDEN_PLAN_JSON: &str = "3c4854025920d672fbe93df779e7428fd9bdea0393dbe734ac5bfbd167080604";
-const GOLDEN_SCAN_JSON: &str = "103353e59fe760cfc21ed7b68de21287ffd319726e37c0212a23c095957517a5";
+const GOLDEN_SCAN_JSON: &str = "1ac004c7a7cc294c12e2b2cd1922e0aa74584a26fc3d00b08e56dce303edd362";
 
 #[test]
 fn plan_hash_golden_unchanged() {
@@ -1103,7 +1106,7 @@ fn plan_hash_golden_unchanged() {
     assert!(!open.is_empty());
     for m1b in [M1bDecide::default(), open] {
         let built = build("vendor-app", m1a_shapes(), &with_m1b(&deny, m1b));
-        assert_eq!(POLICY_VERSION, "m6.2");
+        assert_eq!(POLICY_VERSION, "m6.3");
         assert_eq!(
             (
                 built.scan.plan_hash.as_str(),
