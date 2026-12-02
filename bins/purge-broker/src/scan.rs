@@ -34,8 +34,7 @@
 //! served), every candidate id must have the wire form `c-<16 hex>` and name exactly one candidate
 //! (review M3-R1 M2). A scan that fails is refused with `plan_refused`; it is never served.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use purge_engine::pipeline;
 use purge_identity::kbdata::Kb;
@@ -46,7 +45,7 @@ use purge_policy::explain;
 use purge_rpc::error::{ErrorData, ErrorObject, IdKind, Refusal};
 use purge_rpc::methods::{
     BandCounts, CandidateRef, CandidateRow, CandidatesPage, CandidatesParams, ExplainParams,
-    Explanation, ItemKind, LeftoversScanParams, PathRefusal, ScanPathParams, ScanResult,
+    Explanation, ItemKind, LeftoversScanParams, PathRefusal, PlanId, ScanPathParams, ScanResult,
     UninstallSessionId, Warning, row_mark,
 };
 use purge_rpc::timing::TimingName;
@@ -59,12 +58,10 @@ use crate::uninstall::FlowHandler;
 
 /// One scan in the broker's memory: the engine's scan document and what the UI and `plan.create` need.
 pub struct Scan {
-    /// The engine's `purge.scan/0` document. The broker's plan is built from exactly this.
-    pub doc: purge_plan::emit::ScanDoc,
+    /// A versioned `purge.scan/0` document. Plans freeze one revision of it.
+    review: Mutex<Review>,
     /// The mode it ran in.
     pub mode: ScanMode,
-    /// Candidates per band.
-    pub counts: BandCounts,
     /// The scan's warnings, as sent to the client.
     pub warnings: Vec<Warning>,
     /// How far the baseline view's absence answers were trusted.
@@ -84,16 +81,47 @@ pub struct Scan {
     /// Every plan made from this scan carries it, and the executor checks the plan's system objects
     /// against it (purge_exec::plan_in::unbound_objects).
     pub fingerprint: Arc<Fingerprint>,
-    /// The one live plan of this scan, as raw [`purge_rpc::methods::PlanId`] bits (`0`: none). A second
-    /// `plan.create` of the same scan is refused until the plan is taken
-    /// ([`crate::plan::Plan::release`]).
-    live_plan: AtomicU64,
-    /// A run of the same program started: this scan describes the machine before it and can no longer
-    /// be planned (review M3-R2 S2).
-    spent: std::sync::atomic::AtomicBool,
+    pub(crate) agent: Option<crate::agent::Facts>,
+    /// A probe uses the scanner's scratch state. Only one proposal can use a scan at a time.
+    pub(crate) proposing: Mutex<()>,
+}
+
+pub(crate) struct Review {
+    pub(crate) doc: Arc<purge_plan::emit::ScanDoc>,
+    pub(crate) rev: u32,
+    pub(crate) annotate_calls: u32,
+    pub(crate) probe_calls: u32,
+    pub(crate) live_plan: Option<PlanId>,
+    pub(crate) spent: bool,
+}
+
+impl Review {
+    fn new(doc: purge_plan::emit::ScanDoc) -> Self {
+        Self {
+            doc: Arc::new(doc),
+            rev: 0,
+            annotate_calls: 0,
+            probe_calls: 0,
+            live_plan: None,
+            spent: false,
+        }
+    }
 }
 
 impl Scan {
+    pub(crate) fn review(&self) -> MutexGuard<'_, Review> {
+        self.review.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn snapshot(&self) -> (u32, Arc<purge_plan::emit::ScanDoc>) {
+        let review = self.review();
+        (review.rev, Arc::clone(&review.doc))
+    }
+
+    pub(crate) fn doc(&self) -> Arc<purge_plan::emit::ScanDoc> {
+        self.snapshot().1
+    }
+
     /// A scan over `doc` and `fingerprint` for a test that seeds the tables.
     #[cfg(test)]
     pub(crate) fn for_test(
@@ -108,43 +136,48 @@ impl Scan {
                 .map(|root| root.path.clone())
                 .collect(),
             app_name: fingerprint.app.display_name.clone(),
-            doc,
+            review: Mutex::new(Review::new(doc)),
             mode: ScanMode::Post,
-            counts: BandCounts::default(),
             warnings: Vec::new(),
             baseline_trust: BaselineTrust::None,
             session: None,
             program: fingerprint.app.program_id.clone(),
             user_sid: user_sid.to_owned(),
             fingerprint: Arc::new(fingerprint),
-            live_plan: AtomicU64::new(0),
-            spent: std::sync::atomic::AtomicBool::new(false),
+            agent: None,
+            proposing: Mutex::new(()),
         }
     }
 
-    /// Claims the scan for `plan`, unless another live plan holds it.
-    pub fn claim(&self, plan: purge_rpc::methods::PlanId) -> bool {
-        self.live_plan
-            .compare_exchange(0, plan.bits(), Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+    /// Claims the scan only if it still describes the plan that was just bound.
+    pub(crate) fn claim(&self, rev: u32, plan: PlanId) -> bool {
+        let mut review = self.review();
+        if review.spent || review.rev != rev || review.live_plan.is_some() {
+            return false;
+        }
+        review.live_plan = Some(plan);
+        true
     }
 
     /// Releases the scan when `plan` is the live plan (a taken plan releases it; an older id does not
     /// take a newer plan's place).
     pub fn release(&self, plan: purge_rpc::methods::PlanId) -> bool {
-        self.live_plan
-            .compare_exchange(plan.bits(), 0, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+        let mut review = self.review();
+        if review.live_plan != Some(plan) {
+            return false;
+        }
+        review.live_plan = None;
+        true
     }
 
     /// Whether a run of this scan's program has started: the scan describes the machine before it.
     pub fn spent(&self) -> bool {
-        self.spent.load(Ordering::SeqCst)
+        self.review().spent
     }
 
     /// Marks the scan spent (a run of its program started; no plan can be made from it again).
     pub fn spend(&self) {
-        self.spent.store(true, Ordering::SeqCst);
+        self.review().spent = true;
     }
 }
 
@@ -198,7 +231,7 @@ pub(crate) fn handle<H: FlowHandler>(
     // M4-PROFILES: other users' leftovers are listed only when asked for (F5), as report-only rows.
     let other_profiles = params.other_profiles();
     let machine = flow.machine();
-    let (fingerprint, mode, session, scanned) = match params {
+    let (fingerprint, mode, session, scanned, app) = match params {
         LeftoversScanParams::Session(params) => {
             let session = ctx.tables().sessions.get(params.session_id)?;
             let mode = session_mode(&session, params.forced);
@@ -210,7 +243,8 @@ pub(crate) fn handle<H: FlowHandler>(
             } else {
                 engine_scan_without_uninstaller(ctx, machine, &fingerprint, other_profiles)?
             };
-            (fingerprint, mode, Some(params.session_id), scanned)
+            let app = session.agent_app.clone();
+            (fingerprint, mode, Some(params.session_id), scanned, app)
         }
         LeftoversScanParams::Stored(params) => {
             // A folder scan never writes a fingerprint, so its id never has a stored one.
@@ -228,11 +262,13 @@ pub(crate) fn handle<H: FlowHandler>(
                 ScanMode::External,
                 other_profiles,
             )?;
-            (fingerprint, ScanMode::External, None, scanned)
+            let app = crate::agent::app_facts(&fingerprint);
+            (fingerprint, ScanMode::External, None, scanned, app)
         }
         LeftoversScanParams::Path(params) => {
             let (fingerprint, scanned) = folder_scan(ctx, machine, &params, other_profiles)?;
-            (fingerprint, ScanMode::Forced, None, scanned)
+            let app = crate::agent::app_facts(&fingerprint);
+            (fingerprint, ScanMode::Forced, None, scanned, app)
         }
     };
     if ctx.cancelled() {
@@ -256,10 +292,21 @@ pub(crate) fn handle<H: FlowHandler>(
         .collect();
     let baseline_trust = scanned.baseline_trust;
     let app_name = fingerprint.app.display_name.clone();
+    let agent = scanned
+        .context
+        .filter(|_| crate::refresh::is_record_of(&fingerprint, ctx.user_sid()))
+        .and_then(|context| {
+            let redact = crate::agent::redact_env(machine.sources(), &context, ctx.user_sid())?;
+            Some(crate::agent::Facts {
+                context,
+                redact,
+                residue: scanned.residue,
+                app,
+            })
+        });
     let scan = Scan {
-        doc: scanned.built.scan,
+        review: Mutex::new(Review::new(scanned.built.scan)),
         mode,
-        counts,
         warnings: warnings.clone(),
         baseline_trust,
         session,
@@ -268,8 +315,8 @@ pub(crate) fn handle<H: FlowHandler>(
         program_roots,
         user_sid: ctx.user_sid().to_owned(),
         fingerprint: Arc::new(fingerprint),
-        live_plan: AtomicU64::new(0),
-        spent: std::sync::atomic::AtomicBool::new(false),
+        agent,
+        proposing: Mutex::new(()),
     };
     let scan_id = ctx.add_scan(scan)?;
     ctx.mark(TimingName::ScanComplete);
@@ -294,6 +341,7 @@ pub(crate) fn scan_settings(
 ) -> pipeline::Settings {
     pipeline::Settings {
         other_profiles,
+        retain_scan_context: true,
         ..settings.clone()
     }
 }
@@ -462,7 +510,7 @@ pub(crate) fn check_unique(doc: &purge_plan::emit::ScanDoc) -> Result<(), ErrorO
 }
 
 /// Candidates per band, over the scan's top-level items.
-fn band_counts(doc: &purge_plan::emit::ScanDoc) -> BandCounts {
+pub(crate) fn band_counts(doc: &purge_plan::emit::ScanDoc) -> BandCounts {
     let mut counts = BandCounts::default();
     for candidate in &doc.items {
         let Some(decision) = &candidate.decision else {
@@ -488,14 +536,15 @@ pub(crate) fn candidates<H: FlowHandler>(
     params: &CandidatesParams,
 ) -> Result<Value, ErrorObject> {
     let slot = ctx.tables().scans.get(params.scan_id)?;
-    check_unique(&slot.scan.doc)?;
-    let total = slot.scan.doc.items.len();
+    let doc = slot.scan.doc();
+    check_unique(&doc)?;
+    let total = doc.items.len();
     let start = usize::try_from(params.offset)
         .unwrap_or(usize::MAX)
         .min(total);
     let limit = usize::from(params.limit.get());
     let end = start.saturating_add(limit).min(total);
-    let items: Vec<CandidateRow> = slot.scan.doc.items[start..end].iter().map(row).collect();
+    let items: Vec<CandidateRow> = doc.items[start..end].iter().map(row).collect();
     serde_json::to_value(CandidatesPage {
         total: u32::try_from(total).unwrap_or(u32::MAX),
         offset: u32::try_from(start).unwrap_or(u32::MAX),
@@ -510,19 +559,22 @@ pub(crate) fn explain<H: FlowHandler>(
     params: &ExplainParams,
 ) -> Result<Value, ErrorObject> {
     let slot = ctx.tables().scans.get(params.scan_id)?;
-    check_unique(&slot.scan.doc)?;
+    let doc = slot.scan.doc();
+    check_unique(&doc)?;
     let wanted = CandidateId(params.candidate_id.to_string());
-    let candidate = slot
-        .scan
-        .doc
+    let candidate = doc
         .items
         .iter()
-        .chain(&slot.scan.doc.absorbed)
+        .chain(&doc.absorbed)
         .find(|candidate| candidate.id == wanted)
         .ok_or_else(|| gone(IdKind::Candidate))?;
     let owner = &candidate.owner.display_name;
     let mut evidence = Vec::new();
-    for line in &candidate.evidence {
+    for line in candidate
+        .evidence
+        .iter()
+        .filter(|line| crate::agent::note_visible(candidate, line))
+    {
         evidence.extend(explain::evidence_lines(line, owner));
     }
     let blockers = candidate
@@ -577,6 +629,12 @@ fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
         warnings.push(Warning {
             code: row_mark::NEW_SCANNER.to_owned(),
             message: explain::note_line(explain::Note::ScannerNotValidated).to_owned(),
+        });
+    }
+    if candidate.origin == purge_model::Origin::ProbeAgent {
+        warnings.push(Warning {
+            code: "ProbeAgent".into(),
+            message: crate::consent::text::ASSISTANT_SUGGESTION.into(),
         });
     }
     // M4-KB-MATCH (F6): found by a knowledge pack, or kept by one.

@@ -41,7 +41,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use purge_engine::pipeline::Settings;
 use purge_model::ProgramId;
@@ -348,6 +348,7 @@ pub struct Ctx<'a, H: Handler> {
     request: RequestId,
     cancel: &'a AtomicBool,
     marks: &'a RequestMarks,
+    probe_deadline: Option<Instant>,
 }
 
 /// Whether a notification is a `*.progress` line (the request's first one is a timing mark).
@@ -363,6 +364,16 @@ fn is_progress(notification: &ServerNotification) -> bool {
 }
 
 impl<H: Handler> Ctx<'_, H> {
+    /// Probe results are one batch. Keep fast answers and early errors behind the same floor.
+    pub(crate) fn wait_for_probe_answer(&self) {
+        if let Some(deadline) = self.probe_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+        }
+    }
+
     /// The request being run: progress notifications carry it as `request`.
     pub fn request(&self) -> RequestId {
         self.request
@@ -1006,6 +1017,8 @@ impl<H: Handler> Core<H> {
         let thread_cancel = cancel.clone();
         let shared = self.shared.clone();
         let handler = self.handler.clone();
+        let probe_deadline = (method == Method::AgentProbesSubmit)
+            .then(|| Instant::now() + purge_rpc::assist::PROBE_ANSWER_MIN);
         let started = std::thread::Builder::new()
             .name(format!("purge-broker-{}", spec.name))
             .spawn(move || {
@@ -1015,12 +1028,14 @@ impl<H: Handler> Core<H> {
                     request: id,
                     cancel: &thread_cancel,
                     marks: &marks,
+                    probe_deadline,
                 };
                 let result =
                     std::panic::catch_unwind(AssertUnwindSafe(|| handler.call(&ctx, call)))
                         .unwrap_or_else(|_| {
                             Err(ErrorObject::runtime("the request failed internally"))
                         });
+                ctx.wait_for_probe_answer();
                 // First the end of the job, then its answer: the client can only send its next
                 // request after it has read the answer, so the supervisor has by then seen that no
                 // request runs (a request sent at once is not `busy`).

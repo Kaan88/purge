@@ -2155,8 +2155,10 @@ dependencies = [
  "purge-plan",
  "purge-policy",
  "purge-rpc",
+ "purge-scan",
  "purge-source",
  "purge-win",
+ "serde",
  "serde_json",
  "winit",
 ]

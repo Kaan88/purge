@@ -43,6 +43,7 @@ pub mod undo;
 #[cfg(test)]
 mod undo_tests;
 
+mod agent;
 pub mod args;
 pub mod baseline;
 pub mod consent;

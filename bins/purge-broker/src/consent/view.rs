@@ -31,12 +31,12 @@ use purge_exec::expiry::{ExpiringBackup, ExpiringItem, ExpiryId};
 use purge_exec::plan_in::{BoundItem, BoundPlan, confirm_hash, selection_hash};
 use purge_inventory::quiet::QuietCommand;
 use purge_model::exec::op::{ExecOp, OpId, Sha256Hex};
-use purge_model::{Band, Candidate, CandidateId, Category, Target};
+use purge_model::{Band, Candidate, CandidateId, Category, Origin, Target};
 use purge_rpc::methods::{ConfirmCode, RestorePoint};
 
 use super::text::{
-    BULLET, Flags, MARK, SEP, Shown, Stamp, count, grouped, quote, quote_line, quote_line_name,
-    quote_name, shown, size,
+    ASSISTANT_SUGGESTION, BULLET, Flags, MARK, SEP, Shown, Stamp, count, grouped, quote,
+    quote_line, quote_line_name, quote_name, shown, size,
 };
 
 /// Entries on one page of the attention list.
@@ -101,6 +101,8 @@ pub enum Reason {
     Inside,
     /// The user ticked it; Purge did not choose it as Safe.
     NotChosen,
+    /// The assistant named the place; Purge found the item there.
+    Suggested,
     /// Over 1 GB.
     Large,
     /// It cannot be put back.
@@ -122,6 +124,7 @@ impl Reason {
             Reason::UserData => "user data",
             Reason::Inside => "contains items that need attention, listed separately",
             Reason::NotChosen => "ticked by you, not chosen by Purge",
+            Reason::Suggested => ASSISTANT_SUGGESTION,
             Reason::Large => "over 1 GB",
             Reason::Irreversible => "cannot be put back",
             Reason::Conflict(ConflictKind::WillOverwrite) => {
@@ -629,6 +632,9 @@ fn descendants<'a>(plan: &'a BoundPlan, candidate: &'a Candidate) -> Vec<&'a Can
 fn child_row(child: &Candidate, rules: Rules) -> (Option<Entry>, Flags) {
     let child_target = target_text(&child.target);
     let mut reasons = Vec::new();
+    if child.origin == Origin::ProbeAgent {
+        reasons.push(Reason::Suggested);
+    }
     if rules.user_data && purge_plan::collapse::is_user_data(child) {
         reasons.push(Reason::UserData);
     }
@@ -691,7 +697,8 @@ fn build_rows(
             (Verb::Exec, None) => VERB_SKIPPED,
         };
         let decision = candidate.decision.as_ref();
-        let chosen = decision.is_some_and(|d| d.band == Band::Safe && d.preselected);
+        let suggested = candidate.origin == Origin::ProbeAgent;
+        let chosen = !suggested && decision.is_some_and(|d| d.band == Band::Safe && d.preselected);
         let irreversible = acts && op.is_some_and(ExecOp::is_irreversible);
 
         // What goes with the item: the absorbed children, and every other candidate of the document
@@ -728,6 +735,9 @@ fn build_rows(
         }
         if rules.not_chosen && !chosen {
             reasons.push(Reason::NotChosen);
+        }
+        if suggested {
+            reasons.push(Reason::Suggested);
         }
         if rules.large && candidate.size_bytes.is_some_and(|b| b > LARGE_BYTES) {
             reasons.push(Reason::Large);

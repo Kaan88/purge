@@ -21,6 +21,7 @@ purge-harvest.workspace = true
 # The MSI table cache's format, for the cache in the store's checked `fp\msitables` (msitables.rs).
 purge-index.workspace = true
 purge-rpc.workspace = true
+purge-scan.workspace = true
 purge-win = { workspace = true, features = ["write"] }
 serde_json.workspace = true
 # The consent dialog drawn with Purge's own toolkit (src/consent/toolkit; `--consent toolkit`): the
@@ -45,6 +46,7 @@ required-features = ["toolkit-consent"]
 
 [dev-dependencies]
 purge-plan.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true

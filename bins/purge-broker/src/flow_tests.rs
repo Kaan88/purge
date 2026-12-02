@@ -475,7 +475,7 @@ impl Broker {
         join.join().unwrap()
     }
 
-    fn plan(&self) -> Arc<crate::plan::Plan> {
+    pub(crate) fn plan(&self) -> Arc<crate::plan::Plan> {
         self.plans.lock().unwrap().last().cloned().expect("a plan")
     }
 
@@ -561,8 +561,8 @@ fn refusal_ids(reply: &Value) -> Vec<String> {
 }
 
 /// The first top-level item a plan can select.
-pub(crate) fn first_selectable(scan: &crate::scan::Scan) -> &Candidate {
-    scan.doc
+pub(crate) fn first_selectable(scan: &crate::scan::Scan) -> Candidate {
+    scan.doc()
         .items
         .iter()
         .find(|candidate| {
@@ -580,6 +580,7 @@ pub(crate) fn first_selectable(scan: &crate::scan::Scan) -> &Candidate {
                 .is_ok()
         })
         .expect("the scan has a selectable item")
+        .clone()
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1512,7 +1513,7 @@ fn plan_create_holds_the_frozen_plan_the_response_describes() {
         plan.bound().scan().plan_hash,
         reply["result"]["plan_hash"].as_str().unwrap()
     );
-    assert_eq!(plan.bound().scan().plan_hash, b.scan().scan.doc.plan_hash);
+    assert_eq!(plan.bound().scan().plan_hash, b.scan().scan.doc().plan_hash);
     assert_eq!(plan.bound().items().len(), 1);
     assert_eq!(
         plan.bound().scan().items[plan.bound().items()[0].index]
@@ -1645,7 +1646,7 @@ fn plan_create_refuses_ids_that_are_not_of_this_scan() {
     let scan = scan_session(&c, 3, &session, true);
     let scan_id = scan["result"]["scan_id"].as_str().unwrap().to_owned();
     let unknown = CandidateRef::from_bits(0xabcd).to_string();
-    let absorbed = b.scan().scan.doc.absorbed.first().map(|c| c.id.0.clone());
+    let absorbed = b.scan().scan.doc().absorbed.first().map(|c| c.id.0.clone());
     let mut selection = vec![unknown.as_str()];
     if let Some(id) = absorbed.as_deref() {
         selection.push(id);
@@ -1677,7 +1678,7 @@ fn plan_create_refuses_a_blocked_item() {
     let blocked = b
         .scan()
         .scan
-        .doc
+        .doc()
         .items
         .iter()
         .find(|candidate| {
@@ -1827,7 +1828,7 @@ fn the_broker_scan_equals_the_cli_scan() {
         &mut |_| {},
     )
     .expect("the CLI scan runs");
-    assert_eq!(broker_scan.scan.doc, cli.built.scan);
+    assert_eq!(*broker_scan.scan.doc(), cli.built.scan);
     c.close();
     b.exit(SECS);
 }
@@ -2085,7 +2086,7 @@ fn another_users_install_keeps_a_shared_root_without_the_flag() {
     let offered = alone
         .scan()
         .scan
-        .doc
+        .doc()
         .items
         .iter()
         .filter(|candidate| in_broker_dir(candidate))
@@ -2111,13 +2112,8 @@ fn another_users_install_keeps_a_shared_root_without_the_flag() {
     let scan = scan_after_uninstall(&b, &c, false);
     let scan_id = scan["result"]["scan_id"].as_str().unwrap().to_owned();
     let slot = b.scan();
-    let in_dir: Vec<&Candidate> = slot
-        .scan
-        .doc
-        .items
-        .iter()
-        .filter(|c| in_broker_dir(c))
-        .collect();
+    let doc = slot.scan.doc();
+    let in_dir: Vec<&Candidate> = doc.items.iter().filter(|c| in_broker_dir(c)).collect();
     // The harvest refused the shared directory as a root (another user's install is in it), so
     // nothing offers it whole; whatever is found in it is kept.
     assert!(!root_of(&slot.scan), "{:?}", slot.scan.fingerprint.roots);
@@ -2149,7 +2145,7 @@ fn another_users_install_keeps_a_shared_root_without_the_flag() {
         "{rows:?}"
     );
     assert!(
-        !slot.scan.doc.items.iter().any(|candidate| candidate
+        !slot.scan.doc().items.iter().any(|candidate| candidate
             .blockers
             .iter()
             .any(|b| matches!(b, purge_model::Blocker::OtherProfile { .. }))),

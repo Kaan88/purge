@@ -108,6 +108,7 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
     };
     let slot = ctx.tables().scans.get(scan_id)?;
     let scan = &slot.scan;
+    let (rev, doc) = scan.snapshot();
     if scan.spent() {
         return Err(plan_refused(vec![Refusal {
             candidate_id: None,
@@ -122,13 +123,12 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
             reason: "the uninstall session of this scan is gone; scan again".into(),
         }]));
     }
-    check_unique(&scan.doc)?;
+    check_unique(&doc)?;
 
     // The ids this request names, in the selection's own order (the hash sorts them).
     let mut ids: Vec<CandidateId> = match &selection {
         Selection::Ids(ids) => ids.clone(),
-        Selection::Preselected => scan
-            .doc
+        Selection::Preselected => doc
             .items
             .iter()
             .filter(|candidate| is_preselected(candidate))
@@ -147,14 +147,10 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
     // Every id must be a top-level item of *this* scan. Absorbed candidates ride with their parent.
     let mut refusals = Vec::new();
     for id in &ids {
-        if scan.doc.items.iter().any(|candidate| &candidate.id == id) {
+        if doc.items.iter().any(|candidate| &candidate.id == id) {
             continue;
         }
-        let absorbed = scan
-            .doc
-            .absorbed
-            .iter()
-            .any(|candidate| &candidate.id == id);
+        let absorbed = doc.absorbed.iter().any(|candidate| &candidate.id == id);
         refusals.push(Refusal {
             candidate_id: CandidateRef::try_from(id).ok(),
             reason: if absorbed {
@@ -168,10 +164,10 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         return Err(plan_refused(refusals));
     }
 
-    let plan_hash: Sha256Hex = scan.doc.plan_hash.parse().map_err(|_| {
+    let plan_hash: Sha256Hex = doc.plan_hash.parse().map_err(|_| {
         plan_refused(vec![Refusal {
             candidate_id: None,
-            reason: PlanRefusal::PlanHashForm(scan.doc.plan_hash.clone()).to_string(),
+            reason: PlanRefusal::PlanHashForm(doc.plan_hash.clone()).to_string(),
         }])
     })?;
     let settings = ExecSettings {
@@ -189,7 +185,7 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
     loop {
         let selection_hash = plan_in::selection_hash(current.iter());
         let request = ExecRequest {
-            scan: scan.doc.clone(),
+            scan: (*doc).clone(),
             confirm: plan_in::confirm_hash(plan_hash, selection_hash).to_string(),
             selection: Selection::Ids(current.clone()),
             allow_irreversible,
@@ -295,11 +291,11 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         warnings: scan.warnings.clone(),
     };
     let plan_id = ctx.tables().plans.insert(plan)?;
-    if !scan.claim(plan_id) {
+    if !scan.claim(rev, plan_id) {
         ctx.tables().plans.remove(plan_id);
         return Err(plan_refused(vec![Refusal {
             candidate_id: None,
-            reason: "a plan of this scan exists already; execute it or scan again".into(),
+            reason: "the scan changed or a plan of it exists already; review the scan again".into(),
         }]));
     }
     ctx.mark(TimingName::PlanReady);
@@ -317,10 +313,11 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
 }
 
 fn is_preselected(candidate: &Candidate) -> bool {
-    candidate
-        .decision
-        .as_ref()
-        .is_some_and(|decision| decision.band == Band::Safe && decision.preselected)
+    candidate.origin != purge_model::Origin::ProbeAgent
+        && candidate
+            .decision
+            .as_ref()
+            .is_some_and(|decision| decision.band == Band::Safe && decision.preselected)
 }
 
 fn plan_refused(refusals: Vec<Refusal>) -> ErrorObject {
@@ -380,7 +377,9 @@ fn attention_item(bound: &BoundPlan, entry: &view::Entry) -> Option<AttentionIte
             Reason::EscapedName | Reason::ShortenedName | Reason::LookAlikeName => {
                 Some(AttentionReason::Name)
             }
-            Reason::Conflict(_) => None,
+            // Suggested rows already carry NotPreselected on the plan RPC. The consent dialog
+            // adds its own fixed origin mark, without extending the plan DTO.
+            Reason::Conflict(_) | Reason::Suggested => None,
         })
         .collect();
     Some(AttentionItem {

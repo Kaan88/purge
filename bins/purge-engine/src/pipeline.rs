@@ -194,6 +194,8 @@ pub struct Settings {
     /// default; the broker sets it from `leftovers.scan`'s `other_profiles`. The protection of other
     /// users' programs does not depend on it.
     pub other_profiles: bool,
+    /// Keep the inputs to a completed scan for read-only assistant probes in the broker.
+    pub retain_scan_context: bool,
 }
 
 /// Where the directories an elevated engine trusts must lie ([`Settings::volume_rule`]).
@@ -1834,6 +1836,64 @@ pub struct Scanned {
     /// ([`DecideCtx::baseline_trust`](purge_plan::decide::DecideCtx)). The broker reports it as
     /// `leftovers.scan`'s `baseline_trust`.
     pub baseline_trust: BaselineTrust,
+    /// Scan inputs retained for the broker only; the CLI does not keep the scanner indexes.
+    pub context: Option<std::sync::Arc<ScanContext>>,
+}
+
+/// Owned inputs of the original scanner and decision contexts. A directed scan borrows these
+/// inputs rather than rebuilding a different inventory, baseline or guard on the request path.
+#[derive(Debug)]
+pub struct ScanContext {
+    /// The app as matched by the original scanners.
+    pub app: AppIdentityView,
+    /// The guard shared by the original scanners.
+    pub guard: GuardEnv,
+    /// The deny-list compiled for that guard, including the other apps' roots.
+    pub deny: DenyList,
+    /// The scan user's environment.
+    pub env: BTreeMap<String, String>,
+    other_apps: OtherApps,
+    baseline: BaselineView,
+    ext: ScanExt,
+    mode: ScanMode,
+    verify_gone: Option<VerifyGone>,
+    baseline_trust: BaselineTrust,
+    m1b: M1bDecide,
+}
+
+impl ScanContext {
+    /// The original scan inputs with live sources for reading the newly named place.
+    pub fn scan<'a>(&'a self, sources: Sources<'a>, fp: &'a Fingerprint) -> ScanCtx<'a> {
+        ScanCtx {
+            reg: sources.reg,
+            fs: sources.fs,
+            sys: sources.sys,
+            fp,
+            baseline: &self.baseline,
+            mode: self.mode,
+            verify_gone: self.verify_gone,
+            env: &self.env,
+            guard: &self.guard,
+            other_apps: &self.other_apps,
+            limits: ScanLimits::default(),
+            ext: &self.ext,
+        }
+    }
+
+    /// The original decision context, bound to the broker's checked scan user.
+    pub fn decide<'a>(&'a self, user_sid: &'a str) -> DecideCtx<'a> {
+        DecideCtx {
+            user_sid: Some(user_sid),
+            baseline_trust: self.baseline_trust,
+            m1b: self.m1b.clone(),
+            ..DecideCtx::new(
+                &self.deny,
+                self.mode,
+                self.verify_gone
+                    .unwrap_or_else(|| VerifyGone::new(false, false, false)),
+            )
+        }
+    }
 }
 
 /// The plan's default app id: the ARP key name, lowercased.
@@ -3206,6 +3266,22 @@ fn run_scan_threads<'scope, 'env>(
     }
     let built = build(app_id, candidates.clone(), &decide);
     let residue = ctx.residue_doc(&built.scan.plan_hash, &candidates, ext.take_unknown());
+    let m1b = decide.m1b;
+    let context = settings.retain_scan_context.then(|| {
+        std::sync::Arc::new(ScanContext {
+            app,
+            guard,
+            deny,
+            env,
+            other_apps,
+            baseline: baseline.view.clone(),
+            ext,
+            mode,
+            verify_gone,
+            baseline_trust,
+            m1b,
+        })
+    });
     step.done(&format!(
         "scan: plan with {} item(s), hash {}",
         built.plan.items.len(),
@@ -3218,6 +3294,7 @@ fn run_scan_threads<'scope, 'env>(
         residue,
         warnings: warnings.into_iter().map(ScanWarning::classify).collect(),
         baseline_trust,
+        context,
     })
 }
 
