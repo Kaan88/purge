@@ -42,6 +42,9 @@ pub const BULLET: &str = "\u{2022}";
 /// Separates the parts of a line.
 pub const SEP: &str = " \u{b7} ";
 
+/// The fixed mark for a leftover found by an assistant-directed probe.
+pub(crate) const ASSISTANT_SUGGESTION: &str = "suggested by the assistant";
+
 /// The most characters of one path component or name that are shown.
 pub const NAME_CUT: usize = 80;
 /// The most characters a whole shown text holds before its middle is left out.

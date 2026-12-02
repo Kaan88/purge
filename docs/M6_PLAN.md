@@ -21,7 +21,7 @@ four things, none of which removes anything or ticks anything:
 
 | The assistant can | What happens in Purge |
 |---|---|
-| **Give an opinion on unproven items** ("this looks like part of Windows", "this looks like the app's") | A note on the item. "Looks like Windows" moves the item one band down. "Looks like the app's" changes nothing but the note |
+| **Give an opinion on unproven items** ("this looks like part of Windows", "this looks like the app's") | A display-only note on the item. Opinions leave tier, band, score and ticks as they were |
 | **Suggest places to look** ("check `%APPDATA%\Foo`") | The engine examines the place with its own rules. Either it finds its own evidence and lists the item, **unticked**, marked as suggested, or it refuses and says why ("still used by Thunderbird") |
 | **Warn about a ticked item** ("this may be your data") | The item is unticked, with a "Tick again" button |
 | **Answer a question** ("why was this kept?") | Text in the assistant's pane only, labelled as the assistant's words |
@@ -194,13 +194,15 @@ is unaffected, and the scan, the bands and the plan never wait for the assistant
 | Method | Set | In → out |
 |---|---|---|
 | `agent.view {scan_id}` | Read | → `AgentView` |
-| `agent.annotate {scan_id, rev, advice}` | Propose | → `{rev, applied[], dropped[{id, why}], changed[]}` |
+| `agent.annotate {scan_id, rev, advice}` | Propose | → `{rev, applied[], dropped[{id, why}], changed: []}`. The UI uses `applied` for notes and `rev` to reload; `changed` is reserved |
 | `agent.probes_submit {scan_id, rev, probes}` ⇢ `scan.progress` | Propose, cancellable | → `{rev, verdicts[{probe_id, verdict}]}` |
 
 - A scan gets a revision number; a call with a stale `rev`, or for a scan that has a plan in progress, is refused.
   After a change the UI reloads the candidates it shows.
 - Limits per scan: 4 `annotate` calls, 4 `probes_submit` calls, 16 probes each. The elevated broker does bounded
   work for a medium caller.
+- The broker batches dispatched probe results and rounds the wait up to a whole second since dispatch,
+  with a one-second minimum. The outside-client bridge uses the same pacing, including its own early errors.
 - **No `plan.flag`, no `signature.propose`, no `propose_selection`.** What is ticked is the UI's state until
   `plan.create`, so a warning that unticks needs no broker call. Signatures are deferred (section 6). A selection
   proposed by an agent would be preselection under another name.
@@ -278,7 +280,7 @@ service address and, where the preview is on, the user's "Send" for exactly this
 
 | # | Invariant | Enforced in | Tests |
 |---|---|---|---|
-| A1 | Nothing the assistant sends raises a band, ticks an item, removes a blocker or makes an item Safe | `residue::apply` (appends an `Ai` note only), `purge-policy` (`Tier::Ai` never scored; negative note → one band down), `band.rs` (`ProbeAgent` never preselected) | Existing policy and residue tests, plus one in the broker over generated `AdviceDoc`s and `ProbeDoc`s: for every candidate present before, band after ≤ band before, `preselected` after implies before, blockers after ⊇ before; no new candidate is preselected |
+| A1 | Nothing the assistant sends raises a band, ticks an item, removes a blocker or makes an item Safe | The broker appends zero-weight `Ai` notes without changing decisions; `purge-policy` keeps `ProbeAgent` rows at most Likely and unticked | Existing policy and residue tests, plus a broker test over generated `AdviceDoc`s and `ProbeDoc`s: for every candidate present before, band after ≤ band before, `preselected` after implies before, blockers after ⊇ before; no new candidate is preselected |
 | A2 | A suggestion becomes a candidate only on the engine's own evidence; the hard blocks hold | `purge-scan::probe`, `purge-plan::decide`, `purge-guard` | Suggestions at `%WINDIR%`, `C:\Program Files` itself, another installed app's root, a baseline key, a structural container, a path with `..` or a wildcard: each `rejected` with its rule id, no candidate. A suggestion at an unrelated existing folder: `PROBE-NO-EVIDENCE` |
 | A3 | The UI never ticks on the assistant's word | `purge-ui-model/assist` has no tick request | For generated outcomes fed to the model, the selected set never grows; "Tick again" only restores what the same warning unticked |
 | A4 | The broker's consent dialog names every assistant-suggested item | `bins/purge-broker/src/consent/view.rs`, `text.rs`, both renderers | Consent tests with `ProbeAgent` items: each listed with the mark; the verification checkbox is required |

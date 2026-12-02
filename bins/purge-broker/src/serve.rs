@@ -40,8 +40,8 @@ use std::io::{self, BufReader, Read};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use purge_engine::pipeline::Settings;
 use purge_model::ProgramId;
@@ -348,6 +348,7 @@ pub struct Ctx<'a, H: Handler> {
     request: RequestId,
     cancel: &'a AtomicBool,
     marks: &'a RequestMarks,
+    probe_pace: Option<(Instant, Once)>,
 }
 
 /// Whether a notification is a `*.progress` line (the request's first one is a timing mark).
@@ -363,6 +364,18 @@ fn is_progress(notification: &ServerNotification) -> bool {
 }
 
 impl<H: Handler> Ctx<'_, H> {
+    /// Pace once: before publishing a probe result, or at dispatch exit for an early error.
+    pub(crate) fn wait_for_probe_answer(&self) {
+        if let Some((started, once)) = &self.probe_pace {
+            once.call_once(|| {
+                let remaining = purge_rpc::assist::probe_answer_delay(started.elapsed());
+                if !remaining.is_zero() {
+                    std::thread::sleep(remaining);
+                }
+            });
+        }
+    }
+
     /// The request being run: progress notifications carry it as `request`.
     pub fn request(&self) -> RequestId {
         self.request
@@ -1006,6 +1019,8 @@ impl<H: Handler> Core<H> {
         let thread_cancel = cancel.clone();
         let shared = self.shared.clone();
         let handler = self.handler.clone();
+        let probe_pace =
+            (method == Method::AgentProbesSubmit).then(|| (Instant::now(), Once::new()));
         let started = std::thread::Builder::new()
             .name(format!("purge-broker-{}", spec.name))
             .spawn(move || {
@@ -1015,12 +1030,14 @@ impl<H: Handler> Core<H> {
                     request: id,
                     cancel: &thread_cancel,
                     marks: &marks,
+                    probe_pace,
                 };
                 let result =
                     std::panic::catch_unwind(AssertUnwindSafe(|| handler.call(&ctx, call)))
                         .unwrap_or_else(|_| {
                             Err(ErrorObject::runtime("the request failed internally"))
                         });
+                ctx.wait_for_probe_answer();
                 // First the end of the job, then its answer: the client can only send its next
                 // request after it has read the answer, so the supervisor has by then seen that no
                 // request runs (a request sent at once is not `busy`).

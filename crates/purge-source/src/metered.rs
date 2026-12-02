@@ -389,6 +389,10 @@ impl FileSystemSource for MeteredFileSystem<'_> {
             .time(Op::FsVolumeInfo, none, || self.inner.volume_info(path))
     }
 
+    fn on_local_fixed_drive(&self, root: &str) -> bool {
+        self.inner.on_local_fixed_drive(root)
+    }
+
     fn version_info(&self, path: &str) -> SourceResult<Option<VersionInfo>> {
         self.meter
             .time(Op::FsVersionInfo, none, || self.inner.version_info(path))

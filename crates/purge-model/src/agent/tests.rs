@@ -1331,6 +1331,13 @@ fn the_canary_view_holds_no_name_host_sid_or_address() {
     v.validate().unwrap();
     assert_eq!(v.items.len() + v.kept.len(), candidates.len());
     let text = serde_json::to_string_pretty(&v).unwrap();
+    assert!(v.items.iter().any(|item| item.kind == ViewKind::Segment));
+    assert!(
+        v.items
+            .iter()
+            .chain(&v.kept)
+            .all(|item| item.segment.is_none())
+    );
     let lower = text.to_lowercase();
     let folded: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
     for secret in [

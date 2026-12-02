@@ -425,6 +425,7 @@ pub struct Session {
     pub program: ProgramId,
     /// Its display name, for messages.
     pub display_name: String,
+    pub(crate) agent_app: purge_model::agent::AppFacts,
     /// Where its uninstaller belongs (broker or medium).
     pub route: Route,
     /// Whether it has an uninstaller to run (M4 F1). When it has none, `commands` is empty, `run` and
@@ -562,6 +563,9 @@ impl Flow {
             PipeCall::LeftoversScan(params) => crate::scan::handle(self, ctx, params),
             PipeCall::ScanCandidates(params) => crate::scan::candidates(ctx, &params),
             PipeCall::CandidateExplain(params) => crate::scan::explain(ctx, &params),
+            PipeCall::AgentView(params) => crate::agent::view(ctx, params),
+            PipeCall::AgentAnnotate(params) => crate::agent::annotate(ctx, params),
+            PipeCall::AgentProbesSubmit(params) => crate::agent::probes(self, ctx, params),
             PipeCall::PlanCreate(params) => crate::plan::create(self, ctx, params),
             PipeCall::FingerprintsRefresh(params) => crate::refresh::refresh(self, ctx, &params),
             PipeCall::FingerprintsState(_) => crate::refresh::state(self, ctx),
@@ -720,6 +724,12 @@ fn prepare<H: FlowHandler>(
         let session_id = ctx.tables().sessions.insert(Session {
             program: program.clone(),
             display_name: entry.display_name.clone(),
+            agent_app: purge_model::agent::AppFacts {
+                name: entry.display_name.clone(),
+                publisher: entry.publisher.clone(),
+                version: entry.version.clone(),
+                installer: entry.installer_kind,
+            },
             route,
             uninstaller,
             commands,
@@ -1142,6 +1152,7 @@ mod tests {
         Session {
             program,
             display_name: "App".into(),
+            agent_app: crate::agent::app_facts(&fingerprint),
             route: Route::Medium,
             uninstaller: UninstallerState::Present,
             commands: UninstallCommands::default(),

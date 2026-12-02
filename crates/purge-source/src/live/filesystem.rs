@@ -173,6 +173,10 @@ impl LiveFileSystem {
 }
 
 impl FileSystemSource for LiveFileSystem {
+    fn on_local_fixed_drive(&self, root: &str) -> bool {
+        purge_win::sid::on_local_fixed_drive(std::path::Path::new(root))
+    }
+
     fn metadata(&self, path: &str) -> SourceResult<FileMeta> {
         Self::meta_of(&win32_path(path)?)
     }

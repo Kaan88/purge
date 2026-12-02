@@ -30,9 +30,10 @@
 //!    left unticked, so it must not stay preselected. A delete-if-empty container that counted on the
 //!    parent being removed loses its `EmptyAfterPlan` again ([`crate::empty_after::revalidate`]).
 //! 2. **Absorb.** Every candidate that still has an absorbing ancestor moves under its outermost absorbing
-//!    ancestor: its id is appended to that ancestor's `children` and it leaves the top level. What is
-//!    absorbed is Safe itself, or merely short of evidence of its own (Likely or Weak on score alone); the
-//!    parent's proof of the whole tree covers it.
+//!    ancestor: its id is appended to that ancestor's `children` and it leaves the top level. The
+//!    emitted `children` lists are built from actual absorption, independent of scanner hints. What
+//!    is absorbed is Safe itself, or merely short of evidence of its own (Likely or Weak on score
+//!    alone); the parent's proof of the whole tree covers it.
 //!
 //!    Before that, a delete-if-empty container that holds something the plan does not list at all
 //!    (another product's key or folder, a value nobody claimed) is left out of the plan
@@ -292,15 +293,18 @@ pub fn collapse(mut decided: Vec<Candidate>, ctx: &DecideCtx<'_>) -> Collapsed {
                 .map(|(pi, _)| pi)
         })
         .collect();
+    // Scanner links can name rows that remain top-level. A bound plan's links may name only
+    // absorbed rows, so derive them from the same mapping as the two output lists.
+    for candidate in &mut decided {
+        candidate.children.clear();
+    }
     for (ci, parent) in absorber.iter().enumerate() {
         if let Some(pi) = *parent {
             if decided[ci].scanner == TRACE_SCANNER {
                 continue;
             }
             let id = decided[ci].id.clone();
-            if !decided[pi].children.contains(&id) {
-                decided[pi].children.push(id);
-            }
+            decided[pi].children.push(id);
         }
     }
     let mut out = Collapsed::default();
@@ -377,10 +381,10 @@ mod tests {
     /// §10.1, the BCU nested-delete sequence: a parent that is not Safe never absorbs.
     #[test]
     fn likely_parent_and_safe_child_are_both_listed() {
-        let out = run(vec![
-            named("parent", ROOT),
-            owned_path("child", r"C:\Program Files\App\app.exe"),
-        ]);
+        let child = owned_path("child", r"C:\Program Files\App\app.exe");
+        let mut parent = named("parent", ROOT);
+        parent.children.push(child.id.clone());
+        let out = run(vec![parent, child]);
         assert_eq!(ids(&out.top), ["parent", "child"]);
         assert!(out.absorbed.is_empty());
         assert_eq!(verdict(&out.top[0]), (Band::Likely, false));

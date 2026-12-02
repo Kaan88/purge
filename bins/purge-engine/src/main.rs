@@ -115,6 +115,7 @@ fn settings_from(facts: ProcessFacts) -> Settings {
         volume_rule,
         local_build: None,
         other_profiles: false,
+        retain_scan_context: false,
     }
 }
 

@@ -268,9 +268,11 @@ fn scan_folder(c: &crate::testkit::Client, id: u64, path: &str) -> (Value, usize
 /// no row the client is served carries a tick.
 fn assert_nothing_ticked(scan: &crate::scan::Scan) {
     assert_eq!(scan.mode, ScanMode::Forced);
-    assert_eq!(scan.counts.preselected, 0);
-    assert_eq!(scan.counts.safe, 0);
-    for candidate in scan.doc.items.iter().chain(&scan.doc.absorbed) {
+    let doc = scan.doc();
+    let counts = crate::scan::band_counts(&doc);
+    assert_eq!(counts.preselected, 0);
+    assert_eq!(counts.safe, 0);
+    for candidate in doc.items.iter().chain(&doc.absorbed) {
         let decision = candidate.decision.as_ref();
         assert!(
             decision.is_none_or(|d| d.band != Band::Safe && !d.preselected),
@@ -278,7 +280,7 @@ fn assert_nothing_ticked(scan: &crate::scan::Scan) {
             candidate.target
         );
     }
-    for candidate in &scan.doc.items {
+    for candidate in &doc.items {
         assert!(
             !crate::scan::row(candidate).preselected,
             "{:?}",
@@ -290,18 +292,17 @@ fn assert_nothing_ticked(scan: &crate::scan::Scan) {
 /// Whether some candidate carries Tier A evidence: the forced-mode rule, not a lack of evidence, is
 /// what keeps the scan from ticking it.
 fn has_tier_a(scan: &crate::scan::Scan) -> bool {
-    scan.doc
-        .items
+    let doc = scan.doc();
+    doc.items
         .iter()
-        .chain(&scan.doc.absorbed)
+        .chain(&doc.absorbed)
         .any(|c| c.evidence.iter().any(|e| e.tier == Tier::A && e.weight > 0))
 }
 
-fn targets<'a>(scan: &'a crate::scan::Scan, wanted: &Target) -> Vec<&'a Candidate> {
-    scan.doc
-        .items
+fn targets<'a>(doc: &'a purge_plan::emit::ScanDoc, wanted: &Target) -> Vec<&'a Candidate> {
+    doc.items
         .iter()
-        .chain(&scan.doc.absorbed)
+        .chain(&doc.absorbed)
         .filter(|c| &c.target == wanted)
         .collect()
 }
@@ -444,7 +445,8 @@ fn a_session_without_an_uninstaller_scans_forced_with_nothing_ticked() {
     let key = Target::RegKey {
         path: orphan_id().key_path(),
     };
-    let rows = targets(&slot.scan, &key);
+    let doc = slot.scan.doc();
+    let rows = targets(&doc, &key);
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0].scanner, OWN_UNINSTALL_KEY);
     let decision = rows[0].decision.as_ref().expect("decided");
@@ -453,9 +455,7 @@ fn a_session_without_an_uninstaller_scans_forced_with_nothing_ticked() {
         "{decision:?}"
     );
     assert!(
-        slot.scan
-            .doc
-            .items
+        doc.items
             .iter()
             .any(|c| c.target == key && !crate::scan::row(c).preselected),
         "the key is a row the client can tick"
@@ -465,7 +465,7 @@ fn a_session_without_an_uninstaller_scans_forced_with_nothing_ticked() {
     let dir = Target::Path {
         path: ORPHAN_DIR.to_owned(),
     };
-    let rows = targets(&slot.scan, &dir);
+    let rows = targets(&doc, &dir);
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert!(
         !rows[0].blockers.contains(&purge_model::Blocker::NotGone),
@@ -499,13 +499,12 @@ fn a_post_scan_offers_no_uninstall_key() {
     let scan = scan_session(&c, 4, &session, false);
     assert_eq!(scan["result"]["mode"], "post", "{scan}");
     let slot = b.scan();
+    let doc = slot.scan.doc();
     // The fixture's scripted run leaves the key in place; a post scan still does not offer it.
     assert!(
-        slot.scan
-            .doc
-            .items
+        doc.items
             .iter()
-            .chain(&slot.scan.doc.absorbed)
+            .chain(&doc.absorbed)
             .all(|c| c.scanner != OWN_UNINSTALL_KEY),
         "only a forced scan offers the Uninstall key"
     );
@@ -537,7 +536,8 @@ fn a_runnable_sessions_forced_scan_keeps_not_gone_on_its_root() {
     let check = |b: &Broker, when: &str| {
         let slot = b.scan();
         assert_nothing_ticked(&slot.scan);
-        let rows = targets(&slot.scan, &root);
+        let doc = slot.scan.doc();
+        let rows = targets(&doc, &root);
         assert!(!rows.is_empty(), "{when}: no row for the install root");
         for row in rows {
             assert!(
@@ -616,18 +616,18 @@ fn a_folder_scan_is_forced_with_nothing_ticked_and_the_folder_once() {
     let folder = Target::Path {
         path: PORTABLE.to_owned(),
     };
-    let rows = targets(scan, &folder);
+    let doc = scan.doc();
+    let rows = targets(&doc, &folder);
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert!(
-        scan.doc.items.iter().any(|c| c.target == folder),
+        doc.items.iter().any(|c| c.target == folder),
         "a top-level row"
     );
     assert!(!rows[0].decision.as_ref().is_some_and(|d| d.preselected));
     assert!(
-        scan.doc
-            .items
+        doc.items
             .iter()
-            .chain(&scan.doc.absorbed)
+            .chain(&doc.absorbed)
             .all(|c| c.scanner != OWN_UNINSTALL_KEY),
         "a folder has no Uninstall key"
     );
@@ -639,7 +639,7 @@ fn a_folder_scan_is_forced_with_nothing_ticked_and_the_folder_once() {
     assert_preselected_plan_is_empty(&c, 3, scan_id);
     // The folder row can be ticked by the user: a folder scan has no uninstall to verify, so the
     // install root does not wait for verify-gone (`ScanCtx::force_chosen`). It is still unticked.
-    let folder_row = scan.doc.items.iter().find(|c| c.target == folder).unwrap();
+    let folder_row = doc.items.iter().find(|c| c.target == folder).unwrap();
     assert!(
         !folder_row.blockers.contains(&purge_model::Blocker::NotGone),
         "{folder_row:#?}"
@@ -683,13 +683,8 @@ fn a_folder_row_is_blocked_while_a_process_runs_from_it() {
         path: PORTABLE.to_owned(),
     };
     let slot = b.scan();
-    let row = slot
-        .scan
-        .doc
-        .items
-        .iter()
-        .find(|c| c.target == folder)
-        .unwrap();
+    let doc = slot.scan.doc();
+    let row = doc.items.iter().find(|c| c.target == folder).unwrap();
     assert!(
         row.blockers.contains(&purge_model::Blocker::InUse),
         "{row:#?}"

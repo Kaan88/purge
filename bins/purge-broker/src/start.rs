@@ -141,6 +141,7 @@ impl<S> Started<S> {
             local_build: None,
             // Per scan, from `leftovers.scan` (`scan::scan_settings`).
             other_profiles: false,
+            retain_scan_context: false,
         }
     }
 }

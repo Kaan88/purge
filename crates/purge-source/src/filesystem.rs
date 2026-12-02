@@ -33,6 +33,12 @@ pub trait FileSystemSource: Send + Sync {
     /// The volume a path lives on.
     fn volume_info(&self, path: &str) -> SourceResult<VolumeInfo>;
 
+    /// Whether a plain drive root is a local fixed device. Unknown sources refuse by default.
+    /// Directed probes call this before inspecting any path components on the drive.
+    fn on_local_fixed_drive(&self, _root: &str) -> bool {
+        false
+    }
+
     /// The version resource of an executable; `Ok(None)` when it has none.
     fn version_info(&self, path: &str) -> SourceResult<Option<VersionInfo>>;
 

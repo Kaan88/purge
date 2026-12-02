@@ -129,37 +129,24 @@ fn item(
     residue: Option<&ResidueItem>,
     r: &mut Redactor<'_>,
 ) -> ViewItem {
-    let (kind, place, value_name, segment): (ViewKind, RedactedPath, _, _) = match &c.target {
-        Target::Path { path } => (ViewKind::Path, r.path(path), None, None),
-        Target::RegKey { path } => (ViewKind::Key, r.key(path), None, None),
+    let (kind, place, value_name): (ViewKind, RedactedPath, _) = match &c.target {
+        Target::Path { path } => (ViewKind::Path, r.path(path), None),
+        Target::RegKey { path } => (ViewKind::Key, r.key(path), None),
         Target::RegValue { path, name } | Target::RegValueChanged { path, name, .. } => {
-            (ViewKind::Value, r.key(path), Some(r.text(name)), None)
+            (ViewKind::Value, r.key(path), Some(r.text(name)))
         }
-        Target::RegMultiSzSegment {
-            path,
-            name,
-            segment,
-            ..
-        } => (
-            ViewKind::Segment,
-            r.key(path),
-            Some(r.text(name)),
-            Some(r.text(segment)),
-        ),
-        Target::Service { name } => (ViewKind::Service, r.names(&[name.as_str()]), None, None),
+        Target::RegMultiSzSegment { path, name, .. } => {
+            (ViewKind::Segment, r.key(path), Some(r.text(name)))
+        }
+        Target::Service { name } => (ViewKind::Service, r.names(&[name.as_str()]), None),
         Target::Task { path } => {
             let segments: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
-            (ViewKind::Task, r.names(&segments), None, None)
+            (ViewKind::Task, r.names(&segments), None)
         }
-        Target::FirewallRule { id } => {
-            (ViewKind::FirewallRule, r.names(&[id.as_str()]), None, None)
+        Target::FirewallRule { id } => (ViewKind::FirewallRule, r.names(&[id.as_str()]), None),
+        Target::AppxPackage { full_name } => {
+            (ViewKind::Package, r.names(&[full_name.as_str()]), None)
         }
-        Target::AppxPackage { full_name } => (
-            ViewKind::Package,
-            r.names(&[full_name.as_str()]),
-            None,
-            None,
-        ),
     };
     let mut evidence: Vec<EvidenceKind> = Vec::new();
     for e in &c.evidence {
@@ -191,7 +178,7 @@ fn item(
         kind,
         place,
         value_name,
-        segment,
+        segment: None, // A list entry is registry value data, even if it can be redacted.
         name: c.display_name.as_deref().map(|n| r.text(n)),
         band,
         category: c.category,

@@ -633,7 +633,7 @@ pub struct ViewItem {
     /// The value's name, for a value or a list entry (empty for a key's default value).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_name: Option<UntrustedString>,
-    /// The list entry, for a list entry (a path in it is redacted like a place).
+    /// Reserved for compatibility with earlier readers. The broker never emits registry value data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment: Option<UntrustedString>,
     /// The readable name of a service, task or firewall rule, when the system gave one.
