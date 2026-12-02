@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::testdata::{TempDir, sample_view};
-use crate::{Assistant, Cancel, CliKind, FailState, Failure, Outbox, ProviderConfig, Task};
+use crate::{
+    Assistant, Cancel, ClaudeRefusal, CliKind, FailState, Failure, Outbox, ProviderConfig, Task,
+};
 
 /// The stand-in, built by `cargo test` as an example: `<target>/<profile>/examples/fake_cli.exe`.
 fn fake_exe() -> PathBuf {
@@ -46,15 +48,8 @@ fn assistant(kind: CliKind, exe: &Path, dir: &TempDir) -> Assistant {
 
 /// Every call the stand-in recorded: (arguments, working folder).
 fn calls(dir: &TempDir) -> Vec<(Vec<String>, String)> {
-    records(dir).into_iter().map(|(a, c, _)| (a, c)).collect()
-}
-
-/// Every call the stand-in recorded: (arguments, working folder, `CLAUDE_CODE_*` environment).
-fn records(dir: &TempDir) -> Vec<(Vec<String>, String, Value)> {
-    std::fs::read_to_string(dir.0.join("calls.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    records(dir)
+        .into_iter()
         .map(|v| {
             let args = v["args"]
                 .as_array()
@@ -62,12 +57,17 @@ fn records(dir: &TempDir) -> Vec<(Vec<String>, String, Value)> {
                 .iter()
                 .map(|a| a.as_str().unwrap().to_owned())
                 .collect();
-            (
-                args,
-                v["cwd"].as_str().unwrap_or("").to_owned(),
-                v["env"].clone(),
-            )
+            (args, v["cwd"].as_str().unwrap_or("").to_owned())
         })
+        .collect()
+}
+
+/// Every call as recorded by the child process, including the raw Windows command line.
+fn records(dir: &TempDir) -> Vec<Value> {
+    std::fs::read_to_string(dir.0.join("calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("recorded command"))
         .collect()
 }
 
@@ -105,7 +105,7 @@ fn claude_runs_without_tools_and_answers() {
     assert!(follows(args, "--mcp-config", "{\"mcpServers\":{}}"));
     assert!(follows(args, "--permission-mode", "dontAsk"));
     assert!(follows(args, "--output-format", "stream-json"));
-    assert!(follows(args, "--setting-sources", "user"));
+    assert!(follows(args, "--setting-sources", ""));
     assert!(follows(
         args,
         "--settings",
@@ -124,7 +124,14 @@ fn claude_runs_without_tools_and_answers() {
     assert!(!args.iter().any(|a| a.contains("dangerously")));
     // The working folder only administrators can write, with no user name in it.
     assert_system_folder(cwd);
-    let env = &records(&dir)[1].2;
+    let records = records(&dir);
+    let raw = records[1]["command_line"].as_str().unwrap();
+    assert!(raw.contains(r#" --tools "" --strict-mcp-config "#), "{raw}");
+    assert!(
+        raw.contains(r#" --setting-sources "" --settings "#),
+        "{raw}"
+    );
+    let env = &records[1]["env"];
     assert_eq!(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1");
     assert_eq!(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
@@ -180,9 +187,9 @@ fn a_claude_that_offers_tools_is_ended_and_its_answer_dropped() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("Bash")),
-        "{e:?}"
+    assert_eq!(
+        e,
+        Failure::ClaudeRefused(ClaudeRefusal::ToolOffered("Bash".into()))
     );
 }
 
@@ -194,10 +201,7 @@ fn a_claude_that_calls_a_tool_is_ended_at_once() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("Bash")),
-        "{e:?}"
-    );
+    assert_eq!(e, Failure::ToolUse("Bash".into()));
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "it was not left running"
@@ -353,10 +357,7 @@ fn a_codex_that_starts_a_command_is_ended_at_once() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("command_execution")),
-        "{e:?}"
-    );
+    assert_eq!(e, Failure::CodexItem("command_execution".into()));
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 
@@ -385,20 +386,22 @@ fn features_are_parsed_with_spaced_stages() {
 
 #[test]
 fn a_claude_that_loads_a_customisation_is_ended() {
-    for (mode, word) in [
-        ("claude-skill", "skill deploy"),
-        ("claude-plugin", "plugin evil"),
-        ("claude-nomcp", "MCP servers"),
+    for (mode, refusal) in [
+        ("claude-skill", ClaudeRefusal::Skill("deploy".into())),
+        (
+            "claude-plugin",
+            ClaudeRefusal::Plugin("switch-handover".into()),
+        ),
+        ("claude-mcp", ClaudeRefusal::McpServer("test-server".into())),
+        ("claude-nomcp", ClaudeRefusal::McpServersNotListed),
     ] {
         let (dir, exe) = install(CliKind::Claude, mode);
         let a = assistant(CliKind::Claude, &exe, &dir);
         let e = a
             .run(&Task::Review, &sample_view(), &Cancel::new())
             .unwrap_err();
-        assert!(
-            matches!(&e, Failure::ToolUse(why) if why.contains(word)),
-            "{mode}: {e:?}"
-        );
+        assert_eq!(e, Failure::ClaudeRefused(refusal), "{mode}");
+        assert!(!std::fs::read(dir.0.join("stdin.txt")).unwrap().is_empty());
     }
 }
 
@@ -410,9 +413,9 @@ fn a_tool_result_for_no_structured_output_call_is_refused() {
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
-    assert!(
-        matches!(&e, Failure::ToolUse(why) if why.contains("tool result")),
-        "{e:?}"
+    assert_eq!(
+        e,
+        Failure::ClaudeRefused(ClaudeRefusal::UnexpectedToolResult)
     );
     assert!(started.elapsed() < Duration::from_secs(20));
 }
@@ -450,11 +453,40 @@ fn the_watch_follows_structured_output_calls() {
     let text = r#"{"type":"user","message":{"content":[{"type":"text","text":"more"}]}}"#;
     assert!(w.line(text).is_err());
     let mut w = super::ClaudeWatch::default();
-    assert!(w.line(back).is_err(), "nothing before init");
+    assert_eq!(
+        w.line(back),
+        Err(Failure::ClaudeRefused(ClaudeRefusal::ToolsNotListed)),
+        "nothing before init"
+    );
     let mut w = super::ClaudeWatch::default();
     assert!(w.line(init).is_ok());
     let hook = r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart"}"#;
-    assert!(w.line(hook).is_err());
+    assert_eq!(
+        w.line(hook),
+        Err(Failure::ClaudeRefused(ClaudeRefusal::Hook(
+            "SessionStart".into()
+        )))
+    );
+}
+
+#[test]
+fn claude_refuses_malformed_startup_lists() {
+    for (field, refusal) in [
+        ("tools", ClaudeRefusal::ToolsNotListed),
+        ("mcp_servers", ClaudeRefusal::McpServersNotListed),
+        ("skills", ClaudeRefusal::SkillsNotReadable),
+        ("plugins", ClaudeRefusal::PluginsNotReadable),
+    ] {
+        let mut init = serde_json::json!({
+            "type": "system", "subtype": "init", "tools": ["StructuredOutput"], "mcp_servers": []
+        });
+        init[field] = Value::Null;
+        assert_eq!(
+            super::ClaudeWatch::default().line(&init.to_string()),
+            Err(Failure::ClaudeRefused(refusal)),
+            "{field}"
+        );
+    }
 }
 
 #[test]
@@ -483,5 +515,8 @@ fn a_reported_name_is_reduced_to_an_identifier() {
     assert!(w.line(init).is_ok());
     let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read the file C:\\Users\\someone please","input":{}}]}}"#;
     let why = w.line(call).unwrap_err();
-    assert_eq!(why, "claude called the tool ReadthefileCUserssomeoneplease");
+    assert_eq!(
+        why,
+        Failure::ToolUse("ReadthefileCUserssomeoneplease".into())
+    );
 }

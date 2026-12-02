@@ -194,6 +194,47 @@ pub enum FailState {
     Error,
 }
 
+/// What made Purge stop Claude while watching its output.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClaudeRefusal {
+    /// The `init` event omitted its tool list or the CLI answered before reporting it.
+    #[error("Claude did not list its tools before answering")]
+    ToolsNotListed,
+    /// An unapproved tool was offered at startup.
+    #[error("Claude offered the tool {0}")]
+    ToolOffered(String),
+    /// The `init` event did not include an MCP server list.
+    #[error("Claude did not list its MCP servers")]
+    McpServersNotListed,
+    /// The `init` event included an MCP server.
+    #[error("Claude reported the MCP server {0}")]
+    McpServer(String),
+    /// The skill list was present but malformed.
+    #[error("Claude reported its skills in an unknown form")]
+    SkillsNotReadable,
+    /// The `init` event included a skill.
+    #[error("Claude loaded the skill {0}")]
+    Skill(String),
+    /// The plugin list was present but malformed.
+    #[error("Claude reported its plugins in an unknown form")]
+    PluginsNotReadable,
+    /// The `init` event included a plugin other than a built-in one.
+    #[error("Claude loaded the plugin {0}")]
+    Plugin(String),
+    /// Claude reported a hook event.
+    #[error("Claude reported the hook {0}")]
+    Hook(String),
+    /// A structured-output call lacked the ID needed to match its result.
+    #[error("Claude called a tool without an ID")]
+    ToolIdMissing,
+    /// Claude reported an empty user event.
+    #[error("Claude reported unexpected input")]
+    UnexpectedInput,
+    /// A user event did not match the result of a permitted tool call.
+    #[error("Claude reported an unexpected tool result")]
+    UnexpectedToolResult,
+}
+
 /// Why a request produced no answer. Its text never holds the key: every text that came from a
 /// service is cut, made plain and has the key scrubbed out before it is put here.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -271,9 +312,15 @@ pub enum Failure {
     /// Purge refuses to run the CLI: it cannot be held to "no tools", or the file is not a program.
     #[error("Purge will not run this CLI: {0}")]
     CliRefused(String),
-    /// The CLI tried to use a tool; Purge ended it and dropped its answer.
-    #[error("the CLI tried to use a tool ({0}); Purge ended it and dropped its answer")]
+    /// Claude reported a disallowed tool call.
+    #[error("Claude reported a call to the tool {0}")]
     ToolUse(String),
+    /// Claude reported an unapproved customization or an invalid stream event.
+    #[error(transparent)]
+    ClaudeRefused(ClaudeRefusal),
+    /// Codex reported an item outside the allowed kinds.
+    #[error("Codex reported an unapproved item ({0})")]
+    CodexItem(String),
     /// The CLI failed (it could not start, ended with an error, or is not logged in).
     #[error("the CLI failed: {0}")]
     CliFailed(String),
@@ -298,6 +345,8 @@ impl Failure {
             Failure::Redirected { .. }
             | Failure::Service { .. }
             | Failure::ToolUse(_)
+            | Failure::ClaudeRefused(_)
+            | Failure::CodexItem(_)
             | Failure::CliFailed(_) => FailState::Error,
         }
     }

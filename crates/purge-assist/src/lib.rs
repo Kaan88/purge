@@ -59,7 +59,7 @@ pub use provider::{
     ANTHROPIC_BASE, ANTHROPIC_VERSION, AnswerForm, CliKind, DEFAULT_ANTHROPIC_MODEL, Effort,
     FakeReply, FakeScript, KeyUse, MAX_MODELS, PRESETS, Preset, ProviderConfig, find_on_path,
 };
-pub use task::{Cancel, FailState, Failure, MAX_QUESTION_CHARS, Task, TaskKind};
+pub use task::{Cancel, ClaudeRefusal, FailState, Failure, MAX_QUESTION_CHARS, Task, TaskKind};
 
 use provider::{Provider, Run};
 use task::StopReason;

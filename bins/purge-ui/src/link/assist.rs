@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use purge_assist::{Assistant, Cancel, Failure, Outbox, OutboxEntry, Prepared};
+use purge_assist::{Assistant, Cancel, ClaudeRefusal, Failure, Outbox, OutboxEntry, Prepared};
 use purge_model::agent::{ProbeVerdict, plain_text};
 use purge_rpc::methods::{CandidateRow, CandidatesParams, PageLimit};
 use purge_ui_model::assist::{
@@ -390,7 +390,7 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
         Failure::TimedOut => FailReason::Offline {
             address: service.to_owned(),
         },
-        Failure::Tls { .. } => FailReason::Error(text::FAILED_TLS),
+        Failure::Tls { .. } => FailReason::Error(text::FAILED_TLS.into()),
         Failure::KeyMissing => FailReason::Setup(text::FAILED_KEY_MISSING),
         Failure::KeyRefused => FailReason::KeyRefused,
         Failure::Declined => FailReason::Declined,
@@ -398,7 +398,7 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
         Failure::Busy { .. } => FailReason::Busy,
         Failure::TooLarge => FailReason::TooLarge,
         Failure::Cancelled => return None,
-        Failure::Redirected { .. } => FailReason::Error(text::FAILED_REDIRECT),
+        Failure::Redirected { .. } => FailReason::Error(text::FAILED_REDIRECT.into()),
         Failure::Service { status, message } => FailReason::Service {
             status,
             message: plain_text(&message, 200).0,
@@ -408,8 +408,36 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
         Failure::Outbox(_) => FailReason::Setup(text::FAILED_OUTBOX),
         Failure::CliMissing { .. } => FailReason::Setup(text::FAILED_CLI_MISSING),
         Failure::CliRefused(_) => FailReason::Setup(text::FAILED_CLI_REFUSED),
-        Failure::ToolUse(_) => FailReason::Error(text::FAILED_CLI_TOOL),
-        Failure::CliFailed(_) => FailReason::Error(text::FAILED_CLI),
+        Failure::ToolUse(name) => FailReason::Error(text::failed_claude_tool_call(&name).into()),
+        Failure::ClaudeRefused(reason) => {
+            let message = match reason {
+                ClaudeRefusal::ToolsNotListed => text::failed_claude(text::CLAUDE_TOOLS_NOT_LISTED),
+                ClaudeRefusal::ToolOffered(name) => text::failed_claude_tool_offered(&name),
+                ClaudeRefusal::McpServersNotListed => {
+                    text::failed_claude(text::CLAUDE_MCP_NOT_LISTED)
+                }
+                ClaudeRefusal::McpServer(name) => text::failed_claude_mcp(&name),
+                ClaudeRefusal::SkillsNotReadable => {
+                    text::failed_claude(text::CLAUDE_SKILLS_NOT_READABLE)
+                }
+                ClaudeRefusal::Skill(name) => text::failed_claude_skill(&name),
+                ClaudeRefusal::PluginsNotReadable => {
+                    text::failed_claude(text::CLAUDE_PLUGINS_NOT_READABLE)
+                }
+                ClaudeRefusal::Plugin(name) => text::failed_claude_plugin(&name),
+                ClaudeRefusal::Hook(name) => text::failed_claude_hook(&name),
+                ClaudeRefusal::ToolIdMissing => text::failed_claude(text::CLAUDE_TOOL_ID_MISSING),
+                ClaudeRefusal::UnexpectedInput => {
+                    text::failed_claude(text::CLAUDE_UNEXPECTED_INPUT)
+                }
+                ClaudeRefusal::UnexpectedToolResult => {
+                    text::failed_claude(text::CLAUDE_UNEXPECTED_TOOL_RESULT)
+                }
+            };
+            FailReason::Error(message.into())
+        }
+        Failure::CodexItem(name) => FailReason::Error(text::failed_codex_item(&name).into()),
+        Failure::CliFailed(_) => FailReason::Error(text::FAILED_CLI.into()),
     })
 }
 
@@ -787,7 +815,7 @@ impl Link {
 
     fn assist_reload_failed(a: &mut AssistantUi) {
         a.pane
-            .on_failure(Some(FailReason::Error(text::FAILED_REFRESH)));
+            .on_failure(Some(FailReason::Error(text::FAILED_REFRESH.into())));
     }
 
     pub(crate) fn assist_refreshing(&self) -> bool {
@@ -858,6 +886,57 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_refusals_explain_the_event_that_stopped_the_run() {
+        for (failure, sentence) in [
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::Plugin("switch-handover".into())),
+                "Claude started with a plugin Purge doesn't allow (switch-handover).",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::McpServer("test-server".into())),
+                "Claude listed an MCP server Purge doesn't allow (test-server).",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::Skill("deploy".into())),
+                "Claude started with a skill Purge doesn't allow (deploy).",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::ToolOffered("Bash".into())),
+                "Claude offered a tool Purge doesn't allow (Bash).",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::ToolsNotListed),
+                "Claude did not list its tools at startup.",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::Hook("SessionStart".into())),
+                "Claude reported running a hook (SessionStart).",
+            ),
+            (
+                Failure::ToolUse("Bash".into()),
+                "Claude tried to use a tool Purge doesn't allow (Bash).",
+            ),
+        ] {
+            assert_eq!(
+                pane_failure(failure, "").unwrap().text(),
+                format!(
+                    "{sentence} Purge stopped the run and discarded any answer. Claude may already have received the request."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn codex_refusal_describes_the_reported_item() {
+        assert_eq!(
+            pane_failure(Failure::CodexItem("command_execution".into()), "")
+                .unwrap()
+                .text(),
+            "Codex reported an activity Purge doesn't allow (command_execution). Purge stopped the run and discarded any answer. Codex may already have received the request."
+        );
+    }
 
     #[test]
     fn failures_attribute_remote_text_and_distinguish_missing_keys() {
