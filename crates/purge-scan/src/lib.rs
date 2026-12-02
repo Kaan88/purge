@@ -30,6 +30,8 @@ pub mod fs_vendorparent;
 pub mod fs_wer;
 // M4-PROFILES: other users' leftovers, shown only (not a catalog scanner).
 pub mod other_profiles;
+// M6-PROBE: places an assistant suggests, looked at with the engine's own rules (not a catalog scanner).
+pub mod probe;
 pub mod ref_any;
 pub mod reg_apppaths;
 pub mod reg_arp_msi;
