@@ -1,16 +1,17 @@
 //! M6-PROBE (docs/M6_PLAN.md §2.4, §4; invariant A2): a place an assistant suggests becomes a
 //! candidate only on the engine's own evidence, through the same guard, blockers and policy as every
-//! other one, unticked; everything else is refused with its rule id.
+//! other one, unticked and at most Likely (PROBE-AGENT is an unvalidated scanner, I5); everything else
+//! is refused with its rule id, which only the UI reads.
 
 mod world;
 
 use purge_model::agent::{
-    PROBE_FORM, PROBE_MISSING, PROBE_NO_EVIDENCE, PlaceSegment, Probe, ProbeBase, ProbeKind,
-    ProbeReason, ProbeVerdict,
+    PROBE_FORM, PROBE_MISSING, PROBE_NO_EVIDENCE, PlaceSegment, Probe, ProbeAnswer, ProbeBase,
+    ProbeKind, ProbeReason, ProbeVerdict,
 };
 use purge_model::{
-    Band, Blocker, Candidate, Category, EvidenceKind, Origin, PlaceToken, ScanMode, Target, Tier,
-    VerifyGone,
+    Band, Blocker, Candidate, Category, EvidenceKind, InnoRecord, InnoRecordKind, Origin,
+    PlaceToken, ScanMode, Target, Tier, VerifyGone,
 };
 use purge_scan::framework::evaluate_location;
 use purge_scan::probe::{PROBE_UNSETTLED, ProbeOutcome, SCANNER, settle};
@@ -26,7 +27,24 @@ fn made(outcome: ProbeOutcome) -> Candidate {
 
 fn refused(outcome: &ProbeOutcome) -> String {
     match outcome {
-        ProbeOutcome::Verdict(ProbeVerdict::Rejected { rule_id }) => rule_id.clone(),
+        ProbeOutcome::Verdict(v) => rule_of(v),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn rule_of(verdict: &ProbeVerdict) -> String {
+    match verdict {
+        ProbeVerdict::Rejected { rule_id, .. } => rule_id.as_str().to_owned(),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// The other program a refusal names for the UI.
+fn app_of(outcome: &ProbeOutcome) -> Option<String> {
+    match outcome {
+        ProbeOutcome::Verdict(ProbeVerdict::Rejected { app, .. }) => {
+            app.as_ref().map(ToString::to_string)
+        }
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
@@ -46,7 +64,7 @@ fn decided(w: &World, listed: &[Candidate], c: &Candidate) -> (Candidate, ProbeV
         .into_iter()
         .find(|d| d.id == c.id)
         .expect("the probe's candidate is decided");
-    let verdict = settle(&d);
+    let verdict = settle(c, &d);
     (d, verdict)
 }
 
@@ -106,7 +124,7 @@ fn user_data_stays_user_data_with_tier_a_evidence() {
 }
 
 #[test]
-fn safe_only_on_engine_tier_a_and_never_ticked() {
+fn likely_at_most_with_engine_tier_a_and_never_ticked() {
     let w = World::new();
     // The installer's log records creating the key, and the baseline is exact: Tier A at Key scope.
     let c = made(w.probe(&key(1, PlaceToken::HkcuSoftware, &["Quillstone"]), &[]));
@@ -118,7 +136,8 @@ fn safe_only_on_engine_tier_a_and_never_ticked() {
             .any(|e| { matches!(e.kind, EvidenceKind::InstallerManifest(_)) && e.tier == Tier::A })
     );
     let (d, verdict) = decided(&w, &[], &c);
-    assert_eq!(band(&d), Band::Safe);
+    // PROBE-AGENT has no rig coverage yet (I5, review S4): Tier A evidence stops at Likely.
+    assert_eq!(band(&d), Band::Likely);
     assert!(!preselected(&d), "a suggested item is never ticked");
     assert_eq!(verdict, ProbeVerdict::Candidate { id: c.id.clone() });
 
@@ -200,8 +219,11 @@ fn a2_program_files_itself_is_refused() {
 fn a2_another_installed_apps_root_is_refused() {
     let w = World::new();
     for rest in [&["Other"][..], &["Other", "Quillstone"][..]] {
-        let rule = refused(&w.probe(&dir(1, PlaceToken::ProgramFiles, rest), &[]));
-        assert!(rule.starts_with("fs.other-app-root"), "{rest:?}: {rule}");
+        let outcome = w.probe(&dir(1, PlaceToken::ProgramFiles, rest), &[]);
+        assert_eq!(refused(&outcome), "fs.other-app-root", "{rest:?}");
+        // The program goes apart, for the UI only.
+        assert_eq!(app_of(&outcome).as_deref(), Some(OTHER), "{rest:?}");
+        assert_eq!(outcome.verdict().unwrap().answer(), ProbeAnswer::Refused);
     }
 }
 
@@ -517,21 +539,15 @@ fn settle_refuses_what_the_plan_blocks_or_the_broker_altered() {
     blocked.blockers.push(Blocker::DenyListed {
         rule: "fs.windir".into(),
     });
-    assert_eq!(
-        settle(&blocked),
-        ProbeVerdict::Rejected {
-            rule_id: "fs.windir".into()
-        }
-    );
+    assert_eq!(rule_of(&settle(&c, &blocked)), "fs.windir");
     let mut other = d.clone();
     other
         .blockers
         .push(Blocker::InsideOtherApp { app: OTHER.into() });
-    assert_eq!(
-        settle(&other),
-        ProbeVerdict::Rejected {
-            rule_id: "InsideOtherApp".into()
-        }
+    let verdict = settle(&c, &other);
+    assert_eq!(rule_of(&verdict), "InsideOtherApp");
+    assert!(
+        matches!(&verdict, ProbeVerdict::Rejected { app: Some(app), .. } if app.to_string() == OTHER)
     );
     let mut undecided = d.clone();
     undecided.decision = None;
@@ -539,12 +555,205 @@ fn settle_refuses_what_the_plan_blocks_or_the_broker_altered() {
     scanner.origin = Origin::Scanner;
     let mut ticked = d.clone();
     ticked.decision.as_mut().unwrap().preselected = true;
-    for odd in [undecided, scanner, ticked] {
+    let mut moved = d.clone();
+    moved.target = Target::RegKey {
+        path: NAMED_KEY.into(),
+    };
+    for odd in [undecided, scanner, ticked, moved] {
+        assert_eq!(rule_of(&settle(&c, &odd)), PROBE_UNSETTLED);
+    }
+    // Review N4: what the plan gave back is another candidate. On the probe's place it is the one
+    // that lists it (a merge); anywhere else it is nothing the probe made.
+    let listed = w.appdata();
+    let mut merged = d.clone();
+    merged.id = listed[0].id.clone();
+    assert_eq!(
+        settle(&c, &merged),
+        ProbeVerdict::Duplicate {
+            id: listed[0].id.clone()
+        }
+    );
+    assert_eq!(rule_of(&settle(&c, &listed[0])), PROBE_UNSETTLED);
+}
+
+// ---- review fixes of M6-PROBE ------------------------------------------------------------------------
+
+fn inno(kind: InnoRecordKind, target: Target) -> InnoRecord {
+    InnoRecord {
+        kind,
+        target,
+        view: None,
+        user_hive: false,
+        existed_before: false,
+        shared: false,
+        key_create: matches!(
+            kind,
+            InnoRecordKind::RegDeleteEntireKey | InnoRecordKind::RegDeleteKeyIfEmpty
+        ),
+    }
+}
+
+#[test]
+fn n6_a_registry_link_on_the_way_is_refused() {
+    let linked = format!(r"HKU\{SID}\Software\Linked");
+    let mut fx = machine();
+    fx.set_link(&linked, &format!(r"\REGISTRY\USER\{BOB_SID}\Software"));
+    fx.add_key(&format!(r"{linked}\Quillstone"));
+    let w = World::over(fx);
+    for rest in [&["Linked"][..], &["Linked", "Quillstone"][..]] {
         assert_eq!(
-            settle(&odd),
-            ProbeVerdict::Rejected {
-                rule_id: PROBE_UNSETTLED.into()
-            }
+            refused(&w.probe(&key(1, PlaceToken::HkcuSoftware, rest), &[])),
+            "RegLink",
+            "{rest:?}"
         );
     }
+}
+
+#[test]
+fn n5_the_32_bit_classes_link_windows_makes_is_passed() {
+    let doc = r"HKLM\SOFTWARE\WOW6432Node\Classes\Quillstone.Note";
+    let mut fx = machine();
+    fx.set_link(
+        r"HKLM\SOFTWARE\WOW6432Node\Classes",
+        r"\REGISTRY\MACHINE\SOFTWARE\Classes\Wow6432Node",
+    );
+    fx.add_key(doc);
+    let mut w = World::over(fx);
+    w.fp.inno.push(inno(
+        InnoRecordKind::RegDeleteEntireKey,
+        Target::RegKey { path: doc.into() },
+    ));
+    let c = made(w.probe(
+        &key(
+            1,
+            PlaceToken::HklmSoftwareWow,
+            &["Classes", "Quillstone.Note"],
+        ),
+        &[],
+    ));
+    assert_eq!(path_of(&c), doc);
+    // Any other link on the way still refuses.
+    assert!(
+        w.probe(&key(1, PlaceToken::HklmSoftwareWow, &["Classes"]), &[])
+            .candidate()
+            .is_none()
+    );
+}
+
+#[test]
+fn n6_a_short_name_base_is_refused() {
+    let mut w = World::new();
+    w.redact.user.appdata = r"C:\Users\TESTER~1\AppData\Roaming".into();
+    assert_eq!(
+        refused(&w.probe(&dir(1, PlaceToken::AppData, &["Acme", "Quillstone"]), &[])),
+        PROBE_FORM
+    );
+}
+
+#[test]
+fn n1_hkcu_software_with_classes_is_no_way_into_the_classes_hive() {
+    let w = World::new();
+    for rest in [&["Classes"][..], &["Classes", "Quillstone"][..]] {
+        assert_eq!(
+            refused(&w.probe(&key(1, PlaceToken::HkcuSoftware, rest), &[])),
+            PROBE_FORM,
+            "{rest:?}"
+        );
+    }
+    // Its own base reaches it.
+    assert_eq!(
+        refused(&w.probe(&key(1, PlaceToken::HkcuClasses, &["Quillstone"]), &[])),
+        PROBE_MISSING
+    );
+}
+
+#[test]
+fn s1_a_delete_if_empty_record_alone_takes_no_key() {
+    let acme = format!(r"HKU\{SID}\Software\Acme");
+    let mut fx = machine();
+    fx.add_key(&acme);
+    let mut w = World::over(fx);
+    w.fp.inno.push(inno(
+        InnoRecordKind::RegDeleteKeyIfEmpty,
+        Target::RegKey { path: acme.clone() },
+    ));
+    let probe = key(1, PlaceToken::HkcuSoftware, &["Acme"]);
+    assert_eq!(refused(&w.probe(&probe, &[])), PROBE_NO_EVIDENCE);
+    // A delete-entire record on the same key is the installer's.
+    w.fp.inno.last_mut().unwrap().kind = InnoRecordKind::RegDeleteEntireKey;
+    let c = made(w.probe(&probe, &[]));
+    assert!(
+        c.evidence
+            .iter()
+            .any(|e| matches!(e.kind, EvidenceKind::InstallerManifest(_)))
+    );
+}
+
+#[test]
+fn s2_s3_names_count_only_where_the_scanners_make_them() {
+    let deep = r"HKLM\SOFTWARE\Acme\Plugins\Quillstone";
+    let classes = r"HKLM\SOFTWARE\Classes\Quillstone";
+    let projects = r"C:\Users\tester\Projects\Quillstone";
+    let skipped = r"C:\Users\tester\AppData\Roaming\Temp\Quillstone";
+    let delimited = r"C:\Users\tester\AppData\Local\x-acmenotes-7f3a";
+    let mut fx = machine();
+    fx.add_key(deep);
+    fx.set_value(deep, "Path", purge_source::types::RegData::from_sz(ROOT));
+    fx.add_key(classes);
+    fx.set_value(
+        classes,
+        "",
+        purge_source::types::RegData::from_sz(&format!(r"{ROOT}\quill.exe")),
+    );
+    for d in [
+        r"C:\Users\tester\Projects",
+        projects,
+        r"C:\Users\tester\AppData\Roaming\Temp",
+        skipped,
+        delimited,
+    ] {
+        fx.add_dir(d);
+    }
+    let w = World::over(fx);
+    let probes = [
+        // Depth 3 below a Software base, and a Classes key with a root reference (S2).
+        key(
+            1,
+            PlaceToken::HklmSoftware,
+            &["Acme", "Plugins", "Quillstone"],
+        ),
+        key(1, PlaceToken::HklmClasses, &["Quillstone"]),
+        // Outside FS-APPDATA's bases, below one of its skipped containers, and a harvested token
+        // that is only a part of the name (S3).
+        dir(1, PlaceToken::UserProfile, &["Projects", "Quillstone"]),
+        dir(1, PlaceToken::AppData, &["Temp", "Quillstone"]),
+        dir(1, PlaceToken::LocalAppData, &["x-acmenotes-7f3a"]),
+    ];
+    for probe in probes {
+        assert_eq!(
+            refused(&w.probe(&probe, &[])),
+            PROBE_NO_EVIDENCE,
+            "{probe:?}"
+        );
+    }
+}
+
+#[test]
+fn s3_a_file_record_on_a_directory_owns_nothing() {
+    let mut w = World::new();
+    w.fp.inno.push(inno(
+        InnoRecordKind::DeleteFile,
+        Target::Path {
+            path: UNRELATED.into(),
+        },
+    ));
+    let probe = dir(1, PlaceToken::AppData, &["Unrelated"]);
+    assert_eq!(refused(&w.probe(&probe, &[])), PROBE_NO_EVIDENCE);
+    w.fp.inno.last_mut().unwrap().kind = InnoRecordKind::DeleteDirOrFiles;
+    let c = made(w.probe(&probe, &[]));
+    assert!(
+        c.evidence
+            .iter()
+            .any(|e| matches!(e.kind, EvidenceKind::InstallerManifest(_)))
+    );
 }

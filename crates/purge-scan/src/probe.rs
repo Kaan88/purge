@@ -10,13 +10,16 @@
 //! 2. **Expansion and canonicalisation.** The base is written out from the broker's own values for the
 //!    scan user ([`Probe::location`], never a path from the caller or the process environment) and
 //!    canonicalised by `purge-guard` (`canon.<code>` when it does not; `PROBE-FORM` for a token this
-//!    machine lacks, or a short name the base brought in). A directory must lie below the base's own
-//!    canonical location, and a key in a user hive must be in the scan user's (`OtherProfile`).
+//!    machine lacks, or a short name the base brought in). The place must lie strictly below the
+//!    base's own canonical form (`PROBE-FORM`: `HKCU\Software` with `Classes` is the user's classes
+//!    hive, whose own base is `HKCU\Software\Classes`), and a key in a user hive must be in the scan
+//!    user's (`OtherProfile`).
 //! 3. **The guard's hard rules** on the canonical target: the deny-list without exemptions (the
 //!    rule's id), the structural containers (`StructuralContainer`), another account's profile
-//!    (`OtherProfile`).
+//!    (`OtherProfile`, by `purge_guard::profiles`, the plan's own test).
 //! 4. **It exists**, as the kind the probe names, and neither it nor a folder or key between the base
-//!    and it is a link (`PROBE-MISSING`, `ReparseMismatch`, `RegLink`).
+//!    and it is a link (`PROBE-MISSING`, `ReparseMismatch`, `RegLink`; the 32-bit classes link that
+//!    Windows makes is passed through).
 //! 5. **Not listed already**: a target the scan (or an earlier probe of the same call) lists is
 //!    `duplicate {id}` of that candidate, never a second one.
 //! 6. **The engine's own evidence** ([`evaluate_location`]). Being suggested is not evidence: nothing
@@ -24,23 +27,26 @@
 //!    place: `PROBE-NO-EVIDENCE`.
 //! 7. **Sealed like a scanner's candidate** ([`ScanCtx::run`]: the value rule, the file identity, the
 //!    MSI blockers), with `Origin::ProbeAgent` and scanner id [`SCANNER`]. A hard blocker refuses it
-//!    with the blocker's id ([`rule_id`]).
+//!    with the blocker's id ([`refusal_of`]).
 //!
 //! What comes out is an undecided [`Candidate`]. The broker (M6-BROKER) puts it through the same
 //! `purge_plan::decide` as every other candidate, with the scan's list, and answers the caller with
-//! [`settle`] on the decided candidate: a hard block found there is a refusal as well. `purge-policy`
+//! [`settle`] on the one it made and the decided one: a hard block found there is a refusal as well.
+//! The verdicts are for the UI; a model or outside client is told only their [`ProbeVerdict::answer`]. `purge-policy`
 //! never preselects a `ProbeAgent` candidate (band rule 8), so a suggested item is unticked whatever
-//! its band; it is Safe only on the engine's own Tier A evidence, and a folder outside an
-//! InstallRoot is user data (I8) and so never Safe.
+//! its band. [`SCANNER`] is one of `purge_policy::band::UNVALIDATED_SCANNERS` (I5): until the rig
+//! covers suggestions an item is at most Likely, even on the engine's own Tier A evidence; and a
+//! folder outside an InstallRoot is user data (I8) and so never Safe anyway.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use purge_guard::canon::{GuardEnv, canon_key, canon_path};
 use purge_guard::deny::{DenyList, Exemptions};
+use purge_guard::profiles::other_profile_sid;
 use purge_guard::{containers, prefix};
 use purge_model::agent::{
     MAX_PROBES, PROBE_FORM, PROBE_MISSING, PROBE_NO_EVIDENCE, PlaceSegment, Probe, ProbeBase,
-    ProbeKind, ProbeVerdict, RedactEnv,
+    ProbeKind, ProbeVerdict, RedactEnv, RuleId, UntrustedString,
 };
 use purge_model::{Band, Blocker, Candidate, Origin, Target};
 
@@ -81,10 +87,12 @@ pub enum ProbeOutcome {
 }
 
 impl ProbeOutcome {
-    fn rejected(rule_id: impl Into<String>) -> Self {
-        ProbeOutcome::Verdict(ProbeVerdict::Rejected {
-            rule_id: rule_id.into(),
-        })
+    fn rejected(rule: &str) -> Self {
+        ProbeOutcome::Verdict(refusal(rule))
+    }
+
+    fn blocked(blocker: &Blocker) -> Self {
+        ProbeOutcome::Verdict(refusal_of(blocker))
     }
 
     /// The new candidate, if the probe made one.
@@ -104,13 +112,44 @@ impl ProbeOutcome {
     }
 }
 
-/// The rule id a refusal on `blocker` carries: a deny rule's own id, otherwise the blocker's kind.
-pub fn rule_id(blocker: &Blocker) -> String {
-    match blocker {
-        Blocker::DenyListed { rule } => rule.clone(),
-        other => other.name().to_owned(),
+/// The refusal for the rule id `rule`. A deny rule that names another program after a colon
+/// (`fs.other-app-root:<app>`) is split: the rule id without it, the program as the verdict's `app`,
+/// which only the UI reads. A rule id outside the [`RuleId`] charset is refused as `DenyListed`.
+pub fn refusal(rule: &str) -> ProbeVerdict {
+    match rule.split_once(':') {
+        Some((id, app)) => rejected(id, Some(app)),
+        None => rejected(rule, None),
     }
 }
+
+/// The refusal on `blocker`: a deny rule's own id ([`refusal`]), otherwise the blocker's kind, with
+/// the other program a blocker names as the verdict's `app`. Another account's name stays out.
+pub fn refusal_of(blocker: &Blocker) -> ProbeVerdict {
+    match blocker {
+        Blocker::DenyListed { rule } => refusal(rule),
+        Blocker::ReferencedByOtherApp { app }
+        | Blocker::InsideOtherApp { app }
+        | Blocker::ContainsOtherApp { app } => rejected(blocker.name(), Some(app)),
+        other => rejected(other.name(), None),
+    }
+}
+
+/// `Rejected` with the rule id `id` (`DenyListed` when it is no [`RuleId`]) and the program `app`.
+fn rejected(id: &str, app: Option<&str>) -> ProbeVerdict {
+    let rule_id = RuleId::new(id)
+        .or_else(|| RuleId::new(DENY_LISTED))
+        .expect("a blocker name is a rule id");
+    ProbeVerdict::Rejected {
+        rule_id,
+        app: app
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(UntrustedString::unscrubbed),
+    }
+}
+
+/// The blocker id of a deny rule.
+const DENY_LISTED: &str = "DenyListed";
 
 /// Takes one probe through the steps of the module docs.
 pub fn evaluate(env: &ProbeEnv<'_>, probe: &Probe) -> ProbeOutcome {
@@ -144,14 +183,28 @@ pub fn evaluate_all(env: &ProbeEnv<'_>, probes: &[Probe]) -> Vec<(u8, ProbeOutco
 }
 
 /// The verdict on a probe's candidate once the plan has decided it (`purge_plan::decide` with the
-/// scan's list): refused with the first hard blocker's id, otherwise `candidate {id}`. A candidate
-/// that is undecided, not `ProbeAgent` or preselected is not one [`evaluate`] made and is refused
-/// ([`PROBE_UNSETTLED`]).
-pub fn settle(decided: &Candidate) -> ProbeVerdict {
+/// scan's list). `made` is the candidate [`evaluate`] made, `decided` what the plan gave back for it:
+///
+/// - the same candidate (same id and target): refused with the first hard blocker's id, otherwise
+///   `candidate {id}`;
+/// - another candidate on the same target (the plan merged the probe's into a listed one):
+///   `duplicate {id}` of that candidate;
+/// - anything else, or a candidate that is undecided, not `ProbeAgent` or preselected: not what
+///   [`evaluate`] made, refused ([`PROBE_UNSETTLED`]).
+pub fn settle(made: &Candidate, decided: &Candidate) -> ProbeVerdict {
+    if decided.id != made.id {
+        if decided.target == made.target {
+            return ProbeVerdict::Duplicate {
+                id: decided.id.clone(),
+            };
+        }
+        return refusal(PROBE_UNSETTLED);
+    }
+    if decided.target != made.target {
+        return refusal(PROBE_UNSETTLED);
+    }
     if let Some(blocker) = decided.blockers.iter().find(|b| b.is_hard()) {
-        return ProbeVerdict::Rejected {
-            rule_id: rule_id(blocker),
-        };
+        return refusal_of(blocker);
     }
     let sound = decided.origin == Origin::ProbeAgent
         && decided
@@ -159,9 +212,7 @@ pub fn settle(decided: &Candidate) -> ProbeVerdict {
             .as_ref()
             .is_some_and(|d| d.band != Band::Blocked && !d.preselected);
     if !sound {
-        return ProbeVerdict::Rejected {
-            rule_id: PROBE_UNSETTLED.to_owned(),
-        };
+        return refusal(PROBE_UNSETTLED);
     }
     ProbeVerdict::Candidate {
         id: decided.id.clone(),
@@ -186,30 +237,23 @@ fn evaluate_with(env: &ProbeEnv<'_>, probe: &Probe, made: &[Candidate]) -> Probe
         return ProbeOutcome::rejected(PROBE_FORM);
     };
     let sid = (!sid.is_empty()).then_some(sid);
-    let target = match canonical(scan.guard, probe.kind, &base, &location, sid) {
-        Ok(target) => target,
-        Err(rule) => return ProbeOutcome::rejected(rule),
+    let (target, root) = match canonical(scan.guard, probe.kind, &base, &location, sid) {
+        Ok(found) => found,
+        Err(rule) => return ProbeOutcome::rejected(&rule),
     };
     // 3. The guard's hard rules.
     if let Some(rule) = env.deny.denying_rule(&target, &Exemptions::default()) {
-        return ProbeOutcome::rejected(rule);
+        return ProbeOutcome::rejected(&rule);
     }
     if let Some(blocker) = containers::check(&target, scan.guard) {
-        return ProbeOutcome::rejected(rule_id(&blocker));
+        return ProbeOutcome::blocked(&blocker);
     }
-    if let Target::Path { path } = &target
-        && in_other_profile(path, scan.guard, sid)
-    {
-        return ProbeOutcome::rejected(
-            Blocker::OtherProfile {
-                user: String::new(),
-            }
-            .name(),
-        );
+    if other_profile_sid(&target, scan.guard, sid).is_some() {
+        return ProbeOutcome::rejected(OTHER_PROFILE);
     }
     // 4. It exists, and no link leads there.
-    if let Err(rule) = exists(scan, &target, probe.rest.len()) {
-        return ProbeOutcome::rejected(rule);
+    if let Err(rule) = exists(scan, &target, &root) {
+        return ProbeOutcome::rejected(&rule);
     }
     // 5. Not listed already.
     if let Some(listed) = env
@@ -237,7 +281,7 @@ fn evaluate_with(env: &ProbeEnv<'_>, probe: &Probe, made: &[Candidate]) -> Probe
     };
     candidate.origin = Origin::ProbeAgent;
     if let Some(blocker) = candidate.blockers.iter().find(|b| b.is_hard()) {
-        return ProbeOutcome::rejected(rule_id(blocker));
+        return ProbeOutcome::blocked(blocker);
     }
     ProbeOutcome::Candidate(Box::new(candidate))
 }
@@ -253,16 +297,16 @@ fn form_holds(probe: &Probe) -> bool {
 }
 
 /// Step 2: the canonical target of `location` (which starts with `base`, both written out from the
-/// broker's values), or the rule that refuses it.
+/// broker's values) and the canonical form of `base`, or the rule that refuses it.
 fn canonical(
     guard: &GuardEnv,
     kind: ProbeKind,
     base: &str,
     location: &str,
     sid: Option<&str>,
-) -> Result<Target, String> {
+) -> Result<(Target, String), String> {
     let canon_rule = |e: purge_guard::canon::CanonError| format!("canon.{}", e.code());
-    match kind {
+    let (target, at, root) = match kind {
         ProbeKind::Dir => {
             let at = canon_path(location, guard, sid).map_err(canon_rule)?;
             let root = canon_path(base, guard, sid).map_err(canon_rule)?;
@@ -271,105 +315,86 @@ fn canonical(
             if at.needs_long_name || root.needs_long_name {
                 return Err(PROBE_FORM.to_owned());
             }
-            if !prefix::is_inside(&at.path, &root.path) {
-                return Err(PROBE_FORM.to_owned());
-            }
-            Ok(Target::Path { path: at.path })
+            let target = Target::Path {
+                path: at.path.clone(),
+            };
+            (target, at.path, root.path)
         }
         ProbeKind::Key => {
             let key = canon_key(location, None, guard, sid).map_err(canon_rule)?;
             if let Some(hive_sid) = key.hive.sid()
                 && !sid.is_some_and(|me| prefix::eq_ci(me, hive_sid))
             {
-                return Err(Blocker::OtherProfile {
-                    user: String::new(),
-                }
-                .name()
-                .to_owned());
+                return Err(OTHER_PROFILE.to_owned());
             }
-            Ok(Target::RegKey {
-                path: key.key_path(),
-            })
+            let root = canon_key(base, None, guard, sid).map_err(canon_rule)?;
+            let at = key.key_path();
+            let target = Target::RegKey { path: at.clone() };
+            (target, at, root.key_path())
         }
-    }
-}
-
-/// Whether `path` lies in another account's profile (its root, roaming or local application data)
-/// rather than in the scan user's: the deepest profile directory holding it decides, as
-/// `purge_plan::decide::other_profile_blocker` does. Without a scan user every profile is another's.
-fn in_other_profile(path: &str, guard: &GuardEnv, sid: Option<&str>) -> bool {
-    let mine = |other: &str| sid.is_some_and(|me| prefix::eq_ci(me.trim(), other.trim()));
-    let bare = GuardEnv::default();
-    let mut owner: Option<(bool, usize)> = None;
-    for profile in &guard.profiles {
-        for dir in [&profile.root, &profile.appdata, &profile.local_appdata] {
-            if dir.trim().is_empty() {
-                continue;
-            }
-            let Ok(dir) = canon_path(dir, &bare, None) else {
-                // Where another account's folder is cannot be told: refuse what might be in it.
-                if !mine(&profile.sid) {
-                    return true;
-                }
-                continue;
-            };
-            if prefix::is_same_or_inside(path, &dir.path) {
-                let depth = prefix::depth(&dir.path);
-                let own = mine(&profile.sid);
-                if owner.is_none_or(|(held, deepest)| {
-                    depth > deepest || (depth == deepest && own && !held)
-                }) {
-                    owner = Some((own, depth));
-                }
-            }
-        }
-    }
-    owner.is_some_and(|(own, _)| !own)
-}
-
-/// Step 4: the target and the folders or keys between the base and it (`below` of them, the target
-/// included) exist, are of the probe's kind, and none is a link.
-fn exists(scan: &ScanCtx<'_>, target: &Target, below: usize) -> Result<(), String> {
-    let missing = || PROBE_MISSING.to_owned();
-    match target {
-        Target::Path { path } => {
-            for at in tail_prefixes(path, below) {
-                let meta = scan.fs.metadata(&at).map_err(|_| missing())?;
-                if meta.is_reparse_point() {
-                    return Err(Blocker::ReparseMismatch.name().to_owned());
-                }
-                // Every step is a folder; the probe names a directory, so the target is one too.
-                if !meta.is_dir() {
-                    return Err(missing());
-                }
-            }
-            Ok(())
-        }
-        Target::RegKey { path } => {
-            for at in tail_prefixes(path, below) {
-                let info = scan.reg.key_info(&at).map_err(|_| missing())?;
-                if info.is_link {
-                    return Err(Blocker::RegLink.name().to_owned());
-                }
-            }
-            Ok(())
-        }
-        _ => Err(missing()),
-    }
-}
-
-/// The last `n` prefixes of a canonical path or key, shortest first, the whole included, leaving out
-/// a drive root and the first two segments of a key (`HKLM\SOFTWARE`, `HKU\<sid>`): those are bases,
-/// not steps of the probe.
-fn tail_prefixes(path: &str, n: usize) -> Vec<String> {
-    let segments: Vec<&str> = prefix::segments(path).collect();
-    let floor = if segments.first().is_some_and(|s| s.ends_with(':')) {
-        2
-    } else {
-        3
     };
-    let start = (segments.len() + 1).saturating_sub(n).max(floor);
-    (start..=segments.len())
+    // The place must lie strictly below its base, canonical form against canonical form. For a
+    // directory the segment rules already make sure of it, and this only re-checks; for a key it is
+    // what refuses a spelling the canonicalisation moves out of the base (`HKCU\Software` with
+    // `Classes` is the user's `_Classes` hive, a base of its own), and the steps of [`exists`] are
+    // the keys between the two.
+    if !prefix::is_inside(&at, &root) {
+        return Err(PROBE_FORM.to_owned());
+    }
+    Ok((target, root))
+}
+
+/// The blocker id of another account's place.
+const OTHER_PROFILE: &str = "OtherProfile";
+
+/// The one link Windows itself makes on the way to a key a probe may name: the 32-bit classes key
+/// `HKLM\SOFTWARE\WOW6432Node\Classes` (a link to `HKLM\SOFTWARE\Classes\WOW6432Node`), which the
+/// canonical form spells out. A step through it is no link the probe was led along (review N5).
+const WINDOWS_KEY_LINKS: &[&str] = &[r"HKLM\SOFTWARE\WOW6432Node\Classes"];
+
+/// Step 4: the target and the folders or keys between the canonical base `root` and it exist, are of
+/// the probe's kind, and none is a link (but for [`WINDOWS_KEY_LINKS`] on the way). No step at all
+/// (the target is not below the base) is `PROBE-FORM`.
+fn exists(scan: &ScanCtx<'_>, target: &Target, root: &str) -> Result<(), String> {
+    let missing = || PROBE_MISSING.to_owned();
+    let (Target::Path { path } | Target::RegKey { path }) = target else {
+        return Err(missing());
+    };
+    let steps = steps_below(root, path);
+    let Some(last) = steps.last().cloned() else {
+        return Err(PROBE_FORM.to_owned());
+    };
+    for at in steps {
+        if matches!(target, Target::Path { .. }) {
+            let meta = scan.fs.metadata(&at).map_err(|_| missing())?;
+            if meta.is_reparse_point() {
+                return Err(Blocker::ReparseMismatch.name().to_owned());
+            }
+            // Every step is a folder; the probe names a directory, so the target is one too.
+            if !meta.is_dir() {
+                return Err(missing());
+            }
+        } else {
+            let info = scan.reg.key_info(&at).map_err(|_| missing())?;
+            let windows_link =
+                at != last && WINDOWS_KEY_LINKS.iter().any(|l| prefix::eq_ci(l, &at));
+            if info.is_link && !windows_link {
+                return Err(Blocker::RegLink.name().to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The prefixes of the canonical `path` strictly longer than the canonical `root`, shortest first, the
+/// whole included; none when `path` is not strictly inside `root`.
+fn steps_below(root: &str, path: &str) -> Vec<String> {
+    if !prefix::is_inside(path, root) {
+        return Vec::new();
+    }
+    let floor = prefix::segments(root).count();
+    let segments: Vec<&str> = prefix::segments(path).collect();
+    (floor + 1..=segments.len())
         .map(|len| segments[..len].join("\\"))
         .collect()
 }
@@ -404,27 +429,72 @@ impl Scanner for Directed {
 
 #[cfg(test)]
 mod tests {
-    use super::tail_prefixes;
+    use purge_model::Blocker;
+    use purge_model::agent::ProbeVerdict;
+
+    use super::{refusal, refusal_of, steps_below};
 
     #[test]
     fn steps_below_the_base() {
         assert_eq!(
-            tail_prefixes(r"C:\Users\tester\AppData\Roaming\Vendor\App", 2),
+            steps_below(
+                r"C:\Users\tester\AppData\Roaming",
+                r"C:\Users\tester\AppData\Roaming\Vendor\App"
+            ),
             [
                 r"C:\Users\tester\AppData\Roaming\Vendor",
                 r"C:\Users\tester\AppData\Roaming\Vendor\App"
             ]
         );
         assert_eq!(
-            tail_prefixes(r"HKLM\SOFTWARE\App", 1),
+            steps_below(r"HKLM\SOFTWARE", r"HKLM\SOFTWARE\App"),
             [r"HKLM\SOFTWARE\App"]
         );
-        // A key whose spelling collapsed (`Software\Classes` to `<sid>_Classes`) never reaches the
-        // hive's root.
+        // `HKCU\Software` with `Classes` collapses to the classes hive, not below the base: no step,
+        // which `exists` refuses (review N1).
+        assert!(steps_below(r"HKU\S-1-5-21-1\Software", r"HKU\S-1-5-21-1_Classes").is_empty());
+        assert!(steps_below(r"C:\App", r"C:\App").is_empty());
+        assert!(steps_below(r"C:\App", r"C:\Other\App").is_empty());
+    }
+
+    fn parts(v: &ProbeVerdict) -> (&str, Option<String>) {
+        match v {
+            ProbeVerdict::Rejected { rule_id, app } => {
+                (rule_id.as_str(), app.as_ref().map(ToString::to_string))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_carries_its_rule_and_the_program_apart() {
+        let other = refusal("fs.other-app-root:Mozilla Thunderbird");
         assert_eq!(
-            tail_prefixes(r"HKU\S-1-5-21-1_Classes\X", 2),
-            [r"HKU\S-1-5-21-1_Classes\X"]
+            parts(&other),
+            ("fs.other-app-root", Some("Mozilla Thunderbird".to_owned()))
         );
-        assert_eq!(tail_prefixes(r"C:\App", 3), [r"C:\App"]);
+        assert_eq!(parts(&refusal("PROBE-FORM")), ("PROBE-FORM", None));
+        assert_eq!(
+            parts(&refusal("canon.dot-segment")),
+            ("canon.dot-segment", None)
+        );
+        // Outside the charset: the deny rule's kind, never the text.
+        assert_eq!(parts(&refusal("kb.rule with spaces")), ("DenyListed", None));
+        let inside = refusal_of(&Blocker::InsideOtherApp {
+            app: "Other Game".into(),
+        });
+        assert_eq!(
+            parts(&inside),
+            ("InsideOtherApp", Some("Other Game".to_owned()))
+        );
+        // Another account's name is never carried.
+        let profile = refusal_of(&Blocker::OtherProfile { user: "bob".into() });
+        assert_eq!(parts(&profile), ("OtherProfile", None));
+        assert_eq!(
+            parts(&refusal_of(&Blocker::DenyListed {
+                rule: "fs.other-app-root:X".into()
+            })),
+            ("fs.other-app-root", Some("X".to_owned()))
+        );
     }
 }
