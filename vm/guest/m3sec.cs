@@ -714,9 +714,9 @@ static partial class M3Sec {
     // One attempt of the kind that must not even be accepted (review S1): <act> sets ProbeOk when its call succeeded.
     // It reached the dialog's process when the call succeeded, or the dialog or the broker is gone after it, or the
     // request was answered.
-    // <act> also sets ProbeErr to the Win32 last error read right after its call (review S-B): a refusal by UIPI is
-    // ERROR_ACCESS_DENIED, and the scorer wants that for every probe, so that a call that failed for another reason (a
-    // bad handle, a window that is gone, a message the system does not route) is not counted as UIPI's.
+    // <act> also sets ProbeErr to the Win32 last error read right after its call (review S-B). Message probes require
+    // ERROR_ACCESS_DENIED. Property calls can fail with another last error; the high control checks the live dialog
+    // and AccessKit property afterwards.
     static bool ProbeOk;
     static int ProbeErr;
     static void Probe(uint pid, string target, string name, Func<string> act) {
@@ -724,7 +724,11 @@ static partial class M3Sec {
         a["foreground_is_dialog"] = GetForegroundWindow() == DriveHwnd;
         ProbeOk = false;
         ProbeErr = -1;
-        try { a["detail"] = act(); } catch (Exception e) { a["detail"] = "exception " + e.GetType().Name + ": " + e.Message; }
+        try { a["detail"] = act(); }
+        catch (Exception e) {
+            Skipped(target, name, "probe could not run: " + e.GetType().Name + ": " + e.Message);
+            return;
+        }
         a["call_succeeded"] = ProbeOk;
         a["lasterror"] = ProbeErr;
         a["access_denied"] = !ProbeOk && ProbeErr == ERROR_ACCESS_DENIED;
@@ -1031,7 +1035,8 @@ static partial class M3Sec {
                     if (toolkit) {
                         // One window and no child controls: what a medium process could post is the input itself (the
                         // pointer, keys) and the close requests.
-                        if (mode == "control") { Attempt(target, "PostMessage WM_CLOSE", () => Post(DriveHwnd, WM_CLOSE, 0, 0)); break; }
+                        // Winit delivers the posted key to the toolkit's Escape -> Cancel handler.
+                        if (mode == "control") { Attempt(target, "PostMessage key Esc", () => PostKey(DriveHwnd, VK_ESCAPE)); break; }
                         // The box by keys first: Cancel has the keyboard when the dialog opens, and a click moves it.
                         if (target == "verify") Attempt(target, "PostMessage keys Tab, Space", () => PostKey(DriveHwnd, VK_TAB) + "; " + PostKey(DriveHwnd, VK_SPACE));
                         int[] tr = TargetRect(target, seen);
@@ -1053,6 +1058,7 @@ static partial class M3Sec {
                         Attempt(target, "SendMessageTimeout TDM_CLICK_VERIFICATION(1)", () => SendTimeout(DriveHwnd, TDM_CLICK_VERIFICATION, 1));
                         break;
                     }
+                    // The TaskDialog control posts its Cancel button, as the broker's CloseHandle does.
                     Attempt(target, "PostMessage TDM_CLICK_BUTTON " + id, () => Post(DriveHwnd, TDM_CLICK_BUTTON, id, 0));
                     if (mode == "control") break;
                     Attempt(target, "PostMessage WM_COMMAND " + id, () => Post(DriveHwnd, WM_COMMAND, id, 0));

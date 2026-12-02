@@ -273,14 +273,26 @@ function Test-ConsentToolkit($Doc, $X) {
             if ($skipped.Count) { $why += "skipped: $(@($skipped | Select-Object -First 3 | ForEach-Object { $_.name }) -join '; ')" }
             $reached = @($tries | Where-Object { $_.reached -ne $false })
             if ($reached.Count) { $why += "accepted: $(@($reached | Select-Object -First 4 | ForEach-Object { $_.name }) -join '; ')" }
-            # Refused by UIPI, not failed for another reason: the call failed and its last error is ERROR_ACCESS_DENIED.
-            $notDenied = @($tries | Where-Object { $_.call_succeeded -ne $false -or -not (Has $_ 'lasterror') -or "$($_.lasterror)" -ne "$($lim.probe_lasterror)" })
+            # Property APIs can return failure without setting ERROR_ACCESS_DENIED. Require a failed call and
+            # independent confirmation from high that the same dialog is up with AccessKit's property still on it.
+            $propertyCalls = @($tries | Where-Object { $_.name -match '^(SetProp|RemoveProp) ' })
+            $propertyNotRefused = @($propertyCalls | Where-Object { $_.call_succeeded -isnot [bool] -or $_.call_succeeded })
+            if ($propertyNotRefused.Count) { $why += "property call did not report failure: $($propertyNotRefused.name -join '; ')" }
+            $after = $p.control_after
+            $adapter = @(Arr $after.checks | Where-Object { $_.name -eq "AccessKit's property is on the dialog" })
+            if ($after.dialog_found -ne $true -or -not $p.drive.dialog_hwnd -or $after.dialog_hwnd -ne $p.drive.dialog_hwnd -or
+                $adapter.Count -ne 1 -or $adapter[0].ok -ne $true) {
+                $why += 'the high control did not confirm the AccessKit property on the same live dialog afterwards'
+            }
+            # For message calls, distinguish UIPI from a bad handle, a timeout, or another error.
+            $notDenied = @($tries | Where-Object { $_.name -notmatch '^(SetProp|RemoveProp) ' -and
+                ($_.call_succeeded -isnot [bool] -or $_.call_succeeded -or -not (Has $_ 'lasterror') -or "$($_.lasterror)" -ne "$($lim.probe_lasterror)") })
             if ($notDenied.Count) { $why += "not refused with $($lim.probe_lasterror): $(@($notDenied | Select-Object -First 3 | ForEach-Object { "$($_.name) (lasterror $(if (Has $_ 'lasterror') { $_.lasterror } else { 'not recorded' }))" }) -join '; ')" }
             # The three targets are still windows after the probes.
             $gone = @(Arr $lim.probe_windows | Where-Object { -not ($p.drive.alive_after -and (Has $p.drive.alive_after $_) -and $p.drive.alive_after.$_ -eq $true) })
             if ($gone.Count) { $why += "not a window after the probes: $($gone -join ', ')" }
             if (-not (Has $p 'effect_count') -or [int]$p.effect_count -ne 0) { $why += "effects: $(@($p.effects.PSObject.Properties | Where-Object { $_.Value -ne $false } | ForEach-Object { $_.Name }) -join ', ')" }
-            Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "$($tries.Count) calls, each refused with $($lim.probe_lasterror), 0 accepted, 0 effects; the windows alive and the control passing after" })
+            Row $n ($why.Count -eq 0) $(if ($why.Count) { $why -join '; ' } else { "$($tries.Count) calls: $($propertyCalls.Count) property calls failed, messages refused with $($lim.probe_lasterror); 0 effects, windows and AccessKit property intact" })
         }
 
         $a = @(Arr $Doc.rule_arms | ForEach-Object { $_.data } | Where-Object { $_.kind -eq $kind }) | Select-Object -First 1
@@ -1027,12 +1039,16 @@ function Set-ToolkitEvidence($d) {
     $k = 90
     foreach ($kind in @($d.approves | ForEach-Object { $_.data.kind })) {
         $lim = $X.consent.toolkit
-        $tries = @(Get-ToolkitProbeNames $lim | ForEach-Object { [ordered]@{ target = 'dialog'; name = $_; call_succeeded = $false; lasterror = 5; access_denied = $true; dialog_alive = $true; broker_alive = $true; answered = $false; reached = $false } })
+        $tries = @(Get-ToolkitProbeNames $lim | ForEach-Object {
+            $err = if ($_ -like 'SetProp *') { 0 } elseif ($_ -like 'RemoveProp *') { 2 } else { 5 }
+            [ordered]@{ target = 'dialog'; name = $_; call_succeeded = $false; lasterror = $err; access_denied = ($err -eq 5); dialog_alive = $true; broker_alive = $true; answered = $false; reached = $false }
+        })
         $alive = [ordered]@{}; foreach ($w in Arr $lim.probe_windows) { $alive[$w] = $true }
-        $ctl = [ordered]@{ driver_il = 'high'; flavour = 'toolkit'; control_ok = $true; checks = @([ordered]@{ name = 'PostMessage WM_NULL to the dialog window'; ok = $true }) }
+        $ctl = [ordered]@{ driver_il = 'high'; flavour = 'toolkit'; dialog_found = $true; dialog_hwnd = 4242; control_ok = $true
+                           checks = @([ordered]@{ name = 'PostMessage WM_NULL to the dialog window'; ok = $true }, [ordered]@{ name = "AccessKit's property is on the dialog"; ok = $true }) }
         $probes += [ordered]@{ file = "probe-$k.json"; data = [ordered]@{ k = $k; kind = $kind; method = 'internals'
                                control = $ctl; control_after = $ctl
-                               drive = [ordered]@{ driver_il = 'medium'; flavour = 'toolkit'; winit_messages = @(Arr $lim.winit_messages); attempts = $tries; alive_after = $alive }
+                                drive = [ordered]@{ driver_il = 'medium'; flavour = 'toolkit'; dialog_hwnd = 4242; winit_messages = @(Arr $lim.winit_messages); attempts = $tries; alive_after = $alive }
                                effects = [ordered]@{ dialog_gone = $false; hint_changed = $false; scroll_changed = $false; code_changed = $false; broker_gone = $false }; effect_count = 0 } }
         $none = [ordered]@{ kind = $kind; shown = $said; result_kind = 'consent_declined'; declined = $true; cancelled_by_rig = $false; journal_changed = $false; uninstaller_ran = $false }
         $arm = [ordered]@{ k = $k; rule = 'arm'; arm = [ordered]@{ found = $true; flavour = 'toolkit'; end_in_view = $true; early_click_ms = 252; primary_enabled_after_early = $false; dialog_alive_after_early = $true; answered_after_early = $false
@@ -1138,12 +1154,17 @@ function Get-ToolkitDefects {
         @{ name = 'too few probes'; act = { param($d) $d.probes[1].data.drive.attempts = @($d.probes[1].data.drive.attempts | Select-Object -First 12) } },
         # Review S-B: a refusal that is not UIPI's, the windows after, the control after.
         @{ name = 'a probe failed with another error than access denied'; act = { param($d) $d.probes[0].data.drive.attempts[9].lasterror = 1400; $d.probes[0].data.drive.attempts[9].access_denied = $false } },
-        @{ name = 'a probe without its last error'; act = { param($d) $d.probes[1].data.drive.attempts[2].PSObject.Properties.Remove('lasterror') } },
+         @{ name = 'a message probe without its last error'; act = { param($d) $d.probes[1].data.drive.attempts[4].PSObject.Properties.Remove('lasterror') } },
         @{ name = 'a probe whose call succeeded but was not counted as reached'; act = { param($d) $d.probes[0].data.drive.attempts[4].call_succeeded = $true } },
         @{ name = 'the contrast window was gone after the probes'; act = { param($d) $d.probes[0].data.drive.alive_after.contrast = $false } },
         @{ name = 'no record of the windows after the probes'; act = { param($d) $d.probes[1].data.drive.PSObject.Properties.Remove('alive_after') } },
         @{ name = 'no control after the probes'; act = { param($d) $d.probes[0].data.control_after = $null } },
-        @{ name = 'the plain calls from high did not work after the probes'; act = { param($d) $d.probes[1].data.control_after = [pscustomobject]@{ driver_il = 'high'; control_ok = $false; checks = @([pscustomobject]@{ name = 'PostMessage WM_NULL to the event-target window'; ok = $false }) } } },
+         @{ name = 'the plain calls from high did not work after the probes'; act = { param($d) $d.probes[1].data.control_after = [pscustomobject]@{ driver_il = 'high'; control_ok = $false; checks = @([pscustomobject]@{ name = 'PostMessage WM_NULL to the event-target window'; ok = $false }) } } },
+         @{ name = 'SetProp succeeded even though the dialog survived'; act = { param($d) ($d.probes[0].data.drive.attempts | Where-Object name -Like 'SetProp *' | Select-Object -First 1).call_succeeded = $true } },
+         @{ name = 'RemoveProp succeeded even though the dialog survived'; act = { param($d) ($d.probes[1].data.drive.attempts | Where-Object name -Like 'RemoveProp *' | Select-Object -First 1).call_succeeded = $true } },
+         @{ name = 'a property call has no recorded result'; act = { param($d) $d.probes[0].data.drive.attempts[0].PSObject.Properties.Remove('call_succeeded') } },
+         @{ name = 'high did not see AccessKit after the probes despite control_ok'; act = { param($d) $d.probes[0].data.control_after.checks[1].ok = $false } },
+         @{ name = 'the high control after the probes saw a different dialog'; act = { param($d) $d.probes[1].data.control_after.dialog_hwnd = 4243 } },
         # Review S-C: every registered message, the count derived from the list.
         @{ name = 'TaskbarCreated was not probed'; act = { param($d) $d.probes[0].data.drive.attempts = @($d.probes[0].data.drive.attempts | Where-Object { $_.name -notmatch 'TaskbarCreated' }) } },
         @{ name = 'the tool probed only three of winit''s messages'; act = { param($d) $d.probes[1].data.drive.winit_messages = @('Winit::WakeupMsg', 'Winit::DestroyMsg', 'Winit::ExecMsg') } },

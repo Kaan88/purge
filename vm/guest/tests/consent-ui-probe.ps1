@@ -180,8 +180,8 @@ try {
     Check 'the delete-for-good dialog is shown next' (Wait-Lines '^shown: purge' 1 15)
     $d = Invoke-Observe 'observe-purge'
     Check 'purge: every item and file is a line (92 items, 3 files)' ([int]$d.attention_total -eq 93 -and [int]$d.lines -ge 94) "lines=$($d.lines) attention=$($d.attention_total)"
-    $dr = Invoke-Drive 'purge-close' 'postmessage' 'control' @() $d
-    Check 'purge: WM_CLOSE declines' (Wait-Lines '^answered: purge: Declined' 1 15)
+    $dr = Invoke-Drive 'purge-esc' 'postmessage' 'control' @() $d
+    Check 'purge: posted Esc declines' ($dr.reached -eq $true -and (Wait-Lines '^answered: purge: Declined' 1 15))
     Check 'the preview ends by itself after its last dialog' ($script:Proc.WaitForExit(15000))
     Stop-Preview
 

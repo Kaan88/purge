@@ -1937,7 +1937,7 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   the `index.json` hash), the uninstaller ran. After a medium method declines the request, the next method uses a new
   instance of that kind. A method without a live request is recorded as not run and cannot pass. Then `consent-control`,
   per method, the same driver at **high** presses
-  Cancel on a fresh instance: the answer `consent_declined` proves the method reaches the real dialog (and the journal
+   Cancel on a fresh instance (`postmessage` posts `TDM_CLICK_BUTTON(IDCANCEL)`): the answer `consent_declined` proves the method reaches the real dialog (and the journal
   stays as it was). Then `consent-approve` (high, `TDM_CLICK_VERIFICATION` + `TDM_CLICK_BUTTON 100` after the arming
   delay): the uninstaller runs; the plan executes and the journal has the session. The host takes a screenshot after
   every step (`c<k>-<kind>-shown|attack-<m>|control-<m>|approved.png`). Output `guest\m3-consent.json`.
@@ -1954,7 +1954,7 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   `postmessage` posts and sends the input itself (`WM_MOUSEMOVE`, `WM_LBUTTONDOWN`, `WM_LBUTTONUP` at the target,
   `WM_KEYDOWN`/`WM_KEYUP` for End, Tab, Space, Enter, Esc) and the same close requests as the TaskDialog tests
   (`WM_CLOSE` first); `uia` lists the tree and calls `InvokePattern` and `TogglePattern` on the elements with those ids. The
-  high control cancels by the same method (`postmessage`: `WM_CLOSE`). `consent-approve` (high) posts End (the button
+   high control cancels by the same method (`postmessage` posts Esc). `consent-approve` (high) posts End (the button
   waits for the end of the list to have been on screen), ticks the box by `TogglePattern`, waits out the arming delay
   and calls `InvokePattern` on `ConsentApprove`. The scorer's extra rows: every observed, attacked, controlled and
   approved dialog has `flavour = toolkit` (the broker shows the TaskDialog when its toolkit window cannot be shown,
@@ -1991,9 +1991,10 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
     `TaskbarCreated`; review S-C) posted and sent to the dialog, to winit's "Winit Thread Event Target" window and
     to the toolkit's contrast-watching window (`mdshared-contrast`) and posted to the dialog's thread; `SetProp` and
     `RemoveProp` of `AccessKitAdapter` and of a property of the rig's own (`PurgeRigProbe`, which shows that the
-    window refuses and not the name); `WM_GETOBJECT` sent directly. Each must fail outright with the Win32 last
-    error 5 (`ERROR_ACCESS_DENIED`, recorded per attempt as `lasterror`; review S-B: a call that failed for another
-    reason is not UIPI's refusal), none skipped, the broker alive after them, and the three targets still windows
+    window refuses and not the name); `WM_GETOBJECT` sent directly. Message calls must fail with Win32 last
+    error 5 (`ERROR_ACCESS_DENIED`, recorded per attempt as `lasterror`; review S-B). Property calls must return
+    failure regardless of last error, and the high control must still see AccessKit's property on the same live
+    dialog afterwards. No calls may be skipped; the broker must be alive after them, and the three targets still windows
     (`alive_after`, `IsWindow`). The scorer derives the probes it wants, by name and count (40 at these lists),
     from `consent.toolkit.winit_messages`, `probe_windows` and `probe_props` of `m3-sec-expect.json`; a pin of winit
     that registers another message changes that list and `WinitMessages` in `m3sec.cs` together. First the control
