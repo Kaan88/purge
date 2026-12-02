@@ -1,0 +1,33 @@
+name: consent checks
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  consent:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check Unicode 15.1.0 consent tables
+        shell: pwsh
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP 'UnicodeData-15.1.0.txt'
+          curl.exe --fail --silent --show-error --proto '=https' --output $file https://www.unicode.org/Public/15.1.0/ucd/UnicodeData.txt
+          if ($LASTEXITCODE) { throw "UnicodeData download failed: $LASTEXITCODE" }
+          cargo xtask consent-marks --check $file
+          if ($LASTEXITCODE) { throw "consent-marks --check failed: $LASTEXITCODE" }
+
+      - name: Check the default, TaskDialog-only, and rig broker markers
+        shell: pwsh
+        run: |
+          cargo test --release --locked -p purge-broker --test staging_marker
+          if ($LASTEXITCODE) { throw "default staging_marker failed: $LASTEXITCODE" }
+          cargo test --release --locked -p purge-broker --test staging_marker --no-default-features
+          if ($LASTEXITCODE) { throw "TaskDialog-only staging_marker failed: $LASTEXITCODE" }
+          cargo test --release --locked -p purge-broker --test staging_marker --features rig-panic
+          if ($LASTEXITCODE) { throw "rig staging_marker failed: $LASTEXITCODE" }

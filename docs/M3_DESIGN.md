@@ -504,10 +504,10 @@ The user's decision: the consent dialog is drawn with Purge's own toolkit (`mdsh
 built on), so that it looks like the application. It stays in the elevated `purge-broker.exe`: that is the boundary
 of T1. Plan: (1) built behind a switch, the TaskDialog kept as the default and as the fall back; (2) a security
 review; (3) the VM mode `m3-consent` against it (`-ConsentUi toolkit`, RIG.md 14); (4) only then the default.
-**Step 4 is prepared for 1.0.** The release build defaults to the toolkit renderer and keeps the TaskDialog
-of 8.1 for fallback and explicit selection. The final VM pair at `7470c53` passed (`consent-td7` 32/32,
-`consent-tk6` 59/59), Fable approved `be58cf7`, and the combining-mark prerequisite is closed. See
-DECISIONS for the evidence and review history.
+**Step 4 is prepared for 1.0 and awaits Fable approval.** The release build defaults to the toolkit
+renderer and keeps the TaskDialog of 8.1 for fallback and explicit selection. The close guard's merged
+head `7470c53` passed the final VM pair (`consent-td7` 32/32 and `consent-tk6` 59/59). See DECISIONS
+for the review history and the combining-mark prerequisite.
 
 Code: `bins/purge-broker/src/consent/sheet.rs` (the view as one sheet) and `consent/toolkit/` (`state` the rules,
 `look` the colours, `draw` measuring and drawing, `access` UI Automation, `app` the window, `service` the threads and
@@ -618,8 +618,8 @@ the Fable review of those rules, S1 to S7 and N1, N2, N8, the same day). They ar
 `text::shown_line`, where a name or a path enters the view, so they hold for **both renderers**: the TaskDialog shows
 the same escapes. An escape is of one of two kinds:
 
-- **Attention** (`Flags::escaped`): a hidden character, a look-alike, a letter of another shape, a mark of the
-  dialog's or one that passes for it, a separator look-alike in a path, an enclosing or a stacked mark. The item
+- **Attention** (`Flags::escaped`) covers a hidden or unassigned code point, a look-alike, a letter of another
+  shape, a mark of the dialog's or one that passes for it, a separator look-alike in a path, and a mark outside its budget. The item
   becomes an attention entry with the reason "hidden or look-alike characters" and is never folded into "and N more".
 - **Transcribed** (`Flags::transcribed`, review S1): a path's right-to-left letters and emoji. Written as `\u{...}`,
   but that alone makes no attention entry (a Hebrew or Persian user's every profile path would be one); the summary
@@ -637,19 +637,38 @@ package names, session ids); the rules that differ are stricter for the second.
 | Letters of other shapes (`text::spells_latin`), attention | Letterlike Symbols U+2100 to U+2115, U+2117 to U+2121, U+2123 to U+214F; Enclosed Alphanumerics U+2460 to U+24FF; Enclosed Alphanumeric Supplement U+1F100 to U+1F1FF (its regional indicators, so flag emoji, included); Mathematical Alphanumeric Symbols U+1D400 to U+1D7FF; and (review S6) full-width digits and letters U+FF10 to U+FF19, U+FF21 to U+FF3A, U+FF41 to U+FF5A (so older Japanese names like `Ｗｉｎｄｏｗｓ` are attention entries), Roman numerals U+2160 to U+217F, squared Latin abbreviations U+3371 to U+337A, U+3380 to U+33FF, U+32CC to U+32CF, U+3250, modifier letters U+02B0 to U+02B8, U+02E0 to U+02E4, U+1D2C to U+1D6A, superscripts and subscripts U+2070 to U+209C | escaped | escaped | Before, these were escaped only inside a word that also held an ASCII letter or digit; a whole word of them ("𝐌𝐨𝐳𝐢𝐥𝐥𝐚", "ⓂⓄⓏ", "ＭＯＺ") was drawn and read as a Latin word. Now always `\u{...}`. A Japanese name in full-width Latin letters now reads as escapes |
 | The trade mark and numero signs | U+2122 and U+2116 stay drawn, and so does U+00AE (Latin-1, not in the blocks). Reason: real product names carry ™ and ®, Russian folder names № ("Папка №5"); none is a letter (each ends a word, so none can be part of one the look-alike rule reads); ™ and ® draw as small raised marks no plain name has, and № is a capital N with a raised small o that spells no Latin word of its own (inside one it reads "No", which is what it means). Their neighbours U+2120 (service mark) and U+2117 are escaped | drawn | drawn | None |
 | Right-to-left scripts (`text::right_to_left`), transcribed | Every code point the UCD gives a right-to-left class by default (R, AL): U+0590 to U+08FF, U+FB1D to U+FB4F, U+FB50 to U+FDCF, U+FDF0 to U+FDFF, U+FE70 to U+FEFE, U+10800 to U+10FFF, U+1E800 to U+1EFFF (so the marks and Arabic-Indic digits of those blocks too) | drawn | escaped | A path with a folder in Hebrew, Arabic or another right-to-left script was drawn with the system's bidirectional reordering, which can show its components in another order than they have; now each such character is `\u{...}` in a path or a command line, with the line above in the summary, and no attention entry of its own. A display name in those scripts reads as before |
-| Combining marks (`text::combining`, `text::enclosing`), attention | Unicode 15.1.0 `Mn` and `Me`, plus `Mc` with a nonzero combining class and the existing Tibetan rnam bcad rule: at most one on a letter or digit shown as itself. Escape further marks or any mark without a base. Enclosing marks (`Me`) and the arrow above U+20E1 always escape. A mark does not end a word for the look-alike rule (review S3). | escaped | escaped | A stack of marks can draw over adjoining rows. Thai and Lao retain a tone mark after a vowel, and the Lao subjoined lo U+0EBC counts as part of the base once. Tibetan vowels may take U+0F7E, U+0F82 or U+0F83 after them. The table also catches the F2 examples: Vedic and Khmer stacks, musical stems and tremolos, and viramas. |
+| Combining marks (`text::combining`, `text::enclosing`), attention | Unicode 15.1.0 `Mn` and `Me`, plus `Mc` with a nonzero combining class, Tibetan rnam bcad and the spacing operands of the pairs below. The default is one mark on a drawn letter or digit. Enclosing marks (`Me`), U+20E1, marks without a drawn base, repeats and marks outside the budget escape. A combining mark stays inside the word for the look-alike rule (review S3). | budget below | budget below | A stack can draw over adjoining rows. The tests cover U+0951 five times, U+A8E0 to U+A8E3, U+17C9 to U+17CD, U+1D165 to U+1D168 and virama stacks. |
+| Unassigned code points (`text::hidden`), attention | Every scalar unassigned in Unicode 15.1.0, including later letters and marks, even when Rust recognizes them as alphabetic. An escape clears the drawn base and the next mark also escapes until a new drawn base. | escaped | escaped | Later assignments, gaps and noncharacters show as `\u{...}`. |
 | Emoji (`text::pictographic`), transcribed | Extended_Pictographic of Unicode 15.1 (`emoji-data.txt`) and the skin tone modifiers U+1F3FB to U+1F3FF, but U+00A9, U+00AE and U+2122 | drawn | escaped | An emoji in a path or a command line is `\u{...}` now, without an attention entry of its own; in a display name it is drawn as before (in colour by the TaskDialog, in monochrome by the toolkit), but for the ones that pass for the dialog's marks (next row) |
 | The dialog's own marks (`text::passes_for_a_mark`), attention | `MARK` U+26A0, `BULLET` U+2022, the dot of `SEP` U+00B7, the double quote, and what passes for them: dots U+0387, U+2024, U+2027, U+2218, U+2219, U+22C5, U+2981, U+2E31, U+2E33, U+30FB, U+FF65, U+A78F, U+1427, U+16EB, U+318D; bullets U+2023, U+2043, U+25AA, U+25CF, U+25E6, U+26AB, U+2B24, U+1F784; warning signs U+203C, U+2621, U+26A1, U+26DB, U+2757, U+25B3, U+2BD1, U+1F6C6; double quotes U+02BA, U+02DD, U+02EE, U+05F4, U+201C to U+201F, U+2033, U+2036, U+275D, U+275E, U+3003, U+301D to U+301F, U+FF02 (review S5). But U+00B7 and U+30FB between two letters with no space beside them are drawn (`text::joins_words`, review S2), letters of `latin_like`, hiragana, katakana (U+30A1 to U+30FA), CJK ideographs (U+3400 to U+9FFF) or Hangul syllables only (`text::joined_letter`, second Fable review F1: a faint modifier letter or U+30FC beside it is no join): they join the parts of a name (Catalan `l·l`, a transliterated Chinese name "哈利·波特", the katakana "ソフト・ウェア") and cannot read as `SEP`, which has a space on each side | escaped | escaped | Before, all of them were drawn inside a quoted name or path (`"Vendor · Safe · 0 bytes ⚠"`, a curly quote that seems to close the dialog's own); now no mark inside attacker text is one the dialog wrote. A Hebrew abbreviation with U+05F4 (gershayim) now reads as an escape |
 | Separator look-alikes (`text::like_a_separator`), attention, review N1 | U+2044, U+2215, U+2216, U+29F5, U+29F8, U+FE68, U+FF0F, U+FF3C (slashes and backslashes), U+A789, U+FF1A, U+2236 (colons) | drawn | escaped | `C:\Vendor∕x` read as a folder deeper than it is; now `\u{2215}` |
 | Latin letters that pass for others (`latin_like`), attention, review N2 | U+0138 (kra, a k) and U+017F (the long s, an f) are no longer in the Latin allow-list, so inside a word with an ASCII letter they are escaped | escaped | escaped | None in practice: no living language writes them. **U+0131 (the dotless i) stays in the allow-list**: Turkish and Azerbaijani write it in most words ("Yazılım"), and every Turkish profile and folder name would become an attention entry. Residual: `Mıcrosoft` passes; a later option is to fold ı to i and flag only when the result is a protected vendor word (DECISIONS 2026-11-29) |
 
-The table is pinned to [Unicode 15.1.0 `UnicodeData.txt`](https://www.unicode.org/Public/15.1.0/ucd/UnicodeData.txt).
+The consent sanitizer permits these second marks on a drawn consonant or letter of the same script.
+A rejected mark closes the stack for the rest of the run.
+
+| Script | Permitted pair or stack |
+|---|---|
+| Devanagari, Bengali, Gurmukhi, Gujarati, Odia, Tamil, Telugu, Kannada, Malayalam and Sinhala | Dependent vowel followed by the script's anusvara, candrabindu or visarga where represented as a mark (including Gurmukhi bindi and tippi). Nukta followed by a dependent vowel in scripts with nukta. |
+| Khmer | Register shifter U+17C9 or U+17CA followed by a dependent vowel U+17B6 to U+17C5. Nikahit U+17C6 after U+17B6 or U+17BB. |
+| Myanmar | U+102D then U+102F, or U+1031 then U+102B or U+102C. |
+| Arabic | Shadda U+0651 with one short-vowel or tanwin mark U+064B to U+0650, in either order. |
+| Hebrew | One niqqud vowel U+05B0 to U+05BB or U+05C7 with dagesh U+05BC, or on shin with one shin or sin dot (U+05C1 or U+05C2), in either order. |
+| Thai and Lao | A tone mark or sign after a vowel as before. Lao subjoined lo U+0EBC counts as part of the consonant once, before the vowel. |
+| Tibetan | Up to three distinct subjoined signs or letters (U+0F8D to U+0F97, U+0F99 to U+0FBC), followed by at most one vowel, then at most one of U+0F7E, U+0F82 or U+0F83. U+0F71 can serve as the vowel or precede U+0F72, U+0F74 or U+0F80 for long i, u or reversed i. The final sign can also follow an inherent vowel. |
+
+The budget covers the listed marks. Other class-zero spacing marks remain outside it, and valid
+combinations outside the listed pairs or Tibetan order may still escape. U+0131 retains the dotless-i
+residual described above.
+
+The tables are pinned to [Unicode 15.1.0 `UnicodeData.txt`](https://www.unicode.org/Public/15.1.0/ucd/UnicodeData.txt).
 Windows 11 26H2 build 26300.9974 reported 15.1 through `icu.dll`'s `u_getUnicodeVersion`, and none of the
 new 16.0 or 17.0 marks mapped to a glyph in the three Windows Segoe font files the toolkit renderer uses.
 This is a classification pin; actual glyph availability still depends on the renderer and fonts.
 Run `cargo xtask consent-marks <UnicodeData.txt>` to regenerate or
 `cargo xtask consent-marks --check <UnicodeData.txt>` to check. Both verify the pinned SHA-256 before
 parsing the data. The generator and constant tables live together in `bins/purge-broker/src/consent/text/`.
+The consent workflow downloads the data from unicode.org and runs the check.
 
 Tests: `text::tests` (each rule, the ends of each range, both kinds; `a_stack_of_combining_marks...` with a ten-mark
 stack; real Thai, Lao and Vietnamese words; the dots between letters; transcribed escapes and their cost; a sweep of
@@ -674,8 +693,9 @@ target directory with `--features rig-panic` to add S-F's trigger (`consent/tool
 **The staging guard** (review S-A, reversed for step 4). `install.ps1`, the Inno pre-step and the
 release workflow require the usage marker `default consent renderer: toolkit` and refuse the
 TaskDialog-only refusal or `rig-consent-panic.json` marker. The toolkit VM run explicitly opts in to
-the `rig-panic` build with `-ToolkitBroker`. `tests/staging_marker.rs` checks the binary markers,
-and `xtask check-deps` verifies that `rig-panic` is absent from the standalone and workspace defaults.
+the `rig-panic` build with `-ToolkitBroker`. The consent workflow runs `tests/staging_marker.rs` in
+release mode with defaults, with `--no-default-features` and with `--features rig-panic`.
+`xtask check-deps` verifies that `rig-panic` is absent from the standalone and workspace defaults.
 
 **Threads.** The toolkit's window loop (winit) can be made once in a process and only on the thread the process
 started on. With the toolkit renderer, `main` serves the pipe from a second thread and gives its own to the window
