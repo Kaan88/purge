@@ -27,8 +27,13 @@ pub mod keys;
 pub mod layouts;
 pub mod paths;
 pub mod raw;
+pub mod reduce;
 pub mod tree;
+
+#[cfg(test)]
+mod tests;
 
 pub use decode::{Event, decode};
 pub use raw::{Guid, RawEvent};
+pub use reduce::{Config, Reducer, reduce};
 pub use tree::{Root, Rules};
