@@ -81,6 +81,21 @@
 //!    toolkit revision an update starts to bring is now a violation until it is listed (review S9 of
 //!    BROKER-CONSENT-UI: names alone let any version, any source and any revision through).
 //!
+//! 7. **The assistant's network code stays in Purge.exe** (M6, invariant A6; docs/M6_PLAN.md §2.1,
+//!    §2.5). `purge-assist` is the one crate that may open a socket or read a stored key:
+//!    - under any feature, dev-dependencies included, the only package that depends on it, directly
+//!      or not, is [`ASSIST_DEPENDENTS`] (`purge-ui`), and its own tree holds no Purge crate but
+//!      [`ASSIST_ALLOWED`] (so no purge-win, no purge-exec, no purge-scan);
+//!    - the broker's and the engine's own trees for the shipped target, under any feature, have no
+//!      purge-assist, none of the network crates of [`NETWORK_CRATES`], and no `windows` or
+//!      `windows-sys` feature that starts with one of [`NETWORK_FEATURES`] (WinSock, WinHTTP, WinINet
+//!      and the rest of `Win32_Networking`, Credential Manager); [`BROKER_OUTSIDE`] holds none of the
+//!      network crates either (a unit test);
+//!    - **the identifier rule** (like rule 5): purge-assist's production code takes the agent view and
+//!      nothing else from the machine, so it names no identifier with the word `Candidate`,
+//!      `Fingerprint` or `Target` in it (`Candidate`, `CandidateRef`, `TargetKind`, ...) and neither
+//!      `RedactEnv` nor `RedactMap` (see `assist_name_violations`).
+//!
 //! `xtask ci` also builds purge-mcp on its own (`cargo clippy -p purge-mcp`), so code that only compiles
 //! with features another member turns on fails CI.
 
@@ -1001,6 +1016,168 @@ fn broker_dependents_violations(dependents: &str) -> Vec<String> {
             out.push(format!(
                 "{name} depends on {BROKER}; nothing may (under any feature, as any kind of dependency)"
             ));
+        }
+    }
+    out
+}
+
+/// The assistant's crate (rule 7): the one crate with network and Credential Manager code.
+const ASSIST: &str = "purge-assist";
+/// The packages that may depend on [`ASSIST`], directly or not (rule 7): Purge.exe.
+const ASSIST_DEPENDENTS: [&str; 1] = ["purge-ui"];
+/// The Purge crates [`ASSIST`] may depend on (rule 7): it takes the agent view and nothing else.
+const ASSIST_ALLOWED: [&str; 2] = ["purge-model", "purge-rpc"];
+/// Crates that speak a network protocol or hold TLS, an async socket runtime, or stored secrets; none
+/// may be in the broker's or the engine's tree (rule 7).
+const NETWORK_CRATES: [&str; 26] = [
+    "async-std",
+    "attohttpc",
+    "curl",
+    "curl-sys",
+    "h2",
+    "h3",
+    "hyper",
+    "hyper-util",
+    "isahc",
+    "keyring",
+    "mio",
+    "native-tls",
+    "openssl",
+    "openssl-sys",
+    "quinn",
+    "reqwest",
+    "rustls",
+    "schannel",
+    "socket2",
+    "surf",
+    "tokio",
+    "tungstenite",
+    "ureq",
+    "websocket",
+    "windows-credentials",
+    "winhttp",
+];
+/// `windows` / `windows-sys` features the broker and the engine must not be built with (rule 7):
+/// sockets, WinHTTP, WinINet and the rest of the networking namespace, and Credential Manager.
+const NETWORK_FEATURES: [&str; 2] = ["Win32_Networking", "Win32_Security_Credentials"];
+/// The words an identifier of purge-assist's code must not have (rule 7, identifier rule).
+const ASSIST_FORBIDDEN_WORDS: [&str; 3] = ["Candidate", "Fingerprint", "Target"];
+/// The identifiers purge-assist's code must not name (rule 7, identifier rule).
+const ASSIST_FORBIDDEN_NAMES: [&str; 2] = ["RedactEnv", "RedactMap"];
+
+/// The listings of rule 7.
+struct AssistListings<'a> {
+    /// `cargo tree --workspace --all-features -i purge-assist -f "{p}"`, dev edges included.
+    dependents: &'a str,
+    /// `cargo tree -p purge-assist --all-features -f "{p}"`, dev edges included.
+    own: &'a str,
+    /// (package, `cargo tree -p <package> --all-features -f "{p} {f}"` for the shipped target) of the
+    /// broker and the engine.
+    sides: [(&'a str, &'a str); 2],
+}
+
+/// Violations of rule 7's trees.
+fn assist_violations(l: &AssistListings<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    if expect_root(l.dependents, ASSIST, "-i purge-assist", &mut out) {
+        let deps: BTreeSet<&str> = names(l.dependents).into_iter().skip(1).collect();
+        for name in deps {
+            if !ASSIST_DEPENDENTS.contains(&name) {
+                out.push(format!(
+                    "{name} depends on {ASSIST}; only {} may (under any feature, as any kind of dependency)",
+                    ASSIST_DEPENDENTS.join(", ")
+                ));
+            }
+        }
+    }
+    if expect_root(l.own, ASSIST, "-p purge-assist", &mut out) {
+        let purge: BTreeSet<&str> = names(l.own)
+            .into_iter()
+            .skip(1)
+            .filter(|n| is_purge(n) && !ASSIST_ALLOWED.contains(n))
+            .collect();
+        for name in purge {
+            out.push(format!(
+                "{name} is in {ASSIST}'s tree; only {} are allowed",
+                ASSIST_ALLOWED.join(" and ")
+            ));
+        }
+    }
+    for (package, tree) in l.sides {
+        if !expect_root(tree, package, &format!("-p {package}"), &mut out) {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for line in tree.lines().filter_map(parse_line) {
+            if (line.name == ASSIST || NETWORK_CRATES.contains(&line.name))
+                && seen.insert(line.name)
+            {
+                out.push(format!(
+                    "{} is in {package}'s tree; the broker and the engine have no network code",
+                    line.name
+                ));
+            }
+            if matches!(line.name, "windows" | "windows-sys") {
+                for feature in &line.features {
+                    if NETWORK_FEATURES.iter().any(|p| feature.starts_with(p))
+                        && seen.insert(feature)
+                    {
+                        out.push(format!(
+                            "{package}'s tree builds {} with `{feature}`; the broker and the engine have no network or credential code",
+                            line.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The capitalised words of an identifier (`CandidateRef` → `Candidate`, `Ref`; `MAX_TARGET` →
+/// `Max`, `Target`): each run of an upper-case letter and the lower-case letters and digits after it,
+/// an all-caps run read as one capitalised word.
+fn camel_words(ident: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in ident.split('_').filter(|p| !p.is_empty()) {
+        if part.chars().all(|c| !c.is_ascii_lowercase()) {
+            let mut word: String = part.chars().take(1).collect();
+            word.extend(part.chars().skip(1).map(|c| c.to_ascii_lowercase()));
+            out.push(word);
+            continue;
+        }
+        let mut word = String::new();
+        for c in part.chars() {
+            if c.is_ascii_uppercase() && !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            word.push(c);
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// Violations of rule 7's identifier rule: purge-assist's production code names nothing with the word
+/// `Candidate`, `Fingerprint` or `Target`, and neither `RedactEnv` nor `RedactMap`.
+fn assist_name_violations(sources: &[Source]) -> Vec<String> {
+    let mut out = Vec::new();
+    for source in sources.iter().filter(|s| s.krate == ASSIST) {
+        let mut seen = BTreeSet::new();
+        for (_, ident) in idents(&source.code) {
+            let words = camel_words(ident);
+            let forbidden = ASSIST_FORBIDDEN_NAMES.contains(&ident)
+                || words
+                    .iter()
+                    .any(|w| ASSIST_FORBIDDEN_WORDS.contains(&w.as_str()));
+            if forbidden && seen.insert(ident) {
+                out.push(format!(
+                    "{ASSIST} {} names `{ident}`; it takes the agent view and nothing else from the machine",
+                    source.file
+                ));
+            }
         }
     }
     out
@@ -2061,7 +2238,7 @@ const NORMAL: &str = "normal,build";
 /// Normal, build and dev edges.
 const WITH_DEV: &str = "normal,build,dev";
 
-/// Rules 1 to 6 on the workspace at `root`.
+/// Rules 1 to 7 on the workspace at `root`.
 fn check(root: &Path) -> Result<Report> {
     let tree = |args: &[&str], edges: &str| cargo_tree(root, args, edges);
 
@@ -2150,6 +2327,24 @@ fn check(root: &Path) -> Result<Report> {
     let (privilege, privilege_ok) = privilege_violations(&sources);
     found.extend(privilege);
     found.extend(toolkit_name_violations(&sources));
+    let side = |package: &str| {
+        cargo_tree_for(
+            root,
+            &["-p", package, "--all-features", "-f", "{p} {f}"],
+            NORMAL,
+            SHIPPED_TARGET,
+        )
+    };
+    let (broker_side, engine_side) = (side(BROKER)?, side(ENGINE)?);
+    found.extend(assist_violations(&AssistListings {
+        dependents: &tree(
+            &["--workspace", "--all-features", "-i", ASSIST, "-f", "{p}"],
+            WITH_DEV,
+        )?,
+        own: &tree(&["-p", ASSIST, "--all-features", "-f", "{p}"], WITH_DEV)?,
+        sides: [(BROKER, &broker_side), (ENGINE, &engine_side)],
+    }));
+    found.extend(assist_name_violations(&sources));
     found.extend(manifest_violations(&members));
     found.extend(cfg_violations(root, &members)?);
 
@@ -2210,6 +2405,17 @@ fn check(root: &Path) -> Result<Report> {
             BROKER_OUTSIDE.len(),
             BROKER_TOOLKIT.len(),
             TOOLKIT_FEATURES.join(" and ")
+        ),
+        format!(
+            "{ASSIST} is linked by {} only and links no Purge crate but {}; the trees of {BROKER} and \
+             {ENGINE} have no {ASSIST}, none of {} network crates and no {} feature; {ASSIST} names \
+             no {} and no {}",
+            ASSIST_DEPENDENTS.join(", "),
+            ASSIST_ALLOWED.join(" and "),
+            NETWORK_CRATES.len(),
+            NETWORK_FEATURES.join(" or "),
+            ASSIST_FORBIDDEN_WORDS.join("/"),
+            ASSIST_FORBIDDEN_NAMES.join(" or ")
         ),
     ];
     Ok(Report { found, ok })
@@ -3165,6 +3371,173 @@ mod tests {
         assert_eq!(broker_dependents_violations("").len(), 1);
     }
 
+    /// Rule 7: clean listings pass, and each way network code reaches the elevated side (or the
+    /// engine), or the assistant reaches past the view, is named.
+    #[test]
+    fn rule_7_network_code_stays_in_purge_ui() {
+        let dependents = listing(&[(ASSIST, ""), ("purge-ui", "")]);
+        let own = listing(&[
+            (ASSIST, ""),
+            ("purge-model", ""),
+            ("purge-rpc", ""),
+            ("windows-sys", ""),
+        ]);
+        let broker = listing(&[
+            (BROKER, ""),
+            (EXEC, ""),
+            (
+                "windows-sys",
+                "Win32_Foundation,Win32_NetworkManagement_WindowsFirewall,Win32_Security",
+            ),
+        ]);
+        let engine = listing(&[(ENGINE, ""), ("windows", "Win32_System_Com")]);
+        let check = |dependents: &str, own: &str, broker: &str, engine: &str| {
+            assist_violations(&AssistListings {
+                dependents,
+                own,
+                sides: [(BROKER, broker), (ENGINE, engine)],
+            })
+        };
+        assert_eq!(
+            check(&dependents, &own, &broker, &engine),
+            Vec::<String>::new()
+        );
+        // Nothing depends on it yet: fine too.
+        assert!(check(&listing(&[(ASSIST, "")]), &own, &broker, &engine).is_empty());
+
+        // Another dependent, directly or through purge-ui-model.
+        let more = listing(&[(ASSIST, ""), ("purge-ui-model", ""), ("purge-ui", "")]);
+        assert_eq!(
+            check(&more, &own, &broker, &engine),
+            [
+                "purge-ui-model depends on purge-assist; only purge-ui may (under any feature, as any kind of dependency)"
+            ]
+        );
+        let broker_dep = listing(&[(ASSIST, ""), (BROKER, "")]);
+        assert_eq!(check(&broker_dep, &own, &broker, &engine).len(), 1);
+        // A Purge crate past the view in its own tree.
+        let wide = listing(&[
+            (ASSIST, ""),
+            ("purge-model", ""),
+            ("purge-scan", ""),
+            (WIN, "read"),
+        ]);
+        assert_eq!(
+            check(&dependents, &wide, &broker, &engine),
+            [
+                "purge-scan is in purge-assist's tree; only purge-model and purge-rpc are allowed",
+                "purge-win is in purge-assist's tree; only purge-model and purge-rpc are allowed",
+            ]
+        );
+        // purge-assist, a network crate or a networking feature on either side.
+        let with_assist = listing(&[(BROKER, ""), (ASSIST, "")]);
+        assert_eq!(
+            check(&dependents, &own, &with_assist, &engine),
+            [
+                "purge-assist is in purge-broker's tree; the broker and the engine have no network code"
+            ]
+        );
+        for krate in NETWORK_CRATES {
+            let tree = listing(&[(ENGINE, ""), (krate, ""), (krate, "")]);
+            assert_eq!(check(&dependents, &own, &broker, &tree).len(), 1, "{krate}");
+        }
+        for feature in [
+            "Win32_Networking_WinSock",
+            "Win32_Networking_WinHttp",
+            "Win32_Networking_WinInet",
+            "Win32_Networking",
+            "Win32_Security_Credentials",
+        ] {
+            for krate in ["windows", "windows-sys"] {
+                let tree = listing(&[
+                    (BROKER, ""),
+                    (krate, &format!("Win32_Foundation,{feature}")),
+                ]);
+                assert_eq!(
+                    check(&dependents, &own, &tree, &engine),
+                    [format!(
+                        "purge-broker's tree builds {krate} with `{feature}`; the broker and the engine have no network or credential code"
+                    )],
+                );
+            }
+        }
+        // A listing of something else.
+        assert_eq!(check("", &own, &broker, &engine).len(), 1);
+        assert_eq!(check(&dependents, "", &broker, &engine).len(), 1);
+        assert_eq!(check(&dependents, &own, &engine, &engine).len(), 1);
+    }
+
+    /// Rule 7: the broker's outside crates hold no network crate.
+    #[test]
+    fn rule_7_the_broker_outside_list_has_no_network_crate() {
+        for krate in NETWORK_CRATES {
+            assert!(!BROKER_OUTSIDE.contains(&krate), "{krate}");
+            assert!(
+                !BROKER_TOOLKIT.iter().any(|(name, _)| *name == krate),
+                "{krate}"
+            );
+        }
+    }
+
+    /// Rule 7, identifier rule: purge-assist names no candidate, fingerprint, target or redaction
+    /// table; comments, literals and tests do not count.
+    #[test]
+    fn rule_7_purge_assist_names_only_the_view() {
+        let clean = sources(&[
+            (
+                ASSIST,
+                "src/lib.rs",
+                "//! Takes a Candidate? No: an AgentView.\n\
+                 use purge_model::agent::{AgentView, ViewId};\n\
+                 pub fn run(view: &AgentView, target: &str) -> usize {\n\
+                     let _ = \"Candidate Fingerprint Target RedactMap\";\n\
+                     view.items.len() + target.len()\n\
+                 }\n\
+                 #[cfg(test)]\n\
+                 mod tests {\n\
+                     use purge_model::Candidate;\n\
+                 }\n",
+            ),
+            (
+                "purge-ui",
+                "src/assistant.rs",
+                "use purge_model::Candidate; use purge_model::agent::RedactMap;\n",
+            ),
+        ]);
+        assert_eq!(assist_name_violations(&clean), Vec::<String>::new());
+        for (ident, line) in [
+            ("Candidate", "use purge_model::Candidate;"),
+            (
+                "CandidateRef",
+                "fn f(_: purge_rpc::methods::CandidateRef) {}",
+            ),
+            ("CandidateId", "type X = purge_model::CandidateId;"),
+            ("FingerprintDoc", "use purge_model::FingerprintDoc;"),
+            ("Target", "use purge_model::Target;"),
+            ("TargetKind", "let k = TargetKind::Path;"),
+            ("MAX_TARGET", "const MAX_TARGET: usize = 1;"),
+            ("RedactEnv", "use purge_model::agent::RedactEnv;"),
+            ("RedactMap", "fn f(_: &RedactMap) {}"),
+        ] {
+            let found = assist_name_violations(&sources(&[(ASSIST, "src/prompt.rs", line)]));
+            assert_eq!(found.len(), 1, "{line}: {found:?}");
+            assert!(found[0].contains(&format!("`{ident}`")), "{found:?}");
+        }
+        assert_eq!(
+            camel_words("CandidateRef"),
+            ["Candidate", "Ref"].map(String::from)
+        );
+        assert_eq!(
+            camel_words("MAX_TARGET"),
+            ["Max", "Target"].map(String::from)
+        );
+        assert_eq!(
+            camel_words("target_kind"),
+            ["target", "kind"].map(String::from)
+        );
+        assert_eq!(camel_words("Retargeted"), ["Retargeted"].map(String::from));
+    }
+
     /// A member with `deps` as (package, dev, features) and `features` as (name, implied).
     fn member(name: &str, deps: &[(&str, bool, &[&str])], features: &[(&str, &[&str])]) -> Member {
         Member {
@@ -3717,10 +4090,12 @@ mod tests {
                 "",
                 false,
             );
+            // Rule 7's crate, linked by nothing yet (as before M6-UI links it into purge-ui).
+            krate(ASSIST, "", "", false);
             std::fs::write(
                 root.join("Cargo.toml"),
                 "[workspace]\nresolver = \"2\"\nmembers = [\"purge-mcp\", \"purge-win\", \"purge-exec\", \
-                 \"purge-engine\", \"purge-broker\", \"purge-other\"]\n",
+                 \"purge-engine\", \"purge-broker\", \"purge-assist\", \"purge-other\"]\n",
             )
             .unwrap();
             FixtureWorkspace(root)
