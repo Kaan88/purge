@@ -43,6 +43,7 @@ use mdshared_app::backdrop::Backdrop;
 use model::Page;
 use prefs::Store;
 use purge_client::broker::ConsentUi;
+use purge_ui_model::level::{self, LevelBar, Start};
 
 const HELP: &str = "Purge: uninstalls programs and what they leave behind.
 
@@ -79,6 +80,50 @@ In the window: Ctrl+F searches, Ctrl+1..6 opens a page, Ctrl+K opens the command
 /// The hard limit of a `--script` run, in seconds: the walk itself takes about 300 (M5-UI).
 const SCRIPT_LIMIT_S: u64 = 420;
 
+/// Whether this run compares its level with the desktop's (UI-LEVEL): only a run of the real
+/// engine that a person uses. `--sample`, `--bench-stub`, `--script`, the launch bench, a timed
+/// run and its shot do not: they start no uninstaller, and the walk and the bench must not start
+/// another Purge.
+fn checks_level(
+    script: bool,
+    source_given: bool,
+    bench: bool,
+    seconds: Option<u64>,
+    shot: bool,
+) -> bool {
+    !script && !source_given && !bench && seconds.is_none() && !shot
+}
+
+/// The start's level check (`purge_ui_model::level::decide`): `None` to start as usual, or the
+/// bar the Programs page shows. When Purge was started as administrator by the user the desktop
+/// runs as, it asks the shell to start it again at the user's level and ends here; if the shell
+/// does not take it, it starts as usual with the bar that offers "Restart normally".
+fn level_at_start(argv: &[String], restarted: bool) -> Option<LevelBar> {
+    let token = |f: &purge_client::level::TokenFacts| level::Token {
+        user_sid: f.user_sid.clone(),
+        elevated: f.elevated,
+    };
+    let (own, shell) = match purge_client::level::facts() {
+        Ok(facts) => facts,
+        Err(e) => {
+            // Not read: the engine's own check still refuses, and its bar says the same.
+            eprintln!("Purge: could not compare its level with the desktop's: {e}");
+            return None;
+        }
+    };
+    match level::decide(&token(&own), shell.as_ref().map(token).as_ref(), restarted) {
+        Start::Run => None,
+        Start::Bar(bar) => Some(bar),
+        Start::Relaunch => match purge_client::level::relaunch_at_user_level(argv) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("Purge: could not restart at your level: {e}");
+                Some(LevelBar::Elevated)
+            }
+        },
+    }
+}
+
 /// A value of a choice on the command line, or the end of the run with a usage message.
 fn choice<C: Choice>(flag: &str, value: Option<String>) -> C {
     match value.as_deref().and_then(C::parse) {
@@ -111,7 +156,10 @@ fn main() {
     let mut source: Option<link::Source> = None;
     let mut timeout: Option<u64> = None;
     let mut broker_consent = ConsentUi::default();
-    let mut args = std::env::args().skip(1);
+    let mut restarted = false;
+    // UI-LEVEL: kept whole for "Restart normally", which starts Purge again with them.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = argv.iter().cloned();
     while let Some(a) = args.next() {
         match a.as_str() {
             "--theme" => theme = Some(choice("--theme", args.next())),
@@ -160,6 +208,9 @@ fn main() {
                     std::process::exit(2);
                 }
             },
+            // UI-LEVEL: this copy was started by a relaunch at the user's level; it never
+            // relaunches on its own again.
+            purge_client::level::RESTARTED_FLAG => restarted = true,
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
             "--script" => script = true,
             "--timeout" => timeout = args.next().and_then(|s| s.parse().ok()),
@@ -216,6 +267,20 @@ fn main() {
         || std::env::var_os("PURGE_BENCH_OUT").is_some_and(|v| !v.is_empty())
         || matches!(source, Some(link::Source::Sample { bench_rows }) if bench_rows > 0);
     let remember_place = !script && !bench && seconds.is_none() && shot_at_end.is_none();
+
+    // UI-LEVEL: before the engine is started (it inherits this token), Purge's level against the
+    // desktop's. A run on sample data or with nobody at the keyboard does not check.
+    let level = if checks_level(
+        script,
+        source.is_some(),
+        bench,
+        seconds,
+        shot_at_end.is_some(),
+    ) {
+        level_at_start(&argv, restarted)
+    } else {
+        None
+    };
     let size = if remember_place {
         winplace::DEFAULT
     } else {
@@ -253,9 +318,27 @@ fn main() {
         shots,
         shot_at_end,
         launched,
+        args: argv,
+        level,
     };
     if let Err(e) = host::run(config, PurgeApp::new(o)) {
         eprintln!("Purge: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checks_level;
+
+    #[test]
+    fn only_a_run_a_person_uses_checks_its_level() {
+        assert!(checks_level(false, false, false, None, false));
+        // --script, --sample or --bench-stub, the bench, --seconds, --shot.
+        assert!(!checks_level(true, false, false, None, false));
+        assert!(!checks_level(false, true, false, None, false));
+        assert!(!checks_level(false, false, true, None, false));
+        assert!(!checks_level(false, false, false, Some(5), false));
+        assert!(!checks_level(false, false, false, None, true));
     }
 }

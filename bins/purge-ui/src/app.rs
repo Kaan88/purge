@@ -87,6 +87,10 @@ pub struct Options {
     pub broker_consent: purge_client::broker::ConsentUi,
     /// When `main` began, for the launch time.
     pub launched: Instant,
+    /// UI-LEVEL: this run's arguments (without the program name), for "Restart normally".
+    pub args: Vec<String>,
+    /// UI-LEVEL: the bar the start's level check left for the Programs page (`main`).
+    pub level: Option<purge_ui_model::level::LevelBar>,
 }
 
 /// One row of tabs while the accessibility tree is built: its tabs so far and the rectangle
@@ -209,6 +213,12 @@ pub struct PurgeApp {
     /// The folder the Windows folder dialog of a forced removal chose (M4 F2), handed over from
     /// the dialog's thread: `Some(None)` when it was cancelled.
     picked_folder: std::sync::Arc<std::sync::Mutex<Option<Option<PathBuf>>>>,
+    /// UI-LEVEL: this run's arguments, handed to the copy "Restart normally" starts.
+    args: Vec<String>,
+    /// For the walk: what "Restart normally" answers instead of starting Purge again (`Ok`: the
+    /// shell took it), and how often it was asked. The walk starts nothing and closes nothing.
+    pub fake_relaunch: Result<(), String>,
+    pub relaunch_asked: u32,
 }
 
 /// The folder field of a forced removal (M4 F2).
@@ -248,6 +258,7 @@ impl PurgeApp {
             o.prefs.records_bar_seen || o.script,
         );
         model.page = o.page;
+        model.level = o.level;
         // M4 F6: the user's "Always keep" rules, applied by the Leftovers page only.
         let keep = o.keep.load();
         model.flow.leftovers.set_keep_rules(keep);
@@ -303,6 +314,34 @@ impl PurgeApp {
             // UI-FULLFROST.
             glass_keys: None,
             picked_folder: Default::default(),
+            args: o.args,
+            fake_relaunch: Ok(()),
+            relaunch_asked: 0,
+        }
+    }
+
+    // ---- the level (UI-LEVEL) ----------------------------------------------------------------
+
+    /// "Restart normally": asks the desktop shell to start Purge again at the user's level with
+    /// this run's arguments, then closes this window. Nothing is handed over; the new copy starts
+    /// fresh. When the shell does not take it, the Programs page's bar says so and offers it
+    /// again. The walk starts nothing and closes nothing (`fake_relaunch`).
+    pub fn restart_normally(&mut self, cx: &mut Cx<'_, ()>) {
+        use purge_ui_model::level::LevelBar;
+        let result = if self.scripted {
+            self.relaunch_asked += 1;
+            self.fake_relaunch.clone()
+        } else {
+            purge_client::level::relaunch_at_user_level(&self.args).map_err(|e| e.to_string())
+        };
+        match result {
+            Ok(()) if self.scripted => self.note = "restarted".into(),
+            Ok(()) => self.close(cx),
+            Err(e) => {
+                eprintln!("Purge: could not restart at your level: {e}");
+                self.model.level = Some(LevelBar::RestartFailed);
+                self.go(Page::Programs);
+            }
         }
     }
 
@@ -1116,10 +1155,27 @@ impl PurgeApp {
                 if let Some(shown @ Key::BarButton { action, .. }) = self.key_of(id) {
                     let bars = self.model.flow_bars();
                     if let Some(k) = bars.iter().position(|b| shown.on_bar(&b.title, &b.message)) {
-                        self.model.flow_bar(k, action);
+                        if action == purge_ui_model::pipeline::page::BarAction::RestartNormally {
+                            // UI-LEVEL: the engine refused the run because Purge is elevated.
+                            if bars[k].buttons.iter().any(|b| b.action == action) {
+                                self.restart_normally(cx);
+                            }
+                        } else {
+                            self.model.flow_bar(k, action);
+                        }
                     }
                 }
             }
+            // UI-LEVEL: the Programs page's level bar.
+            "LevelRestartButton"
+                if self
+                    .model
+                    .level
+                    .is_some_and(purge_ui_model::level::LevelBar::can_restart) =>
+            {
+                self.restart_normally(cx)
+            }
+            "LevelDismissButton" => self.model.level = None,
             "BarClose" => {
                 let bars = self.model.flow_bars();
                 if let Some(k) = self.keyed(id, bars.iter().map(|b| Key::bar(&b.title, &b.message)))

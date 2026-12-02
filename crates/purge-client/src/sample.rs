@@ -26,7 +26,8 @@ use purge_rpc::methods::{
 use purge_rpc::{BaselineBuild, BaselineStatus, EngineHello};
 
 use crate::engine::Engine;
-use crate::{Answer, CallId, ClientError, ClientEvent, ProgramIcon, ProgramList, Sink};
+use crate::{Answer, CallId, ClientError, ClientEvent, ProgramIcon, ProgramList, RpcError, Sink};
+use purge_rpc::error::{ErrorObject, LevelRefusal};
 
 const INVENTORY: &str = include_str!("../sample/sample-inventory.json");
 const SIZES: &str = include_str!("../sample/sample-sizes.json");
@@ -226,10 +227,26 @@ impl SampleEngine {
                 }))
             }
             StdioCall::UninstallRunUser(p) if sample_medium(&p.program_id) => {
-                Ok(Answer::RunUser(RunUserResult {
-                    exit_code: Some(0),
-                    outcome: RunOutcome::Success,
-                }))
+                match sample_level_refusal() {
+                    // UI-LEVEL: the engine's level rule, as the walk set it.
+                    Some(refusal) => {
+                        let error = ErrorObject::level_refused(
+                            "start Purge normally: the sample engine plays the level rule",
+                            refusal,
+                        );
+                        Err(ClientError::Rpc(RpcError {
+                            code: error.code,
+                            kind: Some("runtime".into()),
+                            message: "start Purge normally: the sample engine plays the level rule"
+                                .into(),
+                            data: error.data,
+                        }))
+                    }
+                    None => Ok(Answer::RunUser(RunUserResult {
+                        exit_code: Some(0),
+                        outcome: RunOutcome::Success,
+                    })),
+                }
             }
             StdioCall::UninstallRoute(_) | StdioCall::UninstallRunUser(_) => {
                 Err(ClientError::NotAvailable(NOT_LIVE.into()))
@@ -238,6 +255,19 @@ impl SampleEngine {
             StdioCall::KbList(_) => Ok(Answer::KbList(sample_packs())),
         })
     }
+}
+
+/// UI-LEVEL, for the walk: the level refusal the sample's medium-route program answers
+/// `uninstall.run_user` with, as the real engine's level rule would; `None` runs it.
+static LEVEL_REFUSAL: std::sync::Mutex<Option<LevelRefusal>> = std::sync::Mutex::new(None);
+
+/// Sets what the sample's medium-route `uninstall.run_user` answers (UI-LEVEL, the walk).
+pub fn set_sample_level_refusal(refusal: Option<LevelRefusal>) {
+    *LEVEL_REFUSAL.lock().unwrap_or_else(|e| e.into_inner()) = refusal;
+}
+
+fn sample_level_refusal() -> Option<LevelRefusal> {
+    *LEVEL_REFUSAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The sample's entry `id`, as its inventory holds it, for the sample broker (M4): whether it
