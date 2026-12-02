@@ -335,9 +335,8 @@ fn codex_runs_with_unified_exec_on_but_its_front_tools_off() {
     for (args, _) in &log[1..] {
         assert!(follows(args, "-c", "web_search=\"disabled\""));
         assert!(follows(args, "-c", "tools.web_search=false"));
-        assert!(!args.iter().any(|arg| {
-            arg.contains("include_apply_patch_tool") || arg.contains("tools.view_image")
-        }));
+        assert!(follows(args, "-c", "tools.view_image=false"));
+        assert!(follows(args, "-c", "include_apply_patch_tool=false"));
     }
     assert_system_folder(cwd);
     let system = super::neutral_dir().unwrap().display().to_string();
@@ -366,25 +365,56 @@ fn codex_refuses_an_enabled_front_tool_or_unknown_feature_before_sending() {
 
 #[test]
 fn codex_needs_the_front_tools_accounted_for_to_accept_an_enabled_backend() {
-    let before = super::parse_features(
-        "unified_exec stable true\nshell_tool stable true\ncode_mode_host stable true\n\
-         unified_exec_tty stable true\njs_repl under development true",
+    let disabled = ["unified_exec".into()];
+    let after = super::parse_features(
+        "unified_exec stable true\nshell_tool stable false\ncode_mode_host stable false\n\
+         unified_exec_tty stable false",
     );
-    let mut after = before.clone();
-    for feature in &mut after[1..] {
-        feature.on = false;
-    }
-    assert_eq!(super::verify_codex_features(&before, &after), Ok(()));
-    for name in [
-        "shell_tool",
-        "code_mode_host",
-        "unified_exec_tty",
-        "js_repl",
-    ] {
+    assert_eq!(super::verify_codex_features(&disabled, &after), Ok(()));
+    for name in ["shell_tool", "code_mode_host", "unified_exec_tty"] {
         let missing: Vec<_> = after.iter().filter(|f| f.name != name).cloned().collect();
         assert_eq!(
-            super::verify_codex_features(&before, &missing),
-            Err(Failure::CodexFeatureUnverified(name))
+            super::verify_codex_features(&disabled, &missing),
+            Err(Failure::CodexFeatureUnverified(name.into()))
+        );
+    }
+    let removed = super::parse_features(
+        "unified_exec stable true\nshell_tool removed false\ncode_mode_host stable false\n\
+         unified_exec_tty stable false",
+    );
+    assert_eq!(
+        super::verify_codex_features(&disabled, &removed),
+        Err(Failure::CodexFeatureUnverified("shell_tool".into()))
+    );
+}
+
+#[test]
+fn codex_requires_every_feature_it_asked_to_disable_to_be_live_and_off() {
+    let disabled = ["view_image".into(), "unified_exec".into()];
+    for (row, expected) in [
+        ("view_image stable false", Ok(())),
+        (
+            "",
+            Err(Failure::CodexFeatureUnverified("view_image".into())),
+        ),
+        (
+            "view_image removed false",
+            Err(Failure::CodexFeatureUnverified("view_image".into())),
+        ),
+        (
+            "view_image stable true",
+            Err(Failure::CodexFeatureOn("view_image".into())),
+        ),
+        (
+            "view_image stable false\nnew_tool stable true",
+            Err(Failure::CodexFeatureOn("new_tool".into())),
+        ),
+    ] {
+        let after = super::parse_features(&format!("secret_auth_storage stable true\n{row}"));
+        assert_eq!(
+            super::verify_codex_features(&disabled, &after),
+            expected,
+            "{row}"
         );
     }
 }

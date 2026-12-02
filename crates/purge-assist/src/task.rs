@@ -315,9 +315,9 @@ pub enum Failure {
     /// Codex left a disallowed feature enabled during the check.
     #[error("Codex kept the feature {0} on during the check")]
     CodexFeatureOn(String),
-    /// Codex did not report a front tool as off during the check.
+    /// Codex did not report a required feature as live and off during the check.
     #[error("Codex did not verify that the feature {0} was off")]
-    CodexFeatureUnverified(&'static str),
+    CodexFeatureUnverified(String),
     /// Claude reported a disallowed tool call.
     #[error("Claude reported a call to the tool {0}")]
     ToolUse(String),

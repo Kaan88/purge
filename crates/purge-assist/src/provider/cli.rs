@@ -18,18 +18,22 @@
 //!    --skip-git-repo-check`, `--disable` for every live feature it lists (whatever its state,
 //!    since the list is read with the user's config and the run ignores it) except the auth,
 //!    connection and sandbox features in [`CODEX_KEEP`], and `-c` overrides for web search, MCP
-//!    servers and project docs. The feature list covers image viewing and the read-only sandbox
-//!    blocks writes. Both run in the Windows system folder (`System32`). Only administrators can
+//!    servers and project docs. The feature loop disables `view_image`. The image-viewing and
+//!    apply_patch overrides also cover builds that honor them. The sandbox is read-only.
+//!    Both run in the Windows system folder (`System32`). Only administrators can
 //!    write there, so no other account can plant settings, hooks or memory files in it or above it
 //!    under a folder the CLI reads, and its name holds no user name. The process starts suspended and
 //!    is put into a job object before it runs, so its whole tree ends on "Stop", at the time limit,
 //!    or when it exits (a leftover child holding the output pipes is ended with it).
 //! 2. **A check of the version before every run** (cached while the program file is unchanged):
 //!    Claude's `--help` must list every flag above, or the provider refuses with the missing flag
-//!    named; Codex's `exec --help` likewise. Codex's `features list` under the final overrides
-//!    must show no enabled feature outside [`CODEX_KEEP`] and [`CODEX_INERT`]. Codex 0.170.0
-//!    keeps `unified_exec` enabled even when asked to disable it. Purge accepts that backend
-//!    only if its front tools are listed as off, including related features if advertised.
+//!    named; Codex's `exec --help` likewise. Codex's second `features list` must show every
+//!    live feature from the first listing as live and off, outside [`CODEX_KEEP`] and [`CODEX_INERT`].
+//!    Newly reported enabled features outside those lists are also refused. Codex 0.170.0 keeps
+//!    `unified_exec` enabled even when asked to disable it. Purge accepts it only if its named
+//!    front tools are live and off.
+//!    Codex 0.170.0 rejects `--ignore-user-config` on `features list`, so the listings still
+//!    use the user's configuration even though the run ignores it.
 //!    Under these flags, the coordinator saw no command item and the CLI logged that the code-mode
 //!    host was disabled.
 //! 3. **A watch on the answer stream.** Claude runs with `--output-format stream-json`: its `init`
@@ -190,36 +194,13 @@ const CODEX_INERT: [&str; 1] = ["unified_exec"];
 /// The front tools that must be listed as off to accept `unified_exec` on.
 const CODEX_EXEC_FRONT_TOOLS: [&str; 3] = ["shell_tool", "code_mode_host", "unified_exec_tty"];
 
-/// Other shell, execution, Code Mode and JS REPL flags found in Codex 0.170.0. Versions differ
-/// in which ones they advertise. A live flag in the first list must be checked in the second.
-const CODEX_EXEC_RELATED: &[&str] = &[
-    "shell_zsh_fork",
-    "unified_exec_zsh_fork",
-    "shell_snapshot",
-    "login_shell_package_path",
-    "powershell_shell_version",
-    "shell_snapshot_v2",
-    "deferred_executor",
-    "js_repl",
-    "stable_environment_tools",
-    "code_mode",
-    "code_mode_tool_search",
-    "code_mode_buffered_exec",
-    "code_mode_host_grpc",
-    "code_mode_host_output_truncation",
-    "code_mode_prewarm",
-    "code_mode_interrupt",
-    "code_mode_tool_description_first",
-    "code_mode_only",
-    "code_mode_only_strict_3p_tools",
-    "js_repl_tools_only",
-];
-
-/// `-c` overrides for Codex's tools that are not features.
-const CODEX_CONFIG: [&str; 6] = [
+/// Codex configuration overrides, including tool settings that some versions still honor.
+const CODEX_CONFIG: [&str; 8] = [
     "approval_policy=\"never\"",
     "web_search=\"disabled\"",
     "tools.web_search=false",
+    "tools.view_image=false",
+    "include_apply_patch_tool=false",
     "project_doc_max_bytes=0",
     "mcp_servers={}",
     "history.persistence=\"none\"",
@@ -346,7 +327,7 @@ impl Cli {
                     args.push(name.clone());
                 }
                 let after = parse_features(&self.capture_owned(&args, &run)?);
-                verify_codex_features(&listed, &after)?;
+                verify_codex_features(&disable, &after)?;
                 disable
             }
         };
@@ -426,7 +407,7 @@ pub(crate) fn parse_features(text: &str) -> Vec<Feature> {
         .collect()
 }
 
-fn verify_codex_features(before: &[Feature], after: &[Feature]) -> Result<(), Failure> {
+fn verify_codex_features(disabled: &[String], after: &[Feature]) -> Result<(), Failure> {
     let live = after.iter().filter(|f| f.stage != "removed");
     if live.clone().next().is_none() {
         return Err(Failure::CliRefused(
@@ -441,22 +422,17 @@ fn verify_codex_features(before: &[Feature], after: &[Feature]) -> Result<(), Fa
     }) {
         return Err(Failure::CodexFeatureOn(ident(&feature.name)));
     }
-    if live
+    let inert_on = live
         .clone()
-        .any(|f| f.on && CODEX_INERT.contains(&f.name.as_str()))
-    {
-        let related = CODEX_EXEC_RELATED.iter().copied().filter(|name| {
-            before
-                .iter()
-                .any(|f| f.name == *name && f.stage != "removed")
-        });
-        if let Some(name) = CODEX_EXEC_FRONT_TOOLS
-            .into_iter()
-            .chain(related)
-            .find(|name| !after.iter().any(|f| f.name == *name && !f.on))
-        {
-            return Err(Failure::CodexFeatureUnverified(name));
-        }
+        .any(|f| f.on && CODEX_INERT.contains(&f.name.as_str()));
+    let unverified = disabled
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !CODEX_INERT.contains(name))
+        .chain(CODEX_EXEC_FRONT_TOOLS.into_iter().filter(|_| inert_on))
+        .find(|name| !live.clone().any(|f| f.name == *name && !f.on));
+    if let Some(name) = unverified {
+        return Err(Failure::CodexFeatureUnverified(ident(name)));
     }
     Ok(())
 }

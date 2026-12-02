@@ -161,6 +161,12 @@ pub fn failed_claude(reason: &str) -> String {
     )
 }
 
+pub fn failed_cli_during_run(reason: &str) -> String {
+    format!(
+        "{reason} Purge stopped the run and discarded any answer. The request had already been sent."
+    )
+}
+
 pub fn failed_claude_plugin(name: &str) -> String {
     failed_claude(&format!(
         "Claude started with a plugin Purge doesn't allow ({name})."
@@ -190,7 +196,7 @@ pub fn failed_claude_hook(name: &str) -> String {
 }
 
 pub fn failed_claude_tool_call(name: &str) -> String {
-    failed_claude(&format!(
+    failed_cli_during_run(&format!(
         "Claude tried to use a tool Purge doesn't allow ({name})."
     ))
 }
@@ -204,9 +210,9 @@ pub fn failed_codex_feature_unverified(name: &str) -> String {
 }
 
 pub fn failed_codex_item(name: &str) -> String {
-    format!(
-        "Codex reported an activity Purge doesn't allow ({name}). Purge stopped the run and discarded any answer. Codex may already have received the request."
-    )
+    failed_cli_during_run(&format!(
+        "Codex reported an activity Purge doesn't allow ({name})."
+    ))
 }
 
 pub fn failed_service(status: u16, message: &str) -> String {

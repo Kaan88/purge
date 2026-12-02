@@ -412,7 +412,7 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
             FailReason::Setup(text::failed_codex_feature_on(&name).into())
         }
         Failure::CodexFeatureUnverified(name) => {
-            FailReason::Setup(text::failed_codex_feature_unverified(name).into())
+            FailReason::Setup(text::failed_codex_feature_unverified(&name).into())
         }
         Failure::ToolUse(name) => FailReason::Error(text::failed_claude_tool_call(&name).into()),
         Failure::ClaudeRefused(reason) => {
@@ -432,12 +432,14 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
                 }
                 ClaudeRefusal::Plugin(name) => text::failed_claude_plugin(&name),
                 ClaudeRefusal::Hook(name) => text::failed_claude_hook(&name),
-                ClaudeRefusal::ToolIdMissing => text::failed_claude(text::CLAUDE_TOOL_ID_MISSING),
+                ClaudeRefusal::ToolIdMissing => {
+                    text::failed_cli_during_run(text::CLAUDE_TOOL_ID_MISSING)
+                }
                 ClaudeRefusal::UnexpectedInput => {
-                    text::failed_claude(text::CLAUDE_UNEXPECTED_INPUT)
+                    text::failed_cli_during_run(text::CLAUDE_UNEXPECTED_INPUT)
                 }
                 ClaudeRefusal::UnexpectedToolResult => {
-                    text::failed_claude(text::CLAUDE_UNEXPECTED_TOOL_RESULT)
+                    text::failed_cli_during_run(text::CLAUDE_UNEXPECTED_TOOL_RESULT)
                 }
             };
             FailReason::Error(message.into())
@@ -920,10 +922,6 @@ mod tests {
                 Failure::ClaudeRefused(ClaudeRefusal::Hook("SessionStart".into())),
                 "Claude reported running a hook (SessionStart).",
             ),
-            (
-                Failure::ToolUse("Bash".into()),
-                "Claude tried to use a tool Purge doesn't allow (Bash).",
-            ),
         ] {
             assert_eq!(
                 pane_failure(failure, "").unwrap().text(),
@@ -935,13 +933,36 @@ mod tests {
     }
 
     #[test]
-    fn codex_refusal_describes_the_reported_item() {
-        assert_eq!(
-            pane_failure(Failure::CodexItem("command_execution".into()), "")
-                .unwrap()
-                .text(),
-            "Codex reported an activity Purge doesn't allow (command_execution). Purge stopped the run and discarded any answer. Codex may already have received the request."
-        );
+    fn mid_run_refusals_say_the_request_had_already_been_sent() {
+        for (failure, sentence) in [
+            (
+                Failure::ToolUse("Bash".into()),
+                "Claude tried to use a tool Purge doesn't allow (Bash).",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::ToolIdMissing),
+                "Claude reported a tool call without an ID.",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::UnexpectedInput),
+                "Claude reported unexpected input.",
+            ),
+            (
+                Failure::ClaudeRefused(ClaudeRefusal::UnexpectedToolResult),
+                "Claude reported a user event that did not match an expected tool result.",
+            ),
+            (
+                Failure::CodexItem("command_execution".into()),
+                "Codex reported an activity Purge doesn't allow (command_execution).",
+            ),
+        ] {
+            assert_eq!(
+                pane_failure(failure, "").unwrap().text(),
+                format!(
+                    "{sentence} Purge stopped the run and discarded any answer. The request had already been sent."
+                )
+            );
+        }
     }
 
     #[test]
@@ -952,7 +973,7 @@ mod tests {
                 "Codex keeps a feature on that Purge can't turn off (shell_tool). Nothing was sent.",
             ),
             (
-                Failure::CodexFeatureUnverified("code_mode_host"),
+                Failure::CodexFeatureUnverified("code_mode_host".into()),
                 "Purge couldn't verify that Codex turned off a feature (code_mode_host). Nothing was sent.",
             ),
         ] {
