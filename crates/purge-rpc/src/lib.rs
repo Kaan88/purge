@@ -172,8 +172,8 @@ mod api_tests {
 
     use super::*;
     use crate::error::{
-        ErrorData, ErrorObject, INVALID_PARAMS, INVALID_REQUEST, IdKind, LevelRefusal, METHOD_NOT_FOUND,
-        Outcome, Refusal,
+        ErrorData, ErrorObject, INVALID_PARAMS, INVALID_REQUEST, IdKind, LevelRefusal,
+        METHOD_NOT_FOUND, Outcome, Refusal,
     };
     use crate::frame::{
         FrameError, FrameWriter, RequestId, RequestLine, Response, ServerMessage, parse_server_line,

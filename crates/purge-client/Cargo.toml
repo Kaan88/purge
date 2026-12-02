@@ -12,12 +12,18 @@ purge-model.workspace = true
 purge-rpc.workspace = true
 # `run`: the engine's start in a kill-on-close job and the broker's ShellExecuteExW("runas")
 # (purge_win::launch). Never `write` (`cargo xtask check-deps`, rule 4f).
-purge-win = { workspace = true, features = ["read", "run"] }
+# `shell`: Purge's start of itself at the user's level through the desktop shell (UI-LEVEL,
+# purge_win::shell_exec).
+purge-win = { workspace = true, features = ["read", "run", "shell"] }
 serde.workspace = true
 serde_json.workspace = true
 # Already in the tree through purge-model: the fingerprint file name is SHA-256 of the program id.
 sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The relaunch's quoting is checked against CommandLineToArgvW itself (`level`).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell"] }
 
 [lints]
 workspace = true

@@ -23,6 +23,15 @@ run = ["read"]
 appx = ["dep:windows"]
 # COM-based system objects: Task Scheduler and firewall rules (WMI) through the `windows` crate.
 com = ["dep:windows"]
+# The UI's start of itself at the user's level through the desktop shell (`shell_exec`, UI-LEVEL):
+# IShellWindows to IShellDispatch2::ShellExecute through the `windows` crate. Not part of `read`.
+shell = [
+    "read",
+    "dep:windows",
+    "windows/Win32_UI_Shell",
+    "windows/Win32_UI_Shell_Common",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
 
 [dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ApplicationInstallationAndServicing", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Environment", "Win32_System_SystemInformation", "Win32_System_IO", "Win32_System_Kernel", "Win32_Storage_Packaging_Appx", "Win32_System_Restore", "Win32_System_RestartManager", "Win32_System_WindowsProgramming", "Win32_System_Ioctl", "Win32_System_Services", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_Globalization", "Win32_System_EventLog", "Win32_Graphics_Gdi", "Win32_System_Console"] }

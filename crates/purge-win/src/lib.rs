@@ -49,6 +49,7 @@ pub mod reg_write;
 pub mod rm;
 pub mod scm;
 pub mod secure;
+pub mod shell_exec;
 pub mod shelllink;
 pub mod sid;
 pub mod signer;

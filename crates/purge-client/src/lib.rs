@@ -9,6 +9,7 @@
 //! | [`sample_history`] | the sample's cleanups, for History and Quarantine under `--sample` | (new) |
 //! | [`startup`] | the first `engine.hello` and `programs.list`, with the sample fallback | `EngineLink.cs` |
 //! | [`fingerprint`] | whether the broker may hold a stored fingerprint | `Broker/FingerprintStore.cs` |
+//! | [`level`] | Purge's level against the desktop's, and its start of itself at the user's level | (new, UI-LEVEL) |
 //!
 //! # Delivery
 //!
@@ -26,6 +27,7 @@ pub mod broker;
 pub mod engine;
 pub mod fingerprint;
 mod icon;
+pub mod level;
 mod link;
 pub mod sample;
 pub mod sample_history;
