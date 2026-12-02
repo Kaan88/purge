@@ -46,32 +46,43 @@ pub enum Event {
         /// The name (`\Device\…`).
         name: Option<String>,
     },
-    /// Kernel-File `DeletePath`: a delete disposition was set on a file or directory.
+    /// Kernel-File `DeletePath`: a delete disposition was set or taken back on a file or directory.
     FileDelete {
         /// The file's key.
         file_key: u64,
-        /// The disposition: zero takes a delete back (`DeleteFile = FALSE`), anything else sets it
-        /// (the `FILE_DISPOSITION_DELETE` bit of the `Ex` form among them).
+        /// `FileDispositionInformation` (13) or `FileDispositionInformationEx` (64).
+        info_class: u32,
+        /// The disposition: for class 13 non-zero sets it (`DeleteFile = TRUE`); for class 64 bit 0
+        /// (`FILE_DISPOSITION_DELETE`) does.
         extra: u64,
+        /// The thread that issued the request (v1); the logging thread should be the same.
+        issuing_tid: Option<u32>,
         /// The path.
         path: Option<String>,
     },
-    /// Kernel-File `RenamePath`: the file `file_key`, named `path`, is being renamed.
+    /// Kernel-File `RenamePath`: the file `file_key` is being renamed. Which name `path` is (old or
+    /// new) is settled in the VM run; until then the reducer records neither.
     FileRename {
         /// The file's key.
         file_key: u64,
-        /// The path as logged (taken as the old name; the new one comes as a `NameCreate`).
+        /// The issuing thread (v1).
+        issuing_tid: Option<u32>,
+        /// The path as logged.
         path: Option<String>,
     },
     /// Kernel-File `SetLinkPath`: a hard link to `path` is being made.
     FileLink {
         /// The file's key.
         file_key: u64,
-        /// The path of the existing file.
+        /// The issuing thread (v1).
+        issuing_tid: Option<u32>,
+        /// The path as logged (taken as the existing file).
         path: Option<String>,
     },
     /// Kernel-File `CreateNewFile`: a file or directory that did not exist was created.
     FileCreateNew {
+        /// The issuing thread (v1).
+        issuing_tid: Option<u32>,
         /// The path.
         path: Option<String>,
     },
@@ -154,18 +165,23 @@ pub fn decode(raw: &RawEvent<'_>) -> Option<Event> {
         },
         "DeletePath" => Event::FileDelete {
             file_key: get.num("FileKey")?,
+            info_class: get.u32("InfoClass")?,
             extra: get.num("ExtraInformation")?,
+            issuing_tid: get.opt_u32("IssuingThreadId")?,
             path: get.text("FilePath")?,
         },
         "RenamePath" => Event::FileRename {
             file_key: get.num("FileKey")?,
+            issuing_tid: get.opt_u32("IssuingThreadId")?,
             path: get.text("FilePath")?,
         },
         "SetLinkPath" => Event::FileLink {
             file_key: get.num("FileKey")?,
+            issuing_tid: get.opt_u32("IssuingThreadId")?,
             path: get.text("FilePath")?,
         },
         "CreateNewFile" => Event::FileCreateNew {
+            issuing_tid: get.opt_u32("IssuingThreadId")?,
             path: get.text("FileName")?,
         },
         name @ ("CreateKey" | "OpenKey") => Event::KeyOpen {
@@ -216,6 +232,14 @@ impl Fields<'_> {
 
     fn u32(&self, name: &str) -> Option<u32> {
         u32::try_from(self.num(name)?).ok()
+    }
+
+    /// A `u32` field that only some versions have: `Some(None)` when this layout has none.
+    fn opt_u32(&self, name: &str) -> Option<Option<u32>> {
+        match self.layout.index(name) {
+            None => Some(None),
+            Some(_) => self.u32(name).map(Some),
+        }
     }
 
     /// The string field `name`: `Some(None)` when its text is not valid UTF-16 (the reducer counts
@@ -429,7 +453,10 @@ mod tests {
         p.extend_from_slice(&[0x00, 0xD8, 0, 0]);
         assert_eq!(
             decode(&fixture::raw(l, 1, 8, &p)),
-            Some(Event::FileCreateNew { path: None })
+            Some(Event::FileCreateNew {
+                issuing_tid: Some(0),
+                path: None
+            })
         );
     }
 

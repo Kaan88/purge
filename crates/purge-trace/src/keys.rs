@@ -1,11 +1,14 @@
 //! The key-object table (docs/M5_PLAN.md §2.4): registry delete events name their key by its kernel
 //! object, often with an empty name. The table maps an object to the kernel name it was opened as,
 //! filled from the tree's successful `CreateKey` and `OpenKey` and emptied by its `CloseKey`. An object
-//! not in it is never guessed at; the reducer counts it in `unresolved`.
+//! not in it is never guessed at; the reducer counts it in `unresolved`. Every name is charged to the
+//! reducer's memory budget ([`Mem`]): past it, no new object is remembered.
 
 use std::collections::HashMap;
 
 use purge_model::MAX_TRACE_KEY_OBJECTS;
+
+use crate::store::Mem;
 
 /// Object → kernel name (`\REGISTRY\MACHINE\…`), at most [`MAX_TRACE_KEY_OBJECTS`] entries.
 #[derive(Debug, Default)]
@@ -14,14 +17,20 @@ pub struct KeyTable {
 }
 
 impl KeyTable {
-    /// Remembers `object` as `name`. When the table is full a new object is not remembered (and
-    /// whatever it names later is unresolved); an object already in it is renamed, since the kernel
-    /// reuses an address once the key was closed even if the close was lost.
-    pub fn insert(&mut self, object: u64, name: String) {
+    /// Remembers `object` as `name`, charging `mem`. When the table is full or the budget is spent a
+    /// new object is not remembered (whatever it names later is unresolved, and the budget records
+    /// the gap); an object already in it is renamed, since the kernel reuses an address once the key
+    /// was closed even if the close was lost.
+    pub fn insert(&mut self, object: u64, name: String, mem: &mut Mem) {
         if object == 0 {
             return;
         }
-        if self.names.len() < MAX_TRACE_KEY_OBJECTS || self.names.contains_key(&object) {
+        if let Some(old) = self.names.remove(&object) {
+            mem.refund(Mem::cost(&old));
+        } else if self.names.len() >= MAX_TRACE_KEY_OBJECTS {
+            return;
+        }
+        if mem.charge(Mem::cost(&name)) {
             self.names.insert(object, name);
         }
     }
@@ -32,9 +41,11 @@ impl KeyTable {
         self.names.get(&object).map(String::as_str)
     }
 
-    /// Forgets `object` (a `CloseKey`).
-    pub fn remove(&mut self, object: u64) {
-        self.names.remove(&object);
+    /// Forgets `object` (a `CloseKey`), giving its name's cost back to `mem`.
+    pub fn remove(&mut self, object: u64, mem: &mut Mem) {
+        if let Some(old) = self.names.remove(&object) {
+            mem.refund(Mem::cost(&old));
+        }
     }
 
     /// How many objects are open.
@@ -104,7 +115,8 @@ mod tests {
     #[test]
     fn names_resolve_from_absolute_names_or_open_objects_only() {
         let mut t = KeyTable::default();
-        t.insert(0x10, r"\REGISTRY\MACHINE\SOFTWARE".into());
+        let m = &mut Mem::default();
+        t.insert(0x10, r"\REGISTRY\MACHINE\SOFTWARE".into(), m);
         assert_eq!(
             t.resolve_open(0, "", r"\REGISTRY\MACHINE\SOFTWARE\A")
                 .as_deref(),
@@ -140,22 +152,33 @@ mod tests {
             Some(r"\REGISTRY\USER\S-1-5-18\X")
         );
         assert_eq!(t.resolve(0x11, ""), None);
-        t.remove(0x10);
+        t.remove(0x10, m);
         assert_eq!(t.resolve(0x10, ""), None);
         assert!(t.is_empty());
-        t.insert(0, "x".into());
+        assert_eq!(m.used(), 0);
+        t.insert(0, "x".into(), m);
         assert!(t.is_empty(), "a null object is never remembered");
     }
 
     #[test]
     fn the_table_is_capped() {
         let mut t = KeyTable::default();
+        let m = &mut Mem::default();
         for i in 1..=(MAX_TRACE_KEY_OBJECTS as u64 + 10) {
-            t.insert(i, String::new());
+            t.insert(i, String::new(), m);
         }
         assert_eq!(t.len(), MAX_TRACE_KEY_OBJECTS);
-        t.insert(1, "renamed".into());
+        t.insert(1, "renamed".into(), m);
         assert_eq!(t.get(1), Some("renamed"));
         assert_eq!(t.get(MAX_TRACE_KEY_OBJECTS as u64 + 1), None);
+        // Long names: the budget binds long before the count does.
+        let mut t = KeyTable::default();
+        let m = &mut Mem::default();
+        let long = "k".repeat(32_000);
+        for i in 1..=5_000u64 {
+            t.insert(i, long.clone(), m);
+        }
+        assert!(m.used() <= crate::store::MAX_MEMORY && m.starved());
+        assert!(t.len() < 5_000);
     }
 }

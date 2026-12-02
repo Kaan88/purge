@@ -83,6 +83,7 @@ pub fn sample_values(layout: &Layout) -> Vec<(&'static str, V<'static>)> {
         ),
         ("FileKey", V::N(0xffff_a000_0000_1000)),
         ("ExtraInformation", V::N(1)),
+        ("InfoClass", V::N(13)),
         ("FilePath", V::S(r"\Device\HarddiskVolume3\Temp\a.txt")),
         ("FileName", V::S(r"\Device\HarddiskVolume3\Temp\b.txt")),
         ("KeyObject", V::N(0xffff_b000_0000_2000)),
@@ -104,11 +105,17 @@ pub fn raw<'a>(layout: &Layout, pid: u32, pointer_size: u8, payload: &'a [u8]) -
         version: layout.version,
         opcode: 0,
         pid,
-        tid: pid.wrapping_add(1),
+        tid: tid(pid),
         time: FileTime(0),
         pointer_size,
         payload,
     }
+}
+
+/// The thread every fixture event of `pid` is logged in (and issued by).
+#[must_use]
+pub fn tid(pid: u32) -> u32 {
+    pid.wrapping_add(1)
 }
 
 /// An owned event, for building whole streams: [`Ev::raw`] borrows it as the reducer's input.
@@ -182,15 +189,22 @@ pub fn new_file(pid: u32, path: &str, dir: bool) -> Ev {
         1,
         pid,
         &[
+            ("IssuingThreadId", V::N(u64::from(tid(pid)))),
             ("CreateOptions", V::N(if dir { 1 } else { 0x40 })),
             ("FileName", V::S(path)),
         ],
     )
 }
 
-/// `DeletePath` v1 with the delete disposition set.
+/// `DeletePath` v1 with the delete disposition set (`FileDispositionInformation`, `TRUE`).
 #[must_use]
 pub fn delete(pid: u32, key: u64, path: &str) -> Ev {
+    disposition(pid, key, path, 13, 1)
+}
+
+/// `DeletePath` v1 with a disposition of class `info_class` and value `extra`.
+#[must_use]
+pub fn disposition(pid: u32, key: u64, path: &str, info_class: u32, extra: u64) -> Ev {
     ev(
         KERNEL_FILE,
         layouts::FILE_DELETE_PATH,
@@ -198,8 +212,26 @@ pub fn delete(pid: u32, key: u64, path: &str) -> Ev {
         pid,
         &[
             ("FileKey", V::N(key)),
-            ("ExtraInformation", V::N(1)),
-            ("InfoClass", V::N(13)),
+            ("ExtraInformation", V::N(extra)),
+            ("IssuingThreadId", V::N(u64::from(tid(pid)))),
+            ("InfoClass", V::N(u64::from(info_class))),
+            ("FilePath", V::S(path)),
+        ],
+    )
+}
+
+/// `SetLinkPath` v1 of the file `key`, named `path`.
+#[must_use]
+pub fn link(pid: u32, key: u64, path: &str) -> Ev {
+    ev(
+        KERNEL_FILE,
+        layouts::FILE_SET_LINK_PATH,
+        1,
+        pid,
+        &[
+            ("FileKey", V::N(key)),
+            ("IssuingThreadId", V::N(u64::from(tid(pid)))),
+            ("InfoClass", V::N(11)),
             ("FilePath", V::S(path)),
         ],
     )
@@ -215,6 +247,7 @@ pub fn rename(pid: u32, key: u64, path: &str) -> Ev {
         pid,
         &[
             ("FileKey", V::N(key)),
+            ("IssuingThreadId", V::N(u64::from(tid(pid)))),
             ("InfoClass", V::N(10)),
             ("FilePath", V::S(path)),
         ],

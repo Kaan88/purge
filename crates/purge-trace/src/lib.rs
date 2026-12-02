@@ -7,7 +7,8 @@
 //! - [`decode()`]: one payload by its layout, behind a version gate.
 //! - [`tree`]: the watched processes (§2.3); [`keys`]: the key-object table; [`paths`]: kernel names
 //!   to canonical targets; [`helpers`]: the Windows programs a child may be.
-//! - [`reduce`]: [`Reducer::push`] per event, [`Reducer::finish`] to the document.
+//! - [`reduce`]: [`Reducer::push`] per event, [`Reducer::finish`] to the document; [`store`]: its
+//!   memory budget and target index.
 //! - [`record`]: `purge.etw-rec/1`, a stream saved as JSON lines, to replay a VM capture in a test.
 //! - `fixture` (feature `fixture`, and in this crate's tests): synthetic events from the layouts.
 //!
@@ -29,6 +30,7 @@ pub mod paths;
 pub mod raw;
 pub mod record;
 pub mod reduce;
+pub mod store;
 pub mod tree;
 
 #[cfg(test)]

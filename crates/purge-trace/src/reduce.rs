@@ -4,27 +4,35 @@
 //! # What is recorded
 //!
 //! - `created`: a file or directory of a `CreateNewFile`, a key of a successful `CreateKey` with
-//!   disposition "created new", the new name of a rename or hard link (its `NameCreate`).
-//! - `cleared`: the direct parent of each file, directory, key or value the tree removed (a
-//!   `DeletePath` that sets the delete disposition, a successful `DeleteKey` or `DeleteValueKey`, the
-//!   old name of a rename), with how many distinct direct children went. A removal of something the
-//!   tree itself created is not counted: it says nothing about a container that was there before.
+//!   disposition "created new", the new name of a hard link (the `NameCreate` of the same file on
+//!   the same thread before that thread's next file operation).
+//! - `cleared`: the direct parent of each file, directory, key or value the tree removed, with how
+//!   many distinct direct children went. A file, directory or key counts only if it is gone when
+//!   the watch ends ([`Reducer::finish`] asks the caller): `DeletePath` has no status, so a failed
+//!   delete (a folder that was not empty, a file in use) must not count. A value counts when its
+//!   `DeleteValueKey` succeeded. A removal of something the tree itself created counts toward
+//!   nothing: it says nothing about a container that was there before. A delete taken back (the
+//!   disposition cleared again) is not counted.
+//! - A rename records neither name and counts `unresolved`, until the VM run settles which name
+//!   `RenamePath` carries (Fable review S2).
 //!
-//! Nothing is taken back when a later event removes an entry's target: `DeletePath` carries no
-//! status, so a delete that failed (a folder that was not empty, a file in use) looks like one that
-//! worked, and a leftover would be lost. `X-TRACE` keeps an entry only while its target exists.
+//! Nothing is taken out of `created` when a later event removes it: `X-TRACE` keeps an entry only
+//! while its target exists.
 //!
 //! # What is counted
 //!
 //! - `unparsed`: an event of a (provider, id) the reducer uses whose version is unknown or whose
 //!   payload does not fit its layout (T7). Events the reducer does not use are not counted.
 //! - `unresolved`: a name that does not map to a canonical target (another device, an application
-//!   hive, a key object never seen opened, text that is not UTF-16, a target or image name the
-//!   document would refuse, a rename whose new name never came). One odd name is dropped here, never
-//!   written, so it cannot void the whole trace (DECISIONS, M5-CONTRACT F1).
+//!   hive, a key object never seen opened, text that is not UTF-16, a target the document would
+//!   refuse), a rename, a link whose new name never came, a file event issued by another thread
+//!   than the one that logged it, a disposition of an unknown class. One odd name is dropped here,
+//!   never written, so it cannot void the whole trace (DECISIONS, M5-CONTRACT F1).
 //! - `omitted`: entries over [`MAX_TRACE_ENTRIES`] or over [`MAX_TRACE_BYTES`] by
-//!   [`TraceDoc::json_len_bound`]. `cleared` is filled first: its entries are where the uplift is,
-//!   and a left-out one is a gap (`has_gaps`).
+//!   [`TraceDoc::json_len_bound`]. `cleared` is filled first, up to [`MAX_TRACE_BYTES`] less
+//!   [`CREATED_RESERVE`], which is kept for `created`.
+//! - Memory: everything stored is charged to one budget (`store.rs`); past it the reducer counts
+//!   instead of storing and the trace is "watched with gaps".
 //!
 //! # What is never looked at (T2)
 //!
@@ -33,7 +41,8 @@
 //! child is created by the AppInfo service on its requester's behalf; of a process outside the tree
 //! nothing is kept (`tree.rs`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use purge_model::{
     MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceCleared, TraceCreated, TraceDoc, TraceOmitted,
@@ -43,20 +52,30 @@ use purge_model::{
 use crate::decode::{Event, decode};
 use crate::keys::KeyTable;
 use crate::layouts::{KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, is_used};
-use crate::paths::{DeviceMap, fold, map_key, parent, target_key};
+use crate::paths::{DeviceMap, map_key, parent};
 use crate::raw::RawEvent;
+use crate::store::{Chained, Index, Mem, eq_fold, is_key};
 use crate::tree::{Root, Rules, Tree};
 
 /// Most entries of each list kept while reducing (the document keeps at most
 /// [`MAX_TRACE_ENTRIES`]); what comes after is counted in `omitted` at once.
 pub const MAX_TRACKED: usize = 4 * MAX_TRACE_ENTRIES;
-/// Most removed targets remembered so a removal is counted once; past it a repeat counts again.
-pub const MAX_REMOVED: usize = 200_000;
-/// Most renames and links waiting for their new name.
+/// Most links waiting for their new name.
 pub const MAX_PENDING: usize = 10_000;
+/// Bytes of [`MAX_TRACE_BYTES`] that `cleared` may not take: kept for `created` (review S4).
+pub const CREATED_RESERVE: usize = 1 << 20;
+/// Most image names remembered per container to name the busiest; the count goes on past it.
+pub const MAX_BY: usize = 16;
+
+/// Image names and how many removals each made, in the order first seen.
+type ByList = Vec<(Arc<str>, u32)>;
 
 /// `REG_CREATED_NEW_KEY`.
 const CREATED_NEW_KEY: u32 = 1;
+/// `FileDispositionInformation`: the value is a `BOOLEAN DeleteFile`.
+const DISPOSITION: u32 = 13;
+/// `FileDispositionInformationEx`: the value holds flags, bit 0 `FILE_DISPOSITION_DELETE`.
+const DISPOSITION_EX: u32 = 64;
 
 /// What the broker knows when the watch starts.
 #[derive(Debug, Clone)]
@@ -74,22 +93,52 @@ pub struct Config {
 #[derive(Debug)]
 struct Created {
     target: TraceTarget,
-    by: String,
+    by: Arc<str>,
+    next: u32,
 }
 
 #[derive(Debug)]
-struct Cleared {
+struct Container {
     target: TraceTarget,
-    removed: u32,
-    /// Image names and how many each removed, in the order first seen.
-    by: Vec<(String, u32)>,
+    /// Values removed (they have a status, so they count at once).
+    values: u32,
+    /// Who removed them, at most [`MAX_BY`] names.
+    value_by: ByList,
+    next: u32,
 }
 
+#[derive(Debug)]
+struct Removal {
+    target: TraceTarget,
+    container: u32,
+    by: Arc<str>,
+    /// False once the delete was taken back.
+    live: bool,
+    next: u32,
+}
+
+macro_rules! chained {
+    ($($t:ty),*) => {$(
+        impl Chained for $t {
+            fn target(&self) -> &TraceTarget {
+                &self.target
+            }
+            fn next(&self) -> u32 {
+                self.next
+            }
+        }
+    )*};
+}
+chained!(Created, Container, Removal);
+
+/// A hard link waiting for its new name, on the thread that made it.
 #[derive(Debug)]
 struct Pending {
-    by: String,
-    /// The folded old name of a rename (a link keeps its old name).
-    old: Option<String>,
+    file_key: u64,
+    pid: u32,
+    by: Arc<str>,
+    /// The path the link event carried (the existing file).
+    old: String,
 }
 
 /// Reduces one watch's events to its [`TraceDoc`].
@@ -98,13 +147,15 @@ pub struct Reducer {
     route: TraceRoute,
     tree: Tree,
     devices: DeviceMap,
+    mem: Mem,
     keys: KeyTable,
     created: Vec<Created>,
-    created_ix: HashMap<(bool, String), usize>,
-    cleared: Vec<Cleared>,
-    cleared_ix: HashMap<(bool, String), usize>,
-    removed: HashSet<(bool, String)>,
-    pending: HashMap<u64, Pending>,
+    created_ix: Index,
+    containers: Vec<Container>,
+    containers_ix: Index,
+    removals: Vec<Removal>,
+    removals_ix: Index,
+    pending: HashMap<u32, Pending>,
     unparsed: u64,
     unresolved: u64,
     over_created: u64,
@@ -119,12 +170,14 @@ impl Reducer {
             route: config.route,
             tree: Tree::new(config.root, config.rules),
             devices: DeviceMap::new(&config.devices),
+            mem: Mem::default(),
             keys: KeyTable::default(),
             created: Vec::new(),
-            created_ix: HashMap::new(),
-            cleared: Vec::new(),
-            cleared_ix: HashMap::new(),
-            removed: HashSet::new(),
+            created_ix: Index::default(),
+            containers: Vec::new(),
+            containers_ix: Index::default(),
+            removals: Vec::new(),
+            removals_ix: Index::default(),
             pending: HashMap::new(),
             unparsed: 0,
             unresolved: 0,
@@ -145,6 +198,13 @@ impl Reducer {
         self.tree.live()
     }
 
+    /// The bytes the stored names take, by the budget's estimate (at most
+    /// [`crate::store::MAX_MEMORY`]).
+    #[must_use]
+    pub fn memory_used(&self) -> usize {
+        self.mem.used()
+    }
+
     /// Takes one event. Never panics, whatever the payload holds (T7).
     pub fn push(&mut self, raw: &RawEvent<'_>) {
         let process = raw.provider == KERNEL_PROCESS;
@@ -155,29 +215,28 @@ impl Reducer {
             return;
         }
         // T2: a file or registry event of a process outside the tree is not read at all.
-        let by = match self.tree.member(raw.pid) {
-            Some(image) => image.to_owned(),
-            None if process => String::new(),
-            None => return,
-        };
+        let by = self.tree.member(raw.pid).cloned();
+        if by.is_none() && !process {
+            return;
+        }
         let Some(event) = decode(raw) else {
             self.unparsed = self.unparsed.saturating_add(1);
             return;
         };
-        self.apply(event, by);
-    }
-
-    fn apply(&mut self, event: Event, by: String) {
-        match event {
-            Event::ProcessStart {
-                pid,
-                create_time,
-                parent_pid,
-                image,
-            } => {
-                let created = &self.created_ix;
-                let made = |dos: &str| made_by_tree(created, dos);
+        match (event, by) {
+            (
+                Event::ProcessStart {
+                    pid,
+                    create_time,
+                    parent_pid,
+                    image,
+                },
+                _,
+            ) => {
+                let (index, created) = (&self.created_ix, &self.created);
+                let made = |dos: &str| made_by_tree(index, created, dos);
                 self.tree.on_start(
+                    raw.pid,
                     pid,
                     create_time,
                     parent_pid,
@@ -186,38 +245,108 @@ impl Reducer {
                     &made,
                 );
             }
-            Event::ProcessStop { pid, create_time } => self.tree.on_stop(pid, create_time),
-            Event::FileCreateNew { path } => {
-                if let Some(target) = self.file_target(path.as_deref()) {
-                    self.add_created(target, by);
+            (Event::ProcessStop { pid, create_time }, _) => {
+                if self.tree.member(pid).is_some() && !self.pending.is_empty() {
+                    let before = self.pending.len();
+                    self.pending.retain(|_, p| p.pid != pid);
+                    self.unresolved = self
+                        .unresolved
+                        .saturating_add((before - self.pending.len()) as u64);
+                }
+                self.tree.on_stop(pid, create_time);
+            }
+            (event, Some(by)) => self.apply(event, raw.pid, raw.tid, by),
+            (_, None) => {}
+        }
+    }
+
+    /// A file or registry event of the member `pid`, logged on its thread `tid`.
+    fn apply(&mut self, event: Event, pid: u32, tid: u32, by: Arc<str>) {
+        match event {
+            Event::FileCreateNew { issuing_tid, path } => {
+                self.end_wait(tid);
+                if self.issued_here(issuing_tid, tid) {
+                    if let Some(target) = self.file_target(path.as_deref()) {
+                        self.add_created(target, by);
+                    }
                 }
             }
-            Event::FileDelete { extra, path, .. } => {
-                if extra == 0 {
-                    return; // a delete taken back
+            Event::FileDelete {
+                info_class,
+                extra,
+                issuing_tid,
+                path,
+                ..
+            } => {
+                self.end_wait(tid);
+                if !self.issued_here(issuing_tid, tid) {
+                    return;
                 }
+                let set = match info_class {
+                    DISPOSITION => extra != 0,
+                    DISPOSITION_EX => extra & 1 != 0,
+                    _ => {
+                        self.unresolve();
+                        return;
+                    }
+                };
                 if let Some(target) = self.file_target(path.as_deref()) {
-                    self.remove(&target, &by);
+                    if set {
+                        self.remove(target, by);
+                    } else {
+                        self.take_back(&target);
+                    }
                 }
             }
-            Event::FileRename { file_key, path } => {
-                if let Some(target) = self.file_target(path.as_deref()) {
-                    let old = fold(target.path());
-                    self.remove(&target, &by);
-                    self.wait_for_name(file_key, by, Some(old));
+            Event::FileRename { issuing_tid, .. } => {
+                self.end_wait(tid);
+                // Review S2: which name `RenamePath` carries is settled in the VM; until then a
+                // rename records neither name.
+                if self.issued_here(issuing_tid, tid) {
+                    self.unresolve();
                 }
             }
-            Event::FileLink { file_key, .. } => self.wait_for_name(file_key, by, None),
-            Event::FileName { file_key, name } => {
-                let Some(p) = self.pending.get(&file_key) else {
+            Event::FileLink {
+                file_key,
+                issuing_tid,
+                path,
+            } => {
+                self.end_wait(tid);
+                if !self.issued_here(issuing_tid, tid) {
+                    return;
+                }
+                let Some(old) = self.file_target(path.as_deref()) else {
                     return;
                 };
-                // A name event for the old name still says nothing about the new one.
-                let mapped = name.as_deref().and_then(|n| self.devices.map(n));
-                if mapped.is_some_and(|m| p.old.as_deref() == Some(fold(&m).as_str())) {
+                let old = old.path().to_owned();
+                if self.pending.len() >= MAX_PENDING || !self.mem.charge(Mem::cost(&old)) {
+                    self.unresolve();
                     return;
                 }
-                if let Some(p) = self.pending.remove(&file_key) {
+                self.pending.insert(
+                    tid,
+                    Pending {
+                        file_key,
+                        pid,
+                        by,
+                        old,
+                    },
+                );
+            }
+            Event::FileName { file_key, name } => {
+                let Some(p) = self.pending.get(&tid) else {
+                    return;
+                };
+                if p.file_key != file_key {
+                    return;
+                }
+                // A name event for the existing name says nothing about the new one.
+                let mapped = name.as_deref().and_then(|n| self.devices.map(n));
+                if mapped.is_some_and(|m| eq_fold(&m, &p.old)) {
+                    return;
+                }
+                if let Some(p) = self.pending.remove(&tid) {
+                    self.mem.refund(Mem::cost(&p.old));
                     if let Some(target) = self.file_target(name.as_deref()) {
                         self.add_created(target, p.by);
                     }
@@ -251,7 +380,7 @@ impl Reducer {
                         self.add_created(target, by);
                     }
                 }
-                self.keys.insert(key_object, name);
+                self.keys.insert(key_object, name, &mut self.mem);
             }
             Event::KeyDelete {
                 key_object,
@@ -262,7 +391,7 @@ impl Reducer {
                     return;
                 }
                 if let Some(target) = self.object_target(key_object, key_name.as_deref()) {
-                    self.remove(&target, &by);
+                    self.remove(target, by);
                 }
             }
             Event::ValueDelete {
@@ -274,17 +403,45 @@ impl Reducer {
                     return;
                 }
                 if let Some(key) = self.object_target(key_object, key_name.as_deref()) {
-                    if !self.created_ix.contains_key(&target_key(&key)) {
-                        self.count_removal(key, &by);
+                    if self
+                        .created_ix
+                        .find(&self.created, true, key.path())
+                        .is_none()
+                    {
+                        if let Some(c) = self.container(key) {
+                            if let Some(c) = self.containers.get_mut(c as usize) {
+                                c.values = c.values.saturating_add(1);
+                                add_by(&mut c.value_by, &by, 1);
+                            }
+                        }
                     }
                 }
             }
-            Event::KeyClose { key_object } => self.keys.remove(key_object),
+            Event::KeyClose { key_object } => self.keys.remove(key_object, &mut self.mem),
+            Event::ProcessStart { .. } | Event::ProcessStop { .. } => {}
         }
     }
 
     fn unresolve(&mut self) {
         self.unresolved = self.unresolved.saturating_add(1);
+    }
+
+    /// Whether a v1 file event was issued by the thread that logged it (review S6); a v0 event
+    /// does not say. Otherwise it is counted unresolved: its process is not known for sure.
+    fn issued_here(&mut self, issuing: Option<u32>, tid: u32) -> bool {
+        if issuing.is_some_and(|t| t != tid) {
+            self.unresolve();
+            return false;
+        }
+        true
+    }
+
+    /// A file operation on `tid` ends the wait of a link made on it (review S1).
+    fn end_wait(&mut self, tid: u32) {
+        if let Some(p) = self.pending.remove(&tid) {
+            self.mem.refund(Mem::cost(&p.old));
+            self.unresolve();
+        }
     }
 
     /// The canonical path of a kernel file name, or `None` (counted unresolved).
@@ -319,79 +476,102 @@ impl Reducer {
         self.key_target(&name)
     }
 
-    fn add_created(&mut self, target: TraceTarget, by: String) {
-        let key = target_key(&target);
-        if self.created_ix.contains_key(&key) {
+    fn add_created(&mut self, target: TraceTarget, by: Arc<str>) {
+        let key = is_key(&target);
+        if self
+            .created_ix
+            .find(&self.created, key, target.path())
+            .is_some()
+        {
             return;
         }
-        if self.created.len() >= MAX_TRACKED {
+        if self.created.len() >= MAX_TRACKED || !self.mem.charge(Mem::cost(target.path())) {
             self.over_created = self.over_created.saturating_add(1);
             return;
         }
-        self.created_ix.insert(key, self.created.len());
-        self.created.push(Created { target, by });
+        let ix = self.created.len() as u32;
+        let next = self.created_ix.insert(key, target.path(), ix);
+        self.created.push(Created { target, by, next });
     }
 
-    /// `target` was removed: count it toward its direct parent, once, unless the tree made it.
-    fn remove(&mut self, target: &TraceTarget, by: &str) {
-        let key = target_key(target);
-        if self.created_ix.contains_key(&key) {
-            return;
+    /// The container record of `target`, made if new; `None` (counted) when it cannot be stored.
+    fn container(&mut self, target: TraceTarget) -> Option<u32> {
+        let key = is_key(&target);
+        if let Some(ix) = self
+            .containers_ix
+            .find(&self.containers, key, target.path())
+        {
+            return Some(ix);
         }
-        if self.removed.contains(&key) {
-            return;
+        if self.containers.len() >= MAX_TRACKED || !self.mem.charge(Mem::cost(target.path())) {
+            self.over_cleared = self.over_cleared.saturating_add(1);
+            return None;
         }
-        if self.removed.len() < MAX_REMOVED {
-            self.removed.insert(key);
-        }
-        match parent(target).filter(TraceTarget::is_canonical) {
-            Some(container) => self.count_removal(container, by),
-            None => self.unresolve(),
-        }
+        let ix = self.containers.len() as u32;
+        let next = self.containers_ix.insert(key, target.path(), ix);
+        self.containers.push(Container {
+            target,
+            values: 0,
+            value_by: Vec::new(),
+            next,
+        });
+        Some(ix)
     }
 
-    /// One more direct child of `container` was removed by `by`.
-    fn count_removal(&mut self, container: TraceTarget, by: &str) {
-        let key = target_key(&container);
-        let ix = match self.cleared_ix.get(&key) {
-            Some(&ix) => ix,
-            None if self.cleared.len() >= MAX_TRACKED => {
-                self.over_cleared = self.over_cleared.saturating_add(1);
-                return;
+    /// `target` was removed (it counts at the end if it is gone then), unless the tree made it.
+    fn remove(&mut self, target: TraceTarget, by: Arc<str>) {
+        let key = is_key(&target);
+        if self
+            .created_ix
+            .find(&self.created, key, target.path())
+            .is_some()
+        {
+            return;
+        }
+        if let Some(ix) = self.removals_ix.find(&self.removals, key, target.path()) {
+            if let Some(r) = self.removals.get_mut(ix as usize) {
+                r.live = true; // again, after a take-back
             }
-            None => {
-                self.cleared_ix.insert(key, self.cleared.len());
-                self.cleared.push(Cleared {
-                    target: container,
-                    removed: 0,
-                    by: Vec::new(),
-                });
-                self.cleared.len() - 1
-            }
-        };
-        let Some(entry) = self.cleared.get_mut(ix) else {
             return;
-        };
-        entry.removed = entry.removed.saturating_add(1);
-        match entry.by.iter_mut().find(|(name, _)| name == by) {
-            Some((_, n)) => *n = n.saturating_add(1),
-            None => entry.by.push((by.to_owned(), 1)),
         }
-    }
-
-    fn wait_for_name(&mut self, file_key: u64, by: String, old: Option<String>) {
-        if self.pending.len() >= MAX_PENDING && !self.pending.contains_key(&file_key) {
+        let Some(container) = parent(&target).filter(TraceTarget::is_canonical) else {
             self.unresolve();
             return;
+        };
+        let Some(container) = self.container(container) else {
+            return;
+        };
+        if !self.mem.charge(Mem::cost(target.path())) {
+            return; // the budget records the gap
         }
-        if let Some(_previous) = self.pending.insert(file_key, Pending { by, old }) {
-            self.unresolve(); // the earlier rename's new name never came
+        let ix = self.removals.len() as u32;
+        let next = self.removals_ix.insert(key, target.path(), ix);
+        self.removals.push(Removal {
+            target,
+            container,
+            by,
+            live: true,
+            next,
+        });
+    }
+
+    /// A delete disposition taken back: the removal does not count.
+    fn take_back(&mut self, target: &TraceTarget) {
+        if let Some(ix) = self
+            .removals_ix
+            .find(&self.removals, is_key(target), target.path())
+        {
+            if let Some(r) = self.removals.get_mut(ix as usize) {
+                r.live = false;
+            }
         }
     }
 
-    /// The document: `lost` is what Windows reported dropped (`EventsLost` + buffers lost).
+    /// The document. `lost` is what Windows reported dropped (`EventsLost` + buffers lost);
+    /// `exists` tells whether a target exists now (the broker asks the file system and the
+    /// registry): a removed file, directory or key counts only if it is gone (review S3).
     #[must_use]
-    pub fn finish(self, lost: u64) -> TraceDoc {
+    pub fn finish(self, lost: u64, exists: &dyn Fn(&TraceTarget) -> bool) -> TraceDoc {
         if !self.tree.root_found() {
             return TraceDoc::not_watched(self.route, TraceReason::RootNotFound);
         }
@@ -412,17 +592,35 @@ impl Reducer {
                 cleared: self.over_cleared,
             },
         };
+        let mut counts: Vec<(u32, ByList)> = self
+            .containers
+            .iter()
+            .map(|c| (c.values, c.value_by.clone()))
+            .collect();
+        for r in self.removals.iter().filter(|r| r.live) {
+            if exists(&r.target) {
+                continue;
+            }
+            if let Some((n, by)) = counts.get_mut(r.container as usize) {
+                *n = n.saturating_add(1);
+                add_by(by, &r.by, 1);
+            }
+        }
         let mut budget = Budget::new(&doc);
-        for c in self.cleared {
-            let by = busiest(&c.by);
+        for (c, (removed, by)) in self.containers.into_iter().zip(counts) {
+            if removed == 0 {
+                continue;
+            }
             let entry = TraceCleared {
                 target: c.target,
-                removed: c.removed,
-                by,
+                removed,
+                by: busiest(&by),
             };
             if entry.check().is_err() {
                 doc.unresolved = doc.unresolved.saturating_add(1);
-            } else if doc.cleared.len() >= MAX_TRACE_ENTRIES || !budget.fits_cleared(&entry) {
+            } else if doc.cleared.len() >= MAX_TRACE_ENTRIES
+                || !budget.fits_cleared(&entry, MAX_TRACE_BYTES - CREATED_RESERVE)
+            {
                 doc.omitted.cleared = doc.omitted.cleared.saturating_add(1);
             } else {
                 doc.cleared.push(entry);
@@ -431,17 +629,19 @@ impl Reducer {
         for c in self.created {
             let entry = TraceCreated {
                 target: c.target,
-                by: c.by,
+                by: c.by.to_string(),
             };
             if entry.check().is_err() {
                 doc.unresolved = doc.unresolved.saturating_add(1);
-            } else if doc.created.len() >= MAX_TRACE_ENTRIES || !budget.fits_created(&entry) {
+            } else if doc.created.len() >= MAX_TRACE_ENTRIES
+                || !budget.fits_created(&entry, MAX_TRACE_BYTES)
+            {
                 doc.omitted.created = doc.omitted.created.saturating_add(1);
             } else {
                 doc.created.push(entry);
             }
         }
-        if doc.lost > 0 || doc.unparsed > 0 || doc.omitted.cleared > 0 {
+        if doc.lost > 0 || doc.unparsed > 0 || doc.omitted.cleared > 0 || self.mem.starved() {
             doc.state = TraceState::WatchedWithGaps;
         }
         doc
@@ -455,24 +655,27 @@ pub fn reduce<'a>(
     config: Config,
     events: impl IntoIterator<Item = RawEvent<'a>>,
     lost: u64,
+    exists: &dyn Fn(&TraceTarget) -> bool,
 ) -> TraceDoc {
     let mut reducer = Reducer::new(config);
     for raw in events {
         reducer.push(&raw);
     }
-    reducer.finish(lost)
+    reducer.finish(lost, exists)
 }
 
-/// Whether the tree created `dos` or a directory it is in (tree rule b).
-fn made_by_tree(created: &HashMap<(bool, String), usize>, dos: &str) -> bool {
-    let folded = fold(dos);
-    let mut at = folded.len();
+/// Whether the tree created `dos` or a directory it is in (tree rule b), without allocating.
+fn made_by_tree(index: &Index, created: &[Created], dos: &str) -> bool {
+    let mut end = dos.len();
     loop {
-        if created.contains_key(&(false, folded[..at].to_owned())) {
+        let Some(part) = dos.get(..end) else {
+            return false;
+        };
+        if index.find(created, false, part).is_some() {
             return true;
         }
-        match folded[..at].rfind('\\') {
-            Some(cut) if cut > 2 => at = cut,
+        match part.rfind('\\') {
+            Some(cut) if cut > 2 => end = cut,
             _ => return false,
         }
     }
@@ -483,15 +686,24 @@ fn nt_success(status: u32) -> bool {
     status < 0x8000_0000
 }
 
+/// Adds `n` removals by `by`, remembering at most [`MAX_BY`] names.
+fn add_by(list: &mut ByList, by: &Arc<str>, n: u32) {
+    if let Some((_, c)) = list.iter_mut().find(|(name, _)| name == by) {
+        *c = c.saturating_add(n);
+    } else if list.len() < MAX_BY {
+        list.push((by.clone(), n));
+    }
+}
+
 /// The image that removed the most, the first seen among equals.
-fn busiest(by: &[(String, u32)]) -> String {
-    let mut best: Option<&(String, u32)> = None;
+fn busiest(by: &[(Arc<str>, u32)]) -> String {
+    let mut best: Option<&(Arc<str>, u32)> = None;
     for e in by {
         if best.is_none_or(|b| e.1 > b.1) {
             best = Some(e);
         }
     }
-    best.map(|b| b.0.clone()).unwrap_or_default()
+    best.map(|b| b.0.to_string()).unwrap_or_default()
 }
 
 /// The byte cap, held against [`TraceDoc::json_len_bound`] entry by entry: the bound is a sum over
@@ -508,9 +720,9 @@ impl Budget {
         Self { probe, used }
     }
 
-    fn take(&mut self, share: usize) -> bool {
+    fn take(&mut self, share: usize, limit: usize) -> bool {
         match self.used.checked_add(share) {
-            Some(total) if total <= MAX_TRACE_BYTES => {
+            Some(total) if total <= limit => {
                 self.used = total;
                 true
             }
@@ -518,19 +730,19 @@ impl Budget {
         }
     }
 
-    fn fits_created(&mut self, entry: &TraceCreated) -> bool {
+    fn fits_created(&mut self, entry: &TraceCreated, limit: usize) -> bool {
         let empty = self.probe.json_len_bound();
         self.probe.created.push(entry.clone());
         let share = self.probe.json_len_bound().saturating_sub(empty);
         self.probe.created.clear();
-        self.take(share)
+        self.take(share, limit)
     }
 
-    fn fits_cleared(&mut self, entry: &TraceCleared) -> bool {
+    fn fits_cleared(&mut self, entry: &TraceCleared, limit: usize) -> bool {
         let empty = self.probe.json_len_bound();
         self.probe.cleared.push(entry.clone());
         let share = self.probe.json_len_bound().saturating_sub(empty);
         self.probe.cleared.clear();
-        self.take(share)
+        self.take(share, limit)
     }
 }

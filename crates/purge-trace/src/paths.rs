@@ -139,15 +139,6 @@ pub fn fold(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).collect()
 }
 
-/// A key of a target for maps: its kind and its folded path.
-#[must_use]
-pub fn target_key(target: &TraceTarget) -> (bool, String) {
-    (
-        matches!(target, TraceTarget::RegKey { .. }),
-        fold(target.path()),
-    )
-}
-
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)

@@ -3,6 +3,7 @@
 
 use purge_model::{
     FileTime, MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceDoc, TraceReason, TraceRoute, TraceState,
+    TraceTarget,
 };
 use serde_json::json;
 
@@ -10,6 +11,7 @@ use crate::fixture::{self, Ev, V};
 use crate::layouts::{KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, LAYOUTS};
 use crate::raw::{Guid, RawEvent};
 use crate::reduce::{Config, Reducer, reduce};
+use crate::store::{MAX_MEMORY, eq_fold};
 use crate::tree::{Root, Rules};
 
 const VOL: &str = r"\Device\HarddiskVolume3";
@@ -43,8 +45,19 @@ fn config() -> Config {
     }
 }
 
+/// What still exists when the watch ends: the install folder, which keeps the user's
+/// `config.ini`. Everything else the streams remove is gone.
+fn still_there(t: &TraceTarget) -> bool {
+    eq_fold(t.path(), r"C:\Program Files\Tool")
+}
+
+/// Nothing exists any more.
+fn all_gone(_: &TraceTarget) -> bool {
+    false
+}
+
 fn run(events: &[Ev], lost: u64) -> TraceDoc {
-    let doc = reduce(config(), events.iter().map(Ev::raw), lost);
+    let doc = reduce(config(), events.iter().map(Ev::raw), lost, &still_there);
     assert_eq!(doc.validate(), Ok(()), "{doc:#?}");
     doc
 }
@@ -69,7 +82,8 @@ fn nsis() -> Vec<Ev> {
         (3, r"Program Files\Tool\uninst.exe"),
         (4, r"Program Files\Tool\plugins\a.dll"),
         (5, r"Program Files\Tool\plugins"),
-        // RMDir $INSTDIR: logged, though it fails (config.ini is left in it).
+        // RMDir $INSTDIR: logged, though it fails (config.ini is left in it), so it counts toward
+        // no `C:\Program Files` entry (review S3).
         (6, r"Program Files\Tool"),
         (7, r"Users\u\AppData\Local\{5E1A}\cache.db"),
         (8, r"Users\u\AppData\Local\{5E1A}\state.json"),
@@ -152,7 +166,6 @@ fn a_whole_nsis_uninstall_reduces_to_the_golden_trace() {
              "by": "Au_.exe"},
             {"target": {"type": "Path", "path": r"C:\Program Files\Tool\plugins"}, "removed": 1,
              "by": "Au_.exe"},
-            {"target": {"type": "Path", "path": r"C:\Program Files"}, "removed": 1, "by": "Au_.exe"},
             {"target": {"type": "Path", "path": r"C:\Users\u\AppData\Local\{5E1A}"}, "removed": 2,
              "by": "Au_.exe"},
             {"target": {"type": "Path",
@@ -170,7 +183,7 @@ fn a_whole_nsis_uninstall_reduces_to_the_golden_trace() {
     let s = doc.summary();
     assert_eq!(
         (s.state, s.changes, s.processes),
-        (TraceState::Watched, 3 + 13, 3)
+        (TraceState::Watched, 3 + 12, 3)
     );
 }
 
@@ -246,7 +259,7 @@ fn unused_events_are_not_counted() {
             }
         }
     }
-    let doc = r.finish(0);
+    let doc = r.finish(0, &still_there);
     assert_eq!(doc.unparsed, 0);
     assert_eq!(doc, run(&nsis(), 0));
     // Whereas an unknown version of a used event of the tree is counted.
@@ -255,7 +268,7 @@ fn unused_events_are_not_counted() {
     let mut raw = e.raw();
     raw.version = 9;
     r.push(&raw);
-    assert_eq!(r.finish(0).unparsed, 1);
+    assert_eq!(r.finish(0, &all_gone).unparsed, 1);
 }
 
 /// T3: a browser the uninstaller opens writes 500 files: none is recorded, it is one foreign child,
@@ -345,7 +358,7 @@ fn the_medium_route_without_its_root_is_not_watched() {
         fixture::start(OTHER, 30, 5, OTHER, &v(r"Program Files\Tool\uninst.exe")),
         fixture::new_file(30, &v(r"Users\u\x.txt"), false),
     ];
-    let doc = reduce(c.clone(), events.iter().map(Ev::raw), 0);
+    let doc = reduce(c.clone(), events.iter().map(Ev::raw), 0, &all_gone);
     assert_eq!(
         doc,
         TraceDoc::not_watched(TraceRoute::Medium, TraceReason::RootNotFound)
@@ -356,7 +369,7 @@ fn the_medium_route_without_its_root_is_not_watched() {
         fixture::start(20, 31, 6, 20, &v(r"Program Files\Tool\uninst.exe")),
         fixture::new_file(31, &v(r"Users\u\x.txt"), false),
     ];
-    let doc = reduce(c, events.iter().map(Ev::raw), 0);
+    let doc = reduce(c, events.iter().map(Ev::raw), 0, &all_gone);
     assert_eq!(
         (doc.route, doc.processes, doc.created.len()),
         (TraceRoute::Medium, 1, 1)
@@ -364,27 +377,155 @@ fn the_medium_route_without_its_root_is_not_watched() {
     assert_eq!(doc.created[0].by, "uninst.exe");
 }
 
+/// Review S2: a rename records neither name (counted unresolved) until the VM settles which name
+/// `RenamePath` carries.
 #[test]
-fn a_rename_removes_the_old_name_and_creates_the_new_one() {
+fn a_rename_records_neither_name() {
     let doc = run(
         &[
-            fixture::name(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
             fixture::rename(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
-            fixture::name(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
             fixture::name(ROOT, 7, &v(r"Users\u\AppData\Local\Temp\a.dll.del")),
-            // A rename whose new name never comes: unresolved.
-            fixture::rename(ROOT, 8, &v(r"Program Files\Tool\b.dll")),
+        ],
+        0,
+    );
+    assert!(doc.created.is_empty() && doc.cleared.is_empty());
+    assert_eq!(doc.unresolved, 1);
+}
+
+/// Review S1: a hard link's new name is the `NameCreate` of the same file on the same thread
+/// before that thread's next file operation; the wait ends there, or when the process stops, so a
+/// later open is never taken for a creation.
+#[test]
+fn a_link_waits_for_its_name_only_on_its_thread_and_briefly() {
+    let doc = run(
+        &[
+            fixture::link(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
+            fixture::name(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
+            fixture::name(ROOT, 9, &v(r"Users\u\other.txt")),
+            fixture::name(ROOT, 7, &v(r"Users\u\a-link.dll")),
         ],
         0,
     );
     assert_eq!(doc.created.len(), 1);
-    assert_eq!(
-        doc.created[0].target.path(),
-        r"C:\Users\u\AppData\Local\Temp\a.dll.del"
+    assert_eq!(doc.created[0].target.path(), r"C:\Users\u\a-link.dll");
+    assert_eq!(doc.unresolved, 0);
+    let mut other_thread = fixture::name(ROOT, 7, &v(r"Users\u\b.dll"));
+    other_thread.pid = CMD; // logged by another thread (and process): not the link's name
+    let doc = run(
+        &[
+            fixture::start(ROOT, CMD, 70, ROOT, &v(r"Windows\System32\cmd.exe")),
+            fixture::link(ROOT, 7, &v(r"Program Files\Tool\a.dll")),
+            other_thread,
+            // The thread's next file operation ends the wait.
+            fixture::new_file(ROOT, &v(r"Users\u\made.txt"), false),
+            fixture::name(ROOT, 7, &v(r"Users\u\opened-later.dll")),
+            // And so does the process's stop.
+            fixture::link(CMD, 8, &v(r"Program Files\Tool\b.dll")),
+            fixture::stop(CMD, 70),
+        ],
+        0,
     );
+    let paths: Vec<&str> = doc.created.iter().map(|c| c.target.path()).collect();
+    assert_eq!(paths, [r"C:\Users\u\made.txt"]);
+    assert_eq!(doc.unresolved, 2);
+}
+
+/// Review S3: a file, folder or key counts as removed only if it is gone at the end; a delete taken
+/// back does not count (class 13 `FALSE`, class 64 without bit 0), one set again does; an unknown
+/// class is unresolved.
+#[test]
+fn only_what_is_gone_counts_and_a_take_back_uncounts() {
+    let docs = |exists: &dyn Fn(&TraceTarget) -> bool| {
+        let events = [
+            fixture::delete(ROOT, 1, &v(r"Users\u\Documents\Vendor\Projects")),
+            fixture::delete(ROOT, 2, &v(r"Users\u\Documents\Vendor\a.txt")),
+            fixture::disposition(ROOT, 3, &v(r"Users\u\Documents\Vendor\b.txt"), 64, 0x3),
+            fixture::disposition(ROOT, 3, &v(r"Users\u\Documents\Vendor\b.txt"), 64, 0x2),
+            fixture::disposition(ROOT, 4, &v(r"Users\u\Documents\Vendor\c.txt"), 13, 1),
+            fixture::disposition(ROOT, 4, &v(r"Users\u\Documents\Vendor\c.txt"), 13, 0),
+            fixture::disposition(ROOT, 4, &v(r"Users\u\Documents\Vendor\c.txt"), 13, 1),
+            fixture::disposition(ROOT, 5, &v(r"Users\u\Documents\Vendor\d.txt"), 99, 1),
+        ];
+        let doc = reduce(config(), events.iter().map(Ev::raw), 0, exists);
+        assert_eq!(doc.validate(), Ok(()));
+        doc
+    };
+    // The failed RMDir of `Projects` (it still holds files) does not count.
+    let doc = docs(&|t: &TraceTarget| t.path().ends_with("Projects"));
     assert_eq!(doc.cleared.len(), 1);
-    assert_eq!(doc.cleared[0].removed, 2);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Users\u\Documents\Vendor");
+    assert_eq!(
+        doc.cleared[0].removed, 2,
+        "a.txt and c.txt; b.txt was taken back"
+    );
+    assert_eq!(doc.unresolved, 1, "class 99");
+    // Nothing gone: no entry at all.
+    let doc = docs(&|_: &TraceTarget| true);
+    assert!(doc.cleared.is_empty());
+}
+
+/// Review S6: a v1 file event issued by another thread than the one that logged it is not
+/// attributed to the logging process.
+#[test]
+fn a_file_event_issued_by_another_thread_is_unresolved() {
+    let mut e = fixture::new_file(ROOT, &v(r"Users\u\x.txt"), false);
+    let l = e.layout;
+    e.payload = fixture::payload(
+        l,
+        8,
+        &[
+            ("IssuingThreadId", V::N(77)),
+            ("FileName", V::S(&v(r"Users\u\x.txt"))),
+        ],
+    );
+    let doc = run(&[e], 0);
+    assert!(doc.created.is_empty());
     assert_eq!(doc.unresolved, 1);
+}
+
+/// Review B1: hostile volumes of long names stay within the memory budget; past it the reducer
+/// counts instead of storing, and the trace has a gap.
+#[test]
+fn memory_stays_bounded_under_hostile_volumes() {
+    // Opens of a 32 000-character key, each a different object: 20 000 of them would need 640 MB
+    // (the review's 100 000, 3 GB).
+    let mut r = Reducer::new(config());
+    let key = format!(r"\REGISTRY\MACHINE\SOFTWARE\{}", "k".repeat(32_000));
+    let mut e = fixture::key_open(ROOT, false, 0, 1, 2, "", &key);
+    for object in 1..=20_000u64 {
+        e.payload[8..16].copy_from_slice(&object.to_le_bytes());
+        r.push(&e.raw());
+    }
+    assert!(r.memory_used() <= MAX_MEMORY, "{}", r.memory_used());
+    let doc = r.finish(0, &all_gone);
+    assert_eq!(doc.validate(), Ok(()));
+    assert_eq!(doc.state, TraceState::WatchedWithGaps);
+
+    // New files in a 30 000-character folder, then as many deletes there: 20 000 of each would
+    // need 2.4 GB stored once (the review's 80 000, 4.8 GB stored twice).
+    let mut r = Reducer::new(config());
+    let dir = v(&"d".repeat(30_000));
+    for kind in 0..2 {
+        let name = format!(r"{dir}\f000000");
+        let mut e = if kind == 0 {
+            fixture::new_file(ROOT, &name, false)
+        } else {
+            fixture::delete(ROOT, 1, &format!(r"{dir}\g000000"))
+        };
+        // The six digits sit before the closing NUL: 7 UTF-16 units from the end.
+        let at = e.payload.len() - 2 - 12;
+        for i in 0..20_000u32 {
+            for (k, d) in format!("{i:06}").encode_utf16().enumerate() {
+                e.payload[at + 2 * k..at + 2 * k + 2].copy_from_slice(&d.to_le_bytes());
+            }
+            r.push(&e.raw());
+        }
+    }
+    assert!(r.memory_used() <= MAX_MEMORY, "{}", r.memory_used());
+    let doc = r.finish(0, &all_gone);
+    assert_eq!(doc.validate(), Ok(()));
+    assert_eq!(doc.state, TraceState::WatchedWithGaps);
+    assert!(doc.omitted.created > 0);
 }
 
 #[test]
@@ -504,7 +645,7 @@ fn truncated_grown_and_oversized_payloads_never_panic() {
             }
         }
     }
-    let doc = r.finish(0);
+    let doc = r.finish(0, &all_gone);
     assert_eq!(doc.validate(), Ok(()));
     assert!(doc.unparsed > 0 && doc.unparsed <= pushed);
 }
@@ -570,7 +711,7 @@ fn random_payloads_never_panic() {
             }
             r.push(&raw);
         }
-        let doc = r.finish(rng.below(3) as u64);
+        let doc = r.finish(rng.below(3) as u64, &all_gone);
         assert_eq!(doc.validate(), Ok(()), "round {round}");
     }
 }
@@ -583,7 +724,7 @@ fn the_entry_and_byte_caps_are_kept() {
     for i in 0..(MAX_TRACE_ENTRIES + 5) {
         r.push(&fixture::new_file(ROOT, &v(&format!(r"T\f{i}")), false).raw());
     }
-    let doc = r.finish(0);
+    let doc = r.finish(0, &all_gone);
     assert_eq!(doc.validate(), Ok(()));
     assert_eq!(doc.created.len(), MAX_TRACE_ENTRIES);
     assert_eq!(doc.omitted.created, 5);
@@ -600,18 +741,16 @@ fn the_entry_and_byte_caps_are_kept() {
         r.push(&fixture::delete(ROOT, i, &v(&format!(r"D{i:03}{long}\f"))).raw());
         r.push(&fixture::new_file(ROOT, &v(&format!(r"C{i:03}{long}")), false).raw());
     }
-    let doc = r.finish(0);
+    let doc = r.finish(0, &all_gone);
     assert_eq!(doc.validate(), Ok(()));
     assert!(doc.json_len_bound() <= MAX_TRACE_BYTES);
     assert!(serde_json::to_vec(&doc).unwrap().len() <= MAX_TRACE_BYTES);
     assert_eq!(doc.cleared.len() as u64 + doc.omitted.cleared, 100);
     assert_eq!(doc.created.len() as u64 + doc.omitted.created, 100);
-    assert!(
-        doc.cleared.len() > 50,
-        "cleared first: {}",
-        doc.cleared.len()
-    );
-    assert!(doc.omitted.cleared > 0 && doc.created.is_empty());
+    // Cleared first, up to the reserve; the reserve (1 MiB, about 17 such names) is created's.
+    assert!(doc.cleared.len() > 40, "{}", doc.cleared.len());
+    assert!(doc.omitted.cleared > 0);
+    assert!(doc.created.len() >= 15, "{}", doc.created.len());
     assert_eq!(
         doc.state,
         TraceState::WatchedWithGaps,
