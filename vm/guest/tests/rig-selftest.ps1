@@ -1937,6 +1937,9 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     New-Item -ItemType Directory -Force $rel, (Join-Path $pub 'de-DE') | Out-Null
     foreach ($n in 'purge-engine.exe', 'purge-broker.exe', 'Purge.exe', 'Purge.pdb', 'xtask.exe') { [IO.File]::WriteAllText((Join-Path $rel $n), $n) }
     foreach ($n in 'Purge.exe', 'Purge.pri', 'Microsoft.WindowsAppRuntime.dll', 'de-DE\Purge.resources.dll') { [IO.File]::WriteAllText((Join-Path $pub $n), "winui $n") }
+    # The release broker as New-M3SecPayload checks it (install.ps1 Get-BrokerBuild, review S-A): its staging marker.
+    $relMarker = [regex]::Match([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'install\install.ps1')), "BrokerReleaseMarker = '([^']+)'").Groups[1].Value
+    [IO.File]::WriteAllText((Join-Path $rel 'purge-broker.exe'), "purge-broker.exe $relMarker")
     function Get-HostTemp { $pw }
     function Write-RigLog([string]$Message) { }
     $M3.engine = Join-Path $rel 'purge-engine.exe'; $M3.broker = Join-Path $rel 'purge-broker.exe'
@@ -1974,6 +1977,37 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     Check 'm3-sec: Start-M3Sec runs uac-silent for m3-broker / m3-consent and keeps the 5 check for m3-uac' (
         $startText -match "Invoke-M3SecPhase 'uac-silent'" -and $startText -match "Assert-M3SecUac \`$u 5" -and $startText -match "Invoke-M3SecPhase 'uac-check' 'silent'")
     Check 'm3-sec: m3sec.cs is ASCII (csc reads it in the guest code page)' (-not ([IO.File]::ReadAllText((Join-Path $Guest 'm3sec.cs')) -match '[^\x00-\x7F]'))
+    # S-F and S-G of a toolkit run (M3_DESIGN 8.3): the host's phases exist in the guest, the trigger is the broker's.
+    $consentText = (Get-Command Invoke-M3SecConsent).Definition
+    $hostPhases = @([regex]::Matches($consentText, "Invoke-M3SecPhase '((?:sf|sg)-[a-z-]+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    $vs = [regex]::Match($guestText, "(?s)\[ValidateSet\(([^\]]*?'consent-tabearly'[^\]]*?)\)\]").Groups[1].Value
+    $missing = @($hostPhases | Where-Object { $vs -notmatch ("'" + [regex]::Escape($_) + "'") -or $guestText -notmatch ("(?m)^\s+'" + [regex]::Escape($_) + "' \{") })
+    Check 'm3-sec S-F/S-G: the host runs sf-start..sf-end and sg-start..sg-recover-end, each a guest phase in the ValidateSet' (
+        (($hostPhases -join ',') -eq 'sf-end,sf-next,sf-panic,sf-shown,sf-start,sg-exec,sg-recover,sg-recover-end,sg-run,sg-start') -and $missing.Count -eq 0) ($missing -join ', ')
+    Check 'm3-sec S-F/S-G: only a toolkit run, S-F before the main client, S-G after its client-end' (
+        $consentText -match "(?s)if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?'kill-run'.*?'sf-start'.*?'sf-end'.*?\}\s+\`$null = Invoke-M3SecPhase 'consent-start'" -and
+        $consentText -match "(?s)'client-end' 'consent'.*?if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?foreach \(\`$c in 'client', 'rollback', 'resume'\).*?'sg-recover-end'.*?Complete-M3Sec")
+    $cases = @($x.consent.toolkit.sg_cases)
+    Check 'm3-sec S-G: the expectations'' cases are the host''s and the guest''s' (($cases -join ',') -eq 'client,rollback,resume' -and
+        $guestText -match "function Assert-SgCase\(\[string\]\`$Case\) \{ if \(@\('client', 'rollback', 'resume'\) -notcontains")
+    $rigRs = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'bins\purge-broker\src\consent\toolkit\rig.rs'))
+    $panicFile = [regex]::Match($rigRs, 'pub const PANIC_FILE: &str = "([^"]+)";').Groups[1].Value
+    $sfFile = [regex]::Match($guestText, "(?m)^\`$SfFile = '([^']+)'").Groups[1].Value
+    $sfMs = [regex]::Match($guestText, "(?m)^\`$SfAfterMs = (\d+)").Groups[1].Value
+    Check 'm3-sec S-F: the guest plants the file the broker reads, beside it, with the expected delay' (
+        $panicFile -and $sfFile -eq "C:\Program Files\Purge\$panicFile" -and $sfMs -eq "$($x.consent.toolkit.panic_after_shown_ms)" -and
+        $guestText -match '\[IO\.File\]::WriteAllText\(\$SfFile, \(''\{"dialog":1,"after_shown_ms":'' \+ \$SfAfterMs \+ ''\}''\)\)')
+    Check 'm3-sec S-F: the trigger is gone before the main client''s broker starts, and that is recorded' (
+        $guestText -match "(?s)'consent-start' \{.*?Remove-Item -LiteralPath \`$SfFile.*?Start-Client 'consent' \`$spec.*?sf_trigger_present = \(Test-Path -LiteralPath \`$SfFile\)" -and
+        $guestText -match "(?s)'sf-shown' \{.*?Remove-Item -LiteralPath \`$SfFile")
+    Check 'm3-sec S-G: a toolkit run builds m3sec.exe with m3rec.cs, and the host pushes it' (
+        $guestText -match "if \(\`$ConsentUi -eq 'toolkit'\) \{ \`$srcs \+= \`$SrcRec \}" -and $guestText -match "'/r:System\.Drawing\.dll' @srcs" -and
+        (Get-Command Push-M3SecFiles).Definition -match "'m3sec\.cs', 'm3rec\.cs'")
+    $recCs = [IO.File]::ReadAllText((Join-Path $Guest 'm3rec.cs')); $secCs = [IO.File]::ReadAllText((Join-Path $Guest 'm3sec.cs'))
+    $ext = { param($t) @([regex]::Matches($t, 'static extern \S+ (\w+)\(') | ForEach-Object { $_.Groups[1].Value }) }
+    $dup = @(& $ext $secCs | Where-Object { @(& $ext $recCs) -contains $_ })
+    Check 'm3-sec S-G: m3sec.cs and m3rec.cs compile together (no import declared twice) and are ASCII' (
+        $dup.Count -eq 0 -and -not ($recCs -match '[^\x00-\x7F]') -and $secCs -match 'case "sfpanic": return SfPanic\(a\[1\]\);' -and $recCs -match 'hit && action == "kill-client"') ($dup -join ', ')
 }
 
 # ------------------------------------------------------------------------- m3-e2e (rig-m3.ps1, RIG.md section 17)
