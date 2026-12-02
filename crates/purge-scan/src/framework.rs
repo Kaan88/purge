@@ -69,7 +69,7 @@ pub use absence::{
 pub use location::evaluate_location;
 pub(crate) use location::evaluate_trace_location;
 pub use m1b::{PathStore, ScanExt, inventory_lists_product, product_known_in};
-pub(crate) use trace::TraceObservation;
+pub(crate) use trace::{TraceEntry, TraceObservation, TracePaths};
 
 // ---------------------------------------------------------------------------------------------------------
 // Scanner trait and root specs
@@ -3828,24 +3828,20 @@ mod tests {
                 path(TRACE_FILE),
                 Action::Quarantine,
                 |b, _| {
-                    b.ctx
-                        .fp
-                        .valid_trace()
-                        .and_then(|doc| TraceObservation::entries(doc).next())
+                    TraceEntry::entries(b.ctx.fp)
+                        .and_then(|mut entries| entries.next())
+                        .and_then(|entry| entry.bind(b.ctx, &mut TracePaths::default()))
                         .is_some_and(|observation| b.trace_evidence(&observation))
                 },
             ),
             (
                 EvidenceKind::TracedCleared,
                 key(TRACE_KEY),
-                Action::DeleteKey,
+                Action::RemoveDirIfEmpty,
                 |b, _| {
-                    b.ctx
-                        .fp
-                        .valid_trace()
-                        .and_then(|doc| {
-                            TraceObservation::entries(doc).find(TraceObservation::is_cleared)
-                        })
+                    TraceEntry::entries(b.ctx.fp)
+                        .and_then(|mut entries| entries.find(TraceEntry::is_cleared))
+                        .and_then(|entry| entry.bind(b.ctx, &mut TracePaths::default()))
                         .is_some_and(|observation| b.trace_evidence(&observation))
                 },
             ),

@@ -43,6 +43,7 @@
 
 use purge_guard::prefix::{self, Relation};
 use purge_model::{Action, Band, Blocker, Candidate, Category, Harm, Reversibility, Target};
+use purge_policy::band::TRACE_SCANNER;
 
 use crate::decide::{DecideCtx, guard_and_policy, push_blocker, redecide};
 use crate::empty_after;
@@ -203,7 +204,11 @@ fn objections(decided: &[Candidate]) -> Vec<(usize, Vec<Blocker>)> {
         let mut unmatched: u32 = 0;
         let mut blockers: Vec<Blocker> = Vec::new();
         for (ci, child) in decided.iter().enumerate() {
-            if ci == pi || !nests_in(&child.target, &parent.target) {
+            // A place listed only by the watch cannot change what another scanner established.
+            if ci == pi
+                || child.scanner == TRACE_SCANNER
+                || !nests_in(&child.target, &parent.target)
+            {
                 continue;
             }
             match objection(child) {
@@ -289,6 +294,9 @@ pub fn collapse(mut decided: Vec<Candidate>, ctx: &DecideCtx<'_>) -> Collapsed {
         .collect();
     for (ci, parent) in absorber.iter().enumerate() {
         if let Some(pi) = *parent {
+            if decided[ci].scanner == TRACE_SCANNER {
+                continue;
+            }
             let id = decided[ci].id.clone();
             if !decided[pi].children.contains(&id) {
                 decided[pi].children.push(id);
@@ -298,7 +306,10 @@ pub fn collapse(mut decided: Vec<Candidate>, ctx: &DecideCtx<'_>) -> Collapsed {
     let mut out = Collapsed::default();
     for (candidate, parent) in decided.into_iter().zip(absorber) {
         if parent.is_some() {
-            out.absorbed.push(candidate);
+            // A trace-only child already covered by a Safe, ticked ancestor adds no plan item.
+            if candidate.scanner != TRACE_SCANNER {
+                out.absorbed.push(candidate);
+            }
         } else {
             out.top.push(candidate);
         }

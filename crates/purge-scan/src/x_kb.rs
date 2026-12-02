@@ -578,7 +578,7 @@ pub fn settle(ctx: &ScanCtx<'_>, candidates: &mut Vec<Candidate>) {
     }
     let others: Vec<Target> = candidates
         .iter()
-        .filter(|c| c.scanner != ID)
+        .filter(|c| c.scanner != ID && c.scanner != purge_policy::band::TRACE_SCANNER)
         .map(|c| c.target.clone())
         .collect();
     candidates.retain(|c| c.scanner != ID || !others.iter().any(|t| ctx.same_target(t, &c.target)));

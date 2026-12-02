@@ -255,6 +255,7 @@ pub fn unemptiable(decided: &[Candidate]) -> Vec<usize> {
     for index in pending {
         let held = covered(decided, index, |i, c| {
             !blocked(c)
+                && c.scanner != purge_policy::band::TRACE_SCANNER
                 && !dropped.contains(&i)
                 && match c.action {
                     Action::Quarantine | Action::DeleteKey | Action::DeleteValue => true,

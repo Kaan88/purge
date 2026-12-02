@@ -107,10 +107,15 @@ pub fn evaluate_location<'c>(
 pub(crate) fn evaluate_trace_location<'c>(
     ctx: &'c ScanCtx<'c>,
     app: &AppIdentityView,
-    target: Target,
     observation: &TraceObservation<'_>,
 ) -> CandidateBuilder<'c> {
-    evaluate(ctx, app, crate::x_trace::ID, target, Some(observation))
+    evaluate(
+        ctx,
+        app,
+        crate::x_trace::ID,
+        observation.target().clone(),
+        Some(observation),
+    )
 }
 
 fn evaluate<'c>(
@@ -188,10 +193,15 @@ fn path_location<'c>(
         Category::UserData
     };
     let leaf = prefix::leaf(&path).unwrap_or("").to_owned();
+    let action = if trace.is_some() && meta.as_ref().is_some_and(|meta| meta.is_dir()) {
+        Action::RemoveDirIfEmpty
+    } else {
+        Action::Quarantine
+    };
     let mut b = ctx.candidate(
         scanner,
         Target::Path { path: path.clone() },
-        Action::Quarantine,
+        action,
         category,
     );
     let Some(meta) = meta else {
@@ -395,8 +405,8 @@ fn key_location<'c>(
 ) -> CandidateBuilder<'c> {
     let info = ctx.reg.key_info(&key);
     let only_if_empty = info.is_ok() && only_if_empty(ctx, &key);
-    // The watch should not turn an existing delete-if-empty offer into removal of the whole key.
-    let action = if trace.is_some() && only_if_empty {
+    // A registration found only through the watch is never offered for whole-tree deletion.
+    let action = if trace.is_some() {
         Action::RemoveDirIfEmpty
     } else {
         Action::DeleteKey

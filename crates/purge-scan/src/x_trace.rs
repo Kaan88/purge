@@ -1,17 +1,21 @@
 //! X-TRACE (M5_PLAN §2.5): offer surviving places a post-uninstall watch observed. Trace evidence is
 //! a suggestion, and the scanner itself is capped at Likely until rig coverage.
 
+use purge_guard::containers;
 use purge_guard::deny::{DenyList, Exemptions};
 use purge_guard::profiles::other_profile_sid;
-use purge_guard::{containers, prefix};
 use purge_model::{Candidate, EvidenceKind, ScanMode, Target};
 
 use crate::framework::{
-    AppIdentityView, RootSpec, ScanCtx, Scanner, TraceObservation, evaluate_trace_location,
+    AppIdentityView, RootSpec, ScanCtx, Scanner, TraceEntry, TracePaths, evaluate_trace_location,
 };
 
 /// The scanner's catalog id.
-pub const ID: &str = "X-TRACE";
+pub const ID: &str = purge_policy::band::TRACE_SCANNER;
+
+/// Bound deep measurements, and also bound the checks when the trace mostly names gone targets.
+const MAX_CANDIDATES: usize = 256;
+const MAX_CHECKS: usize = 2048;
 
 /// The post-uninstall trace scanner.
 pub struct XTrace;
@@ -33,47 +37,45 @@ impl Scanner for XTrace {
         if ctx.mode != ScanMode::Post {
             return Vec::new();
         }
-        let Some(trace) = ctx.fp.valid_trace() else {
+        let Some(entries) = TraceEntry::entries(ctx.fp) else {
             return Vec::new();
         };
-        if trace.created.is_empty() && trace.cleared.is_empty() {
-            return Vec::new();
-        }
         let deny = DenyList::compile(ctx.guard);
         let exemptions = Exemptions::default();
-        TraceObservation::entries(trace)
-            .filter_map(|observation| {
-                let target = observation.target(ctx)?;
-                if deny.check(&target, &exemptions).is_some()
-                    || containers::check(&target, ctx.guard).is_some()
-                    || other_profile_sid(&target, ctx.guard, Some(&ctx.fp.user_sid)).is_some()
-                    || (observation.is_cleared() && ctx.in_baseline(&target))
-                    || !path_ancestors_are_plain(ctx, &target)
-                {
-                    return None;
-                }
-                let b = evaluate_trace_location(ctx, app, target, &observation);
-                b.evidence()
-                    .iter()
-                    .any(|e| matches!(e.kind, EvidenceKind::Traced | EvidenceKind::TracedCleared))
-                    .then(|| b.build())
-            })
-            .collect()
+        let mut paths = TracePaths::default();
+        let mut found = Vec::new();
+        for (checked, entry) in entries.enumerate() {
+            if found.len() == MAX_CANDIDATES || checked == MAX_CHECKS {
+                ctx.ext.fault(format!(
+                    "{ID}: trace scan limit reached ({MAX_CANDIDATES} candidates or {MAX_CHECKS} observations)"
+                ));
+                break;
+            }
+            let Some(observation) = entry.bind(ctx, &mut paths) else {
+                continue;
+            };
+            let target = observation.target();
+            if deny.check(target, &exemptions).is_some()
+                || containers::check(target, ctx.guard).is_some()
+                || other_profile_sid(target, ctx.guard, Some(&ctx.fp.user_sid)).is_some()
+                || (observation.is_cleared()
+                    && (ctx.in_baseline(target)
+                        || (matches!(target, Target::RegKey { .. })
+                            && ctx.baseline.holds_nothing())))
+                || matches!(target, Target::Path { path } if !paths.parents_are_plain(path, ctx))
+            {
+                continue;
+            }
+            let b = evaluate_trace_location(ctx, app, &observation);
+            if b.evidence()
+                .iter()
+                .any(|e| matches!(e.kind, EvidenceKind::Traced | EvidenceKind::TracedCleared))
+            {
+                found.push(b.build());
+            }
+        }
+        found
     }
-}
-
-/// File metadata opens the last component itself but can follow an ancestor junction. Check
-/// parents shallowest first, before reading the target. The registry source does this on open.
-fn path_ancestors_are_plain(ctx: &ScanCtx<'_>, target: &Target) -> bool {
-    let Target::Path { path } = target else {
-        return true;
-    };
-    let parents: Vec<_> = prefix::ancestors(path).filter(|at| at.len() > 2).collect();
-    parents.into_iter().rev().all(|at| {
-        ctx.fs
-            .metadata(at)
-            .is_ok_and(|meta| meta.is_dir() && !meta.is_reparse_point())
-    })
 }
 
 #[cfg(test)]
@@ -83,10 +85,13 @@ mod tests {
         Action, Band, Category, InnoRecord, InnoRecordKind, SourceTrust, TRACE_TIER_CAP, Tier,
         TraceRoute, TraceState, TraceTarget, View,
     };
-    use purge_plan::decide::{DecideCtx, decide};
+    use purge_plan::collapse::collapse;
+    use purge_plan::decide::{DecideCtx, decide, settle_trace};
+    use purge_plan::hash::canonical_plan_json;
     use purge_policy::band::{is_new_scanner_item, is_suggestion};
     use purge_policy::explain::{SCANNER_KEY, TRACE_REMOVED_KEY};
     use purge_source::fixture::Fixture;
+    use purge_source::metered::{Meter, MeteredFileSystem, MeteredRegistry, Op};
     use purge_source::types::KnownFolder;
 
     use super::*;
@@ -115,12 +120,159 @@ mod tests {
         ctx.run(&*catalog::scanner(ID).unwrap(), &app)
     }
 
-    fn plan(world: &World, candidates: Vec<Candidate>) -> Vec<Candidate> {
+    fn plan(world: &World, mut candidates: Vec<Candidate>) -> Vec<Candidate> {
         let deny = DenyList::compile(&world.guard);
         let mut ctx = DecideCtx::new(&deny, ScanMode::Post, world.verify_gone.unwrap());
         ctx.user_sid = Some(&world.fp.user_sid);
         ctx.baseline_trust = world.ctx().absence_trust();
+        settle_trace(&mut candidates, &ctx);
         decide(candidates, &ctx)
+    }
+
+    const VENDOR_FOLDER: &str = r"C:\Program Files\Acme";
+    const VENDOR_KEY: &str = r"HKLM\SOFTWARE\Acme";
+    const START_MENU: &str =
+        r"C:\Users\tester\AppData\Roaming\Microsoft\Windows\Start Menu\Programs";
+    const GROUP: &str =
+        r"C:\Users\tester\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Quillstone";
+    const GROUP_CHILD: &str =
+        r"C:\Users\tester\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Quillstone\old";
+
+    fn validated_world() -> World {
+        let fixture = Fixture::builder()
+            .known_folder(KnownFolder::Programs, START_MENU)
+            .dir(VENDOR_FOLDER)
+            .key(VENDOR_KEY)
+            .dir(GROUP_CHILD)
+            .build();
+        let mut world = World::new(fixture);
+        world.fp.app.display_name = "Quillstone".into();
+        world.fp.identity.names = vec!["Quillstone".into()];
+        world.fp.identity.tokens = vec!["quillstone".into()];
+        world.fp.identity.vendors = vec!["Acme".into()];
+        world.fp.inno.push(InnoRecord {
+            kind: InnoRecordKind::DeleteGroupOrItem,
+            target: path(GROUP).to_target(),
+            view: None,
+            user_hive: false,
+            existed_before: false,
+            shared: false,
+            key_create: false,
+        });
+        world
+    }
+
+    fn validated(world: &World) -> Vec<Candidate> {
+        let ctx = world.ctx();
+        let app = AppIdentityView::from_fingerprint(ctx.fp, ctx.env);
+        ["FS-VENDORPARENT", "REG-SOFTWARE", "FS-SHORTCUTS"]
+            .into_iter()
+            .flat_map(|id| ctx.run(&*catalog::scanner(id).unwrap(), &app))
+            .collect()
+    }
+
+    fn validated_plan(
+        world: &World,
+        mut found: Vec<Candidate>,
+        trace_first: bool,
+    ) -> Vec<Candidate> {
+        let mut traced = scan(world, ScanMode::Post);
+        if trace_first {
+            traced.append(&mut found);
+            found = traced;
+        } else {
+            found.append(&mut traced);
+        }
+        let deny = DenyList::compile(&world.guard);
+        let mut ctx = DecideCtx::new(&deny, ScanMode::Post, world.verify_gone.unwrap());
+        ctx.user_sid = Some(&world.fp.user_sid);
+        settle_trace(&mut found, &ctx);
+        collapse(decide(found, &ctx), &ctx).top
+    }
+
+    fn validated_state(c: &Candidate) -> (Action, Category, &[purge_model::Blocker], Band, bool) {
+        let decision = c.decision.as_ref().unwrap();
+        (
+            c.action,
+            c.category,
+            &c.blockers,
+            decision.band,
+            decision.preselected,
+        )
+    }
+
+    #[test]
+    fn b1_validated_container_decisions_do_not_change_when_watched() {
+        let mut world = validated_world();
+        let without = validated_plan(&world, validated(&world), false);
+        let observed = [path(VENDOR_FOLDER), key(VENDOR_KEY), path(GROUP)];
+        world.fp.trace = Some(watched(&[], &observed));
+        let mut differences = Vec::new();
+        for first in [false, true] {
+            let with = validated_plan(&world, validated(&world), first);
+            for (target, scanner, action) in [
+                (
+                    path(VENDOR_FOLDER),
+                    "FS-VENDORPARENT",
+                    Action::RemoveDirIfEmpty,
+                ),
+                (key(VENDOR_KEY), "REG-SOFTWARE", Action::RemoveDirIfEmpty),
+                (path(GROUP), "FS-SHORTCUTS", Action::Quarantine),
+            ] {
+                let target = target.to_target();
+                let before = without.iter().find(|c| c.target == target).expect(scanner);
+                let after = with.iter().find(|c| c.target == target).expect(scanner);
+                assert_eq!(after.scanner, scanner);
+                assert_eq!(
+                    before.decision.as_ref().unwrap().score,
+                    after.decision.as_ref().unwrap().score
+                );
+                assert!(
+                    after
+                        .evidence
+                        .iter()
+                        .any(|e| e.kind == EvidenceKind::TracedCleared
+                            && e.weight == 0
+                            && e.detail.get(SCANNER_KEY) == Some(ID))
+                );
+                let before = validated_state(before);
+                let after = validated_state(after);
+                assert_eq!(
+                    (before.0, before.3, before.4),
+                    (action, Band::Safe, true),
+                    "{scanner}: {before:?}"
+                );
+                if before != after {
+                    differences.push(format!(
+                        "{scanner}, trace first {first}: {before:?} -> {after:?}"
+                    ));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn b1_trace_only_child_does_not_demote_an_independently_safe_group() {
+        let mut world = validated_world();
+        let without = validated_plan(&world, validated(&world), false);
+        let target = path(GROUP).to_target();
+        let before = without.iter().find(|c| c.target == target).unwrap();
+        assert_eq!(
+            (validated_state(before).3, validated_state(before).4),
+            (Band::Safe, true)
+        );
+        world.fp.trace = Some(watched(&[], &[path(GROUP_CHILD)]));
+        for first in [false, true] {
+            let with = validated_plan(&world, validated(&world), first);
+            let after = with.iter().find(|c| c.target == target).unwrap();
+            assert_eq!(validated_state(after), validated_state(before));
+            assert_eq!(
+                canonical_plan_json(&with, "test", ScanMode::Post),
+                canonical_plan_json(&without, "test", ScanMode::Post),
+                "a trace-only child must not add a selected item or change an ordinary parent's children"
+            );
+        }
     }
 
     #[test]
@@ -128,7 +280,7 @@ mod tests {
         assert_eq!(TRACE_TIER_CAP, Tier::B);
         let fixture = Fixture::builder()
             .file(FILE, 10)
-            .key(KEY)
+            .sz(KEY, "StillHere", "settings")
             .dir(FOLDER)
             .build();
         let mut world = World::new(fixture);
@@ -149,8 +301,12 @@ mod tests {
                 let found = scan(&world, ScanMode::Post);
                 assert_eq!(found.len(), 3, "{found:#?}");
                 assert_eq!(found[0].category, Category::Cache);
+                assert_eq!(found[0].action, Action::Quarantine);
                 assert_eq!(found[0].size_bytes, Some(10));
                 assert_eq!(found[2].category, Category::UserData);
+                for c in &found[1..] {
+                    assert_eq!(c.action, Action::RemoveDirIfEmpty);
+                }
                 for (c, kind) in found.iter().zip([
                     EvidenceKind::Traced,
                     EvidenceKind::TracedCleared,
@@ -239,6 +395,7 @@ mod tests {
         let found = scan(&world, ScanMode::Post);
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(found[0].target, path(FOLDER).to_target());
+        assert_eq!(found[0].action, Action::RemoveDirIfEmpty);
         assert_eq!(found[0].evidence[0].kind, EvidenceKind::TracedCleared);
         assert_eq!(
             found[0].evidence[0].detail.get(TRACE_REMOVED_KEY),
@@ -248,10 +405,11 @@ mod tests {
 
     #[test]
     fn the_builder_refuses_every_target_but_the_observed_one() {
-        let trace = watched(&[key(KEY)], &[path(FOLDER)]);
-        let world = World::new(Fixture::new());
+        let mut world = World::new(Fixture::new());
+        world.fp.trace = Some(watched(&[key(KEY)], &[path(FOLDER)]));
         let ctx = world.ctx();
-        for (observation, targets) in TraceObservation::entries(&trace).zip([
+        let mut paths = TracePaths::default();
+        for (entry, targets) in TraceEntry::entries(ctx.fp).unwrap().zip([
             vec![
                 key(r"HKLM\SOFTWARE\Maker").to_target(),
                 key(r"HKLM\SOFTWARE\WOW6432Node\Maker\OddKey").to_target(),
@@ -266,6 +424,7 @@ mod tests {
                 path(r"C:\PurgeFixture\OddFolderSibling").to_target(),
             ],
         ]) {
+            let observation = entry.bind(&ctx, &mut paths).unwrap();
             for target in targets {
                 let mut b = ctx.candidate(ID, target, Action::ReportOnly, Category::UserData);
                 assert!(!b.trace_evidence(&observation), "{:?}", b.target());
@@ -302,7 +461,127 @@ mod tests {
         assert!(trace.validate().is_err());
         world.fp.trace = Some(trace);
         assert!(world.fp.valid_trace().is_none());
+        assert!(TraceEntry::entries(&world.fp).is_none());
         assert!(scan(&world, ScanMode::Post).is_empty());
+    }
+
+    #[test]
+    fn protected_entries_do_not_reach_source_metadata() {
+        const RUN: &str = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        const PROGRAM_FILES: &str = r"C:\Program Files";
+        const DESKTOP: &str = r"C:\Users\tester\Desktop";
+        const SYSTEM: &str = r"C:\Windows\System32";
+        let fixture = Fixture::builder()
+            .dir(PROGRAM_FILES)
+            .dir(DESKTOP)
+            .dir(SYSTEM)
+            .key(RUN)
+            .key(KEY)
+            .build();
+        let mut world = World::new(fixture);
+        world.baseline = Some(local_view(&[KEY]));
+        world.fp.trace = Some(watched(
+            &[],
+            &[
+                path(PROGRAM_FILES),
+                path(DESKTOP),
+                path(SYSTEM),
+                key(RUN),
+                key(KEY),
+            ],
+        ));
+        let meter = Meter::new();
+        let fs = MeteredFileSystem::new(&world.fixture, &meter);
+        let reg = MeteredRegistry::new(&world.fixture, &meter);
+        let ctx = ScanCtx {
+            fs: &fs,
+            reg: &reg,
+            ..world.ctx()
+        };
+        let app = AppIdentityView::from_fingerprint(ctx.fp, ctx.env);
+        assert!(ctx.run(&XTrace, &app).is_empty());
+        assert_eq!(meter.snapshot().get(Op::FsMetadata).calls, 0);
+        assert_eq!(meter.snapshot().get(Op::RegKeyInfo).calls, 0);
+    }
+
+    #[test]
+    fn s3_resolves_short_names_and_checks_the_resolved_target() {
+        const TEMP: &str = r"C:\Users\Tester Name\AppData\Local\Temp";
+        const PROFILE: &str = r"C:\Users\Tester Name";
+        const SHORT_FILE: &str = r"C:\Users\TESTER~1\AppData\Local\Temp\~nsu.tmp\Au_.exe";
+        let long_file = format!(r"{TEMP}\~nsu.tmp\Au_.exe");
+        let fixture = Fixture::builder()
+            .short_name(PROFILE, "TESTER~1")
+            .file(&long_file, 10)
+            .short_name(r"C:\Program Files", "PROGRA~1")
+            .build();
+        let mut world = World::new(fixture);
+        let profile = &mut world.guard.profiles[0];
+        profile.root = PROFILE.into();
+        profile.local_appdata = format!(r"{PROFILE}\AppData\Local");
+        profile.appdata = format!(r"{PROFILE}\AppData\Roaming");
+        world.fp.trace = Some(watched(&[path(SHORT_FILE)], &[path(r"C:\PROGRA~1")]));
+        let found = scan(&world, ScanMode::Post);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].target, path(&long_file).to_target());
+        assert_eq!(found[0].category, Category::Cache);
+    }
+
+    #[test]
+    fn s4_cleared_registry_keys_need_a_baseline_with_presence_data() {
+        let fixture = Fixture::builder().key(KEY).dir(FOLDER).build();
+        let mut world = World::new(fixture);
+        world.baseline = None;
+        world.fp.trace = Some(watched(&[key(KEY)], &[key(KEY), path(FOLDER)]));
+        let found = scan(&world, ScanMode::Post);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].target, key(KEY).to_target());
+        assert_eq!(found[0].evidence[0].kind, EvidenceKind::Traced);
+        assert_eq!(found[1].target, path(FOLDER).to_target());
+    }
+
+    #[test]
+    fn s5_limits_deep_reads_and_reuses_ancestor_checks() {
+        let mut fixture = Fixture::builder();
+        let mut created = Vec::new();
+        for n in 0..=MAX_CANDIDATES {
+            let file = format!(r"{FOLDER}\file{n}.tmp");
+            fixture = fixture.file(&file, 1);
+            created.push(path(&file));
+        }
+        let mut world = World::new(fixture.build());
+        world.fp.trace = Some(watched(&created, &[]));
+        let meter = Meter::new();
+        let fs = MeteredFileSystem::new(&world.fixture, &meter);
+        let ext = crate::framework::ScanExt::new(Default::default(), Default::default());
+        let ctx = ScanCtx {
+            fs: &fs,
+            ext: &ext,
+            ..world.ctx()
+        };
+        let app = AppIdentityView::from_fingerprint(ctx.fp, ctx.env);
+        let found = ctx.run(&XTrace, &app);
+        assert_eq!(found.len(), MAX_CANDIDATES);
+        // Two shared ancestors, then one evaluation and one seal metadata call per file.
+        assert_eq!(
+            meter.snapshot().get(Op::FsMetadata).calls,
+            (2 + MAX_CANDIDATES * 2) as u64
+        );
+        assert_eq!(ext.take_faults().len(), 1);
+
+        world.fp.trace = Some(watched(&vec![path(r"C:\Gone"); MAX_CHECKS + 1], &[]));
+        let ctx = ScanCtx {
+            fs: &fs,
+            ext: &ext,
+            ..world.ctx()
+        };
+        let before = meter.snapshot();
+        assert!(ctx.run(&XTrace, &app).is_empty());
+        assert_eq!(
+            meter.snapshot().since(&before).get(Op::FsMetadata).calls,
+            MAX_CHECKS as u64
+        );
+        assert_eq!(ext.take_faults().len(), 1);
     }
 
     #[test]
@@ -349,6 +628,7 @@ mod tests {
                 .find(|e| e.kind == EvidenceKind::TracedCleared)
                 .unwrap();
             assert_eq!(e.detail.get(SCANNER_KEY), Some(ID));
+            assert_eq!(e.weight, 0);
             assert!(!is_new_scanner_item(c));
             let d = c.decision.as_ref().unwrap();
             assert_eq!(d.band, ordinary.decision.as_ref().unwrap().band);

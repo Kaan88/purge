@@ -111,6 +111,9 @@ use crate::score::{LIKELY_MIN, SAFE_MIN, effective_weight, score, score_where};
 /// (`PURGE_BLESS=1`). Nothing else may change with the version alone.
 pub const POLICY_VERSION: &str = "m6.2";
 
+/// The directed scanner of observed uninstall targets (M5).
+pub const TRACE_SCANNER: &str = "X-TRACE";
+
 /// I5 (docs/M4_PLAN.md §3.2, §5.1): the scanners without rig coverage yet. A candidate whose `scanner`
 /// is one of these is at most Likely and never preselected ([`Note::ScannerNotValidated`]), and evidence
 /// merged into another scanner's candidate from one of these ([`explain::SCANNER_KEY`]) never carries
@@ -154,7 +157,7 @@ pub const UNVALIDATED_SCANNERS: &[&str] = &[
     // Trace evidence is a suggestion by its kind, stamped or not
     // (`is_suggestion`), so wherever it is merged it never adds to the score that carries an item
     // into Safe (T5, with `purge_model::TRACE_TIER_CAP`).
-    "X-TRACE",
+    TRACE_SCANNER,
     // M6. The scanner id of a place an assistant suggested (`purge_scan::probe::SCANNER`): no rig
     // coverage yet, so a suggested item is at most Likely whatever the engine found there (review S4
     // of M6-PROBE, coordinator's choice 2026-12-02).
@@ -575,7 +578,10 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         }) {
             notes.push(Note::ScannerNotValidated);
         }
-        if c.evidence.iter().any(is_trace_suggestion) {
+        if c.evidence
+            .iter()
+            .any(|e| is_trace_suggestion(e) && effective_weight(e) > 0)
+        {
             notes.push(Note::TraceNotValidated);
         }
         if c.evidence

@@ -43,7 +43,7 @@
 //! spelling onto `CurrentControlSet` itself (vm/rigtool `canon.rs`), so plans are emitted in canonical
 //! form.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use purge_guard::canon::{GuardEnv, canon_key, canon_path, canon_target};
 use purge_guard::deny::{DenyList, Exemptions, ObjectGuardFacts};
@@ -826,14 +826,22 @@ fn action_strength(action: Action) -> u8 {
 /// The key candidates are merged on: the owner and the canonical target, folded for comparison. A target
 /// that does not canonicalise is keyed by its own spelling.
 fn merge_key(candidate: &Candidate, ctx: &DecideCtx<'_>) -> Vec<String> {
-    let target = canon_target(&candidate.target, ctx.env(), ctx.user_sid)
-        .map_or_else(|_| candidate.target.clone(), |canon| canon.target);
+    let mut parts = target_key(&candidate.target, ctx);
+    parts.insert(
+        0,
+        serde_json::to_string(&candidate.owner.program_id).unwrap_or_default(),
+    );
+    parts
+}
+
+fn target_key(target: &Target, ctx: &DecideCtx<'_>) -> Vec<String> {
+    let target = canon_target(target, ctx.env(), ctx.user_sid)
+        .map_or_else(|_| target.clone(), |canon| canon.target);
     let fold = |s: &str| prefix::fold(s.trim_end_matches(prefix::SEP));
-    let owner = serde_json::to_string(&candidate.owner.program_id).unwrap_or_default();
     // The parts stay separate strings. Joined with any separator character, a key or value name holding
     // that character (registry names may hold anything but a backslash) could make two different targets
     // read as one, and the evidence of one would then count for the other.
-    let mut parts: Vec<String> = match &target {
+    match &target {
         Target::Path { path } => vec!["path".into(), fold(path)],
         Target::RegKey { path } => vec!["key".into(), fold(path)],
         Target::RegValue { path, name } => vec!["value".into(), fold(path), prefix::fold(name)],
@@ -856,9 +864,56 @@ fn merge_key(candidate: &Candidate, ctx: &DecideCtx<'_>) -> Vec<String> {
         Target::Task { path } => vec!["task".into(), fold(path)],
         Target::FirewallRule { id } => vec!["firewall".into(), prefix::fold(id)],
         Target::AppxPackage { full_name } => vec!["package".into(), prefix::fold(full_name)],
-    };
-    parts.insert(0, owner);
-    parts
+    }
+}
+
+/// Settles X-TRACE once all scanners have reported. An already listed target receives only the
+/// watch's observation, for display at weight zero. No action, blockers, sizing or other findings
+/// of the directed scanner can enter the listed candidate's merge or decision.
+pub fn settle_trace(candidates: &mut Vec<Candidate>, ctx: &DecideCtx<'_>) {
+    if !candidates.iter().any(|c| c.scanner == band::TRACE_SCANNER) {
+        return;
+    }
+    let (mut listed, traces): (Vec<_>, Vec<_>) = std::mem::take(candidates)
+        .into_iter()
+        .partition(|c| c.scanner != band::TRACE_SCANNER);
+    let mut by_target: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+    let mut listed_ids = HashSet::new();
+    for (index, candidate) in listed.iter().enumerate() {
+        by_target
+            .entry(target_key(&candidate.target, ctx))
+            .or_default()
+            .push(index);
+        listed_ids.insert(candidate.id.clone());
+    }
+    for traced in traces {
+        if let Some(indices) = by_target.get(&target_key(&traced.target, ctx)) {
+            let observed = traced.evidence.iter().filter_map(|e| {
+                if !matches!(e.kind, EvidenceKind::Traced | EvidenceKind::TracedCleared) {
+                    return None;
+                }
+                let mut e = e.clone();
+                e.weight = 0;
+                e.detail
+                    .0
+                    .insert(SCANNER_KEY.to_owned(), band::TRACE_SCANNER.to_owned());
+                Some(e)
+            });
+            for &index in indices {
+                let candidate = &mut listed[index];
+                if candidate.owner.program_id == traced.owner.program_id {
+                    for e in observed.clone() {
+                        if !candidate.evidence.contains(&e) {
+                            candidate.evidence.push(e);
+                        }
+                    }
+                }
+            }
+        } else if !listed_ids.contains(&traced.id) {
+            listed.push(traced);
+        }
+    }
+    *candidates = listed;
 }
 
 /// The candidate ids that name more than one merge target (folded owner and canonical target, as

@@ -488,7 +488,7 @@ impl ScanExt {
     }
 
     /// Records a scanner fault.
-    pub(super) fn fault(&self, line: String) {
+    pub(crate) fn fault(&self, line: String) {
         let position = self.position.load(Ordering::SeqCst);
         self.faults
             .lock()
