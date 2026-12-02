@@ -97,7 +97,7 @@
 //!      is rule 6), so a network crate the name list misses is a violation too;
 //!    - **the network source rule** (review S9): the production code of every Purge crate in the
 //!      broker's or the engine's tree names no socket (`TcpStream`, `UdpSocket`, ...), no `std::net` or
-//!      `core::net` path, no networking or credential API of `windows` ([`NETWORK_IDENTS`],
+//!      `core::net` path, no networking or credential API of `windows` ([`NETWORK_IDENTS`], [`NETWORK_IDENT_PARTS`],
 //!      [`NETWORK_IDENT_PREFIXES`]), no network or credential DLL in a string ([`NETWORK_LIBRARIES`],
 //!      as `#[link]` or `link!` names it) and no HTTP ProgID ([`NETWORK_PROGIDS`]). A workspace build
 //!      unifies features, so the bindings purge-assist turns on reach these crates' `windows`; their
@@ -1086,8 +1086,9 @@ const NETWORK_CRATES: [&str; 38] = [
 /// `windows` / `windows-sys` features the broker and the engine must not be built with (rule 7):
 /// sockets, WinHTTP, WinINet and the rest of the Win32 networking namespace, Credential Manager,
 /// mapped network drives (`WNet`), DNS, WebDAV and SSPI (`Authentication_Identity`), and the WinRT
-/// networking, HTTP and password-vault namespaces (review S9 of M6-CONTRACT).
-const NETWORK_FEATURES: [&str; 9] = [
+/// networking, HTTP and password-vault namespaces (review S9 of M6-CONTRACT); URL Moniker
+/// (`URLDownloadToFile`) and MSXML (`XMLHTTP`) too (re-check N2).
+const NETWORK_FEATURES: [&str; 11] = [
     "Win32_Networking",
     "Win32_Security_Credentials",
     "Win32_NetworkManagement_WNet",
@@ -1097,16 +1098,28 @@ const NETWORK_FEATURES: [&str; 9] = [
     "Networking",
     "Web_Http",
     "Security_Credentials",
+    "Win32_System_Com_Urlmon",
+    "Win32_Data_Xml_MsXml",
 ];
 /// Identifiers the production code of the broker's and the engine's Purge crates must not name (rule
 /// 7, review S9): `std::net`'s sockets and name lookup, and the module and type names of the
 /// networking and credential APIs of `windows` (Win32 and WinRT). A feature another member turns on
 /// in a workspace build (feature unification) reaches these crates' bindings, but not their code.
-const NETWORK_IDENTS: [&str; 12] = [
+const NETWORK_IDENTS: [&str; 22] = [
     "TcpStream",
     "TcpListener",
     "UdpSocket",
     "ToSocketAddrs",
+    "to_socket_addrs",
+    "SocketAddr",
+    "SocketAddrV4",
+    "SocketAddrV6",
+    "IpAddr",
+    "Ipv4Addr",
+    "Ipv6Addr",
+    "Urlmon",
+    "URLDownloadToFile",
+    "CryptRetrieveObjectByUrl",
     "Networking",
     "Credentials",
     "PasswordVault",
@@ -1118,8 +1131,19 @@ const NETWORK_IDENTS: [&str; 12] = [
 ];
 /// Identifier prefixes of the same rule: the WinHTTP, WinINet, WinSock and Credential Manager
 /// functions (`WinHttpOpen`, `InternetOpenW`, `WSAStartup`, `CredReadW`), matched when an upper-case
-/// letter follows the prefix.
-const NETWORK_IDENT_PREFIXES: [&str; 4] = ["WinHttp", "Internet", "WSA", "Cred"];
+/// letter follows the prefix; and URL Moniker's download and CryptoAPI's fetch by URL
+/// (`URLDownloadToFileW`, `CryptRetrieveObjectByUrlW`).
+const NETWORK_IDENT_PREFIXES: [&str; 6] = [
+    "WinHttp",
+    "Internet",
+    "WSA",
+    "Cred",
+    "URLDownloadToFile",
+    "CryptRetrieveObjectByUrl",
+];
+/// Parts of identifiers of the same rule, anywhere in the name: MSXML's HTTP classes (`XMLHTTP60`,
+/// `ServerXMLHTTP60`, `IXMLHTTPRequest`).
+const NETWORK_IDENT_PARTS: [&str; 1] = ["XMLHTTP"];
 /// String literals of the same rule, without regard to case and with or without `.dll`: the network
 /// and credential DLLs, as a `#[link(name = …)]` or a `link!` names them.
 const NETWORK_LIBRARIES: [&str; 9] = [
@@ -1137,7 +1161,9 @@ const NETWORK_PROGIDS: [&str; 5] = [
 /// The words an identifier of purge-assist's code must not have (rule 7, identifier rule).
 const ASSIST_FORBIDDEN_WORDS: [&str; 3] = ["Candidate", "Fingerprint", "Target"];
 /// The identifiers purge-assist's code must not name (rule 7, identifier rule).
-const ASSIST_FORBIDDEN_NAMES: [&str; 2] = ["RedactEnv", "RedactMap"];
+/// `ProbeVerdict` and `RuleId` are the UI's: the assistant gets `ProbeAnswer` (re-check of
+/// M6-CONTRACT).
+const ASSIST_FORBIDDEN_NAMES: [&str; 4] = ["RedactEnv", "RedactMap", "ProbeVerdict", "RuleId"];
 
 /// The listings of rule 7.
 struct AssistListings<'a> {
@@ -1232,7 +1258,7 @@ fn network_source_crates<'a>(sides: &[(&str, &'a str)]) -> BTreeSet<&'a str> {
 
 /// Violations of rule 7's source rule (review S9): the production code of `crates` names no socket,
 /// no `std::net` / `core::net` path, no networking or credential API of `windows`
-/// ([`NETWORK_IDENTS`], [`NETWORK_IDENT_PREFIXES`]), no network or credential DLL
+/// ([`NETWORK_IDENTS`], [`NETWORK_IDENT_PREFIXES`], [`NETWORK_IDENT_PARTS`]), no network or credential DLL
 /// ([`NETWORK_LIBRARIES`]) and no HTTP ProgID ([`NETWORK_PROGIDS`]).
 fn network_source_violations(sources: &[Source], crates: &BTreeSet<&str>) -> Vec<String> {
     let mut out = Vec::new();
@@ -1246,11 +1272,15 @@ fn network_source_violations(sources: &[Source], crates: &BTreeSet<&str>) -> Vec
                     .and_then(|rest| rest.bytes().next())
                     .is_some_and(|b| b.is_ascii_uppercase())
             });
+            let part = NETWORK_IDENT_PARTS.iter().any(|p| ident.contains(p));
             let net_path = ident == "net"
-                && k > 0
-                && matches!(found[k - 1].1, "std" | "core")
-                && source.code[found[k - 1].0 + found[k - 1].1.len()..at].trim() == "::";
-            if (NETWORK_IDENTS.contains(&ident) || prefixed || net_path) && seen.insert(ident) {
+                && ((k > 0
+                    && matches!(found[k - 1].1, "std" | "core")
+                    && source.code[found[k - 1].0 + found[k - 1].1.len()..at].trim() == "::")
+                    || in_std_use(&source.code, &found, k));
+            if (NETWORK_IDENTS.contains(&ident) || prefixed || part || net_path)
+                && seen.insert(ident)
+            {
                 let what = if net_path { "std::net" } else { ident };
                 out.push(format!(
                     "{} {}:{} names `{what}`; the broker and the engine have no network or credential code",
@@ -1277,6 +1307,23 @@ fn network_source_violations(sources: &[Source], crates: &BTreeSet<&str>) -> Vec
         }
     }
     out
+}
+
+/// Whether identifier `k` of `found` (the identifiers of `code`) lies in a `use` item of `std` or
+/// `core`: `use std::{io, net::*}` names `net` with no `std::` right before it (re-check N2).
+fn in_std_use(code: &str, found: &[(usize, &str)], k: usize) -> bool {
+    let at = found[k].0;
+    found[..k]
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, (start, _))| !code[*start..at].contains(';'))
+        .any(|(j, (_, ident))| {
+            *ident == "use"
+                && found
+                    .get(j + 1)
+                    .is_some_and(|(_, root)| matches!(*root, "std" | "core"))
+        })
 }
 
 /// The capitalised words of an identifier (`CandidateRef` → `Candidate`, `Ref`; `MAX_TARGET` →
@@ -3701,6 +3748,21 @@ mod tests {
             ("`std::net`", "use std :: net :: Ipv4Addr;"),
             ("`std::net`", "fn f() -> core::net::IpAddr { todo!() }"),
             ("`TcpStream`", "use std::{io, net::TcpStream};"),
+            ("`std::net`", "use std::{io, net::*};"),
+            ("`std::net`", "pub use core::{fmt, net};"),
+            ("`SocketAddr`", "fn f(_: SocketAddr) {}"),
+            ("`IpAddr`", "let a: IpAddr = s.parse()?;"),
+            ("`to_socket_addrs`", "let a = host.to_socket_addrs()?;"),
+            ("`Urlmon`", "use windows::Win32::System::Com::Urlmon::*;"),
+            (
+                "`URLDownloadToFileW`",
+                "unsafe { URLDownloadToFileW(None, u, f, 0, None) };",
+            ),
+            ("`XMLHTTP60`", "let c = XMLHTTP60;"),
+            (
+                "`CryptRetrieveObjectByUrlW`",
+                "unsafe { CryptRetrieveObjectByUrlW() };",
+            ),
             ("`UdpSocket`", "fn f(_: UdpSocket) {}"),
             ("`ToSocketAddrs`", "fn f(a: impl ToSocketAddrs) {}"),
             (
@@ -3740,8 +3802,11 @@ mod tests {
             ),
         ] {
             let found = network_source_violations(&sources(&[(BROKER, "src/x.rs", line)]), &crates);
-            assert_eq!(found.len(), 1, "{line}: {found:?}");
-            assert!(found[0].contains(what), "{what}: {found:?}");
+            // A line may name more than one (`std::net` and `Ipv4Addr`); the one asked for is there.
+            assert!(
+                found.iter().any(|f| f.contains(what)),
+                "{line}: {what}: {found:?}"
+            );
         }
     }
 
