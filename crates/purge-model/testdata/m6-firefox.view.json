@@ -1,0 +1,636 @@
+{
+  "schema": "purge.agent-view/1",
+  "scan_id": "s-5a5a5a5a5a5a5a5a",
+  "rev": 1,
+  "app": {
+    "name": {
+      "text": "Mozilla Firefox (x64 en-US)"
+    },
+    "publisher": {
+      "text": "Mozilla"
+    },
+    "version": {
+      "text": "128.0"
+    },
+    "installer": "Nsis"
+  },
+  "items": [
+    {
+      "id": "i1",
+      "kind": "path",
+      "place": {
+        "base": "%LOCALAPPDATA%",
+        "rest": [
+          {
+            "text": "Mozilla"
+          }
+        ]
+      },
+      "band": "Weak",
+      "category": "AppData",
+      "harm": "None",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "VendorContainer"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i2",
+      "kind": "path",
+      "place": {
+        "base": "%APPDATA%",
+        "rest": [
+          {
+            "text": "Mozilla"
+          }
+        ]
+      },
+      "band": "Weak",
+      "category": "AppData",
+      "harm": "None",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "VendorContainer"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i3",
+      "kind": "value",
+      "place": {
+        "base": "HKCU\\Software",
+        "rest": [
+          {
+            "text": "Microsoft"
+          },
+          {
+            "text": "Windows"
+          },
+          {
+            "text": "CurrentVersion"
+          },
+          {
+            "text": "Search"
+          },
+          {
+            "text": "JumplistData"
+          }
+        ]
+      },
+      "value_name": {
+        "text": "308046B0AF4A39CB;PrivateBrowsingAUMID"
+      },
+      "band": "Likely",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "HarvestedToken"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i4",
+      "kind": "value",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\Classes",
+        "rest": [
+          {
+            "text": "Interface"
+          },
+          {
+            "text": "{0D68D6D0-D93D-4D08-A30D-F00DD1F45B24}"
+          },
+          {
+            "text": "ProxyStubClsid32"
+          }
+        ]
+      },
+      "value_name": {
+        "text": ""
+      },
+      "band": "Likely",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "InPreUninstallRefSnapshot"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i5",
+      "kind": "value",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\Classes",
+        "rest": [
+          {
+            "text": "Interface"
+          },
+          {
+            "text": "{1814CEEB-49E2-407F-AF99-FA755A7D2607}"
+          },
+          {
+            "text": "ProxyStubClsid32"
+          }
+        ]
+      },
+      "value_name": {
+        "text": ""
+      },
+      "band": "Likely",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "InPreUninstallRefSnapshot"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i6",
+      "kind": "value",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\Classes",
+        "rest": [
+          {
+            "text": "Interface"
+          },
+          {
+            "text": "{4E747BE5-2052-4265-8AF0-8ECAD7AAD1C0}"
+          },
+          {
+            "text": "ProxyStubClsid32"
+          }
+        ]
+      },
+      "value_name": {
+        "text": ""
+      },
+      "band": "Likely",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "InPreUninstallRefSnapshot"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i7",
+      "kind": "key",
+      "place": {
+        "base": "HKLM\\SOFTWARE",
+        "rest": [
+          {
+            "text": "Mozilla"
+          },
+          {
+            "text": "MaintenanceService"
+          }
+        ]
+      },
+      "band": "Likely",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "in_window",
+      "evidence": [
+        "ProductSubfolderOfVendor",
+        "TimeWindow"
+      ],
+      "blockers": [],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i8",
+      "kind": "path",
+      "place": {
+        "base": "%LOCALAPPDATA%",
+        "rest": [
+          {
+            "text": "Mozilla"
+          },
+          {
+            "text": "Firefox"
+          }
+        ]
+      },
+      "band": "Likely",
+      "category": "UserData",
+      "harm": "High",
+      "size_step": "medium",
+      "age_step": "unknown",
+      "evidence": [
+        "ProductSubfolderOfVendor"
+      ],
+      "blockers": [
+        {
+          "kind": "UserData"
+        }
+      ],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i9",
+      "kind": "path",
+      "place": {
+        "base": "%APPDATA%",
+        "rest": [
+          {
+            "text": "Mozilla"
+          },
+          {
+            "text": "Firefox"
+          }
+        ]
+      },
+      "band": "Likely",
+      "category": "UserData",
+      "harm": "High",
+      "size_step": "medium",
+      "age_step": "unknown",
+      "evidence": [
+        "ProductSubfolderOfVendor",
+        "ExecutablesPresent"
+      ],
+      "blockers": [
+        {
+          "kind": "UserData"
+        }
+      ],
+      "ticked_by_default": false
+    },
+    {
+      "id": "i10",
+      "kind": "value",
+      "place": {
+        "base": "HKCU\\Software",
+        "rest": [
+          {
+            "text": "Microsoft"
+          },
+          {
+            "text": "Windows"
+          },
+          {
+            "text": "CurrentVersion"
+          },
+          {
+            "text": "Explorer"
+          },
+          {
+            "text": "FeatureUsage"
+          },
+          {
+            "text": "AppBadgeUpdated"
+          }
+        ]
+      },
+      "value_name": {
+        "text": "308046B0AF4A39CB"
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "InPreUninstallRefSnapshot",
+        "HarvestedToken"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i11",
+      "kind": "value",
+      "place": {
+        "base": "HKCU\\Software",
+        "rest": [
+          {
+            "text": "Microsoft"
+          },
+          {
+            "text": "Windows"
+          },
+          {
+            "text": "CurrentVersion"
+          },
+          {
+            "text": "Search"
+          },
+          {
+            "text": "JumplistData"
+          }
+        ]
+      },
+      "value_name": {
+        "text": "308046B0AF4A39CB"
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "InPreUninstallRefSnapshot",
+        "HarvestedToken"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i12",
+      "kind": "value",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\Classes",
+        "rest": [
+          {
+            "text": "CLSID"
+          },
+          {
+            "text": "{1814CEEB-49E2-407F-AF99-FA755A7D2607}"
+          },
+          {
+            "text": "InProcServer32"
+          }
+        ]
+      },
+      "value_name": {
+        "text": ""
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "InPreUninstallRefSnapshot",
+        "PointsIntoInstallRoot",
+        "DanglingRef"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i13",
+      "kind": "key",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\WOW6432Node",
+        "rest": [
+          {
+            "text": "Mozilla"
+          },
+          {
+            "text": "Firefox"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "in_window",
+      "evidence": [
+        "AppNamedKeyWithRootRef",
+        "ExactFullName",
+        "ProductSubfolderOfVendor",
+        "NameTokenExact",
+        "TimeWindow"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i14",
+      "kind": "key",
+      "place": {
+        "base": "HKCU\\Software",
+        "rest": [
+          {
+            "text": "Mozilla"
+          },
+          {
+            "text": "Firefox"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "in_window",
+      "evidence": [
+        "AppNamedKeyWithRootRef",
+        "ExactFullName",
+        "ProductSubfolderOfVendor",
+        "NameTokenExact",
+        "TimeWindow"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i15",
+      "kind": "key",
+      "place": {
+        "base": "HKLM\\SOFTWARE",
+        "rest": [
+          {
+            "text": "Mozilla"
+          },
+          {
+            "text": "Firefox"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "Low",
+      "size_step": "unknown",
+      "age_step": "in_window",
+      "evidence": [
+        "ProvenOwnedSkeleton",
+        "AppNamedKeyWithRootRef",
+        "ExactFullName",
+        "ProductSubfolderOfVendor",
+        "NameTokenExact",
+        "TimeWindow"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i16",
+      "kind": "key",
+      "place": {
+        "base": "HKLM\\SOFTWARE\\WOW6432Node",
+        "rest": [
+          {
+            "text": "Mozilla"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "None",
+      "size_step": "unknown",
+      "age_step": "in_window",
+      "evidence": [
+        "VendorContainer",
+        "TimeWindow",
+        "EmptyAfterPlan"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i17",
+      "kind": "key",
+      "place": {
+        "base": "HKCU\\Software",
+        "rest": [
+          {
+            "text": "Mozilla"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Registration",
+      "harm": "None",
+      "size_step": "unknown",
+      "age_step": "in_window",
+      "evidence": [
+        "VendorContainer",
+        "TimeWindow",
+        "EmptyAfterPlan"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i18",
+      "kind": "path",
+      "place": {
+        "base": "%PROGRAMDATA%",
+        "rest": [
+          {
+            "text": "Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38"
+          },
+          {
+            "text": "updates"
+          },
+          {
+            "text": "308046B0AF4A39CB"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "Cache",
+      "harm": "Low",
+      "size_step": "empty",
+      "age_step": "in_window",
+      "evidence": [
+        "HarvestedToken",
+        "TimeWindow"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    },
+    {
+      "id": "i19",
+      "kind": "path",
+      "place": {
+        "base": "%PROGRAMDATA%",
+        "rest": [
+          {
+            "text": "Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38"
+          },
+          {
+            "text": "updates"
+          }
+        ]
+      },
+      "band": "Safe",
+      "category": "AppData",
+      "harm": "None",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "VendorContainer",
+        "EmptyAfterPlan"
+      ],
+      "blockers": [],
+      "ticked_by_default": true
+    }
+  ],
+  "kept": [
+    {
+      "id": "i20",
+      "kind": "value",
+      "place": {
+        "base": "<OTHER>",
+        "rest": [
+          {
+            "text": "HKLM"
+          },
+          {
+            "text": "SYSTEM"
+          },
+          {
+            "text": "ControlSet001"
+          },
+          {
+            "text": "Services"
+          },
+          {
+            "text": "SharedAccess"
+          },
+          {
+            "text": "Parameters"
+          },
+          {
+            "text": "FirewallPolicy"
+          },
+          {
+            "text": "FirewallRules"
+          }
+        ]
+      },
+      "value_name": {
+        "text": "{E943ED23-4F49-4790-988F-428CC1C396F4}"
+      },
+      "band": "Blocked",
+      "category": "System",
+      "harm": "Critical",
+      "size_step": "unknown",
+      "age_step": "unknown",
+      "evidence": [
+        "InPreUninstallRefSnapshot",
+        "PointsIntoInstallRoot",
+        "DanglingRef"
+      ],
+      "blockers": [
+        {
+          "kind": "DenyListed"
+        }
+      ],
+      "ticked_by_default": false
+    }
+  ],
+  "omitted": 0
+}

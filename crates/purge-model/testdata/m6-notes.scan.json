@@ -1,0 +1,749 @@
+{
+  "schema": "purge.scan/0",
+  "app": "acme-notes",
+  "tool": "purge",
+  "mode": "post",
+  "policy_version": "m4.1",
+  "comment": "Synthetic M6 fixture: one candidate of every target kind, every band, a residue key, a suggested item.",
+  "items": [
+    {
+      "id": "c-00000000acde0001",
+      "target": {
+        "type": "Path",
+        "path": "C:\\Program Files\\Acme Notes"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "FS-INSTALLDIR",
+      "category": "AppFiles",
+      "evidence": [
+        {
+          "kind": "InsideInstallRoot",
+          "tier": "A",
+          "weight": 10,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": 52428800,
+      "child_count": 140,
+      "decision": {
+        "band": "Safe",
+        "preselected": true,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0002",
+      "target": {
+        "type": "Path",
+        "path": "C:\\Users\\tester\\AppData\\Roaming\\Acme\\Notes"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "FS-APPDATA",
+      "category": "UserData",
+      "evidence": [
+        {
+          "kind": "ProductSubfolderOfVendor",
+          "tier": "B",
+          "weight": 3,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        },
+        {
+          "kind": "NameTokenExact",
+          "tier": "C",
+          "weight": 2,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [
+        {
+          "kind": "UserData"
+        }
+      ],
+      "harm": "High",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": 3145728,
+      "child_count": 12,
+      "decision": {
+        "band": "Likely",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0003",
+      "target": {
+        "type": "Path",
+        "path": "C:\\Users\\tester\\AppData\\Local\\Acme\\Notes\\cache"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "FS-APPDATA",
+      "category": "Cache",
+      "evidence": [
+        {
+          "kind": "ProductSubfolderOfVendor",
+          "tier": "B",
+          "weight": 3,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        },
+        {
+          "kind": "TimeWindow",
+          "tier": "C",
+          "weight": 1,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": 125829120,
+      "child_count": 800,
+      "decision": {
+        "band": "Safe",
+        "preselected": true,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0004",
+      "target": {
+        "type": "Path",
+        "path": "C:\\Users\\tester\\AppData\\Local\\Temp\\acme-setup-1a2b"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "FS-TEMP",
+      "category": "Cache",
+      "evidence": [
+        {
+          "kind": "TimeWindow",
+          "tier": "C",
+          "weight": 1,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": 0,
+      "child_count": 0,
+      "decision": {
+        "band": "Weak",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0005",
+      "target": {
+        "type": "Path",
+        "path": "D:\\AcmeData\\Notes"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "FS-DATA",
+      "category": "UserData",
+      "evidence": [
+        {
+          "kind": "ReferencedByApp",
+          "tier": "B",
+          "weight": 3,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [
+        {
+          "kind": "UserData"
+        }
+      ],
+      "harm": "High",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": 1610612736,
+      "child_count": null,
+      "decision": {
+        "band": "Weak",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0006",
+      "target": {
+        "type": "RegKey",
+        "path": "HKU\\S-1-5-21-1004336348-1177238915-682003330-1001\\Software\\Acme\\Notes"
+      },
+      "action": "DeleteKey",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "REG-SOFTWARE",
+      "category": "Registration",
+      "evidence": [
+        {
+          "kind": "AppNamedKeyWithRootRef",
+          "tier": "A",
+          "weight": 8,
+          "scope": "Key",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Safe",
+        "preselected": true,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0007",
+      "target": {
+        "type": "RegKey",
+        "path": "HKLM\\SOFTWARE\\WOW6432Node\\Acme"
+      },
+      "action": "DeleteKey",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "REG-SOFTWARE",
+      "category": "Registration",
+      "evidence": [
+        {
+          "kind": "VendorContainer",
+          "tier": "C",
+          "weight": 1,
+          "scope": "Key",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [
+        {
+          "kind": "BaselineInferred"
+        }
+      ],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Weak",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0008",
+      "target": {
+        "type": "RegValue",
+        "path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+        "name": "AcmeNotes"
+      },
+      "action": "DeleteValue",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "REG-RUN",
+      "category": "Startup",
+      "evidence": [
+        {
+          "kind": "PointsIntoInstallRoot",
+          "tier": "A",
+          "weight": 8,
+          "scope": "Value",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Likely",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0009",
+      "target": {
+        "type": "RegMultiSzSegment",
+        "path": "HKLM\\SYSTEM\\ControlSet001\\Control\\Session Manager\\Environment",
+        "name": "Path",
+        "segment": "C:\\Program Files\\Acme Notes\\bin",
+        "index": 4
+      },
+      "action": "EditSegment",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "SYS-PATH",
+      "category": "Registration",
+      "evidence": [
+        {
+          "kind": "PointsIntoInstallRoot",
+          "tier": "A",
+          "weight": 8,
+          "scope": "Value",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Medium",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Likely",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde000a",
+      "target": {
+        "type": "Service",
+        "name": "AcmeNotesSync"
+      },
+      "action": "DeleteKey",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "SYS-SERVICE",
+      "category": "System",
+      "evidence": [
+        {
+          "kind": "OwnedSystemObject",
+          "tier": "A",
+          "weight": 10,
+          "scope": "Object",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Medium",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Safe",
+        "preselected": true,
+        "score": 5,
+        "explanation": "fixture"
+      },
+      "display_name": "Acme Notes Sync"
+    },
+    {
+      "id": "c-00000000acde000b",
+      "target": {
+        "type": "Task",
+        "path": "\\Acme\\Notes Updater"
+      },
+      "action": "DeleteKey",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "SYS-TASK",
+      "category": "Startup",
+      "evidence": [
+        {
+          "kind": "OwnedSystemObject",
+          "tier": "A",
+          "weight": 10,
+          "scope": "Object",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Likely",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde000c",
+      "target": {
+        "type": "FirewallRule",
+        "id": "{6B1F2C3D-1111-2222-3333-444455556666}"
+      },
+      "action": "DeleteKey",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "SYS-FIREWALL",
+      "category": "System",
+      "evidence": [
+        {
+          "kind": "OwnedSystemObject",
+          "tier": "A",
+          "weight": 10,
+          "scope": "Object",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Likely",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      },
+      "display_name": "Acme Notes (TCP-In)"
+    },
+    {
+      "id": "c-00000000acde000d",
+      "target": {
+        "type": "AppxPackage",
+        "full_name": "AcmeSoftware.NotesHelper_4.2.0.0_x64__abcd1234efgh5"
+      },
+      "action": "RemovePackage",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "SYS-APPX",
+      "category": "Package",
+      "evidence": [
+        {
+          "kind": "AppxExternalLocation",
+          "tier": "A",
+          "weight": 8,
+          "scope": "Package",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [
+        {
+          "kind": "ReversibilityNone"
+        }
+      ],
+      "harm": "Low",
+      "reversibility": "None",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Weak",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde000e",
+      "target": {
+        "type": "Path",
+        "path": "C:\\Users\\tester\\AppData\\Roaming\\Acme\\Notes\\Plugins"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "ProbeAgent",
+      "scanner": "X-PROBE",
+      "category": "AppData",
+      "evidence": [
+        {
+          "kind": "ProductSubfolderOfVendor",
+          "tier": "B",
+          "weight": 3,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": 40960,
+      "child_count": null,
+      "decision": {
+        "band": "Likely",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde000f",
+      "target": {
+        "type": "Path",
+        "path": "C:\\Program Files\\Common Files\\Acme Shared"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "FS-COMMON",
+      "category": "AppFiles",
+      "evidence": [
+        {
+          "kind": "NameTokenExact",
+          "tier": "C",
+          "weight": 2,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [
+        {
+          "kind": "ReferencedByOtherApp",
+          "app": "Acme Mail"
+        }
+      ],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Blocked",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0010",
+      "target": {
+        "type": "Path",
+        "path": "C:\\Users\\Public\\Acme Notes"
+      },
+      "action": "Quarantine",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "FS-PUBLIC",
+      "category": "AppData",
+      "evidence": [
+        {
+          "kind": "NameTokenExact",
+          "tier": "C",
+          "weight": 2,
+          "scope": "Path",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [
+        {
+          "kind": "ContainsOtherApp",
+          "app": "Acme Mail"
+        },
+        {
+          "kind": "UserData"
+        }
+      ],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Blocked",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    },
+    {
+      "id": "c-00000000acde0011",
+      "target": {
+        "type": "RegKey",
+        "path": "HKLM\\SOFTWARE\\Classes\\Interface\\{0D68D6D0-D93D-4D08-A30D-F00DD1F45B24}"
+      },
+      "action": "DeleteKey",
+      "owner": {
+        "program_id": "HKLM|64|Acme Notes",
+        "display_name": "Acme Notes 4.2"
+      },
+      "origin": "Scanner",
+      "scanner": "COM-CLSID",
+      "category": "ShellCom",
+      "evidence": [
+        {
+          "kind": "ComKeyOwnership",
+          "tier": "A",
+          "weight": 8,
+          "scope": "Key",
+          "trust": "AdminOnly",
+          "source": "identity:acme",
+          "detail": {}
+        }
+      ],
+      "blockers": [
+        {
+          "kind": "SharedIid"
+        },
+        {
+          "kind": "WindowsBaseline"
+        }
+      ],
+      "harm": "Low",
+      "reversibility": "Full",
+      "children": [],
+      "size_bytes": null,
+      "child_count": null,
+      "decision": {
+        "band": "Blocked",
+        "preselected": false,
+        "score": 5,
+        "explanation": "fixture"
+      }
+    }
+  ],
+  "residue": {
+    "schema": "purge.residue/1",
+    "scan_id": "s-0f0f0f0f0f0f0f0f",
+    "baseline_view": {
+      "name": "local-26340+2",
+      "trust": "Local"
+    },
+    "items": [
+      {
+        "id": "c-00000000acde0007",
+        "item_fp": "",
+        "key": "HKLM\\SOFTWARE\\WOW6432Node\\Acme",
+        "area": "software-vendor",
+        "why": "inferred_absent",
+        "site": "REG-SOFTWARE",
+        "shape": {
+          "values": 0,
+          "subkeys": 1,
+          "owner": "other",
+          "written": "in_window",
+          "parent_in_view": true,
+          "siblings_in_view": 12,
+          "siblings": 1,
+          "in_local": false,
+          "in_neighbours": [
+            false,
+            false
+          ]
+        }
+      }
+    ],
+    "omitted": 0
+  }
+}

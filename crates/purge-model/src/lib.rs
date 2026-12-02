@@ -19,11 +19,13 @@
 //! | `inventory` | [`InventoryDoc`] (`purge.inventory/0`): one [`InventoryEntry`] per Uninstall key |
 //! | `run` | [`RunDoc`] (`purge.run/0`): the record of one uninstall run, with [`VerifyGone`] |
 //! | `place` | M4/M6: [`PlaceToken`], the one table of base locations knowledge packs and the assistant's redacted view share |
+//! | [`agent`] | M6: the assistant's contract: the redacted [`agent::AgentView`] built by [`agent::view`], probes, flags and the checked answer |
 //! | `object`, `fingerprint_m1b` | M1b: [`ObjectFp`] and the identities it digests, firewall rule strings, the fold; [`MsiFacts`], [`BurnFacts`], [`SysObjects`] |
 //!
 //! Every document starts with a `schema` field holding its id; reading a document with any other id
 //! fails. The journal and inverse types arrive with the executor (M2).
 
+pub mod agent;
 mod appref;
 mod blocker;
 mod candidate;

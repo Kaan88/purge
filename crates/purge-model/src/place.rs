@@ -20,9 +20,15 @@
 //! the other directory tokens are the guard's whitelisted environment tokens (`canon::canon_path` expands
 //! them from its `GuardEnv` and the scan user's profile, never from the process environment), and the
 //! registry bases are key paths `canon::canon_key` reads (`HKCU` bound to the scan user). A location is
-//! therefore written as `<text>\<segment>\...` and handed to the guard as it is; this crate expands
-//! nothing. `%TEMP%` is the exception: the guard has no such token, so a consumer that uses it expands it
-//! itself (M6 redaction only; packs may not use it).
+//! therefore written as `<text>\<segment>\...` and handed to the guard as it is. `%TEMP%` is the
+//! exception: the guard has no such token, so a consumer that uses it expands it itself (M6 redaction
+//! only; packs may not use it).
+//!
+//! The one other expansion is M6's [`crate::agent::RedactEnv::expand`]: the redaction matches a path
+//! against each token's location to write it as the token, and a suggestion's location is written out
+//! from the same values. Both use the broker's own values for the scan user, never the process
+//! environment or a path from a caller, and whatever acts on such a location still goes through the
+//! guard's canonicalisation.
 //!
 //! Spelling is exact (`%APPDATA%`, not `%AppData%`): a token is a name in a closed table, and accepting
 //! variants would make two spellings of one rule.
@@ -31,6 +37,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// What a [`PlaceToken`] stands for.
@@ -252,6 +259,44 @@ impl<'de> Deserialize<'de> for PlaceToken {
     }
 }
 
+/// The JSON Schema `pattern` that matches the spelling of exactly the tokens in `tokens`, with
+/// `<DRIVE:n>` when `drive` is set (M6: the assistant's view names its bases this way, and a probe may
+/// name only some of them).
+pub(crate) fn spelling_pattern(tokens: &[PlaceToken], drive: bool) -> String {
+    let mut alternatives: Vec<String> = tokens
+        .iter()
+        .filter(|t| !matches!(t, PlaceToken::Drive(_)))
+        .map(|t| {
+            t.text()
+                .chars()
+                .map(|c| match c {
+                    '\\' | '(' | ')' | '.' | '*' | '+' | '?' | '[' | ']' | '{' | '}' | '^'
+                    | '$' | '|' => format!("\\{c}"),
+                    c => c.to_string(),
+                })
+                .collect()
+        })
+        .collect();
+    if drive {
+        alternatives.push("<DRIVE:(?:0|[1-9][0-9]{0,2})>".to_owned());
+    }
+    format!("^(?:{})$", alternatives.join("|"))
+}
+
+impl JsonSchema for PlaceToken {
+    fn schema_name() -> Cow<'static, str> {
+        "PlaceToken".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "pattern": spelling_pattern(&PlaceToken::FIXED, true),
+            "maxLength": 32
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +376,17 @@ mod tests {
         assert!(!PlaceToken::Other.in_packs());
         assert!(!PlaceToken::Drive(0).in_packs());
         assert_eq!(PlaceToken::Drive(3).kind(), PlaceKind::Redaction);
+    }
+
+    #[test]
+    fn the_schema_pattern_spells_every_token_and_nothing_else() {
+        let schema = serde_json::to_value(schemars::schema_for!(PlaceToken)).unwrap();
+        let pattern = schema["pattern"].as_str().unwrap();
+        assert!(pattern.contains(r"HKCU\\Software\\Classes"), "{pattern}");
+        assert!(pattern.contains(r"%PROGRAMFILES\(X86\)%"), "{pattern}");
+        assert!(pattern.contains("<DRIVE:"), "{pattern}");
+        for token in PlaceToken::FIXED {
+            assert!(token.text().chars().count() <= 32, "{token}");
+        }
     }
 }
