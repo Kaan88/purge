@@ -2302,6 +2302,7 @@ version = "0.2.0-beta.5"
 dependencies = [
  "purge-model",
  "purge-rpc",
+ "serde_json",
 ]
 
 [[package]]

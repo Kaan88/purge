@@ -54,6 +54,16 @@ pub fn probe_answer_delay(elapsed: Duration) -> Duration {
 pub const MAX_ADVICE: usize = MAX_VIEW_ITEMS + MAX_VIEW_KEPT;
 /// The bridge protocol's version, in `bridge.hello`.
 pub const BRIDGE_PROTOCOL: u32 = 1;
+/// Only this namespace may be opened from the per-user bridge announcement.
+pub const BRIDGE_PIPE_PREFIX: &str = r"\\.\pipe\purge-assist-";
+/// Maximum proposal request size, including JSON escaping.
+pub const BRIDGE_REQUEST_BYTES: usize = 256 * 1024;
+/// A full redacted view plus its response envelope.
+pub const BRIDGE_RESPONSE_BYTES: usize = purge_model::agent::MAX_VIEW_BYTES + 4096;
+/// Shared guidance when the assistant pipe is unavailable.
+pub const BRIDGE_OFF: &str = "Open Purge and choose Settings → Assistant → Outside client";
+/// The assistant directory is shared with the outbox.
+pub const BRIDGE_FILE: &str = "bridge.json";
 
 // ---------------------------------------------------------------------------------------------------
 // Bounded wire forms.
