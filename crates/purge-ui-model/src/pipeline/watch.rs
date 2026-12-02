@@ -88,7 +88,8 @@ pub fn summary_text(summary: &TraceSummary) -> String {
         TraceState::NotWatched => not_watched_text(summary.reason),
         _ if summary.has_gaps() => {
             if summary.lost == 0 {
-                "Watched with gaps: Windows dropped some events".to_owned()
+                // Skipped events or left-out entries (M5-CONTRACT review S3), not a loss.
+                "Watched with gaps: some changes may be missing".to_owned()
             } else {
                 format!(
                     "Watched with gaps: Windows dropped {}",
@@ -175,7 +176,7 @@ mod tests {
             ),
             (
                 watched(TraceState::WatchedWithGaps, 0, 1, 12),
-                "Watched with gaps: Windows dropped some events",
+                "Watched with gaps: some changes may be missing",
             ),
             (watched(TraceState::NotWatched, 0, 0, 0), "Not watched"),
         ] {
