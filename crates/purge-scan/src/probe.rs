@@ -368,7 +368,7 @@ fn tail_prefixes(path: &str, n: usize) -> Vec<String> {
     } else {
         3
     };
-    let start = segments.len().saturating_sub(n).max(floor).max(1);
+    let start = (segments.len() + 1).saturating_sub(n).max(floor);
     (start..=segments.len())
         .map(|len| segments[..len].join("\\"))
         .collect()
