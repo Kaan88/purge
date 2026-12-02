@@ -5,8 +5,11 @@
 //!   `default` included. That keeps the ETW session code out of every binary but the elevated broker.
 //! - **purge-trace.** Under any feature, as any kind of dependency, the only package that depends on
 //!   purge-trace is purge-broker (and since nothing depends on the broker, rule 4d, purge-trace is in no
-//!   tree but the broker's). purge-trace itself depends on no purge-win, so the parser of untrusted event
-//!   bytes cannot reach a Win32 call.
+//!   tree but the broker's). That is read from `cargo tree -i` and, so that leaving purge-trace out of
+//!   the workspace hides nothing, from every member's manifest too; purge-trace missing from the
+//!   workspace is itself a violation. purge-trace's own tree, under all its features and with dev
+//!   edges, has no purge-win and no Windows API crate, so the parser of untrusted event bytes cannot
+//!   reach a Win32 call.
 //! - **No new outside crate** in the broker: rule 6 with [`super::BROKER_OUTSIDE`] unchanged.
 
 use std::collections::BTreeSet;
@@ -19,6 +22,48 @@ pub(super) const TRACE: &str = "purge-trace";
 pub(super) const ETW: &str = "etw";
 /// The packages that may ask for `purge-win/etw`.
 pub(super) const ETW_ASKERS: [&str; 1] = [BROKER];
+/// Crates that call Win32, none of which purge-trace's tree may hold.
+pub(super) const WIN32_CRATES: [&str; 5] =
+    [WIN, "windows-sys", "windows", "windows-core", "winapi"];
+
+/// Violations of T10 that need no `cargo tree`: purge-trace is a member, and no member but purge-broker
+/// names it as a dependency of any kind (so a member that depends on a purge-trace left out of the
+/// workspace is still caught).
+pub(super) fn member_violations(members: &[Member]) -> Vec<String> {
+    let mut out = Vec::new();
+    if !members.iter().any(|m| m.name == TRACE) {
+        out.push(format!(
+            "{TRACE} is not a workspace member; T10 is checked on the workspace's own crate"
+        ));
+    }
+    for m in members
+        .iter()
+        .filter(|m| m.name != BROKER && m.name != TRACE)
+    {
+        if m.deps.iter().any(|d| d.name == TRACE) {
+            out.push(format!(
+                "{}'s manifest depends on {TRACE}; only {BROKER} may",
+                m.name
+            ));
+        }
+    }
+    out
+}
+
+/// Violations of T10 in purge-trace's own tree (`cargo tree -p purge-trace --all-features -f "{p}"`
+/// with dev edges): no Win32 crate anywhere in it.
+pub(super) fn tree_violations(tree: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if expect_root(tree, TRACE, "-p purge-trace", &mut out) {
+        let found: BTreeSet<&str> = names(tree).into_iter().skip(1).collect();
+        for name in found.into_iter().filter(|n| WIN32_CRATES.contains(n)) {
+            out.push(format!(
+                "{TRACE}'s tree holds {name}; the parser of event bytes reaches no Win32 call"
+            ));
+        }
+    }
+    out
+}
 
 /// Violations of T10 in the members' manifests: who asks for `purge-win/etw`, which purge-win features
 /// turn it on, and whether purge-trace depends on purge-win.
@@ -122,6 +167,47 @@ mod tests {
 
     /// The shape M5-ETW and M5-BROKER will give the workspace passes, and so does today's (no `etw`
     /// feature, nobody depending on purge-trace).
+    #[test]
+    fn a_member_naming_purge_trace_and_a_missing_purge_trace_are_violations() {
+        let broker = || member(BROKER, &[(TRACE, false, &[])], &[]);
+        let trace = || member(TRACE, &[], &[]);
+        let engine = || member(ENGINE, &[(TRACE, true, &[])], &[]);
+        assert!(member_violations(&[broker(), trace()]).is_empty());
+        assert_eq!(
+            member_violations(&[broker(), trace(), engine()]),
+            vec![format!(
+                "{ENGINE}'s manifest depends on {TRACE}; only {BROKER} may"
+            )]
+        );
+        // purge-trace left out of the workspace: both the absence and the dependent are found.
+        assert_eq!(
+            member_violations(&[broker(), engine()]),
+            vec![
+                format!(
+                    "{TRACE} is not a workspace member; T10 is checked on the workspace's own crate"
+                ),
+                format!("{ENGINE}'s manifest depends on {TRACE}; only {BROKER} may"),
+            ]
+        );
+    }
+
+    #[test]
+    fn purge_traces_tree_holds_no_win32_crate() {
+        assert!(tree_violations(&listing(&[TRACE, "serde", "serde_derive"])).is_empty());
+        assert_eq!(
+            tree_violations(&listing(&[TRACE, "helper", "windows-sys", WIN])),
+            vec![
+                format!(
+                    "{TRACE}'s tree holds purge-win; the parser of event bytes reaches no Win32 call"
+                ),
+                format!(
+                    "{TRACE}'s tree holds windows-sys; the parser of event bytes reaches no Win32 call"
+                ),
+            ]
+        );
+        assert!(!tree_violations(&listing(&["other", TRACE])).is_empty());
+    }
+
     #[test]
     fn rule_t10_passes_on_the_planned_shape() {
         let planned = [
