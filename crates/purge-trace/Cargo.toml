@@ -17,7 +17,8 @@ thiserror.workspace = true
 
 [features]
 # `fixture`: synthetic events built from the layouts, for tests (this crate's, and the broker's fake
-# tracer). Not for shipped builds.
+# tracer). Ask for it only in a [dev-dependencies] entry, never in [dependencies], so no shipped
+# build has it; check-deps has no rule for this yet (a note for M5-BROKER, which adds the dependency).
 fixture = []
 
 [lints]
