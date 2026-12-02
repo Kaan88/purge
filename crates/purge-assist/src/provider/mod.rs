@@ -209,7 +209,22 @@ pub(crate) fn model_text(model: &str) -> Result<String, Failure> {
     {
         return Err(Failure::Config("the model name cannot be used".into()));
     }
+    if m.starts_with('-') {
+        // A CLI would read it as a flag.
+        return Err(Failure::Config(
+            "a model name cannot start with a dash".into(),
+        ));
+    }
     Ok(m.to_owned())
+}
+
+/// Whether an Ollama model runs on Ollama's own servers (a `cloud` tag such as `gpt-oss:120b-cloud`
+/// or `deepseek:cloud`): then even a server on this PC sends the request out.
+pub(crate) fn ollama_cloud(model: &str) -> bool {
+    model.rsplit_once(':').is_some_and(|(_, tag)| {
+        let tag = tag.to_ascii_lowercase();
+        tag == "cloud" || tag.ends_with("-cloud")
+    })
 }
 
 /// Model names from a service's list: plain, unique, sorted, capped.
@@ -235,11 +250,14 @@ pub(crate) fn error_message(body: &[u8], key: Option<&Secret>) -> String {
             .map(str::to_owned)
     });
     let raw = from_json.unwrap_or_else(|| text.into_owned());
-    let raw = match key {
-        Some(k) => k.scrub(&raw),
-        None => raw,
+    // Hidden characters go first (a key echoed with a zero-width character inside must still
+    // match), then the key, then the cut (which cannot leave part of a key that is already gone).
+    let plain = plain_line(&raw, usize::MAX);
+    let plain = match key {
+        Some(k) => k.scrub(&plain),
+        None => plain,
     };
-    plain_line(&raw, 200)
+    plain_line(&plain, 200)
 }
 
 /// The failure for an HTTP status that is not success (2xx).

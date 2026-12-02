@@ -31,18 +31,20 @@ use serde_json::Value;
 use crate::http::MAX_RESPONSE_BYTES;
 use crate::task::{Failure, Task, TaskKind};
 
-/// Why a part of an answer was dropped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a part of an answer was dropped. Every reason is a fixed text of Purge's own: none carries
+/// the model's words (a member name, an id, a parser message), so a drop list can be shown or logged
+/// as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropWhy {
     /// A member the answer's form does not have.
-    UnknownMember(String),
+    UnknownMember,
     /// A part the task did not ask for (places in a review, opinions in a question).
     NotAsked,
     /// The element does not fit its form (a wrong type, an unknown enum, a bad place segment, a
     /// confidence outside 0 to 100).
-    Form(String),
+    Form(&'static str),
     /// An id that is not in the view.
-    UnknownId(String),
+    UnknownId,
     /// For "Ask about this item": about another item.
     OtherItem,
     /// A protected (kept) item was warned about: it is never ticked.
@@ -58,10 +60,10 @@ pub enum DropWhy {
 impl fmt::Display for DropWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DropWhy::UnknownMember(m) => write!(f, "unknown member {m:?}"),
+            DropWhy::UnknownMember => f.write_str("a member the answer has no place for"),
             DropWhy::NotAsked => f.write_str("not asked for"),
             DropWhy::Form(why) => write!(f, "wrong form: {why}"),
-            DropWhy::UnknownId(id) => write!(f, "id {id:?} is not in the view"),
+            DropWhy::UnknownId => f.write_str("an id that is not in the view"),
             DropWhy::OtherItem => f.write_str("about another item"),
             DropWhy::Protected => f.write_str("a protected item"),
             DropWhy::Repeated => f.write_str("repeated"),
@@ -130,8 +132,22 @@ fn asked(kind: TaskKind, part: &str) -> bool {
 }
 
 /// A short form of a serde error, without echoing the model's text at length.
-fn form(e: &serde_json::Error) -> String {
-    crate::task::plain_line(&e.to_string(), 120)
+/// A fixed reason for a parser error (its own message quotes the model's words).
+fn form(e: &serde_json::Error) -> &'static str {
+    let text = e.to_string();
+    if text.starts_with("unknown field") {
+        "an unknown field"
+    } else if text.starts_with("missing field") {
+        "a missing field"
+    } else if text.starts_with("unknown variant") {
+        "a value outside its list"
+    } else if text.starts_with("invalid type") {
+        "a value of the wrong type"
+    } else if text.starts_with("invalid value") || text.starts_with("invalid length") {
+        "a value that does not fit its form"
+    } else {
+        "a wrong form"
+    }
 }
 
 /// The model's name as the documents carry it: plain, cut, never empty.
@@ -218,11 +234,11 @@ pub fn check_answer(
             "places" => "places",
             "warnings" => "warnings",
             "answer" => "answer",
-            other => {
+            _ => {
                 dropped.push(Dropped {
                     part: "answer object",
                     index: None,
-                    why: DropWhy::UnknownMember(crate::task::plain_line(other, 64)),
+                    why: DropWhy::UnknownMember,
                 });
                 continue;
             }
@@ -251,7 +267,7 @@ pub fn check_answer(
                 _ => dropped.push(Dropped {
                     part,
                     index: None,
-                    why: DropWhy::Form("not text".into()),
+                    why: DropWhy::Form("not text"),
                 }),
             }
             continue;
@@ -263,7 +279,7 @@ pub fn check_answer(
                 dropped.push(Dropped {
                     part,
                     index: None,
-                    why: DropWhy::Form("not a list".into()),
+                    why: DropWhy::Form("not a list"),
                 });
                 continue;
             }
@@ -285,7 +301,8 @@ pub fn check_answer(
         };
         let mut seen_ids: BTreeSet<ViewId> = BTreeSet::new();
         let mut seen_places: BTreeSet<String> = BTreeSet::new();
-        for (index, element) in list.into_iter().enumerate() {
+        for (index, mut element) in list.into_iter().enumerate() {
+            fold_enum_case(&mut element);
             let accepted = match part {
                 "opinions" => advice_items.len(),
                 "places" => probes.len(),
@@ -325,7 +342,7 @@ pub fn check_answer(
                         continue;
                     }
                     if wire.confidence > 100 {
-                        dropped.push(lost(DropWhy::Form("confidence over 100".into())));
+                        dropped.push(lost(DropWhy::Form("confidence over 100")));
                         continue;
                     }
                     if !seen_ids.insert(id) || (only.is_some() && !advice_items.is_empty()) {
@@ -356,11 +373,10 @@ pub fn check_answer(
                         rest: wire.rest,
                         reason: wire.reason,
                     };
-                    if let Err(e) = probe.check() {
-                        dropped.push(lost(DropWhy::Form(crate::task::plain_line(
-                            &e.to_string(),
-                            120,
-                        ))));
+                    if probe.check().is_err() {
+                        dropped.push(lost(DropWhy::Form(
+                            "a place outside its base or with a bad part",
+                        )));
                         continue;
                     }
                     let key = format!("{:?}|{}", probe.kind, probe.render().to_lowercase());
@@ -429,7 +445,7 @@ pub fn check_answer(
     };
     // The last guard: whatever was built here passes the contract's own check.
     out.validate()
-        .map_err(|e| Failure::BadAnswer(format!("the checked answer is not valid: {e}")))?;
+        .map_err(|_| Failure::BadAnswer("the checked answer breaks the contract's rules".into()))?;
     Ok(Answer {
         out,
         dropped,
@@ -437,9 +453,21 @@ pub fn check_answer(
     })
 }
 
+/// Enum members in lower case: structured output does not guarantee an enum value's case, and every
+/// enum of the answer form is lower case.
+fn fold_enum_case(element: &mut Value) {
+    if let Some(object) = element.as_object_mut() {
+        for key in ["verdict", "reason", "kind"] {
+            if let Some(Value::String(text)) = object.get_mut(key) {
+                text.make_ascii_lowercase();
+            }
+        }
+    }
+}
+
 /// The view id `text` names, when the view has it.
 fn bound_id(text: &str, view: &AgentView) -> Result<ViewId, DropWhy> {
-    let unknown = || DropWhy::UnknownId(crate::task::plain_line(text, 32));
+    let unknown = || DropWhy::UnknownId;
     let id: ViewId = text.parse().map_err(|_| unknown())?;
     view.item(id).map(|_| id).ok_or_else(unknown)
 }

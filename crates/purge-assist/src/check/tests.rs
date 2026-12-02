@@ -15,7 +15,7 @@ fn whys(answer: &Answer) -> Vec<(&'static str, Option<usize>, DropWhy)> {
     answer
         .dropped
         .iter()
-        .map(|d| (d.part, d.index, d.why.clone()))
+        .map(|d| (d.part, d.index, d.why))
         .collect()
 }
 
@@ -69,8 +69,11 @@ fn unknown_members_are_dropped_and_counted() {
     .unwrap();
     assert!(a.out.advice.is_none());
     let w = whys(&a);
-    assert!(w.contains(&("answer object", None, DropWhy::UnknownMember("tick".into()))));
-    assert!(w.contains(&("answer object", None, DropWhy::UnknownMember("plan".into()))));
+    let unknown = w
+        .iter()
+        .filter(|x| *x == &("answer object", None, DropWhy::UnknownMember))
+        .count();
+    assert_eq!(unknown, 2);
     assert!(matches!(
         w.iter().find(|x| x.0 == "opinions").unwrap().2,
         DropWhy::Form(_)
@@ -140,7 +143,7 @@ fn ids_of_other_scans_and_candidate_ids_are_dropped() {
     let w = whys(&a);
     let unknown = w
         .iter()
-        .filter(|x| matches!(x.2, DropWhy::UnknownId(_)))
+        .filter(|x| matches!(x.2, DropWhy::UnknownId))
         .count();
     assert_eq!(unknown, 5);
     assert!(w.contains(&("opinions", Some(5), DropWhy::Repeated)));
@@ -354,4 +357,42 @@ fn every_checked_answer_validates_and_never_ticks() {
     a.out.validate().unwrap();
     let text = serde_json::to_string(&a.out).unwrap();
     assert!(!text.contains("select") && !text.contains("tick"));
+}
+
+#[test]
+fn drop_reasons_never_carry_the_models_words() {
+    let a = check(
+        json!({
+            "opinions": [
+                { "id": "SECRET-ID-WORDS", "verdict": "app", "reason": "other", "confidence": 1 },
+                { "id": "i1", "verdict": "MODEL-WORDS-VARIANT", "reason": "other", "confidence": 1 },
+                { "id": "i1", "verdict": "app", "reason": "other", "confidence": 1, "MODEL-WORDS-FIELD": 1 }
+            ],
+            "MODEL-WORDS-MEMBER": 1
+        }),
+        &Task::Review,
+    )
+    .unwrap();
+    assert_eq!(a.dropped.len(), 4, "{:?}", a.dropped);
+    for d in &a.dropped {
+        let text = format!("{} {:?} {}", d.why, d.why, d.part);
+        assert!(
+            !text.contains("MODEL-WORDS") && !text.contains("SECRET"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn enum_values_are_read_in_any_case() {
+    let a = check(
+        json!({
+            "opinions": [ { "id": "i1", "verdict": "App", "reason": "Name_match", "confidence": 60 } ],
+            "warnings": [ { "id": "i2", "reason": "User_Data" } ]
+        }),
+        &Task::Review,
+    )
+    .unwrap();
+    assert_eq!(a.out.advice.unwrap().items.len(), 1);
+    assert_eq!(a.out.flags.len(), 1);
 }

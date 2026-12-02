@@ -733,3 +733,70 @@ fn model_names_are_checked() {
         assert!(matches!(e, Failure::Config(_)), "{bad:?}");
     }
 }
+
+#[test]
+fn a_key_echoed_with_hidden_characters_is_still_scrubbed() {
+    let (head, tail) = KEY.split_at(8);
+    let echoed = format!("bad key {head}\u{200B}{tail} and {head}\u{2060}{tail}");
+    let server = Server::start(vec![Reply::Json(
+        400,
+        json!({ "error": { "message": echoed } }).to_string(),
+    )]);
+    let dir = TempDir::new("scrub-hidden");
+    let a = openai(&server, &dir, true);
+    let e = a
+        .run(&Task::Review, &sample_view(), &Cancel::new())
+        .unwrap_err();
+    let text = format!("{e} {e:?}");
+    assert!(text.contains("***"), "{text}");
+    assert_no_key(&dir, &[text]);
+}
+
+#[test]
+fn ollama_cloud_models_count_as_online() {
+    let dir = TempDir::new("ollama-cloud");
+    for (model, online) in [
+        ("llama3:8b", false),
+        ("gpt-oss:120b-cloud", true),
+        ("deepseek-v3.1:671B-Cloud", true),
+        ("kimi:cloud", true),
+        ("cloud-model:7b", false),
+    ] {
+        let a = Assistant::new(
+            ProviderConfig::Ollama {
+                endpoint: "http://127.0.0.1:11434".parse().unwrap(),
+                model: model.into(),
+            },
+            Outbox::new(dir.0.join("o.jsonl")),
+        )
+        .unwrap();
+        assert_eq!(a.leaves_pc(), online, "{model}");
+        let a = Assistant::new(
+            ProviderConfig::OpenAi {
+                name: "Ollama".into(),
+                endpoint: "http://127.0.0.1:11434/v1".parse().unwrap(),
+                model: model.into(),
+                key: None,
+                form: AnswerForm::JsonSchema,
+            },
+            Outbox::new(dir.0.join("o.jsonl")),
+        )
+        .unwrap();
+        assert_eq!(a.leaves_pc(), online, "{model}");
+    }
+}
+
+#[test]
+fn a_model_name_cannot_pass_as_a_flag() {
+    let dir = TempDir::new("dash");
+    let e = Assistant::new(
+        ProviderConfig::Cli {
+            kind: CliKind::Claude,
+            exe: std::path::PathBuf::from(r"C:\tools\claude.exe"),
+            model: Some("--dangerously-skip-permissions".into()),
+        },
+        Outbox::new(dir.0.join("o.jsonl")),
+    )
+    .unwrap_err();
+    assert!(matches!(e, Failure::Config(_)), "{e:?}");
+}

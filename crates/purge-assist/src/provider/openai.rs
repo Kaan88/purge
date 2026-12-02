@@ -177,7 +177,8 @@ impl Provider for OpenAi {
     }
 
     fn leaves_pc(&self) -> bool {
-        !self.endpoint.is_local()
+        // Ollama's OpenAI-compatible endpoint on this PC still sends a cloud model out.
+        !self.endpoint.is_local() || super::ollama_cloud(&self.model)
     }
 
     fn body(&self, prompt: &Prompt) -> Result<String, Failure> {

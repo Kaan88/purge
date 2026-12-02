@@ -24,7 +24,7 @@ impl Provider for Ollama {
     }
 
     fn leaves_pc(&self) -> bool {
-        false
+        super::ollama_cloud(&self.model)
     }
 
     fn body(&self, prompt: &Prompt) -> Result<String, Failure> {

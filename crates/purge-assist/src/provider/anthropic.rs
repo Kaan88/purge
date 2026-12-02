@@ -132,11 +132,10 @@ impl Provider for Anthropic {
             Some("refusal") => return Err(Failure::Declined),
             Some("max_tokens") => return Err(Failure::BadAnswer("the answer was cut off".into())),
             Some("end_turn" | "stop_sequence") => {}
-            Some(other) => {
-                return Err(Failure::BadAnswer(format!(
-                    "the answer stopped for {}",
-                    crate::task::plain_line(other, 40)
-                )));
+            Some(_) => {
+                return Err(Failure::BadAnswer(
+                    "the answer stopped for a reason Purge does not know".into(),
+                ));
             }
             None => return Err(Failure::BadAnswer("the answer has no stop reason".into())),
         }
