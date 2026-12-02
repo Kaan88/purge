@@ -41,7 +41,9 @@ fn main() {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let env: serde_json::Map<String, serde_json::Value> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("CLAUDE_CODE_") || k == "NO_COLOR")
+        .filter(|(k, _)| {
+            k.starts_with("CLAUDE_CODE_") || k.starts_with("DISABLE_") || k == "NO_COLOR"
+        })
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect();
     let line = serde_json::json!({ "args": args, "cwd": cwd, "env": env }).to_string();

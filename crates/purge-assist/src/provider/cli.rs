@@ -28,9 +28,14 @@
 //!    enabled feature outside [`CODEX_KEEP`], or the provider refuses naming it.
 //! 3. **A watch on the answer stream.** Claude runs with `--output-format stream-json`: its `init`
 //!    event must list its tools (none but `StructuredOutput`, how `--json-schema` answers), its MCP
-//!    servers (none), and no skill, no plugin but Claude Code's built-in ones and no agent but its
-//!    built-in ones; any `tool_use` of another tool, or a tool result that does not answer a
-//!    `StructuredOutput` call, ends the process tree at once. Codex runs with `--json`: any item
+//!    servers (none), and no skill and no plugin but Claude Code's built-in ones (agents are not
+//!    checked: with no tools none can start); any `tool_use` of another tool, a tool result that does
+//!    not answer a `StructuredOutput` call, or a hook event ends the process tree at once. Hooks set
+//!    by managed (administrator) policy still run under these flags: on such a PC the watch ends
+//!    every run as "a claude hook ran", so the provider cannot be used there.
+//!
+//!    The reason a run was ended names what the CLI reported only as a short identifier (at most 32
+//!    of `A-Z a-z 0-9 _ -`), since a tool or item name can be chosen by the model. Codex runs with `--json`: any item
 //!    that is not an agent message, reasoning, a plan list or a reported error (a command, a file
 //!    change, an MCP call, a web search, an unknown kind) ends it at once. Either way the answer is
 //!    dropped and the failure is [`Failure::ToolUse`].
@@ -130,21 +135,13 @@ const CLAUDE_REQUIRED: [&str; 17] = [
 const CLAUDE_SETTINGS: &str = r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#;
 
 /// Environment for Claude's CLI: no CLAUDE.md or other memory file is read, no auto-memory.
-const CLAUDE_ENV: [(&str, &str); 2] = [
+/// No self-update either, which ending the job could cut off mid-download (names read from the
+/// 2.1.333 binary: `DISABLE_UPDATES` is checked first, then `DISABLE_AUTOUPDATER`).
+const CLAUDE_ENV: [(&str, &str); 4] = [
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
-];
-
-/// The agents Claude Code itself defines (listed in its `init` event even with no tool to start one):
-/// any other agent means a customisation was loaded.
-const CLAUDE_AGENTS_BUILT_IN: [&str; 7] = [
-    "general-purpose",
-    "statusline-setup",
-    "Explore",
-    "Plan",
-    "claude-code-guide",
-    "claude",
-    "web-fetch",
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_UPDATES", "1"),
 ];
 
 /// The tools Claude's CLI may list: the one `--json-schema` answers through.
@@ -610,6 +607,16 @@ struct ClaudeWatch {
     open_calls: Vec<String>,
 }
 
+/// A name the CLI reported, as a short identifier: at most 32 of `A-Z a-z 0-9 _ -`, `?` if none.
+fn ident(name: &str) -> String {
+    let out: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if out.is_empty() { "?".to_owned() } else { out }
+}
+
 /// Why an `init` event shows a customisation or a tool, if it does.
 fn init_breach(event: &Value) -> Option<String> {
     let Some(tools) = event.get("tools").and_then(Value::as_array) else {
@@ -618,7 +625,7 @@ fn init_breach(event: &Value) -> Option<String> {
     for tool in tools {
         let name = tool.as_str().unwrap_or("?");
         if !CLAUDE_TOOLS_ALLOWED.contains(&name) {
-            return Some(format!("claude offered the tool {name}"));
+            return Some(format!("claude offered the tool {}", ident(name)));
         }
     }
     match event.get("mcp_servers").and_then(Value::as_array) {
@@ -642,7 +649,7 @@ fn init_breach(event: &Value) -> Option<String> {
     if let Some(skill) = skills.first() {
         return Some(format!(
             "claude loaded the skill {}",
-            skill.as_str().unwrap_or("?")
+            ident(skill.as_str().unwrap_or("?"))
         ));
     }
     let plugins = match list("plugins") {
@@ -653,17 +660,7 @@ fn init_breach(event: &Value) -> Option<String> {
         let source = plugin.get("source").and_then(Value::as_str).unwrap_or("");
         if !(source == "builtin" || source.ends_with("@builtin")) {
             let name = plugin.get("name").and_then(Value::as_str).unwrap_or("?");
-            return Some(format!("claude loaded the plugin {name}"));
-        }
-    }
-    let agents = match list("agents") {
-        Ok(a) => a,
-        Err(e) => return Some(e),
-    };
-    for agent in &agents {
-        let name = agent.as_str().unwrap_or("?");
-        if !CLAUDE_AGENTS_BUILT_IN.contains(&name) {
-            return Some(format!("claude loaded the agent {name}"));
+            return Some(format!("claude loaded the plugin {}", ident(name)));
         }
     }
     None
@@ -718,7 +715,7 @@ impl ClaudeWatch {
                     if t.contains("tool_use") {
                         let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
                         if t != "tool_use" || !CLAUDE_TOOLS_ALLOWED.contains(&name) {
-                            return fail(self, format!("claude called the tool {name}"));
+                            return fail(self, format!("claude called the tool {}", ident(name)));
                         }
                         match block.get("id").and_then(Value::as_str) {
                             Some(id) if !id.is_empty() => self.open_calls.push(id.to_owned()),
@@ -806,7 +803,7 @@ impl CodexWatch {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             if !CODEX_ITEMS_ALLOWED.contains(&item_kind) {
-                let why = format!("codex started a {item_kind}");
+                let why = format!("codex started a {}", ident(item_kind));
                 self.violation = Some(why.clone());
                 return Err(why);
             }
