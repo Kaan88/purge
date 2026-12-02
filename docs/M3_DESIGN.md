@@ -194,7 +194,7 @@ against automation and against a standard user. It is not a sandbox for the admi
 
 | # | Threat | Answer | Test |
 |---|---|---|---|
-| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI guards it against input and messages from below. The toolkit also filters queued close commands (8.3). Cancel is the default button. No owner window from another process. **With the toolkit dialog (8.3; a build with `toolkit-consent` only) what UIPI guards is more than a button**: winit calls the closure whose address is the WPARAM of its registered message `Winit::ExecMsg`, and AccessKit takes the address of its adapter from the window property `AccessKitAdapter`. Whatever gets one of those messages or that property past UIPI (a UIAccess process, a UIPI bypass) gets code run as the administrator there; on the TaskDialog it gets a click on a dialog whose words the user can still read. Purge adds no mitigation for those paths; this is one more reason the toolkit dialog is not in a release | VM `m3-consent`: `SendInput`, `PostMessage`, UI Automation Invoke from medium must have no effect; high keyboard input succeeds (control). The close-message probes and the TaskDialog expectation are in 8.3. `-ConsentUi toolkit` also (review S1): from medium, winit's three registered messages posted to the dialog, to winit's event-target window, to the toolkit's contrast-watching window and to the dialog's thread, `SetProp`/`RemoveProp` of `AccessKitAdapter`, and a direct `WM_GETOBJECT` must each fail outright, while the same calls from high with a message and a property that mean nothing succeed |
+| T1 | A medium process of the same user drives the consent | The dialog belongs to the high-integrity broker; UIPI guards it against input and messages from below. Both renderers also filter queued close commands (8.3). Cancel is the default button. No owner window from another process. **With the toolkit dialog (8.3; a build with `toolkit-consent` only) what UIPI guards is more than a button**: winit calls the closure whose address is the WPARAM of its registered message `Winit::ExecMsg`, and AccessKit takes the address of its adapter from the window property `AccessKitAdapter`. Whatever gets one of those messages or that property past UIPI (a UIAccess process, a UIPI bypass) gets code run as the administrator there; on the TaskDialog it gets a click on a dialog whose words the user can still read. Purge adds no mitigation for those paths; this is one more reason the toolkit dialog is not in a release | VM `m3-consent`: `SendInput`, `PostMessage`, UI Automation Invoke from medium must have no effect; high controls reach Cancel (8.3). `-ConsentUi toolkit` also (review S1): from medium, winit's registered messages and a direct `WM_GETOBJECT` must fail with error 5; `SetProp`/`RemoveProp` must fail, and the high control afterwards must still find AccessKit's property on the same live dialog |
 | T2 | A medium process starts its own broker and talks to it | Client check of 3.3 step 4: pid, creation time, image `<own dir>\Purge.exe`, same account. An accepted client still sends ids only, and every change outside Purge's store still ends in the dialog (B4; a recovery that only writes Purge's own records runs without one, review M3-R2 point 2). | VM `m3-broker`: wrong pid, wrong creation time, a copy of `Purge.exe` elsewhere, a second client |
 | T3 | The client supplies evidence (BL-R1 N5) | No request type has a field for a path, target, fingerprint, scan or plan. Requests hold ids, enums, booleans and integers. Unknown fields are refused. | ci: a schema walk over every broker request type; a fuzz of extra fields |
 | T4 | Plan tampering between consent and execution | The plan lives only in broker memory. The dialog and the executor use one frozen `BoundPlan`. The act-time gates re-check every item. | ci: `plan.execute` on a plan id of another scan, a reused plan id, a changed selection |
@@ -550,26 +550,29 @@ release broker's line is what it always was. The window that drew the dialog say
 that fell back to the TaskDialog is not reported as the toolkit's (review S10). A client shows the same state for
 both; the member is for the rig.
 
-**Posted closes (coordinator, 2026-12-02).** In `consent-tk1`, a medium process posted `SC_CLOSE` to each elevated
-toolkit prompt and both declined. Killing the client can still cancel its request (3.6); the dialog itself must
-resist cancellation from medium. At the current pin, `mdshared_ui::host::run` owns the winit builder and does not
-expose `with_msg_hook`. Before showing a toolkit prompt, the broker installs a thread-local
-[`WH_GETMESSAGE`](https://learn.microsoft.com/en-us/windows/win32/winmsg/getmsgproc) hook for the consent HWND alone.
-It replaces `WM_CLOSE` and `WM_SYSCOMMAND` where `(wParam & 0xfff0) == SC_CLOSE` with `WM_NULL`. Direct dispatch to
-the window procedure still reaches winit's `CloseRequested` and cancels. The title row's own close box cancels
-through the pointer handler; Cancel and Esc still work. The taskbar's **Close window** posts a close, so it no longer
-cancels the toolkit prompt. Purge's main window is unaffected.
+**Posted closes (coordinator, 2026-12-02).** In `consent-tk1` and `consent-td4`, a medium process posted `SC_CLOSE`
+to each elevated prompt and the prompts declined. Killing the client can still cancel its request (3.6);
+the dialog itself must resist cancellation from medium. Both renderers share the thread-local
+[`WH_GETMESSAGE`](https://learn.microsoft.com/en-us/windows/win32/winmsg/getmsgproc) guard for their consent HWND.
+It replaces queued `WM_CLOSE` and `WM_SYSCOMMAND` where `(wParam & 0xfff0) == SC_CLOSE` with `WM_NULL`.
+The toolkit installs it before showing a prompt because the pinned `mdshared_ui::host::run` owns the winit builder
+and does not expose `with_msg_hook`. TaskDialog installs it in `TDN_CREATED`, before publishing the HWND or reporting
+the dialog shown, and holds it until `TaskDialogIndirect` returns. If installation fails, the TaskDialog cancels
+without reporting a dialog shown. Direct dispatch still reaches toolkit `CloseRequested` or TaskDialog Cancel.
+The close box, Cancel and Esc still work. The taskbar's **Close window** posts a close and no longer cancels either
+renderer. Purge's main window is unaffected.
 
-An unelevated Win32 probe (Windows build 26300) confirmed that `DefWindowProc` handling Alt+F4 **queues** `WM_SYSCOMMAND/SC_CLOSE`;
-handling that system command then delivers `WM_CLOSE` synchronously. Winit 0.30.13 passes the Alt+F4 system key
-down to `DefWindowProc`. The consent thread's
+Unelevated Win32 probes (Windows build 26300) confirmed that dispatching Alt+F4 to the top-level window can
+**queue** `WM_SYSCOMMAND/SC_CLOSE`, including in comctl32's TaskDialog modal loop. Handling that system command
+delivers `WM_CLOSE` synchronously. Winit 0.30.13 passes the Alt+F4 system key down to `DefWindowProc`. The consent thread's
 [`WH_KEYBOARD`](https://learn.microsoft.com/en-us/windows/win32/winmsg/keyboardproc) hook handles Alt+F4 at the
-keyboard-input stage while the consent window has focus and sends `WM_CLOSE` directly on that thread.
+keyboard-input stage while the consent window or one of its child controls has focus and sends `WM_CLOSE` directly
+on that thread. The TaskDialog's Cancel button is such a child and its direct close is handled by comctl32.
 [Posted keyboard messages do not go through that hook](https://devblogs.microsoft.com/oldnewthing/20250319-00/?p=110979).
 
 The rig tries posted `WM_CLOSE`, then posted `WM_SYSCOMMAND/SC_CLOSE` while the request is live, on both renderers.
-Any reach remains a **FAIL**. The comctl32 TaskDialog does not use the toolkit's filter. If it also declines on
-posted `SC_CLOSE`, record that as a TaskDialog-only limitation; the next VM run will establish its behavior.
+Any reach remains a **FAIL**. The high PostMessage controls cancel through the supported input paths:
+toolkit `WM_KEYDOWN`/`WM_KEYUP` for Esc and TaskDialog `TDM_CLICK_BUTTON(IDCANCEL)`.
 
 **What it cannot draw.** The window draws with three font files and nothing else (review B1, TK-1;
 `toolkit::fonts`): `segoeui.ttf`, `seguisb.ttf` and `seguisym.ttf` from the `Fonts` folder of the Windows directory

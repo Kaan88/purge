@@ -1,5 +1,5 @@
 //! Operations on top-level windows of this process. Both consent renderers centre themselves on the
-//! cursor's monitor and ask for the foreground. Only the toolkit filters queued close commands.
+//! cursor's monitor, ask for the foreground and filter queued close commands.
 //!
 //! Nothing here takes the foreground by a trick: [`raise`] is a plain `SetForegroundWindow`, which
 //! works when the UI called `AllowSetForegroundWindow` for this process, and flashes the taskbar
@@ -14,11 +14,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_F4};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GetCursorPos,
-    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, MSG, SC_CLOSE, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WH_KEYBOARD, WM_CLOSE,
-    WM_NULL, WM_SYSCOMMAND,
+    CallNextHookEx, FLASHW_ALL, FLASHW_TIMERNOFG, FLASHWINFO, FlashWindowEx, GA_ROOT, GetAncestor,
+    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, MSG, SC_CLOSE,
+    SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_GETMESSAGE, WH_KEYBOARD,
+    WM_CLOSE, WM_NULL, WM_SYSCOMMAND,
 };
 
 /// A work area or a window, device px: `(left, top, right, bottom)`.
@@ -216,9 +216,10 @@ unsafe extern "system" fn close_on_alt_f4(code: i32, wparam: WPARAM, lparam: LPA
         && lparam & (ALT_DOWN | KEY_WAS_DOWN | KEY_RELEASED) == ALT_DOWN
     {
         let window = FILTERED_WINDOW.try_with(Cell::get).unwrap_or(0);
-        // SAFETY: these calls query the current thread's focus and keyboard state.
+        // SAFETY: these calls query the current thread's focus and keyboard state. A TaskDialog
+        // has child controls with focus; the toolkit window itself has focus.
         if window != 0
-            && unsafe { GetFocus() } == window as HWND
+            && unsafe { GetAncestor(GetFocus(), GA_ROOT) } == window as HWND
             && unsafe { GetKeyState(VK_CONTROL as i32) } >= 0
         {
             // SAFETY: this is a same-thread send to the focused window, with no pointer arguments.
@@ -231,12 +232,12 @@ unsafe extern "system" fn close_on_alt_f4(code: i32, wparam: WPARAM, lparam: LPA
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, PM_REMOVE, PeekMessageW,
-        PostMessageW, SendMessageW, WM_SYSKEYDOWN, WS_OVERLAPPEDWINDOW,
+        PostMessageW, SendMessageW, WINDOW_STYLE, WM_SYSKEYDOWN, WS_CHILD, WS_OVERLAPPEDWINDOW,
     };
 
     #[test]
@@ -257,10 +258,14 @@ mod tests {
         hide(0);
     }
 
-    struct HiddenWindow(HWND);
+    pub(crate) struct HiddenWindow(pub HWND);
 
     impl HiddenWindow {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
+            Self::create(WS_OVERLAPPEDWINDOW, null_mut())
+        }
+
+        fn create(style: WINDOW_STYLE, parent: HWND) -> Self {
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             // SAFETY: STATIC is a predefined class, and the class name is NUL-terminated.
             let hwnd = unsafe {
@@ -268,12 +273,12 @@ mod tests {
                     0,
                     class.as_ptr(),
                     std::ptr::null(),
-                    WS_OVERLAPPEDWINDOW,
+                    style,
                     0,
                     0,
                     100,
                     100,
-                    null_mut(),
+                    parent,
                     null_mut(),
                     null_mut(),
                     std::ptr::null(),
@@ -283,7 +288,7 @@ mod tests {
             Self(hwnd)
         }
 
-        fn is_alive(&self) -> bool {
+        pub(crate) fn is_alive(&self) -> bool {
             // SAFETY: the handle came from CreateWindowExW; a destroyed handle returns false.
             unsafe { IsWindow(self.0) != 0 }
         }
@@ -296,7 +301,12 @@ mod tests {
         }
     }
 
-    fn post_and_dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> MSG {
+    pub(crate) fn post_and_dispatch(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> u32 {
         let mut msg = MSG::default();
         // SAFETY: these messages have no pointer parameters; PeekMessage initializes msg on success.
         unsafe {
@@ -304,7 +314,7 @@ mod tests {
             assert_ne!(PeekMessageW(&mut msg, hwnd, message, message, PM_REMOVE), 0);
             DispatchMessageW(&msg);
         }
-        msg
+        msg.message
     }
 
     #[test]
@@ -312,22 +322,19 @@ mod tests {
         let target = HiddenWindow::new();
         let other = HiddenWindow::new();
         let filter = QueuedCloseFilter::install(target.0 as isize).unwrap();
-        assert_eq!(post_and_dispatch(target.0, WM_CLOSE, 0, 0).message, WM_NULL);
+        assert_eq!(post_and_dispatch(target.0, WM_CLOSE, 0, 0), WM_NULL);
         assert_eq!(
-            post_and_dispatch(target.0, WM_SYSCOMMAND, SC_CLOSE as WPARAM | 0xf, 0).message,
+            post_and_dispatch(target.0, WM_SYSCOMMAND, SC_CLOSE as WPARAM | 0xf, 0),
             WM_NULL
         );
         let other_command = post_and_dispatch(target.0, WM_SYSCOMMAND, 0, 0);
-        assert_eq!(other_command.message, WM_SYSCOMMAND);
+        assert_eq!(other_command, WM_SYSCOMMAND);
         assert!(target.is_alive());
-        assert_eq!(post_and_dispatch(other.0, WM_CLOSE, 0, 0).message, WM_CLOSE);
+        assert_eq!(post_and_dispatch(other.0, WM_CLOSE, 0, 0), WM_CLOSE);
         assert!(!other.is_alive());
 
         drop(filter);
-        assert_eq!(
-            post_and_dispatch(target.0, WM_CLOSE, 0, 0).message,
-            WM_CLOSE
-        );
+        assert_eq!(post_and_dispatch(target.0, WM_CLOSE, 0, 0), WM_CLOSE);
         assert!(!target.is_alive());
     }
 
@@ -357,7 +364,7 @@ mod tests {
             SetFocus(target.0);
         }
         assert_eq!(
-            post_and_dispatch(target.0, WM_SYSKEYDOWN, VK_F4 as WPARAM, ALT_DOWN).message,
+            post_and_dispatch(target.0, WM_SYSKEYDOWN, VK_F4 as WPARAM, ALT_DOWN),
             WM_SYSKEYDOWN
         );
         assert!(target.is_alive());
@@ -368,6 +375,24 @@ mod tests {
             unsafe { close_on_alt_f4(HC_ACTION as i32, VK_F4 as WPARAM, ALT_DOWN) },
             1
         );
+        assert!(!target.is_alive());
+    }
+
+    #[test]
+    fn alt_f4_closes_the_filtered_window_with_a_focused_child() {
+        let target = HiddenWindow::new();
+        let child = HiddenWindow::create(WS_CHILD, target.0);
+        let _filter = QueuedCloseFilter::install(target.0 as isize).unwrap();
+        // SAFETY: use the focus on this test thread, and model a keyboard hook key-down callback.
+        unsafe {
+            SetActiveWindow(target.0);
+            SetFocus(child.0);
+            assert_eq!(GetFocus(), child.0);
+            assert_eq!(
+                close_on_alt_f4(HC_ACTION as i32, VK_F4 as WPARAM, ALT_DOWN),
+                1
+            );
+        }
         assert!(!target.is_alive());
     }
 }
