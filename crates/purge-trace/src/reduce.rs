@@ -107,7 +107,8 @@ pub struct Config {
 #[derive(Debug)]
 struct Created {
     target: TraceTarget,
-    by: Arc<str>,
+    /// An early rename admission occupies a creation slot before it earns credit.
+    by: Option<Arc<str>>,
     next: u32,
 }
 
@@ -129,12 +130,11 @@ struct Removal {
     next: u32,
 }
 
-/// A rename destination excluded from `cleared` and, for a created source, used by tree rule (b).
+/// A rename destination excluded from `cleared`.
 #[derive(Debug)]
 struct MovedIn {
     target: TraceTarget,
     next: u32,
-    admits_children: bool,
 }
 
 #[derive(Debug)]
@@ -350,8 +350,7 @@ impl Reducer {
                 _,
             ) => {
                 let (index, created) = (&self.created_ix, &self.created);
-                let (moved_in_ix, moved_in) = (&self.moved_in_ix, &self.moved_in);
-                let made = |dos: &str| made_by_tree(index, created, moved_in_ix, moved_in, dos);
+                let made = |dos: &str| made_by_tree(index, created, dos);
                 self.tree.on_start(
                     raw.pid,
                     pid,
@@ -594,7 +593,12 @@ impl Reducer {
         let admits_children = cached
             .as_ref()
             .is_some_and(|source| source.creation.is_some());
-        self.remember_moved_in(destination.clone(), admits_children);
+        let created_count = self.created.len();
+        if admits_children && self.diagnostics.file_attribution_stopped.is_none() {
+            self.track_creation(destination.clone(), None);
+        } else {
+            self.remember_moved_in(destination.clone());
+        }
         let Some(cached) = cached else {
             return;
         };
@@ -608,7 +612,7 @@ impl Reducer {
             by,
             source: RenameSource {
                 target: cached.target,
-                created_count: self.created.len(),
+                created_count,
                 moved_in_count,
             },
             saw_name_delete: false,
@@ -710,19 +714,17 @@ impl Reducer {
         self.mem.refund(cost);
     }
 
-    fn remember_moved_in(&mut self, target: TraceTarget, admits_children: bool) {
+    fn remember_moved_in(&mut self, target: TraceTarget) {
         if self.diagnostics.file_attribution_stopped.is_some()
+            || self
+                .moved_in_ix
+                .find(&self.moved_in, false, target.path())
+                .is_some()
             || self
                 .created_ix
                 .find(&self.created, false, target.path())
                 .is_some()
         {
-            return;
-        }
-        if let Some(ix) = self.moved_in_ix.find(&self.moved_in, false, target.path()) {
-            if let Some(moved) = self.moved_in.get_mut(ix as usize) {
-                moved.admits_children |= admits_children;
-            }
             return;
         }
         let cost = Mem::cost(target.path());
@@ -737,11 +739,7 @@ impl Reducer {
         }
         let ix = self.moved_in.len() as u32;
         let next = self.moved_in_ix.insert(false, target.path(), ix);
-        self.moved_in.push(MovedIn {
-            target,
-            next,
-            admits_children,
-        });
+        self.moved_in.push(MovedIn { target, next });
     }
 
     fn mapped_file(&self, name: Option<&str>) -> Option<TraceTarget> {
@@ -788,16 +786,23 @@ impl Reducer {
     }
 
     fn add_created(&mut self, target: TraceTarget, by: Arc<str>) -> Option<u32> {
+        self.track_creation(target, Some(by))
+    }
+
+    fn track_creation(&mut self, target: TraceTarget, by: Option<Arc<str>>) -> Option<u32> {
         let key = is_key(&target);
-        if self
-            .created_ix
-            .find(&self.created, key, target.path())
-            .is_some()
-        {
+        if let Some(ix) = self.created_ix.find(&self.created, key, target.path()) {
+            let existing = self.created.get_mut(ix as usize)?;
+            if existing.by.is_none() && by.is_some() {
+                existing.by = by;
+                return Some(ix);
+            }
             return None;
         }
         if self.created.len() >= MAX_TRACKED || !self.mem.charge(Mem::cost(target.path())) {
-            self.over_created = self.over_created.saturating_add(1);
+            if by.is_some() {
+                self.over_created = self.over_created.saturating_add(1);
+            }
             self.stop_file_attribution(FileAttributionStop::Cap);
             return None;
         }
@@ -954,9 +959,12 @@ impl Reducer {
             }
         }
         for c in self.created {
+            let Some(by) = c.by else {
+                continue;
+            };
             let entry = TraceCreated {
                 target: c.target,
-                by: c.by.to_string(),
+                by: by.to_string(),
             };
             if entry.check().is_err() {
                 doc.unresolved = doc.unresolved.saturating_add(1);
@@ -997,26 +1005,14 @@ pub fn reduce<'a>(
     reducer.finish(lost, exists)
 }
 
-/// Rule (b) uses both recorded creations and the destinations of renames of created files.
-/// Admission starts at RenamePath and persists even if its creation credit never confirms.
-fn made_by_tree(
-    index: &Index,
-    created: &[Created],
-    moved_in_ix: &Index,
-    moved_in: &[MovedIn],
-    dos: &str,
-) -> bool {
+/// Rule (b) uses both creation credit and admission-only entries in the creation index.
+fn made_by_tree(index: &Index, created: &[Created], dos: &str) -> bool {
     let mut end = dos.len();
     loop {
         let Some(part) = dos.get(..end) else {
             return false;
         };
-        if index.find(created, false, part).is_some()
-            || moved_in_ix
-                .find(moved_in, false, part)
-                .and_then(|ix| moved_in.get(ix as usize))
-                .is_some_and(|moved| moved.admits_children)
-        {
+        if index.find(created, false, part).is_some() {
             return true;
         }
         match part.rfind('\\') {

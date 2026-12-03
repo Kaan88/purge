@@ -551,6 +551,53 @@ fn an_unconfirmed_rename_admits_the_helper_without_crediting_the_destination() {
     assert_eq!(created, [r"C:\Temp\stage.exe", r"C:\Existing\scratch.tmp"]);
 }
 
+fn renamed_viewer_at_creation_limit(spare_slots: usize, confirm: bool) -> TraceDoc {
+    use crate::reduce::MAX_TRACKED;
+
+    let mut reducer = Reducer::new(config());
+    for i in 1..MAX_TRACKED - spare_slots {
+        reducer.push(&fixture::new_file(ROOT, &v(&format!(r"Tool\created-{i}")), false).raw());
+    }
+    let stage = v(r"Temp\stage.exe");
+    let viewer = v(r"ThirdParty\viewer.exe");
+    for event in [
+        fixture::new_file_with_object(ROOT, &stage, false, FILE_OBJECT),
+        fixture::name(ROOT, 7, &stage),
+        fixture::rename_with_object(ROOT, 7, &viewer, FILE_OBJECT),
+        fixture::start(ROOT, AU, 80, ROOT, &viewer),
+    ] {
+        reducer.push(&event.raw());
+    }
+    if confirm {
+        reducer.push(&fixture::name(ROOT, 7, &viewer).raw());
+    }
+    reducer.push(&fixture::delete(AU, 8, &v(r"Other\p")).raw());
+    reducer.finish(0, &|t| eq_fold(t.path(), r"C:\ThirdParty\viewer.exe"))
+}
+
+#[test]
+fn a_full_creation_index_refuses_early_admission_for_a_failed_rename() {
+    let doc = renamed_viewer_at_creation_limit(0, false);
+    assert_eq!((doc.processes, doc.foreign_children), (1, 1));
+    assert!(doc.cleared.is_empty());
+    assert_eq!(
+        doc.diagnostics.file_attribution_stopped,
+        Some(FileAttributionStop::Cap)
+    );
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn rename_confirmation_reuses_the_last_creation_slot() {
+    let doc = renamed_viewer_at_creation_limit(1, true);
+    assert_eq!((doc.processes, doc.foreign_children), (2, 0));
+    assert_eq!(doc.diagnostics.file_attribution_stopped, None);
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Other");
+    assert_eq!(doc.cleared[0].removed, 1);
+    assert_eq!(doc.validate(), Ok(()));
+}
+
 #[test]
 fn a_foreign_replacement_at_a_created_path_cannot_inherit_creation() {
     let source = v(r"Tool\A");
