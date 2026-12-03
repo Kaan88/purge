@@ -467,7 +467,7 @@ function Restart-M3Guest {
     $r = Invoke-GuestCmd $cmd 60
     $before = @($r.out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\d{4}-\d\d-\d\dT' }) | Select-Object -First 1
     Write-RigLog "guest restart (boot $before)"
-    $null = Invoke-GuestCmd 'shutdown /r /t 3 /c "consent checks"' 30
+    $null = Invoke-GuestJob -Text '& shutdown.exe /r /t 15 /d p:4:1 /c "consent checks"' -Name 'restart' -TimeoutSec 120
     $null = Wait-GuestReboot -BootBefore $before -TimeoutSec 900
 }
 

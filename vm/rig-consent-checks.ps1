@@ -50,7 +50,7 @@ function Get-CcBoot {
 function Restart-CcGuest {
     $before = Get-CcBoot
     Write-RigLog "guest restart (boot $before)"
-    $null = Invoke-GuestCmd 'shutdown /r /t 3 /c "consent checks"' 30
+    $null = Invoke-GuestJob -Text '& shutdown.exe /r /t 15 /d p:4:1 /c "consent checks"' -Name 'restart' -TimeoutSec 120
     $null = Wait-GuestReboot -BootBefore $before -TimeoutSec 900
 }
 
