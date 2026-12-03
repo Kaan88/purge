@@ -13,23 +13,20 @@
 //! from the list and [`LockerList::reboot_reasons`] has [`RebootReasons::PERMISSION_DENIED`] set.
 
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, FILETIME};
+use windows_sys::Win32::Foundation::{ERROR_FAIL_SHUTDOWN, ERROR_MORE_DATA, FILETIME};
 use windows_sys::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_INVALID_TS_SESSION, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
     RmCancelCurrentTask, RmConsole, RmCritical, RmEndSession, RmExplorer, RmGetList, RmMainWindow,
     RmOtherWindow, RmRebootReasonCriticalProcess, RmRebootReasonCriticalService,
     RmRebootReasonDetectedSelf, RmRebootReasonPermissionDenied, RmRebootReasonSessionMismatch,
-    RmRegisterResources, RmService, RmShutdown, RmStartSession, RmStatusStopped, RmUnknownApp,
-};
-use windows_sys::Win32::System::Services::{
-    SERVICE_ACCEPT_STOP, SERVICE_ERROR_CRITICAL, SERVICE_RUNNING, SERVICE_RUNS_IN_SYSTEM_PROCESS,
-    SERVICE_WIN32_OWN_PROCESS,
+    RmRegisterResources, RmService, RmShutdown, RmStartSession, RmStatusErrorOnStop,
+    RmStatusShutdownMasked, RmStatusStopped, RmUnknownApp,
 };
 use windows_sys::core::PCWSTR;
 
@@ -387,6 +384,14 @@ fn checked_process(
     {
         return Err("This holder needs a file in a folder writable only by administrators");
     }
+    protected_process(&process)?;
+    Ok(process)
+}
+
+pub(crate) fn protected_process(process: &ProcessHandle) -> Result<PathBuf, &'static str> {
+    if process.pid() == std::process::id() {
+        return Err("Purge is protected");
+    }
     let image = process
         .image_path()
         .map_err(|_| "The executable could not be verified")?;
@@ -412,42 +417,20 @@ fn checked_process(
     if process.is_critical() != Ok(false) {
         return Err("Windows process protection could not be ruled out");
     }
-    match (&holder.service_name, holder.kind) {
-        (Some(name), LockerKind::Service) if !force => check_service(name, holder.pid)?,
-        (None, LockerKind::Service) | (Some(_), _) => {
-            return Err("The service could not be verified");
-        }
-        (None, _) => {}
-    }
-    Ok(process)
-}
-
-fn check_service(name: &str, pid: u32) -> Result<(), &'static str> {
-    let service = crate::scm::query(name)
-        .ok()
-        .flatten()
-        .ok_or("The service could not be verified")?;
-    if service.status.process_id != pid || service.status.current_state != SERVICE_RUNNING {
-        return Err("The service instance changed");
-    }
-    if service.status.controls_accepted & SERVICE_ACCEPT_STOP == 0 {
-        return Err("The service does not accept a stop request");
-    }
-    if service.config.error_control >= SERVICE_ERROR_CRITICAL
-        || service.config2.launch_protected != Some(0)
-        || service.status.service_flags & SERVICE_RUNS_IN_SYSTEM_PROCESS != 0
-    {
-        return Err("Windows service protection could not be ruled out");
-    }
-    if service.status.service_type != SERVICE_WIN32_OWN_PROCESS {
-        return Err("Stopping the service could affect other services");
-    }
-    Ok(())
+    Ok(image)
 }
 
 /// Why a holder cannot be offered for closure, after checking its live process and service facts.
-pub fn shutdown_refusal(holder: &Locker) -> Option<&'static str> {
-    checked_process(holder, false, true).err()
+pub fn shutdown_refusal(holder: &Locker) -> Option<String> {
+    match (&holder.service_name, holder.kind) {
+        (Some(name), LockerKind::Service) => crate::scm::stop::check_available(name).err(),
+        (None, LockerKind::Service) | (Some(_), _) => {
+            Some("The service could not be verified".into())
+        }
+        (None, _) => checked_process(holder, false, true)
+            .err()
+            .map(str::to_owned),
+    }
 }
 
 /// What one bounded shutdown pass established about a holder.
@@ -455,31 +438,28 @@ pub fn shutdown_refusal(holder: &Locker) -> Option<&'static str> {
 pub enum ShutdownResult {
     /// Windows confirmed the target stopped.
     Closed,
-    /// The target is still running, so a later pass may try to close it again.
-    StillRunning(String),
+    /// Windows returned from asking this ordinary app to close, and it is still running.
+    AskedStillRunning(String),
     /// There was no safe attempt, or its result could not be confirmed.
     Unconfirmed(String),
     /// Windows has not finished handling the request. Do not send a second request.
     Unresolved(String),
 }
 
-/// Attempts to close a single consented instance, discovered by an independent file query. The
-/// graceful application pass registers its unique process only. A forced pass terminates just the
-/// identity-checked process handle. Services can only receive an SCM stop, with no forced retry.
+/// Attempts to close a single consented app instance discovered by an independent file query.
+/// Graceful closure registers its unique process. Forced closure uses the verified process handle.
 pub fn shutdown_holder(
     holder: &Locker,
     force: bool,
     admin_tree: bool,
-    timeout: Duration,
+    deadline: Instant,
 ) -> ShutdownResult {
     let run = || -> Result<ShutdownResult, String> {
-        if force && (holder.service_name.is_some() || holder.kind == LockerKind::Service) {
-            return Err("Purge cannot force a service to stop".into());
+        if holder.service_name.is_some() || holder.kind == LockerKind::Service {
+            return Err("A service requires a separate stop approval".into());
         }
-        let process = checked_process(holder, force, admin_tree)?;
-        if let Some(name) = &holder.service_name {
-            return Ok(crate::scm::stop::approved(name, &process, timeout));
-        }
+        remaining(deadline)?;
+        checked_process(holder, force, admin_tree)?;
         // Reject an ordinary-process target if RM now resolves it to a service, and reject
         // critical or expanded target lists before either application pass.
         let mut session = RmSession::start().map_err(rm_error)?;
@@ -498,20 +478,37 @@ pub fn shutdown_holder(
         }
         let process = checked_process(&target, force, admin_tree)?;
         if force {
-            process
-                .terminate()
+            before_dispatch(deadline, || process.terminate())?
                 .map_err(|e| format!("Windows refused to end the process ({})", e.code()))?;
-            return Ok(if process.wait_exit(Some(timeout)) == Ok(true) {
-                ShutdownResult::Closed
-            } else {
-                ShutdownResult::Unresolved(
-                    "Windows did not confirm the process exited before the deadline".into(),
-                )
-            });
+            return Ok(
+                if process.wait_exit(Some(deadline.saturating_duration_since(Instant::now())))
+                    == Ok(true)
+                {
+                    ShutdownResult::Closed
+                } else {
+                    ShutdownResult::Unresolved(
+                        "Windows did not confirm the process exited before the deadline".into(),
+                    )
+                },
+            );
         }
-        Ok(graceful(session, process, holder.clone(), timeout))
+        Ok(graceful(session, process, holder.clone(), deadline))
     };
     run().unwrap_or_else(ShutdownResult::Unconfirmed)
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err("The shutdown time limit was reached".into())
+    } else {
+        Ok(left)
+    }
+}
+
+fn before_dispatch<T>(deadline: Instant, dispatch: impl FnOnce() -> T) -> Result<T, String> {
+    remaining(deadline)?;
+    Ok(dispatch())
 }
 
 #[derive(Default)]
@@ -526,16 +523,24 @@ enum CallState {
 struct StartGate(Mutex<CallState>);
 
 impl StartGate {
-    fn enter<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+    fn dispatch<T>(
+        &self,
+        deadline: Instant,
+        verify: impl FnOnce() -> Result<(), String>,
+        run: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        verify()?;
         let mut state = self.0.lock().unwrap();
         if !matches!(*state, CallState::Waiting) {
-            return None;
+            return Err("Shutdown was cancelled before it started".into());
         }
+        remaining(deadline)?;
         *state = CallState::Entered;
-        // The OS call must be cancellable from a second thread. Once entry has been committed,
-        // cancellation goes to Windows. Cancellation before entry prevents the call altogether.
+        // This is the final cancellation and deadline check. Windows supplies no atomic
+        // start/cancel handshake. A scheduling gap between unlocking and entering Windows can
+        // still delay the call. Holding the lock across RmShutdown would prevent cancellation.
         drop(state);
-        Some(run())
+        Ok(run())
     }
 
     fn cancel(&self) -> bool {
@@ -567,8 +572,11 @@ fn graceful(
     session: RmSession,
     process: ProcessHandle,
     holder: Locker,
-    timeout: Duration,
+    deadline: Instant,
 ) -> ShutdownResult {
+    if let Err(reason) = remaining(deadline) {
+        return ShutdownResult::Unconfirmed(reason);
+    }
     if RM_BUSY.swap(true, Ordering::AcqRel) {
         return ShutdownResult::Unconfirmed(
             "A previous Restart Manager call is still finishing".into(),
@@ -587,42 +595,49 @@ fn graceful(
     let (done, completed) = mpsc::sync_channel(1);
     if std::thread::Builder::new()
         .spawn(move || {
-            let result = worker_gate.enter(|| {
-                // SAFETY: this session registered one verified ordinary process and no other resources.
-                let answer =
-                    Win32Error::check(unsafe { RmShutdown(worker.session.handle, 0, None) });
-                let stopped = worker.session.list().is_ok_and(|list| {
-                    list.lockers.iter().any(|entry| {
-                        holder.pid == entry.pid
-                            && holder.start_time == entry.start_time
-                            && entry.service_name.is_none()
-                            && entry.status & RmStatusStopped as u32 != 0
-                    })
-                });
-                if stopped || (answer.is_ok() && worker.process.has_exited() == Ok(true)) {
-                    ShutdownResult::Closed
-                } else {
-                    let reason = answer.err().map_or_else(
-                        || "Restart Manager did not confirm the target stopped".into(),
-                        rm_error,
-                    );
-                    if worker.process.has_exited() == Ok(false) {
-                        ShutdownResult::StillRunning(reason)
+            let result = worker_gate.dispatch(
+                deadline,
+                || {
+                    if worker.process.has_exited() == Ok(false)
+                        && worker.process.creation_time() == Ok(holder.start_time)
+                    {
+                        Ok(())
                     } else {
-                        ShutdownResult::Unconfirmed(reason)
+                        Err("The approved program instance is no longer running".into())
                     }
-                }
-            });
+                },
+                || {
+                    // SAFETY: this session registered one verified ordinary process and no other resources.
+                    Win32Error::check(unsafe { RmShutdown(worker.session.handle, 0, None) })
+                },
+            );
+            let outcome = match result {
+                Ok(answer) => graceful_outcome(
+                    answer,
+                    || {
+                        worker.session.list().map(|list| {
+                            list.lockers
+                                .into_iter()
+                                .find(|entry| {
+                                    holder.pid == entry.pid
+                                        && holder.start_time == entry.start_time
+                                        && entry.service_name.is_none()
+                                })
+                                .map(|entry| entry.status)
+                        })
+                    },
+                    || worker.process.has_exited(),
+                ),
+                Err(reason) => ShutdownResult::Unconfirmed(reason),
+            };
             drop(worker);
-            let _ = done.send(result.unwrap_or_else(|| {
-                ShutdownResult::Unconfirmed("Shutdown was cancelled before it started".into())
-            }));
+            let _ = done.send(outcome);
         })
         .is_err()
     {
         return ShutdownResult::Unconfirmed("Windows could not start the shutdown worker".into());
     }
-    match completed.recv_timeout(timeout) {
+    match completed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => return result,
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             return ShutdownResult::Unresolved(
@@ -654,15 +669,57 @@ fn graceful(
         Err(_) if !spawned => "Windows could not start the cancellation worker".into(),
         Err(_) => "Windows has not answered the cancellation request".into(),
     };
+    cancelled_outcome(result, cancellation)
+}
+
+fn cancelled_outcome(
+    result: Result<ShutdownResult, mpsc::RecvTimeoutError>,
+    cancellation: String,
+) -> ShutdownResult {
     match result {
         Ok(ShutdownResult::Closed) => ShutdownResult::Closed,
-        Ok(ShutdownResult::StillRunning(_)) => ShutdownResult::StillRunning(cancellation),
-        Ok(ShutdownResult::Unconfirmed(reason)) => {
+        Ok(ShutdownResult::AskedStillRunning(reason) | ShutdownResult::Unconfirmed(reason)) => {
             ShutdownResult::Unconfirmed(format!("{reason}. {cancellation}"))
         }
         _ => ShutdownResult::Unresolved(format!(
             "Restart Manager did not finish after its deadline. {cancellation}"
         )),
+    }
+}
+
+fn graceful_outcome(
+    answer: Result<(), Win32Error>,
+    status: impl FnOnce() -> Result<Option<u32>, Win32Error>,
+    exited: impl FnOnce() -> Result<bool, Win32Error>,
+) -> ShutdownResult {
+    if let Err(error) = answer
+        && error.code() != ERROR_FAIL_SHUTDOWN
+    {
+        return ShutdownResult::Unconfirmed(rm_error(error));
+    }
+    let status = match status() {
+        Ok(status) => status,
+        Err(error) => return ShutdownResult::Unconfirmed(rm_error(error)),
+    };
+    let exited = exited();
+    if status.is_some_and(|status| status & RmStatusStopped as u32 != 0)
+        || (answer.is_ok() && exited == Ok(true))
+    {
+        ShutdownResult::Closed
+    } else if exited == Ok(false)
+        && status.is_some_and(|status| {
+            status & RmStatusShutdownMasked as u32 == 0
+                && (answer.is_ok() || status & RmStatusErrorOnStop as u32 != 0)
+        })
+    {
+        ShutdownResult::AskedStillRunning(
+            "The app did not exit after Restart Manager asked it to close".into(),
+        )
+    } else {
+        ShutdownResult::Unconfirmed(answer.err().map_or_else(
+            || "Restart Manager could not confirm the app closed".into(),
+            rm_error,
+        ))
     }
 }
 
@@ -689,10 +746,127 @@ mod tests {
     fn cancellation_before_worker_entry_prevents_the_windows_call() {
         let gate = StartGate::default();
         assert!(!gate.cancel());
-        assert_eq!(
-            gate.enter(|| panic!("cancelled worker called Windows")),
-            None::<()>
+        let outcome: Result<(), _> = gate.dispatch(
+            Instant::now() + Duration::from_secs(1),
+            || Ok(()),
+            || panic!("cancelled worker called Windows"),
         );
+        assert!(outcome.is_err());
+    }
+
+    #[test]
+    fn cancellation_during_the_final_identity_check_prevents_dispatch() {
+        let gate = StartGate::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let (verifying, started) = mpsc::sync_channel(0);
+            let (resume, resumed) = mpsc::sync_channel(0);
+            let worker = scope.spawn(|| {
+                gate.dispatch(
+                    deadline,
+                    move || {
+                        verifying.send(()).unwrap();
+                        resumed.recv().unwrap();
+                        Ok(())
+                    },
+                    || panic!("cancelled worker entered Windows after verification"),
+                )
+            });
+            started.recv().unwrap();
+            assert!(!gate.cancel());
+            resume.send(()).unwrap();
+            let outcome: Result<(), _> = worker.join().unwrap();
+            assert_eq!(
+                outcome,
+                Err("Shutdown was cancelled before it started".into())
+            );
+        });
+    }
+
+    #[test]
+    fn an_entered_call_with_no_answer_after_cancellation_is_unresolved() {
+        let gate = StartGate::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let (entering, entered) = mpsc::sync_channel(0);
+            let (resume, resumed) = mpsc::sync_channel(0);
+            let worker = scope.spawn(|| {
+                gate.dispatch(
+                    deadline,
+                    || Ok(()),
+                    move || {
+                        // Fake the scheduler pausing the worker after the gate and before the OS.
+                        entering.send(()).unwrap();
+                        resumed.recv().unwrap();
+                    },
+                )
+            });
+            entered.recv().unwrap();
+            assert!(gate.cancel());
+            assert!(matches!(
+                cancelled_outcome(
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "Cancellation returned".into()
+                ),
+                ShutdownResult::Unresolved(_)
+            ));
+            resume.send(()).unwrap();
+            assert!(worker.join().unwrap().is_ok());
+        });
+    }
+
+    #[test]
+    fn expired_deadlines_block_both_process_dispatches() {
+        let deadline = Instant::now();
+        let graceful: Result<(), _> = StartGate::default().dispatch(
+            deadline,
+            || Ok(()),
+            || panic!("expired graceful dispatch"),
+        );
+        let forced: Result<(), _> = before_dispatch(deadline, || panic!("expired forced dispatch"));
+        assert!(graceful.is_err());
+        assert!(forced.is_err());
+    }
+
+    #[test]
+    fn only_a_returned_graceful_request_for_the_running_app_can_be_forced() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_SEM_TIMEOUT,
+        };
+        for error in [ERROR_CANCELLED, ERROR_SEM_TIMEOUT, ERROR_ACCESS_DENIED] {
+            assert_eq!(
+                graceful_outcome(
+                    Err(Win32Error(error)),
+                    || panic!("infrastructure failure inspected app status"),
+                    || Ok(false)
+                ),
+                ShutdownResult::Unconfirmed(rm_error(Win32Error(error)))
+            );
+        }
+        let hung = || {
+            graceful_outcome(
+                Err(Win32Error(ERROR_FAIL_SHUTDOWN)),
+                || Ok(Some(RmStatusErrorOnStop as u32)),
+                || Ok(false),
+            )
+        };
+        assert!(matches!(hung(), ShutdownResult::AskedStillRunning(_)));
+        assert!(matches!(
+            cancelled_outcome(Ok(hung()), "Cancelled".into()),
+            ShutdownResult::Unconfirmed(_)
+        ));
+        assert!(matches!(
+            graceful_outcome(Ok(()), || Err(Win32Error(ERROR_SEM_TIMEOUT)), || Ok(false)),
+            ShutdownResult::Unconfirmed(_)
+        ));
+        assert!(matches!(
+            graceful_outcome(
+                Ok(()),
+                || Ok(Some(RmStatusShutdownMasked as u32)),
+                || Ok(false)
+            ),
+            ShutdownResult::Unconfirmed(_)
+        ));
     }
 
     #[test]

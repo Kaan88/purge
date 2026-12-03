@@ -951,11 +951,22 @@
           "$ref": "#/$defs/LockerDisposition"
         },
         "locker": {
-          "description": "The name and PID shown, with the service short name when applicable.",
+          "description": "The holder's name and consent-time PID, with the service short name when applicable.",
           "$ref": "#/$defs/Locker"
         },
+        "service_stop": {
+          "description": "Service stop observations. Presence marks a service-name-bound record. Older records\nand application records use only the process identity above.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceStopObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "start_time": {
-          "description": "Process creation time in Windows FILETIME ticks.",
+          "description": "Consent-time process creation time in Windows FILETIME ticks.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -1066,6 +1077,30 @@
       "type": "integer",
       "format": "uint32",
       "minimum": 1
+    },
+    "ServiceStopObservation": {
+      "description": "The current service process observed at the stop attempt, when Windows reported it.",
+      "type": "object",
+      "properties": {
+        "pid": {
+          "description": "Process ID observed before dispatch. SCM reports completion for the service name.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_time": {
+          "description": "Creation time, if readable, for the observed PID in Windows FILETIME ticks.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
     },
     "SessionId": {
       "description": "UTC start time and 64 random bits, e.g. 20261115T101502Z-9f3a6c1d2b7e4a50",

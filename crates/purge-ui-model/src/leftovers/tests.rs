@@ -730,6 +730,10 @@ fn the_holder_decision_precedes_execution_and_preserves_the_restart_undo() {
             locker,
             start_time: 1,
             ts_session: Some(0),
+            service_stop: Some(purge_model::exec::session::ServiceStopObservation {
+                pid: close.then_some(101),
+                start_time: close.then_some(2),
+            }),
             disposition: if close {
                 LockerDisposition::Graceful
             } else {
@@ -741,6 +745,12 @@ fn the_holder_decision_precedes_execution_and_preserves_the_restart_undo() {
         model.on_executed(Ok(result));
         assert!(model.can_undo(), "a queued move can also be undone");
         assert_eq!(model.locker_outcomes()[0].starts_with("Closed 1"), close);
+        assert!(
+            model
+                .locker_outcomes()
+                .iter()
+                .all(|line| !line.contains("PID"))
+        );
     }
 }
 

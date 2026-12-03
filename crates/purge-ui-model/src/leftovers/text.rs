@@ -18,7 +18,7 @@ pub const LOCKER_DETAIL: &str = "Save any open work before closing programs. Pur
 
 fn locker_name(locker: &Locker) -> String {
     match &locker.service {
-        Some(service) => format!("{} (service {service}, PID {})", locker.name, locker.pid),
+        Some(service) => format!("{} (service {service})", locker.name),
         None => format!("{} (PID {})", locker.name, locker.pid),
     }
 }

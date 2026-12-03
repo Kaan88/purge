@@ -10,7 +10,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use purge_guard::canon::{GuardEnv, ProfileEnv};
 use purge_model::exec::journal::{AbortReason, Record, UndoConflict};
@@ -474,7 +474,7 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
             _: &purge_win::rm::Locker,
             force: bool,
             _: bool,
-            _: Duration,
+            _: Instant,
         ) -> ShutdownResult {
             assert!(!force, "graceful closure already succeeded");
             ShutdownResult::Closed
@@ -489,6 +489,7 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
     let offers = [Offer {
         holder: app,
         refusal: None,
+        service: None,
     }];
     let request = preselected(vec![quarantine("c-1", &dir)], Vec::new());
     let restore = FakeRestore(rig.restore_calls.clone());
@@ -551,7 +552,7 @@ fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_move
             _: &purge_win::rm::Locker,
             _: bool,
             _: bool,
-            _: Duration,
+            _: Instant,
         ) -> ShutdownResult {
             self.0.set(self.0.get() + 1);
             panic!("simulated crash inside the shutdown call");
@@ -564,6 +565,7 @@ fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_move
     let offers = [Offer {
         holder,
         refusal: None,
+        service: None,
     }];
     let backend = Crashes(Cell::new(0));
     let request = preselected(vec![quarantine("c-1", &file)], Vec::new());
@@ -627,7 +629,7 @@ fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
         fn refusal(&self, _: &Locker) -> Option<String> {
             None
         }
-        fn shutdown(&self, _: &Locker, _: bool, _: bool, _: Duration) -> ShutdownResult {
+        fn shutdown(&self, _: &Locker, _: bool, _: bool, _: Instant) -> ShutdownResult {
             panic!("replacement passed the post-query identity check")
         }
     }
@@ -644,6 +646,7 @@ fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
     let offers = [Offer {
         holder: backend.0.clone(),
         refusal: None,
+        service: None,
     }];
     let mut actions = Vec::new();
     close_lockers::run(

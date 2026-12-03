@@ -685,6 +685,7 @@ fn broker_prompts_for_only_the_frozen_eligible_holders() {
         Offer {
             holder: first.clone(),
             refusal: None,
+            service: None,
         },
         Offer {
             holder: Locker {
@@ -693,6 +694,7 @@ fn broker_prompts_for_only_the_frozen_eligible_holders() {
                 ..first.clone()
             },
             refusal: Some("Critical".into()),
+            service: None,
         },
     ];
     let p = planned(&rig, &c, &[broker_id()]);
@@ -720,7 +722,9 @@ fn broker_prompts_for_only_the_frozen_eligible_holders() {
         "{text}"
     );
     assert!(
-        text.contains("VendorSvc") && text.contains("PID 42"),
+        text.contains("Stop the service:")
+            && text.contains("VendorSvc")
+            && !text.contains("PID 42"),
         "{text}"
     );
     assert!(!text.contains("Critical sentinel"), "{text}");

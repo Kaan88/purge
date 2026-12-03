@@ -404,14 +404,27 @@ pub struct Locker {
 /// A holder identified for a Leftovers run, and the last recorded closure decision for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LockerAction {
-    /// The name and PID shown, with the service short name when applicable.
+    /// The holder's name and consent-time PID, with the service short name when applicable.
     pub locker: Locker,
-    /// Process creation time in Windows FILETIME ticks.
+    /// Consent-time process creation time in Windows FILETIME ticks.
     pub start_time: u64,
     /// The holder's Windows session.
     pub ts_session: Option<u32>,
+    /// Service stop observations. Presence marks a service-name-bound record. Older records
+    /// and application records use only the process identity above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_stop: Option<ServiceStopObservation>,
     /// What was attempted or established.
     pub disposition: LockerDisposition,
+}
+
+/// The current service process observed at the stop attempt, when Windows reported it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServiceStopObservation {
+    /// Process ID observed before dispatch. SCM reports completion for the service name.
+    pub pid: Option<u32>,
+    /// Creation time, if readable, for the observed PID in Windows FILETIME ticks.
+    pub start_time: Option<u64>,
 }
 
 /// A closure attempt or outcome. Attempt records survive a crash during shutdown.

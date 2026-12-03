@@ -11,7 +11,7 @@
 //! end-to-end run is VM work.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::Instant;
 
 use purge_engine::pipeline::{self, Sources};
 use purge_exec::act_typed::WinPackages;
@@ -79,7 +79,7 @@ impl Shutdown for LiveExec {
         holder: &Locker,
         force: bool,
         admin_tree: bool,
-        timeout: Duration,
+        deadline: Instant,
     ) -> ShutdownResult {
         if !admin_tree && (holder.ts_session.is_none() || holder.ts_session != self.client_session)
         {
@@ -87,7 +87,15 @@ impl Shutdown for LiveExec {
                 "The holder's Windows session could not be matched to the client".into(),
             );
         }
-        RestartManager.shutdown(holder, force, admin_tree, timeout)
+        RestartManager.shutdown(holder, force, admin_tree, deadline)
+    }
+
+    fn stop_service(
+        &self,
+        service: Option<&close_lockers::ServiceApproval>,
+        deadline: Instant,
+    ) -> purge_win::scm::stop::StopResult {
+        RestartManager.stop_service(service, deadline)
     }
 }
 

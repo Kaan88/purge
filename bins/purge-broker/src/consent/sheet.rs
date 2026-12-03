@@ -228,7 +228,8 @@ mod tests {
                 .iter()
                 .any(|line| matches!(line, Block::Attention(text)
             if text.contains(r"Editor\u{202e}\u{a}A") && text.contains(r"\u{301}")
-                && text.contains(r"EditSvc\u{200b}") && text.contains("PID 41")))
+                && text.contains(r"EditSvc\u{200b}") && text.contains("Stop the service:")
+                && !text.contains("PID 41")))
         );
     }
 
@@ -262,7 +263,7 @@ mod tests {
             .map(|page| page.content)
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(contents.matches("(service \"").count(), 35);
+        assert_eq!(contents.matches("Stop the service:").count(), 35);
         let mut capped = samples::all().remove(0).view;
         assert!(!capped.show_closures(names(90)));
         assert!(capped.closing.is_empty());

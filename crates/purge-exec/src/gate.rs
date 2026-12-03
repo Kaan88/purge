@@ -1650,6 +1650,17 @@ pub(crate) struct LockerFile {
 }
 
 impl LockerFile {
+    pub fn tree(&self) -> &str {
+        if self.root_is_dir {
+            &self.root
+        } else {
+            Path::new(&self.root)
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or_default()
+        }
+    }
+
     pub fn matches(&self) -> bool {
         locker_identity(&self.root, self.root_is_dir) == Some(self.root_identity)
             && (!self.root_is_dir
@@ -1665,6 +1676,13 @@ impl LockerFile {
                     BootMove::Allowed
                 ))
     }
+}
+
+pub(crate) fn protected_service_binary(binary: &str, tree: &str) -> bool {
+    !tree.is_empty()
+        && prefix::is_inside(binary, tree)
+        && locker_identity(binary, false).is_some()
+        && matches!(admin_only_ancestors(binary), BootMove::Allowed)
 }
 
 fn locker_identity(path: &str, is_dir: bool) -> Option<FileIdentity> {

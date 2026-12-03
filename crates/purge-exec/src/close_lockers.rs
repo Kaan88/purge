@@ -7,8 +7,11 @@ use purge_guard::deny::DenyList;
 use purge_model::FileTime;
 use purge_model::exec::journal::{FileFacts, ItemFacts};
 use purge_model::exec::op::ExecOp;
-use purge_model::exec::session::{Locker, LockerAction, LockerDisposition, SessionId};
+use purge_model::exec::session::{
+    Locker, LockerAction, LockerDisposition, ServiceStopObservation, SessionId,
+};
 use purge_win::rm::{self, Locker as Holder, RebootReasons, ShutdownResult};
+use purge_win::scm::stop::{self, StopResult};
 
 use crate::gate::{self, GateCtx, GateItem, GateOutcome, LockerFile};
 use crate::journal::JournalError;
@@ -18,6 +21,7 @@ use crate::storage::StorageRoots;
 
 const GRACEFUL_BUDGET: Duration = Duration::from_secs(15);
 const FORCED_BUDGET: Duration = Duration::from_secs(40);
+const DEADLINE: &str = "The shutdown time limit was reached";
 
 /// A holder discovered for a frozen plan, with its eligibility at the time the plan was made.
 #[derive(Debug, Clone)]
@@ -26,6 +30,15 @@ pub struct Offer {
     pub holder: Holder,
     /// Why this holder was excluded from the broker's shutdown consent list, if it was.
     pub refusal: Option<String>,
+    /// The named service's frozen configuration and approved protected tree, when applicable.
+    pub service: Option<ServiceApproval>,
+}
+
+/// Service configuration approved for one protected selected tree.
+#[derive(Debug, Clone)]
+pub struct ServiceApproval {
+    configuration: stop::Configuration,
+    tree: String,
 }
 
 /// Verifies eligibility and closes a single consented holder. Tests implement this without
@@ -42,8 +55,16 @@ pub trait Shutdown {
         holder: &Holder,
         force: bool,
         admin_tree: bool,
-        timeout: Duration,
+        deadline: Instant,
     ) -> ShutdownResult;
+
+    /// Sends the one approved SCM stop, within the same deadline as its discovery.
+    fn stop_service(&self, _service: Option<&ServiceApproval>, _deadline: Instant) -> StopResult {
+        StopResult {
+            process: None,
+            outcome: ShutdownResult::Unconfirmed("The service stop could not be verified".into()),
+        }
+    }
 }
 
 impl Shutdown for RestartManager {
@@ -52,7 +73,7 @@ impl Shutdown for RestartManager {
     }
 
     fn refusal(&self, holder: &Holder) -> Option<String> {
-        rm::shutdown_refusal(holder).map(str::to_owned)
+        rm::shutdown_refusal(holder)
     }
 
     fn shutdown(
@@ -60,9 +81,25 @@ impl Shutdown for RestartManager {
         holder: &Holder,
         force: bool,
         admin_tree: bool,
-        timeout: Duration,
+        deadline: Instant,
     ) -> ShutdownResult {
-        rm::shutdown_holder(holder, force, admin_tree, timeout)
+        rm::shutdown_holder(holder, force, admin_tree, deadline)
+    }
+
+    fn stop_service(&self, service: Option<&ServiceApproval>, deadline: Instant) -> StopResult {
+        let Some(service) = service else {
+            return StopResult {
+                process: None,
+                outcome: ShutdownResult::Unconfirmed(
+                    "The service stop could not be verified".into(),
+                ),
+            };
+        };
+        stop::approved(
+            &service.configuration,
+            |binary| gate::protected_service_binary(binary, &service.tree),
+            deadline,
+        )
     }
 }
 
@@ -119,16 +156,47 @@ pub fn preview(
         })
         .collect();
     let paths = paths(facts.iter());
-    Ok(discover(query, shutdown, &paths)?
+    let found = discover(query, shutdown, &paths, None)?;
+    let trees = paths
+        .iter()
+        .filter(|file| file.matches() && file.admin_only())
+        .map(LockerFile::tree)
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(found
         .into_iter()
         .map(|found| {
-            let refusal = found.refusal(shutdown);
+            let mut refusal = found.refusal(shutdown);
+            let mut service = None;
+            if refusal.is_none()
+                && let Some(name) = &found.holder.service_name
+            {
+                match approve_service(name, &trees) {
+                    Ok(approved) => service = Some(approved),
+                    Err(reason) => refusal = Some(reason),
+                }
+            }
             Offer {
                 holder: found.holder,
                 refusal,
+                service,
             }
         })
         .collect())
+}
+
+fn approve_service(
+    name: &str,
+    trees: &std::collections::BTreeSet<&str>,
+) -> Result<ServiceApproval, String> {
+    let configuration = stop::configuration(name)?;
+    let tree = trees
+        .iter()
+        .find(|tree| gate::protected_service_binary(configuration.executable(), tree))
+        .ok_or("The service binary is outside the selected administrator-only trees")?;
+    Ok(ServiceApproval {
+        configuration,
+        tree: (*tree).to_owned(),
+    })
 }
 
 pub(crate) fn paths<'a>(facts: impl IntoIterator<Item = &'a FileFacts>) -> Vec<LockerFile> {
@@ -173,35 +241,50 @@ fn discover(
     query: &dyn LockerQuery,
     shutdown: &dyn Shutdown,
     paths: &[LockerFile],
+    deadline: Option<Instant>,
 ) -> Result<Vec<Found>, String> {
     // RM only reports membership for a set. Keep protected and writable files in separate
     // sessions so a writable member of a mixed selection cannot authorize a privileged holder.
-    let (protected, writable): (Vec<_>, Vec<_>) = paths
-        .iter()
-        .filter(|file| file.matches())
-        .partition(|file| file.admin_only());
+    let mut protected = Vec::new();
+    let mut writable = Vec::new();
+    for file in paths {
+        check_deadline(deadline)?;
+        if file.matches() {
+            let files = if file.admin_only() {
+                &mut protected
+            } else {
+                &mut writable
+            };
+            files.push(file);
+        }
+    }
     let mut holders = Vec::<Found>::new();
     for (admin_tree, files) in [(true, protected), (false, writable)] {
         if files.is_empty() {
             continue;
         }
         let names: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
+        check_deadline(deadline)?;
         let list = query
             .query(&names)
             .map_err(|error| format!("Restart Manager returned Windows error {}", error.code()))?;
-        if files
-            .iter()
-            .any(|file| !file.matches() || (admin_tree && !file.admin_only()))
-        {
-            return Err("A selected path changed while Windows was checking its holders".into());
+        for file in files {
+            check_deadline(deadline)?;
+            if !file.matches() || (admin_tree && !file.admin_only()) {
+                return Err(
+                    "A selected path changed while Windows was checking its holders".into(),
+                );
+            }
         }
         for mut holder in list.lockers {
+            check_deadline(deadline)?;
             let own_medium = shutdown.identify(&mut holder);
             let critical_service = holder.service_name.is_some()
-                && list.reboot_reasons.has(RebootReasons::CRITICAL_SERVICE);
+                && (holder.kind != rm::LockerKind::Service
+                    || list.reboot_reasons.has(RebootReasons::CRITICAL_SERVICE));
             if let Some(seen) = holders
                 .iter_mut()
-                .find(|seen| seen.holder.same_instance(&holder))
+                .find(|seen| same_target(&seen.holder, &holder))
             {
                 seen.admin_tree |= admin_tree;
                 seen.own_medium &= own_medium;
@@ -217,6 +300,22 @@ fn discover(
         }
     }
     Ok(holders)
+}
+
+fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(DEADLINE.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn same_target(one: &Holder, other: &Holder) -> bool {
+    match (&one.service_name, &other.service_name) {
+        (Some(one), Some(other)) => one.eq_ignore_ascii_case(other),
+        (None, None) => one.same_instance(other),
+        _ => false,
+    }
 }
 
 fn refusal(shutdown: &dyn Shutdown, holder: &Holder) -> Option<String> {
@@ -250,6 +349,10 @@ fn record(holder: &Holder, disposition: LockerDisposition) -> LockerAction {
         locker: display(holder),
         start_time: holder.start_time,
         ts_session: holder.ts_session,
+        service_stop: holder
+            .service_name
+            .as_ref()
+            .map(|_| ServiceStopObservation::default()),
         disposition,
     }
 }
@@ -266,75 +369,86 @@ pub(crate) fn run(
     paths: &[LockerFile],
     log: impl FnMut(LockerAction) -> Result<(), JournalError>,
 ) -> Result<(), JournalError> {
-    run_with(closure, || discover(query, closure.backend, paths), log)
+    run_with(
+        closure,
+        [GRACEFUL_BUDGET, FORCED_BUDGET],
+        |deadline| discover(query, closure.backend, paths, Some(deadline)),
+        log,
+    )
 }
 
 fn run_with(
     closure: Closure<'_>,
-    mut discover: impl FnMut() -> Result<Vec<Found>, String>,
+    [graceful_budget, forced_budget]: [Duration; 2],
+    mut discover: impl FnMut(Instant) -> Result<Vec<Found>, String>,
     mut log: impl FnMut(LockerAction) -> Result<(), JournalError>,
 ) -> Result<(), JournalError> {
-    let initial = match discover() {
-        Ok(found) => found,
-        Err(reason) => {
-            for offer in closure.offers {
-                log(record(&offer.holder, left(&reason)))?;
+    let graceful_deadline = Instant::now() + graceful_budget;
+    let initial =
+        match check_deadline(Some(graceful_deadline)).and_then(|()| discover(graceful_deadline)) {
+            Ok(found) => found,
+            Err(reason) => {
+                for offer in closure.offers {
+                    log(record(&offer.holder, left(&reason)))?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
+        };
     let mut eligible = Vec::new();
     for found in &initial {
         let holder = &found.holder;
         let offer = closure
             .offers
             .iter()
-            .find(|offer| offer.holder.same_instance(holder));
+            .find(|offer| same_target(&offer.holder, holder));
         let reason = match offer {
             _ if !closure.close => Some("Closure was not approved for this run".into()),
             None => Some("This holder was not on the approved list".into()),
             Some(offer) => offer
                 .refusal
                 .clone()
+                .or_else(|| check_deadline(Some(graceful_deadline)).err())
                 .or_else(|| found.refusal(closure.backend)),
         };
         if let Some(reason) = reason {
-            log(record(holder, left(reason)))?;
+            log(record(
+                offer.map_or(holder, |offer| &offer.holder),
+                left(reason),
+            ))?;
         } else if let Some(offer) = offer {
-            eligible.push(&offer.holder);
+            eligible.push(offer);
         }
     }
     for offer in closure.offers {
         if !initial
             .iter()
-            .any(|found| offer.holder.same_instance(&found.holder))
+            .any(|found| same_target(&offer.holder, &found.holder))
         {
-            log(record(
-                &offer.holder,
-                left("This instance no longer holds a selected file"),
-            ))?;
+            log(record(&offer.holder, left(no_membership(&offer.holder))))?;
         }
     }
 
     let mut late = Vec::<Holder>::new();
-    let mut refresh = |approved: &Holder| -> Result<Found, String> {
-        let current = discover()?;
+    let mut refresh = |approved: &Holder, deadline| -> Result<Found, String> {
+        check_deadline(Some(deadline))?;
+        let current = discover(deadline)?;
+        check_deadline(Some(deadline))?;
         for found in &current {
             let holder = &found.holder;
-            if !initial.iter().any(|old| old.holder.same_instance(holder))
+            if !initial.iter().any(|old| same_target(&old.holder, holder))
                 && !closure
                     .offers
                     .iter()
-                    .any(|offer| offer.holder.same_instance(holder))
-                && !late.iter().any(|old| old.same_instance(holder))
+                    .any(|offer| same_target(&offer.holder, holder))
+                && !late.iter().any(|old| same_target(old, holder))
             {
                 late.push(holder.clone());
             }
         }
         let found = current
             .into_iter()
-            .find(|found| approved.same_instance(&found.holder))
-            .ok_or("This instance no longer holds a selected file")?;
+            .find(|found| same_target(approved, &found.holder))
+            .ok_or_else(|| no_membership(approved))?;
         if let Some(reason) = found.refusal(closure.backend) {
             return Err(reason);
         }
@@ -342,47 +456,65 @@ fn run_with(
     };
 
     let mut retry = Vec::new();
-    for (force, budget) in [(false, GRACEFUL_BUDGET), (true, FORCED_BUDGET)] {
-        let started = Instant::now();
-        for approved in std::mem::take(&mut eligible) {
+    for force in [false, true] {
+        let deadline = if force {
+            Instant::now() + forced_budget
+        } else {
+            graceful_deadline
+        };
+        for offer in std::mem::take(&mut eligible) {
+            let approved = &offer.holder;
             // The previous attempt can release another holder's file or give it to a new
             // instance. Refresh membership and the trust class before each individual action.
-            let found = match refresh(approved) {
+            let found = match refresh(approved, deadline) {
                 Ok(found) => found,
                 Err(reason) => {
                     log(record(approved, left(reason)))?;
                     continue;
                 }
             };
-            let Some(remaining) = budget.checked_sub(started.elapsed()) else {
-                log(record(
-                    approved,
-                    left("The shutdown time limit was reached"),
-                ))?;
+            if let Err(reason) = check_deadline(Some(deadline)) {
+                log(record(approved, left(reason)))?;
                 continue;
-            };
+            }
             log(record(approved, LockerDisposition::Attempting { force }))?;
-            let disposition =
-                match closure
+            let (outcome, process) = if let Err(reason) = check_deadline(Some(deadline)) {
+                (ShutdownResult::Unconfirmed(reason), None)
+            } else if approved.service_name.is_some() {
+                let result = closure
                     .backend
-                    .shutdown(&found.holder, force, found.admin_tree, remaining)
+                    .stop_service(offer.service.as_ref(), deadline);
+                (result.outcome, result.process)
+            } else {
+                (
+                    closure
+                        .backend
+                        .shutdown(&found.holder, force, found.admin_tree, deadline),
+                    None,
+                )
+            };
+            let disposition = match outcome {
+                ShutdownResult::Closed if force => LockerDisposition::Forced,
+                ShutdownResult::Closed => LockerDisposition::Graceful,
+                ShutdownResult::AskedStillRunning(_)
+                    if !force
+                        && found.holder.service_name.is_none()
+                        && found.holder.kind != rm::LockerKind::Service =>
                 {
-                    ShutdownResult::Closed if force => LockerDisposition::Forced,
-                    ShutdownResult::Closed => LockerDisposition::Graceful,
-                    ShutdownResult::StillRunning(_)
-                        if !force
-                            && found.holder.service_name.is_none()
-                            && found.holder.kind != rm::LockerKind::Service =>
-                    {
-                        retry.push(approved);
-                        continue;
-                    }
-                    ShutdownResult::StillRunning(reason) | ShutdownResult::Unconfirmed(reason) => {
-                        left(reason)
-                    }
-                    ShutdownResult::Unresolved(reason) => LockerDisposition::Unresolved { reason },
-                };
-            log(record(approved, disposition))?;
+                    retry.push(offer);
+                    continue;
+                }
+                ShutdownResult::AskedStillRunning(reason) | ShutdownResult::Unconfirmed(reason) => {
+                    left(reason)
+                }
+                ShutdownResult::Unresolved(reason) => LockerDisposition::Unresolved { reason },
+            };
+            let mut action = record(approved, disposition);
+            if let Some(observed) = &mut action.service_stop {
+                observed.pid = process.map(|(pid, _)| pid);
+                observed.start_time = process.and_then(|(_, start_time)| start_time);
+            }
+            log(action)?;
         }
         eligible = std::mem::take(&mut retry);
     }
@@ -393,6 +525,14 @@ fn run_with(
         ))?;
     }
     Ok(())
+}
+
+fn no_membership(holder: &Holder) -> &'static str {
+    if holder.service_name.is_some() {
+        "This service no longer holds a selected file"
+    } else {
+        "This instance no longer holds a selected file"
+    }
 }
 
 #[cfg(test)]
@@ -420,14 +560,24 @@ mod tests {
             holder: &Holder,
             force: bool,
             _: bool,
-            timeout: Duration,
+            deadline: Instant,
         ) -> ShutdownResult {
-            assert!(!timeout.is_zero());
+            assert!(Instant::now() < deadline);
             self.0.borrow_mut().push((holder.pid, force));
-            if holder.app_name == "Hanging" && !force {
-                ShutdownResult::StillRunning("Timed out".into())
-            } else {
-                ShutdownResult::Closed
+            match (holder.app_name.as_str(), force) {
+                ("Hanging", false) => ShutdownResult::AskedStillRunning("App did not exit".into()),
+                ("Cancelled", false) => {
+                    ShutdownResult::Unconfirmed("Windows cancelled the request".into())
+                }
+                _ => ShutdownResult::Closed,
+            }
+        }
+
+        fn stop_service(&self, _: Option<&ServiceApproval>, _: Instant) -> StopResult {
+            self.0.borrow_mut().push((4200, false));
+            StopResult {
+                process: Some((4200, Some(99))),
+                outcome: ShutdownResult::Closed,
             }
         }
     }
@@ -457,6 +607,7 @@ mod tests {
             .map(|holder| Offer {
                 refusal: None,
                 holder,
+                service: None,
             })
             .collect::<Vec<_>>();
         let closure = Closure {
@@ -467,7 +618,8 @@ mod tests {
         let mut events = Vec::new();
         run_with(
             closure,
-            || {
+            [GRACEFUL_BUDGET, FORCED_BUDGET],
+            |_| {
                 Ok(lists
                     .pop_front()
                     .unwrap()
@@ -488,6 +640,73 @@ mod tests {
         .unwrap();
         assert!(lists.is_empty());
         (events, backend.0.into_inner())
+    }
+
+    #[test]
+    fn a_service_restart_keeps_one_named_outcome_with_both_observations() {
+        let approved = Holder {
+            service_name: Some("VendorSvc".into()),
+            ..holder(4100, "Vendor Service", LockerKind::Service)
+        };
+        let restarted = Holder {
+            pid: 4200,
+            start_time: 99,
+            ..approved.clone()
+        };
+        let (events, calls) = exercise(
+            vec![approved],
+            vec![vec![restarted.clone()], vec![restarted]],
+            true,
+        );
+        assert_eq!(calls, [(4200, false)]);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].locker, events[1].locker);
+        assert_eq!(events[1].locker.service.as_deref(), Some("VendorSvc"));
+        assert_eq!(events[1].locker.pid, 4100);
+        assert_eq!(events[1].start_time, 18);
+        assert_eq!(
+            events[1].service_stop,
+            Some(ServiceStopObservation {
+                pid: Some(4200),
+                start_time: Some(99)
+            })
+        );
+        assert_eq!(events[1].disposition, LockerDisposition::Graceful);
+    }
+
+    #[test]
+    fn an_unconfirmed_graceful_attempt_is_reported_without_a_forced_pass() {
+        let app = holder(2301, "Cancelled", LockerKind::MainWindow);
+        let (events, calls) = exercise(vec![app.clone()], vec![vec![app.clone()], vec![app]], true);
+        assert_eq!(calls, [(2301, false)]);
+        assert_eq!(events[1].disposition, left("Windows cancelled the request"));
+    }
+
+    #[test]
+    fn an_expired_pass_skips_discovery_entirely() {
+        let backend = FakeRm::default();
+        let offers = [Offer {
+            holder: holder(1234, "App", LockerKind::MainWindow),
+            refusal: None,
+            service: None,
+        }];
+        let mut events = Vec::new();
+        run_with(
+            Closure {
+                offers: &offers,
+                close: true,
+                backend: &backend,
+            },
+            [Duration::ZERO, FORCED_BUDGET],
+            |_| panic!("expired pass refreshed membership"),
+            |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(backend.0.borrow().is_empty());
+        assert_eq!(events[0].disposition, left(DEADLINE));
     }
 
     #[test]

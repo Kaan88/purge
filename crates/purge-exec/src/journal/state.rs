@@ -392,7 +392,7 @@ pub struct JournalState {
     open_group_intents: u32,
     open_intents: u32,
     counts: OutcomeCounts,
-    locker_actions: BTreeMap<(u32, u64, Option<u32>, Option<String>), LockerAction>,
+    locker_actions: BTreeMap<LockerKey, LockerAction>,
     /// The free text of each op's last `undo_conflict` or `undo_done`, while that record is where its
     /// undo stands.
     undo_details: BTreeMap<OpId, String>,
@@ -404,8 +404,19 @@ pub struct JournalState {
     unconfirmed: BTreeSet<OpId>,
 }
 
-fn locker_key(action: &LockerAction) -> (u32, u64, Option<u32>, Option<String>) {
-    (
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LockerKey {
+    Instance(u32, u64, Option<u32>, Option<String>),
+    Service(String),
+}
+
+fn locker_key(action: &LockerAction) -> LockerKey {
+    if action.service_stop.is_some()
+        && let Some(name) = &action.locker.service
+    {
+        return LockerKey::Service(name.to_ascii_lowercase());
+    }
+    LockerKey::Instance(
         action.locker.pid,
         action.start_time,
         action.ts_session,
@@ -1053,5 +1064,46 @@ impl JournalState {
             return Err(Violation::ReconcileMismatch(r.op));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purge_model::exec::session::{Locker, ServiceStopObservation};
+
+    #[test]
+    fn service_name_keys_new_observations_and_the_legacy_shape_still_uses_the_instance() {
+        let mut action = LockerAction {
+            locker: Locker {
+                pid: 11,
+                name: "Vendor Service".into(),
+                service: Some("VendorSvc".into()),
+            },
+            start_time: 32,
+            ts_session: Some(0),
+            disposition: LockerDisposition::Attempting { force: false },
+            service_stop: Some(ServiceStopObservation::default()),
+        };
+        let attempted = locker_key(&action);
+        action.locker.service = Some("vendorsvc".into());
+        action.service_stop = Some(ServiceStopObservation {
+            pid: Some(22),
+            start_time: Some(64),
+        });
+        action.disposition = LockerDisposition::Graceful;
+        assert_eq!(locker_key(&action), attempted);
+        assert_eq!(
+            serde_json::from_value::<LockerAction>(serde_json::to_value(&action).unwrap()).unwrap(),
+            action
+        );
+
+        let mut legacy = serde_json::to_value(&action).unwrap();
+        legacy.as_object_mut().unwrap().remove("service_stop");
+        let mut legacy: LockerAction = serde_json::from_value(legacy).unwrap();
+        let before = locker_key(&legacy);
+        legacy.locker.pid = 22;
+        assert_ne!(locker_key(&legacy), before);
+        assert_ne!(before, attempted);
     }
 }

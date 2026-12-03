@@ -62,7 +62,7 @@ pub(crate) fn closure_lines(holders: impl IntoIterator<Item = Locker>) -> Option
         let pid = locker.pid;
         let name = name.text;
         let line = match service {
-            Some(service) => format!("{name} (service {}, PID {pid})", service.text),
+            Some(service) => format!("Stop the service: {name} ({})", service.text),
             None => format!("{name} (PID {pid})"),
         };
         chars += 1 + line
