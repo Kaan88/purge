@@ -14,7 +14,7 @@ use crate::layouts::{FILE_NAME_DELETE, KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGIS
 use crate::raw::{Guid, RawEvent};
 use crate::record::Reader;
 use crate::reduce::{Config, MAX_FILE_NAME_MEMORY, Reducer, reduce};
-use crate::store::{MAX_MEMORY, eq_fold};
+use crate::store::{MAX_MEMORY, Mem, eq_fold};
 use crate::tree::{Root, Rules};
 
 const VOL: &str = r"\Device\HarddiskVolume3";
@@ -492,6 +492,54 @@ fn a_rename_requires_a_member_name_create_with_the_same_key_and_destination() {
 }
 
 #[test]
+fn only_the_renaming_process_and_thread_can_confirm_creation() {
+    let source = v(r"Tool\app.dll");
+    let destination = v(r"Temp\app.dll");
+    let child = fixture::start(ROOT, AU, 80, ROOT, &v(r"Program Files\Tool\Au_.exe"));
+    let created = fixture::new_file(ROOT, &source, false);
+    let named = fixture::name(ROOT, 7, &source);
+    let rename = fixture::rename(ROOT, 7, &destination);
+    let stop = fixture::stop(ROOT, 50);
+    let child_confirmation = fixture::name(AU, 7, &destination);
+    let doc = reduce(
+        config(),
+        [
+            child.raw(),
+            created.raw(),
+            named.raw(),
+            rename.raw(),
+            stop.raw(),
+            child_confirmation.raw(),
+        ],
+        0,
+        &all_gone,
+    );
+    assert_eq!(doc.processes, 2);
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\app.dll");
+
+    // The original thread can supply NameDelete without authorizing a different thread to confirm.
+    let deleted = fixture::name_delete(ROOT, 7, &source);
+    let confirmation = fixture::name(ROOT, 7, &destination);
+    let mut other_thread = confirmation.raw();
+    other_thread.tid += 1;
+    let doc = reduce(
+        config(),
+        [
+            created.raw(),
+            named.raw(),
+            rename.raw(),
+            deleted.raw(),
+            other_thread,
+        ],
+        0,
+        &all_gone,
+    );
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\app.dll");
+}
+
+#[test]
 fn name_delete_supplies_a_rename_source_across_events_of_other_keys() {
     let source = v(r"Tool\app.dll");
     let destination = v(r"Temp\a.dll");
@@ -526,6 +574,60 @@ fn a_recovered_created_source_can_inherit_creation() {
     );
     assert_eq!(doc.created.len(), 2);
     assert_eq!(doc.created[1].target.path(), r"C:\Temp\a.dll");
+    assert!(doc.cleared.is_empty());
+}
+
+#[test]
+fn creating_a_replacement_does_not_change_the_rename_source_snapshot() {
+    let source = v(r"Tool\app.dll");
+    let destination = v(r"Temp\app.dll");
+    let rename = fixture::rename(ROOT, 7, &destination);
+    let deleted = fixture::name_delete(ROOT, 7, &source);
+    let confirmation = fixture::name(ROOT, 7, &destination);
+    let replacement = fixture::new_file(ROOT, &source, false);
+    let replacement_tid = fixture::tid(ROOT) + 1;
+    let replacement_payload = fixture::payload(
+        replacement.layout,
+        8,
+        &[
+            ("IssuingThreadId", V::N(u64::from(replacement_tid))),
+            ("CreateOptions", V::N(0x40)),
+            ("FileName", V::S(&source)),
+        ],
+    );
+    let mut replacement = replacement.raw();
+    replacement.tid = replacement_tid;
+    replacement.payload = &replacement_payload;
+    let probes = Cell::new(0);
+    let doc = reduce(
+        config(),
+        [rename.raw(), replacement, deleted.raw(), confirmation.raw()],
+        0,
+        &|target| {
+            probes.set(probes.get() + 1);
+            assert_eq!(target.path(), r"C:\Tool\app.dll");
+            true // The replacement still exists.
+        },
+    );
+    assert_eq!(probes.get(), 1);
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\app.dll");
+    assert!(doc.cleared.is_empty());
+}
+
+#[test]
+fn a_recovered_created_source_still_needs_name_create_at_the_destination() {
+    let source = v(r"Tool\app.dll");
+    let doc = run(
+        &[
+            fixture::new_file(ROOT, &source, false),
+            fixture::rename(ROOT, 7, &v(r"Temp\app.dll")),
+            fixture::name_delete(ROOT, 7, &source),
+        ],
+        0,
+    );
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\app.dll");
     assert!(doc.cleared.is_empty());
 }
 
@@ -582,6 +684,49 @@ fn an_intervening_event_for_the_key_cancels_source_recovery() {
 }
 
 #[test]
+fn an_unreadable_key_cancels_pending_source_recovery_and_creation() {
+    let source = v(r"Tool\original.dll");
+    let destination = v(r"Temp\renamed.dll");
+    let recovered = fixture::name_delete(ROOT, 7, &source);
+    let mut unreadable = recovered.raw();
+    unreadable.version += 1;
+    let rename = fixture::rename(ROOT, 7, &destination);
+
+    for event in [
+        unreadable,
+        RawEvent {
+            payload: &[],
+            ..recovered.raw()
+        },
+    ] {
+        let doc = reduce(config(), [rename.raw(), event, recovered.raw()], 0, &|t| {
+            panic!("an unreadable key must disarm source recovery: {t:?}")
+        });
+        assert!(doc.cleared.is_empty());
+
+        // This second key is already waiting for NameCreate after a matched NameDelete.
+        let created = fixture::new_file(ROOT, &source, false);
+        let rename_second = fixture::rename(ROOT, 8, &destination);
+        let delete_second = fixture::name_delete(ROOT, 8, &source);
+        let confirm_second = fixture::name(ROOT, 8, &destination);
+        let doc = reduce(
+            config(),
+            [
+                created.raw(),
+                rename_second.raw(),
+                delete_second.raw(),
+                event,
+                confirm_second.raw(),
+            ],
+            0,
+            &all_gone,
+        );
+        assert_eq!(doc.created.len(), 1);
+        assert_eq!(doc.created[0].target.path(), r"C:\Tool\original.dll");
+    }
+}
+
+#[test]
 fn a_conflicting_name_delete_discards_both_sources() {
     let stale = v(r"Tool\stale.dll");
     let destination = v(r"Temp\a.dll");
@@ -602,6 +747,56 @@ fn a_conflicting_name_delete_discards_both_sources() {
         assert!(doc.cleared.is_empty());
         assert_eq!(doc.created.len(), usize::from(created));
     }
+}
+
+#[test]
+fn an_unmapped_rename_destination_still_checks_for_conflicting_sources() {
+    let events = [
+        fixture::name(ROOT, 7, &v(r"Tool\stale.dll")),
+        fixture::rename(ROOT, 7, r"\Device\Unmapped\renamed.dll"),
+        fixture::name_delete(ROOT, 7, &v(r"Other\actual.dll")),
+    ];
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        panic!("conflicting sources must not be probed: {t:?}");
+    });
+    assert!(doc.cleared.is_empty());
+    assert_eq!(doc.unresolved, 1); // The destination is unmapped.
+}
+
+#[test]
+fn the_destination_stays_charged_while_recovering_the_source() {
+    let mut reducer = Reducer::new(config());
+    let destination = r"Temp\moved.dll";
+    let source = r"Tool\original.dll";
+    reducer.push(&fixture::rename(ROOT, 7, &v(destination)).raw());
+    let destination_cost = Mem::cost(&format!(r"C:\{destination}"));
+    let source_cost = Mem::cost(&format!(r"C:\{source}"));
+    assert_eq!(reducer.memory_used(), 2 * destination_cost); // Pending and moved-in paths.
+
+    let free = source_cost - 1;
+    let mut fill = MAX_FILE_NAME_MEMORY - reducer.memory_used() - free;
+    let base = Mem::cost(r"C:\Temp\");
+    for key in 8.. {
+        let cost = if fill <= 30_000 + base {
+            fill
+        } else {
+            (fill - base - 1).min(30_000)
+        };
+        let path = v(&format!(r"Temp\{}", "x".repeat(cost - base)));
+        reducer.push(&fixture::name(ROOT, key, &path).raw());
+        fill -= cost;
+        if fill == 0 {
+            break;
+        }
+    }
+    assert_eq!(reducer.memory_used(), MAX_FILE_NAME_MEMORY - free);
+    assert!(free < source_cost && free + destination_cost >= source_cost);
+    reducer.push(&fixture::name_delete(ROOT, 7, &v(source)).raw());
+    let doc = reducer.finish(0, &|t| {
+        panic!("the live destination leaves no room for {t:?}")
+    });
+    assert!(doc.cleared.is_empty());
+    assert_eq!(doc.state, TraceState::Watched);
 }
 
 #[test]

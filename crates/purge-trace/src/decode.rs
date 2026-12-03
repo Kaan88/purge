@@ -135,28 +135,38 @@ enum Val {
     Other,
 }
 
+pub(crate) enum FileEventKey {
+    NotKeyed,
+    Unreadable,
+    Key(u64),
+}
+
 /// Reads only the file key to invalidate cached names and advance pending renames, including on
 /// events from outside the tree. Unsubscribed FileIO events can also occur in replay streams.
-pub(crate) fn file_event_key(raw: &RawEvent<'_>) -> Option<u64> {
+pub(crate) fn file_event_key(raw: &RawEvent<'_>) -> FileEventKey {
     use layouts::{FILE_NAME_CREATE, FILE_NAME_DELETE, KERNEL_FILE};
 
     if raw.provider != KERNEL_FILE {
-        return None;
+        return FileEventKey::NotKeyed;
     }
     let preceding_pointers = match (raw.id, raw.version) {
         (FILE_NAME_CREATE | FILE_NAME_DELETE, 0) => 0,
         (13..=23 | 25..=29, 0) => 3,
         (13..=23 | 25..=29 | 31..=34, 1) => 2,
-        _ => return None,
+        (FILE_NAME_CREATE | FILE_NAME_DELETE | 13..=23 | 25..=29 | 31..=34, _) => {
+            return FileEventKey::Unreadable;
+        }
+        _ => return FileEventKey::NotKeyed,
     };
     // Read/Write have a fixed-width ByteOffset before the pointers.
     let byte_offset = if matches!(raw.id, 15..=16) { 8 } else { 0 };
     let mut pos = byte_offset + preceding_pointers * usize::from(raw.pointer_size);
-    match raw.pointer_size {
-        4 => Some(u64::from(u32::from_le_bytes(take(raw.payload, &mut pos)?))),
-        8 => Some(u64::from_le_bytes(take(raw.payload, &mut pos)?)),
+    let key = match raw.pointer_size {
+        4 => take(raw.payload, &mut pos).map(|bytes| u64::from(u32::from_le_bytes(bytes))),
+        8 => take(raw.payload, &mut pos).map(u64::from_le_bytes),
         _ => None,
-    }
+    };
+    key.map_or(FileEventKey::Unreadable, FileEventKey::Key)
 }
 
 /// The source name in a matching member's NameDelete. Other NameDelete events need only their key.

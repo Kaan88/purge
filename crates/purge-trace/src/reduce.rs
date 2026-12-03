@@ -5,7 +5,8 @@
 //!
 //! - `created`: a file or directory of a `CreateNewFile`, a key of a successful `CreateKey` with
 //!   disposition "created new", the destination named by `SetLinkPath`, and a rename destination
-//!   whose source is in `created` and whose destination is confirmed by a member `NameCreate`.
+//!   whose source was in `created` at `RenamePath` and whose destination is confirmed by a
+//!   same-key `NameCreate` from the renaming process and thread.
 //! - `cleared`: the direct parent of each file, directory, key or value the tree removed, with how
 //!   many distinct direct children went. Each `DeletePath` of class 13 or 64 is a request,
 //!   regardless of `ExtraInformation`. A rename source can come from an earlier member
@@ -53,7 +54,7 @@ use purge_model::{
     TraceReason, TraceRoute, TraceSchema, TraceState, TraceTarget,
 };
 
-use crate::decode::{Event, decode, deleted_file_name, file_event_key};
+use crate::decode::{Event, FileEventKey, decode, deleted_file_name, file_event_key};
 use crate::keys::KeyTable;
 use crate::layouts::{
     FILE_NAME_CREATE, FILE_NAME_DELETE, FILE_RENAME_PATH, KERNEL_FILE, KERNEL_PROCESS,
@@ -133,15 +134,16 @@ struct MovedIn {
 
 #[derive(Debug)]
 struct RenameSource {
-    pid: u32,
-    tid: u32,
     cached: Option<TraceTarget>,
-    created: bool,
+    /// The creation index is append-only, so its length captures the state at RenamePath.
+    created_count: usize,
 }
 
 #[derive(Debug)]
 struct PendingRename {
-    destination: TraceTarget,
+    destination: Option<TraceTarget>,
+    pid: u32,
+    tid: u32,
     by: Arc<str>,
     /// When absent, NameDelete has established a created source and only NameCreate can follow.
     source: Option<RenameSource>,
@@ -149,7 +151,7 @@ struct PendingRename {
 
 impl PendingRename {
     fn cost(&self) -> usize {
-        Mem::cost(self.destination.path())
+        Mem::cost(self.destination.as_ref().map_or("", TraceTarget::path))
             + self
                 .source
                 .as_ref()
@@ -261,7 +263,15 @@ impl Reducer {
         let by = self.tree.member(raw.pid).cloned();
         // A file key is reusable. All name notifications invalidate the previous name, even if
         // the issuing process is foreign or the payload ends before the name can be decoded.
-        let file_key = file_event_key(raw);
+        let file_key = match file_event_key(raw) {
+            FileEventKey::Key(key) => Some(key),
+            FileEventKey::NotKeyed => None,
+            FileEventKey::Unreadable => {
+                // This event could have been next for any pending key.
+                self.discard_pending_renames();
+                None
+            }
+        };
         let name_event = matches!(raw.id, FILE_NAME_CREATE | FILE_NAME_DELETE);
         if let Some(key) = file_key
             && (name_event || (raw.id == FILE_RENAME_PATH && by.is_none()))
@@ -281,7 +291,6 @@ impl Reducer {
         if let Some(key) = file_key
             && let Some(rename) = self.pending_renames.remove(&key)
         {
-            self.refund_file_names(rename.cost());
             self.follow_rename(key, rename, raw, by.as_ref(), event.as_ref());
         }
         let Some(event) = event else {
@@ -461,35 +470,31 @@ impl Reducer {
         destination: Option<&str>,
         by: Arc<str>,
     ) {
-        let Some(destination) = self.file_target(destination) else {
-            if let Some(source) = cached {
-                self.remove(source, by);
+        let destination = self.file_target(destination);
+        if let Some(destination) = &destination {
+            if cached
+                .as_ref()
+                .is_some_and(|source| eq_fold(source.path(), destination.path()))
+            {
+                return;
             }
-            return;
-        };
-        if cached
-            .as_ref()
-            .is_some_and(|source| eq_fold(source.path(), destination.path()))
-        {
+            self.remember_moved_in(destination.clone());
+        } else if cached.is_none() {
             return;
         }
-        self.remember_moved_in(destination.clone());
-        let source = RenameSource {
+        let rename = PendingRename {
+            destination,
             pid: raw.pid,
             tid: raw.tid,
-            created: cached
-                .as_ref()
-                .is_some_and(|target| self.created_file(target)),
-            cached,
+            by,
+            source: Some(RenameSource {
+                cached,
+                created_count: self.created.len(),
+            }),
         };
-        self.remember_rename(
-            key,
-            PendingRename {
-                destination,
-                by,
-                source: Some(source),
-            },
-        );
+        if key != 0 && self.charge_file_name(rename.cost()) {
+            self.pending_renames.insert(key, rename);
+        }
     }
 
     fn follow_rename(
@@ -500,67 +505,77 @@ impl Reducer {
         member: Option<&Arc<str>>,
         event: Option<&Event>,
     ) {
+        let mut charge = rename.cost();
+        // The image Arc is unique to the live member, including across PID reuse.
+        let own_thread = raw.pid == rename.pid
+            && raw.tid == rename.tid
+            && member.is_some_and(|image| Arc::ptr_eq(image, &rename.by));
         if let Some(source) = rename.source.take() {
-            // The image Arc is unique to the live member, including across PID reuse.
-            let own_delete = raw.id == FILE_NAME_DELETE
-                && raw.pid == source.pid
-                && raw.tid == source.tid
-                && member.is_some_and(|image| Arc::ptr_eq(image, &rename.by));
-            let mut created = source.created;
-            if own_delete {
-                let Some(deleted) = self.mapped_file(deleted_file_name(raw).as_deref()) else {
-                    return;
-                };
-                if eq_fold(deleted.path(), rename.destination.path())
-                    || source
-                        .cached
-                        .as_ref()
-                        .is_some_and(|cached| !eq_fold(cached.path(), deleted.path()))
-                {
-                    return;
-                }
-                if source.cached.is_none() {
-                    let cost = Mem::cost(deleted.path());
-                    if !self.charge_file_name(cost) {
-                        return;
-                    }
-                    created = self.created_file(&deleted);
-                    self.refund_file_names(cost);
-                    if !created {
-                        self.remove(deleted, rename.by);
-                        return;
-                    }
-                }
-            }
-            if !created {
-                if let Some(cached) = source.cached {
-                    self.remove(cached, rename.by);
-                }
+            let own_delete = own_thread && raw.id == FILE_NAME_DELETE;
+            let resolved = if own_delete {
+                self.rename_source_from_delete(raw, rename.destination.as_ref(), source.cached)
+            } else {
+                source.cached.map(|cached| (cached, 0))
+            };
+            let Some((target, recovered_charge)) = resolved else {
+                self.refund_file_names(charge);
+                return;
+            };
+            charge += recovered_charge;
+            if !self.was_created(&target, source.created_count) {
+                self.refund_file_names(charge);
+                self.remove_existing(target, rename.by);
                 return;
             }
-            if own_delete {
-                self.remember_rename(key, rename);
+            if own_delete && rename.destination.is_some() {
+                // Keep the destination's original charge while waiting for NameCreate.
+                self.refund_file_names(charge - rename.cost());
+                self.pending_renames.insert(key, rename);
                 return;
             }
         }
-        if let Some(Event::FileName { name, .. }) = event
+        self.refund_file_names(charge);
+        if own_thread
+            && let Some(destination) = rename.destination
+            && let Some(Event::FileName { name, .. }) = event
             && let Some(target) = self.mapped_file(name.as_deref())
-            && eq_fold(target.path(), rename.destination.path())
+            && eq_fold(target.path(), destination.path())
         {
-            self.add_created(rename.destination, rename.by);
+            self.add_created(destination, rename.by);
         }
     }
 
-    fn created_file(&self, target: &TraceTarget) -> bool {
+    fn rename_source_from_delete(
+        &mut self,
+        raw: &RawEvent<'_>,
+        destination: Option<&TraceTarget>,
+        cached: Option<TraceTarget>,
+    ) -> Option<(TraceTarget, usize)> {
+        let deleted = self.mapped_file(deleted_file_name(raw).as_deref())?;
+        if destination.is_some_and(|dest| eq_fold(deleted.path(), dest.path())) {
+            return None;
+        }
+        if let Some(cached) = cached {
+            return eq_fold(cached.path(), deleted.path()).then_some((cached, 0));
+        }
+        // A recovered source alone needs a canonical destination to prove the paths differ.
+        destination?;
+        let cost = Mem::cost(deleted.path());
+        self.charge_file_name(cost).then_some((deleted, cost))
+    }
+
+    fn was_created(&self, target: &TraceTarget, created_count: usize) -> bool {
         self.created_ix
-            .find(&self.created, false, target.path())
-            .is_some()
+            .find(&self.created, is_key(target), target.path())
+            .is_some_and(|ix| (ix as usize) < created_count)
     }
 
-    fn remember_rename(&mut self, key: u64, rename: PendingRename) {
-        if key != 0 && self.charge_file_name(rename.cost()) {
-            self.pending_renames.insert(key, rename);
-        }
+    fn discard_pending_renames(&mut self) {
+        let cost = std::mem::take(&mut self.pending_renames)
+            .into_values()
+            .map(|rename| rename.cost())
+            .sum();
+        self.refund_file_names(cost);
     }
 
     fn take_file_name(&mut self, file_key: u64) -> Option<TraceTarget> {
@@ -603,12 +618,9 @@ impl Reducer {
                 .file_names
                 .drain()
                 .map(|(_, t)| Mem::cost(t.path()))
-                .sum::<usize>()
-                + std::mem::take(&mut self.pending_renames)
-                    .into_values()
-                    .map(|rename| rename.cost())
-                    .sum::<usize>();
+                .sum();
             self.refund_file_names(reclaimed);
+            self.discard_pending_renames();
             if !self.charge_file_name(cost) {
                 self.untracked_moves = true;
                 return;
@@ -698,16 +710,18 @@ impl Reducer {
 
     /// `target` counts at the end if absent and the tree did not create or move it into place.
     fn remove(&mut self, target: TraceTarget, by: Arc<str>) {
+        if !self.was_created(&target, self.created.len()) {
+            self.remove_existing(target, by);
+        }
+    }
+
+    fn remove_existing(&mut self, target: TraceTarget, by: Arc<str>) {
         let key = is_key(&target);
-        if self
-            .created_ix
-            .find(&self.created, key, target.path())
-            .is_some()
-            || (!key
-                && self
-                    .moved_in_ix
-                    .find(&self.moved_in, false, target.path())
-                    .is_some())
+        if !key
+            && self
+                .moved_in_ix
+                .find(&self.moved_in, false, target.path())
+                .is_some()
         {
             return;
         }
@@ -754,11 +768,11 @@ impl Reducer {
             self.refund_file_names(rename.cost());
             if let Some(RenameSource {
                 cached: Some(source),
-                created: false,
-                ..
+                created_count,
             }) = rename.source
+                && !self.was_created(&source, created_count)
             {
-                self.remove(source, rename.by);
+                self.remove_existing(source, rename.by);
             }
         }
         let mut doc = TraceDoc {
