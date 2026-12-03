@@ -20,18 +20,20 @@
 
 use std::sync::Arc;
 
+use purge_exec::close_lockers::{self, Offer};
 use purge_exec::plan_in::{self, BoundPlan, ExecRequest, ExecSettings, PlanRefusal, Selection};
 use purge_model::exec::op::Sha256Hex;
 use purge_model::{Band, Candidate, CandidateId, Fingerprint, ProgramId};
 use purge_rpc::error::{ErrorData, ErrorObject, Refusal};
 use purge_rpc::methods::{
-    AttentionItem, AttentionReason, CandidateRef, ConfirmCode, PlanCounts, PlanCreateParams,
-    PlanCreated, PlanId, ScanId, UninstallSessionId, Warning,
+    AttentionItem, AttentionReason, CandidateRef, ConfirmCode, LockerOffer, PlanCounts,
+    PlanCreateParams, PlanCreated, PlanId, ScanId, UninstallSessionId, Warning,
 };
 use purge_rpc::timing::TimingName;
 use serde_json::Value;
 
 use crate::consent::view::{self, Facts, Reason};
+use crate::execute::ExecBackend;
 use crate::scan::{Scan, check_unique, display_name, item_kind};
 use crate::serve::Ctx;
 use crate::session::Tables;
@@ -66,6 +68,8 @@ pub struct Plan {
     pub attention: Vec<AttentionItem>,
     /// The scan's warnings.
     pub warnings: Vec<Warning>,
+    /// The original broker-owned holder identities sealed with this one-use plan.
+    pub lockers: Vec<Offer>,
 }
 
 impl Plan {
@@ -89,6 +93,7 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
     flow: &Flow,
     ctx: &Ctx<'_, H>,
     params: PlanCreateParams,
+    backend: Option<&dyn ExecBackend>,
 ) -> Result<Value, ErrorObject> {
     let (scan_id, selection, allow_irreversible) = match params {
         PlanCreateParams::Selected(params) => (
@@ -276,7 +281,7 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         .collect();
     let code = ConfirmCode::of(&confirm);
     let plan_hash = bound.plan_hash();
-    let plan = Plan {
+    let mut plan = Plan {
         scan_id,
         session: scan.session,
         program: scan.program.clone(),
@@ -289,7 +294,48 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         bytes,
         attention: attention.clone(),
         warnings: scan.warnings.clone(),
+        lockers: Vec::new(),
     };
+    if let Some(backend) = backend {
+        match backend.preview_lockers(&plan) {
+            Ok(preview) => {
+                plan.lockers = preview.offers;
+                if preview.incomplete {
+                    plan.warnings.push(Warning {
+                        code: "locker_query_incomplete".into(),
+                        message: "The holder check ran out of time. Locked files with unknown holders will use the restart fallback.".into(),
+                    });
+                }
+            }
+            Err(message) => plan.warnings.push(Warning {
+                code: "locker_query".into(),
+                message,
+            }),
+        }
+    }
+    if view::closure_lines(
+        plan.lockers
+            .iter()
+            .filter(|offer| offer.refusal.is_none())
+            .map(|offer| (close_lockers::display(&offer.holder), offer.context)),
+    )
+    .is_none()
+    {
+        for offer in &mut plan.lockers {
+            if offer.refusal.is_none() {
+                offer.refusal = Some(view::CLOSURE_LIST_LIMIT.into());
+            }
+        }
+    }
+    let lockers = plan
+        .lockers
+        .iter()
+        .map(|offer| LockerOffer {
+            locker: view::safe_locker(&close_lockers::display(&offer.holder)),
+            refusal: offer.refusal.clone(),
+        })
+        .collect();
+    let warnings = plan.warnings.clone();
     let plan_id = ctx.tables().plans.insert(plan)?;
     if !scan.claim(rev, plan_id) {
         ctx.tables().plans.remove(plan_id);
@@ -306,7 +352,8 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         counts,
         bytes,
         attention,
-        warnings: scan.warnings.clone(),
+        lockers,
+        warnings,
         timings: ctx.timings(),
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))

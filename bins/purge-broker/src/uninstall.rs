@@ -622,7 +622,7 @@ impl Flow {
             PipeCall::AgentView(params) => crate::agent::view(ctx, params),
             PipeCall::AgentAnnotate(params) => crate::agent::annotate(ctx, params),
             PipeCall::AgentProbesSubmit(params) => crate::agent::probes(self, ctx, params),
-            PipeCall::PlanCreate(params) => crate::plan::create(self, ctx, params),
+            PipeCall::PlanCreate(params) => crate::plan::create(self, ctx, params, None),
             PipeCall::FingerprintsRefresh(params) => crate::refresh::refresh(self, ctx, &params),
             PipeCall::FingerprintsState(_) => crate::refresh::state(self, ctx),
             other => Err(ErrorObject::runtime(format!(

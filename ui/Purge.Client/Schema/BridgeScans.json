@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BridgeScans",
+  "description": "Result of `bridge.scans`.",
+  "type": "object",
+  "properties": {
+    "scans": {
+      "description": "The scans the UI holds now.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BridgeScan"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "scans"
+  ],
+  "$defs": {
+    "BridgeScan": {
+      "description": "One scan the bridge offers.",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "The program's name: the scan's view's own `app.name`, never a name the UI holds (that one is\nnot scrubbed).",
+          "$ref": "#/$defs/UntrustedString"
+        },
+        "items": {
+          "description": "How many items its view holds.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "rev": {
+          "description": "Its revision.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "scan_id": {
+          "description": "The scan.",
+          "$ref": "#/$defs/ScanId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scan_id",
+        "rev",
+        "app",
+        "items"
+      ]
+    },
+    "ScanId": {
+      "type": "string",
+      "pattern": "^s-[0-9a-f]{16}$"
+    },
+    "UntrustedString": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text"
+      ]
+    }
+  }
+}

@@ -26,9 +26,9 @@ use purge_model::{ProgramId, ScanMode};
 use purge_rpc::error::{ErrorData, Outcome};
 use purge_rpc::methods::{
     BaselineChanged, CandidateRef, CandidatesPage, CandidatesParams, ConfirmCode, ConsentShown,
-    ExecResult, ExplainParams, Explanation, LeftoversScanParams, NonEmpty, OutcomeResult,
-    PageLimit, PlanCreateParams, PlanCreated, PlanExecuteParams, PlanSelectedParams, Progress,
-    RestorePoint, ScanId, ScanResult, ScanSessionParams, ScanStoredParams, SessionParams,
+    ExecResult, ExplainParams, Explanation, LeftoversScanParams, LockerOffer, NonEmpty,
+    OutcomeResult, PageLimit, PlanCreateParams, PlanCreated, PlanExecuteParams, PlanSelectedParams,
+    Progress, RestorePoint, ScanId, ScanResult, ScanSessionParams, ScanStoredParams, SessionParams,
     UndoParams, UndoResult, UninstallSessionId,
 };
 
@@ -189,6 +189,10 @@ enum Pending {
         offset: u32,
     },
     CreatePlan {
+        delete_after: bool,
+        restore_point: RestorePoint,
+    },
+    ChooseLockers {
         delete_after: bool,
         restore_point: RestorePoint,
     },
@@ -622,7 +626,8 @@ impl LeftoversModel {
         if !matches!(
             self.phase,
             LeftoversPhase::Review | LeftoversPhase::Scanning
-        ) {
+        ) && !matches!(self.pending, Some(Pending::ChooseLockers { .. }))
+        {
             return;
         }
         self.end_on_dead_link();
@@ -659,7 +664,7 @@ impl LeftoversModel {
     pub fn can_undo(&self) -> bool {
         self.phase == LeftoversPhase::Result
             && self.result.as_ref().is_some_and(|r| {
-                (r.counts.done > 0 || r.counts.vanished > 0)
+                (r.counts.done > 0 || r.counts.vanished > 0 || r.counts.pending_reboot > 0)
                     // Everything the run changed was a file that is now deleted for good.
                     && !(deleted_after(r) && !changed_more_than_it_deleted(r))
             })
@@ -1313,6 +1318,57 @@ impl LeftoversModel {
         };
         self.code = Some(plan.code);
         self.apply_attention(&plan);
+        self.plan = Some(plan);
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| !plan.lockers.is_empty())
+        {
+            self.pending = Some(Pending::ChooseLockers {
+                delete_after,
+                restore_point,
+            });
+            return Vec::new();
+        }
+        self.execute_plan(delete_after, restore_point, false)
+    }
+
+    /// The holder choices are shown only while the frozen plan is awaiting this decision.
+    pub fn locker_offers(&self) -> Option<&[LockerOffer]> {
+        if !matches!(self.pending, Some(Pending::ChooseLockers { .. })) {
+            return None;
+        }
+        self.plan.as_ref().map(|plan| plan.lockers.as_slice())
+    }
+
+    /// Continues to the separate broker prompt with the user's choice for the listed holders.
+    pub fn choose_lockers(&mut self, close: bool) -> Vec<LeftoversCall> {
+        let Some(Pending::ChooseLockers {
+            delete_after,
+            restore_point,
+        }) = self.pending
+        else {
+            return Vec::new();
+        };
+        if close
+            && !self
+                .locker_offers()
+                .is_some_and(|offers| offers.iter().any(|offer| offer.refusal.is_none()))
+        {
+            return Vec::new();
+        }
+        self.execute_plan(delete_after, restore_point, close)
+    }
+
+    fn execute_plan(
+        &mut self,
+        delete_after: bool,
+        restore_point: RestorePoint,
+        close_lockers: bool,
+    ) -> Vec<LeftoversCall> {
+        let Some(plan_id) = self.plan.as_ref().map(|plan| plan.plan_id) else {
+            return Vec::new();
+        };
         self.waiting_title = text::CONFIRM_MOVE.into();
         self.waiting_detail = if delete_after {
             text::CONFIRM_MOVE_DETAIL_DELETE
@@ -1320,8 +1376,6 @@ impl LeftoversModel {
             text::CONFIRM_MOVE_DETAIL
         }
         .into();
-        let plan_id = plan.plan_id;
-        self.plan = Some(plan);
         self.pending = Some(Pending::Execute { delete_after });
         vec![
             LeftoversCall::AllowForeground,
@@ -1329,8 +1383,16 @@ impl LeftoversModel {
                 plan_id,
                 restore_point,
                 delete_after,
+                close_lockers,
             }),
         ]
+    }
+
+    /// The closure outcomes in this move's result.
+    pub fn locker_outcomes(&self) -> Vec<String> {
+        self.result.as_ref().map_or_else(Vec::new, |result| {
+            text::locker_outcomes(&result.locker_actions)
+        })
     }
 
     /// The answer to [`LeftoversCall::Execute`].
@@ -1966,9 +2028,9 @@ fn deleted_after(result: &ExecResult) -> bool {
 /// The run did more than move the items that were then deleted: registry, service or task changes,
 /// or moved items that are still in quarantine. Those can still be undone.
 fn changed_more_than_it_deleted(result: &ExecResult) -> bool {
-    result
-        .delete_after
-        .is_some_and(|step| step.kept > 0 || result.counts.done > step.purged)
+    result.delete_after.is_some_and(|step| {
+        step.kept > 0 || result.counts.done > step.purged || result.counts.pending_reboot > 0
+    })
 }
 
 /// The request never reached a broker that could act on it: the link had ended before it was

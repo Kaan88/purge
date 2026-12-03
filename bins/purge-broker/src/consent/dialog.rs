@@ -13,18 +13,40 @@ use crate::serve::{Ctx, Handler};
 
 use super::sheet::sheet;
 use super::text::{MARK, TITLE};
-use super::view::{ConsentView, Icon};
+use super::view::{ConsentView, Icon, PAGE_CHARS};
 
 /// The id of the button that approves: the only way to [`Outcome::Approved`].
 pub const PRIMARY: i32 = 100;
 
 const NEXT_HINT: &str = "Use Next to continue. The button that goes ahead is on the last page.";
 
+fn closing_pages<'a>(view: &'a ConsentView, summary: &str) -> Vec<&'a [String]> {
+    let overhead = super::sheet::CLOSING_HEADING.len() + NEXT_HINT.len() + 4;
+    let mut used = overhead + summary.encode_utf16().count();
+    let mut pages = Vec::new();
+    let mut start = 0;
+    for (index, line) in view.closing.iter().enumerate() {
+        let len = line.encode_utf16().count() + 1;
+        if used + len > PAGE_CHARS {
+            pages.push(&view.closing[start..index]);
+            start = index;
+            used = overhead;
+        }
+        used += len;
+    }
+    if start < view.closing.len() {
+        pages.push(&view.closing[start..]);
+    }
+    pages
+}
+
 /// The pages of the dialog for `view`, in order. The primary button is on the last page only.
 pub fn pages(view: &ConsentView) -> Vec<Page> {
     let chunks = view.attention_pages();
+    let summary = view.summary.join("\n");
+    let closing = closing_pages(view, &summary);
     let total = view.attention.len();
-    let count = chunks.len().max(1);
+    let count = (closing.len() + chunks.len()).max(1);
     let icon = match view.icon {
         Icon::Shield => DialogIcon::Shield,
         Icon::Warning => DialogIcon::Warning,
@@ -35,13 +57,24 @@ pub fn pages(view: &ConsentView) -> Vec<Page> {
         let last = index + 1 == count;
         let mut content = String::new();
         if index == 0 {
-            content.push_str(&view.summary.join("\n"));
+            content.push_str(&summary);
         }
-        if let Some(chunk) = chunks.get(index) {
+        if let Some(chunk) = closing.get(index) {
+            if !chunk.is_empty() && !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            if !chunk.is_empty() {
+                content.push_str(super::sheet::CLOSING_HEADING);
+            }
+            for entry in *chunk {
+                content.push('\n');
+                content.push_str(entry);
+            }
+        } else if let Some(chunk) = chunks.get(index - closing.len()) {
             if !content.is_empty() {
                 content.push_str("\n\n");
             }
-            if count == 1 {
+            if chunks.len() == 1 {
                 content.push_str(&format!("{MARK} Needs your attention ({total})"));
             } else {
                 content.push_str(&format!(

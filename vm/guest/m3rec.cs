@@ -26,6 +26,7 @@
 //   {op: call, method, params, save?, timeout_ms?}    one request without a dialog; "{name}" in a string is spec vars[name]
 //   {op: consent, method, params, repeat?}            one request that ends in the consent dialog (ready-k, go-k as m3sec)
 //   {op: scan_full, forced?, save?}                    leftovers.scan of the prepared session, every row kept
+//   {op: close_lockers_plan, params, select}           scan and plan one explicitly named fixture row
 //   {op: execute, select, allow_irreversible?, restore_point?, repeat?}   plan.create of the rows selected (all | kind:<k> |
 //                                                     not-kind:<k> | name:<text>), then plan.execute; vars.session = its session
 //   {op: sleep, ms}
@@ -626,6 +627,46 @@ static partial class M3Sec {
         }
         string op = S(st, "op", "");
         switch (op) {
+            case "close_lockers_plan": {
+                var scanParams = (Subst(D(st, "params")) as Dictionary<string, object>);
+                if (scanParams.ContainsKey("session_id") && session != null) scanParams["session_id"] = session;
+                var response = link.Call("leftovers.scan", scanParams, 240000);
+                ClientNote("scan.json", response);
+                scan = S(D(response, "result"), "scan_id", null);
+                if (scan == null) throw new InvalidOperationException("Fixture scan did not return a scan ID");
+
+                var selected = new List<string>();
+                var rows = new List<object>();
+                string name = S(st, "select", "");
+                for (int offset = 0; ; ) {
+                    var page = link.Call("scan.candidates", new Dictionary<string, object> {
+                        { "scan_id", scan }, { "offset", offset }, { "limit", 500 }
+                    }, 60000);
+                    var result = D(page, "result");
+                    var items = L(result, "items");
+                    if (items == null || items.Count == 0) break;
+                    foreach (Dictionary<string, object> row in items) {
+                        rows.Add(row);
+                        if (String.Equals(S(row, "display_name", ""), name, StringComparison.OrdinalIgnoreCase) &&
+                            !String.Equals(S(row, "band", ""), "Blocked", StringComparison.OrdinalIgnoreCase))
+                            selected.Add(S(row, "candidate_id", ""));
+                    }
+                    offset += items.Count;
+                    if (offset >= I(result, "total", 0)) break;
+                }
+                ClientNote("candidates-full.json", rows);
+                if (selected.Count != 1) throw new InvalidOperationException("Expected exactly one fixture candidate, found " + selected.Count);
+                var plan = link.Call("plan.create", new Dictionary<string, object> {
+                    { "scan_id", scan }, { "selected", selected.ToArray() }
+                }, 60000);
+                ClientNote("plan.json", plan);
+                string planId = S(D(plan, "result"), "plan_id", null);
+                if (planId == null) throw new InvalidOperationException("Fixture plan did not return a plan ID");
+                RecVars["plan"] = planId;
+                r["response"] = plan;
+                handled = true;
+                break;
+            }
             case "call": {
                 string method = S(st, "method", "");
                 var prm = (Subst(D(st, "params")) as Dictionary<string, object>) ?? new Dictionary<string, object>();

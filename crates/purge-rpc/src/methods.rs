@@ -31,7 +31,8 @@ use std::str::FromStr;
 use purge_model::exec::journal::UndoConflict;
 use purge_model::exec::op::{ItemOutcome, OpId, OutcomeCounts, Sha256Hex};
 use purge_model::exec::session::{
-    Locker, RestorePointOutcome, RetentionClass, SessionId, SessionState, SessionSummary,
+    Locker, LockerAction, RestorePointOutcome, RetentionClass, SessionId, SessionState,
+    SessionSummary,
 };
 use purge_model::{
     Band, BaselineTrust, CandidateId, Category, FileTime, InstallScope, InstallerKind, ProgramId,
@@ -898,6 +899,10 @@ pub struct PlanExecuteParams {
     /// Registry backups are not part of it. Absent is `false`.
     #[serde(default)]
     pub delete_after: bool,
+    /// Request the broker's shutdown prompt for the eligible holders listed by `plan.create`.
+    /// Omitted or false leaves all holders alone and uses the usual locked-file fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_lockers: bool,
 }
 
 /// `{session}`: `history.get`, `journal.resume`, `journal.rollback`, `journal.retry_held`.
@@ -1413,11 +1418,24 @@ pub struct PlanCreated {
     pub bytes: u64,
     /// Items that need attention; never cut.
     pub attention: Vec<AttentionItem>,
+    /// Programs and services Restart Manager found for the selected items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lockers: Vec<LockerOffer>,
     /// Warnings.
     pub warnings: Vec<Warning>,
     /// The broker's timing marks (M3_DESIGN.md §9.1): for measurement only; a client ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<Timings>,
+}
+
+/// A holder displayed before asking for the administrator's approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LockerOffer {
+    /// The holder's display name, PID and optional service identifier.
+    pub locker: Locker,
+    /// If present, the holder cannot be closed by Purge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
 }
 
 /// An item left in place because it is locked.
@@ -1442,6 +1460,9 @@ pub struct ExecResult {
     pub counts: OutcomeCounts,
     /// Items held by a lock.
     pub held: Vec<HeldItem>,
+    /// Closure outcomes as recorded in the run journal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locker_actions: Vec<LockerAction>,
     /// What became of the restore point.
     pub restore_point: RestorePointOutcome,
     /// The broker's timing marks (M3_DESIGN.md §9.1): for measurement only; a client ignores it.
@@ -1524,6 +1545,9 @@ pub struct HistoryDetail {
     pub state: SessionState,
     /// Its items.
     pub items: Vec<HistoryItem>,
+    /// Closure outcomes as recorded in the run journal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locker_actions: Vec<LockerAction>,
     /// What watching the uninstaller came to, for a cleanup that followed a watched uninstall (M5,
     /// `HTraceText`). Absent otherwise, and from a broker before M5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1596,6 +1620,9 @@ pub struct OutcomeResult {
     /// Objects reconcile found in quarantine in place of the recorded ones.
     #[serde(default)]
     pub alerts: Vec<Alert>,
+    /// Holder closures found interrupted during recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_lockers: Vec<LockerAction>,
 }
 
 /// One entry past retention, or (asked for with `include_not_due`) a quarantined item before it.

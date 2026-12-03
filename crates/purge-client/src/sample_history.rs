@@ -341,6 +341,7 @@ pub fn detail(session: &SessionId) -> Option<HistoryDetail> {
         state: summary.state,
         items,
         trace: sample_trace(at),
+        locker_actions: Vec::new(),
     })
 }
 

@@ -16,6 +16,8 @@ use super::view::{ConsentView, Icon};
 
 /// The heading over the other items (the TaskDialog's "Show details" part).
 pub const OTHERS_HEADING: &str = "The other items";
+/// The holder list, required reading before the move is approved.
+pub const CLOSING_HEADING: &str = "Programs and services Purge may close";
 
 /// One line of the sheet's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +82,10 @@ pub fn attention_heading(total: usize) -> String {
 /// The sheet of `view`.
 pub fn sheet(view: &ConsentView) -> Sheet {
     let mut blocks: Vec<Block> = view.summary.iter().cloned().map(Block::Summary).collect();
+    if !view.closing.is_empty() {
+        blocks.push(Block::AttentionHeading(CLOSING_HEADING.to_owned()));
+        blocks.extend(view.closing.iter().cloned().map(Block::Attention));
+    }
     if !view.attention.is_empty() {
         blocks.push(Block::AttentionHeading(attention_heading(
             view.attention.len(),
@@ -198,6 +204,147 @@ mod tests {
     use super::super::samples;
     use super::super::text::drawable;
     use super::*;
+
+    #[test]
+    fn the_sheet_requires_review_of_sanitized_holder_names() {
+        use purge_model::exec::session::Locker;
+        let mut view = samples::all().remove(0).view;
+        view.show_closures([(
+            Locker {
+                pid: 41,
+                name: "Editor\u{202e}\nA\u{301}\u{301}\u{301}".into(),
+                service: Some("EditSvc\u{200b}".into()),
+            },
+            Default::default(),
+        )]);
+        let sheet = sheet(&view);
+        assert!(sheet.verification.is_some());
+        let notice = super::super::view::SERVICE_RESTART_NOTICE;
+        assert!(sheet.blocks.iter().any(|line| line.text() == notice));
+        assert!(
+            pages(&view)
+                .iter()
+                .any(|page| page.content.contains(notice))
+        );
+        assert!(
+            sheet
+                .blocks
+                .iter()
+                .any(|line| line.is_heading() && line.text() == CLOSING_HEADING)
+        );
+        assert!(
+            sheet
+                .blocks
+                .iter()
+                .any(|line| matches!(line, Block::Attention(text)
+            if text.contains(r"Editor\u{202e}\u{a}A") && text.contains(r"\u{301}")
+                && text.contains(r"EditSvc\u{200b}") && text.contains("Stop the service:")
+                && !text.contains("PID 41")))
+        );
+    }
+
+    #[test]
+    fn holder_pages_fit_after_escaping_and_a_list_that_cannot_fit_is_refused() {
+        use purge_model::exec::session::Locker;
+        let names = |n| {
+            (1..=n).map(|pid| {
+                (
+                    Locker {
+                        pid,
+                        name: format!("Service{}", "\u{202e}".repeat(46)),
+                        service: Some(format!("Svc{}", "\u{202e}".repeat(46))),
+                    },
+                    Default::default(),
+                )
+            })
+        };
+        let mut view = samples::all().remove(0).view;
+        assert!(view.show_closures(names(35)));
+        let pages = pages(&view);
+        assert!(
+            pages
+                .iter()
+                .filter(|page| page.content.contains(CLOSING_HEADING))
+                .count()
+                > 1
+        );
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.content.encode_utf16().count() <= super::super::view::PAGE_CHARS)
+        );
+        let contents = pages
+            .into_iter()
+            .map(|page| page.content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(contents.matches("Stop the service:").count(), 35);
+        assert_eq!(
+            contents
+                .matches(super::super::view::SERVICE_RESTART_NOTICE)
+                .count(),
+            1
+        );
+        let mut capped = samples::all().remove(0).view;
+        assert!(!capped.show_closures(names(90)));
+        assert!(capped.closing.is_empty());
+        assert!(
+            capped
+                .summary
+                .iter()
+                .any(|line| line == super::super::view::CLOSURE_LIST_LIMIT)
+        );
+        assert!(!capped.show_closures([(
+            Locker {
+                pid: 1,
+                name: "\u{202e}".repeat(super::super::text::LINE_COST + 1),
+                service: None
+            },
+            Default::default()
+        )]));
+    }
+
+    #[test]
+    fn app_consent_marks_foreign_accounts_and_sessions_alongside_the_sanitized_name() {
+        use purge_model::exec::session::Locker;
+        use purge_win::rm::HolderContext;
+        let mut view = samples::all().remove(0).view;
+        assert!(view.show_closures([
+            (
+                Locker {
+                    pid: 12,
+                    name: "System app\u{202e}".into(),
+                    service: None
+                },
+                HolderContext {
+                    system: true,
+                    other_session: true,
+                    ..HolderContext::default()
+                }
+            ),
+            (
+                Locker {
+                    pid: 13,
+                    name: "Second app".into(),
+                    service: None
+                },
+                HolderContext {
+                    other_user: true,
+                    ..HolderContext::default()
+                }
+            ),
+        ]));
+        let all = pages(&view)
+            .into_iter()
+            .map(|page| page.content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains(r#""System app\u{202e}" (PID 12) (runs as SYSTEM) (runs in another Windows session)"#), "{all}");
+        assert!(
+            all.contains(r#""Second app" (PID 13) (runs as another user)"#),
+            "{all}"
+        );
+    }
 
     /// TK-1 review S1: a code point the Segoe fonts draw as a blank glyph is escaped where the
     /// text enters the view, so the TaskDialog's pages and the toolkit's sheet both show it.

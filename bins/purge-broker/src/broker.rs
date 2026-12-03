@@ -60,6 +60,9 @@ impl<B: Backend> BrokerHandler<B> {
         if UndoMethods::<B>::handles(&call) {
             return self.undo.call(ctx, call);
         }
+        if let PipeCall::PlanCreate(params) = call {
+            return crate::plan::create(&self.flow, ctx, params, Some(&*self.exec));
+        }
         if let PipeCall::PlanExecute(params) = call {
             return execute::run(
                 ctx,

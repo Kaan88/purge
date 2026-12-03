@@ -1641,6 +1641,190 @@ fn plain_dir(dir: &str, identity: Option<FileIdentity>) -> Option<PathBuf> {
     .then_some(p)
 }
 
+pub(crate) struct LockerFile {
+    pub path: PathBuf,
+    root: String,
+    identity: FileIdentity,
+    root_identity: FileIdentity,
+    root_is_dir: bool,
+}
+
+impl LockerFile {
+    pub fn service_selection(&self) -> ServiceSelection {
+        let identity = self.root_identity;
+        if self.root_is_dir {
+            ServiceSelection::Directory {
+                identity,
+                depth: Path::new(&self.root).components().count(),
+            }
+        } else {
+            ServiceSelection::File(identity)
+        }
+    }
+
+    pub fn matches(&self) -> bool {
+        locker_identity(&self.root, self.root_is_dir) == Some(self.root_identity)
+            && (!self.root_is_dir
+                || locker_identity(self.path.to_str().unwrap_or_default(), false)
+                    == Some(self.identity))
+    }
+
+    pub fn admin_only(&self) -> bool {
+        matches!(admin_only_ancestors(&self.root), BootMove::Allowed)
+            && (!self.root_is_dir
+                || matches!(
+                    admin_only_ancestors(self.path.to_str().unwrap_or_default()),
+                    BootMove::Allowed
+                ))
+    }
+}
+
+/// Filesystem identity of the directory the user approved. Its depth identifies which ancestor
+/// to compare after opening the executable, independently of how its directory name is spelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ServiceSelection {
+    Directory {
+        identity: FileIdentity,
+        depth: usize,
+    },
+    File(FileIdentity),
+}
+
+impl ServiceSelection {
+    fn matches_binary(
+        &self,
+        resolved_binary: &Path,
+        binary_id: FileIdentity,
+        directory_identity: impl FnOnce(&Path) -> Option<FileIdentity>,
+    ) -> bool {
+        let Self::Directory { identity, depth } = *self else {
+            return *self == Self::File(binary_id);
+        };
+        let Some(distance) = resolved_binary.components().count().checked_sub(depth) else {
+            return false;
+        };
+        distance > 0
+            && resolved_binary
+                .ancestors()
+                .nth(distance)
+                .and_then(directory_identity)
+                == Some(identity)
+    }
+}
+
+pub(crate) fn service_tree_for_binary<'a>(
+    binary: &purge_win::scm::stop::ResolvedImage,
+    trees: impl IntoIterator<Item = &'a ServiceSelection>,
+) -> Option<&'a ServiceSelection> {
+    let binary_id = FileIdentity {
+        file_id: binary.id.id,
+        volume_serial: binary.id.volume_serial,
+    };
+    let resolved = Path::new(&binary.path);
+    let mut identities = BTreeMap::new();
+    let matching = trees.into_iter().find(|tree| {
+        tree.matches_binary(resolved, binary_id, |ancestor| {
+            *identities
+                .entry(ancestor.to_owned())
+                .or_insert_with(|| plain_service_path(ancestor, true).map(|(_, identity)| identity))
+        })
+    })?;
+    matches!(admin_only_ancestors(&binary.path), BootMove::Allowed).then_some(matching)
+}
+
+fn plain_service_path(path: &Path, is_dir: bool) -> Option<(PathBuf, FileIdentity)> {
+    let handle = FileHandle::open(&extended_path(path).ok()?).ok()?;
+    let meta = handle.metadata().ok()?;
+    let final_name = handle.final_path().ok()?;
+    let resolved = Path::new(strip_verbatim(&final_name));
+    let identity = FileIdentity {
+        file_id: meta.file_id.id,
+        volume_serial: meta.file_id.volume_serial,
+    };
+    // Reject paths that the open did not resolve exactly, including case aliases and lossy UTF-16.
+    // The complete ACL check in service_tree_for_binary also rejects intermediate reparse points.
+    (!meta.is_reparse_point()
+        && meta.reparse_tag == 0
+        && meta.is_dir == is_dir
+        && identity.is_valid()
+        && !final_name.contains('\u{fffd}')
+        && resolved == path)
+        .then(|| (resolved.to_owned(), identity))
+}
+
+fn locker_identity(path: &str, is_dir: bool) -> Option<FileIdentity> {
+    let handle = FileHandle::open(&ext(path)?).ok()?;
+    let meta = handle.metadata().ok()?;
+    let final_path = handle.final_path().ok()?;
+    let identity = FileIdentity {
+        file_id: meta.file_id.id,
+        volume_serial: meta.file_id.volume_serial,
+    };
+    (meta.reparse_tag == 0
+        && meta.is_dir == is_dir
+        && identity.is_valid()
+        && prefix::is_same(strip_verbatim(&final_path), path))
+    .then_some(identity)
+}
+
+/// Collects bounded plain files, including their identities and the validated root they came from.
+pub(crate) fn locker_paths(
+    facts: &FileFacts,
+    budget: &mut u64,
+    paths: &mut Vec<LockerFile>,
+    expired: impl Fn() -> bool,
+) {
+    if expired() || facts.reparse_tag != 0 || *budget == 0 {
+        return;
+    }
+    let path = &facts.final_path;
+    let root_identity = FileIdentity {
+        file_id: *facts.file_id.as_bytes(),
+        volume_serial: facts.volume_serial,
+    };
+    if locker_identity(path, facts.is_dir) != Some(root_identity) {
+        return;
+    }
+    let listed = |file: &str, identity| LockerFile {
+        path: PathBuf::from(file),
+        root: path.clone(),
+        identity,
+        root_identity,
+        root_is_dir: facts.is_dir,
+    };
+    *budget -= 1;
+    if !facts.is_dir {
+        paths.push(listed(path, root_identity));
+        return;
+    }
+    let mut stack = vec![path.clone()];
+    while let Some(dir) = stack.pop() {
+        if expired() {
+            break;
+        }
+        let Some(extended) = plain_dir(&dir, None) else {
+            continue;
+        };
+        let Ok(Some(entries)) = ffi::list_dir_capped(&extended, *budget) else {
+            continue;
+        };
+        *budget -= entries.len() as u64;
+        for entry in entries.into_iter().filter(|entry| {
+            !entry.is_reparse_point() && entry.attributes & PLACEHOLDER_ATTRIBUTES == 0
+        }) {
+            if expired() {
+                return;
+            }
+            let child = format!(r"{}\{}", dir.trim_end_matches('\\'), entry.name);
+            if entry.is_dir() {
+                stack.push(child);
+            } else if let Some(identity) = locker_identity(&child, false) {
+                paths.push(listed(&child, identity));
+            }
+        }
+    }
+}
+
 /// The bounded walk below a directory that is moved whole (G6, G7, blast radius). Never descends into a
 /// reparse point; opens every non-directory entry without following it to read its link count. Holds at
 /// most `2 * max` listed entries of one directory at a time.

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentViewParams",
+  "description": "Params of `agent.view`.",
+  "type": "object",
+  "properties": {
+    "scan_id": {
+      "description": "One of the broker's scans.",
+      "$ref": "#/$defs/ScanId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "scan_id"
+  ],
+  "$defs": {
+    "ScanId": {
+      "type": "string",
+      "pattern": "^s-[0-9a-f]{16}$"
+    }
+  }
+}

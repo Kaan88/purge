@@ -1713,6 +1713,11 @@ static partial class M3Sec {
                 // e2e-20261123-062157); the primary is then the first visible Button, ahead of Cancel.
                 c = FirstVisibleButton(h);
                 rec["button_by"] = c != IntPtr.Zero ? "first-visible" : "none";
+                // A multi-page prompt shows Next where the primary goes (the primary is on the last page): answer the page.
+                if (c != IntPtr.Zero) {
+                    var label = new StringBuilder(64); GetWindowText(c, label, 64);
+                    if (label.ToString().Replace("&", "") == "Next") { id = ID_NEXT; rec["page_step"] = true; }
+                }
             }
             if (c != IntPtr.Zero) { var t = new StringBuilder(256); GetWindowText(c, t, 256); rec["button_text"] = t.ToString(); }
             rec["button_enabled"] = c != IntPtr.Zero && IsWindowEnabled(c);

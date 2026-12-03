@@ -918,9 +918,24 @@ mod tests {
         assert!(ticked > 0);
         let r = model.flow.leftovers.click_move();
         model.flow.ltake(r);
+        until(&mut link, &mut model, "the holder choice", |m| {
+            m.flow.leftovers.locker_offers().is_some()
+        });
+        let offer = &model.flow.leftovers.locker_offers().unwrap()[0];
+        assert_eq!(offer.locker.name, crate::sample_broker::SAMPLE_HOLDER);
+        let held = crate::sample_broker::HELD_SAMPLE_ITEM.parse().unwrap();
+        assert_eq!(
+            model.flow.leftovers.item(&held).unwrap().kind,
+            purge_rpc::methods::ItemKind::File
+        );
+        let r = model.flow.leftovers.choose_lockers(false);
+        model.flow.ltake(r);
         until(&mut link, &mut model, "the result", |m| {
             m.flow.leftovers.phase() == LeftoversPhase::Result
         });
+        let result = model.flow.leftovers.result().unwrap();
+        assert_eq!(result.counts.pending_reboot, 1);
+        assert!(result.locker_actions.is_empty());
         assert!(
             model
                 .flow

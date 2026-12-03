@@ -560,6 +560,11 @@ fn detail(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let note_h = ui.p.paragraph_height(Face::Ui, 13.0, w - 24.0, note);
     let expiry_h = ui.p.paragraph_height(Face::Ui, 12.0, w, &d.expiry);
     let items_h: f32 = items.iter().map(item_h).sum();
+    let lockers_h: f32 = d
+        .locker_outcomes
+        .iter()
+        .map(|line| ui.p.paragraph_height(Face::Ui, 13.0, w, line) + 4.0)
+        .sum();
     let content = 18.0
         + title_h
         + 30.0
@@ -576,6 +581,7 @@ fn detail(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             12.0 + items_h + 14.0
         }
         + if d.trace.is_some() { 22.0 } else { 0.0 }
+        + lockers_h
         + note_h
         + 16.0
         + BUTTON_H
@@ -648,6 +654,17 @@ fn detail(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         ui.say_whole(trace);
         y += 22.0;
+    }
+    for (index, line) in d.locker_outcomes.iter().enumerate() {
+        let h = ui.p.paragraph(Face::Ui, 13.0, x, y, w, line, pal.text);
+        ui.reg(
+            Id("HLockerOutcomeText", index as u32 + 1),
+            within(Rect::new(x, y, w, h), view),
+            Role::Text,
+            line,
+            false,
+        );
+        y += h + 4.0;
     }
     if !items.is_empty() {
         let border = Rect::new(x, y, w, 12.0 + items_h);

@@ -418,6 +418,12 @@ impl Backend for LiveBackend {
                 .map(|e| e.state)
                 .unwrap_or_else(|| report::session_state(&read.state)),
             items,
+            locker_actions: read
+                .state
+                .locker_actions()
+                .cloned()
+                .map(crate::consent::view::safe_locker_action)
+                .collect(),
             trace: crate::history::trace_of(&read.state),
         })
     }
@@ -477,11 +483,11 @@ impl Backend for LiveBackend {
                 &mut pending,
             )
         };
-        let (outcome, alerts) = match want {
+        let (outcome, alerts, interrupted_lockers) = match want {
             Want::RetryHeld => {
                 let out = recover::retry_held_expecting(session, env, &preview.mark)
                     .map_err(|e| recover_error(session, e))?;
-                (retried_outcome(&out), Vec::new())
+                (retried_outcome(&out), Vec::new(), Vec::new())
             }
             Want::Resume | Want::Rollback => {
                 let out = if want == Want::Resume {
@@ -491,9 +497,20 @@ impl Backend for LiveBackend {
                 }
                 .map_err(|e| recover_error(session, e))?;
                 let outcome = recovered_outcome(&out, self.report_present(session));
-                (outcome, out.alerts.iter().map(alert_of).collect())
+                (
+                    outcome,
+                    out.alerts.iter().map(alert_of).collect(),
+                    out.interrupted_lockers
+                        .into_iter()
+                        .map(crate::consent::view::safe_locker_action)
+                        .collect(),
+                )
             }
         };
-        Ok(OutcomeResult { outcome, alerts })
+        Ok(OutcomeResult {
+            outcome,
+            alerts,
+            interrupted_lockers,
+        })
     }
 }

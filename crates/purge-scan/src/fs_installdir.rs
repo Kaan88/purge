@@ -114,8 +114,8 @@ fn whole_root(
         return false;
     }
     // A forced scan the user chose (a folder, a program with no uninstaller) has no uninstall to
-    // verify: the root does not wait for verify-gone there, but a process running from it still
-    // blocks it (`live_blockers`) and forced mode keeps it unticked and below Safe.
+    // verify: a known process running from it is an in-use warning for the Leftovers review.
+    // Forced mode keeps the item unticked and below Safe.
     if !ctx.force_chosen() {
         b.require_verify_gone();
     }
@@ -271,8 +271,8 @@ pub(crate) fn undeclared(ctx: &ScanCtx<'_>, dir: &str) -> Undeclared {
     count
 }
 
-/// `NotGone` and `InUse` when a running process has its image at or under `path`, or when the process
-/// list cannot be read (the precondition "nothing of the app runs" is then unproven).
+/// A known image under a chosen forced root is `InUse`. Preserve `NotGone` for other modes and
+/// when only an image-name match or an unreadable process list leaves ownership unproven.
 fn live_blockers(
     ctx: &ScanCtx<'_>,
     b: &mut CandidateBuilder<'_>,
@@ -281,8 +281,12 @@ fn live_blockers(
 ) {
     match processes {
         Ok(list) => {
-            if list.iter().any(|p| runs_inside(ctx, p, path)) {
-                b.blocker(Blocker::InUse).blocker(Blocker::NotGone);
+            for p in list.iter().filter(|p| runs_inside(ctx, p, path)) {
+                b.blocker(Blocker::InUse);
+                if !ctx.force_chosen() || p.path.is_none() {
+                    b.blocker(Blocker::NotGone);
+                    break;
+                }
             }
         }
         Err(_) => {

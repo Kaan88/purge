@@ -78,6 +78,7 @@ fn complete(done: u32, vanished: u32) -> ExecResult {
         },
         held: Vec::new(),
         restore_point: RestorePointOutcome::NotRequested,
+        locker_actions: Vec::new(),
         timings: None,
         delete_after: None,
     }
@@ -105,6 +106,7 @@ fn retried() -> OutcomeResult {
     OutcomeResult {
         outcome: Outcome::Complete,
         alerts: Vec::new(),
+        interrupted_lockers: Vec::new(),
     }
 }
 
@@ -680,6 +682,111 @@ fn waiting_state_shows_the_code_when_the_broker_dialog_is_up() {
 }
 
 #[test]
+fn the_holder_decision_precedes_execution_and_preserves_the_restart_undo() {
+    use purge_model::exec::session::{LockerAction, LockerDisposition};
+    use purge_rpc::methods::LockerOffer;
+
+    for close in [true, false] {
+        let mut broker = Broker::with_rows(vec![safe(1, true)]);
+        let mut model = scanned_default(&mut broker);
+        let mut planned = plan("A1B2-C3D4", Vec::new());
+        let locker = Locker {
+            pid: 42,
+            name: "Vendor Update Service".into(),
+            service: Some("VendorSvc".into()),
+        };
+        planned.lockers.push(LockerOffer {
+            locker: locker.clone(),
+            refusal: None,
+        });
+        model.move_items(RestorePoint::HighRisk);
+        assert!(model.on_plan_created(Ok(planned)).is_empty());
+        assert!(!model.prompt_up());
+        let [offer] = model.locker_offers().unwrap() else {
+            panic!("expected one service")
+        };
+        assert_eq!(
+            text::locker_offer(offer),
+            "Vendor Update Service (service VendorSvc)"
+        );
+        assert_eq!(text::CLOSE_LOCKERS, "Close them and move");
+        assert_eq!(text::REBOOT_LOCKERS, "Move at the next restart instead");
+        let calls = model.choose_lockers(close);
+        let [
+            LeftoversCall::AllowForeground,
+            LeftoversCall::Execute(params),
+        ] = calls.as_slice()
+        else {
+            panic!("expected the broker prompt")
+        };
+        assert_eq!(params.close_lockers, close);
+        assert_eq!(params.restore_point, RestorePoint::HighRisk);
+        assert!(model.choose_lockers(!close).is_empty());
+        let mut result = complete(u32::from(close), 0);
+        if !close {
+            result.counts.pending_reboot = 1;
+            result.outcome = Outcome::Partial;
+        } else {
+            result.locker_actions.push(LockerAction {
+                locker,
+                start_time: 1,
+                ts_session: Some(0),
+                restart_manager: None,
+                service_stop: Some(purge_model::exec::session::ServiceStopObservation {
+                    pid: Some(101),
+                    start_time: Some(2),
+                }),
+                disposition: LockerDisposition::Graceful,
+            });
+        }
+        model.on_executed(Ok(result));
+        assert!(model.can_undo(), "a queued move can also be undone");
+        assert_eq!(
+            model
+                .locker_outcomes()
+                .first()
+                .is_some_and(|line| line.starts_with("Closed 1")),
+            close
+        );
+        assert!(
+            model
+                .locker_outcomes()
+                .iter()
+                .all(|line| !line.contains("PID"))
+        );
+    }
+}
+
+#[test]
+fn interrupted_closure_describes_the_uncertain_outcome_in_results_and_history() {
+    use purge_model::exec::session::{Locker, LockerAction, LockerDisposition};
+
+    for disposition in [
+        LockerDisposition::Attempting { force: false },
+        LockerDisposition::Interrupted { force: true },
+    ] {
+        let text = text::locker_outcomes(&[LockerAction {
+            locker: Locker {
+                pid: 81,
+                name: "Vendor app".into(),
+                service: None,
+            },
+            start_time: 42,
+            ts_session: Some(1),
+            service_stop: None,
+            restart_manager: None,
+            disposition,
+        }]);
+        assert_eq!(
+            text,
+            [
+                "Closure of Vendor app (PID 81) was interrupted before Purge could confirm it closed."
+            ]
+        );
+    }
+}
+
+#[test]
 fn quarantine_is_the_default_and_the_move_asks_for_no_delete() {
     let mut broker = Broker::with_rows(vec![safe(1, true)]);
     let mut model = scanned_default(&mut broker);
@@ -1169,6 +1276,7 @@ fn partial_result_shows_held_lockers_and_failures() {
                 }],
             }],
             restore_point: RestorePointOutcome::NotRequested,
+            locker_actions: Vec::new(),
             timings: None,
             delete_after: None,
         })
@@ -1644,6 +1752,7 @@ fn held_result() -> ExecResult {
             lockers: Vec::new(),
         }],
         restore_point: RestorePointOutcome::NotRequested,
+        locker_actions: Vec::new(),
         timings: None,
         delete_after: None,
     }

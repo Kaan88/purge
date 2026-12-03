@@ -112,6 +112,7 @@ impl Rig {
                 Ok(OutcomeResult {
                     outcome: Outcome::Complete,
                     alerts: Vec::new(),
+                    interrupted_lockers: Vec::new(),
                 })
             }),
             recover_calls: Vec::new(),
@@ -514,7 +515,8 @@ fn a_broker_that_dies_is_started_again_on_the_next_click() {
 }
 
 #[test]
-fn an_interrupted_session_offers_recovery_and_shows_its_alerts() {
+fn an_interrupted_session_offers_recovery_and_shows_its_alerts_and_interrupted_closures() {
+    use purge_model::exec::session::{Locker, LockerAction, LockerDisposition};
     let mut index = git_index();
     index.sessions[0].state = SessionState::Open;
     let mut rig = Rig::new(index);
@@ -525,6 +527,18 @@ fn an_interrupted_session_offers_recovery_and_shows_its_alerts() {
                 op: OpId(1),
                 original_path: r"C:\Program Files\Git".into(),
                 moved_back: true,
+            }],
+            interrupted_lockers: vec![LockerAction {
+                locker: Locker {
+                    pid: 42,
+                    name: "Git app".into(),
+                    service: None,
+                },
+                start_time: 1,
+                ts_session: Some(1),
+                service_stop: None,
+                restart_manager: None,
+                disposition: LockerDisposition::Interrupted { force: false },
             }],
         })
     });
@@ -543,7 +557,10 @@ fn an_interrupted_session_offers_recovery_and_shows_its_alerts() {
     assert_eq!(model.restore_title(), Some("Rolled back"));
     assert_eq!(
         model.restore_lines(),
-        [r"Purge found another file in quarantine and put it back at C:\Program Files\Git."]
+        [
+            r"Purge found another file in quarantine and put it back at C:\Program Files\Git.",
+            "Closure of Git app (PID 42) was interrupted before Purge could confirm it closed."
+        ]
     );
 }
 

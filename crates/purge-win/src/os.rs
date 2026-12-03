@@ -46,6 +46,8 @@ impl Win32Error {
     /// `ERROR_CANT_ACCESS_FILE`: returned when a path names a reparse point the caller asked not to
     /// follow (for example a bounded read of a symbolic link).
     pub const CANT_ACCESS_FILE: Win32Error = Win32Error(1920);
+    /// `ERROR_TIMEOUT`: the caller's deadline elapsed.
+    pub const TIMEOUT: Win32Error = Win32Error(1460);
 
     /// The calling thread's last error (`GetLastError`).
     pub fn last() -> Win32Error {

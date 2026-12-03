@@ -3,7 +3,75 @@
 
 #![allow(missing_docs)]
 
+use purge_model::exec::session::{Locker, LockerAction, LockerDisposition};
+use purge_rpc::methods::LockerOffer;
 use purge_rpc::methods::{DeleteAfter, DeleteAfterOutcome};
+
+/// Heading of the Leftovers holder decision.
+pub const LOCKER_TITLE: &str = "These programs are using items you picked";
+/// Default Leftovers choice, followed by the broker's confirmation.
+pub const CLOSE_LOCKERS: &str = "Close them and move";
+/// Leave running programs alone and use the restart fallback where possible.
+pub const REBOOT_LOCKERS: &str = "Move at the next restart instead";
+/// What to expect from the two choices.
+pub const LOCKER_DETAIL: &str = "Save any open work before closing programs. Purge can move items that are free now and schedule eligible locked files for the next restart.";
+
+fn locker_name(locker: &Locker) -> String {
+    match &locker.service {
+        Some(service) => format!("{} (service {service})", locker.name),
+        None => format!("{} (PID {})", locker.name, locker.pid),
+    }
+}
+
+/// Names one holder and tells the user if it is protected.
+pub fn locker_offer(offer: &LockerOffer) -> String {
+    let name = locker_name(&offer.locker);
+    match &offer.refusal {
+        Some(why) => format!("{name} will stay open. {why}."),
+        None => name,
+    }
+}
+
+/// Closure results shared by Leftovers and History.
+pub fn locker_outcomes(actions: &[LockerAction]) -> Vec<String> {
+    let closed = actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action.disposition,
+                LockerDisposition::Graceful | LockerDisposition::Forced
+            )
+        })
+        .count();
+    let mut lines = Vec::new();
+    if closed > 0 {
+        lines.push(format!(
+            "Closed {closed} {}",
+            if closed == 1 {
+                "program or service"
+            } else {
+                "programs and services"
+            }
+        ));
+    }
+    lines.extend(actions.iter().map(|action| {
+        let name = locker_name(&action.locker);
+        match &action.disposition {
+            LockerDisposition::Graceful => format!("{name} closed gracefully."),
+            LockerDisposition::Forced => format!("{name} closed during the forced pass."),
+            LockerDisposition::NotClosed { reason } => {
+                format!("{name} was not confirmed closed. {reason}.")
+            }
+            LockerDisposition::Unresolved { reason } => {
+                format!("Closure of {name} is unresolved. {reason}.")
+            }
+            LockerDisposition::Attempting { .. } | LockerDisposition::Interrupted { .. } => {
+                format!("Closure of {name} was interrupted before Purge could confirm it closed.")
+            }
+        }
+    }));
+    lines
+}
 
 // ---- The move -------------------------------------------------------------------------------
 

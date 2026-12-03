@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AnnotateResult",
+  "description": "Result of `agent.annotate`.",
+  "type": "object",
+  "properties": {
+    "applied": {
+      "description": "The candidates that got a note.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CandidateRef"
+      }
+    },
+    "changed": {
+      "description": "Reserved for wire compatibility. Broker annotations are display-only, so this is empty.\nClients should use `applied` for notes and `rev` to know when to reload the scan.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CandidateRef"
+      }
+    },
+    "dropped": {
+      "description": "The opinions not applied.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Dropped"
+      }
+    },
+    "rev": {
+      "description": "The scan's revision after the call (the UI reloads the candidates when it moved).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "rev",
+    "applied",
+    "dropped",
+    "changed"
+  ],
+  "$defs": {
+    "CandidateRef": {
+      "type": "string",
+      "pattern": "^c-[0-9a-f]{16}$"
+    },
+    "DropWhy": {
+      "description": "Why the broker did not apply one opinion.",
+      "oneOf": [
+        {
+          "description": "The scan has no such candidate.",
+          "type": "string",
+          "const": "not_in_scan"
+        },
+        {
+          "description": "The candidate is not one the advice may annotate (`residue::bind` did not bind it).",
+          "type": "string",
+          "const": "not_bound"
+        },
+        {
+          "description": "The candidate changed since the view was made.",
+          "type": "string",
+          "const": "changed"
+        },
+        {
+          "description": "The same candidate came twice in the call; the first one counts.",
+          "type": "string",
+          "const": "repeated"
+        }
+      ]
+    },
+    "Dropped": {
+      "description": "One opinion the broker did not apply.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The candidate it named.",
+          "$ref": "#/$defs/CandidateRef"
+        },
+        "why": {
+          "description": "Why.",
+          "$ref": "#/$defs/DropWhy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "why"
+      ]
+    }
+  }
+}

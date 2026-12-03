@@ -12,6 +12,13 @@
         "$ref": "#/$defs/Alert"
       }
     },
+    "interrupted_lockers": {
+      "description": "Holder closures found interrupted during recovery.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LockerAction"
+      }
+    },
     "outcome": {
       "description": "What the run did.",
       "$ref": "#/$defs/Outcome"
@@ -44,6 +51,192 @@
         "moved_back"
       ]
     },
+    "Locker": {
+      "description": "A process that holds a file open, as Restart Manager reports it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Application name.",
+          "type": "string"
+        },
+        "pid": {
+          "description": "Process id.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "service": {
+          "description": "Short name of the service, when the process is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pid",
+        "name"
+      ]
+    },
+    "LockerAction": {
+      "description": "A holder identified for a Leftovers run, and the last recorded closure decision for it.",
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "description": "What was attempted or established.",
+          "$ref": "#/$defs/LockerDisposition"
+        },
+        "locker": {
+          "description": "The holder's name and consent-time PID, with the service short name when applicable.",
+          "$ref": "#/$defs/Locker"
+        },
+        "restart_manager": {
+          "description": "Windows Restart Manager's classification and status bits, when recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestartManagerObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "service_stop": {
+          "description": "Service stop observations. Presence marks a service-name-bound record. Older records\nand application records use only the process identity above.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceStopObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_time": {
+          "description": "Consent-time process creation time in Windows FILETIME ticks.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ts_session": {
+          "description": "The holder's Windows session.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "locker",
+        "start_time",
+        "disposition"
+      ]
+    },
+    "LockerDisposition": {
+      "description": "A closure attempt or outcome. Attempt records survive a crash during shutdown.",
+      "oneOf": [
+        {
+          "description": "The broker started a shutdown pass and its outcome is not yet recorded.",
+          "type": "object",
+          "properties": {
+            "force": {
+              "description": "Whether the pass allowed Windows to force shutdown.",
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "attempting"
+            }
+          },
+          "required": [
+            "kind",
+            "force"
+          ]
+        },
+        {
+          "description": "Recovery found an attempt that ended before its outcome could be recorded.",
+          "type": "object",
+          "properties": {
+            "force": {
+              "description": "Whether the interrupted attempt was the forced pass.",
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "interrupted"
+            }
+          },
+          "required": [
+            "kind",
+            "force"
+          ]
+        },
+        {
+          "description": "The holder stopped during the graceful pass.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "graceful"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The holder stopped during the pass that allowed Windows to force shutdown.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "forced"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The broker left the holder running or could not confirm closure.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_closed"
+            },
+            "reason": {
+              "description": "Why the holder was left alone or why the outcome is uncertain.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        },
+        {
+          "description": "The request could still be in flight or Windows could not confirm its outcome.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unresolved"
+            },
+            "reason": {
+              "description": "What happened at the deadline.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        }
+      ]
+    },
     "OpId": {
       "description": "The number of one op within a session, counted from 1 in plan order.\n\nEvery selected plan item gets an op id, whether or not it ends up acted on. The id also names the op's\ndirectory and backup files, through [`OpId::file_stem`]. Reading `0` fails: no op has that id. That\nan id is at most the header's item count is checked where the journal is read.",
       "type": "integer",
@@ -74,6 +267,69 @@
           "const": "not_closed"
         }
       ]
+    },
+    "RestartManagerObservation": {
+      "description": "Raw Windows values kept for diagnosing closure behavior by holder kind.",
+      "type": "object",
+      "properties": {
+        "after_graceful": {
+          "description": "Status flags reported after the graceful request, if the query completed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "application_type": {
+          "description": "`RM_APP_TYPE` of the holder at discovery or the last attempt.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "before": {
+          "description": "`RM_APP_STATUS` flags from discovery before attempting closure.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "graceful_error": {
+          "description": "Raw `RmShutdown` error from the graceful request, if Windows returned one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "application_type",
+        "before"
+      ]
+    },
+    "ServiceStopObservation": {
+      "description": "The current service process observed at the stop attempt, when Windows reported it.",
+      "type": "object",
+      "properties": {
+        "pid": {
+          "description": "Process ID observed before dispatch. SCM reports completion for the service name.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_time": {
+          "description": "Creation time, if readable, for the observed PID in Windows FILETIME ticks.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
     }
   }
 }

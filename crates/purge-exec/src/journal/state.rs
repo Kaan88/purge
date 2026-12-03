@@ -8,7 +8,9 @@ use purge_model::exec::journal::{
     ReconcileResult, Record, RetryIntent, RunSettings, UndoConflict, UndoOutcome, Validated,
 };
 use purge_model::exec::op::{ItemOutcome, OpId, OutcomeCounts, Sha256Hex};
-use purge_model::exec::session::{JournalMark, RetentionClass, SessionId};
+use purge_model::exec::session::{
+    JournalMark, LockerAction, LockerDisposition, RetentionClass, SessionId,
+};
 use purge_model::{CandidateId, Target};
 
 /// A record that breaks the journal's rules. The reader refuses the journal; the writer refuses the record
@@ -28,6 +30,9 @@ pub enum Violation {
     /// A `validated` record after the first `intent` or `done`.
     #[error("op {0}: validated after the run started")]
     ValidatedAfterStart(OpId),
+    /// A holder event is out of order or its attempted shutdown was not recorded.
+    #[error("a locker action is out of order")]
+    LockerActionOrder,
     /// An op id outside 1 to `header.items`.
     #[error("op {0} is outside the header's item count")]
     OpOutOfRange(OpId),
@@ -387,6 +392,7 @@ pub struct JournalState {
     open_group_intents: u32,
     open_intents: u32,
     counts: OutcomeCounts,
+    locker_actions: BTreeMap<LockerKey, LockerAction>,
     /// The free text of each op's last `undo_conflict` or `undo_done`, while that record is where its
     /// undo stands.
     undo_details: BTreeMap<OpId, String>,
@@ -396,6 +402,26 @@ pub struct JournalState {
     /// Registry ops whose `done` (`Done`) came after the last `group_end` that vouches for the
     /// registry (`registry_flushed`), `commit` or `aborted`: see [`JournalState::unconfirmed`].
     unconfirmed: BTreeSet<OpId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LockerKey {
+    Instance(u32, u64, Option<u32>, Option<String>),
+    Service(String),
+}
+
+fn locker_key(action: &LockerAction) -> LockerKey {
+    if action.service_stop.is_some()
+        && let Some(name) = &action.locker.service
+    {
+        return LockerKey::Service(name.to_ascii_lowercase());
+    }
+    LockerKey::Instance(
+        action.locker.pid,
+        action.start_time,
+        action.ts_session,
+        action.locker.service.clone(),
+    )
 }
 
 impl JournalState {
@@ -414,10 +440,16 @@ impl JournalState {
             open_group_intents: 0,
             open_intents: 0,
             counts: OutcomeCounts::default(),
+            locker_actions: BTreeMap::new(),
             undo_details: BTreeMap::new(),
             undo_plan: None,
             unconfirmed: BTreeSet::new(),
         }
+    }
+
+    /// The latest durable decision or outcome for each holder, including unfinished attempts.
+    pub fn locker_actions(&self) -> impl Iterator<Item = &LockerAction> {
+        self.locker_actions.values()
     }
 
     /// The free text of the `undo_conflict` record that op `op`'s undo stands at
@@ -671,6 +703,46 @@ impl JournalState {
                 Ok(())
             }
             Record::RetryIntent(r) => self.check_retry(r),
+            Record::LockerAction(action) => {
+                self.all_validated()?;
+                let previous = self
+                    .locker_actions
+                    .get(&locker_key(action))
+                    .map(|a| &a.disposition);
+                // A previous version of recovery could leave an attempt open while moving items
+                // or finishing the run. Recovery may settle that attempt in any phase.
+                if let LockerDisposition::Interrupted { force } = action.disposition {
+                    return if previous == Some(&LockerDisposition::Attempting { force }) {
+                        Ok(())
+                    } else {
+                        Err(Violation::LockerActionOrder)
+                    };
+                }
+                self.run_open("locker_action")?;
+                let valid = match &action.disposition {
+                    LockerDisposition::Attempting { force: false } => previous.is_none(),
+                    LockerDisposition::Attempting { force: true } | LockerDisposition::Graceful => {
+                        previous == Some(&LockerDisposition::Attempting { force: false })
+                    }
+                    LockerDisposition::Forced => {
+                        previous == Some(&LockerDisposition::Attempting { force: true })
+                    }
+                    LockerDisposition::NotClosed { .. } => {
+                        previous.is_none()
+                            || matches!(previous, Some(LockerDisposition::Attempting { .. }))
+                    }
+                    LockerDisposition::Unresolved { .. } => {
+                        matches!(previous, Some(LockerDisposition::Attempting { .. }))
+                    }
+                    LockerDisposition::Interrupted { .. } => {
+                        unreachable!("handled before the phase check")
+                    }
+                };
+                if self.phase != Phase::Validating || !valid {
+                    return Err(Violation::LockerActionOrder);
+                }
+                Ok(())
+            }
             Record::Validated(v) => {
                 self.run_open("validated")?;
                 if self.phase != Phase::Validating {
@@ -847,6 +919,10 @@ impl JournalState {
             Record::Header(_) => {}
             Record::Settings(settings) => self.settings = Some(settings.clone()),
             Record::RetryIntent(r) => self.known_mut(r.op).retry_in_flight = true,
+            Record::LockerAction(action) => {
+                self.locker_actions
+                    .insert(locker_key(action), action.clone());
+            }
             Record::Validated(v) => {
                 self.ops.insert(
                     v.op,
@@ -1000,5 +1076,47 @@ impl JournalState {
             return Err(Violation::ReconcileMismatch(r.op));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use purge_model::exec::session::{Locker, ServiceStopObservation};
+
+    #[test]
+    fn service_name_keys_new_observations_and_the_legacy_shape_still_uses_the_instance() {
+        let mut action = LockerAction {
+            locker: Locker {
+                pid: 11,
+                name: "Vendor Service".into(),
+                service: Some("VendorSvc".into()),
+            },
+            start_time: 32,
+            ts_session: Some(0),
+            disposition: LockerDisposition::Attempting { force: false },
+            service_stop: Some(ServiceStopObservation::default()),
+            restart_manager: None,
+        };
+        let attempted = locker_key(&action);
+        action.locker.service = Some("vendorsvc".into());
+        action.service_stop = Some(ServiceStopObservation {
+            pid: Some(22),
+            start_time: Some(64),
+        });
+        action.disposition = LockerDisposition::Graceful;
+        assert_eq!(locker_key(&action), attempted);
+        assert_eq!(
+            serde_json::from_value::<LockerAction>(serde_json::to_value(&action).unwrap()).unwrap(),
+            action
+        );
+
+        let mut legacy = serde_json::to_value(&action).unwrap();
+        legacy.as_object_mut().unwrap().remove("service_stop");
+        let mut legacy: LockerAction = serde_json::from_value(legacy).unwrap();
+        let before = locker_key(&legacy);
+        legacy.locker.pid = 22;
+        assert_ne!(locker_key(&legacy), before);
+        assert_ne!(before, attempted);
     }
 }

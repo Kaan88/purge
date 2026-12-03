@@ -264,6 +264,7 @@ fn serve(parts: Parts, consent: Arc<dyn Consent>) -> ! {
                     Arc::new(LiveExec::new(
                         parts.started.store,
                         settings.purge_dirs.clone(),
+                        parts.parent.session_id(),
                     )),
                 ),
                 expected,

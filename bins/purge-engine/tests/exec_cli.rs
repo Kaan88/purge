@@ -288,6 +288,7 @@ fn the_binary_holds_the_executor_strings_only_in_a_rig_exec_build() {
 mod rig {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     use purge_engine::cli::exec::{BUILD_MARKER, ExecHost};
     use purge_engine::cli::{Env, Exit, run_with_exec};
@@ -340,7 +341,7 @@ mod rig {
     struct NoLockers;
 
     impl LockerQuery for NoLockers {
-        fn query(&self, _: &[PathBuf]) -> Result<LockerList, Win32Error> {
+        fn query(&self, _: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
             Ok(LockerList {
                 lockers: Vec::new(),
                 reboot_reasons: RebootReasons(0),

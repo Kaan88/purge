@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "LeftoversScanParams",
-  "description": "`leftovers.scan`: one of two forms.",
+  "description": "`leftovers.scan`: one of three forms. An object that carries the members of two of them\n(`session_id`, `program_id`, `path`) is none of them and is refused.",
   "anyOf": [
     {
       "description": "After an uninstall in this broker.",
@@ -10,13 +10,40 @@
     {
       "description": "From a stored fingerprint.",
       "$ref": "#/$defs/ScanStoredParams"
+    },
+    {
+      "description": "A folder, with no uninstall session (M4 F2).",
+      "$ref": "#/$defs/ScanPathParams"
     }
   ],
   "$defs": {
+    "FolderPath": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z]:\\\\[^\\u0000-\\u001f\\u007f/:*?\"<>|]*$"
+    },
     "ProgramId": {
       "description": "<hive tag>|<view>|<key name>, e.g. HKLM|64|Git_is1 or HKU:<sid>|64|{guid}",
       "type": "string",
       "pattern": "^(HKLM|HKU:[^|\\\\:]+)\\|(64|32)\\|[^\\\\]+$"
+    },
+    "ScanPathParams": {
+      "description": "`leftovers.scan` of a folder to force remove (a portable app; M4 F2): `{path, other_profiles?}`.\nAlways `forced`. The broker refuses a folder by its own rules before it scans, with a `runtime`\nerror whose `refused` names the [`PathRefusal`].",
+      "type": "object",
+      "properties": {
+        "other_profiles": {
+          "description": "Also list what lies in other users' profiles, as report-only rows (M4 F5). Absent is\n`false`.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "The folder.",
+          "$ref": "#/$defs/FolderPath"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
     },
     "ScanSessionParams": {
       "description": "`leftovers.scan` after an uninstall of this broker: `{session_id, forced?}`.",
@@ -26,6 +53,10 @@
           "description": "Ask for the forced mode. The client can lower the mode this way; it can never raise it.",
           "type": "boolean",
           "default": false
+        },
+        "other_profiles": {
+          "description": "Also list what the program left in other users' profiles, as report-only rows (M4 F5).\nAbsent is `false`.",
+          "type": "boolean"
         },
         "session_id": {
           "description": "The uninstall session.",
@@ -41,6 +72,10 @@
       "description": "`leftovers.scan` of a program removed outside Purge, from its stored fingerprint: `{program_id}`.",
       "type": "object",
       "properties": {
+        "other_profiles": {
+          "description": "Also list what the program left in other users' profiles, as report-only rows (M4 F5).\nAbsent is `false`.",
+          "type": "boolean"
+        },
         "program_id": {
           "description": "The program whose stored fingerprint is scanned.",
           "$ref": "#/$defs/ProgramId"

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FlagResult",
+  "description": "Result of `bridge.flag`.",
+  "type": "object",
+  "properties": {
+    "audit_warning": {
+      "description": "The result was served but its outbox entry could not be saved.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ignored": {
+      "description": "The items it left as they were (not ticked, not in the view, or named twice).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ViewId"
+      }
+    },
+    "unticked": {
+      "description": "The items the UI unticked.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ViewId"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "unticked",
+    "ignored"
+  ],
+  "$defs": {
+    "ViewId": {
+      "type": "string",
+      "pattern": "^i[1-9][0-9]{0,3}$"
+    }
+  }
+}

@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProbesParams",
+  "description": "Params of `agent.probes_submit` ⇢ `scan.progress`.",
+  "type": "object",
+  "properties": {
+    "probes": {
+      "description": "The places to look at.",
+      "$ref": "#/$defs/ProbeList"
+    },
+    "rev": {
+      "description": "The revision of the view the probes were made from; a stale one is refused.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "scan_id": {
+      "description": "The scan.",
+      "$ref": "#/$defs/ScanId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "scan_id",
+    "rev",
+    "probes"
+  ],
+  "$defs": {
+    "PlaceSegment": {
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^(?![ ])(?!\\.{1,2}$)[^\\u0000-\\u001f\\u007f\\\\/:*?\"<>|%]*[^\\u0000-\\u001f\\u007f\\\\/:*?\"<>|%. ]$"
+    },
+    "Probe": {
+      "description": "The read form of [`Probe`], checked into it.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The token the place starts with.",
+          "$ref": "#/$defs/ProbeBase"
+        },
+        "id": {
+          "description": "The probe's number, 1 to 16.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 16,
+          "minimum": 1
+        },
+        "kind": {
+          "description": "A directory or a key.",
+          "$ref": "#/$defs/ProbeKind"
+        },
+        "reason": {
+          "description": "Why it is suggested.",
+          "$ref": "#/$defs/ProbeReason"
+        },
+        "rest": {
+          "description": "The segments below the base, 1 to 6.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlaceSegment"
+          },
+          "maxItems": 6,
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "base",
+        "rest",
+        "reason"
+      ]
+    },
+    "ProbeBase": {
+      "type": "string",
+      "enum": [
+        "%APPDATA%",
+        "%LOCALAPPDATA%",
+        "%PROGRAMDATA%",
+        "%PROGRAMFILES%",
+        "%PROGRAMFILES(X86)%",
+        "%COMMONPROGRAMFILES%",
+        "%USERPROFILE%",
+        "%TEMP%",
+        "%PUBLIC%",
+        "HKCU\\Software",
+        "HKCU\\Software\\Classes",
+        "HKLM\\SOFTWARE",
+        "HKLM\\SOFTWARE\\WOW6432Node",
+        "HKLM\\SOFTWARE\\Classes"
+      ]
+    },
+    "ProbeKind": {
+      "description": "What a probe names.",
+      "oneOf": [
+        {
+          "description": "A directory.",
+          "type": "string",
+          "const": "dir"
+        },
+        {
+          "description": "A registry key.",
+          "type": "string",
+          "const": "key"
+        }
+      ]
+    },
+    "ProbeList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Probe"
+      },
+      "maxItems": 16,
+      "minItems": 1
+    },
+    "ProbeReason": {
+      "description": "Why the assistant suggests a place. A closed set: no free text reaches the engine.",
+      "oneOf": [
+        {
+          "description": "The place is named after the program.",
+          "type": "string",
+          "const": "named_after_app"
+        },
+        {
+          "description": "The place is the vendor's folder or key.",
+          "type": "string",
+          "const": "vendor_folder"
+        },
+        {
+          "description": "The program keeps its settings there.",
+          "type": "string",
+          "const": "settings"
+        },
+        {
+          "description": "The program keeps a cache there.",
+          "type": "string",
+          "const": "cache"
+        },
+        {
+          "description": "The program writes logs there.",
+          "type": "string",
+          "const": "logs"
+        },
+        {
+          "description": "The program registers itself there.",
+          "type": "string",
+          "const": "registration"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "ScanId": {
+      "type": "string",
+      "pattern": "^s-[0-9a-f]{16}$"
+    }
+  }
+}

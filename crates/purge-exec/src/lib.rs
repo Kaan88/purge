@@ -13,6 +13,7 @@ pub mod act_reg;
 pub mod act_service;
 pub mod act_task;
 pub mod act_typed;
+pub mod close_lockers;
 pub mod durable;
 pub mod execute;
 pub mod expiry;

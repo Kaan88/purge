@@ -922,8 +922,8 @@ Purge never raises its own access (no take-ownership, no ACL edits, no SeBackup/
 
 ### 7.3 Prepare
 
-- Restart Manager registers **files only**.
-- Close app, stop service or restart Explorer, each with consent.
+- The Leftovers discovery session registers validated plain files and a bounded walk of selected folders.
+- The broker can close an approved app instance or stop an approved service by name after explicit Leftovers consent. Graceful app closure registers a single verified process with Restart Manager. Force requires a verified, still-running app that Windows could ask to close. Unknown app kinds and images under the Windows directory are graceful-only. Before an SCM stop, recheck the executable identity, start type and independent hosting. The approved administrator-only selection must be the executable itself or a directory containing it. SCM checks live dependents at dispatch. Writable paths authorize only ordinary same-user, same-session holders at medium integrity or lower. See M3_DESIGN answer 5.
 - Restore point in parallel when the policy requires one (§7.7).
 
 ### 7.4 Backup and storage integrity
@@ -951,12 +951,7 @@ Purge never raises its own access (no take-ownership, no ACL edits, no SeBackup/
 
 ### 7.6 Locked files and reboot-time operations
 
-The ladder:
-1. Retry.
-2. Restart Manager.
-3. Close the app, stop the service or restart Explorer, with consent.
-4. **Boot-time move into quarantine** (`MoveFileExW(…, MOVEFILE_DELAY_UNTIL_REBOOT)`), **only if every ancestor of the source is writable by administrators only.** For user-writable paths, the item is held as "retry at next Purge run" and re-validated through the handle-based G1 at that time.
-5. A boot-time delete (Reversibility None) needs its own broker prompt.
+Leftovers can close approved holders before the item loop. The locked-file ladder retries, queries Restart Manager for reporting, and attempts an **undoable boot-time move into quarantine** (`MoveFileExW(…, MOVEFILE_DELAY_UNTIL_REBOOT)`). Only a plain file with administrator-only source ancestry and a checked quarantine destination on the same volume can take that path. Other items are held for retry and go through the handle-based G1 again. Purge does not schedule boot-time deletes.
 
 **Reconcile** at the next broker start compares the moved item's FileId and volume serial with the recorded values. On a mismatch, it moves the item back immediately and raises an alert. `PendingFileRenameOperations` is never rewritten wholesale; undo removes only our own pairs.
 

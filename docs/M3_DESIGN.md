@@ -48,7 +48,7 @@ from medium IL (manual `SendInput` test), starts on clean Windows.
 |---|---|
 | ENGINE_PLAN 3.1, D3 | Consent is the broker's own high-IL TaskDialog; `plan.execute`, `undo.run`, `quarantine.purge` take ids only; the broker executes only plans it built from its own scans; irreversible verbs need a fresh prompt naming every item |
 | DECISIONS 2026-11-15 (`--confirm`) | Confirm hash = SHA-256(plan hash, selection hash). The dialog must bind to it: what is shown is what `plan_in::bind` runs |
-| DECISIONS 2026-11-15 (Restart Manager) | M2 queries only, never closes or restarts anything, never chooses a boot-time delete. "Reverse if: M3 consent": open question 5 |
+| DECISIONS 2026-11-15 and 2026-12-03 (Restart Manager) | M2 queries only. Leftovers can close a named set with broker consent. See question 5. |
 | DECISIONS 2026-11-16 (expiry) | A purge needs a consent naming every item and file; user-data items are confirmed one by one; a session without its scan copy counts every item as user data |
 | DECISIONS 2026-11-17 (R3b S3) | The fingerprint's hash goes into the scan sidecar; the broker owns the hand-over from harvest to scan to exec |
 | DECISIONS 2026-11-21 (W4) | The local baseline builds when the broker starts and never blocks a scan; a waiting scan raises the build's I/O priority and is offered again when the build completes (`BaselineBuild` in `engine.hello`) |
@@ -237,7 +237,7 @@ click "Move" on a plan the user really made, or that shows the user a false revi
 
 | Item | Where it goes |
 |---|---|
-| Closing apps, stopping services, restarting Explorer, boot-time moves or deletes | later, needs its own consent design (answer 5) |
+| Closing apps or stopping services for Leftovers | Separate Leftovers choice and broker approval before moves. Eligible locked files can be moved into quarantine at boot (answer 5). |
 | Standard-user accounts | M4 (answer 3) |
 | Consent variants B and C; any delete without quarantine at clean time | not planned (7a delta 3) |
 | "Always start as administrator" | M4 |
@@ -308,9 +308,9 @@ Broker over the pipe:
 | `leftovers.scan` ⇢ `scan.progress` | Read | `{session_id, forced?}` or `{program_id}` (stored fingerprint), result `{scan_id, mode, counts, baseline_trust, warnings[]}`. The client can ask for `forced`; it can never raise a mode. |
 | `scan.candidates` | Read | `{scan_id, offset, limit}` (limit at most 500), result: items with band, kind, display name, owner program, size, typed warnings, preselected flag |
 | `candidate.explain` | Read | `{scan_id, candidate_id}`, result: evidence lines, blockers |
-| `plan.create` | Propose | `{scan_id, selected[]}` or `{scan_id, preselected: true}`, result `{plan_id, plan_hash, code, counts, bytes, attention[], warnings[]}` or a refusal list |
-| `plan.execute` ⇢ `consent.shown`, `exec.progress` | Execute | `{plan_id, restore_point, delete_after?}` (`off`, `high_risk`, `always`), result `{outcome, session, counts, held[], restore_point, delete_after?}`. With `delete_after: true` ("delete instead of keeping in quarantine", DECISIONS 2026-11-24) the broker, once the run is recorded, sends `exec.progress` with phase `delete_after` and asks in a second dialog (the "Delete now" variant, a second `consent.shown` with its own code) whether the quarantined items of this run's session are deleted for good; the result's `delete_after {outcome, purged, kept}` says what became of that (`deleted`, `partial`, `declined`, `nothing`, `failed`), and `outcome`, `counts` and `held` stay the move's. The flag names no item |
-| `history.get` | Read | `{session}`, result: items with state |
+| `plan.create` | Propose | `{scan_id, selected[]}` or `{scan_id, preselected: true}`, result `{plan_id, plan_hash, code, counts, bytes, attention[], lockers[]?, warnings[]}` or a refusal list |
+| `plan.execute` ⇢ `consent.shown`, `exec.progress` | Execute | `{plan_id, restore_point, close_lockers?, delete_after?}`, result `{outcome, session, counts, held[], locker_actions[]?, restore_point, delete_after?}`. `close_lockers: true` requests the closure section in the security prompt for the frozen plan's eligible holders. With `delete_after: true` the broker sends the `delete_after` progress phase once the run is recorded and asks for separate approval to delete that run's quarantined files. `delete_after {outcome, purged, kept}` reports the second decision without changing the move's outcome. |
+| `history.get` | Read | `{session}` returns the items with their state and, when present, `locker_actions[]` from the journal. |
 | `undo.run` ⇢ `consent.shown`, `undo.progress` | Execute | `{session, item_ids?}`, result `{outcome, conflicts[]}` |
 | `journal.pending` | Read | result: interrupted sessions |
 | `journal.resume`, `journal.rollback`, `journal.retry_held` ⇢ `consent.shown` | Execute | `{session}`, result `{outcome}` |
@@ -353,9 +353,9 @@ Errors (`error.data.kind`):
 
 ### 6.5 DTOs
 
-- The RPC types derive `schemars::JsonSchema` (already in the lock file). `xtask gen-dto` writes the schemas to
-  `ui/Purge.Client/Schema/` and runs NJsonSchema to write `ui/Purge.Client/Generated/`. `gen-dto --check` fails on
-  a difference.
+- The current RPC types derive `schemars::JsonSchema`. `xtask gen-dto` writes them to
+  `ui/Purge.Client/Schema/`, and `gen-dto --check` fails on a schema difference. The archived WinUI client keeps
+  the source-generation context for its own hand-written DTOs. Later RPC types have no corresponding C# classes.
 - C# reads with `System.Text.Json` source generation (AOT-safe).
 - Fixtures: one JSON file per request, result and notification under `crates/purge-rpc/fixtures/`. A Rust test and a
   C# test both read and write each one and compare.
@@ -381,10 +381,12 @@ Errors (`error.data.kind`):
 4. **Code signing route** (ENGINE_PLAN 11.3 item 4) is still open. It decides whether the caller check can verify
    a signature instead of only a path, and it affects the first-launch gate under Smart App Control.
    **Answer (user 2026-11-21):** Path check now (caller must run from the admin-only install directory); signature check added once a certificate exists.
-5. **Closing apps and Explorer.** M2 never closes, stops or restarts anything and never chooses a boot-time
-   delete. S2 and S7 show "Close running apps" and "Restart Explorer". Does M3 turn these on (each with consent), or
-   ship them report-only and move them later?
-   **Answer (user 2026-11-21):** Report-only in M3: the UI names what is locked and what to close; Purge closes, restarts and schedules nothing.
+5. **Closing Leftovers holders.** The 2026-12-03 decision supersedes the 2026-11-21 report-only rule for Leftovers. Before sending `plan.execute`, the page names the programs and services using the selected files and folders, then offers Close them and move or Move at the next restart instead. The latter leaves every holder alone. The vendor-uninstall dialog and step retain their existing behavior.
+   - `plan.create` binds holder discovery to the broker's one-use plan and discloses holders of the selected files to the requesting medium client. Discovery has five seconds, with a separate two-second allowance to check eligibility for completed results. Only the verified partial list can authorize closure. The consent prompt names the eligible holders, labels applications running as SYSTEM, as another user, or in another session, and describes potential force. An application binds PID, creation time and session. Service approval binds the short name and SCM configuration across a restart. The restart-only choice skips holder queries and per-holder action records during execution.
+   - After path validation and restore-point preparation, the executor refreshes file membership before each individual attempt. It queries administrator-only and writable paths separately and rechecks each file's identity after the query. Writable paths authorize only ordinary, unelevated processes of the authenticated user in the same Windows session at medium integrity or lower. Other holders need a verified administrator-only path. Explorer, critical holders, Purge processes and unsafe or unverifiable service stops are excluded.
+   - Before its one SCM stop, re-read the named service's binary command and start type, verify independent hosting, and match the resolved executable and the live process image by volume serial and file ID. A selected administrator-only file must be that executable. For a selected directory, its identity must match the executable's ancestor. The SCM refuses active dependents at dispatch. Journal the outcome by service name, including the observed PIDs and creation times. Failure to confirm status after the stop was accepted is unresolved.
+   - Stop services first. Refresh membership and attempt closure within ten seconds per holder and sixty seconds overall. An app gets up to eight seconds for graceful closure including two seconds for cancellation to drain. Stop discovery between registration chunks or list attempts at the deadline. Force requires an app that Restart Manager could ask to close and still reports running after a completed graceful request. Unknown app kinds and executables under the Windows directory are graceful-only. Use the verified process handle for force. Record the RM application type and available status bits. Check process identity, cancellation and deadline immediately before `RmShutdown`. If it has not drained by the deadline, the attempt is unresolved and the worker keeps its lease. Recovery never repeats shutdown. With over-the-shoulder elevation, “same user” means the broker's account, with the requesting client's verified session still required. This is a known limit for M4.
+   - The journal records shutdown attempts and outcomes before normal quarantine moves. Results and History show those outcomes. A locked plain file can use the existing undoable boot-time move, with the same checks for administrator-only ancestry and a same-volume destination. A locked whole directory stays held. Recovery and retry never repeat a shutdown attempt.
 6. **`SeRestorePrivilege` for undo's owner restore (R8b M1).** The plan says Purge never raises its own access for
    deletes. Allow the privilege for the one undo step that puts an owner back, or keep the known limit?
    **Answer (user 2026-11-21):** Allow `SeRestorePrivilege` in the broker only around the owner-set call of undo, dropped right after.
@@ -1048,7 +1050,7 @@ Icons: viewport-first batches of 24 px BGRA; the UI keeps one atlas file keyed b
 | request-shape test (T3) | walks the schema of every broker request type: only id newtypes, enums, booleans, integers |
 | pipe tests | a real named pipe, unelevated: first instance, DACL, wrong client pid, wrong creation time, three failures then exit |
 | `check-deps` rule 4, rewritten | (a) purge-exec is linked by purge-broker, and by purge-engine only with `rig-exec`; (b) purge-broker's tree has neither `fault-inject` nor `test-support`; (c) purge-engine's default tree has neither purge-exec nor `purge-win/write`; (d) nothing depends on purge-broker; (e) `SeRestorePrivilege` appears in one function of `purge-win` with one caller in `purge-exec` |
-| `gen-dto --check` | generated C# is current |
+| `gen-dto --check` | schemas match the current Rust RPC types |
 | `ui` step | `dotnet build` and `dotnet test ui/Purge.Client.Tests`. The SDK is looked up on PATH, then in `C:\Program Files\dotnet`. Without an SDK the step prints `skipped`, like `ui-strings`. `xtask ci --require-ui` fails instead; the gate uses it. |
 | `ui-strings` | already walks `ui/**/*.cs` and `ui/**/*.xaml` |
 
@@ -1221,7 +1223,7 @@ ENGINE_PLAN.md is not edited here. A later edit should follow this list.
 | 238 | `uninstall.prepare`: per-user entries are routed to the medium engine | the harvest is always in the broker; only the uninstaller is routed |
 | 240 (`leftovers.scan`, set Read) | available on every transport | broker pipe only |
 | 383 | `WM_CLOSE` first, termination with consent | report only (answer 5) |
-| 925, 956, 957, 958 | close app, stop service, restart Explorer; boot-time move; boot-time delete | report only; held items are retried (answer 5) |
+| 925, 956, 957, 958 | close app, stop service, restart Explorer; boot-time move; boot-time delete | Leftovers can close consented holders and register guarded boot-time quarantine moves. Explorer is protected and there is no boot-time delete (answer 5). |
 | 1138, 1158 | "Standard user" / "Administrator" chip | "Administrator" only, when elevated (delta 2) |
 | 1189 | per-user apps need no UAC | UAC for every uninstall (answer 1) |
 | 1194, 1298, 1321, 1322 | "Close running apps" toggle, setting and dialog; "Restart Explorer" dialog | not built (answer 5, delta 1) |

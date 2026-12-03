@@ -67,6 +67,8 @@ pub struct HistoryDetailPane {
     /// M5-UI: how the watch of the uninstaller went, once the items are read (AutomationId
     /// `HTraceText`); `None` for a cleanup the broker said nothing about.
     pub trace: Option<String>,
+    /// Closure outcomes from the cleanup journal, once the items are read.
+    pub locker_outcomes: Vec<String>,
 }
 
 impl HistoryModel {
@@ -181,6 +183,10 @@ impl HistoryModel {
             restore_selected_text: text::put_back_selected(n),
             restore_selected_enabled: n > 0 && self.can_restore(),
             restore_all_enabled: self.can_restore(),
+            locker_outcomes: self
+                .items
+                .as_ref()
+                .map_or_else(Vec::new, |_| self.items_lockers.clone()),
             trace: self
                 .items
                 .as_ref()

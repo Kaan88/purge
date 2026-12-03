@@ -31,6 +31,7 @@ use purge_exec::expiry::{ExpiringBackup, ExpiringItem, ExpiryId};
 use purge_exec::plan_in::{BoundItem, BoundPlan, confirm_hash, selection_hash};
 use purge_inventory::quiet::QuietCommand;
 use purge_model::exec::op::{ExecOp, OpId, Sha256Hex};
+use purge_model::exec::session::{Locker, LockerAction};
 use purge_model::{Band, Candidate, CandidateId, Category, Origin, Target};
 use purge_rpc::methods::{ConfirmCode, RestorePoint};
 
@@ -43,6 +44,66 @@ use super::text::{
 pub const PAGE_ENTRIES: usize = 40;
 /// Characters on one page of the attention list: a page closes early rather than grow beyond this.
 pub const PAGE_CHARS: usize = 12_000;
+const MAX_CLOSURE_ROWS: usize = 96;
+const MAX_CLOSURE_CHARS: usize = 4 * PAGE_CHARS;
+pub(crate) const CLOSURE_LIST_LIMIT: &str = "The security prompt cannot show the complete holder list. Locked files will use the restart fallback.";
+pub(super) const SERVICE_RESTART_NOTICE: &str = "If a named service restarts, your approval still applies while it runs the same program from the same folder.";
+
+/// Builds the entire approval list, or refuses it before anything can be approved. Allow for the
+/// toolkit renderer writing out missing non-ASCII glyphs as escapes as well.
+pub(crate) fn closure_lines(
+    holders: impl IntoIterator<Item = (Locker, purge_win::rm::HolderContext)>,
+) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut chars = 0;
+    let mut explained_service_restart = false;
+    for (index, (locker, context)) in holders.into_iter().enumerate() {
+        if index == MAX_CLOSURE_ROWS {
+            return None;
+        }
+        let name = quote_line_name(&locker.name);
+        let service = locker.service.as_deref().map(quote_line_name);
+        if name.flags.shortened || service.as_ref().is_some_and(|name| name.flags.shortened) {
+            return None;
+        }
+        let pid = locker.pid;
+        let name = name.text;
+        let notice = if service.is_some() && !explained_service_restart {
+            explained_service_restart = true;
+            Some(super::text::shown_line(SERVICE_RESTART_NOTICE).text)
+        } else {
+            None
+        };
+        let line = match service {
+            Some(service) => format!("Stop the service: {name} ({})", service.text),
+            None => {
+                let mut line = format!("{name} (PID {pid})");
+                for (show, note) in [
+                    (context.system, "(runs as SYSTEM)"),
+                    (context.other_user, "(runs as another user)"),
+                    (context.other_session, "(runs in another Windows session)"),
+                ] {
+                    if show {
+                        line.push(' ');
+                        line.push_str(&super::text::shown_line(note).text);
+                    }
+                }
+                line
+            }
+        };
+        for line in notice.into_iter().chain([line]) {
+            chars += 1 + line
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 10 })
+                .sum::<usize>();
+            if chars > MAX_CLOSURE_CHARS {
+                return None;
+            }
+            lines.push(line);
+        }
+    }
+    Some(lines)
+}
 /// Other (not attention) items named in the expanded information.
 pub const OTHER_SHOWN: usize = 100;
 /// Characters of the expanded information.
@@ -259,6 +320,8 @@ pub struct ConsentView {
     pub instruction: String,
     /// The lines at the top of the first page.
     pub summary: Vec<String>,
+    /// The complete list of instances whose shutdown this prompt may approve.
+    pub closing: Vec<String>,
     /// Every attention entry, never cut and never summarised.
     pub attention: Vec<Entry>,
     /// The first [`OTHER_SHOWN`] other items.
@@ -291,6 +354,30 @@ pub struct UninstallDrawn {
 }
 
 impl ConsentView {
+    /// Adds the broker's frozen list of eligible holders. Every line passes through the same
+    /// sanitizer as the program name and is required reading in the scrolling prompt.
+    pub fn show_closures(
+        &mut self,
+        holders: impl IntoIterator<Item = (Locker, purge_win::rm::HolderContext)>,
+    ) -> bool {
+        self.closing.clear();
+        let Some(lines) = closure_lines(holders) else {
+            self.summary.push(CLOSURE_LIST_LIMIT.into());
+            return false;
+        };
+        self.closing = lines;
+        if !self.closing.is_empty() {
+            self.icon = Icon::Warning;
+            self.summary.push("Purge will ask Windows to close the programs and stop the services below. Unresponsive programs may be forced to close, and unsaved work may be lost.".into());
+            self.verification = Some(if self.attention.is_empty() {
+                "I reviewed the programs and services to close".into()
+            } else {
+                format!("I reviewed the programs and services to close and the items marked {MARK}")
+            });
+        }
+        !self.closing.is_empty()
+    }
+
     /// Whether this is an uninstall dialog drawn from exactly `command` and `quiet`. The handler asks
     /// right before it starts the command it is about to run, and again after the answer.
     pub fn describes_uninstall(&self, command: &QuietCommand, quiet: bool) -> bool {
@@ -329,6 +416,24 @@ impl ConsentView {
             && self.selection_hash == Some(plan.selection_hash())
             && self.counts.items + self.counts.skipped == plan.items().len() as u32
     }
+}
+
+/// Cleans holder names for the Leftovers and History pages too.
+pub(crate) fn safe_locker(locker: &Locker) -> Locker {
+    Locker {
+        pid: locker.pid,
+        name: super::text::shown_line_as(&locker.name, super::text::Kind::Name).text,
+        service: locker
+            .service
+            .as_ref()
+            .map(|name| super::text::shown_line_as(name, super::text::Kind::Name).text),
+    }
+}
+
+/// The UI's copy of a recorded outcome, with display-safe names.
+pub(crate) fn safe_locker_action(mut action: LockerAction) -> LockerAction {
+    action.locker = safe_locker(&action.locker);
+    action
 }
 
 /// Why no view could be built. The handler declines without showing anything.
@@ -1013,6 +1118,7 @@ fn assemble(head: Head, counts: Counts, rows: Vec<Row>) -> ConsentView {
         counts,
         plan_hash: head.hashes.map(|h| h.0),
         selection_hash: head.hashes.map(|h| h.1),
+        closing: Vec::new(),
         uninstall: None,
     }
 }
@@ -1462,6 +1568,7 @@ fn purge_view(
         counts,
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: None,
     })
 }
@@ -1575,6 +1682,7 @@ fn delete_now_view(
         counts,
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: None,
     })
 }
@@ -1739,6 +1847,7 @@ fn delete_backups_now_view(
         counts,
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: None,
     })
 }
@@ -1909,6 +2018,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
         counts: Counts::default(),
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: Some(UninstallDrawn {
             command: command.clone(),
             quiet: facts.quiet,

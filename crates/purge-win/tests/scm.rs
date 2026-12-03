@@ -36,10 +36,10 @@ fn crate_sources() -> Vec<(String, String)> {
     out
 }
 
-/// No source file of purge-win names an API that changes a service's run state, sends it a control,
-/// changes its main configuration or waits on its status (C-WIN).
+/// Only the Leftovers adapter may send a service stop. Other controls, starts, main configuration
+/// changes and notification-based waits remain outside the SCM wrapper's contract.
 #[test]
-fn no_control_or_start_symbols() {
+fn only_the_leftovers_adapter_names_the_service_stop_api() {
     let forbidden = [
         "ControlService",
         "StartService",
@@ -47,9 +47,17 @@ fn no_control_or_start_symbols() {
         "ChangeServiceConfigA",
         "NotifyServiceStatusChange",
     ];
+    let stop_module = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scm/stop.rs");
     for (file, text) in crate_sources() {
         for f in forbidden {
-            assert!(!text.contains(f), "{file} mentions {f}");
+            let allowed = f == "ControlService" && std::path::Path::new(&file) == stop_module;
+            let found = if allowed {
+                text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word.contains(f) && word != "ControlServiceExW")
+            } else {
+                text.contains(f)
+            };
+            assert!(!found, "{file} mentions {f}");
         }
     }
 }

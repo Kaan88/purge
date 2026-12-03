@@ -11,6 +11,13 @@
         "$ref": "#/$defs/HistoryItem"
       }
     },
+    "locker_actions": {
+      "description": "Closure outcomes as recorded in the run journal.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LockerAction"
+      }
+    },
     "session": {
       "description": "The session.",
       "$ref": "#/$defs/SessionId"
@@ -18,6 +25,17 @@
     "state": {
       "description": "Where it stands.",
       "$ref": "#/$defs/SessionState"
+    },
+    "trace": {
+      "description": "What watching the uninstaller came to, for a cleanup that followed a watched uninstall (M5,\n`HTraceText`). Absent otherwise, and from a broker before M5.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TraceSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -564,6 +582,24 @@
           "required": [
             "kind"
           ]
+        },
+        {
+          "description": "Hard (M4, docs/M4_PLAN.md §3.2, invariant I7). The target lies in another user's profile or\nregistry hive. Purge only shows such items, never removes them: that user can remove them by\nrunning Purge themselves.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "OtherProfile"
+            },
+            "user": {
+              "description": "The other user's account name, or their SID when the name is not known.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "user"
+          ]
         }
       ]
     },
@@ -879,11 +915,260 @@
         }
       ]
     },
+    "Locker": {
+      "description": "A process that holds a file open, as Restart Manager reports it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Application name.",
+          "type": "string"
+        },
+        "pid": {
+          "description": "Process id.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "service": {
+          "description": "Short name of the service, when the process is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pid",
+        "name"
+      ]
+    },
+    "LockerAction": {
+      "description": "A holder identified for a Leftovers run, and the last recorded closure decision for it.",
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "description": "What was attempted or established.",
+          "$ref": "#/$defs/LockerDisposition"
+        },
+        "locker": {
+          "description": "The holder's name and consent-time PID, with the service short name when applicable.",
+          "$ref": "#/$defs/Locker"
+        },
+        "restart_manager": {
+          "description": "Windows Restart Manager's classification and status bits, when recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestartManagerObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "service_stop": {
+          "description": "Service stop observations. Presence marks a service-name-bound record. Older records\nand application records use only the process identity above.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServiceStopObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "start_time": {
+          "description": "Consent-time process creation time in Windows FILETIME ticks.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ts_session": {
+          "description": "The holder's Windows session.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "locker",
+        "start_time",
+        "disposition"
+      ]
+    },
+    "LockerDisposition": {
+      "description": "A closure attempt or outcome. Attempt records survive a crash during shutdown.",
+      "oneOf": [
+        {
+          "description": "The broker started a shutdown pass and its outcome is not yet recorded.",
+          "type": "object",
+          "properties": {
+            "force": {
+              "description": "Whether the pass allowed Windows to force shutdown.",
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "attempting"
+            }
+          },
+          "required": [
+            "kind",
+            "force"
+          ]
+        },
+        {
+          "description": "Recovery found an attempt that ended before its outcome could be recorded.",
+          "type": "object",
+          "properties": {
+            "force": {
+              "description": "Whether the interrupted attempt was the forced pass.",
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "interrupted"
+            }
+          },
+          "required": [
+            "kind",
+            "force"
+          ]
+        },
+        {
+          "description": "The holder stopped during the graceful pass.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "graceful"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The holder stopped during the pass that allowed Windows to force shutdown.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "forced"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The broker left the holder running or could not confirm closure.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_closed"
+            },
+            "reason": {
+              "description": "Why the holder was left alone or why the outcome is uncertain.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        },
+        {
+          "description": "The request could still be in flight or Windows could not confirm its outcome.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unresolved"
+            },
+            "reason": {
+              "description": "What happened at the deadline.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ]
+        }
+      ]
+    },
     "OpId": {
       "description": "The number of one op within a session, counted from 1 in plan order.\n\nEvery selected plan item gets an op id, whether or not it ends up acted on. The id also names the op's\ndirectory and backup files, through [`OpId::file_stem`]. Reading `0` fails: no op has that id. That\nan id is at most the header's item count is checked where the journal is read.",
       "type": "integer",
       "format": "uint32",
       "minimum": 1
+    },
+    "RestartManagerObservation": {
+      "description": "Raw Windows values kept for diagnosing closure behavior by holder kind.",
+      "type": "object",
+      "properties": {
+        "after_graceful": {
+          "description": "Status flags reported after the graceful request, if the query completed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "application_type": {
+          "description": "`RM_APP_TYPE` of the holder at discovery or the last attempt.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "before": {
+          "description": "`RM_APP_STATUS` flags from discovery before attempting closure.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "graceful_error": {
+          "description": "Raw `RmShutdown` error from the graceful request, if Windows returned one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "application_type",
+        "before"
+      ]
+    },
+    "ServiceStopObservation": {
+      "description": "The current service process observed at the stop attempt, when Windows reported it.",
+      "type": "object",
+      "properties": {
+        "pid": {
+          "description": "Process ID observed before dispatch. SCM reports completion for the service name.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "start_time": {
+          "description": "Creation time, if readable, for the observed PID in Windows FILETIME ticks.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
     },
     "SessionId": {
       "description": "UTC start time and 64 random bits, e.g. 20261115T101502Z-9f3a6c1d2b7e4a50",
@@ -1006,6 +1291,113 @@
             "kind"
           ]
         }
+      ]
+    },
+    "TraceReason": {
+      "description": "Why a run was not watched. Fixed wording in the UI; never free text.",
+      "oneOf": [
+        {
+          "description": "The user turned watching off in Settings.",
+          "type": "string",
+          "const": "setting_off"
+        },
+        {
+          "description": "Windows refused to start the session.",
+          "type": "string",
+          "const": "start_refused"
+        },
+        {
+          "description": "Windows has no room for another session.",
+          "type": "string",
+          "const": "too_many_sessions"
+        },
+        {
+          "description": "Medium route: the broker never saw the uninstaller's process start.",
+          "type": "string",
+          "const": "root_not_found"
+        },
+        {
+          "description": "The session hit its time limit, or did not start or stop within its budget.",
+          "type": "string",
+          "const": "timed_out"
+        },
+        {
+          "description": "Anything else went wrong; the run itself was not affected (T1).",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    },
+    "TraceState": {
+      "description": "How a watch ended, as stored and as the UI shows it after the run.",
+      "oneOf": [
+        {
+          "description": "The whole run was watched and Windows dropped nothing.",
+          "type": "string",
+          "const": "watched"
+        },
+        {
+          "description": "The run was watched, but Windows dropped events (`lost > 0`): some changes may be missing, and\nnone of the trace's evidence may count for more than Tier B (§2.5).",
+          "type": "string",
+          "const": "watched_with_gaps"
+        },
+        {
+          "description": "Nothing was watched; [`TraceDoc::reason`] says why.",
+          "type": "string",
+          "const": "not_watched"
+        }
+      ]
+    },
+    "TraceSummary": {
+      "description": "What a watch came to, in counts (display only): the `trace` member of `uninstall.run`,\n`uninstall.observed` and `history.get` results (§2.6). \"Watched: 214 changes by 3 processes\".",
+      "type": "object",
+      "properties": {
+        "changes": {
+          "description": "Creations and removals seen.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "foreign_children": {
+          "description": "Children left out of the tree.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "lost": {
+          "description": "Events Windows dropped.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "processes": {
+          "description": "Processes watched.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Why nothing was watched; absent unless `state` is `not_watched`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TraceReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "description": "How the watch ended.",
+          "$ref": "#/$defs/TraceState"
+        }
+      },
+      "required": [
+        "state",
+        "lost",
+        "processes",
+        "changes",
+        "foreign_children"
       ]
     }
   }

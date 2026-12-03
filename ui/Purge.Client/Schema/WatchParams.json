@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WatchParams",
+  "description": "`uninstall.watch {session_id}` (M5, medium route): start watching before `uninstall.run_user` of\na session this broker prepared. The broker finds the uninstaller's process itself; nothing in the\nrequest names one (T4).\n\nAt most one watch per prepared session: a second call, or a call for a session already run or\nobserved, is refused. The watch ends with `uninstall.observed`, the 60-minute limit, the session\nbeing dropped, or the pipe client that started it disconnecting; nothing outlives its session.",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "description": "The uninstall session from `uninstall.prepare`.",
+      "$ref": "#/$defs/UninstallSessionId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "session_id"
+  ],
+  "$defs": {
+    "UninstallSessionId": {
+      "type": "string",
+      "pattern": "^u-[0-9a-f]{16}$"
+    }
+  }
+}

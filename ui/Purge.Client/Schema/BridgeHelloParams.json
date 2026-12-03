@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BridgeHelloParams",
+  "description": "A fresh client challenge. The shared secret never crosses the pipe.",
+  "type": "object",
+  "properties": {
+    "nonce": {
+      "description": "32 random bytes.",
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint8",
+        "maximum": 255,
+        "minimum": 0
+      },
+      "maxItems": 32,
+      "minItems": 32
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "nonce"
+  ]
+}

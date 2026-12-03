@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FlagParams",
+  "description": "Params of `bridge.flag`: warnings about ticked items. The UI unticks them; nothing ticks.",
+  "type": "object",
+  "properties": {
+    "flags": {
+      "description": "The warnings: 1 to [`MAX_FLAGS`].",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Flag"
+      },
+      "maxItems": 500,
+      "minItems": 1
+    },
+    "rev": {
+      "description": "The revision of the view.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "scan_id": {
+      "description": "The scan.",
+      "$ref": "#/$defs/ScanId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "scan_id",
+    "rev",
+    "flags"
+  ],
+  "$defs": {
+    "Flag": {
+      "description": "A warning about one item: the UI unticks it and offers \"Tick again\". Nothing ticks.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The item.",
+          "$ref": "#/$defs/ViewId"
+        },
+        "reason": {
+          "description": "Why.",
+          "$ref": "#/$defs/FlagReason"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "reason"
+      ]
+    },
+    "FlagReason": {
+      "description": "Why the assistant warns about a ticked item.",
+      "oneOf": [
+        {
+          "description": "It may hold the user's own data.",
+          "type": "string",
+          "const": "user_data"
+        },
+        {
+          "description": "Another program may still use it.",
+          "type": "string",
+          "const": "shared"
+        },
+        {
+          "description": "It may be in use.",
+          "type": "string",
+          "const": "in_use"
+        },
+        {
+          "description": "It may be part of Windows.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "The assistant is not sure about it.",
+          "type": "string",
+          "const": "unsure"
+        }
+      ]
+    },
+    "ScanId": {
+      "type": "string",
+      "pattern": "^s-[0-9a-f]{16}$"
+    },
+    "ViewId": {
+      "type": "string",
+      "pattern": "^i[1-9][0-9]{0,3}$"
+    }
+  }
+}

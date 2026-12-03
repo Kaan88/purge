@@ -138,6 +138,8 @@ struct State {
     agent_rev: u32,
     /// How many items the last plan holds.
     planned: usize,
+    /// Whether this plan selected the sample's held leftover.
+    planned_holder: bool,
     /// The sample's programs with a made-up record (`fingerprints.state`, M4 F3).
     recorded: HashSet<ProgramId>,
     /// The programs a refresh of this session recorded: the next refresh finds them unchanged.
@@ -155,6 +157,14 @@ struct State {
 
 /// M5-UI: the sample whose watch had gaps (Windows dropped events), a machine-wide NSIS install.
 const GAPS_SAMPLE: &str = "VLC media player";
+/// The Firefox sample has one held plain file below its protected installation directory.
+pub(crate) const HELD_SAMPLE_ITEM: &str = "c-5a5a000000000001";
+/// Display name of that sample's holder.
+pub(crate) const SAMPLE_HOLDER: &str = "Firefox Update Service";
+
+fn sample_locker() -> Value {
+    json!({"pid": 4242, "name": SAMPLE_HOLDER, "service": "SampleFirefoxUpdate"})
+}
 
 /// M5-UI: how the watch of `program`'s run went, as the broker sums it up.
 fn sample_trace(program: &str, watched: bool) -> TraceSummary {
@@ -325,6 +335,7 @@ impl SampleBroker {
                 items: Vec::new(),
                 agent_rev: 0,
                 planned: 0,
+                planned_holder: false,
                 recorded,
                 current: HashSet::new(),
                 last: None,
@@ -536,23 +547,41 @@ impl SampleBroker {
                 (false, vec![], decode(v).map(Answer::Explanation))
             }
             PipeCall::PlanCreate(p) => {
-                let n = match p {
-                    PlanCreateParams::Selected(s) => s.selected.as_slice().len(),
-                    PlanCreateParams::Preselected(_) => 0,
+                let (n, selects_holder) = match p {
+                    PlanCreateParams::Selected(s) => (
+                        s.selected.as_slice().len(),
+                        s.selected
+                            .as_slice()
+                            .iter()
+                            .any(|id| id.to_string() == HELD_SAMPLE_ITEM),
+                    ),
+                    PlanCreateParams::Preselected(_) => (0, false),
                 };
-                self.lock().planned = n;
+                let mut state = self.lock();
+                state.planned = n;
+                state.planned_holder = selects_holder && state.program.name.contains("Firefox");
                 let mut v = fixture("plan");
+                if state.planned_holder {
+                    v["lockers"] = json!([{ "locker": sample_locker() }]);
+                }
                 v["attention"] = json!([]);
                 v["counts"] = json!({"items": n, "preselected": n, "ticked": 0});
                 (false, vec![], decode(v).map(Answer::Plan))
             }
             PipeCall::PlanExecute(p) => {
                 let mut v = fixture("exec");
-                let n = self.lock().planned.max(1);
-                v["counts"] = json!({"done": n, "failed": 0, "held_retry": 0, "pending_reboot": 0,
+                let state = self.lock();
+                let n = state.planned.max(1);
+                let pending = usize::from(state.planned_holder && !p.close_lockers);
+                let done = n - pending;
+                v["counts"] = json!({"done": done, "failed": 0, "held_retry": 0, "pending_reboot": pending,
                     "skipped": 0, "vanished": 0});
                 v["held"] = json!([]);
-                v["outcome"] = json!("complete");
+                v["outcome"] = json!(if pending > 0 { "partial" } else { "complete" });
+                if state.planned_holder && p.close_lockers {
+                    v["locker_actions"] = json!([{"locker": sample_locker(), "start_time": 1,
+                        "ts_session": 0, "disposition": {"kind": "graceful"}}]);
+                }
                 v["delete_after"] = if p.delete_after {
                     json!({"kept": 0, "outcome": "complete", "purged": n})
                 } else {
@@ -1008,10 +1037,12 @@ impl SampleBroker {
             .zip(made)
             .enumerate()
             .map(|(i, ((band, kind, category, fixed, size, pre), made))| {
-                let display = if fixed.is_empty() {
-                    made
+                let (kind, display) = if i == 0 && name.contains("Firefox") {
+                    ("file", format!(r"{folder}\update-helper.exe"))
+                } else if fixed.is_empty() {
+                    (*kind, made)
                 } else {
-                    fixed.to_string()
+                    (*kind, fixed.to_string())
                 };
                 json!({
                     "candidate_id": format!("c-5a5a{:012x}", i + 1),

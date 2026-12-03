@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use purge_exec::act_fs::{RETRY_DELAYS, Retry};
 use purge_exec::act_typed::{ListError, PackageBackend, PackageInfo};
@@ -586,7 +586,7 @@ impl PackageBackend for FakePackages {
 pub struct FakeRm;
 
 impl LockerQuery for FakeRm {
-    fn query(&self, _: &[PathBuf]) -> Result<LockerList, Win32Error> {
+    fn query(&self, _: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
         Ok(LockerList {
             lockers: Vec::new(),
             reboot_reasons: RebootReasons(0),

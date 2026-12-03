@@ -4,6 +4,10 @@
   "description": "`plan.execute {plan_id, restore_point, delete_after?}`.",
   "type": "object",
   "properties": {
+    "close_lockers": {
+      "description": "Request the broker's shutdown prompt for the eligible holders listed by `plan.create`.\nOmitted or false leaves all holders alone and uses the usual locked-file fallback.",
+      "type": "boolean"
+    },
     "delete_after": {
       "description": "\"Delete instead of keeping in quarantine\" (DECISIONS 2026-11-24): after the run, the broker\nasks in a \"Delete now\" dialog of its own (user data: one item per dialog) whether the items\nthis run moved into quarantine are deleted for good, and deletes only what is approved there.\nThe flag is a request, never a consent: it names no item, the broker lists the session's\nquarantined items itself, and without the second approval everything stays in quarantine.\nRegistry backups are not part of it. Absent is `false`.",
       "type": "boolean",

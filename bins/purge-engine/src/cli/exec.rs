@@ -1906,6 +1906,7 @@ mod tests {
                 reprobed: Vec::new(),
                 report: None,
                 report_written: false,
+                interrupted_lockers: Vec::new(),
                 undone: Vec::new(),
                 retries: Vec::new(),
                 index_updated,

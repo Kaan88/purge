@@ -11,11 +11,8 @@
 //! - [`delete`], [`create`], [`set_config2`], [`set_security`] (feature `write`): the delete and the
 //!   re-create sequence of the executor (M1B-X-SERVICE).
 //!
-//! What this module never does: it never changes a service's run state, never sends a control code,
-//! never changes the main configuration of an existing service (start type, binary path, account) and
-//! never subscribes to status notifications. The only SCM entry points used are the ones named above plus
-//! `OpenSCManagerW`, `OpenServiceW`, `DeleteService`, `CreateServiceW`, `ChangeServiceConfig2W`,
-//! `SetServiceObjectSecurity` and `CloseServiceHandle`. A test greps this crate for the forbidden names.
+//! Leftovers can request a named service stop through the separate `stop` module. The SCM wrappers
+//! do not change the main configuration of existing services or subscribe to status notifications.
 //!
 //! Rules carried by the code (spike results where the design differed):
 //! - Least access: the manager is opened with `SC_MANAGER_CONNECT` (plus `SC_MANAGER_CREATE_SERVICE` for
@@ -1027,19 +1024,7 @@ pub fn query(name: &str) -> Result<Option<ScmService>, WinError> {
         Err(code) => return Err(api("OpenServiceW", code)),
     };
 
-    const CONFIG: &str = "QueryServiceConfigW";
-    let buf = sized_query(BUFFER_CAP, |p, n, needed| {
-        // SAFETY: `svc` is live; `p` is null with `n` 0 or an 8-byte aligned buffer of `n` bytes.
-        let ok = unsafe { QueryServiceConfigW(svc.0, p.cast(), n, needed) };
-        if ok == 0 {
-            Err(Win32Error::last().code())
-        } else {
-            Ok(())
-        }
-    })
-    .map_err(|e| sized_error(CONFIG, e))?;
-    let config = parse_config(&View::new(buf.bytes()))
-        .map_err(|what| WinError::Malformed { call: CONFIG, what })?;
+    let config = service_config(&svc)?;
 
     let config2 = ScmConfig2 {
         description: config2(&svc, Config2Kind::Description, parse_description)?.flatten(),
@@ -1063,6 +1048,24 @@ pub fn query(name: &str) -> Result<Option<ScmService>, WinError> {
         sddl,
         status,
     }))
+}
+
+#[cfg(feature = "write")]
+pub mod stop;
+
+fn service_config(svc: &ScHandle) -> Result<ScmConfig, WinError> {
+    const CALL: &str = "QueryServiceConfigW";
+    let buf = sized_query(BUFFER_CAP, |p, n, needed| {
+        // SAFETY: `svc` is live; `p` is null with `n` 0 or an 8-byte aligned buffer of `n` bytes.
+        let ok = unsafe { QueryServiceConfigW(svc.0, p.cast(), n, needed) };
+        if ok == 0 {
+            Err(Win32Error::last().code())
+        } else {
+            Ok(())
+        }
+    })
+    .map_err(|e| sized_error(CALL, e))?;
+    parse_config(&View::new(buf.bytes())).map_err(|what| WinError::Malformed { call: CALL, what })
 }
 
 /// One `QueryServiceConfig2W` level; `Ok(None)` when the OS does not support the level.

@@ -19,6 +19,74 @@ use purge_win::sid::current_user_sid;
 use super::*;
 use crate::storage::StorageRoots;
 
+#[test]
+fn a_case_sensitive_sibling_is_not_the_approved_service_tree() {
+    let approved = FileIdentity {
+        file_id: [7; 16],
+        volume_serial: 123,
+    };
+    let identity_at = |path: &Path| match path.to_str() {
+        Some(r"C:\Program Files\Vendor") => Some(approved),
+        Some(r"C:\Program Files\vendor") => Some(FileIdentity {
+            file_id: [8; 16],
+            ..approved
+        }),
+        Some(r"D:\Program Files\Vendor") => Some(FileIdentity {
+            volume_serial: 124,
+            ..approved
+        }),
+        _ => None,
+    };
+    let tree = ServiceSelection::Directory {
+        identity: approved,
+        depth: Path::new(r"C:\Program Files\Vendor").components().count(),
+    };
+    assert!(tree.matches_binary(
+        Path::new(r"C:\Program Files\Vendor\bin\svc.exe"),
+        approved,
+        identity_at
+    ));
+    assert!(!tree.matches_binary(
+        Path::new(r"C:\Program Files\vendor\bin\svc.exe"),
+        approved,
+        identity_at
+    ));
+    assert!(!tree.matches_binary(
+        Path::new(r"D:\Program Files\Vendor\bin\svc.exe"),
+        approved,
+        identity_at
+    ));
+    assert!(!tree.matches_binary(
+        Path::new(r"C:\Program Files\VENDOR\bin\svc.exe"),
+        approved,
+        identity_at
+    ));
+}
+
+#[test]
+fn a_selected_dll_does_not_authorize_another_image_in_its_parent() {
+    let dll = FileIdentity {
+        file_id: [1; 16],
+        volume_serial: 123,
+    };
+    let binary = FileIdentity {
+        file_id: [2; 16],
+        ..dll
+    };
+    let image = Path::new(r"C:\Windows\System32\service.exe");
+    let unexpected_parent =
+        |_: &Path| panic!("a single file must not use its parent directory for service consent");
+    assert!(!ServiceSelection::File(dll).matches_binary(image, binary, unexpected_parent));
+    assert!(ServiceSelection::File(binary).matches_binary(image, binary, unexpected_parent));
+    assert!(
+        !ServiceSelection::File(FileIdentity {
+            volume_serial: 124,
+            ..binary
+        })
+        .matches_binary(image, binary, unexpected_parent)
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------------------------------

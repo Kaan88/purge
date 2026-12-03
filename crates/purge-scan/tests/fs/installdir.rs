@@ -434,10 +434,9 @@ fn a_chosen_forced_removal_does_not_wait_for_verify_gone() {
     assert_eq!(by_path(&found, GIT).blockers, [Blocker::NotGone]);
 }
 
-/// A process running from the folder still blocks the root of a chosen forced removal, and so does
-/// a process list that cannot be read.
+/// A known image is an in-use warning in a chosen forced removal. Unreadable facts still block it.
 #[test]
-fn a_chosen_forced_removal_is_still_blocked_by_a_running_process() {
+fn a_chosen_forced_removal_can_offer_a_folder_with_a_known_running_image() {
     use purge_model::ScanMode;
     let fixture = git_leftovers()
         .process(process(
@@ -448,7 +447,7 @@ fn a_chosen_forced_removal_is_still_blocked_by_a_running_process() {
     let world = World::new(fixture, git_fp());
     let root = by_path(&scan_in_mode(&world, ScanMode::Forced, true), GIT).clone();
     assert!(root.blockers.contains(&Blocker::InUse), "{root:#?}");
-    assert!(root.blockers.contains(&Blocker::NotGone), "{root:#?}");
+    assert!(!root.blockers.contains(&Blocker::NotGone), "{root:#?}");
 
     let fixture = git_leftovers()
         .with(|f| f.system_mut().processes = None)

@@ -25,7 +25,7 @@
 //! | 5 | write the scan copy `plan.scan.json`, flushed with its directory | | | [`ExecError::ScanCopy`]; no journal exists, the session directory is removed |
 //! | 6 | journal header, then the run's settings and its selected ids | `header`, `settings` (flushed) | `journal.header` | [`ExecError::Journal`]; no item was looked at. Before the header the session directory is removed ([`SessionDir::remove_unstarted`]) |
 //! | 7 | validate every selected item, read-only; a path item whose candidate carries a scan-time identity (`item_fp`) must still be that object | one `validated` per item (an item that did not pass: `Refused` or `Absent` facts), flushed after the last | | abort `JournalWriteFailed` |
-//! | 8 | prepare: restore point (per setting), Restart Manager query | | | never: warnings |
+//! | 8 | prepare: restore point (per setting), Restart Manager query, optional broker-approved holder closure | `locker_action` for shutdown intent and outcome | | abort if the closure journal cannot be written |
 //! | 9 | every item in plan order ([`Run::run_item`]) | see below | see below | see "Aborts" |
 //! | 10 | commit | `group_end` (`group.end`), `commit` | `commit.before` | abort `JournalWriteFailed` |
 //! | 11 | index entry, then `report.json` | | `index.write` (in the store) | warnings in the report |
@@ -70,12 +70,12 @@
 //! with no roots no object is deleted at all. A root the guard refuses as an app's root
 //! (`gate::root_refusal`) is dropped with a warning before the header is written (review R3b S3). A
 //! process without object backends (not elevated) cannot run a plan that selects one: the run is
-//! refused before its session exists ([`ExecError::NeedsElevation`]). Nothing is stopped or ended: a
-//! running service or task is `Skipped{GateBlocked{InUse}}`. A service another handle keeps open is
+//! refused before its session exists ([`ExecError::NeedsElevation`]). The object deletion itself
+//! requires a stopped service or task. A running one is `Skipped{GateBlocked{InUse}}`. A service another handle keeps open is
 //! `PendingDelete`: it goes at the next restart at the latest.
 //!
-//! A file that stays locked goes to the ladder ([`crate::locked`]): Restart Manager names the holders
-//! (nothing is closed), then the item is held for the next run (`HeldRetry`) or a boot-time move into
+//! The broker's [`crate::close_lockers`] pass can close approved holders after validation. A file
+//! that stays locked goes to the query-only ladder ([`crate::locked`]) and the item is held for the next run (`HeldRetry`) or a boot-time move into
 //! quarantine is registered (`PendingReboot`; `bootmove.registered` before its flushed `done`). A
 //! boot-time delete is never chosen. A package is removed only when the request acknowledged
 //! irreversible removals.
@@ -221,7 +221,9 @@ pub struct ExecEnv<'a> {
     pub objects: Option<ObjectBackends<'a>>,
     /// Restart Manager, query only.
     pub lockers: &'a dyn LockerQuery,
-    /// Who answers the "close these programs?" question. Nothing is closed whatever the answer.
+    /// The broker's approved Leftovers closure pass. Absent for the CLI and recovery.
+    pub closure: Option<crate::close_lockers::Closure<'a>>,
+    /// The file retry ladder's advisory answer. Shutdown is done before the item loop.
     pub consent: &'a dyn ConsentCallback,
     /// The boot-time move list.
     pub pending_renames: &'a mut dyn PendingRenames,
@@ -254,6 +256,7 @@ impl<'a> ExecEnv<'a> {
             packages,
             objects: None,
             lockers,
+            closure: None,
             consent: &DenyAll,
             pending_renames,
             retry: Retry::standard(),
@@ -1251,7 +1254,7 @@ impl<'a> Run<'a> {
         scan: &ScanDoc,
     ) -> Result<Run<'a>, ExecError> {
         gate::expose_placeholders()?;
-        let journal = JournalWriter::open_append(&session)?;
+        let mut journal = JournalWriter::open_append(&session)?;
         let state = journal.state();
         if state.is_finished() {
             return Err(ExecError::NotResumable("its journal already ended".into()));
@@ -1312,6 +1315,7 @@ impl<'a> Run<'a> {
         // journalled intent and done records (`GateCtx::note_done`).
         ctx.note_journal(state);
         let unvalidated = state.validated_count() < state.header().items;
+        journal.interrupt_locker_attempts()?;
         let mut run = Run {
             data_volume,
             env,
@@ -2424,7 +2428,28 @@ fn drive<R: RestorePointBackend>(
         Ok(validated) => validated,
         Err(abort) => return Ok(run.abort(abort)),
     };
-    run.prepare(&validated, restore_points);
+    let restart_only = run.env.closure.is_some_and(|closure| !closure.close);
+    if restart_only {
+        run.env.lockers = &prepare::NoLockerDiscovery;
+    }
+    run.prepare(if restart_only { &[] } else { &validated }, restore_points);
+    if let Some(closure) = run.env.closure.filter(|closure| closure.close) {
+        let paths = crate::close_lockers::paths(validated.iter().filter_map(|item| {
+            if matches!(
+                run.plan.item(item.op)?.exec_op,
+                Some(ExecOp::QuarantineMove { .. })
+            ) && let ItemFacts::File(facts) = &item.facts
+            {
+                return Some(facts);
+            }
+            None
+        }));
+        if let Err(error) = crate::close_lockers::run(closure, run.env.lockers, &paths, |action| {
+            run.ledger.journal.locker_action(action)
+        }) {
+            return Ok(run.abort(Abort::journal(error)));
+        }
+    }
     let ops: Vec<OpId> = run.plan.items().iter().map(|item| item.op).collect();
     for op in ops {
         if let Err(abort) = run.run_item(op) {

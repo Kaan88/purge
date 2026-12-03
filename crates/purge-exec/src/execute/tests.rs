@@ -10,7 +10,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use purge_guard::canon::{GuardEnv, ProfileEnv};
 use purge_model::exec::journal::{AbortReason, Record, UndoConflict};
@@ -320,7 +320,7 @@ struct FakeRm {
 }
 
 impl LockerQuery for FakeRm {
-    fn query(&self, _: &[PathBuf]) -> Result<LockerList, Win32Error> {
+    fn query(&self, _: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
         self.calls.set(self.calls.get() + 1);
         Ok(LockerList {
             lockers: self.holders.borrow().clone(),
@@ -338,6 +338,7 @@ fn holder(pid: u32, name: &str) -> purge_win::rm::Locker {
         kind: purge_win::rm::LockerKind::MainWindow,
         restartable: false,
         ts_session: Some(1),
+        status: 0,
     }
 }
 
@@ -452,6 +453,319 @@ fn preselected(items: Vec<Candidate>, absorbed: Vec<Candidate>) -> ExecRequest {
 
 fn quarantine(id: &str, p: &str) -> Candidate {
     safe(id, path(p), Action::Quarantine)
+}
+
+#[test]
+fn closure_is_journalled_before_moves_and_reported_afterward() {
+    use crate::close_lockers::{Closure, Offer, Shutdown};
+    use purge_model::exec::session::LockerDisposition;
+    use purge_win::rm::{AppAttempt, GracefulObservation, HolderContext, ShutdownResult};
+
+    struct FakeClose;
+    impl Shutdown for FakeClose {
+        fn identify(&self, _: &mut purge_win::rm::Locker) -> HolderContext {
+            HolderContext {
+                own_medium: true,
+                ..HolderContext::default()
+            }
+        }
+        fn refusal(&self, _: &purge_win::rm::Locker, _: Instant) -> Option<String> {
+            None
+        }
+        fn shutdown(
+            &self,
+            _: &purge_win::rm::Locker,
+            force: bool,
+            _: bool,
+            _: Instant,
+        ) -> AppAttempt {
+            assert!(!force, "graceful closure already succeeded");
+            (
+                ShutdownResult::Closed,
+                Some(GracefulObservation {
+                    error: None,
+                    status: Some(2),
+                }),
+            )
+        }
+    }
+
+    let mut rig = Rig::new("locker-actions");
+    let dir = rig.s.dir("app");
+    let exe = rig.s.file(r"app\vendor.exe", b"exe");
+    let app = holder(424242, "Vendor");
+    rig.rm.holders.borrow_mut().push(app.clone());
+    let offers = [Offer {
+        holder: app,
+        context: HolderContext::default(),
+        refusal: None,
+        service: None,
+    }];
+    let request = preselected(vec![quarantine("c-1", &dir)], Vec::new());
+    let restore = FakeRestore(rig.restore_calls.clone());
+    let mut env = rig.env(None);
+    env.closure = Some(Closure {
+        offers: &offers,
+        close: true,
+        backend: &FakeClose,
+    });
+    let output = execute(request, env, restore).unwrap();
+    assert_eq!(output.report.counts.done, 1);
+    assert!(!exists(&exe));
+
+    let read = rig.journal(&output.session);
+    let actions: Vec<_> = read
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            if let Record::LockerAction(action) = record {
+                Some((index, action))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(
+        actions[0].1.disposition,
+        LockerDisposition::Attempting { force: false }
+    );
+    assert_eq!(actions[1].1.disposition, LockerDisposition::Graceful);
+    assert!(
+        actions[1].0
+            < read
+                .records
+                .iter()
+                .position(|r| matches!(r, Record::Intent(_)))
+                .unwrap()
+    );
+    assert_eq!(output.report.locker_actions, [actions[1].1.clone()]);
+
+    let mut restart = Rig::new("no-holder-query-on-restart");
+    let path = restart.s.file(r"app\vendor.exe", b"exe");
+    restart
+        .rm
+        .holders
+        .borrow_mut()
+        .push(offers[0].holder.clone());
+    let restore = FakeRestore(restart.restore_calls.clone());
+    let mut env = restart.env(None);
+    env.closure = Some(Closure {
+        offers: &offers,
+        close: false,
+        backend: &FakeClose,
+    });
+    let output = execute(
+        preselected(vec![quarantine("c-1", &path)], Vec::new()),
+        env,
+        restore,
+    )
+    .unwrap();
+    assert_eq!(output.report.counts.done, 1);
+    assert_eq!(restart.rm.calls.get(), 0);
+    assert!(output.report.locker_actions.is_empty());
+    assert!(
+        !restart
+            .journal(&output.session)
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::LockerAction(_)))
+    );
+}
+
+#[test]
+fn recovery_records_interrupted_shutdown_without_closing_the_holder_again() {
+    use crate::close_lockers::{Closure, Offer, Shutdown};
+    use purge_model::exec::session::LockerDisposition;
+    use purge_win::rm::{AppAttempt, GracefulObservation, HolderContext, ShutdownResult};
+
+    struct Crashes {
+        calls: Cell<u32>,
+        force: bool,
+    }
+    impl Shutdown for Crashes {
+        fn identify(&self, _: &mut purge_win::rm::Locker) -> HolderContext {
+            HolderContext {
+                own_medium: true,
+                ..HolderContext::default()
+            }
+        }
+        fn refusal(&self, _: &purge_win::rm::Locker, _: Instant) -> Option<String> {
+            None
+        }
+        fn shutdown(
+            &self,
+            _: &purge_win::rm::Locker,
+            force: bool,
+            _: bool,
+            _: Instant,
+        ) -> AppAttempt {
+            self.calls.set(self.calls.get() + 1);
+            assert_ne!(
+                force, self.force,
+                "simulated crash inside the shutdown call"
+            );
+            (
+                ShutdownResult::AskedStillRunning("The app still holds the file".into()),
+                Some(GracefulObservation {
+                    error: Some(351),
+                    status: Some(1),
+                }),
+            )
+        }
+    }
+    for (force, rollback) in [(false, false), (true, false), (false, true)] {
+        let mut rig = Rig::new("locker-crash");
+        let file = rig.s.file(r"app\vendor.exe", b"exe");
+        let holder = holder(424242, "Vendor");
+        rig.rm.holders.borrow_mut().push(holder.clone());
+        let offers = [Offer {
+            holder,
+            context: HolderContext::default(),
+            refusal: None,
+            service: None,
+        }];
+        let backend = Crashes {
+            calls: Cell::new(0),
+            force,
+        };
+        let request = preselected(vec![quarantine("c-1", &file)], Vec::new());
+        let restore = FakeRestore(rig.restore_calls.clone());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut env = rig.env(None);
+                env.closure = Some(Closure {
+                    offers: &offers,
+                    close: true,
+                    backend: &backend,
+                });
+                let _ = execute(request, env, restore);
+            }))
+            .is_err()
+        );
+        assert_eq!(backend.calls.get(), if force { 2 } else { 1 });
+        assert!(exists(&file));
+        let id = rig.sessions().pop().unwrap();
+        let read = rig.journal(&id);
+        let action = read.state.locker_actions().next().unwrap().clone();
+        assert_eq!(action.disposition, LockerDisposition::Attempting { force });
+        assert!(!read.records.iter().any(|r| matches!(r, Record::Intent(_))));
+        let recovered = if rollback {
+            crate::recover::rollback(&id, rig.recover_env())
+        } else {
+            crate::recover::resume(&id, rig.recover_env())
+        }
+        .unwrap();
+        let report = recovered.report.unwrap();
+        assert_eq!(report.counts.done, u32::from(!rollback));
+        let expected = purge_model::exec::session::LockerAction {
+            disposition: LockerDisposition::Interrupted { force },
+            ..action
+        };
+        assert_eq!(
+            report.locker_actions.as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(
+            recovered.interrupted_lockers.as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(backend.calls.get(), if force { 2 } else { 1 });
+        assert_eq!(exists(&file), rollback);
+        let read = rig.journal(&id);
+        assert_eq!(read.state.locker_actions().collect::<Vec<_>>(), [&expected]);
+        assert_eq!(
+            read.records
+                .iter()
+                .filter(|record| matches!(record, Record::LockerAction(action)
+        if action.disposition == (LockerDisposition::Interrupted { force })))
+                .count(),
+            1
+        );
+        assert_eq!(
+            serde_json::to_value(&expected).unwrap()["disposition"]["kind"],
+            "interrupted"
+        );
+        let mark = read.state.mark();
+        crate::recover::resume(&id, rig.recover_env()).unwrap();
+        assert_eq!(rig.journal(&id).state.mark(), mark);
+    }
+}
+
+#[test]
+fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
+    use crate::close_lockers::{self, Closure, Offer, Shutdown};
+    use purge_model::exec::session::LockerDisposition;
+    use purge_win::rm::{AppAttempt, HolderContext, Locker};
+
+    struct ReplacesFile(Locker);
+    impl LockerQuery for ReplacesFile {
+        fn query(
+            &self,
+            files: &[PathBuf],
+            deadline: Option<Instant>,
+        ) -> Result<LockerList, Win32Error> {
+            assert!(deadline.is_some());
+            let [path] = files else {
+                panic!("expected one selected file")
+            };
+            std::fs::rename(path, path.with_extension("old")).unwrap();
+            std::fs::write(path, b"replacement").unwrap();
+            Ok(LockerList {
+                lockers: vec![self.0.clone()],
+                reboot_reasons: RebootReasons::default(),
+            })
+        }
+    }
+    impl Shutdown for ReplacesFile {
+        fn identify(&self, _: &mut Locker) -> HolderContext {
+            HolderContext {
+                own_medium: true,
+                ..HolderContext::default()
+            }
+        }
+        fn refusal(&self, _: &Locker, _: Instant) -> Option<String> {
+            None
+        }
+        fn shutdown(&self, _: &Locker, _: bool, _: bool, _: Instant) -> AppAttempt {
+            panic!("replacement passed the post-query identity check")
+        }
+    }
+    let mut rig = Rig::new("locker-replaced");
+    let file = rig.s.file(r"app\vendor.exe", b"exe");
+    let request = preselected(vec![quarantine("c-1", &file)], Vec::new());
+    let mut run = Run::start(request, rig.env(None)).unwrap();
+    let validated = run.validate().unwrap();
+    let ItemFacts::File(facts) = &validated[0].facts else {
+        panic!("expected path validation")
+    };
+    let paths = close_lockers::paths([facts]);
+    let backend = ReplacesFile(holder(424242, "Vendor"));
+    let offers = [Offer {
+        holder: backend.0.clone(),
+        context: HolderContext::default(),
+        refusal: None,
+        service: None,
+    }];
+    let mut actions = Vec::new();
+    close_lockers::run(
+        Closure {
+            offers: &offers,
+            close: true,
+            backend: &backend,
+        },
+        &backend,
+        &paths,
+        |action| {
+            actions.push(action);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(&actions[0].disposition, LockerDisposition::NotClosed { reason } if reason.contains("changed while Windows was checking"))
+    );
 }
 
 /// The outcome of every op, in op order, as the journal records it.

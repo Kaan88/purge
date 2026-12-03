@@ -19,8 +19,8 @@
 //!   committed m1a.6 plans, every difference with an allowed reason (see replay.rs).
 //! - `bench-launch`: the launch bench of the WinUI shell against the bare-WinUI control (not part of `ci`; see
 //!   bench_launch.rs).
-//! - `gen-dto`: JSON Schemas of the engine API's types and the C# source-generation glue, under
-//!   `ui/Purge.Client/` (see gen_dto.rs). `--check` fails on a difference.
+//! - `gen-dto`: JSON Schemas of the current engine API under `ui/Purge.Client/Schema/`.
+//!   `--check` fails on a difference.
 //! - `notices`: write `THIRD-PARTY-NOTICES.txt`, the licences of the crates the shipped binaries link,
 //!   from `Cargo.lock` (see notices.rs); `--check` fails when the committed file is out of date.
 //! - `broker-timings`: the broker's timing lines of a run (collected by `vm/guest/broker-timings.ps1`) as
