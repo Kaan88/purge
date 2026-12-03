@@ -1058,11 +1058,6 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         let first = group.remove(lead);
         group.insert(0, first);
     }
-    let own_name_unambiguous = shared_path
-        && group.iter().skip(1).all(|c| {
-            c.owner.program_id == group[0].owner.program_id
-                || !prefix::eq_ci(&c.owner.display_name, &group[0].owner.display_name)
-        });
     let mut rest = group.into_iter();
     let Some(mut merged) = rest.next() else {
         unreachable!("a merge group holds at least one candidate");
@@ -1074,6 +1069,7 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         merged.action = action;
     }
     dedupe(&mut merged.evidence);
+    // A display name can also belong to an installed app outside this merge.
     let owner_id = shared_path.then(|| merged.owner.program_id.to_string());
     for other in rest {
         if path_conflict
@@ -1106,8 +1102,7 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
                 && let Blocker::InsideOtherApp { app }
                 | Blocker::ContainsOtherApp { app }
                 | Blocker::ReferencedByOtherApp { app } = &blocker
-                && (prefix::eq_ci(app, owner_id)
-                    || (own_name_unambiguous && prefix::eq_ci(app, &merged.owner.display_name)))
+                && app == owner_id
             {
                 continue;
             }
@@ -2510,17 +2505,37 @@ mod tests {
             assert_eq!(out.len(), 1);
             let row = &out[0];
             let kept_a = row.owner.program_id == a.owner.program_id;
-            assert_eq!(row.blockers.contains(&inside_b), kept_a);
+            assert!(row.blockers.contains(&inside_b));
             assert_eq!(row.blockers.contains(&referenced_by_b), kept_a);
             assert!(row.blockers.contains(&contains_c));
             assert!(row.blockers.contains(&Blocker::UserData));
         }
+    }
 
-        // Two owners with the same display name give no basis for dropping a name-only objection.
-        a.owner.display_name = b.owner.display_name.clone();
+    #[test]
+    fn a_named_objection_can_refer_to_a_same_named_app_outside_the_merge() {
+        use purge_model::View;
+
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let path = r"C:\Program Files\Vendor\Tool\shared.dll";
+        let mut a = owned_path("a", path);
+        let mut b = owned_path("b", path);
+        b.owner.program_id = ProgramId::machine(View::K64, "RemovedVendorTool").unwrap();
+        b.owner.display_name = "Vendor Tool".into();
+
+        // A's scanner found the root of a still-installed Vendor Tool. That app has no candidate
+        // in this merge. The co-removed Vendor Tool on B has the same name.
+        let objection = Blocker::InsideOtherApp {
+            app: "Vendor Tool".into(),
+        };
+        a.blockers.push(objection.clone());
+        let retained_owner = b.owner.program_id.clone();
         let out = decide(vec![b, a], &ctx);
-        assert!(out[0].blockers.contains(&inside_b));
-        assert!(!out[0].blockers.contains(&referenced_by_b));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].owner.program_id, retained_owner);
+        assert!(out[0].blockers.contains(&objection));
+        assert_eq!(band(&out[0]), Band::Blocked);
     }
 
     #[test]
