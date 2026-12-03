@@ -344,6 +344,15 @@ pub const SITES: &[Site] = &[
     site(
         SCAN,
         "framework.rs",
+        "path_kind",
+        Class::M,
+        1,
+        0,
+        "Candidate::path_kind reads the candidate's filesystem kind at every baseline trust",
+    ),
+    site(
+        SCAN,
+        "framework.rs",
         "has_path",
         Class::P,
         1,

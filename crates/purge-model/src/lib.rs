@@ -50,7 +50,7 @@ mod warning;
 
 pub use appref::AppRef;
 pub use blocker::Blocker;
-pub use candidate::{Action, Candidate, Decision, Harm, ItemFp, Origin, Reversibility};
+pub use candidate::{Action, Candidate, Decision, Harm, ItemFp, Origin, PathKind, Reversibility};
 pub use cap::{CAP_ABSOLUTE_BYTES, CAP_VOLUME_PERCENT, cap_bytes};
 pub use evidence::{
     Evidence, EvidenceKind, Facts, ManifestKind, TRACE_TIER_CAP, TRACE_TIER_CAP_DECISION,

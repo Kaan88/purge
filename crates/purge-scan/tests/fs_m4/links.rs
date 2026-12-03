@@ -1,7 +1,7 @@
 //! FS-DANGLINGLINKS: links named after the app's programs in the WinGet links folders and the `PATH`
 //! folders; report-only, and a link is never followed.
 
-use purge_model::{Action, Band, Category, EvidenceKind, ScanMode, Tier};
+use purge_model::{Action, Band, Category, EvidenceKind, PathKind, ScanMode, Tier};
 use purge_scan::fs_danglinglinks::{
     FsDanglingLinks, IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
 };
@@ -68,7 +68,8 @@ fn a_link_is_never_followed() {
     canary(&mut fx);
     fx.add_dir(SHIMS);
     let shim = format!(r"{SHIMS}\{MAIN_EXE}");
-    junction(&mut fx, &shim);
+    fx.add_dir(&shim);
+    fx.set_reparse_tag(&shim, IO_REPARSE_TAG_SYMLINK);
     let mut world = World::new(fx);
     world
         .env
@@ -78,7 +79,12 @@ fn a_link_is_never_followed() {
     let found = world.run_with(&FsDanglingLinks, &recording);
     assert_eq!(found.len(), 3, "{:#?}", spots(&found));
     assert_eq!(recording.touching(CANARY), Vec::new());
-    for link in [USER_LINK, junction_link.as_str(), shim.as_str()] {
+    for (link, kind) in [
+        (USER_LINK, PathKind::File),
+        (junction_link.as_str(), PathKind::Directory),
+        (shim.as_str(), PathKind::Directory),
+    ] {
+        assert_eq!(get(&found, link).path_kind(), Some(kind), "{link}");
         let calls = recording.touching(link);
         assert!(
             calls

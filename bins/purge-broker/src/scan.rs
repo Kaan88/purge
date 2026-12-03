@@ -676,15 +676,11 @@ pub(crate) const TIDY_UP_MARK: &str = "TidyUp";
 /// The scanner whose rows go to Tidy-up (`purge_scan::x_systidy::ID`).
 const TIDY_UP_SCANNER: &str = "X-SYSTIDY";
 
-/// What kind of item a candidate is, for display. Path scanners record child counts only for
-/// directories, based on the target's metadata.
+/// What kind of item a candidate is, for display.
 pub(crate) fn item_kind(candidate: &Candidate) -> ItemKind {
     match &candidate.target {
         Target::Path { .. } => {
-            if candidate.child_count.is_some()
-                || !candidate.children.is_empty()
-                || candidate.action == Action::RemoveDirIfEmpty
-            {
+            if candidate.path_kind() == Some(purge_model::PathKind::Directory) {
                 ItemKind::Folder
             } else {
                 ItemKind::File
@@ -753,6 +749,7 @@ mod tests {
             children: Vec::new(),
             size_bytes: None,
             child_count: None,
+            path_kind: None,
             item_fp: None,
             object_fp: None,
             display_name: None,
@@ -786,6 +783,20 @@ mod tests {
             path: r"C:\Empty".into(),
         };
         assert_eq!(row(&item).kind, ItemKind::Folder);
+    }
+
+    #[test]
+    fn a_report_only_path_uses_the_observed_kind() {
+        use purge_model::PathKind;
+        let mut item = candidate(Action::ReportOnly);
+        item.target = Target::Path {
+            path: r"C:\Link".into(),
+        };
+        item.path_kind = Some(PathKind::Directory);
+        assert_eq!(row(&item).kind, ItemKind::Folder);
+        item.path_kind = Some(PathKind::File);
+        item.child_count = Some(1);
+        assert_eq!(row(&item).kind, ItemKind::File);
     }
 
     /// I4 at the broker: a forced scan with a Safe or a preselected candidate is not served, whatever

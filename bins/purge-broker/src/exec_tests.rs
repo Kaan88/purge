@@ -830,6 +830,7 @@ fn candidate(n: u64, target: Target, action: Action) -> Candidate {
         children: Vec::new(),
         size_bytes: None,
         child_count: None,
+        path_kind: None,
         item_fp: None,
         object_fp: None,
         display_name: None,

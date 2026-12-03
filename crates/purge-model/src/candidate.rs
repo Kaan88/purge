@@ -176,6 +176,16 @@ impl ItemFp {
     }
 }
 
+/// The filesystem kind of the path itself, including a reparse point's own directory attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathKind {
+    /// A file or file link.
+    File,
+    /// A directory or directory link.
+    Directory,
+}
+
 /// One proposed removal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Candidate {
@@ -210,6 +220,9 @@ pub struct Candidate {
     pub size_bytes: Option<u64>,
     /// Number of files or values inside, when counted.
     pub child_count: Option<u32>,
+    /// The kind observed for a path. Older scans and non-path targets leave it absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_kind: Option<PathKind>,
     /// The policy's verdict; `None` until `purge-plan` has decided.
     pub decision: Option<Decision>,
     /// For a [`Target::Path`] item: the identity of the file or directory as the scan read it, when the
@@ -256,6 +269,15 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// The observed kind, or the kind implied by an older delete-if-empty path candidate.
+    pub fn path_kind(&self) -> Option<PathKind> {
+        if !matches!(self.target, Target::Path { .. }) {
+            return None;
+        }
+        self.path_kind
+            .or_else(|| (self.action == Action::RemoveDirIfEmpty).then_some(PathKind::Directory))
+    }
+
     /// Records the scan-time identity of a path item ([`Candidate::item_fp`]). Does nothing for any other
     /// target, which has no file identity.
     pub fn set_item_fp(&mut self, file_id: FileIdHex, volume_serial: u64) {

@@ -139,6 +139,7 @@ fn candidate(rng: &mut Rng, n: usize, target: Target, scanner: String) -> Candid
         children: Vec::new(),
         size_bytes: None,
         child_count: rng.chance(10).then(|| rng.pick(&[10, 60, 6_000])),
+        path_kind: None,
         decision: None,
         item_fp: None,
         object_fp: None,

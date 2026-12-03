@@ -30,7 +30,7 @@
 use purge_guard::prefix;
 use purge_identity::identity::IdentityMatch;
 use purge_model::{Action, Candidate, Category, RootKind, Target};
-use purge_source::types::DirEntry;
+use purge_source::types::{DirEntry, FileMeta};
 
 use crate::framework::{AppIdentityView, ContainerChild, RootSpec, ScanCtx, Scanner};
 use crate::fs_installdir::{Places, emit, is_plain_dir, join, list};
@@ -187,6 +187,7 @@ fn offer(
     ctx: &ScanCtx<'_>,
     vendor: &IdentityMatch,
     path: &str,
+    meta: &FileMeta,
     category: Category,
     out: &mut Vec<Candidate>,
 ) -> Option<Vec<DirEntry>> {
@@ -209,7 +210,8 @@ fn offer(
     if !b.vendor_container_pending(vendor, listing) {
         return None;
     }
-    b.child_count(u32::try_from(children.len()).unwrap_or(u32::MAX))
+    b.path_metadata(meta)
+        .child_count(u32::try_from(children.len()).unwrap_or(u32::MAX))
         .common_blockers();
     emit(out, b).then_some(children)
 }
@@ -246,7 +248,7 @@ fn vendor_folders(
         if own_root {
             continue;
         }
-        let Some(children) = offer(ctx, &vendor, &path, category, out) else {
+        let Some(children) = offer(ctx, &vendor, &path, &entry.meta, category, out) else {
             continue;
         };
         if kind == Base::AppData {
@@ -311,7 +313,14 @@ fn empty_parents(
         if named || offered_elsewhere(ctx, &path) || !leads_to_token(ctx, &path, depth + 1) {
             continue;
         }
-        let Some(inner) = offer(ctx, folder.vendor, &path, Category::AppData, out) else {
+        let Some(inner) = offer(
+            ctx,
+            folder.vendor,
+            &path,
+            &child.meta,
+            Category::AppData,
+            out,
+        ) else {
             continue;
         };
         empty_parents(ctx, app, folder, &path, &inner, depth + 1, out);

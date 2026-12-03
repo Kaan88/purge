@@ -59,6 +59,7 @@ pub(crate) fn candidate(
         children: Vec::new(),
         size_bytes: None,
         child_count: None,
+        path_kind: None,
         item_fp: None,
         object_fp: None,
         display_name: None,

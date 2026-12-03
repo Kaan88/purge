@@ -73,6 +73,7 @@ fn cand(id: &str, target: Target, scanner: &str) -> Candidate {
         children: Vec::new(),
         size_bytes: None,
         child_count: None,
+        path_kind: None,
         decision: None,
         item_fp: None,
         object_fp: None,

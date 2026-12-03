@@ -127,6 +127,7 @@ impl Spec {
             children: self.children.iter().map(|c| cid(c)).collect(),
             size_bytes: self.size,
             child_count: None,
+            path_kind: None,
             item_fp: None,
             object_fp: None,
             display_name: None,

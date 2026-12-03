@@ -40,6 +40,7 @@ fn cand(
         children: Vec::new(),
         size_bytes: None,
         child_count: None,
+        path_kind: None,
         decision: Some(Decision {
             band,
             preselected,

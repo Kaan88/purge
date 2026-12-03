@@ -453,6 +453,8 @@ fn offer_path(
                 Facts::new().with("path", first),
             );
         }
+    } else {
+        b.path_metadata(&meta);
     }
     b.common_blockers();
     emit(out, b);

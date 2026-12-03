@@ -121,6 +121,74 @@ mod tests {
         ctx.run(&*catalog::scanner(ID).unwrap(), &app)
     }
 
+    #[test]
+    fn rejects_a_replacement_between_location_sizing_and_identity_sealing() {
+        use purge_model::PathKind;
+        use purge_model::exec::op::FileIdHex;
+        use purge_source::filesystem::FileSystemSource;
+        use purge_source::types::FILE_ATTRIBUTE_DIRECTORY;
+
+        // The scanner sees the before snapshot. ScanCtx::run seals its response against the after
+        // snapshot, as though the target were replaced just as the scanner returned.
+        struct Before<'a>(&'a Fixture);
+
+        impl Scanner for Before<'_> {
+            fn id(&self) -> &'static str {
+                ID
+            }
+
+            fn captured_roots(&self) -> &[RootSpec] {
+                &[]
+            }
+
+            fn scan(&self, ctx: &ScanCtx<'_>, app: &AppIdentityView) -> Vec<Candidate> {
+                XTrace.scan(&ScanCtx { fs: self.0, ..*ctx }, app)
+            }
+        }
+
+        let mut fixture = Fixture::builder().file(FILE, 10).build();
+        let mut original = fixture.metadata(FILE).unwrap();
+        original.file_id = Some(1);
+        original.volume_serial = Some(17);
+        fixture.set_meta(FILE, original);
+        let mut world = World::new(fixture);
+        world.fp.trace = Some(watched(&[path(FILE)], &[]));
+        let found = scan(&world, ScanMode::Post);
+        let [file] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(file.path_kind(), Some(PathKind::File));
+        assert_eq!(file.size_bytes, Some(10));
+        assert!(
+            file.item_fp
+                .unwrap()
+                .matches(&FileIdHex(1u128.to_le_bytes()), 17)
+        );
+
+        let app = AppIdentityView::from_fingerprint(&world.fp, &world.env);
+        for (attrs, id) in [
+            (FILE_ATTRIBUTE_DIRECTORY, 2),
+            (FILE_ATTRIBUTE_DIRECTORY, 1),
+            (original.attrs, 2),
+        ] {
+            let mut after = world.fixture.clone();
+            after.set_meta(
+                FILE,
+                purge_source::types::FileMeta {
+                    attrs,
+                    file_id: Some(id),
+                    ..original
+                },
+            );
+            let ctx = ScanCtx {
+                fs: &after,
+                ..world.ctx()
+            };
+            let found = ctx.run(&Before(&world.fixture), &app);
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+
     fn plan(world: &World, candidates: Vec<Candidate>) -> Vec<Candidate> {
         let deny = DenyList::compile(&world.guard);
         let mut ctx = DecideCtx::new(&deny, ScanMode::Post, world.verify_gone.unwrap());
