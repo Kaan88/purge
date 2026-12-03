@@ -922,8 +922,8 @@ Purge never raises its own access (no take-ownership, no ACL edits, no SeBackup/
 
 ### 7.3 Prepare
 
-- Restart Manager registers **files only**.
-- Close app, stop service or restart Explorer, each with consent.
+- The Leftovers discovery session registers validated plain files and a bounded walk of selected folders.
+- The broker can close a named app or stop a service after explicit Leftovers consent. Each shutdown session registers one consented process identity and verifies the resolved target. See M3_DESIGN answer 5.
 - Restore point in parallel when the policy requires one (§7.7).
 
 ### 7.4 Backup and storage integrity
@@ -951,12 +951,7 @@ Purge never raises its own access (no take-ownership, no ACL edits, no SeBackup/
 
 ### 7.6 Locked files and reboot-time operations
 
-The ladder:
-1. Retry.
-2. Restart Manager.
-3. Close the app, stop the service or restart Explorer, with consent.
-4. **Boot-time move into quarantine** (`MoveFileExW(…, MOVEFILE_DELAY_UNTIL_REBOOT)`), **only if every ancestor of the source is writable by administrators only.** For user-writable paths, the item is held as "retry at next Purge run" and re-validated through the handle-based G1 at that time.
-5. A boot-time delete (Reversibility None) needs its own broker prompt.
+Leftovers can close approved holders before the item loop. The locked-file ladder retries, queries Restart Manager for reporting, and attempts an **undoable boot-time move into quarantine** (`MoveFileExW(…, MOVEFILE_DELAY_UNTIL_REBOOT)`). Only a plain file with administrator-only source ancestry and a checked quarantine destination on the same volume can take that path. Other items are held for retry and go through the handle-based G1 again. Purge does not schedule boot-time deletes.
 
 **Reconcile** at the next broker start compares the moved item's FileId and volume serial with the recorded values. On a mismatch, it moves the item back immediately and raises an alert. `PendingFileRenameOperations` is never rewritten wholesale; undo removes only our own pairs.
 

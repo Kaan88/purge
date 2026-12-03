@@ -12,7 +12,7 @@
     "B7 Purge is never an elevation vehicle: a per-user or user-writable uninstaller runs at the user's level, in the medium engine.",
     "B8 The broker serves one client: verified pid, creation time, image path and account.",
     "B9 No privilege is enabled except SeRestorePrivilege on one thread around undo's owner restore.",
-    "B10 Report only: M3 closes, stops, restarts and schedules nothing; no delete without quarantine at clean time.",
+    "B10 Only Leftovers may close explicitly consented holders. Remaining locked files may take a guarded boot-time move into quarantine. Purge never restarts holders or schedules deletion.",
     "B11 No broker and no UAC at launch."
   ],
   "budgets": [
@@ -486,7 +486,7 @@
     "USER 2026-11-21 Q2: a separate broker binary holds the executor; the medium engine stays executor-free.",
     "USER 2026-11-21 Q3: standard-user accounts are refused with a clear message; support in M4.",
     "USER 2026-11-21 Q4: caller check by path until releases are signed.",
-    "USER 2026-11-21 Q5: closing apps, restarting Explorer and boot-time deletes are report-only in M3.",
+    "USER 2026-12-03 Q5: Leftovers can close approved apps and services before its move. The restart-only choice closes nothing. Explorer stays protected. Eligible locked files move into quarantine at restart.",
     "USER 2026-11-21 Q6: SeRestorePrivilege only around undo's owner restore.",
     "COORDINATOR 2026-11-21: mockup deltas and the nine-page scope (design 7a).",
     "COORDINATOR 2026-11-21 Q7: the UI starts from the ui tree of 0d9c008 by file copy.",
@@ -503,7 +503,7 @@
     "journal.retry_held in the UI: second to cut.",
     "'Always start as administrator': M4 (needs medium-route uninstallers under the shell token).",
     "Standard-user accounts: M4.",
-    "Closing apps, restarting Explorer, boot-time operations: after M3, with their own consent design.",
+    "Restarting Explorer and boot-time deletion are excluded. See Q5 for Leftovers holder closure and guard-checked boot-time moves.",
     "'Empty quarantine', 'Force remove' by path, 'Remove entry', 'Modify', Store tab, pre-harvest cache, the rest of S5, History exports: M4.",
     "A purge-pipeline crate so the broker stops depending on the purge-engine library: clean-up after the gate.",
     "Signature check of the caller: when a certificate exists.",
