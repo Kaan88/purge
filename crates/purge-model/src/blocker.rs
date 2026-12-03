@@ -122,6 +122,8 @@ pub enum Blocker {
         /// The other user's account name, or their SID when the name is not known.
         user: String,
     },
+    /// Hard. A path below this whole-tree target had conflicting scan observations.
+    ContainsPathConflict,
 }
 
 impl Blocker {
@@ -153,7 +155,8 @@ impl Blocker {
             | Driver
             | HasDependents { .. }
             | ObjectChangedSinceHarvest
-            | OtherProfile { .. } => true,
+            | OtherProfile { .. }
+            | ContainsPathConflict => true,
             UnmatchedChildren { .. }
             | UserData
             | TooLarge
@@ -210,6 +213,7 @@ impl Blocker {
             ProgramUnresolved => "ProgramUnresolved",
             BaselineInferred => "BaselineInferred",
             OtherProfile { .. } => "OtherProfile",
+            ContainsPathConflict => "ContainsPathConflict",
         }
     }
 }
@@ -255,6 +259,7 @@ mod tests {
             },
             ObjectChangedSinceHarvest,
             OtherProfile { user: "bob".into() },
+            ContainsPathConflict,
         ]
     }
 
@@ -276,12 +281,11 @@ mod tests {
         ]
     }
 
-    /// The hard/soft split of §5.3 with the M1b additions, the baseline trust cap and M4's
-    /// `OtherProfile`: 25 hard blockers, 12 soft ones.
+    /// The hard/soft split of §5.3: 26 hard blockers and 12 soft ones.
     #[test]
     fn hard_and_soft_split_matches_the_plan() {
         let (hard, soft) = (hard(), soft());
-        assert_eq!((hard.len(), soft.len()), (25, 12));
+        assert_eq!((hard.len(), soft.len()), (26, 12));
         for b in &hard {
             assert!(b.is_hard(), "{b:?} must be hard");
         }
@@ -291,7 +295,7 @@ mod tests {
         let mut names: Vec<_> = hard.iter().chain(&soft).map(Blocker::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 37, "a blocker is listed twice");
+        assert_eq!(names.len(), 38, "a blocker is listed twice");
     }
 
     /// C-MODEL-SCOPE: the classes of the M1b blockers, and the lists above cover every variant. The
@@ -352,15 +356,16 @@ mod tests {
                 ProgramUnresolved => 34,
                 BaselineInferred => 35,
                 OtherProfile { .. } => 36,
+                ContainsPathConflict => 37,
             };
-            // Hard: the M1a and M1b block (0 to 23) and the M4 block appended after the soft ones.
+            // Hard: the M1a and M1b block (0 to 23) and blockers appended after the soft ones.
             assert_eq!(b.is_hard(), !(24..36).contains(&position), "{b:?}");
             covered.push(position);
         }
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..37).collect::<Vec<_>>(),
+            (0..38).collect::<Vec<_>>(),
             "a variant is missing from the lists"
         );
         assert_eq!(
@@ -421,14 +426,13 @@ mod tests {
         assert_eq!(serde_json::to_value(&read).unwrap(), old);
     }
 
-    /// M4-POLICY, I7: `OtherProfile` is hard, is the last variant (no earlier position moved), names the
-    /// user on the wire, and a list written before it existed reads and writes as before.
+    /// M4-POLICY, I7: `OtherProfile` is hard, names the user on the wire, and a list written before
+    /// it existed reads and writes as before.
     #[test]
     fn other_profile_is_hard_and_names_the_user() {
         let b = Blocker::OtherProfile { user: "bob".into() };
         assert!(b.is_hard());
         assert_eq!(b.name(), "OtherProfile");
-        assert_eq!(hard().last(), Some(&b));
         let wire = json!({"kind": "OtherProfile", "user": "bob"});
         assert_eq!(serde_json::to_value(&b).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Blocker>(wire).unwrap(), b);

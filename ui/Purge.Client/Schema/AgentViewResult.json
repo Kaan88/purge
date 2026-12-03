@@ -355,6 +355,11 @@
           "description": "`OtherProfile`.",
           "type": "string",
           "const": "OtherProfile"
+        },
+        {
+          "description": "`ContainsPathConflict`.",
+          "type": "string",
+          "const": "ContainsPathConflict"
         }
       ]
     },

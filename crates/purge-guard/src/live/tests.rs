@@ -1799,6 +1799,49 @@ fn a_whole_tree_removal_does_not_take_a_protected_item_with_it() {
 }
 
 #[test]
+fn a_path_conflict_with_only_soft_blockers_protects_the_child() {
+    let parent = banded(
+        candidate("dir", path_target(APP), Action::Quarantine),
+        Band::Likely,
+    );
+    let mut child = banded(
+        candidate(
+            "conflict",
+            path_target(&format!(r"{}\data\profile.db", APP.to_uppercase())),
+            Action::ReportOnly,
+        ),
+        Band::Likely,
+    );
+    child
+        .blockers
+        .extend([Blocker::UserData, Blocker::ChangedSinceScan]);
+    assert!(child.has_path_conflict());
+    assert!(!child.has_hard_blocker());
+
+    let mut empty_only = parent.clone();
+    empty_only.action = Action::RemoveDirIfEmpty;
+    for plan in [[&parent, &child], [&child, &parent]] {
+        refused(
+            check_protected_descendants(&parent, plan),
+            Blocker::ContainsPathConflict,
+            reason::PROTECTED_DESCENDANT,
+        );
+        assert_eq!(check_protected_descendants(&empty_only, plan), Ok(()));
+    }
+
+    let mut sibling = child.clone();
+    sibling.target = path_target(&format!(r"{APP}2\data\profile.db"));
+    assert_eq!(check_protected_descendants(&parent, [&sibling]), Ok(()));
+
+    child.blockers.push(Blocker::TrustedInstallerOwned);
+    refused(
+        check_protected_descendants(&parent, [&child]),
+        Blocker::TrustedInstallerOwned,
+        reason::PROTECTED_DESCENDANT,
+    );
+}
+
+#[test]
 fn protected_registry_items_below_a_key_delete() {
     let parent = banded(
         candidate("key", key(APP_KEY), Action::DeleteKey),

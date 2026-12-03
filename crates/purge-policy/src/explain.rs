@@ -421,6 +421,7 @@ pub fn blocker_line(blocker: &Blocker) -> String {
              by running Purge",
             clean_text(user).unwrap_or_else(|| "another user".to_owned())
         ),
+        ContainsPathConflict => s("Kept: a path inside it had conflicting scan observations"),
     }
 }
 
@@ -608,6 +609,7 @@ mod tests {
             Blocker::ChangedSinceScan,
             Blocker::BaselineInferred,
             Blocker::OtherProfile { user: "bob".into() },
+            Blocker::ContainsPathConflict,
         ];
         for b in &all {
             assert_eq!(blocker_line(b).starts_with("Kept: "), b.is_hard(), "{b:?}");
