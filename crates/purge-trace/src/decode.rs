@@ -135,26 +135,40 @@ enum Val {
     Other,
 }
 
-/// Reads only the file key of a name notification or rename for cache invalidation. The name can
-/// belong to another process, so its bytes are never read. Unknown versions are ignored.
-pub(crate) fn file_name_cache_key(raw: &RawEvent<'_>) -> Option<u64> {
-    use layouts::{FILE_NAME_CREATE, FILE_NAME_DELETE, FILE_RENAME_PATH, KERNEL_FILE};
+/// Reads only the file key to invalidate cached names and advance pending renames, including on
+/// events from outside the tree. Unsubscribed FileIO events can also occur in replay streams.
+pub(crate) fn file_event_key(raw: &RawEvent<'_>) -> Option<u64> {
+    use layouts::{FILE_NAME_CREATE, FILE_NAME_DELETE, KERNEL_FILE};
 
     if raw.provider != KERNEL_FILE {
         return None;
     }
     let preceding_pointers = match (raw.id, raw.version) {
         (FILE_NAME_CREATE | FILE_NAME_DELETE, 0) => 0,
-        (FILE_RENAME_PATH, 0) => 3,
-        (FILE_RENAME_PATH, 1) => 2,
+        (13..=23 | 25..=29, 0) => 3,
+        (13..=23 | 25..=29 | 31..=34, 1) => 2,
         _ => return None,
     };
-    let mut pos = preceding_pointers * usize::from(raw.pointer_size);
+    // Read/Write have a fixed-width ByteOffset before the pointers.
+    let byte_offset = if matches!(raw.id, 15..=16) { 8 } else { 0 };
+    let mut pos = byte_offset + preceding_pointers * usize::from(raw.pointer_size);
     match raw.pointer_size {
         4 => Some(u64::from(u32::from_le_bytes(take(raw.payload, &mut pos)?))),
         8 => Some(u64::from_le_bytes(take(raw.payload, &mut pos)?)),
         _ => None,
     }
+}
+
+/// The source name in a matching member's NameDelete. Other NameDelete events need only their key.
+pub(crate) fn deleted_file_name(raw: &RawEvent<'_>) -> Option<String> {
+    let layout = &layouts::NAME_DELETE_V0;
+    let vals = read_fields(layout, raw.payload, raw.pointer_size)?;
+    Fields {
+        layout,
+        vals: &vals,
+        payload: raw.payload,
+    }
+    .text("FileName")?
 }
 
 /// Decodes an event the reducer uses, by its layout. `None` for an event of another provider or id,

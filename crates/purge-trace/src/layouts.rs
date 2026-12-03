@@ -16,8 +16,8 @@
 //!
 //! # Events outside full decoding
 //!
-//! - Kernel-File `NameDelete` (11), v0: `FileKey` Pointer, `FileName` UnicodeString. The reducer
-//!   reads only the key to invalidate the cached rename source. The event contributes no count.
+//! - Kernel-File `NameDelete` (11), v0: the same layout as `NameCreate`. The reducer normally
+//!   reads only the key. It reads the name only when the event can clarify a member's rename.
 //! - Kernel-Registry `SetValueKey` (5): the trace records no value writes (§6, deferred), and its
 //!   payload carries the value's data (`CapturedData`, `PreviousData`). It is never decoded, so no
 //!   value data is ever read (T2); the session may leave its keyword (`0x100`) out.
@@ -245,6 +245,7 @@ const STOP_V2: &[Field] = &[
 ];
 
 const NAME_V0: &[Field] = &[f("FileKey", Ptr), f("FileName", Utf16)];
+pub(crate) const NAME_DELETE_V0: Layout = l(F, FILE_NAME_DELETE, 0, "NameDelete", NAME_V0);
 /// DeletePath, RenamePath and SetLinkPath share their layouts. On build 26100.1742 the
 /// rename and link paths were destinations, and DeletePath's ExtraInformation was always zero.
 const PATH_V0: &[Field] = &[
@@ -402,7 +403,7 @@ mod tests {
             KERNEL_REGISTRY.to_string(),
             "70eb4f03-c1de-4f73-a051-33d13d5413bd"
         );
-        // Not used, so never counted: NameDelete, the plain Create, SetValueKey, QueryKey.
+        // Outside normal decoding: conditional NameDelete, plain Create, SetValueKey, QueryKey.
         assert!(!is_used(KERNEL_FILE, 11));
         assert!(!is_used(KERNEL_FILE, 12));
         assert!(!is_used(KERNEL_REGISTRY, 5));

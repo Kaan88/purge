@@ -265,6 +265,21 @@ pub fn name(pid: u32, key: u64, path: &str) -> Ev {
     )
 }
 
+/// `NameDelete` v0.
+#[must_use]
+pub fn name_delete(pid: u32, key: u64, path: &str) -> Ev {
+    let layout = &layouts::NAME_DELETE_V0;
+    Ev {
+        layout,
+        pid,
+        payload: payload(
+            layout,
+            8,
+            &[("FileKey", V::N(key)), ("FileName", V::S(path))],
+        ),
+    }
+}
+
 /// `CreateKey` (or `OpenKey` when `!create`) v0 with a success status.
 #[must_use]
 pub fn key_open(

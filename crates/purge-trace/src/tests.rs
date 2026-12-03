@@ -458,12 +458,168 @@ fn renaming_a_tree_created_path_carries_creation_to_the_destination() {
             fixture::new_file(ROOT, &v(r"Tool\a.dll"), false),
             fixture::name(ROOT, 7, &v(r"Tool\a.dll")),
             fixture::rename(ROOT, 7, &v(r"Temp\a.dll")),
+            fixture::name_delete(ROOT, 7, &v(r"Tool\a.dll")),
+            fixture::name(ROOT, 7, &v(r"Temp\a.dll")),
         ],
         0,
     );
     assert_eq!(doc.created.len(), 2);
     assert_eq!(doc.created[1].target.path(), r"C:\Temp\a.dll");
     assert!(doc.cleared.is_empty());
+}
+
+#[test]
+fn a_rename_requires_a_member_name_create_with_the_same_key_and_destination() {
+    let source = v(r"Tool\a.dll");
+    let destination = v(r"Temp\a.dll");
+    for followup in [
+        None,
+        Some(fixture::name(ROOT, 8, &destination)),
+        Some(fixture::name(ROOT, 7, &v(r"Temp\other.dll"))),
+        Some(fixture::name(OTHER, 7, &destination)),
+    ] {
+        let mut events = vec![
+            fixture::new_file(ROOT, &source, false),
+            fixture::name(ROOT, 7, &source),
+            fixture::rename(ROOT, 7, &destination),
+        ];
+        events.extend(followup);
+        let doc = run(&events, 0);
+        assert_eq!(doc.created.len(), 1);
+        assert_eq!(doc.created[0].target.path(), r"C:\Tool\a.dll");
+        assert!(doc.cleared.is_empty());
+    }
+}
+
+#[test]
+fn name_delete_supplies_a_rename_source_across_events_of_other_keys() {
+    let source = v(r"Tool\app.dll");
+    let destination = v(r"Temp\a.dll");
+    let doc = run(
+        &[
+            fixture::rename(ROOT, 7, &destination),
+            fixture::name(ROOT, 8, &destination),
+            fixture::name_delete(ROOT, 7, &source),
+            fixture::name(ROOT, 7, &destination),
+        ],
+        0,
+    );
+    assert!(doc.created.is_empty());
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+    assert_eq!(doc.cleared[0].removed, 1);
+    assert_eq!(doc.cleared[0].by, "uninst.exe");
+}
+
+#[test]
+fn a_recovered_created_source_can_inherit_creation() {
+    let source = v(r"Tool\app.dll");
+    let destination = v(r"Temp\a.dll");
+    let doc = run(
+        &[
+            fixture::new_file(ROOT, &source, false),
+            fixture::rename(ROOT, 7, &destination),
+            fixture::name_delete(ROOT, 7, &source),
+            fixture::name(ROOT, 7, &destination),
+        ],
+        0,
+    );
+    assert_eq!(doc.created.len(), 2);
+    assert_eq!(doc.created[1].target.path(), r"C:\Temp\a.dll");
+    assert!(doc.cleared.is_empty());
+}
+
+#[test]
+fn a_name_delete_must_match_the_pending_rename() {
+    let source = v(r"Tool\app.dll");
+    let destination = v(r"Temp\a.dll");
+    let rename = fixture::rename(ROOT, 7, &destination);
+    let deleted = fixture::name_delete(ROOT, 7, &source);
+    let created = fixture::name(ROOT, 7, &destination);
+    let child = fixture::start(ROOT, AU, 80, ROOT, &v(r"Program Files\Tool\Au_.exe"));
+    let mut wrong_process = deleted.raw();
+    wrong_process.pid = AU;
+    let mut wrong_thread = deleted.raw();
+    wrong_thread.tid += 1;
+    let wrong_key = fixture::name_delete(ROOT, 8, &source);
+    let same_path = fixture::name_delete(ROOT, 7, &destination.to_ascii_uppercase());
+    for notification in [
+        wrong_process,
+        wrong_thread,
+        wrong_key.raw(),
+        same_path.raw(),
+    ] {
+        let doc = reduce(
+            config(),
+            [child.raw(), rename.raw(), notification, created.raw()],
+            0,
+            &|t| panic!("an unrelated NameDelete must not supply a source: {t:?}"),
+        );
+        assert!(doc.cleared.is_empty() && doc.created.is_empty());
+    }
+}
+
+#[test]
+fn an_intervening_event_for_the_key_cancels_source_recovery() {
+    let source = v(r"Tool\app.dll");
+    let destination = v(r"Temp\a.dll");
+    let rename = fixture::rename(ROOT, 7, &destination);
+    let deleted = fixture::name_delete(ROOT, 7, &source);
+    let named = fixture::name(ROOT, 7, &destination);
+    let foreign = fixture::delete(OTHER, 7, &destination);
+    let mut close = foreign.raw();
+    close.id = 14; // Close v1 has the same FileKey offset as DeletePath v1.
+    close.payload = &foreign.payload[..28];
+    for intervening in [named.raw(), foreign.raw(), close] {
+        let doc = reduce(
+            config(),
+            [rename.raw(), intervening, deleted.raw(), named.raw()],
+            0,
+            &|t| panic!("the pending rename was cancelled: {t:?}"),
+        );
+        assert!(doc.cleared.is_empty() && doc.created.is_empty());
+    }
+}
+
+#[test]
+fn a_conflicting_name_delete_discards_both_sources() {
+    let stale = v(r"Tool\stale.dll");
+    let destination = v(r"Temp\a.dll");
+    for created in [false, true] {
+        let mut events = Vec::new();
+        if created {
+            events.push(fixture::new_file(ROOT, &stale, false));
+        }
+        events.extend([
+            fixture::name(ROOT, 7, &stale),
+            fixture::rename(ROOT, 7, &destination),
+            fixture::name_delete(ROOT, 7, &v(r"Tool\app.dll")),
+            fixture::name(ROOT, 7, &destination),
+        ]);
+        let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+            panic!("conflicting sources must not be probed: {t:?}");
+        });
+        assert!(doc.cleared.is_empty());
+        assert_eq!(doc.created.len(), usize::from(created));
+    }
+}
+
+#[test]
+fn recovering_a_source_requires_room_in_the_file_name_budget() {
+    let mut reducer = Reducer::new(config());
+    let destination = v(r"Temp\a.dll");
+    reducer.push(&fixture::rename(ROOT, 1, &destination).raw());
+    let source = v(&format!(r"Tool\{}", "a".repeat(30_000)));
+    let mut cached = fixture::name(ROOT, 2, &source);
+    for key in 2..=141_u64 {
+        cached.payload[..8].copy_from_slice(&key.to_le_bytes());
+        reducer.push(&cached.raw());
+    }
+    reducer.push(&fixture::name_delete(ROOT, 1, &source).raw());
+    assert!(reducer.memory_used() <= MAX_FILE_NAME_MEMORY);
+    let doc = reducer.finish(0, &|t| panic!("the source exceeded the name budget: {t:?}"));
+    assert!(doc.cleared.is_empty());
+    assert_eq!(doc.state, TraceState::Watched);
 }
 
 #[test]
@@ -688,6 +844,26 @@ fn vm_replay_keeps_rename_sources_and_creates_the_link() {
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].target.path(), dir);
     assert_eq!(doc.cleared[0].removed, 2);
+}
+
+#[test]
+fn vm_replay_recovers_the_preopened_notepad_plus_plus_dll() {
+    // Synthetic payloads transcribed from the decoded m5-vm-3 broker etlsum.json.
+    // The broker's raw ETW stream was not retained in replayable form.
+    let doc = replay_vm(include_bytes!("../fixtures/vm-npp-rename.rec"), &|t| {
+        assert_eq!(
+            t.path(),
+            r"C:\Program Files\Notepad++\contextMenu\NppShell.dll"
+        );
+        false
+    });
+    assert!(doc.created.is_empty());
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(
+        doc.cleared[0].target.path(),
+        r"C:\Program Files\Notepad++\contextMenu"
+    );
+    assert_eq!(doc.cleared[0].removed, 1);
 }
 
 #[test]
