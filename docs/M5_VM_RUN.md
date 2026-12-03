@@ -34,7 +34,8 @@
 
 ## Verdict
 
-**Not every check passes, so the watch default stays off (DECISIONS 2026-12-02, M5-BROKER follow-up).**
+**Superseded by the rerun at the end of this file (run `m5-vm-3`): check 4 now passes and the watch default goes
+on.** In the first runs below not every check passed, so the default stayed off then.
 
 | # | Check | Result | Key numbers |
 |---|---|---|---|
@@ -222,3 +223,57 @@ Verify the registry counts still reconcile, the file probes run after the uninst
 losses and zero unparsed events. Attribute any missing removal to the underlying events and probe results.
 Check whether `NameCreate` is ever logged for a failed open of a missing file. The watch default stays off
 pending the rerun.
+
+## Rerun after the reducer fixes (run `m5-vm-3`, 2026-12-03 03:06 to 03:33)
+
+Binaries built from `360d9b5` with `tools/pc/pc.sh`, one cargo at a time, copied with `SHA256SUMS` to
+`E:\purge-gate-bins\m5-vm-r3` and verified there (and again in the guest's `setup.json`): purge-broker.exe
+`c65dbdea5ed55191737e25da86c24ad2e7bffa282e5bc3210d03f7a18a7cb894`, purge-engine.exe
+`325bb1ccced678a9e02e3b3924901b38319367bfdfbed186d0271763d29724fb`, etw_vm.exe
+`ca13e784d406626462bbe756accbe1efce7880a685f0a415b7abff7ab6798540`, etw_record.exe
+`0a11f61dac6f5412517ba0f7a1e82bcc71fefd4768db513cf713ee5b38fda865`. rigtool.exe and purge-win-live.exe are the run-1
+builds (their crates did not change; the live phase was not rerun). Phases: `probe-reg`, Notepad++ `broker-run` and
+Obsidian `medium-run`, each with its snapshots and diff. The broker route now sends `uninstall.run` with `watch: true`
+explicitly (rig step `run_watch`); the medium route asks `uninstall.watch` as before. Evidence:
+`E:\purge-evidence\m5-vm-3\` (`guest\broker\reconcile.json`, `guest\medium\reconcile.json`).
+
+**Check 4: PASS.**
+
+| | Broker route (Notepad++) | Medium route (Obsidian per-user) |
+|---|---|---|
+| Summary | `watched`, lost 0, processes 4, changes 159, foreign 0 | `watched`, lost 0, processes 8, changes 142, foreign 0 |
+| `unparsed` / `unresolved` | 0 / 0 | 0 / 4 (the four key deletions right under `HKU\<sid>_Classes`, refused by the contract) |
+| `cleared` entries | 24: 18 file/folder, 6 registry | 28: 10 file/folder, 18 registry |
+| Judged (container still exists): match | **8 of 8**: `C:\Program Files` 1=1, common Start Menu `Programs` 1=1, `AppData\Roaming` 1=1, and 5 registry | **9 of 9**: `AppData\Local\Programs` 1=1, `Desktop` 1=1, user Start Menu `Programs` 1=1, and 6 registry |
+| Removed containers (not judged) | file counts equal the diff in 14 of 15 (`Notepad++` 14=14, `functionList` 48=48, `autoCompletion` 34=34, `themes` 22=22, …); `contextMenu` 1 of 2, below | file counts equal the diff in 7 of 7 (`Obsidian` 22=22, `locales` 55=55, `resources` 6=6, …) |
+| File/folder removals, trace / diff | 144 / 145 | 95 / 95 |
+| Overcounted (trace > diff) | none | none |
+| Missed parents | none (file 0, registry 0) | none (file 0, registry 0; 1 hive root refused by the contract) |
+
+Every parent missed in §4 is now counted and matches: Program Files, both Start Menus, the Desktop, `AppData\Roaming`
+and `AppData\Local\Programs`.
+
+The one removal still missed: `C:\Program Files\Notepad++\contextMenu\NppShell.dll`. `System32\rundll32.exe` (a tree
+member, child of `SysWOW64\rundll32.exe` under `Un.exe`) created `Temp\temCB40.tmp`, then moved the loaded DLL onto it:
+`RenamePath` names only the destination `temCB40.tmp` (`FileKey` 0xFFFFBD0CACD43740), and the old name appears only in
+the `NameDelete` of the same `FileKey`. No member `NameCreate` of that `FileKey` came first (the DLL was opened before
+the watch), so the reducer had no source to remove: the rename-source limit named in the 2026-12-03 reducer row. It
+lies in a folder that was itself removed, so it changes no offered item; the trace counts nothing for it and does not
+add it to `unresolved`. No delete-on-close or `cmd del` removal occurred in either tree.
+
+**Other rerun checks.**
+
+- Probes after the uninstall: broker route, the last tree process (`Un.exe`) stopped 16:10:23.260 and `uninstall.run`
+  answered 16:10:24.654; medium route, the last tree process stopped 16:21:14.325, `run_user` returned 16:21:16.151 and
+  `uninstall.observed` was asked 16:21:16.163 (answered in 78 ms).
+- Both traces: lost 0, unparsed 0. `etw_record`'s own system-wide session lost nothing this time (1,940,869 events,
+  0 unparsed, `IssuingThreadId` 1,827 / 0); the broker-route logman capture had `IssuingThreadId` 285 / 0. No tree event
+  came before its `ProcessStart` (0 of 8).
+- **A failed open of a missing file logs nothing.** In `probe-reg`, `DeleteFileW` on a name that does not exist (case
+  m3, a failed open) and `File.Exists` on one (m5) produced no event at all in the system-wide recording: no
+  `NameCreate`, and no payload holding the name. The three direct `CreateFileW` cases (m1, m2, m4) did not run in this
+  run (a PowerShell int32 literal, fixed in `m5-watch.ps1` since).
+- The registry still reconciles (5 of 5 and 6 of 6 judged).
+
+**Verdict: every check passes** (check 6's failed stop is closed by the 2026-12-03 reducer row). The watch default goes
+on in a separate commit (DECISIONS row "Watching defaults to off").

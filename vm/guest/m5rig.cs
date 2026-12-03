@@ -3,6 +3,7 @@
 // a copy as C:\Program Files\Purge\Purge.exe so the broker accepts it as its pipe client.
 //
 // Client steps (ExtStep, the spec's "steps" after m3sec's prepare / run / scan):
+//   {op:"run_watch", quiet}               uninstall.run {session_id, quiet, watch: true}, consent approved as for "run"
 //   {op:"watch"}                          uninstall.watch {session_id} of the session prepare made
 //   {op:"pause", name:"x", timeout_ms}    writes paused-x.json, waits for the file continue-x in the client directory
 //   {op:"run_user", program, quiet,       starts the medium engine (purge-engine.exe --stdio, a child of this client, as
@@ -55,6 +56,13 @@ static partial class M3Sec {
                 ClientNote("paused-" + name + ".json", new Dictionary<string, object> { { "t", Now() }, { "session", session }, { "broker_pid", (long)brokerPid } });
                 r["continued"] = WaitFile(Path.Combine(ClientDir, "continue-" + name), I(st, "timeout_ms", 900000));
                 r["t_continued"] = Now();
+                handled = true;
+                break;
+            }
+            case "run_watch": {
+                // uninstall.run with the watch asked for explicitly (watch: true), approved as m3sec's run step.
+                string sid = session;
+                Consent(link, r, brokerPid, spec, st, "uninstall.run", () => new Dictionary<string, object> { { "session_id", sid }, { "quiet", B(st, "quiet", true) }, { "watch", true } }, null);
                 handled = true;
                 break;
             }

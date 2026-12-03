@@ -257,6 +257,10 @@ public static class M5Dispo {
         using (var h = Open(p, dir, 0)) { var r = ""; foreach (var b in values) { byte v = b; r += SetFileInformationByHandle(h, 4, ref v, 1) ? "ok " : "err" + Marshal.GetLastWin32Error() + " "; } return r; }
     }
     public static string OnClose(string p) { using (var h = Open(p, false, DELETE_ON_CLOSE)) { } return "ok"; }
+    // A failed open of a name that does not exist: the Win32 error (2 file, 3 path), and no handle.
+    public static string TryOpen(string p, uint access) {
+        using (var h = CreateFileW(p, access, SHARE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) { return h.IsInvalid ? "err" + Marshal.GetLastWin32Error() : "opened"; }
+    }
 }
 "@
 $root = 'C:\m5dispo'
@@ -272,12 +276,18 @@ $cases = @(
     @{ n = 'g-ex-delete.txt'; f = { param($p) [M5Dispo]::Ex($p, $false, [uint32[]]@(1)) } },
     @{ n = 'h-dir-ex-delete-posix'; dir = $true; f = { param($p) [M5Dispo]::Ex($p, $true, [uint32[]]@(3)) } },
     @{ n = 'i-dir-removedirectory'; dir = $true; f = { param($p) [IO.Directory]::Delete($p); 'ok' } },
-    @{ n = 'j-ex-set-then-clear-posix.txt'; f = { param($p) [M5Dispo]::Ex($p, $false, [uint32[]]@(3, 2)) } }
+    @{ n = 'j-ex-set-then-clear-posix.txt'; f = { param($p) [M5Dispo]::Ex($p, $false, [uint32[]]@(3, 2)) } },
+    # Never created: does a failed open of a missing name log NameCreate (or anything)?
+    @{ n = 'm1-missing-open-read.txt'; missing = $true; f = { param($p) [M5Dispo]::TryOpen($p, [uint32]2147483648) } },
+    @{ n = 'm2-missing-open-delete.txt'; missing = $true; f = { param($p) [M5Dispo]::TryOpen($p, [uint32]2147549184) } },
+    @{ n = 'm3-missing-deletefilew.txt'; missing = $true; f = { param($p) [IO.File]::Delete($p); 'ok' } },
+    @{ n = 'm4-missing-dir\x.txt'; missing = $true; f = { param($p) [M5Dispo]::TryOpen($p, [uint32]2147483648) } },
+    @{ n = 'm5-missing-exists.txt'; missing = $true; f = { param($p) "$([IO.File]::Exists($p))" } }
 )
 $rows = @()
 foreach ($c in $cases) {
     $p = Join-Path $root $c.n
-    if ($c.dir) { New-Item -ItemType Directory -Force $p | Out-Null } else { [IO.File]::WriteAllText($p, 'x') }
+    if ($c.missing) { } elseif ($c.dir) { New-Item -ItemType Directory -Force $p | Out-Null } else { [IO.File]::WriteAllText($p, 'x') }
     Start-Sleep -Milliseconds 200
     $r = try { & $c.f $p } catch { "throw: $($_.Exception.Message)" }
     Start-Sleep -Milliseconds 200
@@ -471,14 +481,14 @@ switch ($Phase) {
         $t0 = Get-Date
         $lm = Start-Logman 'M5RawBroker' $etl
         Start-Sleep -Seconds 2
-        $steps = @(@{ op = 'prepare'; program = $NppProgram }, @{ op = 'run'; quiet = $true }, @{ op = 'scan_dump' }, @{ op = 'shutdown' })
+        $steps = @(@{ op = 'prepare'; program = $NppProgram }, @{ op = 'run_watch'; quiet = $true }, @{ op = 'scan_dump' }, @{ op = 'shutdown' })
         $dir = Start-M5Client 'broker' (New-Spec $steps)
         $ap = Approve-Consent $dir 1 300
         $client = Wait-ClientEnd $dir $WaitSec
         Start-Sleep -Seconds 2
         $ls = Stop-Logman 'M5RawBroker'
         $traces = @(Copy-Fingerprints $t0 (Join-Path $dir0 'fp'))
-        $run = Get-StepRec $client 'run'
+        $run = Get-StepRec $client 'run_watch'; if (-not $run) { $run = Get-StepRec $client 'run' }
         $resp = $(if ($run -and $run.asks) { @($run.asks)[-1].response } else { $null })
         $sumT = $(if ($resp -and $resp.result) { $resp.result.trace } else { $null })
         $xml = Join-Path $dir0 'raw.xml'
