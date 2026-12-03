@@ -228,20 +228,21 @@ pub struct TraceOmitted {
 }
 
 /// File attribution limits observed during a watch.
+/// Older diagnostic members can be ignored because they supply no attribution evidence.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TraceDiagnostics {
     /// Key-bearing file events whose key could not be read. Included in `TraceDoc::unparsed`.
     pub unreadable_file_keys: u64,
-    /// A memory limit evicted or declined rename source tracking, disabling source recovery.
-    pub rename_source_cache_lost: bool,
+    /// File events that failed parsing and disabled file removals and rename evidence.
+    #[serde(default)]
+    pub unparsed_file_events: u64,
 }
 
 impl TraceDiagnostics {
     /// Whether the watch encountered neither limit.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.unreadable_file_keys == 0 && !self.rename_source_cache_lost
+        self.unreadable_file_keys == 0 && self.unparsed_file_events == 0
     }
 }
 
@@ -623,6 +624,10 @@ mod tests {
         assert_eq!(doc.trust(), SourceTrust::AdminOnly);
         let text = serde_json::to_string_pretty(&doc).unwrap();
         assert_eq!(serde_json::from_str::<TraceDoc>(&text).unwrap(), doc);
+        let mut legacy = v;
+        legacy["diagnostics"] =
+            json!({"unreadable_file_keys": 0, "rename_source_cache_lost": true});
+        assert_eq!(serde_json::from_value::<TraceDoc>(legacy).unwrap(), doc);
         // The not-watched form, as the broker writes it for a refused start.
         let off = TraceDoc::not_watched(TraceRoute::Medium, TraceReason::RootNotFound);
         assert_eq!(off.validate(), Ok(()));

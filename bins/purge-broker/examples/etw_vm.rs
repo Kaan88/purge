@@ -125,7 +125,8 @@ impl Census {
                             self.tid_samples.push(json!({"pid": e.pid, "tid": e.tid, "issuing": t, "event": name_of(e), "decoded": format!("{ev:?}")}));
                         }
                     }
-                    None if matches!(ev, Event::FileName { .. }) => {}
+                    None if matches!(ev, Event::FileName { .. } | Event::FileNameDelete { .. }) => {
+                    }
                     None => self.tid_none += 1,
                 }
             }
@@ -449,7 +450,7 @@ fn probe(out: &Path, second: bool) -> Res<()> {
                 .collect()
         };
         match d {
-            Event::FileRename { file_key, path, issuing_tid } => renames.push(json!({"i": i, "path": path, "file_key": file_key,
+            Event::FileRename { file_key, path, issuing_tid, .. } => renames.push(json!({"i": i, "path": path, "file_key": file_key,
                 "tid": e.tid, "issuing_tid": issuing_tid, "names_before": prev_names(*file_key), "names_after": next_names(*file_key)})),
             Event::FileLink { file_key, path, issuing_tid } => links.push(json!({"i": i, "path": path, "file_key": file_key,
                 "tid": e.tid, "issuing_tid": issuing_tid, "names_after": next_names(*file_key)})),
@@ -601,21 +602,16 @@ fn inspect(rec: &Path, out: &Path, trees: &[String]) -> Res<()> {
                     p.first_other = Some(index);
                 }
             }
-            if let Some(ev) = d.clone() {
+            if let Some(Event::FileNameDelete { file_key, name }) = &d {
+                name_deletes += 1;
+                dump.push(json!({"i": index, "pid": e.pid, "tid": e.tid, "time": e.time.0, "event": "NameDelete", "version": e.version, "file_key": file_key, "name": name}));
+            } else if let Some(ev) = d.clone() {
                 if dump.len() < 200_000 {
                     dump.push(json!({"i": index, "pid": e.pid, "tid": e.tid, "time": e.time.0, "event": name_of(&e), "version": e.version, "decoded": format!("{ev:?}")}));
                 }
                 tree_events.push((index, e.clone(), ev));
             } else if layouts::is_used(e.provider, e.id) {
                 dump.push(json!({"i": index, "pid": e.pid, "event": name_of(&e), "version": e.version, "refused_len": e.payload.len()}));
-            } else if e.provider == KERNEL_FILE && e.id == layouts::FILE_NAME_DELETE {
-                // Show every member's NameDelete through the shared v0 NameCreate layout.
-                let mut as_create = e.clone();
-                as_create.id = layouts::FILE_NAME_CREATE;
-                if let Some(Event::FileName { file_key, name }) = decode(&as_create.raw()) {
-                    name_deletes += 1;
-                    dump.push(json!({"i": index, "pid": e.pid, "tid": e.tid, "time": e.time.0, "event": "NameDelete", "version": e.version, "file_key": file_key, "name": name}));
-                }
             }
         }
     }
@@ -650,7 +646,7 @@ fn inspect(rec: &Path, out: &Path, trees: &[String]) -> Res<()> {
                 .collect()
         };
         match d {
-            Event::FileRename { file_key, path, issuing_tid } => renames.push(json!({"i": i, "pid": e.pid, "tid": e.tid,
+            Event::FileRename { file_key, path, issuing_tid, .. } => renames.push(json!({"i": i, "pid": e.pid, "tid": e.tid,
                 "issuing_tid": issuing_tid, "path": path, "file_key": file_key, "names_before": before(*file_key), "names_after": after(*file_key)})),
             Event::FileLink { file_key, path, .. } => links.push(json!({"i": i, "pid": e.pid, "path": path, "names_after": after(*file_key)})),
             Event::FileDelete { info_class, extra, path, file_key, issuing_tid } => {

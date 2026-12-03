@@ -2,7 +2,7 @@
 //! (T7). The payload is untrusted: every read is checked against its length, a payload that does not
 //! fill its layout exactly is refused, and nothing here can panic on any bytes.
 //!
-//! What "exactly" means: every field is read in order, a string ends at its NUL (the last field may end
+//! What "exactly" means: every field is read in order, a string ends at its NUL (outside file events, the last field may end
 //! with the payload instead, as TDH allows), and no byte may be left over. A left-over byte means either
 //! a layout that is not the one the kernel used, or a name with a NUL inside it (possible in the
 //! registry through the native API); both would make the names read here wrong, so the event is not
@@ -46,6 +46,13 @@ pub enum Event {
         /// The name (`\Device\…`).
         name: Option<String>,
     },
+    /// Kernel-File `NameDelete`: invalidates a name or corroborates a cached rename source.
+    FileNameDelete {
+        /// The key being invalidated.
+        file_key: u64,
+        /// The name being removed.
+        name: Option<String>,
+    },
     /// Kernel-File `DeletePath`: a delete disposition was requested on a file or directory.
     FileDelete {
         /// The file's key.
@@ -64,6 +71,8 @@ pub enum Event {
     FileRename {
         /// The file's key.
         file_key: u64,
+        /// The file object used by the rename.
+        file_object: u64,
         /// The issuing thread (v1).
         issuing_tid: Option<u32>,
         /// The destination name.
@@ -80,6 +89,8 @@ pub enum Event {
     },
     /// Kernel-File `CreateNewFile`: a file or directory that did not exist was created.
     FileCreateNew {
+        /// The file object used by the creation.
+        file_object: u64,
         /// The issuing thread (v1).
         issuing_tid: Option<u32>,
         /// The path.
@@ -175,18 +186,6 @@ pub fn has_unreadable_file_key(raw: &RawEvent<'_>) -> bool {
     matches!(file_event_key(raw), FileEventKey::Unreadable)
 }
 
-/// The source name in a matching member's NameDelete. Other NameDelete events need only their key.
-pub(crate) fn deleted_file_name(raw: &RawEvent<'_>) -> Option<String> {
-    let layout = &layouts::NAME_DELETE_V0;
-    let vals = read_fields(layout, raw.payload, raw.pointer_size)?;
-    Fields {
-        layout,
-        vals: &vals,
-        payload: raw.payload,
-    }
-    .text("FileName")?
-}
-
 /// Decodes an event the reducer uses, by its layout. `None` for an event of another provider or id,
 /// an unknown version (the version gate), a pointer size other than 4 or 8, or a payload that does not
 /// fill its layout exactly.
@@ -212,28 +211,34 @@ pub fn decode(raw: &RawEvent<'_>) -> Option<Event> {
         },
         "NameCreate" => Event::FileName {
             file_key: get.num("FileKey")?,
-            name: get.text("FileName")?,
+            name: Some(get.file_text("FileName")?),
+        },
+        "NameDelete" => Event::FileNameDelete {
+            file_key: get.num("FileKey")?,
+            name: Some(get.file_text("FileName")?),
         },
         "DeletePath" => Event::FileDelete {
             file_key: get.num("FileKey")?,
             info_class: get.u32("InfoClass")?,
             extra: get.num("ExtraInformation")?,
             issuing_tid: get.opt_u32("IssuingThreadId")?,
-            path: get.text("FilePath")?,
+            path: Some(get.file_text("FilePath")?),
         },
         "RenamePath" => Event::FileRename {
             file_key: get.num("FileKey")?,
+            file_object: get.num("FileObject")?,
             issuing_tid: get.opt_u32("IssuingThreadId")?,
-            path: get.text("FilePath")?,
+            path: Some(get.file_text("FilePath")?),
         },
         "SetLinkPath" => Event::FileLink {
             file_key: get.num("FileKey")?,
             issuing_tid: get.opt_u32("IssuingThreadId")?,
-            path: get.text("FilePath")?,
+            path: Some(get.file_text("FilePath")?),
         },
         "CreateNewFile" => Event::FileCreateNew {
+            file_object: get.num("FileObject")?,
             issuing_tid: get.opt_u32("IssuingThreadId")?,
-            path: get.text("FileName")?,
+            path: Some(get.file_text("FileName")?),
         },
         name @ ("CreateKey" | "OpenKey") => Event::KeyOpen {
             create: name == "CreateKey",
@@ -270,6 +275,10 @@ struct Fields<'a> {
 }
 
 impl Fields<'_> {
+    fn file_text(&self, name: &str) -> Option<String> {
+        self.text(name)?.filter(|name| !name.is_empty())
+    }
+
     fn val(&self, name: &str) -> Option<Val> {
         self.vals.get(self.layout.index(name)?).copied()
     }
@@ -332,7 +341,9 @@ fn read_fields(layout: &Layout, payload: &[u8], pointer_size: u8) -> Option<Vec<
                 Val::Other
             }
             Ty::Utf16 => {
-                let (start, end) = utf16_range(payload, &mut pos, is_last)?;
+                // A file path truncated on a UTF-16 boundary could look like a valid prefix.
+                let allow_unterminated = is_last && layout.provider != layouts::KERNEL_FILE;
+                let (start, end) = utf16_range(payload, &mut pos, allow_unterminated)?;
                 Val::Utf16(start, end)
             }
             Ty::Ansi => {
@@ -496,19 +507,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf16_is_kept_as_an_unreadable_name() {
+    fn invalid_utf16_does_not_parse_as_a_file_name() {
         let l = layout(KERNEL_FILE, FILE_CREATE_NEW_FILE, 1).unwrap();
         let mut p = fixture::payload(l, 8, &[("FileName", V::S(""))]);
         // Replace the empty name by a lone surrogate and its NUL.
         p.truncate(p.len() - 2);
         p.extend_from_slice(&[0x00, 0xD8, 0, 0]);
-        assert_eq!(
-            decode(&fixture::raw(l, 1, 8, &p)),
-            Some(Event::FileCreateNew {
-                issuing_tid: Some(0),
-                path: None
-            })
-        );
+        assert!(decode(&fixture::raw(l, 1, 8, &p)).is_none());
     }
 
     #[test]
