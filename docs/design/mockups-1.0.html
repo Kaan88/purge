@@ -27,7 +27,7 @@ button,select,input,textarea{font:inherit;color:inherit}
  --text:#1B1B1B;--muted:#5C5C5C;--faint:#858585;--acc:#6B4DE6;--onacc:#FFFFFF;
  --ok:#0F7B0F;--okbg:#EFFAEF;--okline:#8AC18A;--warn:#9D5D00;--warnbg:#FFF7E6;--warnline:#D3B27E;--attn:#FFF4CE;
  --bad:#C42B1C;--badbg:#FDF1F0;--badline:#E39891;--infobg:#EEF5FC;--infoline:#B3A9F2;
- --rail:var(--title);--band:none;--rowsel:#DFDBF3;--shadow:0 8px 28px #1b1b3b30;--scrim:#F5F4FAcc;
+ --rail:var(--title);--band:none;--rowsel:color-mix(in srgb,var(--acc) 10%,var(--card));--shadow:0 8px 28px #1b1b3b30;--scrim:#F5F4FAcc;
  color:var(--text);background:var(--title);border:1px solid #9d9ba8;border-radius:8px;overflow:hidden;
  flex:1;min-height:0;width:100%;max-width:1480px;margin:0 auto;display:flex;flex-direction:column;position:relative;color-scheme:light;
  box-shadow:0 10px 36px #20213628}
@@ -37,7 +37,7 @@ button,select,input,textarea{font:inherit;color:inherit}
  --text:#E6E6E6;--muted:#A3A3A3;--faint:#767676;--acc:#B8A2FF;--onacc:#000000;
  --ok:#6CCB5F;--okbg:#1D2B1D;--okline:#41733B;--warn:#FCB54A;--warnbg:#332A1C;--warnline:#8D6931;--attn:#3A3020;
  --bad:#FF99A4;--badbg:#34201E;--badline:#8F565A;--infobg:#1B2A33;--infoline:#62608F;
- --rail:var(--title);--band:none;--rowsel:#474159;--shadow:0 10px 32px #0009;--scrim:#262529d9;
+ --rail:var(--title);--band:none;--rowsel:color-mix(in srgb,var(--acc) 15%,var(--card));--shadow:0 10px 32px #0009;--scrim:#262529d9;
  border-color:#1b1a1e;color-scheme:dark}
 .window *{scrollbar-width:thin;scrollbar-color:var(--faint) transparent}
 .window :focus-visible{outline:2px solid var(--text);outline-offset:1px;border-radius:4px}
@@ -263,8 +263,13 @@ dialog::backdrop{background:#0006}dialog .body{padding:18px 20px;display:grid;ga
 .window .cmd input:focus-visible{outline:0}
 .gdrop{width:min(780px,calc(100% - 24px))}
 .gr .t{min-width:210px}.gr .t b.mono{font:600 12px/17px "Cascadia Mono",Consolas,monospace}
+/* Bold: the dark palette with the accent's wash on the sidebar and behind the title, and outlined cards */
+.window.bold{--card:var(--bar);--cardline:var(--line);--rail:linear-gradient(color-mix(in srgb,var(--acc) 22%,var(--title)),var(--title));--band:linear-gradient(color-mix(in srgb,var(--acc) 20%,var(--page)),var(--page))}
+.review .sw{width:18px;height:18px;border-radius:50%;border:0;padding:0;cursor:pointer;background:var(--c)}.review .sw[aria-pressed=true]{box-shadow:0 0 0 2px #cfced6,0 0 0 4px #1b1b1b}
+.review .accents{display:flex;align-items:center;gap:7px}
+.setrow>.row{flex:none}.setrow>div:first-child{flex:1}
 </style></head>
-<body><div class="book"><header class="review"><strong>Purge <span style="font-weight:400">/ Design review</span></strong><small>1.0 · revision 3</small><div class="spacer"></div><div class="modes" id="modes" aria-label="Comparison"></div><label>Page <select id="pages"></select></label><label>Scene <select id="scenes"></select></label><div class="modes" id="themes" aria-label="Preview theme"></div></header>
+<body><div class="book"><header class="review"><strong>Purge <span style="font-weight:400">/ Design review</span></strong><small>1.0 · revision 4</small><div class="spacer"></div><div class="modes" id="modes" aria-label="Comparison"></div><label>Page <select id="pages"></select></label><label>Scene <select id="scenes"></select></label><div class="modes" id="themes" aria-label="Preview theme"></div><div class="accents" id="accents" aria-label="Preview accent"></div></header>
 <div class="window" id="win"></div>
 <p class="hint" id="caption"></p></div>
 <dialog id="modal" style="display:none"></dialog>
@@ -336,6 +341,24 @@ const seg=(items,active,label='')=>'<div class="seg" role="group" aria-label="'+
 const facts=rows=>'<dl class="fact">'+rows.map(([l,v])=>'<dt>'+l+'</dt><dd>'+v+'</dd>').join('')+'</dl>';
 const head=(title,sub,actions='',app='',extra='')=>'<header class="pagehead">'+(app?tile(app,'l'):'')+'<h1>'+esc(title)+'</h1>'+(sub?'<span class="sub">'+esc(sub)+'</span>':'')+extra+(actions?'<div class="actions">'+actions+'</div>':'')+'</header>';
 
+
+// The palette is computed as look.rs Preset::palette does: the toolkit's LIGHT/DARK surfaces leaned towards the accent.
+const BASE={Light:{page:0xfbfbfb,title:0xe9e9e9,bar:0xf5f5f5,pane:0xf3f3f3,field:0xffffff,popup:0xfcfcfc,hover:0xe2e2e2,press:0xd6d6d6,line:0xdcdcdc,text:0x1b1b1b},
+ Dark:{page:0x202020,title:0x2e2e2e,bar:0x292929,pane:0x262626,field:0x1d1d1d,popup:0x2c2c2c,hover:0x3a3a3a,press:0x444444,line:0x383838,text:0xe6e6e6}};
+const LEAN={page:1,title:1.4,bar:1.2,pane:1.2,field:.8,popup:.8,hover:1.2,press:1.2,line:1.5};
+// accent light, accent dark, tint (Preset::spec); Windows shows a sample system accent on untinted surfaces
+const PRESETS={Windows:[0x0067C0,0x4CC2FF,0],Blue:[0x0F6CBD,0x60CDFF,0],Teal:[0x037F82,0x4FD8CB,.035],Violet:[0x6B4DE6,0xB8A2FF,.04],Amber:[0xA85300,0xFFB547,.035],Rose:[0xBF2A4F,0xFF8FA8,.035],Graphite:[0x4A5866,0xB4C0CC,.03]};
+const rgb3=h=>[h>>16&255,h>>8&255,h&255],mix3=(a,b,t)=>a.map((v,i)=>Math.round(v+(b[i]-v)*t)),hex3=c=>'#'+c.map(v=>v.toString(16).padStart(2,'0')).join('').toUpperCase();
+const lum=c=>{const f=v=>{v/=255;return v<=.03928?v/12.92:Math.pow((v+.055)/1.055,2.4)};return .2126*f(c[0])+.7152*f(c[1])+.0722*f(c[2])};
+function palette(){
+ const dark=theme!=='Light',[al,ad,tint]=PRESETS[accent],acc=rgb3(dark?ad:al),b=BASE[dark?'Dark':'Light'],v={};
+ for(const k in LEAN)v[k]=mix3(rgb3(b[k]),acc,tint*LEAN[k]);
+ const text=rgb3(b.text);
+ v.on=mix3(v.pane,acc,dark?.28:.16);v.card=theme==='Bold'?v.bar:mix3(v.page,text,dark?.07:.04);
+ const out={'--acc':hex3(acc),'--onacc':(lum(acc)+.05)/.05>=1.05/(lum(acc)+.05)?'#000000':'#FFFFFF','--scrim':hex3(v.page)+(dark?'d9':'cc'),'--cardline':theme==='Bold'?hex3(v.line):'transparent'};
+ for(const k of ['title','page','bar','field','popup','hover','press','line','on','card'])out['--'+k]=hex3(v[k]);
+ return out;
+}
 const pages=['Programs','Uninstall','History','Settings'];
 const scenes={
  Programs:['Inventory','Hidden selection','Footprint','Drop overlay','Scan a drop','Inline assistant','No matches','Search: focused','Search: typing','Search: no results'],
@@ -538,8 +561,8 @@ function settings(){
  const nav='<nav class="setnav" aria-label="Settings sections">'+sections.map(([n,g,s])=>'<button type="button" '+(s?'data-act="go|Settings|'+s+'"':'data-act="section"')+' aria-current="'+(n===cur)+'">'+ic(g,15)+n+'</button>').join('')+'</nav>';
  let c;
  if(scene==='Appearance')c='<div class="cap">Appearance</div><section class="card setcard">'+
-  setrow('Theme','Light, dark, or follow Windows.',seg([['Use Windows setting','appearance|Windows'],['Light','appearance|Light'],['Dark','appearance|Dark']],scheme==='Windows'?'Use Windows setting':scheme,'Theme'))+
-  setrow('Accent colour','An accent and a faint tint of the surfaces. High contrast uses the Windows colours.','<div class="row">'+Object.entries(swatches).map(([n,c])=>'<button type="button" class="swatch" style="--c:'+c+'" title="'+n+(n==='Violet'?' (default)':n==='Windows'?' accent':'')+'" aria-label="'+n+'" aria-pressed="'+(n===accent)+'" data-act="accent|'+n+'"></button>').join('')+'</div>')+
+  setrow('Theme','Light and Dark are flat. Bold is dark with a wash of the accent down the sidebar and behind the page title, and outlined cards.',seg([['Use Windows setting','appearance|Windows'],['Light','appearance|Light'],['Dark','appearance|Dark'],['Bold','appearance|Bold']],scheme==='Windows'?'Use Windows setting':scheme,'Theme'))+
+  setrow('Accent colour','An accent and a faint tint of the surfaces; in Bold it also colours the wash. High contrast uses the Windows colours.','<div class="row">'+Object.keys(PRESETS).map(n=>[n,hex3(rgb3(PRESETS[n][theme==='Light'?0:1]))]).map(([n,c])=>'<button type="button" class="swatch" style="--c:'+c+'" title="'+n+(n==='Violet'?' (default)':n==='Windows'?' accent':'')+'" aria-label="'+n+'" aria-pressed="'+(n===accent)+'" data-act="accent|'+n+'"></button>').join('')+'</div>')+
   setrow('Use window backdrop','Mica behind the title bar and sidebar where Windows supports it. Off under high contrast.','<input class="switch" id="backdrop" type="checkbox" aria-label="Use window backdrop" '+(backdrop?'checked':'')+'>')+'</section>'+
   '<div class="cap">Uninstalling</div><section class="card setcard">'+setrow('Ask before every uninstall','Always on: nothing reaches the uninstaller without the confirmation.','<input class="switch" type="checkbox" checked disabled aria-label="Ask before every uninstall">')+setrow('Prefer quiet mode','Use the vendor\u2019s silent switch when Purge knows one.','<input class="switch" type="checkbox" aria-label="Prefer quiet mode">')+setrow('Restore point','When Purge asks Windows for a restore point.','<select aria-label="Restore point"><option>High-risk changes only</option><option>Always</option><option>Off</option></select>')+'</section>'+
   '<div class="cap">Privacy</div><section class="card setcard">'+setrow('Purge sends no telemetry','You review each assistant request before sending.',go('Manage assistant services','Settings','Assistant services','subtle','spark'))+'</section>';
@@ -640,9 +663,11 @@ function statusLine(){
 }
 function render(keep=false){
  const win=$('win'),old={};if(keep)document.querySelectorAll('main,.rows,.pane').forEach((e,i)=>old[i]=e.scrollTop);
- win.classList.toggle('dark',theme==='Dark');win.classList.toggle('compact',collapsed);
+ win.classList.toggle('dark',theme!=='Light');win.classList.toggle('bold',theme==='Bold');win.classList.toggle('compact',collapsed);
+ const pal=palette();for(const k in pal)win.style.setProperty(k,pal[k]);
+ $('accents').innerHTML='<span>Accent</span>'+Object.keys(PRESETS).map(n=>'<button type="button" class="sw" style="--c:'+hex3(rgb3(PRESETS[n][0]))+'" title="'+n+(n==='Violet'?' (default)':n==='Windows'?' accent (sample)':'')+'" aria-label="'+n+'" aria-pressed="'+(n===accent)+'" data-act="accent|'+n+'"></button>').join('');
  $('modes').innerHTML=['Before','After','Candidates'].map(n=>'<button type="button" data-act="mode|'+n+'" aria-pressed="'+(n===mode)+'">'+n+'</button>').join('');
- $('themes').innerHTML=['Light','Dark'].map(n=>'<button type="button" data-act="theme|'+n+'" aria-pressed="'+(n===theme)+'">'+n+'</button>').join('');
+ $('themes').innerHTML=['Light','Dark','Bold'].map(n=>'<button type="button" data-act="theme|'+n+'" aria-pressed="'+(n===theme)+'">'+n+'</button>').join('');
  $('pages').innerHTML=options(pages,page);$('pages').disabled=mode==='Candidates';
  const list=mode==='Candidates'?candidates:mode==='Before'?before[page].map(r=>r[0]):scenes[page];
  if(!list.includes(scene))scene=list[0];$('scenes').innerHTML=options(list,scene);
@@ -656,15 +681,13 @@ function render(keep=false){
  if(searchOpen&&mode==='After'){const g=$('gsearch');g.focus();g.setSelectionRange(g.value.length,g.value.length);document.querySelector('.gr.on')?.scrollIntoView({block:'nearest'})}
  if(keep)document.querySelectorAll('main,.rows,.pane').forEach((e,i)=>{if(old[i])e.scrollTop=old[i]});
  document.querySelectorAll('[data-mixed]').forEach(c=>c.indeterminate=true);
- const cols={Windows:['#0F6CBD','#60CDFF'],Blue:['#0F6CBD','#60CDFF'],Teal:['#037F82','#4FD8CB'],Amber:['#A85300','#FFB547'],Rose:['#BF2A4F','#FF8FA8'],Graphite:['#4A5866','#B4C0CC']};
- if(cols[accent])win.style.setProperty('--acc',cols[accent][theme==='Dark'?1:0]);else win.style.removeProperty('--acc');
- $('caption').textContent=mode==='Candidates'?'Optional designs for individual approval. Use Scene to inspect one.':mode==='Before'?'Original screenshot of today\u2019s build.':'Design specimen in the app\u2019s own palette (Violet preset). Page and Scene pick a state; controls act on sample data only.';
+ $('caption').textContent=mode==='Candidates'?'Optional designs for individual approval. Use Scene to inspect one.':mode==='Before'?'Original screenshot of today\u2019s build.':'Design specimen in the app\u2019s own palette. Theme and Accent above change it as Settings would. Page and Scene pick a state; controls act on sample data only.';
  if(scene==='Security prompt')updateGate();
 }
 function updateGate(){const b=document.querySelector('[data-act="approveMove"]');if(b)b.disabled=!!$('attn')&&!$('attn').checked}
 function dialog(title,body,actions=btn('Close','dismiss')){
  const d=$('modal');if(!d.open)lastFocus=document.activeElement;
- d.className='window'+(theme==='Dark'?' dark':'');d.style.cssText='display:block;flex:none;min-height:0;margin:auto;position:fixed;inset:0;height:fit-content;max-width:min(520px,92vw)';
+ d.className='window'+(theme!=='Light'?' dark':'')+(theme==='Bold'?' bold':'');d.style.cssText=$('win').style.cssText+';display:block;flex:none;min-height:0;margin:auto;position:fixed;inset:0;height:fit-content;max-width:min(520px,92vw)';
  d.innerHTML='<div class="body"><h2>'+esc(title)+'</h2>'+body+'</div><div class="foot">'+actions+'</div>';
  if(!d.open)d.showModal();
  (d.querySelector('[data-act="dismiss"]')||d.querySelector('button'))?.focus();
@@ -680,7 +703,7 @@ function act(a,el){
  case 'go':dismiss();if(arg2==='Request preview'){const q=el?.closest('.ask')?.querySelector('textarea')||$('question')||$('inlineQuestion');if(q?.value.trim())draftQuestion=q.value.trim().slice(0,500)}nav(arg,arg2);break;
  case 'nav':if(mode==='Before'){page=arg;scene=before[page][0][0];render()}else nav(arg,arg==='Uninstall'&&page!=='Uninstall'?'Leftovers review':scenes[arg][0]);break;
  case 'mode':mode=arg;scene=mode==='Candidates'?candidates[0]:mode==='Before'?before[page][0][0]:scenes[page][0];render();break;
- case 'theme':theme=arg;render(true);break;
+ case 'theme':theme=scheme=arg;render(true);break;
  case 'appearance':scheme=arg;theme=arg==='Windows'?(matchMedia('(prefers-color-scheme:dark)').matches?'Dark':'Light'):arg;render(true);break;
  case 'accent':accent=arg;render(true);break;
  case 'collapse':collapsed=!collapsed;render(true);break;
@@ -804,7 +827,8 @@ $('win').addEventListener('drop',e=>{e.preventDefault();dragDepth=0;if(!$('modal
 const params=new URLSearchParams(location.search);
 if(pages.includes(params.get('page')))page=params.get('page');
 if(['Before','Candidates','After'].includes(params.get('mode')))mode=params.get('mode');
-if(params.get('theme')==='Dark')theme='Dark';
+if(['Dark','Bold'].includes(params.get('theme')))theme=scheme=params.get('theme');
+if(PRESETS[params.get('accent')])accent=params.get('accent');
 if(params.has('rail'))collapsed=params.get('rail')==='icons';
 if(mode==='After')nav(page,scenes[page].includes(params.get('scene'))?params.get('scene'):scenes[page][0]);else{scene=params.get('scene');render()}
 </script></body></html>
