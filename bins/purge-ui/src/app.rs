@@ -1588,7 +1588,12 @@ impl PurgeApp {
             return;
         }
         let hit = self.hit(x, y).map(|c| (c.id, c.role.clone()));
-        let hover = hit.as_ref().map(|h| h.0);
+        let hover = hit.as_ref().map(|h| h.0).or_else(|| {
+            // The watch count has a hover hint but no pointer action.
+            let status = id("TraceStatusText");
+            (!self.overlay() && self.ctl(status).is_some_and(|c| c.rect.contains(x, y)))
+                .then_some(status)
+        });
         let over_list = hover == Some(LIST);
         let row = if over_list {
             self.view.list.row_at(x, y)
@@ -2484,6 +2489,11 @@ impl PurgeApp {
                 && let Some(why) = self.model.programs.view.commands.details_no_uninstaller
             {
                 node.set_description(why);
+            }
+            if c.id == id("TraceStatusText")
+                && let Some(hint) = self.model.flow.page.controller().watch().count_hint()
+            {
+                node.set_description(hint);
             }
             if focused == Some(c.id) {
                 focus = nid;

@@ -10,10 +10,10 @@ use purge_model::{
 use serde_json::json;
 
 use crate::fixture::{self, Ev, V};
-use crate::layouts::{KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, LAYOUTS};
+use crate::layouts::{FILE_NAME_DELETE, KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, LAYOUTS};
 use crate::raw::{Guid, RawEvent};
 use crate::record::Reader;
-use crate::reduce::{Config, Reducer, reduce};
+use crate::reduce::{Config, MAX_FILE_NAME_MEMORY, Reducer, reduce};
 use crate::store::{MAX_MEMORY, eq_fold};
 use crate::tree::{Root, Rules};
 
@@ -23,6 +23,7 @@ const AU: u32 = 1001;
 const CMD: u32 = 1002;
 const FOX: u32 = 1003;
 const OTHER: u32 = 5000;
+const CMD_DELETED: &str = r"scratch\cmd-only.txt";
 const NOT_FOUND: u32 = 0xC000_0034;
 
 fn v(rest: &str) -> String {
@@ -126,6 +127,7 @@ fn nsis() -> Vec<Ev> {
         fixture::key_open(AU, true, 0, 0x10, 1, "", r"\REGISTRY\A\{a}\Settings"),
         // cmd /c del, a helper. The VM saw no DeletePath for this route.
         fixture::start(AU, CMD, 70, AU, &v(r"Windows\System32\cmd.exe")),
+        fixture::name(CMD, 77, &v(CMD_DELETED)),
         fixture::stop(CMD, 70),
         // The survey page: a foreign child, and nothing of it is recorded.
         fixture::start(
@@ -152,7 +154,15 @@ fn nsis() -> Vec<Ev> {
 
 #[test]
 fn a_whole_nsis_uninstall_reduces_to_the_golden_trace() {
-    let doc = run(&nsis(), 0);
+    let events = nsis();
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        assert!(
+            !t.path().ends_with(CMD_DELETED),
+            "cmd del left no removal request"
+        );
+        still_there(t)
+    });
+    assert_eq!(doc.validate(), Ok(()));
     let golden = json!({
         "schema": "purge.trace/1", "state": "watched", "reason": null, "route": "broker",
         "lost": 0, "processes": 3, "foreign_children": 1, "unparsed": 0, "unresolved": 2,
@@ -400,11 +410,7 @@ fn renames_probe_only_a_known_previous_name() {
         // The source of the move into Tool could have been recreated after the rename.
         t.path() == r"C:\staging\a.dll"
     });
-    let paths: Vec<_> = doc.created.iter().map(|c| c.target.path()).collect();
-    assert_eq!(
-        paths,
-        [r"C:\Tool\a.dll", r"C:\Temp\b.dll", r"C:\Tool\c.dll"]
-    );
+    assert!(doc.created.is_empty());
     assert_eq!(probes.into_inner(), [r"C:\staging\a.dll", r"C:\Tool\b.dll"]);
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
@@ -431,6 +437,7 @@ fn a_link_records_its_own_path_immediately() {
 #[test]
 fn a_rename_consumes_the_name_create() {
     let events = [
+        fixture::new_file(ROOT, &v(r"Tool\a.dll"), false),
         fixture::name(ROOT, 7, &v(r"Tool\a.dll")),
         fixture::rename(ROOT, 7, &v(r"Tool\A.dll")),
         // With no intervening NameCreate, the source of the second rename is unknown.
@@ -439,8 +446,97 @@ fn a_rename_consumes_the_name_create() {
     let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
         panic!("no source needs probing: {t:?}");
     });
-    assert_eq!(doc.created.len(), 2);
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\a.dll");
     assert!(doc.cleared.is_empty());
+}
+
+#[test]
+fn renaming_a_tree_created_path_carries_creation_to_the_destination() {
+    let doc = run(
+        &[
+            fixture::new_file(ROOT, &v(r"Tool\a.dll"), false),
+            fixture::name(ROOT, 7, &v(r"Tool\a.dll")),
+            fixture::rename(ROOT, 7, &v(r"Temp\a.dll")),
+        ],
+        0,
+    );
+    assert_eq!(doc.created.len(), 2);
+    assert_eq!(doc.created[1].target.path(), r"C:\Temp\a.dll");
+    assert!(doc.cleared.is_empty());
+}
+
+#[test]
+fn renaming_a_preexisting_directory_cannot_admit_a_child_by_rule_b() {
+    let source = v(r"Users\u\Documents\Vendor\projects");
+    let dest = v(r"Users\u\Documents\Vendor\projects.bak");
+    let doc = run(
+        &[
+            fixture::name(ROOT, 7, &source),
+            fixture::rename(ROOT, 7, &dest),
+            fixture::start(ROOT, FOX, 80, ROOT, &format!(r"{dest}\unrelated.exe")),
+            fixture::new_file(FOX, &v(r"Users\u\unrelated.txt"), false),
+        ],
+        0,
+    );
+    assert!(doc.created.is_empty());
+    assert_eq!((doc.processes, doc.foreign_children), (1, 1));
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Users\u\Documents\Vendor");
+}
+
+#[test]
+fn name_notifications_invalidate_a_reused_file_key() {
+    let key = 0xffff_b58d_1229_1170;
+    let old = fixture::name(ROOT, key, &v(r"old\first-dir"));
+    let renamed = fixture::rename(ROOT, key, &v(r"new\second-dir"));
+    let foreign = fixture::name(OTHER, key, &v(r"new\private-dir"));
+    let mut foreign_key_only = foreign.raw();
+    foreign_key_only.payload = &foreign.payload[..8];
+    let mut member_delete = old.raw();
+    member_delete.id = FILE_NAME_DELETE;
+    member_delete.payload = &old.payload[..8];
+    let mut foreign_delete = member_delete;
+    foreign_delete.pid = OTHER;
+    for notification in [
+        foreign.raw(),
+        foreign_key_only,
+        member_delete,
+        foreign_delete,
+    ] {
+        let doc = reduce(
+            config(),
+            [old.raw(), notification, renamed.raw()],
+            0,
+            &|t| {
+                panic!("a reused file key must not probe a source: {t:?}");
+            },
+        );
+        assert!(doc.cleared.is_empty() && doc.created.is_empty());
+        assert_eq!(
+            (doc.state, doc.unparsed, doc.unresolved),
+            (TraceState::Watched, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn a_foreign_rename_invalidates_the_cached_source() {
+    let old = fixture::name(ROOT, 7, &v(r"Tool\a.dll"));
+    let foreign = fixture::rename(OTHER, 7, &v(r"private\b.dll"));
+    let mut foreign_key_only = foreign.raw();
+    foreign_key_only.payload = &foreign.payload[..24];
+    let renamed = fixture::rename(ROOT, 7, &v(r"Tool\c.dll"));
+    let doc = reduce(
+        config(),
+        [old.raw(), foreign_key_only, renamed.raw()],
+        0,
+        &|t| {
+            panic!("a foreign rename must not leave a source cached: {t:?}");
+        },
+    );
+    assert!(doc.cleared.is_empty() && doc.created.is_empty());
+    assert_eq!((doc.unparsed, doc.unresolved), (0, 0));
 }
 
 #[test]
@@ -520,6 +616,8 @@ fn vm_disposition_requests_reconcile_with_dispo_json() {
     let probes = Cell::new(0);
     let doc = replay_vm(include_bytes!("../fixtures/vm-dispositions.rec"), &|t| {
         probes.set(probes.get() + 1);
+        // dispo.json (run 2) marks cases a, c and j as present after their dispositions were
+        // cleared. Each other case in this excerpt was absent before the probe's cleanup.
         matches!(
             t.path().rsplit('\\').next().unwrap(),
             "a-ex-set-then-clear.txt"
@@ -535,7 +633,7 @@ fn vm_disposition_requests_reconcile_with_dispo_json() {
 }
 
 #[test]
-fn vm_renames_and_link_replay_as_destinations() {
+fn vm_replay_keeps_rename_sources_and_creates_the_link() {
     let probes = RefCell::new(Vec::new());
     let doc = replay_vm(include_bytes!("../fixtures/vm-renames-links.rec"), &|t| {
         probes
@@ -549,16 +647,16 @@ fn vm_renames_and_link_replay_as_destinations() {
         .iter()
         .map(|c| c.target.path().strip_prefix(dir).unwrap())
         .collect();
-    assert_eq!(paths, [r"\b.txt", r"\sub\b2.txt", r"\y.txt", r"\c.txt"]);
-    // The intermediate b.txt was introduced by the tree's first rename.
-    assert_eq!(probes.into_inner(), ["a.txt", "x.txt"]);
+    assert_eq!(paths, [r"\c.txt"]);
+    // The excerpt includes names and moves, with no CreateNewFile for any rename source.
+    assert_eq!(probes.into_inner(), ["a.txt", "b.txt", "x.txt"]);
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].target.path(), dir);
-    assert_eq!(doc.cleared[0].removed, 2);
+    assert_eq!(doc.cleared[0].removed, 3);
 }
 
 #[test]
-fn rename_source_names_share_the_memory_budget() {
+fn a_full_rename_source_cache_leaves_room_for_changes() {
     let mut reducer = Reducer::new(config());
     let long = v(&"a".repeat(30_000));
     let mut event = fixture::name(ROOT, 1, &long);
@@ -568,15 +666,25 @@ fn rename_source_names_share_the_memory_budget() {
     reducer.push(&event.raw());
     assert_eq!(reducer.memory_used(), one_name);
 
-    for key in 2..=2_500u64 {
+    let refused_key = (MAX_FILE_NAME_MEMORY / one_name + 1) as u64;
+    for key in 2..=refused_key {
         event.payload[..8].copy_from_slice(&key.to_le_bytes());
         reducer.push(&event.raw());
     }
-    assert!(reducer.memory_used() <= MAX_MEMORY);
-    assert!(reducer.memory_used() + one_name > MAX_MEMORY);
-    let doc = reducer.finish(0, &all_gone);
-    assert_eq!(doc.state, TraceState::WatchedWithGaps);
-    assert!(doc.unresolved > 0);
+    assert!(reducer.memory_used() <= MAX_FILE_NAME_MEMORY);
+    assert!(reducer.memory_used() + one_name > MAX_FILE_NAME_MEMORY);
+    reducer.push(&fixture::rename(ROOT, refused_key, &v(r"Tool\moved.dll")).raw());
+    reducer.push(&fixture::new_file(ROOT, &v(r"Tool\new.dll"), false).raw());
+    reducer.push(&fixture::delete(ROOT, 1, &v(r"Tool\old.dll")).raw());
+    let doc = reducer.finish(0, &|t| {
+        assert_eq!(t.path(), r"C:\Tool\old.dll");
+        false
+    });
+    assert_eq!((doc.state, doc.unresolved), (TraceState::Watched, 0));
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\new.dll");
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].removed, 1);
     assert_eq!(doc.validate(), Ok(()));
 }
 

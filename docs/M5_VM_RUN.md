@@ -202,9 +202,10 @@ stop mid-watch) all returned promptly.
   probe can confirm that a file or directory is absent. An unreadable or uncertain target is treated as potentially
   present, as is a target that survived a cleared disposition. The design uses path events, so deletions with no event
   from `FILE_FLAG_DELETE_ON_CLOSE` or `cmd del` are a known coverage limit and do not raise a trace gap.
-- `RenamePath` records the destination as created. The latest preceding `NameCreate` from a tree member for the same
-  `FileKey` supplies the source for the removal rules and existence probe. The cache shares the reducer's memory budget.
-  `SetLinkPath` records the destination link immediately. Both apply the v1 `IssuingThreadId` check.
+- `RenamePath` records the destination as created when its known source was already in `created`. A member
+  `NameCreate` can supply the source for the removal rules and existence probe. Name notifications from any
+  process and non-member renames invalidate the cached key. The cache may use up to 4 MiB of the reducer's
+  64 MiB budget. `SetLinkPath` records the destination link immediately. Both apply the v1 `IssuingThreadId` check.
 - The reducer tests replay raw Kernel-File excerpts in `crates/purge-trace/fixtures/`. `vm-dispositions.rec` contains
   the first `DeletePath` for each reported disposition case that emitted one, from run 2's `guest/probe-reg.rec`.
   The outcomes come from `guest/dispo.json` before cleanup. `vm-renames-links.rec` contains the selected name,
@@ -218,5 +219,6 @@ Check 4 remains open. With the watch explicitly enabled, rerun `rig-m5.ps1` phas
 `medium-run` (Obsidian), including the before/after snapshots and diffs. Reconcile the direct-child file and folder
 `cleared` counts against the on-disk changes on both routes, especially the previously missed parents in §4.
 Verify the registry counts still reconcile, the file probes run after the uninstall ends, and both traces report zero
-losses and zero unparsed events. Attribute any missing removal to the underlying events and probe results. The watch
-default stays off pending the rerun.
+losses and zero unparsed events. Attribute any missing removal to the underlying events and probe results.
+Check whether `NameCreate` is ever logged for a failed open of a missing file. The watch default stays off
+pending the rerun.

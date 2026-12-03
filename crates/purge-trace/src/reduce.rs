@@ -4,11 +4,13 @@
 //! # What is recorded
 //!
 //! - `created`: a file or directory of a `CreateNewFile`, a key of a successful `CreateKey` with
-//!   disposition "created new", and the destination named by `RenamePath` or `SetLinkPath`.
+//!   disposition "created new", the destination named by `SetLinkPath`, and a rename destination
+//!   whose known source is in `created`.
 //! - `cleared`: the direct parent of each file, directory, key or value the tree removed, with how
 //!   many distinct direct children went. Each `DeletePath` of class 13 or 64 is a request,
 //!   regardless of `ExtraInformation`. A rename requests removal of the source only when an
-//!   earlier member `NameCreate` supplies its name for the same file key. A file, directory or key
+//!   earlier member `NameCreate` supplies its name for the same file key and no intervening
+//!   notification invalidates it. A file, directory or key
 //!   counts only if the end-of-watch probe proves it absent ([`Reducer::finish`]). A value counts
 //!   when its `DeleteValueKey` succeeded. Removals of targets the tree created do not contribute to
 //!   `cleared`.
@@ -25,17 +27,19 @@
 //! - `unresolved`: a name that does not map to a canonical target (another device, an application
 //!   hive, a key object never seen opened, text that is not UTF-16, a target the document would
 //!   refuse), a file event issued by another thread than the one that logged it, a disposition of
-//!   an unknown class, or a name too costly to retain for a later rename. One odd name is dropped here,
+//!   an unknown class. One odd name is dropped here,
 //!   never written, so it cannot void the whole trace (DECISIONS, M5-CONTRACT F1).
 //! - `omitted`: entries over [`MAX_TRACE_ENTRIES`] or over [`MAX_TRACE_BYTES`] by
 //!   [`TraceDoc::json_len_bound`]. `cleared` is filled first, up to [`MAX_TRACE_BYTES`] less
 //!   [`CREATED_RESERVE`], which is kept for `created`.
 //! - Memory: everything stored is charged to one budget (`store.rs`); past it the reducer counts
-//!   instead of storing and the trace is "watched with gaps".
+//!   instead of storing and the trace is "watched with gaps". The optional rename source cache
+//!   has its own sub-limit and drops names without marking a gap.
 //!
 //! # What is never looked at (T2)
 //!
-//! A file or registry event of a process outside the tree is dropped before its payload is read.
+//! For files outside the tree, only the file key in name notifications and renames can be read
+//! to invalidate a cached name. All other file payloads and all registry payloads are skipped.
 //! Process events are read for every process, since a child joins by its parent and an elevated
 //! child is created by the AppInfo service on its requester's behalf; of a process outside the tree
 //! nothing is kept (`tree.rs`).
@@ -48,9 +52,11 @@ use purge_model::{
     TraceReason, TraceRoute, TraceSchema, TraceState, TraceTarget,
 };
 
-use crate::decode::{Event, decode};
+use crate::decode::{Event, decode, file_name_cache_key};
 use crate::keys::KeyTable;
-use crate::layouts::{KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, is_used};
+use crate::layouts::{
+    FILE_NAME_CREATE, FILE_NAME_DELETE, KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, is_used,
+};
 use crate::paths::{DeviceMap, map_key, parent};
 use crate::raw::RawEvent;
 use crate::store::{Chained, Index, Mem, eq_fold, is_key};
@@ -61,6 +67,8 @@ use crate::tree::{Root, Rules, Tree};
 pub const MAX_TRACKED: usize = 4 * MAX_TRACE_ENTRIES;
 /// Most distinct removed paths and keys retained for end-of-watch existence probes.
 pub const MAX_REMOVALS: usize = 4_096;
+/// Most bytes of the shared budget that optional rename source names may use.
+pub const MAX_FILE_NAME_MEMORY: usize = 4 << 20;
 /// Bytes of [`MAX_TRACE_BYTES`] that `cleared` may not take: kept for `created` (review S4).
 pub const CREATED_RESERVE: usize = 1 << 20;
 /// Most image names remembered per container to name the busiest; the count goes on past it.
@@ -144,6 +152,7 @@ pub struct Reducer {
     removals_ix: Index,
     /// Latest member `NameCreate` by kernel file key, charged to the shared budget.
     file_names: HashMap<u64, TraceTarget>,
+    file_name_bytes: usize,
     unparsed: u64,
     unresolved: u64,
     over_created: u64,
@@ -168,6 +177,7 @@ impl Reducer {
             removals: Vec::new(),
             removals_ix: Index::default(),
             file_names: HashMap::new(),
+            file_name_bytes: 0,
             unparsed: 0,
             unresolved: 0,
             over_created: 0,
@@ -201,12 +211,19 @@ impl Reducer {
         if !process && raw.provider != KERNEL_FILE && raw.provider != KERNEL_REGISTRY {
             return;
         }
-        if !is_used(raw.provider, raw.id) {
-            return;
-        }
-        // T2: a file or registry event of a process outside the tree is not read at all.
         let by = self.tree.member(raw.pid).cloned();
-        if by.is_none() && !process {
+        // A file key is reusable. All name notifications invalidate the previous name, even if
+        // the issuing process is foreign or the payload ends before the name can be decoded.
+        let name_event =
+            raw.provider == KERNEL_FILE && matches!(raw.id, FILE_NAME_CREATE | FILE_NAME_DELETE);
+        if (name_event || by.is_none())
+            && !self.file_names.is_empty()
+            && let Some(file_key) = file_name_cache_key(raw)
+        {
+            self.take_file_name(file_key);
+        }
+        // T2: foreign file and registry payloads get no full decoding.
+        if (by.is_none() && !process) || !is_used(raw.provider, raw.id) {
             return;
         }
         let Some(event) = decode(raw) else {
@@ -278,32 +295,41 @@ impl Reducer {
                 issuing_tid,
                 path,
             } => {
+                // Only NameCreate can supply a source. A later rename needs a fresh name event.
+                let old = self.take_file_name(file_key);
                 if !self.issued_here(issuing_tid, tid) {
                     return;
                 }
-                // Only NameCreate can supply a source. A later rename needs a fresh name event.
-                let old = self.take_file_name(file_key);
                 let new = self.file_target(path.as_deref());
-                if let Some(old) = old {
-                    if !new.as_ref().is_some_and(|n| eq_fold(n.path(), old.path())) {
-                        self.remove(old, Arc::clone(&by));
-                    }
+                let Some(old) = old else {
+                    return;
+                };
+                if new.as_ref().is_some_and(|n| eq_fold(n.path(), old.path())) {
+                    return;
                 }
-                if let Some(new) = new {
-                    self.add_created(new, by);
+                if self
+                    .created_ix
+                    .find(&self.created, false, old.path())
+                    .is_some()
+                {
+                    if let Some(new) = new {
+                        self.add_created(new, by);
+                    }
+                } else {
+                    self.remove(old, by);
                 }
             }
             Event::FileName { file_key, name } => {
                 if file_key == 0 {
                     return;
                 }
-                // A new name supersedes the old one even if it cannot be retained.
-                self.take_file_name(file_key);
                 if let Some(target) = self.mapped_file(name.as_deref()) {
-                    if self.mem.charge(Mem::cost(target.path())) {
+                    let cost = Mem::cost(target.path());
+                    if cost <= MAX_FILE_NAME_MEMORY - self.file_name_bytes
+                        && self.mem.try_charge(cost)
+                    {
+                        self.file_name_bytes += cost;
                         self.file_names.insert(file_key, target);
-                    } else {
-                        self.unresolve();
                     }
                 }
             }
@@ -393,7 +419,9 @@ impl Reducer {
 
     fn take_file_name(&mut self, file_key: u64) -> Option<TraceTarget> {
         let target = self.file_names.remove(&file_key)?;
-        self.mem.refund(Mem::cost(target.path()));
+        let cost = Mem::cost(target.path());
+        self.file_name_bytes -= cost;
+        self.mem.refund(cost);
         Some(target)
     }
 

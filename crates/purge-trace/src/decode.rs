@@ -135,6 +135,28 @@ enum Val {
     Other,
 }
 
+/// Reads only the file key of a name notification or rename for cache invalidation. The name can
+/// belong to another process, so its bytes are never read. Unknown versions are ignored.
+pub(crate) fn file_name_cache_key(raw: &RawEvent<'_>) -> Option<u64> {
+    use layouts::{FILE_NAME_CREATE, FILE_NAME_DELETE, FILE_RENAME_PATH, KERNEL_FILE};
+
+    if raw.provider != KERNEL_FILE {
+        return None;
+    }
+    let preceding_pointers = match (raw.id, raw.version) {
+        (FILE_NAME_CREATE | FILE_NAME_DELETE, 0) => 0,
+        (FILE_RENAME_PATH, 0) => 3,
+        (FILE_RENAME_PATH, 1) => 2,
+        _ => return None,
+    };
+    let mut pos = preceding_pointers * usize::from(raw.pointer_size);
+    match raw.pointer_size {
+        4 => Some(u64::from(u32::from_le_bytes(take(raw.payload, &mut pos)?))),
+        8 => Some(u64::from_le_bytes(take(raw.payload, &mut pos)?)),
+        _ => None,
+    }
+}
+
 /// Decodes an event the reducer uses, by its layout. `None` for an event of another provider or id,
 /// an unknown version (the version gate), a pointer size other than 4 or 8, or a payload that does not
 /// fill its layout exactly.

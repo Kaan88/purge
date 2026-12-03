@@ -35,15 +35,19 @@ impl Mem {
 
     /// Takes `bytes` from the budget, or refuses and remembers that something was not stored.
     pub fn charge(&mut self, bytes: usize) -> bool {
+        let charged = self.try_charge(bytes);
+        self.starved |= !charged;
+        charged
+    }
+
+    /// Takes `bytes` for optional name caching. Refusal alone does not mark a trace gap.
+    pub(crate) fn try_charge(&mut self, bytes: usize) -> bool {
         match self.used.checked_add(bytes) {
             Some(total) if total <= MAX_MEMORY => {
                 self.used = total;
                 true
             }
-            _ => {
-                self.starved = true;
-                false
-            }
+            _ => false,
         }
     }
 

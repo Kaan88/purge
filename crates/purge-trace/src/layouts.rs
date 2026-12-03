@@ -14,11 +14,10 @@
 //! `unparsed` if it is one it uses (the version gate, as the Inno log reader has one). What the kernel
 //! really sends is checked once, in the VM run (§3, last paragraph), with recordings (`record.rs`).
 //!
-//! # Events read and not used
+//! # Events outside full decoding
 //!
-//! - Kernel-File `NameDelete` (11): its keyword (`0x10`) also brings `NameCreate`, which the reducer
-//!   uses for the new name of a rename or a hard link. A `NameDelete` says a name left the kernel's
-//!   name table, which also happens on a rename before the new name comes, so it tells nothing safe.
+//! - Kernel-File `NameDelete` (11), v0: `FileKey` Pointer, `FileName` UnicodeString. The reducer
+//!   reads only the key to invalidate the cached rename source. The event contributes no count.
 //! - Kernel-Registry `SetValueKey` (5): the trace records no value writes (§6, deferred), and its
 //!   payload carries the value's data (`CapturedData`, `PreviousData`). It is never decoded, so no
 //!   value data is ever read (T2); the session may leave its keyword (`0x100`) out.
@@ -58,6 +57,8 @@ pub const PROCESS_START: u16 = 1;
 pub const PROCESS_STOP: u16 = 2;
 /// Kernel-File `NameCreate`.
 pub const FILE_NAME_CREATE: u16 = 10;
+/// Kernel-File `NameDelete`.
+pub const FILE_NAME_DELETE: u16 = 11;
 /// Kernel-File `DeletePath`.
 pub const FILE_DELETE_PATH: u16 = 26;
 /// Kernel-File `RenamePath`.

@@ -8,7 +8,7 @@ use mdshared_ui::gfx::{Along, Face, Rect, Wrap, mix};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, Look, Severity, draw_infobar_with};
 use mdshared_ui::overlay::{
-    Bubble, DIALOG_FOOTER, DIALOG_PAD, DIALOG_RISE, dialog_bounds, dialog_card,
+    Bubble, DIALOG_FOOTER, DIALOG_PAD, DIALOG_RISE, Side, dialog_bounds, dialog_card,
     draw_backdrop_presence, draw_dialog_card, draw_keycaps,
 };
 use mdshared_ui::pane::draw_row_fill;
@@ -196,6 +196,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     if lk.rail_icons {
         rail_tip(ui, m);
     }
+    watch_count_tip(ui, m);
 
     if m.flow.confirm.is_some() {
         confirm(ui, m, v);
@@ -409,6 +410,28 @@ fn page_status(m: &Model, page: Page) -> String {
             purge_ui_model::leftovers::format_size(m.quarantine.total_bytes())
         ),
         Page::Settings => format!("Look: {}", m.prefs.design.title()),
+    }
+}
+
+/// The watch count explains the coverage limit on hover.
+fn watch_count_tip(ui: &mut Ui, m: &Model) {
+    let status = id("TraceStatusText");
+    let Some(text) = m.flow.page.controller().watch().count_hint() else {
+        return;
+    };
+    let Some(anchor) = ui.ctls.iter().find(|c| c.id == status).map(|c| c.rect) else {
+        return;
+    };
+    let hot = ui.hot(status);
+    let fade = ui.cx.anim().toggle((status, "tip"), hot, fluent::FADE);
+    if fade <= 0.01 {
+        return;
+    }
+    let area = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
+    let tip = Bubble::tip_beside(ui.p, text, anchor, area, 320.0, Side::Below, 6.0);
+    tip.draw_presence(ui.p, &ui.pal, fade);
+    if hot {
+        ui.reg(id("TraceStatusTip"), tip.rect(), Role::Text, text, false);
     }
 }
 

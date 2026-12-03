@@ -143,7 +143,8 @@ admin-only fp store with the fingerprint.
 ```
 
 - `created`: a file or directory from CreateNewFile, a key from a successful CreateKey with disposition
-  "created new", or the destination named by a member's RenamePath or SetLinkPath.
+  "created new", the link named by a member's SetLinkPath, or a rename destination whose known source was
+  already in `created`.
 - `cleared`: the direct parent (directory or key) of something the tree removed (file, directory, key, value),
   with how many direct children were removed. DeletePath of class 13 or 64 requests a removal regardless of
   ExtraInformation. RenamePath requests removal of its old name when an earlier member NameCreate supplied
@@ -151,9 +152,12 @@ admin-only fp store with the fingerprint.
   A value counts on successful DeleteValueKey. A child the tree created contributes no removal.
 - On Windows build 26100.1742, delete-on-close and `cmd del` can remove files without logging DeletePath.
   This is a coverage limit of the watch. It does not raise a trace gap.
-- The latest canonical NameCreate for a file key is held only for member events and consumed on rename.
-  Cached file names share the 64 MiB reducer budget. Target indexes store hashes and compare the stored
-  paths case-insensitively.
+- A canonical member NameCreate may be cached as the rename source. NameCreate and NameDelete from any
+  process and foreign RenamePath events invalidate the previous name by file key. A member rename consumes
+  the cached name. The cache uses up to 4 MiB of the 64 MiB reducer budget and may decline an entry without
+  raising a gap. Target indexes store hashes and compare paths case-insensitively.
+- X-TRACE uses `cleared` as positive evidence only. It makes no inference from an absent entry.
+  Gaps can only lower the applicable evidence tier.
 - Targets are in the engine's canonical spelling. `\Device\HarddiskVolumeN\…` is mapped through the drive table
   read at session start (`QueryDosDeviceW`); `\REGISTRY\MACHINE` → `HKLM`, `\REGISTRY\USER\<SID>` → `HKU\<SID>`
   (and `<SID>_Classes`). Anything else (another device, an application hive `\REGISTRY\A\…`, a network path) is
@@ -209,7 +213,7 @@ Two evidence kinds in `purge-model` (§5.3 table), produced only by the new scan
 | # | Invariant | Enforced in | Tests |
 |---|---|---|---|
 | T1 | A watch never changes whether or how the uninstaller runs: every failure is `not_watched`, start has a 500 ms budget, stop a 2 s one | `purge-broker/src/trace.rs`, `uninstall.rs` | Fake tracer that refuses, hangs or panics at each step: the run result is the same as unwatched but for `trace` |
-| T2 | Only events of tree processes are parsed or stored; no read, no value data, no content | the callback in `trace.rs`, `purge-trace::reduce` | Recorded stream with 10,000 foreign events: none in the `TraceDoc`; the `TraceDoc` type has no field for data |
+| T2 | Only tree file and registry events are fully decoded or stored. A foreign name notification or rename supplies only its file key for invalidation. No reads, value data or content are collected | the callback in `trace.rs`, `purge-trace::reduce` | Stream with 10,000 foreign events and key-reuse tests. The `TraceDoc` type has no field for data |
 | T3 | A foreign child and its descendants are never in the tree | `purge-trace::tree` | Browser case (child image outside roots and helper list writes 500 files): none recorded, `foreign_children` 1; helper case (`cmd /c del`): recorded; process id reuse after stop: not a member |
 | T4 | Medium-route evidence is `UserWritable`; the root is found by the broker, not named by the client | `trace.rs`, `x_trace.rs` | Rule T test: machine-scope target with medium-route `Traced` is Tier B with the cap lifted in the test; root search refuses a same-named image whose parent chain misses the client |
 | T5 | `Traced` never makes an item Safe or ticked in 1.0; with gaps never | `TRACE_TIER_CAP`, `x_trace.rs`, policy tests | For every fixture, no candidate whose only Tier A source is trace evidence is Safe or preselected; a test that fails when the constant changes without the decision id next to it |

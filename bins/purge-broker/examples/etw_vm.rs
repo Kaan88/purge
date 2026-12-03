@@ -38,7 +38,7 @@ type Res<T> = Result<T, Box<dyn Error>>;
 const CHILDREN: usize = 12;
 const MASS: usize = 2000;
 const WORK: &str = "m5probe-work";
-/// Kernel-File `NameDelete`, which the reducer does not use (DECISIONS M5-PARSE).
+/// Kernel-File `NameDelete`, used by the reducer only to invalidate a file-key cache entry.
 const NAME_DELETE: u16 = 11;
 
 fn main() -> Res<()> {
@@ -605,8 +605,8 @@ fn inspect(rec: &Path, out: &Path, trees: &[String]) -> Res<()> {
             } else if layouts::is_used(e.provider, e.id) {
                 dump.push(json!({"i": index, "pid": e.pid, "event": name_of(&e), "version": e.version, "refused_len": e.payload.len()}));
             } else if e.provider == KERNEL_FILE && e.id == NAME_DELETE {
-                // NameDelete is not decoded by the reducer; its v0 template is NameCreate's
-                // (FileObject, FileKey, FileName), so it is read here with that layout to show it.
+                // The reducer only reads the key. For this VM inspector, show the name through
+                // the shared v0 NameCreate layout (FileKey, FileName).
                 let mut as_create = e.clone();
                 as_create.id = layouts::FILE_NAME_CREATE;
                 if let Some(Event::FileName { file_key, name }) = decode(&as_create.raw()) {

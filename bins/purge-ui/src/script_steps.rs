@@ -5049,6 +5049,31 @@ fn watch_steps() -> Vec<Step> {
             settle: 6000,
         },
         Step {
+            name: "watch-count-hint",
+            act: |app, cx| {
+                if let Some(status) = app.ctl(id("TraceStatusText")) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: status.rect.x + 10.0,
+                            y: status.rect.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(id("TraceStatusTip"))
+                    .ok_or("the watch count has no tooltip")?;
+                want(
+                    tip.label == purge_ui_model::pipeline::watch::COUNT_HINT,
+                    &tip.label,
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 500,
+        },
+        Step {
             name: "watch-medium-review",
             act: |app, cx| {
                 if let Some(b) = find_button(app) {
