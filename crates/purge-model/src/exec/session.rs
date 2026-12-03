@@ -453,6 +453,11 @@ pub enum LockerDisposition {
         /// Whether the pass allowed Windows to force shutdown.
         force: bool,
     },
+    /// Recovery found an attempt that ended before its outcome could be recorded.
+    Interrupted {
+        /// Whether the interrupted attempt was the forced pass.
+        force: bool,
+    },
     /// The holder stopped during the graceful pass.
     Graceful,
     /// The holder stopped during the pass that allowed Windows to force shutdown.

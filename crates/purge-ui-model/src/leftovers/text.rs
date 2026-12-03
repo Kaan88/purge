@@ -65,7 +65,9 @@ pub fn locker_outcomes(actions: &[LockerAction]) -> Vec<String> {
             LockerDisposition::Unresolved { reason } => {
                 format!("Closure of {name} is unresolved. {reason}.")
             }
-            LockerDisposition::Attempting { .. } => format!("Closure of {name} was interrupted."),
+            LockerDisposition::Attempting { .. } | LockerDisposition::Interrupted { .. } => {
+                format!("Closure of {name} was interrupted before Purge could confirm it closed.")
+            }
         }
     }));
     lines

@@ -1254,7 +1254,7 @@ impl<'a> Run<'a> {
         scan: &ScanDoc,
     ) -> Result<Run<'a>, ExecError> {
         gate::expose_placeholders()?;
-        let journal = JournalWriter::open_append(&session)?;
+        let mut journal = JournalWriter::open_append(&session)?;
         let state = journal.state();
         if state.is_finished() {
             return Err(ExecError::NotResumable("its journal already ended".into()));
@@ -1315,6 +1315,7 @@ impl<'a> Run<'a> {
         // journalled intent and done records (`GateCtx::note_done`).
         ctx.note_journal(state);
         let unvalidated = state.validated_count() < state.header().items;
+        journal.interrupt_locker_attempts()?;
         let mut run = Run {
             data_volume,
             env,

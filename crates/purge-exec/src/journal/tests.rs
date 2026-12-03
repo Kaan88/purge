@@ -2142,6 +2142,61 @@ fn the_index_mark_finds_a_journal_cut_at_a_line_boundary() {
     read_indexed(&dir.session, None).unwrap();
 }
 
+#[test]
+fn recovery_can_settle_a_legacy_finished_journal_without_replacing_a_record() {
+    use purge_model::exec::session::{Locker, LockerAction, LockerDisposition};
+
+    let dir = TempDir::new("unfinished-locker");
+    let mut writer = JournalWriter::create(&dir.session, dir.header(1)).unwrap();
+    writer.validated(validated(1)).unwrap();
+    let recorded = LockerAction {
+        locker: Locker {
+            pid: 81,
+            name: "Vendor app".into(),
+            service: None,
+        },
+        start_time: 42,
+        ts_session: Some(1),
+        service_stop: None,
+        restart_manager: None,
+        disposition: LockerDisposition::Attempting { force: false },
+    };
+    writer.locker_action(recorded.clone()).unwrap();
+    writer
+        .abort(
+            FileTime(134_104_041_030_000_000),
+            AbortReason::RolledBack,
+            "previous recovery".into(),
+        )
+        .unwrap();
+    let checkpoint = writer.state().mark();
+    drop(writer);
+
+    let mut writer = JournalWriter::open_append(&dir.session).unwrap();
+    assert!(
+        writer
+            .locker_action(LockerAction {
+                disposition: LockerDisposition::Interrupted { force: true },
+                ..recorded.clone()
+            })
+            .is_err()
+    );
+    writer.interrupt_locker_attempts().unwrap();
+    writer.interrupt_locker_attempts().unwrap();
+    drop(writer);
+
+    let journal = read_indexed(&dir.session, Some(&checkpoint)).unwrap();
+    assert_eq!(journal.state.mark().records, checkpoint.records + 1);
+    assert_eq!(
+        journal.state.locker_actions().next(),
+        Some(&LockerAction {
+            disposition: LockerDisposition::Interrupted { force: false },
+            ..recorded
+        })
+    );
+    assert!(journal.state.is_finished());
+}
+
 /// Item 8 of the M2 recovery fix pass: the state keeps the free text of the `undo_conflict` an op's
 /// undo stands at, in the writer and when read back, and drops it once the undo moves on.
 #[test]

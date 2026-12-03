@@ -254,6 +254,7 @@ impl FakeBackend {
             recover: Mutex::new(Ok(OutcomeResult {
                 outcome: Outcome::Complete,
                 alerts: Vec::new(),
+                interrupted_lockers: Vec::new(),
             })),
             calls: Mutex::new(Vec::new()),
             undone: Mutex::new(Vec::new()),
@@ -1281,6 +1282,7 @@ fn the_outcome_of_a_recovery_reaches_the_client() {
     *backend.recover.lock().unwrap() = Ok(OutcomeResult {
         outcome: Outcome::NotClosed,
         alerts: Vec::new(),
+        interrupted_lockers: Vec::new(),
     });
     let c = rig.client();
     let reply = ask(
@@ -1329,6 +1331,7 @@ fn a_reconcile_alert_reaches_the_undo_and_recovery_results() {
     *backend.recover.lock().unwrap() = Ok(OutcomeResult {
         outcome: Outcome::Complete,
         alerts: vec![alert],
+        interrupted_lockers: Vec::new(),
     });
     let c = rig.client();
     let reply = ask(

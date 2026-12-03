@@ -995,6 +995,7 @@ mod api_tests {
                 v(OutcomeResult {
                     outcome: Outcome::Complete,
                     alerts: Vec::new(),
+                    interrupted_lockers: Vec::new(),
                 }),
             );
             put(
@@ -1002,6 +1003,7 @@ mod api_tests {
                 v(OutcomeResult {
                     outcome: Outcome::NotClosed,
                     alerts: Vec::new(),
+                    interrupted_lockers: Vec::new(),
                 }),
             );
             put(
@@ -1009,6 +1011,7 @@ mod api_tests {
                 v(OutcomeResult {
                     outcome: Outcome::Partial,
                     alerts: Vec::new(),
+                    interrupted_lockers: Vec::new(),
                 }),
             );
             put(

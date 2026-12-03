@@ -106,6 +106,7 @@ fn retried() -> OutcomeResult {
     OutcomeResult {
         outcome: Outcome::Complete,
         alerts: Vec::new(),
+        interrupted_lockers: Vec::new(),
     }
 }
 
@@ -752,6 +753,35 @@ fn the_holder_decision_precedes_execution_and_preserves_the_restart_undo() {
                 .locker_outcomes()
                 .iter()
                 .all(|line| !line.contains("PID"))
+        );
+    }
+}
+
+#[test]
+fn interrupted_closure_describes_the_uncertain_outcome_in_results_and_history() {
+    use purge_model::exec::session::{Locker, LockerAction, LockerDisposition};
+
+    for disposition in [
+        LockerDisposition::Attempting { force: false },
+        LockerDisposition::Interrupted { force: true },
+    ] {
+        let text = text::locker_outcomes(&[LockerAction {
+            locker: Locker {
+                pid: 81,
+                name: "Vendor app".into(),
+                service: None,
+            },
+            start_time: 42,
+            ts_session: Some(1),
+            service_stop: None,
+            restart_manager: None,
+            disposition,
+        }]);
+        assert_eq!(
+            text,
+            [
+                "Closure of Vendor app (PID 81) was interrupted before Purge could confirm it closed."
+            ]
         );
     }
 }

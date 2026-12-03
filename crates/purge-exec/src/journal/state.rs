@@ -704,12 +704,21 @@ impl JournalState {
             }
             Record::RetryIntent(r) => self.check_retry(r),
             Record::LockerAction(action) => {
-                self.run_open("locker_action")?;
                 self.all_validated()?;
                 let previous = self
                     .locker_actions
                     .get(&locker_key(action))
                     .map(|a| &a.disposition);
+                // A previous version of recovery could leave an attempt open while moving items
+                // or finishing the run. Recovery may settle that attempt in any phase.
+                if let LockerDisposition::Interrupted { force } = action.disposition {
+                    return if previous == Some(&LockerDisposition::Attempting { force }) {
+                        Ok(())
+                    } else {
+                        Err(Violation::LockerActionOrder)
+                    };
+                }
+                self.run_open("locker_action")?;
                 let valid = match &action.disposition {
                     LockerDisposition::Attempting { force: false } => previous.is_none(),
                     LockerDisposition::Attempting { force: true } | LockerDisposition::Graceful => {
@@ -724,6 +733,9 @@ impl JournalState {
                     }
                     LockerDisposition::Unresolved { .. } => {
                         matches!(previous, Some(LockerDisposition::Attempting { .. }))
+                    }
+                    LockerDisposition::Interrupted { .. } => {
+                        unreachable!("handled before the phase check")
                     }
                 };
                 if self.phase != Phase::Validating || !valid {

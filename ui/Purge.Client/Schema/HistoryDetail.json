@@ -1020,6 +1020,24 @@
           ]
         },
         {
+          "description": "Recovery found an attempt that ended before its outcome could be recorded.",
+          "type": "object",
+          "properties": {
+            "force": {
+              "description": "Whether the interrupted attempt was the forced pass.",
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "interrupted"
+            }
+          },
+          "required": [
+            "kind",
+            "force"
+          ]
+        },
+        {
           "description": "The holder stopped during the graceful pass.",
           "type": "object",
           "properties": {
@@ -1112,6 +1130,15 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "graceful_error": {
+          "description": "Raw `RmShutdown` error from the graceful request, if Windows returned one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
@@ -1130,15 +1157,6 @@
             "null"
           ],
           "format": "uint32",
-        },
-        "graceful_error": {
-          "description": "Raw `RmShutdown` error from the graceful request, if Windows returned one.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
           "minimum": 0
         },
         "start_time": {

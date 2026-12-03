@@ -575,6 +575,10 @@ impl HistoryModel {
                 self.found.retain(|p| p.session != session);
                 self.restore_lines
                     .extend(result.alerts.iter().map(broker_link::alert_text));
+                self.restore_lines
+                    .extend(crate::leftovers::text::locker_outcomes(
+                        &result.interrupted_lockers,
+                    ));
                 self.restore_title = Some(match (result.outcome, rollback) {
                     (Outcome::Complete, true) => text::ROLLED_BACK,
                     (Outcome::Complete, false) => text::FINISHED,

@@ -116,7 +116,8 @@ use purge_guard::prefix;
 use purge_model::exec::journal::{AbortReason, Intent, ItemFacts};
 use purge_model::exec::op::{ExecOp, FailCode, Inverse, ItemOutcome, OpId, SkipReason};
 use purge_model::exec::session::{
-    ExecReport, JournalMark, SessionId, SessionState, UndoItemReport,
+    ExecReport, JournalMark, LockerAction, LockerDisposition, SessionId, SessionState,
+    UndoItemReport,
 };
 use purge_model::{AppRef, FileTime};
 use purge_win::fs_write::FsError;
@@ -867,6 +868,8 @@ pub struct RecoverOutput {
     pub report: Option<ExecReport>,
     /// Whether that report was written as the session's `report.json`.
     pub report_written: bool,
+    /// Closure attempts whose outcome could not be confirmed before the run was interrupted.
+    pub interrupted_lockers: Vec<LockerAction>,
     /// The ops recovery undid (a rollback, or an interrupted undo it finished), in order.
     pub undone: Vec<UndoItemReport>,
     /// The interrupted retries of held items recovery ended, with the outcome it journalled.
@@ -1143,6 +1146,7 @@ fn recover(
         reprobed: Vec::new(),
         report: None,
         report_written: false,
+        interrupted_lockers: Vec::new(),
         undone: Vec::new(),
         retries: Vec::new(),
         index_updated: false,
@@ -1158,7 +1162,7 @@ fn recover(
         .as_ref()
         .and_then(|index| index.get(id))
         .and_then(|entry| entry.journal.as_ref());
-    let read = match journal::read_indexed(&session, mark) {
+    let mut read = match journal::read_indexed(&session, mark) {
         Ok(read) => read,
         Err(e) if journal_missing(&e) => {
             session
@@ -1172,6 +1176,20 @@ fn recover(
     if expect.is_some_and(|mark| read.state.mark() != *mark) {
         return Err(RecoverError::NotAsShown);
     }
+    if read
+        .state
+        .locker_actions()
+        .any(|action| matches!(action.disposition, LockerDisposition::Attempting { .. }))
+    {
+        JournalWriter::open_append(&session)?.interrupt_locker_attempts()?;
+        read = journal::read(&session)?;
+    }
+    out.interrupted_lockers = read
+        .state
+        .locker_actions()
+        .filter(|action| matches!(action.disposition, LockerDisposition::Interrupted { .. }))
+        .cloned()
+        .collect();
     if !read.state.is_finished() {
         let state = &read.state;
         let validated = state.validated_count() == state.header().items;

@@ -575,12 +575,15 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
 }
 
 #[test]
-fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_moves_the_file() {
+fn recovery_records_interrupted_shutdown_without_closing_the_holder_again() {
     use crate::close_lockers::{Closure, Offer, Shutdown};
     use purge_model::exec::session::LockerDisposition;
-    use purge_win::rm::{AppAttempt, HolderContext};
+    use purge_win::rm::{AppAttempt, GracefulObservation, HolderContext, ShutdownResult};
 
-    struct Crashes(Cell<u32>);
+    struct Crashes {
+        calls: Cell<u32>,
+        force: bool,
+    }
     impl Shutdown for Crashes {
         fn identify(&self, _: &mut purge_win::rm::Locker) -> HolderContext {
             HolderContext {
@@ -591,54 +594,103 @@ fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_move
         fn refusal(&self, _: &purge_win::rm::Locker, _: Instant) -> Option<String> {
             None
         }
-        fn shutdown(&self, _: &purge_win::rm::Locker, _: bool, _: bool, _: Instant) -> AppAttempt {
-            self.0.set(self.0.get() + 1);
-            panic!("simulated crash inside the shutdown call");
+        fn shutdown(
+            &self,
+            _: &purge_win::rm::Locker,
+            force: bool,
+            _: bool,
+            _: Instant,
+        ) -> AppAttempt {
+            self.calls.set(self.calls.get() + 1);
+            assert_ne!(
+                force, self.force,
+                "simulated crash inside the shutdown call"
+            );
+            (
+                ShutdownResult::AskedStillRunning("The app still holds the file".into()),
+                Some(GracefulObservation {
+                    error: Some(351),
+                    status: Some(1),
+                }),
+            )
         }
     }
-    let mut rig = Rig::new("locker-crash");
-    let file = rig.s.file(r"app\vendor.exe", b"exe");
-    let holder = holder(424242, "Vendor");
-    rig.rm.holders.borrow_mut().push(holder.clone());
-    let offers = [Offer {
-        holder,
-        context: HolderContext::default(),
-        refusal: None,
-        service: None,
-    }];
-    let backend = Crashes(Cell::new(0));
-    let request = preselected(vec![quarantine("c-1", &file)], Vec::new());
-    let restore = FakeRestore(rig.restore_calls.clone());
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut env = rig.env(None);
-            env.closure = Some(Closure {
-                offers: &offers,
-                close: true,
-                backend: &backend,
-            });
-            let _ = execute(request, env, restore);
-        }))
-        .is_err()
-    );
-    assert_eq!(backend.0.get(), 1);
-    assert!(exists(&file));
-    let id = rig.sessions().pop().unwrap();
-    let read = rig.journal(&id);
-    let action = read.state.locker_actions().next().unwrap().clone();
-    assert_eq!(
-        action.disposition,
-        LockerDisposition::Attempting { force: false }
-    );
-    assert!(!read.records.iter().any(|r| matches!(r, Record::Intent(_))));
-    let report = crate::recover::resume(&id, rig.recover_env())
-        .unwrap()
-        .report
+    for (force, rollback) in [(false, false), (true, false), (false, true)] {
+        let mut rig = Rig::new("locker-crash");
+        let file = rig.s.file(r"app\vendor.exe", b"exe");
+        let holder = holder(424242, "Vendor");
+        rig.rm.holders.borrow_mut().push(holder.clone());
+        let offers = [Offer {
+            holder,
+            context: HolderContext::default(),
+            refusal: None,
+            service: None,
+        }];
+        let backend = Crashes {
+            calls: Cell::new(0),
+            force,
+        };
+        let request = preselected(vec![quarantine("c-1", &file)], Vec::new());
+        let restore = FakeRestore(rig.restore_calls.clone());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut env = rig.env(None);
+                env.closure = Some(Closure {
+                    offers: &offers,
+                    close: true,
+                    backend: &backend,
+                });
+                let _ = execute(request, env, restore);
+            }))
+            .is_err()
+        );
+        assert_eq!(backend.calls.get(), if force { 2 } else { 1 });
+        assert!(exists(&file));
+        let id = rig.sessions().pop().unwrap();
+        let read = rig.journal(&id);
+        let action = read.state.locker_actions().next().unwrap().clone();
+        assert_eq!(action.disposition, LockerDisposition::Attempting { force });
+        assert!(!read.records.iter().any(|r| matches!(r, Record::Intent(_))));
+        let recovered = if rollback {
+            crate::recover::rollback(&id, rig.recover_env())
+        } else {
+            crate::recover::resume(&id, rig.recover_env())
+        }
         .unwrap();
-    assert_eq!(report.counts.done, 1);
-    assert_eq!(report.locker_actions, [action]);
-    assert_eq!(backend.0.get(), 1);
-    assert!(!exists(&file));
+        let report = recovered.report.unwrap();
+        assert_eq!(report.counts.done, u32::from(!rollback));
+        let expected = purge_model::exec::session::LockerAction {
+            disposition: LockerDisposition::Interrupted { force },
+            ..action
+        };
+        assert_eq!(
+            report.locker_actions.as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(
+            recovered.interrupted_lockers.as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(backend.calls.get(), if force { 2 } else { 1 });
+        assert_eq!(exists(&file), rollback);
+        let read = rig.journal(&id);
+        assert_eq!(read.state.locker_actions().collect::<Vec<_>>(), [&expected]);
+        assert_eq!(
+            read.records
+                .iter()
+                .filter(|record| matches!(record, Record::LockerAction(action)
+        if action.disposition == (LockerDisposition::Interrupted { force })))
+                .count(),
+            1
+        );
+        assert_eq!(
+            serde_json::to_value(&expected).unwrap()["disposition"]["kind"],
+            "interrupted"
+        );
+        let mark = read.state.mark();
+        crate::recover::resume(&id, rig.recover_env()).unwrap();
+        assert_eq!(rig.journal(&id).state.mark(), mark);
+    }
 }
 
 #[test]

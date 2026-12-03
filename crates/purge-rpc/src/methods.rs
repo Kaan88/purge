@@ -1620,6 +1620,9 @@ pub struct OutcomeResult {
     /// Objects reconcile found in quarantine in place of the recorded ones.
     #[serde(default)]
     pub alerts: Vec<Alert>,
+    /// Holder closures found interrupted during recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_lockers: Vec<LockerAction>,
 }
 
 /// One entry past retention, or (asked for with `include_not_due`) a quarantined item before it.
