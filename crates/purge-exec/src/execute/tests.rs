@@ -459,7 +459,7 @@ fn quarantine(id: &str, p: &str) -> Candidate {
 fn closure_is_journalled_before_moves_and_reported_afterward() {
     use crate::close_lockers::{Closure, Offer, Shutdown};
     use purge_model::exec::session::LockerDisposition;
-    use purge_win::rm::{AppAttempt, HolderContext, ShutdownResult};
+    use purge_win::rm::{AppAttempt, GracefulObservation, HolderContext, ShutdownResult};
 
     struct FakeClose;
     impl Shutdown for FakeClose {
@@ -480,7 +480,13 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
             _: Instant,
         ) -> AppAttempt {
             assert!(!force, "graceful closure already succeeded");
-            (ShutdownResult::Closed, Some(2))
+            (
+                ShutdownResult::Closed,
+                Some(GracefulObservation {
+                    error: None,
+                    status: Some(2),
+                }),
+            )
         }
     }
 

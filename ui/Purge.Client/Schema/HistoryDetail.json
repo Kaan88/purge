@@ -1130,6 +1130,15 @@
             "null"
           ],
           "format": "uint32",
+        },
+        "graceful_error": {
+          "description": "Raw `RmShutdown` error from the graceful request, if Windows returned one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
           "minimum": 0
         },
         "start_time": {

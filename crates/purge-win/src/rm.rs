@@ -25,8 +25,8 @@ use windows_sys::Win32::System::RestartManager::{
     RmCancelCurrentTask, RmConsole, RmCritical, RmEndSession, RmExplorer, RmGetList, RmMainWindow,
     RmOtherWindow, RmRebootReasonCriticalProcess, RmRebootReasonCriticalService,
     RmRebootReasonDetectedSelf, RmRebootReasonPermissionDenied, RmRebootReasonSessionMismatch,
-    RmRegisterResources, RmService, RmShutdown, RmStartSession, RmStatusErrorOnStop,
-    RmStatusShutdownMasked, RmStatusStopped, RmUnknownApp,
+    RmRegisterResources, RmService, RmShutdown, RmStartSession, RmStatusShutdownMasked,
+    RmStatusStopped, RmUnknownApp,
 };
 use windows_sys::core::PCWSTR;
 
@@ -476,14 +476,18 @@ fn checked_process(
     }
     let image = protected_process(&process)?;
     if force {
-        check_force_target(
-            holder.kind,
-            &image,
-            crate::known_folders::system_windows_dir,
-            |path| std::fs::canonicalize(path).ok(),
-        )?;
+        check_force_image(holder.kind, &image)?;
     }
     Ok(process)
+}
+
+fn check_force_image(kind: LockerKind, image: &Path) -> Result<(), &'static str> {
+    check_force_target(
+        kind,
+        image,
+        crate::known_folders::system_windows_dir,
+        |path| std::fs::canonicalize(path).ok(),
+    )
 }
 
 fn check_force_target(
@@ -570,8 +574,17 @@ pub enum ShutdownResult {
     Unresolved(String),
 }
 
-/// The closure result and, when available, the `RM_APP_STATUS` bits after the graceful request.
-pub type AppAttempt = (ShutdownResult, Option<u32>);
+/// What Restart Manager returned from a completed graceful request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GracefulObservation {
+    /// Raw `RmShutdown` error code, if the call failed.
+    pub error: Option<u32>,
+    /// `RM_APP_STATUS` bits after the request, if available for the verified holder.
+    pub status: Option<u32>,
+}
+
+/// The closure result and the available Restart Manager observations.
+pub type AppAttempt = (ShutdownResult, Option<GracefulObservation>);
 
 /// Attempts to close a single consented app instance discovered by an independent file query.
 /// Graceful closure registers its unique process. Forced closure uses the verified process handle.
@@ -743,30 +756,37 @@ fn graceful(
                     Win32Error::check(unsafe { RmShutdown(worker.session.handle, 0, None) })
                 },
             );
-            let mut status_after = None;
-            let outcome = match result {
+            let attempt = match result {
                 Ok(answer) => graceful_outcome(
                     answer,
                     || {
                         worker.session.list_before(Some(deadline)).map(|list| {
-                            status_after = list
-                                .lockers
+                            list.lockers
                                 .into_iter()
                                 .find(|entry| {
                                     holder.pid == entry.pid
                                         && holder.start_time == entry.start_time
+                                        && holder.kind == entry.kind
                                         && entry.service_name.is_none()
                                 })
-                                .map(|entry| entry.status);
-                            status_after
+                                .map(|entry| entry.status)
                         })
                     },
-                    || worker.process.has_exited(),
+                    || {
+                        if worker.process.creation_time()? != holder.start_time {
+                            return Err(Win32Error::INVALID_DATA);
+                        }
+                        worker.process.has_exited()
+                    },
+                    || {
+                        protected_process(&worker.process)
+                            .and_then(|image| check_force_image(holder.kind, &image))
+                    },
                 ),
-                Err(reason) => ShutdownResult::Unconfirmed(reason),
+                Err(reason) => (ShutdownResult::Unconfirmed(reason), None),
             };
             drop(worker);
-            let _ = done.send((outcome, status_after));
+            let _ = done.send(attempt);
         })
         .is_err()
     {
@@ -813,10 +833,13 @@ fn graceful(
         Err(_) if !spawned => "Windows could not start the cancellation worker".into(),
         Err(_) => "Windows has not answered the cancellation request".into(),
     };
-    let status_after = result.as_ref().ok().and_then(|(_, status)| *status);
+    let observation = result
+        .as_ref()
+        .ok()
+        .and_then(|(_, observation)| *observation);
     (
         cancelled_outcome(result.map(|(outcome, _)| outcome), cancellation),
-        status_after,
+        observation,
     )
 }
 
@@ -839,36 +862,47 @@ fn graceful_outcome(
     answer: Result<(), Win32Error>,
     status: impl FnOnce() -> Result<Option<u32>, Win32Error>,
     exited: impl FnOnce() -> Result<bool, Win32Error>,
-) -> ShutdownResult {
-    if let Err(error) = answer
-        && error.code() != ERROR_FAIL_SHUTDOWN
-    {
-        return ShutdownResult::Unconfirmed(rm_error(error));
-    }
-    let status = match status() {
-        Ok(status) => status,
-        Err(error) => return ShutdownResult::Unconfirmed(rm_error(error)),
+    escalation: impl FnOnce() -> Result<(), &'static str>,
+) -> AppAttempt {
+    let mut observation = GracefulObservation {
+        error: answer.err().map(Win32Error::code),
+        status: None,
     };
-    let exited = exited();
-    if status.is_some_and(|status| status & RmStatusStopped as u32 != 0)
-        || (answer.is_ok() && exited == Ok(true))
-    {
-        ShutdownResult::Closed
-    } else if exited == Ok(false)
-        && status.is_some_and(|status| {
-            status & RmStatusShutdownMasked as u32 == 0
-                && (answer.is_ok() || status & RmStatusErrorOnStop as u32 != 0)
-        })
-    {
-        ShutdownResult::AskedStillRunning(
-            "The app did not exit after Restart Manager asked it to close".into(),
-        )
-    } else {
-        ShutdownResult::Unconfirmed(answer.err().map_or_else(
-            || "Restart Manager could not confirm the app closed".into(),
-            rm_error,
-        ))
-    }
+    let outcome = (|| {
+        if let Err(error) = answer
+            && error.code() != ERROR_FAIL_SHUTDOWN
+        {
+            return ShutdownResult::Unconfirmed(rm_error(error));
+        }
+        let status = match status() {
+            Ok(status) => status,
+            Err(error) => return ShutdownResult::Unconfirmed(rm_error(error)),
+        };
+        observation.status = status;
+        let exited = exited();
+        if status.is_some_and(|status| status & RmStatusStopped as u32 != 0)
+            || (answer.is_ok() && exited == Ok(true))
+        {
+            ShutdownResult::Closed
+        } else if exited == Ok(false)
+            && status.is_some_and(|status| status & RmStatusShutdownMasked as u32 == 0)
+        {
+            // On Windows 11 build 26100 a hung window can return ERROR_FAIL_SHUTDOWN with
+            // only RmStatusRunning set. The verified process and its force eligibility decide.
+            match escalation() {
+                Ok(()) => ShutdownResult::AskedStillRunning(
+                    "The app did not exit after Restart Manager asked it to close".into(),
+                ),
+                Err(reason) => ShutdownResult::Unconfirmed(reason.into()),
+            }
+        } else {
+            ShutdownResult::Unconfirmed(answer.err().map_or_else(
+                || "Restart Manager could not confirm the app closed".into(),
+                rm_error,
+            ))
+        }
+    })();
+    (outcome, Some(observation))
 }
 
 fn rm_error(error: Win32Error) -> String {
@@ -1077,35 +1111,89 @@ mod tests {
                 graceful_outcome(
                     Err(Win32Error(error)),
                     || panic!("infrastructure failure inspected app status"),
-                    || Ok(false)
+                    || panic!("infrastructure failure inspected the process"),
+                    || panic!("infrastructure failure checked eligibility"),
                 ),
-                ShutdownResult::Unconfirmed(rm_error(Win32Error(error)))
+                (
+                    ShutdownResult::Unconfirmed(rm_error(Win32Error(error))),
+                    Some(GracefulObservation {
+                        error: Some(error),
+                        status: None
+                    })
+                )
             );
         }
-        let hung = || {
-            graceful_outcome(
-                Err(Win32Error(ERROR_FAIL_SHUTDOWN)),
-                || Ok(Some(RmStatusErrorOnStop as u32)),
-                || Ok(false),
-            )
-        };
-        assert!(matches!(hung(), ShutdownResult::AskedStillRunning(_)));
+        let (hung, _) = graceful_outcome(Ok(()), || Ok(Some(1)), || Ok(false), || Ok(()));
+        assert!(matches!(hung, ShutdownResult::AskedStillRunning(_)));
         assert!(matches!(
-            cancelled_outcome(Ok(hung()), "Cancelled".into()),
+            cancelled_outcome(Ok(hung), "Cancelled".into()),
             ShutdownResult::Unconfirmed(_)
         ));
         assert!(matches!(
-            graceful_outcome(Ok(()), || Err(Win32Error(ERROR_SEM_TIMEOUT)), || Ok(false)),
+            graceful_outcome(
+                Ok(()),
+                || Err(Win32Error(ERROR_SEM_TIMEOUT)),
+                || Ok(false),
+                || Ok(())
+            )
+            .0,
             ShutdownResult::Unconfirmed(_)
         ));
         assert!(matches!(
             graceful_outcome(
                 Ok(()),
                 || Ok(Some(RmStatusShutdownMasked as u32)),
-                || Ok(false)
-            ),
+                || Ok(false),
+                || Ok(()),
+            )
+            .0,
             ShutdownResult::Unconfirmed(_)
         ));
+    }
+
+    #[test]
+    fn error_351_with_running_status_escalates_only_eligible_live_windows_and_consoles() {
+        let running = windows_sys::Win32::System::RestartManager::RmStatusRunning as u32;
+        let windows = || Ok(PathBuf::from(r"C:\Windows"));
+        let image = Path::new(r"C:\Vendor\app.exe");
+        for (kind, path, exited, may_force) in [
+            (LockerKind::MainWindow, image, Ok(false), true),
+            (LockerKind::OtherWindow, image, Ok(false), true),
+            (LockerKind::Console, image, Ok(false), true),
+            (LockerKind::Unknown, image, Ok(false), false),
+            (
+                LockerKind::MainWindow,
+                Path::new(r"C:\Windows\System32\app.exe"),
+                Ok(false),
+                false,
+            ),
+            (LockerKind::MainWindow, image, Ok(true), false),
+            (
+                LockerKind::MainWindow,
+                image,
+                Err(Win32Error::INVALID_DATA),
+                false,
+            ),
+        ] {
+            let (outcome, raw) = graceful_outcome(
+                Err(Win32Error(ERROR_FAIL_SHUTDOWN)),
+                || Ok(Some(running)),
+                || exited,
+                || check_force_target(kind, path, windows, |path| Some(path.to_owned())),
+            );
+            assert_eq!(
+                matches!(outcome, ShutdownResult::AskedStillRunning(_)),
+                may_force,
+                "{kind:?} {path:?} {exited:?}"
+            );
+            assert_eq!(
+                raw,
+                Some(GracefulObservation {
+                    error: Some(351),
+                    status: Some(1)
+                })
+            );
+        }
     }
 
     #[test]

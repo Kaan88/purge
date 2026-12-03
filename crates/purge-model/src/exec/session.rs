@@ -430,6 +430,9 @@ pub struct RestartManagerObservation {
     pub before: u32,
     /// Status flags reported after the graceful request, if the query completed.
     pub after_graceful: Option<u32>,
+    /// Raw `RmShutdown` error from the graceful request, if Windows returned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graceful_error: Option<u32>,
 }
 
 /// The current service process observed at the stop attempt, when Windows reported it.

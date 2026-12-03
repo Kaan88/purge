@@ -508,6 +508,7 @@ fn record(holder: &Holder, disposition: LockerDisposition) -> LockerAction {
             application_type: holder.kind.raw(),
             before: holder.status,
             after_graceful: None,
+            graceful_error: None,
         }),
         disposition,
     }
@@ -655,6 +656,7 @@ fn run_with(
                     application_type: found.holder.kind.raw(),
                     before: found.holder.status,
                     after_graceful: None,
+                    graceful_error: None,
                 });
             }
             action.disposition = LockerDisposition::Attempting { force };
@@ -671,14 +673,15 @@ fn run_with(
                 }
                 result.outcome
             } else {
-                let (result, status) =
+                let (result, observation) =
                     closure
                         .backend
                         .shutdown(&found.holder, force, found.admin_tree, deadline);
                 if let Some(observed) = &mut action.restart_manager
                     && !force
                 {
-                    observed.after_graceful = status;
+                    observed.after_graceful = observation.and_then(|answer| answer.status);
+                    observed.graceful_error = observation.and_then(|answer| answer.error);
                 }
                 result
             };
@@ -721,7 +724,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
-    use purge_win::rm::LockerKind;
+    use purge_win::rm::{GracefulObservation, LockerKind};
 
     use super::*;
 
@@ -752,7 +755,17 @@ mod tests {
                 }
                 _ => ShutdownResult::Closed,
             };
-            (outcome, (!force).then_some(0x11))
+            (
+                outcome,
+                (!force).then_some(GracefulObservation {
+                    error: match holder.app_name.as_str() {
+                        "Hanging" => Some(351),
+                        "Cancelled" => Some(1223),
+                        _ => None,
+                    },
+                    status: (holder.app_name != "Cancelled").then_some(1),
+                }),
+            )
         }
 
         fn stop_service(&self, _: Option<&ServiceApproval>, _: Instant) -> StopResult {
@@ -882,7 +895,8 @@ mod tests {
             Some(RestartManagerObservation {
                 application_type: LockerKind::Unknown.raw(),
                 before: 0,
-                after_graceful: Some(0x11),
+                after_graceful: Some(1),
+                graceful_error: Some(351),
             })
         );
         assert_eq!(events[1].disposition, left("App did not exit"));
@@ -1071,6 +1085,14 @@ mod tests {
         };
         assert_eq!(disposition(1001), Some(&LockerDisposition::Graceful));
         assert_eq!(disposition(1002), Some(&LockerDisposition::Forced));
+        for event in events
+            .iter()
+            .filter(|event| event.locker.pid == 1002)
+            .skip(1)
+        {
+            let rm = event.restart_manager.as_ref().unwrap();
+            assert_eq!((rm.graceful_error, rm.after_graceful), (Some(351), Some(1)));
+        }
         assert!(
             events
                 .iter()
