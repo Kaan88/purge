@@ -145,9 +145,9 @@ selected file was not tested (see Gaps). PASS for "not offered".
   (`ERROR_FAIL_SHUTDOWN`) and the status after the request is `1` (registered) without the error-on-stop bit.
   `graceful_outcome` in `crates/purge-win/src/rm.rs` only returns `AskedStillRunning` (which leads to the forced pass) when
   `answer.is_ok()` or that bit is set, so the result is `Unconfirmed` and the executor does not force. The prompt tells the user
-  "Unresponsive programs may be forced to close". Hung holder `pid 1812`/`pid 5996`, journal `not_closed` with `force:false`
-  and an `attempting` entry with no `force:true` one. Evidence: `smoke-5\guest\out\apps\execute-journal.jsonl`, also the
-  `smoke-3` and `smoke-4` partial copies. Needs a coordinator decision: accept (the restart fallback still applies) or
+  "Unresponsive programs may be forced to close". Hung holder `pid 1812`, journal `not_closed` with `force:false`
+  and an `attempting` entry with no `force:true` one. Evidence: `smoke-5\guest\out\apps\execute-journal.jsonl`.
+  Needs a coordinator decision: accept (the restart fallback still applies) or
   treat error 351 with a still-running registered target as asked-and-still-running.
 - **F2 (environment with product consequence, check 9): shortcuts under the Start Menu cannot take the boot-time move on this
   VM.** `ProgramData\Microsoft\Windows\Start Menu` carries an inherit-only grant of delete rights to the logged-on user (and
