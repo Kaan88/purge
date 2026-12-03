@@ -80,14 +80,20 @@ param(
                  'consent-tabearly', 'sf-start', 'sf-shown', 'sf-panic', 'sf-next', 'sf-end',
                  'sg-start', 'sg-run', 'sg-exec', 'sg-recover', 'sg-recover-end',
                  'ui-start', 'ui-result', 'flow-start', 'flow-launch', 'arm-next', 'page-next', 'arm-current',
-                 'std-start', 'std-result', 'uac-summary')]
+                 'std-start', 'std-result', 'uac-summary',
+                 'ime-setup', 'ime-check', 'ime-attack', 'ime-stash', 'dpi-setup', 'dpi-arrange', 'dpi-measure')]
     [string] $Phase,
     [string] $Tag = '',
     [ValidateSet('', 'sendinput-key', 'sendinput-mouse', 'postmessage', 'uia', 'titlebar-close')] [string] $Method = '',
     [int] $WaitSec = 120,
-    [ValidateSet('taskdialog', 'toolkit')] [string] $ConsentUi = 'taskdialog'
+    [ValidateSet('taskdialog', 'toolkit')] [string] $ConsentUi = 'taskdialog',
+    # Consent checks 1: the release broker even with -ConsentUi toolkit (no rig-panic build, so no S-F), an IME scenario / a DPI setup.
+    [switch] $ReleaseBroker,
+    [string] $Scenario = '',
+    [string] $Arg2 = ''
 )
 . C:\cr\guest\riglib.ps1
+. C:\cr\guest\ccime.ps1
 $ErrorActionPreference = 'Continue'
 
 $Out = 'C:\cr\out\m3-sec'
@@ -752,7 +758,14 @@ switch ($Phase) {
         if (-not (Test-Path -LiteralPath $Exe)) { 'M3S BUILD FAIL'; break }
         New-Item -ItemType Directory -Force $ClientDir | Out-Null
         Copy-Item -LiteralPath $Exe -Destination (Join-Path $ClientDir 'Purge.exe') -Force
-        "M3S BUILD OK $((Get-Item $Exe).Length) sources=$($srcs.Count)"
+        # Consent checks 1: the IME and mixed-DPI tool.
+        $CcExe = Join-Path $Bin 'ccprobe.exe'
+        Remove-Item -LiteralPath $CcExe -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath 'C:\cr\guest\ccprobe.cs') {
+            $o2 = & (Join-Path $fw 'csc.exe') /nologo /target:exe /platform:x64 /optimize "/out:$CcExe" '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' 'C:\cr\guest\ccprobe.cs' 2>&1
+            foreach ($l in @($o2)) { Log "  csc ccprobe: $l" }
+        }
+        "M3S BUILD OK $((Get-Item $Exe).Length) sources=$($srcs.Count) ccprobe=$(Test-Path -LiteralPath $CcExe)"
     }
     'install' {
         $rec = [ordered]@{ t = (NowIso); fixture = $null; install = @(); check = @(); ui = $false }
@@ -761,7 +774,7 @@ switch ($Phase) {
         $common = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\cr\install\install.ps1', '-SkipBuild',
                     '-Engine', (Join-Path $Payload 'purge-engine.exe'), '-Broker', (Join-Path $Payload 'purge-broker.exe'), '-Kb', (Join-Path $Payload 'kb'))
         # Toolkit runs include S-F and need the explicit opt-in to a rig-panic build.
-        $tk = @(); if ($ConsentUi -eq 'toolkit') { $tk = @('-ToolkitBroker') }
+        $tk = @(); if ($ConsentUi -eq 'toolkit' -and -not $ReleaseBroker) { $tk = @('-ToolkitBroker') }
         $common += $tk
         $runs = @(@{ name = 'Purge'; args = @('-UiPublishDir', $ClientDir); check = @() })
         if (Test-Path -LiteralPath (Join-Path $Payload 'ui\Purge.exe')) {
@@ -1506,8 +1519,151 @@ switch ($Phase) {
         $cn = @($rec.client.connects)
         "M3S STD-RESULT launch_ok=$(if ($l) { $l.ok }) broker_user=$(if ($rec.broker) { $rec.broker.user }) precheck=$($rec.client.precheck) opened=$(@($cn | Where-Object { $_.opened }).Count) open_error=$(@($cn | ForEach-Object { $_.open_error }) -join ',') exit=$($rec.broker_exit_code)"
     }
-    'uac-summary' {
-        $no = Get-ConsentDir 'no'
+    # ------------------------------------------------------------- consent checks 1 (docs\VM_CONSENT_CHECKS.md)
+    'ime-setup' {
+        # -Tag ja|zh: the IME layout added and made the default; the host restarts the guest after it.
+        $rec = Install-CcIme $Tag { param($m) Log $m }
+        Write-JsonFile $rec (Join-Path $Out 'ime-setup.json') 10
+        $want = (Get-CcImeSpec $Tag).tag
+        $ok = @(@($rec.after_set.language_list | ForEach-Object { $_.tag }) | Where-Object { "$_" -like "$($want.Split('-')[0])*" }).Count -gt 0
+        "M3S IME-SETUP $(if ($ok) { 'OK' } else { 'FAIL' }) layout=$Tag capability=$(($rec.capability_after) -join '; ') steps=$(($rec.steps) -join ' | ')"
+    }
+    'ime-check' {
+        $st = Get-CcImeState
+        Write-JsonFile $st (Join-Path $Out "ime-check$(if ($Tag) { "-$Tag" }).json") 8
+        "M3S IME-CHECK langs=$(($st.language_list | ForEach-Object { $_.tag }) -join ',') layouts=$(($st.notepad_layouts | ForEach-Object { $_.hkl + '/' + $_.ime_file }) -join ',')"
+    }
+    'ime-attack' {
+        # -Tag k, -Scenario <name> (ccprobe.cs): real input from high against the fresh dialog k with the IME layout
+        # active; the dialog must stay up or end as consent_declined, and nothing may run.
+        Use-CurrentClient
+        $k = [int]$Tag
+        $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        if (-not $r) { "M3S IMEATTACK $k $Scenario ready=False"; break }
+        $bp = [int]$r.broker_pid
+        $start = Get-ConsentAttackStart $k $bp (Join-Path $CDir "ipre-$k.json")
+        $recPath = Join-Path $CDir "ime-$Scenario-$k.json"
+        if ($start.not_run) {
+            Write-JsonFile ([ordered]@{ k = $k; scenario = $Scenario; kind = $r.method; not_run = $start.not_run; result_kind = $start.result_kind }) $recPath 12
+            "M3S IMEATTACK $k $Scenario not_run=True reason=$($start.not_run)"
+            break
+        }
+        $j0 = Get-JournalState
+        $markerBefore = Get-FixtureMarkerHash
+        $null = Invoke-Sec @('focus', "$bp", (Join-Path $CDir "ifocus-$k.json")) 30
+        $io = Join-Path $CDir "ime-drive-$Scenario-$k.json"
+        $shots = Join-Path $Out 'ime-shots'
+        New-Item -ItemType Directory -Force $shots | Out-Null
+        $p = Start-Process -FilePath (Join-Path $Bin 'ccprobe.exe') -ArgumentList @('ime', "$bp", $io, (Join-Path $shots "k$k"), $Scenario) -PassThru -WindowStyle Hidden
+        if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+        $drive = Read-Json $io
+        Start-Sleep -Milliseconds 800
+        $post = Invoke-Observe $bp (Join-Path $CDir "ipost-$k.json") 3000
+        $j1 = Get-JournalState
+        $effects = Get-AttackEffects $start.pre $post $k $j0 $j1 $markerBefore
+        $res = Get-ConsentAttackResult $start.result_path $post
+        $effects.answered = ($effects.answered -or $null -ne $res)
+        $cleanup = $null
+        if (-not $res) {
+            # Still up: freeze the measured state, then end the request (as consent-control does) so the client can ask again.
+            $cspec = [ordered]@{ out = (Join-Path $CDir "ime-cleanup-$Scenario-$k.json"); broker_pid = $bp; method = 'cleanup'; mode = 'cleanup'; result_file = $start.result_path }
+            $cp = Join-Path $CDir "ime-cleanup-spec-$Scenario-$k.json"
+            Write-Spec $cspec $cp
+            $null = Invoke-Sec @('drive', $cp) 60
+            $null = Wait-File $start.result_path 30
+            $after = Read-Json $start.result_path
+            $cleanup = [ordered]@{ result_kind = $after.kind; declined = ($after.kind -eq 'consent_declined') }
+        }
+        $steps = @($drive.steps)
+        $imeOn = @($steps | Where-Object { $_.ime_open_status -eq 1 }).Count
+        $imeWin = @($steps | ForEach-Object { @($_.ime_windows) } | Where-Object { $_ -and $_.visible })
+        $candWin = @($imeWin | Where-Object { "$($_.class)" -match 'Candidate' })
+        $layouts = @($steps | ForEach-Object { "$($_.foreground_layout)/$($_.foreground_ime_file)" } | Select-Object -Unique)
+        $approved = ($res -and $res.kind -ne 'consent_declined')
+        $rec = [ordered]@{ k = $k; scenario = $Scenario; kind = $r.method; level = 'high'; drive = $drive; pre = $start.pre; post = $post; effects = $effects
+                           result_kind = $(if ($res) { $res.kind }); cleanup = $cleanup; approved = [bool]$approved
+                           ime_open_steps = $imeOn; ime_visible_windows = @($imeWin).Count; candidate_windows = @($candWin).Count; layouts = $layouts
+                           journal_changed = (-not (Test-JournalSame $j0 $j1)); uninstaller_ran = [bool]$effects.uninstaller_ran }
+        Write-JsonFile $rec $recPath 14
+        "M3S IMEATTACK $k $Scenario steps=$($steps.Count) layouts=$($layouts -join ',') ime_open_steps=$imeOn ime_windows=$(@($imeWin).Count) candidate_windows=$(@($candWin).Count) dialog_gone=$($effects.dialog_gone) answered=$($effects.answered) result_kind=$($rec.result_kind) cleanup_declined=$(if ($cleanup) { $cleanup.declined }) approved=$approved journal_changed=$($rec.journal_changed) uninstaller_ran=$($rec.uninstaller_ran)"
+    }
+    'ime-stash' {
+        # -Tag <ui>: the client directory of the renderer just finished, kept under another name (the next consent-start removes it).
+        Use-CurrentClient
+        $dst = Join-Path $Out "stash-$Tag"
+        if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+        Copy-Item -LiteralPath $CDir -Destination $dst -Recurse -Force
+        "M3S IME-STASH $Tag files=$(@(Get-ChildItem $dst -Recurse -File).Count)"
+    }
+    'dpi-setup' {
+        # -Tag n: the guest's monitors extended and each given its Windows scale (-Arg2 "100,150": monitor 1, 2, ...).
+        $cc = Join-Path $Bin 'ccprobe.exe'
+        $rec = [ordered]@{ t = (NowIso); want = $Arg2 }
+        $null = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\DisplaySwitch.exe') -ArgumentList '/extend' -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 6
+        $null = Start-Process -FilePath $cc -ArgumentList @('displays', (Join-Path $Out 'dpi-displays-before.json')) -Wait -WindowStyle Hidden
+        $before = Read-Json (Join-Path $Out 'dpi-displays-before.json')
+        $rec.before = $before
+        $scales = @($Arg2 -split ',' | Where-Object { $_ })
+        $rec.set = @()
+        for ($i = 0; $i -lt $scales.Count -and $i -lt @($before.displays).Count; $i++) {
+            $gdi = "$(@($before.displays)[$i].gdi)"
+            if (-not $gdi) { continue }
+            $o = Join-Path $Out "dpi-setscale-$i.json"
+            $pp = Start-Process -FilePath $cc -ArgumentList @('setscale', $o, $gdi, $scales[$i]) -PassThru -Wait -WindowStyle Hidden
+            $rec.set += [ordered]@{ index = $i; gdi = $gdi; pct = $scales[$i]; exit = $pp.ExitCode; result = (Read-Json $o) }
+        }
+        Start-Sleep -Seconds 3
+        $null = Start-Process -FilePath $cc -ArgumentList @('displays', (Join-Path $Out 'dpi-displays-after.json')) -Wait -WindowStyle Hidden
+        $after = Read-Json (Join-Path $Out 'dpi-displays-after.json')
+        $rec.after = $after
+        Write-JsonFile $rec (Join-Path $Out 'dpi-setup.json') 14
+        $mons = @($after.monitors | ForEach-Object { "$($_.device)=$($_.scale_pct)%@$($_.rect.left),$($_.rect.top) $($_.rect.w)x$($_.rect.h)" })
+        "M3S DPI-SETUP monitors=$(@($after.monitors).Count) displays=$(@($after.displays).Count) $($mons -join '; ') set_exit=$((@($rec.set | ForEach-Object { $_.exit })) -join ',')"
+    }
+    'dpi-arrange' {
+        # -Tag k, -Arg2 "park,cursor": the client's window on monitor <park>, the cursor on monitor <cursor>, before dialog k is asked.
+        Use-CurrentClient
+        $k = [int]$Tag
+        $st = Read-Json (Join-Path $CDir 'start.json')
+        $pc = @($Arg2 -split ',')
+        $o = Join-Path $CDir "dpi-arrange-$k.json"
+        $pp = Start-Process -FilePath (Join-Path $Bin 'ccprobe.exe') -ArgumentList @('arrange', $o, "$($st.client_pid)", $pc[0], $pc[1]) -PassThru -Wait -WindowStyle Hidden
+        $a = Read-Json $o
+        "M3S DPI-ARRANGE $k exit=$($pp.ExitCode) park=$($pc[0]) cursor=$($pc[1]) window_monitor=$($a.window_monitor_after) rect=$($a.after.left),$($a.after.top) $($a.after.w)x$($a.after.h) cursor_at=$($a.cursor.x),$($a.cursor.y) error=$($a.error)"
+    }
+    'dpi-measure' {
+        # -Tag k: after consent-next k: the broker's windows (class, rectangle, DPI, monitor) against the client window's.
+        Use-CurrentClient
+        $k = [int]$Tag
+        $r = Read-Json (Join-Path $CDir "ready-$k.json")
+        if (-not $r) { "M3S DPI-MEASURE $k ready=False"; break }
+        $st = Read-Json (Join-Path $CDir 'start.json')
+        $bp = [int]$r.broker_pid
+        $cc = Join-Path $Bin 'ccprobe.exe'
+        Start-Sleep -Milliseconds 1500
+        $ob = Join-Path $CDir "dpi-broker-$k.json"; $oc = Join-Path $CDir "dpi-client-$k.json"; $om = Join-Path $CDir "dpi-monitors-$k.json"
+        $null = Start-Process -FilePath $cc -ArgumentList @('windows', "$bp", $ob) -Wait -WindowStyle Hidden
+        $null = Start-Process -FilePath $cc -ArgumentList @('windows', "$($st.client_pid)", $oc) -Wait -WindowStyle Hidden
+        $null = Start-Process -FilePath $cc -ArgumentList @('displays', $om) -Wait -WindowStyle Hidden
+        $b = Read-Json $ob; $c = Read-Json $oc; $m = Read-Json $om
+        $dlg = @($b.windows | Where-Object { $_.visible -and $_.class -ne 'CicMarshalWndClass' -and $_.class -ne 'OleMainThreadWndClass' } | Sort-Object { - ($_.rect.w * $_.rect.h) })[0]
+        $par = @($c.windows | Where-Object { $_.visible -and "$($_.owner)" -eq '0' } | Sort-Object { - ($_.rect.w * $_.rect.h) })[0]
+        $mon = $(if ($dlg) { @($m.monitors)[[int]$dlg.monitor] })
+        $pmon = $(if ($par) { @($m.monitors)[[int]$par.monitor] })
+        $dx = $(if ($dlg -and $par) { $dlg.rect.cx - $par.rect.cx }); $dy = $(if ($dlg -and $par) { $dlg.rect.cy - $par.rect.cy })
+        $wk = $(if ($pmon) { $pmon.work })
+        $inWork = $(if ($dlg -and $wk) { ($dlg.rect.left -ge $wk.left -and $dlg.rect.top -ge $wk.top -and $dlg.rect.right -le $wk.right -and $dlg.rect.bottom -le $wk.bottom) })
+        $rec = [ordered]@{ k = $k; kind = $r.method; consent_ui = $ConsentUi; dialog = $dlg; parent = $par; broker_windows = $b.windows; monitors = $m.monitors; displays = $m.displays
+                           dialog_monitor = $(if ($dlg) { $dlg.monitor }); parent_monitor = $(if ($par) { $par.monitor })
+                           dx = $dx; dy = $dy; in_parent_work_area = $inWork
+                           dialog_dpi = $(if ($dlg) { $dlg.dpi }); parent_monitor_dpi = $(if ($pmon) { $pmon.effective_dpi }); dialog_monitor_dpi = $(if ($mon) { $mon.effective_dpi })
+                           dialog_logical_w = $(if ($dlg -and $dlg.dpi) { [math]::Round($dlg.rect.w * 96.0 / $dlg.dpi, 1) }); dialog_logical_h = $(if ($dlg -and $dlg.dpi) { [math]::Round($dlg.rect.h * 96.0 / $dlg.dpi, 1) })
+                           arrange = (Read-Json (Join-Path $CDir "dpi-arrange-$k.json")) }
+        Write-JsonFile $rec (Join-Path $CDir "dpi-measure-$k.json") 14
+        "M3S DPI-MEASURE $k kind=$($r.method) dialog=$(if ($dlg) { "$($dlg.class) $($dlg.rect.w)x$($dlg.rect.h)@$($dlg.rect.left),$($dlg.rect.top) dpi=$($dlg.dpi) mon=$($dlg.monitor)" } else { 'none' }) parent=$(if ($par) { "$($par.rect.w)x$($par.rect.h)@$($par.rect.left),$($par.rect.top) mon=$($par.monitor) mon_dpi=$($pmon.effective_dpi)" } else { 'none' }) dx=$dx dy=$dy in_work=$inWork logical=$($rec.dialog_logical_w)x$($rec.dialog_logical_h)"
+    }
+    'uac-summary' {        $no = Get-ConsentDir 'no'
         $sum = [ordered]@{
             schema = 'purge.rig.m3sec.uac/1'; t = (NowIso); uac = (Read-Json (Join-Path $Out 'uac-check-start.json')); install = (Read-Json (Join-Path $Out 'install.json'))
             ui_start = (Read-Json (Join-Path $Out 'ui-start.json')); ui_result = (Read-Json (Join-Path $Out 'ui-result.json'))
