@@ -47,13 +47,18 @@ pub const PAGE_CHARS: usize = 12_000;
 const MAX_CLOSURE_ROWS: usize = 96;
 const MAX_CLOSURE_CHARS: usize = 4 * PAGE_CHARS;
 pub(crate) const CLOSURE_LIST_LIMIT: &str = "The security prompt cannot show the complete holder list. Locked files will use the restart fallback.";
+pub(super) const SERVICE_RESTART_NOTICE: &str = "If a named service restarts, your approval still applies while it runs the same program from the same folder.";
 
 /// Builds the entire approval list, or refuses it before anything can be approved. Allow for the
 /// toolkit renderer writing out missing non-ASCII glyphs as escapes as well.
 pub(crate) fn closure_lines(holders: impl IntoIterator<Item = Locker>) -> Option<Vec<String>> {
     let mut lines = Vec::new();
     let mut chars = 0;
-    for locker in holders {
+    let mut explained_service_restart = false;
+    for (index, locker) in holders.into_iter().enumerate() {
+        if index == MAX_CLOSURE_ROWS {
+            return None;
+        }
         let name = quote_line_name(&locker.name);
         let service = locker.service.as_deref().map(quote_line_name);
         if name.flags.shortened || service.as_ref().is_some_and(|name| name.flags.shortened) {
@@ -61,18 +66,26 @@ pub(crate) fn closure_lines(holders: impl IntoIterator<Item = Locker>) -> Option
         }
         let pid = locker.pid;
         let name = name.text;
+        let notice = if service.is_some() && !explained_service_restart {
+            explained_service_restart = true;
+            Some(super::text::shown_line(SERVICE_RESTART_NOTICE).text)
+        } else {
+            None
+        };
         let line = match service {
             Some(service) => format!("Stop the service: {name} ({})", service.text),
             None => format!("{name} (PID {pid})"),
         };
-        chars += 1 + line
-            .chars()
-            .map(|c| if c.is_ascii() { 1 } else { 10 })
-            .sum::<usize>();
-        if lines.len() == MAX_CLOSURE_ROWS || chars > MAX_CLOSURE_CHARS {
-            return None;
+        for line in notice.into_iter().chain([line]) {
+            chars += 1 + line
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 10 })
+                .sum::<usize>();
+            if chars > MAX_CLOSURE_CHARS {
+                return None;
+            }
+            lines.push(line);
         }
-        lines.push(line);
     }
     Some(lines)
 }

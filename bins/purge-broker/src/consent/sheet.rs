@@ -216,6 +216,13 @@ mod tests {
         }]);
         let sheet = sheet(&view);
         assert!(sheet.verification.is_some());
+        let notice = super::super::view::SERVICE_RESTART_NOTICE;
+        assert!(sheet.blocks.iter().any(|line| line.text() == notice));
+        assert!(
+            pages(&view)
+                .iter()
+                .any(|page| page.content.contains(notice))
+        );
         assert!(
             sheet
                 .blocks
@@ -264,6 +271,12 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(contents.matches("Stop the service:").count(), 35);
+        assert_eq!(
+            contents
+                .matches(super::super::view::SERVICE_RESTART_NOTICE)
+                .count(),
+            1
+        );
         let mut capped = samples::all().remove(0).view;
         assert!(!capped.show_closures(names(90)));
         assert!(capped.closing.is_empty());
