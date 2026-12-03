@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [ValidateSet('probe', 'sessiondata')] [string] $Check,
+    [Parameter(Mandatory)] [ValidateSet('probe', 'sessiondata', 'imeprobe')] [string] $Check,
     [Parameter(Mandatory)] [string] $Evidence
 )
 $ErrorActionPreference = 'Stop'
@@ -31,7 +31,7 @@ function Invoke-CcPhase([string]$Phase, [string]$Tag = '') {
     $jobs = Join-Path $Evidence 'jobs'
     New-Item -ItemType Directory -Force $jobs | Out-Null
     Write-RigLog "phase $Phase $Tag"
-    $j = Invoke-GuestJob -Text $text -Name $name -TimeoutSec 900 -LogCopy (Join-Path $jobs "$name-$(Get-Date -Format 'HHmmss').log")
+    $j = Invoke-GuestJob -Text $text -Name $name -TimeoutSec 2400 -LogCopy (Join-Path $jobs "$name-$(Get-Date -Format 'HHmmss').log")
     $lines = @("$($j.log)" -split "`r?`n" | Where-Object { $_ -match '^CC ' })
     foreach ($l in $lines) { Write-RigLog "  $l"; [void]$script:CcLines.Add($l) }
     if (-not $j.done) { Write-RigLog "  !! phase $name did not finish"; $script:CcFail = $true }
@@ -56,7 +56,7 @@ function Restart-CcGuest {
 
 function Push-CcFiles {
     foreach ($d in 'C:\cr\guest', 'C:\cr\out') { $null = Invoke-Guest @('mkdir', '--parents', $d) }
-    $files = @('riglib.ps1', 'cc-checks.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
+    $files = @('riglib.ps1', 'cc-checks.ps1', 'ccime.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
     $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\guest\') + $files)
     if ($r.code -ne 0) { throw "copy guest scripts failed: $($r.out -join ' ')" }
 }
@@ -77,6 +77,13 @@ try {
     Push-CcFiles
     switch ($Check) {
         'probe' { $null = Invoke-CcPhase 'probe' }
+        'imeprobe' {
+            # What the IME run does before its dialogs: the layout set up, the guest restarted, the layout checked.
+            $null = Invoke-CcPhase 'ime-check' 'before'
+            $null = Invoke-CcPhase 'ime-setup' 'ja'
+            Restart-CcGuest
+            $null = Invoke-CcPhase 'ime-check' 'after'
+        }
         'sessiondata' {
             $null = Invoke-CcPhase 'sd-dump' 'before'
             $null = Invoke-CcPhase 'sd-setname' 'CC_Display_Name'

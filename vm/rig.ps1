@@ -1,4 +1,4 @@
-﻿<#
+<#
   Purge rig v2: host driver (vm\RIG.md §1, §4). Windows PowerShell 5.1 compatible.
 
   Dot-source and call functions, or run a campaign directly:
@@ -329,6 +329,12 @@ function Restore-BaseOnce {
         $r = Invoke-VBox @('modifyvm', $script:VmName, '--vm-execution-engine', $ExecutionEngine)
         if ($r.code -ne 0) { throw "modifyvm --vm-execution-engine $ExecutionEngine failed: $($r.out -join ' ')" }
         Write-RigLog "  execution engine: $ExecutionEngine"
+    }
+    # Consent checks 1: a second (third, ...) virtual monitor for the mixed-DPI check; machine settings reset by the next restore.
+    if ($env:RIG_VM_MONITORS -and [int]$env:RIG_VM_MONITORS -gt 1) {
+        $r = Invoke-VBox @('modifyvm', $script:VmName, '--monitor-count', $env:RIG_VM_MONITORS)
+        if ($r.code -ne 0) { throw "modifyvm --monitor-count $($env:RIG_VM_MONITORS) failed: $($r.out -join ' ')" }
+        Write-RigLog "  monitors: $($env:RIG_VM_MONITORS) (until the next restore)"
     }
     $live = ((Get-VmState) -eq 'saved')
     if ($No3D) {

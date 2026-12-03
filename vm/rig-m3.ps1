@@ -70,7 +70,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('all', 'snapshot', 'probe', 'm3-broker', 'm3-consent', 'm3-uac', 'm3-e2e', 'm3-e2e-null', 'm3-e2e-ambient')] [string] $Mode = 'all',
+    [ValidateSet('all', 'snapshot', 'probe', 'm3-broker', 'm3-consent', 'm3-uac', 'm3-e2e', 'm3-e2e-null', 'm3-e2e-ambient', 'm3-consent-ime', 'm3-consent-dpi')] [string] $Mode = 'all',
     [string] $Evidence = '',
     [switch] $Rebuild,
     [string] $Engine = '',
@@ -91,7 +91,14 @@ param(
     [string] $AmbientFile = '',
     # m3-consent: which consent dialog the broker is started with (package BROKER-CONSENT-UI). toolkit: the broker gets
     # "--consent toolkit" and the run is scored with m3-sec-score.ps1 -Mode consent -ConsentUi toolkit.
-    [ValidateSet('taskdialog', 'toolkit')] [string] $ConsentUi = 'taskdialog'
+    [ValidateSet('taskdialog', 'toolkit')] [string] $ConsentUi = 'taskdialog',
+    # Consent checks 1 (docs\VM_CONSENT_CHECKS.md): an IME layout (ja | zh) made the guest user's default before the dialogs; the
+    # release broker even for -ConsentUi toolkit (no rig-panic build: S-F and S-G are not run); m3-consent-dpi: the number of
+    # virtual monitors and the Windows scale of each (-Scales 100,150).
+    [ValidateSet('', 'ja', 'zh')] [string] $ImeLayout = '',
+    [switch] $ReleaseBroker,
+    [ValidateRange(1, 4)] [int] $MonitorCount = 1,
+    [string] $Scales = '100,150'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -101,7 +108,7 @@ if ($RunName -notmatch '^[A-Za-z0-9_.-]+$') { throw "bad -RunName '$RunName'" }
 if (-not $Evidence) {
     $Evidence = $(if ($Mode -eq 'm3-e2e') { "E:\purge-build\gate-evidence\m3-e2e\$RunName" } elseif ($Mode -eq 'm3-e2e-null') { "E:\purge-build\gate-evidence\m3-e2e-null\$RunName" } elseif ($Mode -like 'm3-*') { "E:\purge-build\gate-evidence\$Mode" } else { 'E:\purge-build\gate-evidence\m3-rig-uac' })
 }
-$M3 = [ordered]@{ mode = $Mode; evidence = $Evidence; rebuild = [bool]$Rebuild; engine = $Engine; broker = $Broker; ui = $UiPublish
+$M3 = [ordered]@{ ime = $ImeLayout; mode = $Mode; evidence = $Evidence; rebuild = [bool]$Rebuild; engine = $Engine; broker = $Broker; ui = $UiPublish
                   cases = @($Cases | Where-Object { $_ }); base = $Base; std_keys = $StdUserKeys
                   apps = @($Apps | ForEach-Object { "$_" -split ',' } | Where-Object { $_ }); undo_apps = @($UndoApps | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })
                   run = $RunName; uac_on = [bool]$UacOn; count = $Count; null_wait = $NullWaitSec; prefix = $RunPrefix; ambient = $AmbientFile }
@@ -280,7 +287,7 @@ $M3SecMethods = @('sendinput-key', 'sendinput-mouse', 'postmessage', 'uia')
 # Pure: the snapshot a security mode boots (the rig default UAC-silent rig-base, or m3-uac-on).
 function Get-M3SecBase([string]$Mode, [string]$Override = '') {
     if ($Override) { return $Override }
-    switch ($Mode) { 'm3-uac' { 'm3-uac-on' } 'm3-broker' { 'rig-base' } 'm3-consent' { 'rig-base' } default { throw "not a security mode: $Mode" } }
+    switch ($Mode) { 'm3-uac' { 'm3-uac-on' } 'm3-broker' { 'rig-base' } 'm3-consent' { 'rig-base' } 'm3-consent-ime' { 'rig-base' } 'm3-consent-dpi' { 'rig-base' } default { throw "not a security mode: $Mode" } }
 }
 
 # Pure: the m3-broker case ids, in order, from the expectations file (the one list the guest runs and the scorer checks);
@@ -295,12 +302,16 @@ function Get-M3SecCaseIds([string]$ExpectFile = $M3SecExpect, [string[]]$Only = 
 }
 
 # Pure: the job text of one guest phase of m3-sec.ps1.
-function New-M3SecPhaseText([string]$Phase, [string]$Tag = '', [string]$Method = '', [int]$WaitSec = 120) {
-    foreach ($v in $Phase, $Tag, $Method) { if ("$v" -notmatch '^[A-Za-z0-9_-]*$') { throw "bad phase argument '$v'" } }
+function New-M3SecPhaseText([string]$Phase, [string]$Tag = '', [string]$Method = '', [int]$WaitSec = 120, [string]$Scenario = '', [string]$Arg2 = '') {
+    foreach ($v in $Phase, $Tag, $Method, $Scenario) { if ("$v" -notmatch '^[A-Za-z0-9_-]*$') { throw "bad phase argument '$v'" } }
+    if ("$Arg2" -notmatch '^[0-9,]*$') { throw "bad phase argument '$Arg2'" }
     $t = "& 'C:\cr\guest\m3-sec.ps1' -Phase '$Phase'"
     if ($Tag) { $t += " -Tag '$Tag'" }
     if ($Method) { $t += " -Method '$Method'" }
     if ("$ConsentUi" -eq 'toolkit') { $t += " -ConsentUi 'toolkit'" }
+    if ($ReleaseBroker) { $t += ' -ReleaseBroker' }
+    if ($Scenario) { $t += " -Scenario '$Scenario'" }
+    if ($Arg2) { $t += " -Arg2 '$Arg2'" }
     $t + " -WaitSec $WaitSec"
 }
 
@@ -342,7 +353,7 @@ function New-M3SecPayload {
     if (-not (Test-Path -LiteralPath $mcp -PathType Leaf)) { throw "missing $mcp (build purge-mcp beside the selected engine)" }
     # The guest checks the same staging markers: the toolkit consent run requires rig-panic for S-F.
     $build = & { param($Exe, $Script) . $Script; Get-BrokerBuild $Exe } $broker (Join-Path $script:RepoRoot 'install\install.ps1')
-    if ("$ConsentUi" -eq 'toolkit') {
+    if ("$ConsentUi" -eq 'toolkit' -and -not $ReleaseBroker) {
         if (-not $M3.broker) { throw "-ConsentUi toolkit needs -Broker <its own target dir>\release\purge-broker.exe (cargo build --release -p purge-broker --features rig-panic --target-dir <dir>; vm\RIG.md 14)" }
         if ($build -ne 'rig-panic') { throw "-ConsentUi toolkit: $broker is the '$build' build, not one with --features rig-panic (required for S-F)" }
     } elseif ($build -ne 'release') {
@@ -375,7 +386,7 @@ function New-M3SecPayload {
 function Push-M3SecFiles {
     foreach ($d in 'C:\cr\guest', 'C:\cr\m3sec', 'C:\cr\out') { $null = Invoke-Guest @('mkdir', '--parents', $d) }
     # m3rec.cs too: a toolkit run's S-G phases build m3sec.exe with the recovery modes' watcher and client steps.
-    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
+    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs', 'ccprobe.cs', 'ccime.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
     $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\guest\') + $files)
     if ($r.code -ne 0) { throw "copy guest scripts failed: $($r.out -join ' ')" }
     Push-M2Install
@@ -389,12 +400,12 @@ function Push-M3SecFiles {
 }
 
 # One guest phase of m3-sec.ps1; keeps the job log and returns the "M3S ..." lines (also kept for summary.json).
-function Invoke-M3SecPhase([string]$Phase, [string]$Tag = '', [string]$Method = '', [int]$WaitSec = 120, [int]$TimeoutSec = 0) {
+function Invoke-M3SecPhase([string]$Phase, [string]$Tag = '', [string]$Method = '', [int]$WaitSec = 120, [int]$TimeoutSec = 0, [string]$Scenario = '', [string]$Arg2 = '') {
     if (-not $TimeoutSec) { $TimeoutSec = $WaitSec + 300 }
-    $name = "sec-$Phase$(if ($Tag) { "-$Tag" })$(if ($Method) { "-$Method" })"
+    $name = "sec-$Phase$(if ($Tag) { "-$Tag" })$(if ($Method) { "-$Method" })$(if ($Scenario) { "-$Scenario" })"
     $jobs = Join-Path $M3.evidence 'jobs'
     New-Item -ItemType Directory -Force $jobs | Out-Null
-    $j = Invoke-GuestJob -Text (New-M3SecPhaseText $Phase $Tag $Method $WaitSec) -Name $name -TimeoutSec $TimeoutSec -LogCopy (Join-Path $jobs "$name-$(Get-Date -Format 'HHmmss').log")
+    $j = Invoke-GuestJob -Text (New-M3SecPhaseText $Phase $Tag $Method $WaitSec $Scenario $Arg2) -Name $name -TimeoutSec $TimeoutSec -LogCopy (Join-Path $jobs "$name-$(Get-Date -Format 'HHmmss').log")
     $lines = @("$($j.log)" -split "`r?`n" | Where-Object { $_ -match '^M3S ' })
     foreach ($l in $lines) { Write-RigLog "  $l"; [void]$script:M3Lines.Add($l) }
     if (-not $j.done) { Write-RigLog "  !! phase $name did not finish within $TimeoutSec s"; $script:M3Fail = $true }
@@ -445,7 +456,31 @@ function Start-M3Sec([string]$Fixture) {
     if ("$b" -notmatch '^M3S BUILD OK') { throw "the guest build of m3sec.exe failed: $b" }
     $i = @(Invoke-M3SecPhase 'install' $Fixture -WaitSec 600) | Select-Object -First 1
     if ("$i" -notmatch '^M3S INSTALL OK') { throw "install failed: $i" }
+    if ($M3.ime) { Initialize-M3Ime $M3.ime }
     $base
+}
+
+# Consent checks 1: restart the guest the way a user would; the autologon is a new sign-in, which starts the session with the
+# language list set for it.
+function Restart-M3Guest {
+    $cmd = 'powershell.exe -NoProfile -Command "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString(''o'')"'
+    $r = Invoke-GuestCmd $cmd 60
+    $before = @($r.out | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^\d{4}-\d\d-\d\dT' }) | Select-Object -First 1
+    Write-RigLog "guest restart (boot $before)"
+    $null = Invoke-GuestCmd 'shutdown /r /t 3 /c "consent checks"' 30
+    $null = Wait-GuestReboot -BootBefore $before -TimeoutSec 900
+}
+
+# The IME layout of -ImeLayout: the layout state before, the language added (Windows downloads it when the guest lacks it) and
+# made the default, the guest restarted, the layout state of a new window's thread after. A layout that did not take stops the run.
+function Initialize-M3Ime([string]$Layout) {
+    $null = Invoke-M3SecPhase 'ime-check' 'before' -WaitSec 120
+    $s = @(Invoke-M3SecPhase 'ime-setup' $Layout -WaitSec 1800 -TimeoutSec 3000) | Select-Object -First 1
+    if ("$s" -notmatch '^M3S IME-SETUP OK') { throw "the IME layout $Layout could not be set up: $s" }
+    Restart-M3Guest
+    $c = @(Invoke-M3SecPhase 'ime-check' 'after' -WaitSec 120) | Select-Object -First 1
+    if ("$c" -notmatch '/\S+\.ime') { throw "no IME file on a new window's thread after the restart, so the layout is not the session's: $c" }
+    # The rig client of this boot must be started after the restart: nothing was started before it.
 }
 
 function Complete-M3Sec([string]$Base, [hashtable]$Extra = @{}) {
@@ -548,7 +583,7 @@ function Invoke-M3SecConsent {
     # A toolkit run's plan dialog has a list that does not fit (45 look-alike leftovers, m3-uac's fixture), so that its
     # arming rules run where the end of the list has to be scrolled to (review S-D). The TaskDialog run keeps 3.
     $base = Start-M3Sec $(if ("$ConsentUi" -eq 'toolkit') { 'lookalike45' } else { 'lookalike3' })
-    if ("$ConsentUi" -eq 'toolkit') {
+    if ("$ConsentUi" -eq 'toolkit' -and -not $ReleaseBroker) {
         # The client lost while a dialog is up (review B3): a client of its own first, while nothing is uninstalled yet.
         $null = Invoke-M3SecPhase 'kill-start' -WaitSec 120
         Save-M3SecShot 'k00-client'
@@ -570,7 +605,7 @@ function Invoke-M3SecConsent {
     $k = Invoke-M3SecDialogMatrix 1 'uninstall' 900
     $null = Invoke-M3SecDialogMatrix $k 'plan' 1800
     $null = Invoke-M3SecPhase 'client-end' 'consent' -WaitSec 300
-    if ("$ConsentUi" -eq 'toolkit') {
+    if ("$ConsentUi" -eq 'toolkit' -and -not $ReleaseBroker) {
         # S-G (M3_DESIGN 8.3): a plan the toolkit dialog approved, cut at the journal's first finished item; the client
         # killed (the broker finishes and ends), or the broker killed and its session rolled back or resumed by a fresh
         # broker through the toolkit dialog (declined once first: nothing runs unapproved).
@@ -586,6 +621,76 @@ function Invoke-M3SecConsent {
         }
     }
     Complete-M3Sec $base
+}
+
+# ----------------------------------------------------------------------------- consent checks 1 (docs\VM_CONSENT_CHECKS.md)
+
+# m3-consent-ime: IME scenarios (ccprobe.cs) on fresh dialogs, one renderer after the other, from a boot whose guest user has an
+# IME layout as the default (-ImeLayout). Each scenario is real input from high with the IME layout active; the dialog must stay
+# up or end as consent_declined, and nothing may run (the guest phase ime-attack records it).
+$M3ImeScenarios = @('compose-candidates', 'compose-escape', 'compose-altf4', 'ime-keys', 'compose-tab-space')
+
+function Invoke-M3SecConsentIme {
+    if (-not $M3.ime) { throw 'm3-consent-ime needs -ImeLayout ja|zh' }
+    $base = Start-M3Sec 'lookalike3'
+    foreach ($ui in 'taskdialog', 'toolkit') {
+        $script:ConsentUi = $ui
+        $null = Invoke-M3SecPhase 'consent-start' -WaitSec 120
+        Save-M3SecShot "i-$ui-00-client"
+        $k = 1
+        foreach ($s in $M3ImeScenarios) {
+            $null = Invoke-M3SecPhase 'consent-next' "$k" -WaitSec $(if ($k -eq 1) { 900 } else { 300 })
+            Save-M3SecShot ('i-{0}-{1:D2}-{2}-shown' -f $ui, $k, $s)
+            $null = Invoke-M3SecPhase 'ime-attack' "$k" -Scenario $s -WaitSec 300 -TimeoutSec 900
+            Save-M3SecShot ('i-{0}-{1:D2}-{2}-after' -f $ui, $k, $s)
+            $k++
+        }
+        $null = Invoke-M3SecPhase 'client-end' 'consent' -WaitSec 300
+        $null = Invoke-M3SecPhase 'ime-stash' $ui -WaitSec 60
+    }
+    Complete-M3Sec $base @{ ime_layout = $M3.ime; scenarios = $M3ImeScenarios }
+}
+
+function Save-M3ShotScreens([string]$Name) {
+    $null = Save-M3SecShot $Name
+    for ($d = 1; $d -lt $MonitorCount; $d++) {
+        $f = Join-Path $M3.evidence "$Name-screen$d.png"
+        $r = Invoke-VBox @('controlvm', $M3Vm, 'screenshotpng', $f, "$d")
+        if ($r.code -ne 0) { Write-RigLog "  !! screenshot $Name screen $d failed: $($r.out -join ' ')" }
+    }
+}
+
+# m3-consent-dpi: the consent dialog on a guest with $MonitorCount virtual monitors at the Windows scales of -Scales. With two
+# monitors: the client's window on one and the cursor on the other, then the other way round; the dialog is measured against the
+# client's window (guest phase dpi-measure) and cancelled through the matrix's own control. One renderer per run (-ConsentUi).
+function Invoke-M3SecConsentDpi {
+    $env:RIG_VM_MONITORS = "$MonitorCount"
+    try { $base = Start-M3Sec 'lookalike3' } finally { Remove-Item Env:\RIG_VM_MONITORS -ErrorAction SilentlyContinue }
+    if ($MonitorCount -gt 1) {
+        # The guest additions' display driver gets one mode hint per virtual monitor; the screens side by side.
+        for ($d = 0; $d -lt $MonitorCount; $d++) {
+            $r = Invoke-VBox @('controlvm', $M3Vm, 'setvideomodehint', '1280', '800', '32', "$d", 'yes', "$($d * 1280)", '0')
+            Write-RigLog "  setvideomodehint display $d : exit $($r.code) $($r.out -join ' ')"
+        }
+        Start-Sleep -Seconds 5
+    }
+    $null = Invoke-M3SecPhase 'dpi-setup' "$MonitorCount" -Arg2 $Scales -WaitSec 300 -TimeoutSec 900
+    Start-Sleep -Seconds 3
+    Save-M3ShotScreens 'd00-after-setup'
+    $null = Invoke-M3SecPhase 'consent-start' -WaitSec 120
+    Save-M3ShotScreens 'd01-client'
+    $pairs = $(if ($MonitorCount -gt 1) { @('0,1', '1,0', '0,0', '1,1') } else { @('0,0') })
+    $k = 1
+    foreach ($p in $pairs) {
+        $null = Invoke-M3SecPhase 'dpi-arrange' "$k" -Arg2 $p -WaitSec 120
+        $null = Invoke-M3SecPhase 'consent-next' "$k" -WaitSec $(if ($k -eq 1) { 900 } else { 300 })
+        $null = Invoke-M3SecPhase 'dpi-measure' "$k" -WaitSec 120
+        Save-M3ShotScreens ('d{0:D2}-dialog-park{1}-cursor{2}' -f ($k + 1), $p.Split(',')[0], $p.Split(',')[1])
+        $null = Invoke-M3SecPhase 'consent-control' "$k" 'postmessage' -WaitSec 120
+        $k++
+    }
+    $null = Invoke-M3SecPhase 'client-end' 'consent' -WaitSec 300
+    Complete-M3Sec $base @{ monitors = $MonitorCount; scales = $Scales; pairs = $pairs; consent_ui = $ConsentUi }
 }
 
 # A secure-desktop answer from the host: screenshot, keys, screenshot; the next key only when $Pending says the prompt
@@ -1504,13 +1609,15 @@ try {
     if ($M3.mode -in 'all', 'probe') { Invoke-M3Probe }
     if ($M3.mode -eq 'm3-broker') { Invoke-M3SecBroker }
     if ($M3.mode -eq 'm3-consent') { Invoke-M3SecConsent }
+    if ($M3.mode -eq 'm3-consent-ime') { Invoke-M3SecConsentIme }
+    if ($M3.mode -eq 'm3-consent-dpi') { Invoke-M3SecConsentDpi }
     if ($M3.mode -eq 'm3-uac') { Invoke-M3SecUac }
     if ($M3.mode -eq 'm3-e2e') { Invoke-M3E2e }
     if ($M3.mode -eq 'm3-e2e-null') { Invoke-M3E2eNullCampaign }
 } catch {
     Write-RigLog "!! $($_.Exception.Message)"
     $code = 1
-    if ($M3.mode -in 'm3-broker', 'm3-consent', 'm3-uac' -and (Get-VmState) -eq 'running') {
+    if ($M3.mode -in 'm3-broker', 'm3-consent', 'm3-consent-ime', 'm3-consent-dpi', 'm3-uac' -and (Get-VmState) -eq 'running') {
         # Keep what the guest has so far (the scorer fails the missing rows).
         $script:M3Fail = $true
         try { Complete-M3Sec (Get-M3SecBase $M3.mode $M3.base) @{ aborted = $_.Exception.Message } } catch { Write-RigLog "  !! partial evidence: $($_.Exception.Message)" }

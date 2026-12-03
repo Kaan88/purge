@@ -16,7 +16,7 @@
     pack                  zip C:\cr\out\cc to C:\cr\out\cc.zip
 #>
 param(
-    [Parameter(Mandatory)] [ValidateSet('probe', 'sd-dump', 'sd-setname', 'sd-probe-types', 'pack')] [string] $Phase,
+    [Parameter(Mandatory)] [ValidateSet('probe', 'sd-dump', 'sd-setname', 'sd-probe-types', 'ime-setup', 'ime-check', 'pack')] [string] $Phase,
     [string] $Tag = ''
 )
 $ErrorActionPreference = 'Continue'
@@ -29,6 +29,8 @@ function Save-Json($Obj, [string]$Name, [int]$Depth = 8) {
     [IO.File]::WriteAllText($p, (ConvertTo-Json $Obj -Depth $Depth), (New-Object Text.UTF8Encoding($false)))
 }
 if ($Tag -and $Tag -notmatch '^[A-Za-z0-9_.-]+$') { throw "bad tag '$Tag'" }
+
+. C:\cr\guest\ccime.ps1
 
 function Get-ValueDump([string]$Path) {
     # Every value of one key: name, kind, data (binary as hex, capped).
@@ -115,6 +117,18 @@ switch ($Phase) {
         $rec.join = @((& dsregcmd.exe /status 2>&1) | Where-Object { "$_" -match 'AzureAdJoined|DomainJoined' } | ForEach-Object { "$_".Trim() })
         Save-Json $rec 'sessiondata-types.json'
         "CC SD-TYPES OK $($rec.account_types_present -join '; ')"
+    }
+    'ime-setup' {
+        $rec = Install-CcIme $Tag { param($m) Log $m }
+        Save-Json $rec 'ime-setup.json' 10
+        $tagWant = (Get-CcImeSpec $Tag).tag
+        $ok = @($rec.after_set.language_list | Where-Object { $_.tag -eq $tagWant }).Count -gt 0
+        "CC IME-SETUP $(if ($ok) { 'OK' } else { 'FAIL' }) layout=$Tag capability=$(($rec.capability_after) -join '; ') steps=$(($rec.steps) -join ' | ')"
+    }
+    'ime-check' {
+        $st = Get-CcImeState
+        Save-Json $st "ime-check-$Tag.json" 8
+        "CC IME-CHECK langs=$(($st.language_list | ForEach-Object { $_.tag }) -join ',') layouts=$(($st.notepad_layouts | ForEach-Object { $_.hkl + '/' + $_.ime_file }) -join ',')"
     }
     'pack' {
         $zip = 'C:\cr\out\cc.zip'
