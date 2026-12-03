@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use purge_model::agent::{ProbeAnswer, ProbeDoc, ProbeVerdict};
 use purge_model::{
-    AdviceDoc, AdviceItem, AdviceReason, AdviceSchema, AdviceVerdict, Band, Candidate, Fingerprint,
-    HarvestedToken, InnoRecord, InnoRecordKind, Origin, SourceId, Target, Tier, View,
+    Action, AdviceDoc, AdviceItem, AdviceReason, AdviceSchema, AdviceVerdict, Band, Candidate,
+    Fingerprint, HarvestedToken, InnoRecord, InnoRecordKind, Origin, SourceId, Target, Tier, View,
 };
 use purge_plan::emit::ScanDoc;
 use purge_rpc::assist::{
@@ -248,6 +248,7 @@ fn an_added_probe_is_unticked_visible_and_named_in_consent_only_if_selected() {
     let location = format!(r"{TEMP}\{TOKEN}");
     add_probe_folder(&mut fixture, &location);
     add_probe_folder(&mut fixture, &format!(r"{location}\{TOKEN}"));
+    assert!(fixture.remove_path(&format!(r"{location}\data.bin")));
     let mut broker = Broker::start(FixtureMachine::new(fixture));
     let (client, _) = prepare(&broker);
     let scan_id = stored_scan_with_tokens(&broker, &client);
@@ -286,6 +287,8 @@ fn an_added_probe_is_unticked_visible_and_named_in_consent_only_if_selected() {
     let after = broker.scan().scan.doc();
     let candidate = after.items.iter().find(|c| c.id == *id).unwrap();
     assert_eq!(candidate.origin, Origin::ProbeAgent);
+    assert_eq!(candidate.action, Action::Quarantine);
+    assert_eq!(candidate.child_count, Some(1));
     assert!(candidate.evidence.iter().any(|e| e.tier == Tier::A));
     let decision = candidate.decision.as_ref().unwrap();
     assert!(matches!(decision.band, Band::Weak | Band::Likely) && !decision.preselected);
@@ -316,6 +319,7 @@ fn an_added_probe_is_unticked_visible_and_named_in_consent_only_if_selected() {
         .find(|row| row["candidate_id"] == id.0)
         .unwrap();
     assert_eq!(row["preselected"], false);
+    assert_eq!(row["kind"], json!(purge_rpc::methods::ItemKind::Folder));
     assert!(
         row["warnings"]
             .as_array()

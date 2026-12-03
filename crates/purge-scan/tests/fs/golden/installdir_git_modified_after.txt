@@ -5,8 +5,8 @@ FS-INSTALLDIR Quarantine AppFiles C:\Program Files\Git
   ! UnmatchedChildren { n: 1 }
   ! UserData
 FS-INSTALLDIR Quarantine AppFiles C:\Program Files\Git\etc\gitconfig
-  harm=Low reversibility=Full size=120 files=1
+  harm=Low reversibility=Full size=120 files=-
   + InstallerManifest(Inno) A/8 Path AdminOnly [inno:log] {record=DeleteFile}
 FS-INSTALLDIR Quarantine AppFiles C:\Program Files\Git\mingw64\bin\libcurl-4.dll
-  harm=Low reversibility=Full size=4096 files=1
+  harm=Low reversibility=Full size=4096 files=-
   + InstallerManifest(Inno) A/8 Path AdminOnly [inno:log] {record=DeleteFile}

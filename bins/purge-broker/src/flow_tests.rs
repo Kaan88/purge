@@ -21,7 +21,7 @@ use purge_model::{
 };
 use purge_rpc::BaselineBuild;
 use purge_rpc::error::{ErrorData, ErrorObject, Refusal};
-use purge_rpc::methods::{CandidateRef, PipeCall, PlanId, UninstallSessionId};
+use purge_rpc::methods::{CandidateRef, ItemKind, PipeCall, PlanId, UninstallSessionId};
 use purge_source::fixture::Fixture;
 use purge_source::types::{ExistsState, RegData};
 use purge_win::taskdialog::{Outcome as Answer, Page};
@@ -2425,6 +2425,32 @@ fn broker_watch_replays_the_retained_root_and_stores_loss_and_confirmed_removals
     let decision = item.decision.as_ref().unwrap();
     assert_eq!(decision.band, Band::Likely);
     assert!(!decision.preselected);
+    assert_eq!(item.action, Action::Quarantine);
+    assert_eq!(item.size_bytes, Some(200));
+    assert_eq!(item.child_count, None);
+
+    let folder = doc
+        .items
+        .iter()
+        .find(|item| {
+            item.target
+                == (purge_model::Target::Path {
+                    path: TRACE_FOLDER.into(),
+                })
+        })
+        .unwrap();
+    assert_eq!(folder.action, Action::RemoveDirIfEmpty);
+    assert_eq!(folder.child_count, Some(1));
+
+    let rows = all_rows(&c, scan["result"]["scan_id"].as_str().unwrap());
+    let row_kind = |item: &Candidate| {
+        &rows
+            .iter()
+            .find(|row| row["candidate_id"] == item.id.0)
+            .unwrap()["kind"]
+    };
+    assert_eq!(row_kind(item), &json!(ItemKind::File));
+    assert_eq!(row_kind(folder), &json!(ItemKind::Folder));
     c.close();
     b.exit(SECS);
 }

@@ -676,7 +676,8 @@ pub(crate) const TIDY_UP_MARK: &str = "TidyUp";
 /// The scanner whose rows go to Tidy-up (`purge_scan::x_systidy::ID`).
 const TIDY_UP_SCANNER: &str = "X-SYSTIDY";
 
-/// What kind of item a candidate is, for display.
+/// What kind of item a candidate is, for display. Path scanners record child counts only for
+/// directories, based on the target's metadata.
 pub(crate) fn item_kind(candidate: &Candidate) -> ItemKind {
     match &candidate.target {
         Target::Path { .. } => {
@@ -776,6 +777,15 @@ mod tests {
             items,
             absorbed: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_unmeasured_remove_dir_if_empty_is_a_folder() {
+        let mut item = candidate(Action::RemoveDirIfEmpty);
+        item.target = Target::Path {
+            path: r"C:\Empty".into(),
+        };
+        assert_eq!(row(&item).kind, ItemKind::Folder);
     }
 
     /// I4 at the broker: a forced scan with a Safe or a preselected candidate is not served, whatever

@@ -117,7 +117,7 @@ impl Scanner for FsPrefetch {
             );
             b.evidence_also(name_evidence(ctx, exe, "prefetch", &entry.name));
             b.cap_at_tier_b("a Prefetch trace is the app's by the exe name it carries only");
-            b.size_bytes(entry.meta.size).child_count(1);
+            b.size_bytes(entry.meta.size);
             b.common_blockers();
             emit(&mut out, b);
         }
