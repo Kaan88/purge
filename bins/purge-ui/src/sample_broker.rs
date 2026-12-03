@@ -578,14 +578,9 @@ impl SampleBroker {
                     "skipped": 0, "vanished": 0});
                 v["held"] = json!([]);
                 v["outcome"] = json!(if pending > 0 { "partial" } else { "complete" });
-                if state.planned_holder {
-                    let disposition = if p.close_lockers {
-                        json!({"kind": "graceful"})
-                    } else {
-                        json!({"kind": "not_closed", "reason": "Closure was not approved for this run"})
-                    };
+                if state.planned_holder && p.close_lockers {
                     v["locker_actions"] = json!([{"locker": sample_locker(), "start_time": 1,
-                        "ts_session": 0, "disposition": disposition}]);
+                        "ts_session": 0, "disposition": {"kind": "graceful"}}]);
                 }
                 v["delete_after"] = if p.delete_after {
                     json!({"kept": 0, "outcome": "complete", "purged": n})

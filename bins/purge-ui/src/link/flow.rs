@@ -935,10 +935,7 @@ mod tests {
         });
         let result = model.flow.leftovers.result().unwrap();
         assert_eq!(result.counts.pending_reboot, 1);
-        assert!(matches!(
-            result.locker_actions[0].disposition,
-            purge_model::exec::session::LockerDisposition::NotClosed { .. }
-        ));
+        assert!(result.locker_actions.is_empty());
         assert!(
             model
                 .flow
