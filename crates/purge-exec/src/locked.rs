@@ -1034,7 +1034,7 @@ impl<'a> Ladder<'a> {
             return named;
         }
         let mut notes = Vec::new();
-        match self.lockers.query(&[PathBuf::from(source)]) {
+        match self.lockers.query(&[PathBuf::from(source)], None) {
             Ok(list) => {
                 named.lockers_complete = !list.reboot_reasons.has(RebootReasons::PERMISSION_DENIED);
                 let own = std::process::id();

@@ -19,6 +19,46 @@ use purge_win::sid::current_user_sid;
 use super::*;
 use crate::storage::StorageRoots;
 
+#[test]
+fn a_case_sensitive_sibling_is_not_the_approved_service_tree() {
+    let approved = FileIdentity {
+        file_id: [7; 16],
+        volume_serial: 123,
+    };
+    let identity_at = |path: &Path| match path.to_str() {
+        Some(r"C:\Program Files\Vendor") => Some(approved),
+        Some(r"C:\Program Files\vendor") => Some(FileIdentity {
+            file_id: [8; 16],
+            ..approved
+        }),
+        Some(r"D:\Program Files\Vendor") => Some(FileIdentity {
+            volume_serial: 124,
+            ..approved
+        }),
+        _ => None,
+    };
+    let tree = ServiceTree {
+        identity: approved,
+        depth: Path::new(r"C:\Program Files\Vendor").components().count(),
+    };
+    assert!(tree.matches_ancestor(
+        Path::new(r"C:\Program Files\Vendor\bin\svc.exe"),
+        identity_at
+    ));
+    assert!(!tree.matches_ancestor(
+        Path::new(r"C:\Program Files\vendor\bin\svc.exe"),
+        identity_at
+    ));
+    assert!(!tree.matches_ancestor(
+        Path::new(r"D:\Program Files\Vendor\bin\svc.exe"),
+        identity_at
+    ));
+    assert!(!tree.matches_ancestor(
+        Path::new(r"C:\Program Files\VENDOR\bin\svc.exe"),
+        identity_at
+    ));
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------------------------------

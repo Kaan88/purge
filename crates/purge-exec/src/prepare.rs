@@ -322,7 +322,9 @@ impl RestorePointBackend for SystemRestore {
 pub trait LockerQuery {
     /// The processes and services holding any of `files` (absolute paths of files, not directories),
     /// with the reboot reasons. Each call is a session of its own, ended before it returns.
-    fn query(&self, files: &[PathBuf]) -> Result<LockerList, Win32Error>;
+    /// A deadline bounds registration and list retries during the executor's closure pass.
+    fn query(&self, files: &[PathBuf], deadline: Option<Instant>)
+    -> Result<LockerList, Win32Error>;
 }
 
 /// The real backend: one Restart Manager session per call (`RmStartSession`, `RmRegisterResources` with
@@ -331,17 +333,44 @@ pub trait LockerQuery {
 pub struct RestartManager;
 
 impl LockerQuery for RestartManager {
-    fn query(&self, files: &[PathBuf]) -> Result<LockerList, Win32Error> {
+    fn query(
+        &self,
+        files: &[PathBuf],
+        deadline: Option<Instant>,
+    ) -> Result<LockerList, Win32Error> {
+        check_locker_deadline(deadline)?;
         let mut session = RmSession::start()?;
-        for chunk in files.chunks(RM_REGISTER_CHUNK) {
-            session.register_files(chunk)?;
-        }
-        let list = session.list()?;
+        register_locker_chunks(
+            files,
+            || check_locker_deadline(deadline),
+            |chunk| session.register_files_before(chunk, deadline),
+        )?;
+        let list = session.list_before(deadline)?;
         // The list is complete at this point; a failure to end the session does not change it (dropping
         // would end it the same way, silently).
         let _ = session.end();
         Ok(list)
     }
+}
+
+fn check_locker_deadline(deadline: Option<Instant>) -> Result<(), Win32Error> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(Win32Error::TIMEOUT)
+    } else {
+        Ok(())
+    }
+}
+
+fn register_locker_chunks(
+    files: &[PathBuf],
+    mut check_deadline: impl FnMut() -> Result<(), Win32Error>,
+    mut register: impl FnMut(&[PathBuf]) -> Result<(), Win32Error>,
+) -> Result<(), Win32Error> {
+    for chunk in files.chunks(RM_REGISTER_CHUNK) {
+        check_deadline()?;
+        register(chunk)?;
+    }
+    Ok(())
 }
 
 // ---- Lockers --------------------------------------------------------------------------------------
@@ -437,7 +466,7 @@ fn collect_lockers<Q: LockerQuery + ?Sized>(
         return report;
     }
     let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
-    let list = match rm.query(&paths) {
+    let list = match rm.query(&paths, None) {
         Ok(list) => list,
         Err(e) => {
             warnings.push(format!(
@@ -486,7 +515,7 @@ fn collect_lockers<Q: LockerQuery + ?Sized>(
             break;
         }
         attributed += 1;
-        match rm.query(std::slice::from_ref(path)) {
+        match rm.query(std::slice::from_ref(path), None) {
             Ok(list) => {
                 let lockers = holders(&list, own_pid);
                 if !lockers.is_empty() {
@@ -783,7 +812,7 @@ pub fn prepare<R: RestorePointBackend, Q: LockerQuery + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::Sender;
@@ -795,6 +824,29 @@ mod tests {
     use purge_win::rm::LockerKind;
 
     const SID: &str = "S-1-5-21-1-2-3-1001";
+
+    #[test]
+    fn expired_discovery_does_not_register_the_next_chunk() {
+        let chunks_registered = Cell::new(0);
+        let files = vec![PathBuf::from(r"C:\selected.txt"); RM_REGISTER_CHUNK + 1];
+        let result = register_locker_chunks(
+            &files,
+            || {
+                if chunks_registered.get() == 0 {
+                    Ok(())
+                } else {
+                    Err(Win32Error::TIMEOUT)
+                }
+            },
+            |chunk| {
+                assert_eq!(chunk.len(), RM_REGISTER_CHUNK);
+                chunks_registered.set(chunks_registered.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(Win32Error::TIMEOUT));
+        assert_eq!(chunks_registered.get(), 1);
+    }
 
     // ---- fakes ----
 
@@ -857,7 +909,7 @@ mod tests {
     }
 
     impl LockerQuery for FakeRm {
-        fn query(&self, files: &[PathBuf]) -> Result<LockerList, Win32Error> {
+        fn query(&self, files: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
             let first = self.calls.borrow().is_empty();
             self.calls.borrow_mut().push(files.to_vec());
             if let Some(notify) = &self.notify {

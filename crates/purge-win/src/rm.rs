@@ -184,6 +184,16 @@ impl RmSession {
     /// or a path with an interior NUL is refused with `ERROR_INVALID_PARAMETER` before anything is
     /// registered.
     pub fn register_files<P: AsRef<Path>>(&mut self, paths: &[P]) -> Result<(), Win32Error> {
+        self.register_files_before(paths, None)
+    }
+
+    /// Registers one block of files, refusing to begin the native call after `deadline`.
+    pub fn register_files_before<P: AsRef<Path>>(
+        &mut self,
+        paths: &[P],
+        deadline: Option<Instant>,
+    ) -> Result<(), Win32Error> {
+        check_discovery_deadline(deadline)?;
         if paths.is_empty() {
             return Ok(());
         }
@@ -205,6 +215,7 @@ impl RmSession {
         }
         let ptrs: Vec<PCWSTR> = wides.iter().map(|w| w.as_ptr()).collect();
         let count = u32::try_from(ptrs.len()).map_err(|_| Win32Error::INVALID_PARAMETER)?;
+        check_discovery_deadline(deadline)?;
         // SAFETY: `ptrs` holds `count` NUL-terminated strings that outlive the call; no processes and no
         // services are registered.
         Win32Error::check(unsafe {
@@ -222,40 +233,31 @@ impl RmSession {
 
     /// The processes and services holding any registered file, with the reboot reasons (`RmGetList`).
     pub fn list(&self) -> Result<LockerList, Win32Error> {
-        let mut capacity = 0u32;
-        for _ in 0..GET_LIST_ATTEMPTS {
-            let mut buf = vec![RM_PROCESS_INFO::default(); capacity as usize];
-            let mut needed = 0u32;
-            let mut count = capacity;
-            let mut reasons = 0u32;
-            // SAFETY: `buf` holds `count` entries (null-equivalent empty buffer when 0); valid
-            // out-pointers.
-            let rc = unsafe {
-                RmGetList(
-                    self.handle,
-                    &mut needed,
-                    &mut count,
-                    if buf.is_empty() {
-                        ptr::null_mut()
-                    } else {
-                        buf.as_mut_ptr()
-                    },
-                    &mut reasons,
-                )
-            };
-            if rc == ERROR_MORE_DATA {
-                // The list grew (or this was the size query): retry with room to spare.
-                capacity = needed.saturating_add(4);
-                continue;
-            }
-            Win32Error::check(rc)?;
-            let n = (count as usize).min(buf.len());
-            return Ok(LockerList {
-                lockers: buf[..n].iter().map(Locker::from_raw).collect(),
-                reboot_reasons: RebootReasons(reasons),
-            });
-        }
-        Err(Win32Error::MORE_DATA)
+        self.list_before(None)
+    }
+
+    /// Queries holders within a discovery deadline. A native call in progress can finish after
+    /// the deadline. An expired query starts no further calls and returns no holder list.
+    pub fn list_before(&self, deadline: Option<Instant>) -> Result<LockerList, Win32Error> {
+        list_with(
+            || check_discovery_deadline(deadline),
+            |buf, needed, count, reasons| {
+                // SAFETY: `buf` holds `count` entries (null when empty) and the out-pointers are valid.
+                unsafe {
+                    RmGetList(
+                        self.handle,
+                        needed,
+                        count,
+                        if buf.is_empty() {
+                            ptr::null_mut()
+                        } else {
+                            buf.as_mut_ptr()
+                        },
+                        reasons,
+                    )
+                }
+            },
+        )
     }
 
     /// The processes and services holding any registered file (`RmGetList`), without the reboot reasons.
@@ -284,6 +286,43 @@ impl RmSession {
         // SAFETY: the session handle is live and, with `self` forgotten, ended exactly once.
         Win32Error::check(unsafe { RmEndSession(handle) })
     }
+}
+
+fn check_discovery_deadline(deadline: Option<Instant>) -> Result<(), Win32Error> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(Win32Error::TIMEOUT)
+    } else {
+        Ok(())
+    }
+}
+
+fn list_with(
+    mut check_deadline: impl FnMut() -> Result<(), Win32Error>,
+    mut read: impl FnMut(&mut [RM_PROCESS_INFO], &mut u32, &mut u32, &mut u32) -> u32,
+) -> Result<LockerList, Win32Error> {
+    let mut capacity = 0u32;
+    for _ in 0..GET_LIST_ATTEMPTS {
+        check_deadline()?;
+        let mut buf = vec![RM_PROCESS_INFO::default(); capacity as usize];
+        let mut needed = 0u32;
+        let mut count = capacity;
+        let mut reasons = 0u32;
+        check_deadline()?;
+        let rc = read(&mut buf, &mut needed, &mut count, &mut reasons);
+        check_deadline()?;
+        if rc == ERROR_MORE_DATA {
+            // The list grew (or this was the size query): retry with room to spare.
+            capacity = needed.saturating_add(4);
+            continue;
+        }
+        Win32Error::check(rc)?;
+        let n = (count as usize).min(buf.len());
+        return Ok(LockerList {
+            lockers: buf[..n].iter().map(Locker::from_raw).collect(),
+            reboot_reasons: RebootReasons(reasons),
+        });
+    }
+    Err(Win32Error::MORE_DATA)
 }
 
 fn process_instance(holder: &Locker, force: bool) -> Result<ProcessHandle, &'static str> {
@@ -464,7 +503,7 @@ pub fn shutdown_holder(
         // critical or expanded target lists before either application pass.
         let mut session = RmSession::start().map_err(rm_error)?;
         session.register_holder(holder).map_err(rm_error)?;
-        let list = session.list().map_err(rm_error)?;
+        let list = session.list_before(Some(deadline)).map_err(rm_error)?;
         let [target] = list.lockers.as_slice() else {
             return Err("Restart Manager did not resolve exactly one target".into());
         };
@@ -737,10 +776,38 @@ impl Drop for RmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::fs::File;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn expired_discovery_starts_neither_a_list_read_nor_a_retry() {
+        let expired = Cell::new(true);
+        let reads = Cell::new(0);
+        for (start_expired, expected_reads) in [(true, 0), (false, 1)] {
+            expired.set(start_expired);
+            reads.set(0);
+            let result = list_with(
+                || {
+                    if expired.get() {
+                        Err(Win32Error::TIMEOUT)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, needed, _, _| {
+                    reads.set(reads.get() + 1);
+                    *needed = 3;
+                    expired.set(true);
+                    ERROR_MORE_DATA
+                },
+            );
+            assert_eq!(result, Err(Win32Error::TIMEOUT));
+            assert_eq!(reads.get(), expected_reads);
+        }
+    }
 
     #[test]
     fn cancellation_before_worker_entry_prevents_the_windows_call() {

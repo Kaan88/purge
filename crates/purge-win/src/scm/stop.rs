@@ -1,5 +1,6 @@
 //! A named service stop for Leftovers. The SCM checks live dependents at dispatch.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::ERROR_DEPENDENT_SERVICES_RUNNING;
@@ -130,10 +131,8 @@ impl ServiceControl for ScHandle {
         let process =
             ProcessHandle::open(pid).map_err(|_| "The service process could not be inspected")?;
         let image = protected_process(&process)?;
-        if !image
-            .to_str()
-            .is_some_and(|path| path.eq_ignore_ascii_case(binary))
-        {
+        // A live image from a case-sensitive sibling is not the configured executable.
+        if image != Path::new(binary) {
             return Err("The running service image differs from its approved binary".into());
         }
         Ok(process.creation_time().ok())

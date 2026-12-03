@@ -1678,11 +1678,74 @@ impl LockerFile {
     }
 }
 
-pub(crate) fn protected_service_binary(binary: &str, tree: &str) -> bool {
-    !tree.is_empty()
-        && prefix::is_inside(binary, tree)
-        && locker_identity(binary, false).is_some()
-        && matches!(admin_only_ancestors(binary), BootMove::Allowed)
+/// Filesystem identity of the directory the user approved. Its depth identifies which ancestor
+/// to compare after opening the executable, independently of how its directory name is spelled.
+#[derive(Debug, Clone)]
+pub(crate) struct ServiceTree {
+    identity: FileIdentity,
+    depth: usize,
+}
+
+impl ServiceTree {
+    pub(crate) fn capture(tree: &str) -> Option<Self> {
+        let (path, identity) = plain_service_path(Path::new(tree), true)?;
+        Some(Self {
+            identity,
+            depth: path.components().count(),
+        })
+    }
+
+    fn matches_ancestor(
+        &self,
+        resolved_binary: &Path,
+        directory_identity: impl FnOnce(&Path) -> Option<FileIdentity>,
+    ) -> bool {
+        let Some(distance) = resolved_binary.components().count().checked_sub(self.depth) else {
+            return false;
+        };
+        distance > 0
+            && resolved_binary
+                .ancestors()
+                .nth(distance)
+                .and_then(directory_identity)
+                == Some(self.identity)
+    }
+}
+
+pub(crate) fn service_tree_for_binary<'a>(
+    binary: &str,
+    trees: &'a [ServiceTree],
+) -> Option<&'a ServiceTree> {
+    let (resolved, _) = plain_service_path(Path::new(binary), false)?;
+    let mut identities = BTreeMap::new();
+    let matching = trees.iter().find(|tree| {
+        tree.matches_ancestor(&resolved, |ancestor| {
+            *identities
+                .entry(ancestor.to_owned())
+                .or_insert_with(|| plain_service_path(ancestor, true).map(|(_, identity)| identity))
+        })
+    })?;
+    matches!(admin_only_ancestors(binary), BootMove::Allowed).then_some(matching)
+}
+
+fn plain_service_path(path: &Path, is_dir: bool) -> Option<(PathBuf, FileIdentity)> {
+    let handle = FileHandle::open(&extended_path(path).ok()?).ok()?;
+    let meta = handle.metadata().ok()?;
+    let final_name = handle.final_path().ok()?;
+    let resolved = Path::new(strip_verbatim(&final_name));
+    let identity = FileIdentity {
+        file_id: meta.file_id.id,
+        volume_serial: meta.file_id.volume_serial,
+    };
+    // Reject paths that the open did not resolve exactly, including case aliases and lossy UTF-16.
+    // The complete ACL check in service_tree_for_binary also rejects intermediate reparse points.
+    (!meta.is_reparse_point()
+        && meta.reparse_tag == 0
+        && meta.is_dir == is_dir
+        && identity.is_valid()
+        && !final_name.contains('\u{fffd}')
+        && resolved == path)
+        .then(|| (resolved.to_owned(), identity))
 }
 
 fn locker_identity(path: &str, is_dir: bool) -> Option<FileIdentity> {

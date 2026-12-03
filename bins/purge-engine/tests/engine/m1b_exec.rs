@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use purge_engine::cli::exec::{ExecHost, RIG_OWNER};
 use purge_engine::cli::{Env, Exit, run_with_exec};
@@ -64,7 +65,7 @@ impl PackageBackend for NoPackages {
 struct NoLockers;
 
 impl LockerQuery for NoLockers {
-    fn query(&self, _: &[PathBuf]) -> Result<LockerList, Win32Error> {
+    fn query(&self, _: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
         Ok(LockerList {
             lockers: Vec::new(),
             reboot_reasons: RebootReasons(0),

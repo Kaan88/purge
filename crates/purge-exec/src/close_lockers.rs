@@ -10,10 +10,11 @@ use purge_model::exec::op::ExecOp;
 use purge_model::exec::session::{
     Locker, LockerAction, LockerDisposition, ServiceStopObservation, SessionId,
 };
+use purge_win::os::Win32Error;
 use purge_win::rm::{self, Locker as Holder, RebootReasons, ShutdownResult};
 use purge_win::scm::stop::{self, StopResult};
 
-use crate::gate::{self, GateCtx, GateItem, GateOutcome, LockerFile};
+use crate::gate::{self, GateCtx, GateItem, GateOutcome, LockerFile, ServiceTree};
 use crate::journal::JournalError;
 use crate::plan_in::{BoundPlan, ExecSettings};
 use crate::prepare::{LockerQuery, RestartManager};
@@ -38,7 +39,7 @@ pub struct Offer {
 #[derive(Debug, Clone)]
 pub struct ServiceApproval {
     configuration: stop::Configuration,
-    tree: String,
+    tree: ServiceTree,
 }
 
 /// Verifies eligibility and closes a single consented holder. Tests implement this without
@@ -97,7 +98,9 @@ impl Shutdown for RestartManager {
         };
         stop::approved(
             &service.configuration,
-            |binary| gate::protected_service_binary(binary, &service.tree),
+            |binary| {
+                gate::service_tree_for_binary(binary, std::slice::from_ref(&service.tree)).is_some()
+            },
             deadline,
         )
     }
@@ -157,11 +160,7 @@ pub fn preview(
         .collect();
     let paths = paths(facts.iter());
     let found = discover(query, shutdown, &paths, None)?;
-    let trees = paths
-        .iter()
-        .filter(|file| file.matches() && file.admin_only())
-        .map(LockerFile::tree)
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut trees = None;
     Ok(found
         .into_iter()
         .map(|found| {
@@ -170,7 +169,17 @@ pub fn preview(
             if refusal.is_none()
                 && let Some(name) = &found.holder.service_name
             {
-                match approve_service(name, &trees) {
+                let trees = trees.get_or_insert_with(|| {
+                    paths
+                        .iter()
+                        .filter(|file| file.matches() && file.admin_only())
+                        .map(LockerFile::tree)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .filter_map(ServiceTree::capture)
+                        .collect::<Vec<_>>()
+                });
+                match approve_service(name, trees) {
                     Ok(approved) => service = Some(approved),
                     Err(reason) => refusal = Some(reason),
                 }
@@ -184,18 +193,13 @@ pub fn preview(
         .collect())
 }
 
-fn approve_service(
-    name: &str,
-    trees: &std::collections::BTreeSet<&str>,
-) -> Result<ServiceApproval, String> {
+fn approve_service(name: &str, trees: &[ServiceTree]) -> Result<ServiceApproval, String> {
     let configuration = stop::configuration(name)?;
-    let tree = trees
-        .iter()
-        .find(|tree| gate::protected_service_binary(configuration.executable(), tree))
+    let tree = gate::service_tree_for_binary(configuration.executable(), trees)
         .ok_or("The service binary is outside the selected administrator-only trees")?;
     Ok(ServiceApproval {
         configuration,
-        tree: (*tree).to_owned(),
+        tree: tree.clone(),
     })
 }
 
@@ -265,9 +269,13 @@ fn discover(
         }
         let names: Vec<_> = files.iter().map(|file| file.path.clone()).collect();
         check_deadline(deadline)?;
-        let list = query
-            .query(&names)
-            .map_err(|error| format!("Restart Manager returned Windows error {}", error.code()))?;
+        let list = query.query(&names, deadline).map_err(|error| {
+            if error == Win32Error::TIMEOUT {
+                DEADLINE.into()
+            } else {
+                format!("Restart Manager returned Windows error {}", error.code())
+            }
+        })?;
         for file in files {
             check_deadline(deadline)?;
             if !file.matches() || (admin_tree && !file.admin_only()) {

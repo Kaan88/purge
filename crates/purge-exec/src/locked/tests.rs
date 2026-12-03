@@ -8,7 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use purge_guard::canon::{GuardEnv, ProfileEnv};
 use purge_guard::deny::{DenyList, Exemptions};
@@ -386,7 +386,7 @@ struct FakeRm {
 }
 
 impl LockerQuery for FakeRm {
-    fn query(&self, files: &[PathBuf]) -> Result<LockerList, Win32Error> {
+    fn query(&self, files: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
         self.calls.set(self.calls.get() + 1);
         assert!(files.iter().all(|f| f.is_absolute()));
         if self.fail {

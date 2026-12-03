@@ -320,7 +320,7 @@ struct FakeRm {
 }
 
 impl LockerQuery for FakeRm {
-    fn query(&self, _: &[PathBuf]) -> Result<LockerList, Win32Error> {
+    fn query(&self, _: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
         self.calls.set(self.calls.get() + 1);
         Ok(LockerList {
             lockers: self.holders.borrow().clone(),
@@ -610,7 +610,12 @@ fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
 
     struct ReplacesFile(Locker);
     impl LockerQuery for ReplacesFile {
-        fn query(&self, files: &[PathBuf]) -> Result<LockerList, Win32Error> {
+        fn query(
+            &self,
+            files: &[PathBuf],
+            deadline: Option<Instant>,
+        ) -> Result<LockerList, Win32Error> {
+            assert!(deadline.is_some());
             let [path] = files else {
                 panic!("expected one selected file")
             };
