@@ -658,10 +658,9 @@ fn a_folder_scan_is_forced_with_nothing_ticked_and_the_folder_once() {
     b.exit(SECS);
 }
 
-/// A process running from the folder still blocks its row (`InUse`, `NotGone`): a forced removal
-/// lifts only the wait for verify-gone.
+/// A known running image leaves the forced folder available for explicit selection.
 #[test]
-fn a_folder_row_is_blocked_while_a_process_runs_from_it() {
+fn a_folder_row_is_unticked_and_in_use_while_a_process_runs_from_it() {
     let mut fx = force_fixture();
     fx.system_mut()
         .processes
@@ -690,14 +689,15 @@ fn a_folder_row_is_blocked_while_a_process_runs_from_it() {
         "{row:#?}"
     );
     assert!(
-        row.blockers.contains(&purge_model::Blocker::NotGone),
+        !row.blockers.contains(&purge_model::Blocker::NotGone),
         "{row:#?}"
     );
     assert_eq!(
         row.decision.as_ref().unwrap().band,
-        Band::Blocked,
+        Band::Likely,
         "{row:#?}"
     );
+    assert!(!row.decision.as_ref().unwrap().preselected, "{row:#?}");
     drop(slot);
     c.close();
     b.exit(SECS);

@@ -702,7 +702,13 @@ fn broker_prompts_for_only_the_frozen_eligible_holders() {
         "close_lockers": true }),
     ));
     assert!(rig.consent.wait_open(SECS));
-    let text = text_of(&rig.consent.pages());
+    let text = rig
+        .consent
+        .pages()
+        .into_iter()
+        .map(|page| page.content)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         text.contains(crate::consent::sheet::CLOSING_HEADING),
         "{text}"
