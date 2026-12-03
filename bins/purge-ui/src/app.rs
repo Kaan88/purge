@@ -1282,7 +1282,17 @@ impl PurgeApp {
             }
             "MoveButton" if !self.model.assist.refreshing => {
                 let r = self.model.flow.leftovers.click_move();
+                self.view.left_scroll = scroll::SmoothScroll::new();
+                self.view.page_scroll = scroll::SmoothScroll::new();
                 self.model.flow.ltake(r);
+            }
+            "CloseLockersButton" | "RebootLockersButton" => {
+                let calls = self
+                    .model
+                    .flow
+                    .leftovers
+                    .choose_lockers(id.0 == "CloseLockersButton");
+                self.model.flow.ltake(calls);
             }
             "UndoAllButton" => {
                 let r = self.model.flow.leftovers.click_undo_all();
@@ -3142,6 +3152,13 @@ impl App for PurgeApp {
             ui.ctls
         };
         self.focus.end_frame();
+        if !self.ctls.iter().any(|c| c.id == id("RebootLockersButton")) {
+            if let Some(choice) = ctls.iter().find(|c| {
+                !c.disabled && matches!(c.id.0, "CloseLockersButton" | "RebootLockersButton")
+            }) {
+                self.focus.focus(choice.id);
+            }
+        }
         self.ctls = ctls;
         if self.script.is_some() && self.paint_check.is_none() {
             self.paint_check = Some(crate::paint::self_check(p));

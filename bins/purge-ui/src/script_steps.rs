@@ -1533,10 +1533,38 @@ pub fn steps() -> Vec<Step> {
             app.press_key(cx, KeyName::Char('3'), CTRL);
         }),
         Step {
-            name: "leftovers-move-waits",
+            name: "leftovers-asks-about-holder",
             act: |app, cx| {
                 app.click(cx, Id("Group", 1));
+                let held = crate::sample_broker::HELD_SAMPLE_ITEM
+                    .parse()
+                    .expect("sample candidate id");
+                app.model.flow.leftovers.set_checked(&held, true);
                 app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                has(app, "LockerTitleText")?;
+                has(app, "CloseLockersButton")?;
+                has(app, "RebootLockersButton")?;
+                let holder = app
+                    .ctl(Id("LockerOfferText", 1))
+                    .ok_or("missing holder name")?;
+                want(
+                    holder.label.contains(crate::sample_broker::SAMPLE_HOLDER),
+                    &holder.label,
+                )?;
+                want(
+                    !app.model.flow.leftovers.prompt_up(),
+                    "the security prompt is waiting for a choice",
+                )?;
+                Ok(holder.label.clone())
+            },
+            settle: 1800,
+        },
+        Step {
+            name: "leftovers-move-waits",
+            act: |app, cx| {
+                app.click(cx, id("CloseLockersButton"));
             },
             check: |app| {
                 want(
@@ -1572,6 +1600,14 @@ pub fn steps() -> Vec<Step> {
                 ] {
                     has(app, name)?;
                 }
+                let lines = app.model.flow.leftovers.locker_outcomes();
+                want(
+                    lines.iter().any(|line| {
+                        line.contains(crate::sample_broker::SAMPLE_HOLDER)
+                            && line.contains("closed gracefully")
+                    }),
+                    format!("closure result: {lines:?}"),
+                )?;
                 Ok(app.model.flow.leftovers.result_title_text().to_string())
             },
             settle: 3500,

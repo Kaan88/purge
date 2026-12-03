@@ -196,10 +196,71 @@ pub fn body(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
         LeftoversPhase::Empty | LeftoversPhase::Interrupted => empty(ui, l, area),
         LeftoversPhase::Scanning => scanning(ui, l, area),
         LeftoversPhase::Review => review(ui, m, v, area),
+        LeftoversPhase::Waiting if l.locker_offers().is_some() => locker_choice(ui, l, v, area),
         LeftoversPhase::Waiting => waiting(ui, l, area),
-        LeftoversPhase::Result => result(ui, l, area),
+        LeftoversPhase::Result => result(ui, l, v, area),
         LeftoversPhase::Undone => undone(ui, l, area),
     }
+}
+
+fn locker_choice(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
+    let Some(offers) = l.locker_offers() else {
+        return;
+    };
+    let w = (area.w - 2.0 * ui.look.margin).min(720.0);
+    let x = area.cx() - w / 2.0;
+    let pal = ui.pal;
+    let mut y = area.y + 32.0;
+    let h =
+        ui.p.paragraph(Face::Semibold, 20.0, x, y, w, text::LOCKER_TITLE, pal.text);
+    ui.reg(
+        id("LockerTitleText"),
+        Rect::new(x, y, w, h),
+        Role::Text,
+        text::LOCKER_TITLE,
+        false,
+    );
+    y += h + 12.0;
+    y +=
+        ui.p.paragraph(Face::Ui, 13.0, x, y, w, text::LOCKER_DETAIL, pal.muted) + 16.0;
+
+    let h = BUTTON_H + 8.0;
+    let close_w = ui.button_w(text::CLOSE_LOCKERS, None);
+    let reboot_w = ui.button_w(text::REBOOT_LOCKERS, None);
+    let inline = close_w + 12.0 + reboot_w <= w;
+    let reboot_x = if inline { x + close_w + 12.0 } else { x };
+    ui.button(
+        id("CloseLockersButton"),
+        Rect::new(x, y, close_w, BUTTON_H),
+        text::CLOSE_LOCKERS,
+        Style::Accent,
+        None,
+        offers.iter().any(|offer| offer.refusal.is_none()),
+    );
+    if !inline {
+        y += h;
+    }
+    ui.button(
+        id("RebootLockersButton"),
+        Rect::new(reboot_x, y, reboot_w, BUTTON_H),
+        text::REBOOT_LOCKERS,
+        Style::Standard,
+        None,
+        true,
+    );
+    y += h + 10.0;
+
+    let lines: Vec<_> = offers.iter().map(text::locker_offer).collect();
+    let content = lines_height(ui, w, &lines);
+    let view = Rect::new(x, y, w, (area.bottom() - y - 16.0).max(0.0));
+    v.left_area = view;
+    v.left_content = content;
+    let off = v
+        .left_scroll
+        .offset(ui.cx.anim(), "leftovers-lockers-scroll", content, view.h);
+    let clip = ui.clip(view);
+    card_lines(ui, x, y - off, w, "LockerOfferText", &lines);
+    ui.p.restore(clip);
 }
 
 fn empty(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
@@ -410,7 +471,7 @@ fn lines_height(ui: &mut Ui, w: f32, lines: &[String]) -> f32 {
         .sum()
 }
 
-fn result(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
+fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
     let pal = ui.pal;
     let x0 = area.x + ui.look.margin;
     let cw = (area.w - 2.0 * ui.look.margin).min(720.0);
@@ -418,7 +479,10 @@ fn result(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
     let mut need = 28.0 + 44.0 + 10.0 + 14.0 + BUTTON_H + 28.0;
     need +=
         ui.p.paragraph_height(Face::Ui, 14.0, w, l.result_detail().unwrap_or(""));
-    need += lines_height(ui, w, l.held_lines()) + lines_height(ui, w, l.failed_lines());
+    let locker_outcomes = l.locker_outcomes();
+    need += lines_height(ui, w, l.held_lines())
+        + lines_height(ui, w, l.failed_lines())
+        + lines_height(ui, w, &locker_outcomes);
     for text in [l.delete_after_result(), l.restore_point_text()]
         .into_iter()
         .flatten()
@@ -427,9 +491,23 @@ fn result(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
     }
     let card = Rect::new(x0, area.y, cw, need.min(area.bottom() - area.y - 12.0));
     ui.card(card);
-    let old = ui.clip(card.inset(1.0));
+    let view = Rect::new(
+        card.x + 1.0,
+        card.y + 1.0,
+        card.w - 2.0,
+        (card.h - BUTTON_H - 28.0).max(0.0),
+    );
+    v.page_area = view;
+    v.page_content = need - BUTTON_H - 28.0;
+    let off = v.page_scroll.offset(
+        ui.cx.anim(),
+        "leftovers-result-scroll",
+        v.page_content,
+        view.h,
+    );
+    let old = ui.clip(view);
     let x = card.x + 28.0;
-    let mut y = card.y + 28.0;
+    let mut y = card.y + 28.0 - off;
     let ink = if l.result_complete() {
         ok_ink(&pal)
     } else {
@@ -472,6 +550,7 @@ fn result(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
     y += h + 10.0;
     y = card_lines(ui, x, y, w, "HeldText", l.held_lines());
     y = card_lines(ui, x, y, w, "FailedText", l.failed_lines());
+    y = card_lines(ui, x, y, w, "LockerOutcomeText", &locker_outcomes);
     if let Some(text) = l.delete_after_result() {
         let h = ui.p.paragraph(Face::Ui, 13.0, x, y, w, text, pal.text);
         ui.reg(
@@ -494,7 +573,7 @@ fn result(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
         );
         y += h + 6.0;
     }
-    y += 14.0;
+    ui.p.restore(old);
     let mut list = vec![(
         id("UndoAllButton"),
         l.undo_text(),
@@ -521,10 +600,9 @@ fn result(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
     list.push((id("DoneButton"), "Done", Style::Accent, None, true));
     ui.buttons_right(
         card.right() - 28.0,
-        y.min(card.bottom() - BUTTON_H - 20.0),
+        (y + 14.0).min(card.bottom() - BUTTON_H - 20.0),
         &list,
     );
-    ui.p.restore(old);
 }
 
 fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
