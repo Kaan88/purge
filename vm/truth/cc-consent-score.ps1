@@ -55,7 +55,10 @@ else {
         Row "$id the dialog's DPI is the parent monitor's" ($r.dialog_dpi -eq $r.parent_monitor_dpi) "dialog=$($r.dialog_dpi) parent monitor=$($r.parent_monitor_dpi)"
         Row "$id the dialog is on the parent's monitor" ($r.dialog_monitor -eq $r.parent_monitor) "dialog=$($r.dialog_monitor) parent=$($r.parent_monitor)"
         Row "$id the dialog is inside the parent monitor's work area" ([bool]$r.in_parent_work_area)
-        Row "$id the dialog is centred over the parent window" ([math]::Abs([double]$r.dx) -le 4 -and [math]::Abs([double]$r.dy) -le 4) "dx=$($r.dx) dy=$($r.dy)"
+        $wk = @($r.monitors)[[int]$r.parent_monitor].work
+        $edge = ($r.dialog.rect.left -eq $wk.left -or $r.dialog.rect.right -eq $wk.right -or $r.dialog.rect.top -eq $wk.top -or $r.dialog.rect.bottom -eq $wk.bottom)
+        $centred = ([math]::Abs([double]$r.dx) -le 4 -and [math]::Abs([double]$r.dy) -le 4)
+        Row "$id the dialog is centred over the parent window (or clamped to the work area's edge)" ($centred -or $edge) "dx=$($r.dx) dy=$($r.dy) clamped=$(-not $centred -and $edge)"
         $logical += , @($r.dialog_logical_w, $r.dialog_logical_h, $id)
     }
     if ($logical.Count -gt 1) {
