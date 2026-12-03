@@ -172,7 +172,7 @@ function Copy-Fingerprints([datetime]$Since, [string]$Dest) {
 
 function Format-Trace($T) {
     if (-not $T) { return 'trace=none' }
-    "state=$($T.state) reason=$($T.reason) lost=$($T.lost) processes=$($T.processes) foreign=$($T.foreign_children) unparsed=$($T.unparsed) unresolved=$($T.unresolved) created=$(@($T.created).Count) cleared=$(@($T.cleared).Count)"
+    "state=$($T.state) reason=$($T.reason) lost=$($T.lost) processes=$($T.processes) foreign=$($T.foreign_children) unparsed=$($T.unparsed) unreadable_file_keys=$([uint64]$T.diagnostics.unreadable_file_keys) rename_source_cache_lost=$([bool]$T.diagnostics.rename_source_cache_lost) unresolved=$($T.unresolved) created=$(@($T.created).Count) cleared=$(@($T.cleared).Count)"
 }
 
 function Start-Logman([string]$Name, [string]$Etl) {

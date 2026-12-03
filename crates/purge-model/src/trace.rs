@@ -227,6 +227,24 @@ pub struct TraceOmitted {
     pub cleared: u64,
 }
 
+/// File attribution limits observed during a watch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceDiagnostics {
+    /// Key-bearing file events whose key could not be read. Included in `TraceDoc::unparsed`.
+    pub unreadable_file_keys: u64,
+    /// A memory limit evicted or declined rename source tracking, disabling source recovery.
+    pub rename_source_cache_lost: bool,
+}
+
+impl TraceDiagnostics {
+    /// Whether the watch encountered neither limit.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.unreadable_file_keys == 0 && !self.rename_source_cache_lost
+    }
+}
+
 /// A trace document, `purge.trace/1`: what one watch saw (§2.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -248,6 +266,9 @@ pub struct TraceDoc {
     pub foreign_children: u32,
     /// Events of a layout `purge-trace` does not know, skipped (T7).
     pub unparsed: u64,
+    /// File attribution limits, omitted when none were observed.
+    #[serde(default, skip_serializing_if = "TraceDiagnostics::is_empty")]
+    pub diagnostics: TraceDiagnostics,
     /// Names that could not be mapped to a canonical target (another device, an application hive, a
     /// key object never seen opened), dropped rather than guessed.
     pub unresolved: u64,
@@ -409,6 +430,7 @@ impl TraceDoc {
             processes: 0,
             foreign_children: 0,
             unparsed: 0,
+            diagnostics: TraceDiagnostics::default(),
             unresolved: 0,
             created: Vec::new(),
             cleared: Vec::new(),
@@ -450,6 +472,7 @@ impl TraceDoc {
         if not_watched {
             if self.lost > 0
                 || self.processes > 0
+                || !self.diagnostics.is_empty()
                 || !self.created.is_empty()
                 || !self.cleared.is_empty()
                 || self.omitted != TraceOmitted::default()

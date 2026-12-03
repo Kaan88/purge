@@ -17,8 +17,8 @@
 //!   contribute to `cleared` when it is removed later.
 //! - Known coverage limit: delete-on-close and `cmd del` can remove files without a `DeletePath`
 //!   event (VM build 26100.1742). Such removals are invisible to the watch.
-//! - An unreadable file key disables rename evidence for the rest of the watch. The event counts
-//!   in `unparsed`, including when only the key of a foreign event was examined.
+//! - An unreadable file key disables rename evidence and subsequent file removals for the rest of
+//!   the watch. The event counts in `unparsed`, including when only a foreign key was examined.
 //!
 //! Nothing is taken out of `created` when a later event removes it: `X-TRACE` keeps an entry only
 //! while its target exists.
@@ -52,8 +52,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use purge_model::{
-    MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceCleared, TraceCreated, TraceDoc, TraceOmitted,
-    TraceReason, TraceRoute, TraceSchema, TraceState, TraceTarget,
+    MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceCleared, TraceCreated, TraceDiagnostics, TraceDoc,
+    TraceOmitted, TraceReason, TraceRoute, TraceSchema, TraceState, TraceTarget,
 };
 
 use crate::decode::{Event, FileEventKey, decode, deleted_file_name, file_event_key};
@@ -195,7 +195,7 @@ pub struct Reducer {
     file_names: HashMap<u64, TraceTarget>,
     /// Renames waiting for the next event of their file key. Key order makes finish deterministic.
     pending_renames: BTreeMap<u64, PendingRename>,
-    rename_evidence_disabled: bool,
+    diagnostics: TraceDiagnostics,
     moved_in: Vec<MovedIn>,
     moved_in_ix: Index,
     /// Subsequent file removals may be of a rename destination we could not retain.
@@ -227,7 +227,7 @@ impl Reducer {
             removals_ix: Index::default(),
             file_names: HashMap::new(),
             pending_renames: BTreeMap::new(),
-            rename_evidence_disabled: false,
+            diagnostics: TraceDiagnostics::default(),
             moved_in: Vec::new(),
             moved_in_ix: Index::default(),
             untracked_moves: false,
@@ -273,10 +273,13 @@ impl Reducer {
             FileEventKey::NotKeyed => None,
             FileEventKey::Unreadable => {
                 self.unparsed = self.unparsed.saturating_add(1);
-                if !self.rename_evidence_disabled {
-                    self.rename_evidence_disabled = true;
+                if self.diagnostics.unreadable_file_keys == 0 {
                     self.discard_rename_tracking();
+                    // The event may hide a destination. Later file removals are ambiguous.
+                    self.untracked_moves = true;
                 }
+                self.diagnostics.unreadable_file_keys =
+                    self.diagnostics.unreadable_file_keys.saturating_add(1);
                 return;
             }
         };
@@ -377,12 +380,14 @@ impl Reducer {
                 self.begin_rename(raw, file_key, cached, path.as_deref(), by);
             }
             Event::FileName { file_key, name } => {
-                if self.rename_evidence_disabled || file_key == 0 {
+                if self.diagnostics.unreadable_file_keys != 0 || file_key == 0 {
                     return;
                 }
                 if let Some(target) = self.mapped_file(name.as_deref()) {
                     if self.charge_file_name(Mem::cost(target.path())) {
                         self.file_names.insert(file_key, target);
+                    } else {
+                        self.diagnostics.rename_source_cache_lost = true;
                     }
                 }
             }
@@ -491,10 +496,10 @@ impl Reducer {
         } else if cached.is_none() {
             return;
         }
-        // Keep excluding moved-in destinations from later DeletePath evidence.
-        if self.rename_evidence_disabled {
+        if self.diagnostics.unreadable_file_keys != 0 || key == 0 {
             return;
         }
+        let had_cached_source = cached.is_some();
         let rename = PendingRename {
             destination,
             pid: raw.pid,
@@ -506,8 +511,10 @@ impl Reducer {
                 moved_in_count,
             }),
         };
-        if key != 0 && self.charge_file_name(rename.cost()) {
+        if self.charge_file_name(rename.cost()) {
             self.pending_renames.insert(key, rename);
+        } else if had_cached_source {
+            self.diagnostics.rename_source_cache_lost = true;
         }
     }
 
@@ -565,6 +572,9 @@ impl Reducer {
         destination: Option<&TraceTarget>,
         cached: Option<TraceTarget>,
     ) -> Option<(TraceTarget, usize)> {
+        if cached.is_none() && self.diagnostics.rename_source_cache_lost {
+            return None;
+        }
         let deleted = self.mapped_file(deleted_file_name(raw).as_deref())?;
         if destination.is_some_and(|dest| eq_fold(deleted.path(), dest.path())) {
             return None;
@@ -584,7 +594,7 @@ impl Reducer {
             .is_some_and(|ix| (ix as usize) < created_count)
     }
 
-    fn discard_rename_tracking(&mut self) {
+    fn discard_rename_tracking(&mut self) -> bool {
         let cached = self
             .file_names
             .drain()
@@ -595,6 +605,7 @@ impl Reducer {
             .map(|rename| rename.cost())
             .sum::<usize>();
         self.refund_file_names(cached + pending);
+        cached + pending != 0
     }
 
     fn take_file_name(&mut self, file_key: u64) -> Option<TraceTarget> {
@@ -633,7 +644,9 @@ impl Reducer {
         if !self.charge_file_name(cost) {
             // Dropping optional sources can miss evidence. Dropping a moved-in path could make
             // a later removal look like positive evidence, so give these paths priority.
-            self.discard_rename_tracking();
+            if self.discard_rename_tracking() {
+                self.diagnostics.rename_source_cache_lost = true;
+            }
             if !self.charge_file_name(cost) {
                 self.untracked_moves = true;
                 return;
@@ -799,6 +812,7 @@ impl Reducer {
             processes: self.tree.processes(),
             foreign_children: self.tree.foreign_children(),
             unparsed: self.unparsed,
+            diagnostics: self.diagnostics,
             unresolved: self.unresolved.saturating_add(self.over_removals),
             created: Vec::new(),
             cleared: Vec::new(),

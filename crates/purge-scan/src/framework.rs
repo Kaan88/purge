@@ -3137,6 +3137,7 @@ pub(crate) mod testkit {
             processes: 1,
             foreign_children: 0,
             unparsed: 0,
+            diagnostics: Default::default(),
             unresolved: 0,
             created: created
                 .iter()

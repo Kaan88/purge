@@ -945,7 +945,7 @@ fn a_truncated_foreign_delete_disables_recovery_after_cached_names_are_lost() {
 }
 
 #[test]
-fn readable_creates_and_deletes_still_count_after_rename_evidence_is_disabled() {
+fn readable_creates_and_registry_deletes_still_count_after_an_unreadable_file_key() {
     let mut unreadable = fixture::delete(OTHER, 8, &v(r"Other\unrelated.dll"));
     unreadable.payload.truncate(23);
     let created = v(r"Tool\made.dll");
@@ -962,10 +962,20 @@ fn readable_creates_and_deletes_still_count_after_rename_evidence_is_disabled() 
         fixture::name(ROOT, 9, &existing),
         fixture::rename(ROOT, 9, &v(r"Temp\original.dll")),
         fixture::delete(ROOT, 10, &v(r"Tool\plain-delete.dll")),
+        fixture::key_open(
+            ROOT,
+            false,
+            0,
+            11,
+            2,
+            "",
+            r"\REGISTRY\MACHINE\SOFTWARE\Vendor\OldKey",
+        ),
+        fixture::key_delete(ROOT, 11, 0),
     ];
     let probes = Cell::new(0);
     let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
-        assert_eq!(t.path(), r"C:\Tool\plain-delete.dll");
+        assert_eq!(t.path(), r"HKLM\SOFTWARE\Vendor\OldKey");
         probes.set(probes.get() + 1);
         false
     });
@@ -973,9 +983,23 @@ fn readable_creates_and_deletes_still_count_after_rename_evidence_is_disabled() 
     assert_eq!(doc.created.len(), 1);
     assert_eq!(doc.created[0].target.path(), r"C:\Tool\made.dll");
     assert_eq!(doc.cleared.len(), 1);
-    assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+    assert_eq!(doc.cleared[0].target.path(), r"HKLM\SOFTWARE\Vendor");
     assert_eq!(doc.cleared[0].removed, 1);
     assert_eq!((doc.state, doc.unparsed), (TraceState::WatchedWithGaps, 1));
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn an_unreadable_member_rename_blocks_later_file_removal_evidence() {
+    let destination = v(r"Temp\D");
+    let mut unreadable = fixture::rename(ROOT, 7, &destination);
+    unreadable.payload.truncate(23);
+    let events = [unreadable, fixture::delete(ROOT, 7, &destination)];
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &all_gone);
+    assert!(doc.cleared.is_empty());
+    assert_eq!((doc.unparsed, doc.unresolved), (1, 1));
+    assert_eq!(doc.diagnostics.unreadable_file_keys, 1);
+    assert_eq!(doc.state, TraceState::WatchedWithGaps);
     assert_eq!(doc.validate(), Ok(()));
 }
 
@@ -1202,6 +1226,60 @@ fn a_full_rename_source_cache_leaves_room_for_changes() {
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].removed, 1);
     assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn evicting_cached_sources_disables_recovery_but_keeps_later_cached_evidence() {
+    let mut reducer = Reducer::new(config());
+    reducer.push(&fixture::name(ROOT, 7, &v(r"Tool\A")).raw());
+    let relative = format!(r"Temp\{}", "x".repeat(30_000));
+    let long = v(&relative);
+    let cost = Mem::cost(&format!(r"C:\{relative}"));
+    let mut filler = fixture::name(ROOT, 10, &long);
+    let count = (MAX_FILE_NAME_MEMORY - reducer.memory_used()) / cost;
+    for key in 10..10 + count as u64 {
+        filler.payload[..8].copy_from_slice(&key.to_le_bytes());
+        reducer.push(&filler.raw());
+    }
+    assert!(reducer.memory_used() + cost > MAX_FILE_NAME_MEMORY);
+    // A moved-in path of that size evicts the cached names, including A.
+    reducer.push(&fixture::rename(ROOT, 8, &long).raw());
+    assert!(reducer.memory_used() < 3 * cost);
+    for event in [
+        fixture::rename(ROOT, 7, &v(r"Temp\D")),
+        fixture::name_delete(ROOT, 7, &v(r"Tool\C")),
+        fixture::name(ROOT, 9, &v(r"Tool\cached")),
+        fixture::rename(ROOT, 9, &v(r"Temp\cached")),
+        fixture::name_delete(ROOT, 9, &v(r"Tool\cached")),
+    ] {
+        reducer.push(&event.raw());
+    }
+    let doc = reducer.finish(0, &|t| {
+        assert_eq!(t.path(), r"C:\Tool\cached");
+        false
+    });
+    assert!(doc.diagnostics.rename_source_cache_lost);
+    assert_eq!(doc.diagnostics.unreadable_file_keys, 0);
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+    assert_eq!(doc.cleared[0].removed, 1);
+    assert_eq!(doc.validate(), Ok(()));
+    let saved = serde_json::to_value(&doc).unwrap();
+    assert_eq!(saved["diagnostics"]["rename_source_cache_lost"], true);
+    assert_eq!(serde_json::from_value::<TraceDoc>(saved).unwrap(), doc);
+}
+
+#[test]
+fn a_watch_without_cache_loss_or_unreadable_keys_recovers_rename_sources() {
+    let events = [
+        fixture::rename(ROOT, 7, &v(r"Temp\D")),
+        fixture::name_delete(ROOT, 7, &v(r"Tool\C")),
+    ];
+    let doc = run(&events, 0);
+    assert!(doc.diagnostics.is_empty());
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+    assert_eq!(doc.cleared[0].removed, 1);
 }
 
 #[test]
