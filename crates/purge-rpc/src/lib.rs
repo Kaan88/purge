@@ -641,6 +641,7 @@ mod api_tests {
             put(
                 "pipe.plan.execute.params",
                 v(PlanExecuteParams {
+                    close_lockers: false,
                     plan_id: plan(),
                     restore_point: RestorePoint::HighRisk,
                     delete_after: true,
@@ -850,6 +851,7 @@ mod api_tests {
             put(
                 "pipe.plan.create.result",
                 v(PlanCreated {
+                    lockers: Vec::new(),
                     plan_id: plan(),
                     plan_hash: hash(),
                     code: ConfirmCode::of(&hash()),
@@ -874,6 +876,7 @@ mod api_tests {
             put(
                 "pipe.plan.execute.result",
                 v(ExecResult {
+                    locker_actions: Vec::new(),
                     outcome: Outcome::Partial,
                     session: session(),
                     counts: OutcomeCounts {
@@ -909,6 +912,7 @@ mod api_tests {
             put(
                 "pipe.history.get.result",
                 v(HistoryDetail {
+                    locker_actions: Vec::new(),
                     session: session(),
                     state: SessionState::Committed,
                     items: vec![HistoryItem {
@@ -939,6 +943,7 @@ mod api_tests {
             put(
                 "pipe.history.get.result.deleted",
                 v(HistoryDetail {
+                    locker_actions: Vec::new(),
                     session: session(),
                     state: SessionState::Committed,
                     items: [Deleted::Early, Deleted::Expired]

@@ -513,6 +513,7 @@ fn history_get_answers_from_the_backend_and_an_unknown_session_is_gone() {
             deleted: None,
         }],
         trace: None,
+        locker_actions: Vec::new(),
     });
     let rig = Rig::start(backend.clone());
     let c = rig.client();

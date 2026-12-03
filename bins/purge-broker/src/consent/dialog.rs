@@ -23,8 +23,11 @@ const NEXT_HINT: &str = "Use Next to continue. The button that goes ahead is on 
 /// The pages of the dialog for `view`, in order. The primary button is on the last page only.
 pub fn pages(view: &ConsentView) -> Vec<Page> {
     let chunks = view.attention_pages();
+    // A holder line contains at most two sanitized names. Put twelve on a page so the native
+    // fallback can show every holder before offering the approval button.
+    let closing: Vec<_> = view.closing.chunks(12).collect();
     let total = view.attention.len();
-    let count = chunks.len().max(1);
+    let count = (closing.len() + chunks.len()).max(1);
     let icon = match view.icon {
         Icon::Shield => DialogIcon::Shield,
         Icon::Warning => DialogIcon::Warning,
@@ -37,11 +40,20 @@ pub fn pages(view: &ConsentView) -> Vec<Page> {
         if index == 0 {
             content.push_str(&view.summary.join("\n"));
         }
-        if let Some(chunk) = chunks.get(index) {
+        if let Some(chunk) = closing.get(index) {
             if !content.is_empty() {
                 content.push_str("\n\n");
             }
-            if count == 1 {
+            content.push_str(super::sheet::CLOSING_HEADING);
+            for entry in *chunk {
+                content.push('\n');
+                content.push_str(entry);
+            }
+        } else if let Some(chunk) = chunks.get(index - closing.len()) {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            if chunks.len() == 1 {
                 content.push_str(&format!("{MARK} Needs your attention ({total})"));
             } else {
                 content.push_str(&format!(

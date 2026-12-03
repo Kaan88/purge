@@ -31,6 +31,7 @@ use purge_exec::expiry::{ExpiringBackup, ExpiringItem, ExpiryId};
 use purge_exec::plan_in::{BoundItem, BoundPlan, confirm_hash, selection_hash};
 use purge_inventory::quiet::QuietCommand;
 use purge_model::exec::op::{ExecOp, OpId, Sha256Hex};
+use purge_model::exec::session::{Locker, LockerAction};
 use purge_model::{Band, Candidate, CandidateId, Category, Origin, Target};
 use purge_rpc::methods::{ConfirmCode, RestorePoint};
 
@@ -259,6 +260,8 @@ pub struct ConsentView {
     pub instruction: String,
     /// The lines at the top of the first page.
     pub summary: Vec<String>,
+    /// The complete list of instances whose shutdown this prompt may approve.
+    pub closing: Vec<String>,
     /// Every attention entry, never cut and never summarised.
     pub attention: Vec<Entry>,
     /// The first [`OTHER_SHOWN`] other items.
@@ -291,6 +294,34 @@ pub struct UninstallDrawn {
 }
 
 impl ConsentView {
+    /// Adds the broker's frozen list of eligible holders. Every line passes through the same
+    /// sanitizer as the program name and is required reading in the scrolling prompt.
+    pub fn show_closures(&mut self, holders: impl IntoIterator<Item = Locker>) {
+        self.closing = holders
+            .into_iter()
+            .map(|holder| {
+                let name = quote_line_name(&holder.name).text;
+                let pid = holder.pid;
+                match holder.service {
+                    Some(service) => format!(
+                        "{name} (service {}, PID {pid})",
+                        quote_line_name(&service).text
+                    ),
+                    None => format!("{name} (PID {pid})"),
+                }
+            })
+            .collect();
+        if !self.closing.is_empty() {
+            self.icon = Icon::Warning;
+            self.summary.push("Purge will ask Windows to close the programs and stop the services below. Unresponsive programs may be forced to close, and unsaved work may be lost.".into());
+            self.verification = Some(if self.attention.is_empty() {
+                "I reviewed the programs and services to close".into()
+            } else {
+                format!("I reviewed the programs and services to close and the items marked {MARK}")
+            });
+        }
+    }
+
     /// Whether this is an uninstall dialog drawn from exactly `command` and `quiet`. The handler asks
     /// right before it starts the command it is about to run, and again after the answer.
     pub fn describes_uninstall(&self, command: &QuietCommand, quiet: bool) -> bool {
@@ -329,6 +360,24 @@ impl ConsentView {
             && self.selection_hash == Some(plan.selection_hash())
             && self.counts.items + self.counts.skipped == plan.items().len() as u32
     }
+}
+
+/// Cleans holder names for the Leftovers and History pages too.
+pub(crate) fn safe_locker(locker: &Locker) -> Locker {
+    Locker {
+        pid: locker.pid,
+        name: super::text::shown_line_as(&locker.name, super::text::Kind::Name).text,
+        service: locker
+            .service
+            .as_ref()
+            .map(|name| super::text::shown_line_as(name, super::text::Kind::Name).text),
+    }
+}
+
+/// The UI's copy of a recorded outcome, with display-safe names.
+pub(crate) fn safe_locker_action(mut action: LockerAction) -> LockerAction {
+    action.locker = safe_locker(&action.locker);
+    action
 }
 
 /// Why no view could be built. The handler declines without showing anything.
@@ -1013,6 +1062,7 @@ fn assemble(head: Head, counts: Counts, rows: Vec<Row>) -> ConsentView {
         counts,
         plan_hash: head.hashes.map(|h| h.0),
         selection_hash: head.hashes.map(|h| h.1),
+        closing: Vec::new(),
         uninstall: None,
     }
 }
@@ -1462,6 +1512,7 @@ fn purge_view(
         counts,
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: None,
     })
 }
@@ -1575,6 +1626,7 @@ fn delete_now_view(
         counts,
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: None,
     })
 }
@@ -1739,6 +1791,7 @@ fn delete_backups_now_view(
         counts,
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: None,
     })
 }
@@ -1909,6 +1962,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
         counts: Counts::default(),
         plan_hash: None,
         selection_hash: None,
+        closing: Vec::new(),
         uninstall: Some(UninstallDrawn {
             command: command.clone(),
             quiet: facts.quiet,

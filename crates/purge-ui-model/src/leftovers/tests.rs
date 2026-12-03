@@ -78,6 +78,7 @@ fn complete(done: u32, vanished: u32) -> ExecResult {
         },
         held: Vec::new(),
         restore_point: RestorePointOutcome::NotRequested,
+        locker_actions: Vec::new(),
         timings: None,
         delete_after: None,
     }
@@ -680,6 +681,70 @@ fn waiting_state_shows_the_code_when_the_broker_dialog_is_up() {
 }
 
 #[test]
+fn the_holder_decision_precedes_execution_and_preserves_the_restart_undo() {
+    use purge_model::exec::session::{LockerAction, LockerDisposition};
+    use purge_rpc::methods::LockerOffer;
+
+    for close in [true, false] {
+        let mut broker = Broker::with_rows(vec![safe(1, true)]);
+        let mut model = scanned_default(&mut broker);
+        let mut planned = plan("A1B2-C3D4", Vec::new());
+        let locker = Locker {
+            pid: 42,
+            name: "Vendor Update Service".into(),
+            service: Some("VendorSvc".into()),
+        };
+        planned.lockers.push(LockerOffer {
+            locker: locker.clone(),
+            refusal: None,
+        });
+        model.move_items(RestorePoint::HighRisk);
+        assert!(model.on_plan_created(Ok(planned)).is_empty());
+        assert!(!model.prompt_up());
+        let [offer] = model.locker_offers().unwrap() else {
+            panic!("expected one service")
+        };
+        assert_eq!(
+            text::locker_offer(offer),
+            "Vendor Update Service (service VendorSvc, PID 42)"
+        );
+        assert_eq!(text::CLOSE_LOCKERS, "Close them and move");
+        assert_eq!(text::REBOOT_LOCKERS, "Move at the next restart instead");
+        let calls = model.choose_lockers(close);
+        let [
+            LeftoversCall::AllowForeground,
+            LeftoversCall::Execute(params),
+        ] = calls.as_slice()
+        else {
+            panic!("expected the broker prompt")
+        };
+        assert_eq!(params.close_lockers, close);
+        assert_eq!(params.restore_point, RestorePoint::HighRisk);
+        assert!(model.choose_lockers(!close).is_empty());
+        let mut result = complete(u32::from(close), 0);
+        if !close {
+            result.counts.pending_reboot = 1;
+            result.outcome = Outcome::Partial;
+        }
+        result.locker_actions.push(LockerAction {
+            locker,
+            start_time: 1,
+            ts_session: Some(0),
+            disposition: if close {
+                LockerDisposition::Graceful
+            } else {
+                LockerDisposition::NotClosed {
+                    reason: "Closure was not approved for this run".into(),
+                }
+            },
+        });
+        model.on_executed(Ok(result));
+        assert!(model.can_undo(), "a queued move can also be undone");
+        assert_eq!(model.locker_outcomes()[0].starts_with("Closed 1"), close);
+    }
+}
+
+#[test]
 fn quarantine_is_the_default_and_the_move_asks_for_no_delete() {
     let mut broker = Broker::with_rows(vec![safe(1, true)]);
     let mut model = scanned_default(&mut broker);
@@ -1169,6 +1234,7 @@ fn partial_result_shows_held_lockers_and_failures() {
                 }],
             }],
             restore_point: RestorePointOutcome::NotRequested,
+            locker_actions: Vec::new(),
             timings: None,
             delete_after: None,
         })
@@ -1644,6 +1710,7 @@ fn held_result() -> ExecResult {
             lockers: Vec::new(),
         }],
         restore_point: RestorePointOutcome::NotRequested,
+        locker_actions: Vec::new(),
         timings: None,
         delete_after: None,
     }

@@ -302,6 +302,8 @@ struct Called {
     plan: Arc<BoundPlan>,
     settings: ExecSettings,
     fingerprint: Arc<Fingerprint>,
+    lockers: Vec<purge_exec::close_lockers::Offer>,
+    close_lockers: bool,
 }
 
 /// The executor: records what it was given, can be held in flight, and answers a scripted output (or
@@ -313,6 +315,7 @@ struct FakeExec {
     holding: AtomicBool,
     started: Gate,
     completed: AtomicUsize,
+    previewed: Mutex<Vec<purge_exec::close_lockers::Offer>>,
 }
 
 impl FakeExec {
@@ -324,6 +327,7 @@ impl FakeExec {
             holding: AtomicBool::new(false),
             started: Gate::default(),
             completed: AtomicUsize::new(0),
+            previewed: Mutex::new(Vec::new()),
         })
     }
 
@@ -398,6 +402,10 @@ impl ExecBackend for FakeExec {
         FileTime(134_080_000_000_000_000)
     }
 
+    fn preview_lockers(&self, _: &Plan) -> Result<Vec<purge_exec::close_lockers::Offer>, String> {
+        Ok(self.previewed.lock().unwrap().clone())
+    }
+
     fn execute(
         &self,
         job: ExecJob,
@@ -407,6 +415,8 @@ impl ExecBackend for FakeExec {
             plan: job.plan.clone(),
             settings: job.settings.clone(),
             fingerprint: job.fingerprint.clone(),
+            lockers: job.lockers,
+            close_lockers: job.close_lockers,
         });
         self.started.open();
         let id = session_id();
@@ -650,6 +660,70 @@ fn answer_of(c: &Client) -> Value {
 
 fn execute_params(plan: &str, restore_point: &str) -> Value {
     json!({ "plan_id": plan, "restore_point": restore_point })
+}
+
+#[test]
+fn broker_prompts_for_only_the_frozen_eligible_holders() {
+    use purge_exec::close_lockers::Offer;
+    use purge_win::rm::{Locker, LockerKind};
+
+    let rig = Rig::start();
+    let c = rig.client();
+    let first = Locker {
+        pid: 42,
+        start_time: 17,
+        kind: LockerKind::Service,
+        restartable: false,
+        ts_session: Some(0),
+        status: 0,
+        service_name: Some("VendorSvc".into()),
+        app_name: "Vendor\u{202e}\nA\u{301}\u{301}\u{301}".into(),
+    };
+    *rig.exec.previewed.lock().unwrap() = vec![
+        Offer {
+            holder: first.clone(),
+            refusal: None,
+        },
+        Offer {
+            holder: Locker {
+                pid: 43,
+                app_name: "Critical sentinel".into(),
+                ..first.clone()
+            },
+            refusal: Some("Critical".into()),
+        },
+    ];
+    let p = planned(&rig, &c, &[broker_id()]);
+    rig.exec.previewed.lock().unwrap().clear();
+    c.send_line(&request(
+        5,
+        "plan.execute",
+        &json!({ "plan_id": p.plan, "restore_point": "off",
+        "close_lockers": true }),
+    ));
+    assert!(rig.consent.wait_open(SECS));
+    let text = text_of(&rig.consent.pages());
+    assert!(
+        text.contains(crate::consent::sheet::CLOSING_HEADING),
+        "{text}"
+    );
+    assert!(
+        text.contains(r"Vendor\u{202e}\u{a}A") && text.contains(r"\u{301}"),
+        "{text}"
+    );
+    assert!(
+        text.contains("VendorSvc") && text.contains("PID 42"),
+        "{text}"
+    );
+    assert!(!text.contains("Critical sentinel"), "{text}");
+    assert_eq!(rig.exec.calls(), 0);
+    rig.consent.answer(Answer::Approved);
+    let reply = answer_of(&c);
+    assert_eq!(reply["result"]["outcome"], "complete", "{reply}");
+    let calls = rig.exec.called.lock().unwrap();
+    assert!(calls[0].close_lockers);
+    assert!(calls[0].lockers[0].holder.same_instance(&first));
+    assert_eq!(calls[0].lockers[1].refusal.as_deref(), Some("Critical"));
 }
 
 /// Sends `plan.execute`, waits for its dialog, answers it, and returns the reply and the notifications.

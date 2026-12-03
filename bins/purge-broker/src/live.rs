@@ -418,6 +418,12 @@ impl Backend for LiveBackend {
                 .map(|e| e.state)
                 .unwrap_or_else(|| report::session_state(&read.state)),
             items,
+            locker_actions: read
+                .state
+                .locker_actions()
+                .cloned()
+                .map(crate::consent::view::safe_locker_action)
+                .collect(),
             trace: crate::history::trace_of(&read.state),
         })
     }

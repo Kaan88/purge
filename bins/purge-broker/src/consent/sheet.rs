@@ -16,6 +16,8 @@ use super::view::{ConsentView, Icon};
 
 /// The heading over the other items (the TaskDialog's "Show details" part).
 pub const OTHERS_HEADING: &str = "The other items";
+/// The holder list, required reading before the move is approved.
+pub const CLOSING_HEADING: &str = "Programs and services Purge may close";
 
 /// One line of the sheet's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +82,10 @@ pub fn attention_heading(total: usize) -> String {
 /// The sheet of `view`.
 pub fn sheet(view: &ConsentView) -> Sheet {
     let mut blocks: Vec<Block> = view.summary.iter().cloned().map(Block::Summary).collect();
+    if !view.closing.is_empty() {
+        blocks.push(Block::AttentionHeading(CLOSING_HEADING.to_owned()));
+        blocks.extend(view.closing.iter().cloned().map(Block::Attention));
+    }
     if !view.attention.is_empty() {
         blocks.push(Block::AttentionHeading(attention_heading(
             view.attention.len(),
@@ -198,6 +204,33 @@ mod tests {
     use super::super::samples;
     use super::super::text::drawable;
     use super::*;
+
+    #[test]
+    fn the_sheet_requires_review_of_sanitized_holder_names() {
+        use purge_model::exec::session::Locker;
+        let mut view = samples::all().remove(0).view;
+        view.show_closures([Locker {
+            pid: 41,
+            name: "Editor\u{202e}\nA\u{301}\u{301}\u{301}".into(),
+            service: Some("EditSvc\u{200b}".into()),
+        }]);
+        let sheet = sheet(&view);
+        assert!(sheet.verification.is_some());
+        assert!(
+            sheet
+                .blocks
+                .iter()
+                .any(|line| line.is_heading() && line.text() == CLOSING_HEADING)
+        );
+        assert!(
+            sheet
+                .blocks
+                .iter()
+                .any(|line| matches!(line, Block::Attention(text)
+            if text.contains(r"Editor\u{202e}\u{a}A") && text.contains(r"\u{301}")
+                && text.contains(r"EditSvc\u{200b}") && text.contains("PID 41")))
+        );
+    }
 
     /// TK-1 review S1: a code point the Segoe fonts draw as a blank glyph is escaped where the
     /// text enters the view, so the TaskDialog's pages and the toolkit's sheet both show it.

@@ -138,6 +138,7 @@ pub struct HistoryModel {
     /// M5-UI: the watch of the uninstaller of the session whose items were read last
     /// (`history.get`'s `trace`).
     items_trace: Option<(SessionId, purge_model::TraceSummary)>,
+    items_lockers: Vec<String>,
 }
 
 impl Default for HistoryModel {
@@ -171,6 +172,7 @@ impl HistoryModel {
             has_broker: false,
             broker_live: false,
             items_trace: None,
+            items_lockers: Vec::new(),
         }
     }
 
@@ -421,6 +423,8 @@ impl HistoryModel {
                     let alert = items.iter().any(HistoryEntry::has_alert);
                     self.items = Some(items);
                     self.items_trace = detail.trace.map(|t| (session.clone(), t));
+                    self.items_lockers =
+                        crate::leftovers::text::locker_outcomes(&detail.locker_actions);
                     if let Some(s) = self.session_mut(&session) {
                         s.has_alert = alert;
                     }

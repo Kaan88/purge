@@ -9,10 +9,11 @@
 //! ([`purge_exec::execute::execute_bound`]). Nothing is bound or derived a second time: the items the
 //! dialog listed are the items that run, and the dialog's code is the one `plan.create` gave the UI.
 //!
-//! The client sends a plan id and the restore-point setting (an enum). It sends no path, no item and
-//! no fingerprint. The session's fingerprint travels with the plan (frozen at `plan.create`) and the
-//! executor checks every selected service, task or firewall rule against it before it creates a
-//! session ([`purge_exec::plan_in::unbound_objects`]).
+//! The client sends a plan id, the restore-point setting and the two optional choices about closing
+//! holders and deleting quarantined items. The broker owns the paths, the holder identities and the
+//! fingerprint. The closure section comes from the plan's frozen discovery, and the executor queries
+//! the validated files again before it acts on any of those identities. The fingerprint vouches for
+//! selected service, task or firewall-rule removal before a session can be created.
 //!
 //! # What ends the request
 //!
@@ -65,6 +66,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use purge_exec::close_lockers::{self, Offer};
 use purge_exec::execute::{ExecError, ExecOutput, Progress as ExecProgress};
 use purge_exec::plan_in::{BoundPlan, ExecSettings};
 use purge_exec::prepare::{RestorePointSetting, RiskItem, risk_reasons};
@@ -105,6 +107,10 @@ pub struct ExecJob {
     pub settings: ExecSettings,
     /// The fingerprint of the scan the plan came from: the object binding.
     pub fingerprint: Arc<Fingerprint>,
+    /// The frozen holder list of the one-use plan, previously displayed by the broker.
+    pub lockers: Vec<Offer>,
+    /// Whether the consent included closing the eligible holders in that list.
+    pub close_lockers: bool,
 }
 
 /// The executor and the clock behind `plan.execute`. [`crate::exec_live::LiveExec`] is the real one;
@@ -112,6 +118,11 @@ pub struct ExecJob {
 pub trait ExecBackend: Send + Sync + 'static {
     /// The time the dialog's "restorable until" is counted from.
     fn now(&self) -> FileTime;
+
+    /// Read-only discovery for a frozen plan. Only the live broker queries the machine.
+    fn preview_lockers(&self, _plan: &Plan) -> Result<Vec<Offer>, String> {
+        Ok(Vec::new())
+    }
 
     /// Runs `job` ([`purge_exec::execute::execute_bound`]), telling `progress` what it does.
     ///
@@ -250,8 +261,16 @@ fn execute_plan<H: FlowHandler>(
         restore_point: restore_point_requested(&bound, setting),
         delete_after: params.delete_after,
     };
-    let consent = view::view(&bound, &facts)
+    let mut consent = view::view(&bound, &facts)
         .map_err(|e| ErrorObject::runtime(format!("the dialog cannot be built: {e}")))?;
+    if params.close_lockers {
+        consent.show_closures(
+            plan.lockers
+                .iter()
+                .filter(|offer| offer.refusal.is_none())
+                .map(|offer| close_lockers::display(&offer.holder)),
+        );
+    }
     if !consent.describes_plan(&bound) || consent.code != plan.code {
         return Err(ErrorObject::runtime(
             "the consent dialog does not describe this plan",
@@ -289,6 +308,8 @@ fn execute_plan<H: FlowHandler>(
             ..plan.settings.clone()
         },
         fingerprint: Arc::clone(&plan.fingerprint),
+        lockers: plan.lockers.clone(),
+        close_lockers: params.close_lockers,
     };
     ctx.mark(TimingName::ExecuteStart);
     let output = backend.execute(job, &progress).map_err(failure_error)?;
@@ -360,6 +381,12 @@ fn result_of(output: &ExecOutput, plan: &BoundPlan) -> ExecResult {
         session: output.session.clone(),
         counts: report.counts,
         held,
+        locker_actions: report
+            .locker_actions
+            .iter()
+            .cloned()
+            .map(view::safe_locker_action)
+            .collect(),
         restore_point: report.restore_point.clone(),
         timings: None,
         delete_after: None,
