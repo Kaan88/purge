@@ -157,7 +157,7 @@ struct State {
 
 /// M5-UI: the sample whose watch had gaps (Windows dropped events), a machine-wide NSIS install.
 const GAPS_SAMPLE: &str = "VLC media player";
-/// The Firefox sample has one held leftover, its install folder.
+/// The Firefox sample has one held plain file below its protected installation directory.
 pub(crate) const HELD_SAMPLE_ITEM: &str = "c-5a5a000000000001";
 /// Display name of that sample's holder.
 pub(crate) const SAMPLE_HOLDER: &str = "Firefox Update Service";
@@ -1042,10 +1042,12 @@ impl SampleBroker {
             .zip(made)
             .enumerate()
             .map(|(i, ((band, kind, category, fixed, size, pre), made))| {
-                let display = if fixed.is_empty() {
-                    made
+                let (kind, display) = if i == 0 && name.contains("Firefox") {
+                    ("file", format!(r"{folder}\update-helper.exe"))
+                } else if fixed.is_empty() {
+                    (*kind, made)
                 } else {
-                    fixed.to_string()
+                    (*kind, fixed.to_string())
                 };
                 json!({
                     "candidate_id": format!("c-5a5a{:012x}", i + 1),

@@ -305,6 +305,20 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
             }),
         }
     }
+    if view::closure_lines(
+        plan.lockers
+            .iter()
+            .filter(|offer| offer.refusal.is_none())
+            .map(|offer| close_lockers::display(&offer.holder)),
+    )
+    .is_none()
+    {
+        for offer in &mut plan.lockers {
+            if offer.refusal.is_none() {
+                offer.refusal = Some(view::CLOSURE_LIST_LIMIT.into());
+            }
+        }
+    }
     let lockers = plan
         .lockers
         .iter()

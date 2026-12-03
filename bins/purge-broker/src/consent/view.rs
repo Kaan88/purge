@@ -44,6 +44,38 @@ use super::text::{
 pub const PAGE_ENTRIES: usize = 40;
 /// Characters on one page of the attention list: a page closes early rather than grow beyond this.
 pub const PAGE_CHARS: usize = 12_000;
+const MAX_CLOSURE_ROWS: usize = 96;
+const MAX_CLOSURE_CHARS: usize = 4 * PAGE_CHARS;
+pub(crate) const CLOSURE_LIST_LIMIT: &str = "The security prompt cannot show the complete holder list. Locked files will use the restart fallback.";
+
+/// Builds the entire approval list, or refuses it before anything can be approved. Allow for the
+/// toolkit renderer writing out missing non-ASCII glyphs as escapes as well.
+pub(crate) fn closure_lines(holders: impl IntoIterator<Item = Locker>) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut chars = 0;
+    for locker in holders {
+        let name = quote_line_name(&locker.name);
+        let service = locker.service.as_deref().map(quote_line_name);
+        if name.flags.shortened || service.as_ref().is_some_and(|name| name.flags.shortened) {
+            return None;
+        }
+        let pid = locker.pid;
+        let name = name.text;
+        let line = match service {
+            Some(service) => format!("{name} (service {}, PID {pid})", service.text),
+            None => format!("{name} (PID {pid})"),
+        };
+        chars += 1 + line
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 10 })
+            .sum::<usize>();
+        if lines.len() == MAX_CLOSURE_ROWS || chars > MAX_CLOSURE_CHARS {
+            return None;
+        }
+        lines.push(line);
+    }
+    Some(lines)
+}
 /// Other (not attention) items named in the expanded information.
 pub const OTHER_SHOWN: usize = 100;
 /// Characters of the expanded information.
@@ -296,21 +328,13 @@ pub struct UninstallDrawn {
 impl ConsentView {
     /// Adds the broker's frozen list of eligible holders. Every line passes through the same
     /// sanitizer as the program name and is required reading in the scrolling prompt.
-    pub fn show_closures(&mut self, holders: impl IntoIterator<Item = Locker>) {
-        self.closing = holders
-            .into_iter()
-            .map(|holder| {
-                let name = quote_line_name(&holder.name).text;
-                let pid = holder.pid;
-                match holder.service {
-                    Some(service) => format!(
-                        "{name} (service {}, PID {pid})",
-                        quote_line_name(&service).text
-                    ),
-                    None => format!("{name} (PID {pid})"),
-                }
-            })
-            .collect();
+    pub fn show_closures(&mut self, holders: impl IntoIterator<Item = Locker>) -> bool {
+        self.closing.clear();
+        let Some(lines) = closure_lines(holders) else {
+            self.summary.push(CLOSURE_LIST_LIMIT.into());
+            return false;
+        };
+        self.closing = lines;
         if !self.closing.is_empty() {
             self.icon = Icon::Warning;
             self.summary.push("Purge will ask Windows to close the programs and stop the services below. Unresponsive programs may be forced to close, and unsaved work may be lost.".into());
@@ -320,6 +344,7 @@ impl ConsentView {
                 format!("I reviewed the programs and services to close and the items marked {MARK}")
             });
         }
+        !self.closing.is_empty()
     }
 
     /// Whether this is an uninstall dialog drawn from exactly `command` and `quiet`. The handler asks

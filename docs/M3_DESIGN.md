@@ -353,9 +353,9 @@ Errors (`error.data.kind`):
 
 ### 6.5 DTOs
 
-- The RPC types derive `schemars::JsonSchema` (already in the lock file). `xtask gen-dto` writes the schemas to
-  `ui/Purge.Client/Schema/` and runs NJsonSchema to write `ui/Purge.Client/Generated/`. `gen-dto --check` fails on
-  a difference.
+- The current RPC types derive `schemars::JsonSchema`. `xtask gen-dto` writes them to
+  `ui/Purge.Client/Schema/`, and `gen-dto --check` fails on a schema difference. The archived WinUI client keeps
+  the source-generation context for its own hand-written DTOs. Later RPC types have no corresponding C# classes.
 - C# reads with `System.Text.Json` source generation (AOT-safe).
 - Fixtures: one JSON file per request, result and notification under `crates/purge-rpc/fixtures/`. A Rust test and a
   C# test both read and write each one and compare.
@@ -383,7 +383,8 @@ Errors (`error.data.kind`):
    **Answer (user 2026-11-21):** Path check now (caller must run from the admin-only install directory); signature check added once a certificate exists.
 5. **Closing Leftovers holders.** The 2026-12-03 decision supersedes the 2026-11-21 report-only rule for Leftovers. Before sending `plan.execute`, the page names the programs and services using the selected files and folders, then offers Close them and move or Move at the next restart instead. The latter leaves every holder alone. The vendor-uninstall dialog and step retain their existing behavior.
    - `plan.create` binds the holder discovery to the broker's one-use plan. `plan.execute` receives a choice only. Its security prompt lists the eligible instances, marks the possibility of forced closure, and requires review of the sanitized names. PID, creation time, Windows session and service short name identify the approved target.
-   - After the run's path validation and restore-point preparation, it intersects a fresh file query with the approved list. Each shutdown session registers only one unique process and refuses any different or expanded target list. Restart Manager attempts graceful closure, then a forced pass on the still-held approved instances, and never restarts anything. Explorer, critical holders, Purge processes and unsafe or unverifiable service stops are excluded. The broker requests cancellation at the deadline and drains the Windows call before proceeding.
+   - After path validation and restore-point preparation, the executor refreshes file membership before each individual attempt. It queries administrator-only and writable paths separately and rechecks each file's identity after the query. Writable paths authorize only ordinary, unelevated processes of the authenticated user in the same Windows session at medium integrity or lower. Other holders need a verified administrator-only path. Explorer, critical holders, Purge processes and unsafe or unverifiable service stops are excluded.
+   - An approved service receives a single SCM stop after the live service PID is verified. The SCM refuses active dependents at dispatch. For ordinary apps, the graceful Restart Manager session registers one unique process and refuses a different or expanded target list. The forced pass uses only the verified process handle. If Restart Manager has not drained two seconds after cancellation, the journal records the outcome as unresolved and the Windows worker keeps its lease while the run continues. Restart Manager does not restart holders. If the complete holder list cannot fit in the consent prompt, closure is refused and the locked-file fallback applies.
    - The journal records shutdown attempts and outcomes before normal quarantine moves. Results and History show those outcomes. A locked plain file can use the existing undoable boot-time move, with the same checks for administrator-only ancestry and a same-volume destination. A locked whole directory stays held. Recovery and retry never repeat a shutdown attempt.
 6. **`SeRestorePrivilege` for undo's owner restore (R8b M1).** The plan says Purge never raises its own access for
    deletes. Allow the privilege for the one undo step that puts an owner back, or keep the known limit?
@@ -1048,7 +1049,7 @@ Icons: viewport-first batches of 24 px BGRA; the UI keeps one atlas file keyed b
 | request-shape test (T3) | walks the schema of every broker request type: only id newtypes, enums, booleans, integers |
 | pipe tests | a real named pipe, unelevated: first instance, DACL, wrong client pid, wrong creation time, three failures then exit |
 | `check-deps` rule 4, rewritten | (a) purge-exec is linked by purge-broker, and by purge-engine only with `rig-exec`; (b) purge-broker's tree has neither `fault-inject` nor `test-support`; (c) purge-engine's default tree has neither purge-exec nor `purge-win/write`; (d) nothing depends on purge-broker; (e) `SeRestorePrivilege` appears in one function of `purge-win` with one caller in `purge-exec` |
-| `gen-dto --check` | generated C# is current |
+| `gen-dto --check` | schemas match the current Rust RPC types |
 | `ui` step | `dotnet build` and `dotnet test ui/Purge.Client.Tests`. The SDK is looked up on PATH, then in `C:\Program Files\dotnet`. Without an SDK the step prints `skipped`, like `ui-strings`. `xtask ci --require-ui` fails instead; the gate uses it. |
 | `ui-strings` | already walks `ui/**/*.cs` and `ui/**/*.xaml` |
 

@@ -263,14 +263,13 @@ fn execute_plan<H: FlowHandler>(
     };
     let mut consent = view::view(&bound, &facts)
         .map_err(|e| ErrorObject::runtime(format!("the dialog cannot be built: {e}")))?;
-    if params.close_lockers {
-        consent.show_closures(
+    let close_lockers = params.close_lockers
+        && consent.show_closures(
             plan.lockers
                 .iter()
                 .filter(|offer| offer.refusal.is_none())
                 .map(|offer| close_lockers::display(&offer.holder)),
         );
-    }
     if !consent.describes_plan(&bound) || consent.code != plan.code {
         return Err(ErrorObject::runtime(
             "the consent dialog does not describe this plan",
@@ -309,7 +308,7 @@ fn execute_plan<H: FlowHandler>(
         },
         fingerprint: Arc::clone(&plan.fingerprint),
         lockers: plan.lockers.clone(),
-        close_lockers: params.close_lockers,
+        close_lockers,
     };
     ctx.mark(TimingName::ExecuteStart);
     let output = backend.execute(job, &progress).map_err(failure_error)?;

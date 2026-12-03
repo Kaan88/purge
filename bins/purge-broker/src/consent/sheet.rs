@@ -232,6 +232,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn holder_pages_fit_after_escaping_and_a_list_that_cannot_fit_is_refused() {
+        use purge_model::exec::session::Locker;
+        let names = |n| {
+            (1..=n).map(|pid| Locker {
+                pid,
+                name: format!("Service{}", "\u{202e}".repeat(46)),
+                service: Some(format!("Svc{}", "\u{202e}".repeat(46))),
+            })
+        };
+        let mut view = samples::all().remove(0).view;
+        assert!(view.show_closures(names(35)));
+        let pages = pages(&view);
+        assert!(
+            pages
+                .iter()
+                .filter(|page| page.content.contains(CLOSING_HEADING))
+                .count()
+                > 1
+        );
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.content.encode_utf16().count() <= super::super::view::PAGE_CHARS)
+        );
+        let contents = pages
+            .into_iter()
+            .map(|page| page.content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(contents.matches("(service \"").count(), 35);
+        let mut capped = samples::all().remove(0).view;
+        assert!(!capped.show_closures(names(90)));
+        assert!(capped.closing.is_empty());
+        assert!(
+            capped
+                .summary
+                .iter()
+                .any(|line| line == super::super::view::CLOSURE_LIST_LIMIT)
+        );
+        assert!(!capped.show_closures([Locker {
+            pid: 1,
+            name: "\u{202e}".repeat(200),
+            service: None
+        }]));
+    }
+
     /// TK-1 review S1: a code point the Segoe fonts draw as a blank glyph is escaped where the
     /// text enters the view, so the TaskDialog's pages and the toolkit's sheet both show it.
     #[test]

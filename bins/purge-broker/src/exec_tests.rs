@@ -674,7 +674,9 @@ fn broker_prompts_for_only_the_frozen_eligible_holders() {
         start_time: 17,
         kind: LockerKind::Service,
         restartable: false,
-        ts_session: Some(0),
+        // The backend has resolved this session from the process token; RM's service field can
+        // be unknown and is not used as the service identity.
+        ts_session: Some(7),
         status: 0,
         service_name: Some("VendorSvc".into()),
         app_name: "Vendor\u{202e}\nA\u{301}\u{301}\u{301}".into(),

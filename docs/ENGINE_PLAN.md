@@ -923,7 +923,7 @@ Purge never raises its own access (no take-ownership, no ACL edits, no SeBackup/
 ### 7.3 Prepare
 
 - The Leftovers discovery session registers validated plain files and a bounded walk of selected folders.
-- The broker can close a named app or stop a service after explicit Leftovers consent. Each shutdown session registers one consented process identity and verifies the resolved target. See M3_DESIGN answer 5.
+- The broker can close a named app or stop a service after explicit Leftovers consent. Graceful app closure registers a single verified process with Restart Manager. Forced closure uses a verified process handle. Service stops go through the SCM, which checks live dependents at dispatch. Writable paths authorize only ordinary same-user, same-session holders at medium integrity or lower. See M3_DESIGN answer 5.
 - Restore point in parallel when the policy requires one (§7.7).
 
 ### 7.4 Backup and storage integrity

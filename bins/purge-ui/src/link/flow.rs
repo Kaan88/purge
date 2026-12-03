@@ -923,6 +923,11 @@ mod tests {
         });
         let offer = &model.flow.leftovers.locker_offers().unwrap()[0];
         assert_eq!(offer.locker.name, crate::sample_broker::SAMPLE_HOLDER);
+        let held = crate::sample_broker::HELD_SAMPLE_ITEM.parse().unwrap();
+        assert_eq!(
+            model.flow.leftovers.item(&held).unwrap().kind,
+            purge_rpc::methods::ItemKind::File
+        );
         let r = model.flow.leftovers.choose_lockers(false);
         model.flow.ltake(r);
         until(&mut link, &mut model, "the result", |m| {
