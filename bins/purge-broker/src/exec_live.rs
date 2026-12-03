@@ -11,10 +11,11 @@
 //! end-to-end run is VM work.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use purge_engine::pipeline::{self, Sources};
 use purge_exec::act_typed::WinPackages;
-use purge_exec::close_lockers::{self, Closure, Offer};
+use purge_exec::close_lockers::{self, Closure, Offer, Shutdown};
 use purge_exec::execute::{ExecEnv, ExecOutput, Progress, execute_bound};
 use purge_exec::locked::SystemPendingRenames;
 use purge_exec::plan_in::{BoundPlan, GoneLists};
@@ -23,6 +24,7 @@ use purge_exec::storage::StorageRoots;
 use purge_guard::deny::DenyList;
 use purge_model::{FileTime, ProgramId};
 use purge_source::live::Live;
+use purge_win::rm::{Locker, ShutdownResult};
 
 use crate::execute::{ExecBackend, ExecFailure, ExecJob};
 use crate::live_host::{LiveObjects, live_deny_list};
@@ -33,12 +35,17 @@ use crate::plan::Plan;
 pub struct LiveExec {
     roots: StorageRoots,
     purge_dirs: Vec<String>,
+    client_session: Option<u32>,
 }
 
 impl LiveExec {
-    /// The executor over `roots`.
-    pub fn new(roots: StorageRoots, purge_dirs: Vec<String>) -> Self {
-        Self { roots, purge_dirs }
+    /// The executor over `roots`, with the session from the verified client's held process.
+    pub fn new(roots: StorageRoots, purge_dirs: Vec<String>, client_session: Option<u32>) -> Self {
+        Self {
+            roots,
+            purge_dirs,
+            client_session,
+        }
     }
 
     fn deny(&self, sources: Sources<'_>, plan: &BoundPlan) -> Result<DenyList, String> {
@@ -53,6 +60,34 @@ impl LiveExec {
             .collect();
         live_deny_list(sources, self.roots.data_root(), &self.purge_dirs, &owners)
             .map(|(deny, _)| deny)
+    }
+}
+
+impl Shutdown for LiveExec {
+    fn identify(&self, holder: &mut Locker) -> bool {
+        RestartManager.identify(holder)
+            && holder.ts_session.is_some()
+            && holder.ts_session == self.client_session
+    }
+
+    fn refusal(&self, holder: &Locker) -> Option<String> {
+        RestartManager.refusal(holder)
+    }
+
+    fn shutdown(
+        &self,
+        holder: &Locker,
+        force: bool,
+        admin_tree: bool,
+        timeout: Duration,
+    ) -> ShutdownResult {
+        if !admin_tree && (holder.ts_session.is_none() || holder.ts_session != self.client_session)
+        {
+            return ShutdownResult::Unconfirmed(
+                "The holder's Windows session could not be matched to the client".into(),
+            );
+        }
+        RestartManager.shutdown(holder, force, admin_tree, timeout)
     }
 }
 
@@ -84,7 +119,7 @@ impl ExecBackend for LiveExec {
             &self.roots,
             deny,
             &RestartManager,
-            &RestartManager,
+            self,
         )
     }
 
@@ -118,7 +153,7 @@ impl ExecBackend for LiveExec {
         env.closure = Some(Closure {
             offers: &job.lockers,
             close: job.close_lockers,
-            backend: &lockers,
+            backend: self,
         });
         env.progress = Some(progress);
         execute_bound(job.plan, settings, &job.fingerprint, env, SystemRestore)

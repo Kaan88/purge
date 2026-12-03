@@ -274,7 +274,7 @@ mod tests {
         );
         assert!(!capped.show_closures([Locker {
             pid: 1,
-            name: "\u{202e}".repeat(200),
+            name: "\u{202e}".repeat(super::super::text::LINE_COST + 1),
             service: None
         }]));
     }

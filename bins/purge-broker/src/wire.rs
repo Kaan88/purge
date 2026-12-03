@@ -149,6 +149,14 @@ impl ProcessParent {
         }
         Ok(ProcessParent(process))
     }
+
+    /// Windows session of the process the broker checks as its only pipe peer.
+    pub fn session_id(&self) -> Option<u32> {
+        purge_win::token::Token::of_process(&self.0)
+            .ok()?
+            .session_id()
+            .ok()
+    }
 }
 
 impl Parent for ProcessParent {
