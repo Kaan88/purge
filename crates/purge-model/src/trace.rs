@@ -227,6 +227,18 @@ pub struct TraceOmitted {
     pub cleared: u64,
 }
 
+/// The first reason a watch stopped attributing file removals and renames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAttributionStop {
+    /// A file event could not be parsed.
+    Unparsed,
+    /// A creating or moving file event's path could not be resolved.
+    Unresolved,
+    /// A tracking limit refused an entry.
+    Cap,
+}
+
 /// File attribution limits observed during a watch.
 /// Older diagnostic members can be ignored because they supply no attribution evidence.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -236,13 +248,18 @@ pub struct TraceDiagnostics {
     /// File events that failed parsing and disabled file removals and rename evidence.
     #[serde(default)]
     pub unparsed_file_events: u64,
+    /// Why subsequent file removal and rename evidence was suppressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_attribution_stopped: Option<FileAttributionStop>,
 }
 
 impl TraceDiagnostics {
-    /// Whether the watch encountered neither limit.
+    /// Whether the watch encountered no file attribution limits.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.unreadable_file_keys == 0 && self.unparsed_file_events == 0
+        self.unreadable_file_keys == 0
+            && self.unparsed_file_events == 0
+            && self.file_attribution_stopped.is_none()
     }
 }
 

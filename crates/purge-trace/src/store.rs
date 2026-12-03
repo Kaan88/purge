@@ -103,7 +103,17 @@ impl Index {
     /// The record of `items` whose target is (`key`, `path`).
     #[must_use]
     pub fn find<T: Chained>(&self, items: &[T], key: bool, path: &str) -> Option<u32> {
-        let mut at = *self.heads.get(&self.hash(key, path))?;
+        self.find_hashed(items, key, path, self.hash(key, path))
+    }
+
+    fn find_hashed<T: Chained>(
+        &self,
+        items: &[T],
+        key: bool,
+        path: &str,
+        hash: u64,
+    ) -> Option<u32> {
+        let mut at = *self.heads.get(&hash)?;
         while let Some(item) = items.get(at as usize) {
             let t = item.target();
             if matches!(t, TraceTarget::RegKey { .. }) == key && eq_fold(t.path(), path) {
@@ -112,6 +122,37 @@ impl Index {
             at = item.next();
         }
         None
+    }
+
+    /// Checks a DOS path and its whole-component ancestors against an append-only snapshot.
+    /// Hash each component once, even when the path has thousands of separators.
+    pub fn contains_path_or_ancestor<T: Chained>(
+        &self,
+        items: &[T],
+        path: &str,
+        before: usize,
+    ) -> bool {
+        if before == 0 {
+            return false;
+        }
+        let contains = |prefix, hash| {
+            self.find_hashed(items, false, prefix, hash)
+                .is_some_and(|ix| (ix as usize) < before)
+        };
+        let mut h = self.state.build_hasher();
+        false.hash(&mut h);
+        for (at, ch) in path.char_indices() {
+            if ch == '\\' && at > 2 && contains(&path[..at], h.finish()) {
+                return true;
+            }
+            for folded in ch.to_lowercase() {
+                folded.hash(&mut h);
+            }
+            if at == 2 && ch == '\\' && contains(&path[..3], h.finish()) {
+                return true;
+            }
+        }
+        contains(path, h.finish())
     }
 
     /// Makes record `ix` the head of its chain; gives the old head, for the record's `next`.

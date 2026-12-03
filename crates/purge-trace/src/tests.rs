@@ -4,8 +4,8 @@
 use std::cell::{Cell, RefCell};
 
 use purge_model::{
-    FileTime, MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceDoc, TraceReason, TraceRoute, TraceState,
-    TraceTarget,
+    FileAttributionStop, FileTime, MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceDoc, TraceReason,
+    TraceRoute, TraceState, TraceTarget,
 };
 use serde_json::json;
 
@@ -405,6 +405,7 @@ fn renames_probe_only_a_known_previous_name() {
         fixture::name(ROOT, 7, &v(r"Tool\a.dll")),
         fixture::name(ROOT, 8, &v(r"Tool\b.dll")),
         fixture::rename(ROOT, 8, &v(r"Temp\b.dll")),
+        fixture::name(ROOT, 8, &v(r"Temp\b.dll")),
         // A foreign name event does not supply the old path, and a name event after the
         // rename cannot retroactively supply it either.
         fixture::name(OTHER, 9, &v(r"Tool\foreign.dll")),
@@ -424,6 +425,28 @@ fn renames_probe_only_a_known_previous_name() {
     assert_eq!(doc.cleared[0].removed, 1);
     assert_eq!(doc.unresolved, 0);
     assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn a_foreign_delete_cancels_a_rename_without_source_credit() {
+    let source = v(r"Tool\A");
+    let destination = v(r"Temp\D");
+    let pending = [
+        fixture::name(ROOT, 7, &source),
+        fixture::rename(ROOT, 7, &destination),
+    ];
+    assert!(run(&pending, 0).cleared.is_empty()); // No confirmation before the watch ended.
+    let [named, rename] = pending;
+    let events = [
+        named,
+        rename,
+        fixture::delete(OTHER, 7, &source),
+        fixture::name(ROOT, 7, &destination),
+    ];
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        panic!("the foreign deletion must not queue a probe for {t:?}");
+    });
+    assert!(doc.created.is_empty() && doc.cleared.is_empty());
 }
 
 #[test]
@@ -744,6 +767,7 @@ fn renaming_a_preexisting_directory_cannot_admit_a_child_by_rule_b() {
         &[
             fixture::name(ROOT, 7, &source),
             fixture::rename(ROOT, 7, &dest),
+            fixture::name(ROOT, 7, &dest),
             fixture::start(ROOT, FOX, 80, ROOT, &format!(r"{dest}\unrelated.exe")),
             fixture::new_file(FOX, &v(r"Users\u\unrelated.txt"), false),
         ],
@@ -785,6 +809,7 @@ fn a_later_move_into_the_source_path_does_not_hide_the_original_removal() {
         fixture::rename(ROOT, 7, &destination),
         fixture::rename(ROOT, 8, &source),
         fixture::name_delete(ROOT, 7, &source),
+        fixture::name(ROOT, 7, &destination),
         fixture::delete(ROOT, 8, &source),
     ];
     let probes = Cell::new(0);
@@ -799,6 +824,57 @@ fn a_later_move_into_the_source_path_does_not_hide_the_original_removal() {
     assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
     assert_eq!(doc.cleared[0].removed, 1);
     assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn deleting_under_a_moved_in_or_created_directory_does_not_count() {
+    let source = v(r"Old\Folder");
+    let destination = v(r"Temp\D");
+    let events = [
+        fixture::name(ROOT, 7, &source),
+        fixture::rename(ROOT, 7, &destination),
+        fixture::name(ROOT, 7, &destination),
+        fixture::delete(ROOT, 8, &v(r"TEMP\d\p")),
+        fixture::new_file(ROOT, &v(r"Tool\made"), true),
+        fixture::delete(ROOT, 9, &v(r"Tool\MADE\sub\p")),
+        // A matching component prefix is required.
+        fixture::delete(ROOT, 10, &v(r"Temp\D-other\p")),
+    ];
+    let probes = RefCell::new(Vec::new());
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        probes.borrow_mut().push(t.path().to_owned());
+        false
+    });
+    assert_eq!(
+        probes.into_inner(),
+        [r"C:\Old\Folder", r"C:\Temp\D-other\p"]
+    );
+    assert_eq!(doc.cleared.len(), 2);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Old");
+    assert_eq!(doc.cleared[1].target.path(), r"C:\Temp\D-other");
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn an_unresolved_creation_or_move_blocks_later_file_removal() {
+    let unmappable = r"\??\C:\Temp\D";
+    let destination = v(r"Temp\D");
+    for unresolved in [
+        fixture::rename(ROOT, 7, unmappable),
+        fixture::new_file(ROOT, unmappable, false),
+        fixture::link(ROOT, 7, unmappable),
+    ] {
+        let events = [unresolved, fixture::delete(ROOT, 7, &destination)];
+        let doc = reduce(config(), events.iter().map(Ev::raw), 0, &all_gone);
+        assert!(doc.created.is_empty() && doc.cleared.is_empty());
+        assert_eq!((doc.unparsed, doc.unresolved), (0, 2));
+        assert_eq!(
+            doc.diagnostics.file_attribution_stopped,
+            Some(FileAttributionStop::Unresolved)
+        );
+        assert_eq!(doc.state, TraceState::WatchedWithGaps);
+        assert_eq!(doc.validate(), Ok(()));
+    }
 }
 
 #[test]
@@ -1143,26 +1219,31 @@ fn a_full_rename_source_cache_leaves_room_for_changes() {
     assert_eq!(reducer.memory_used(), one_name);
 
     let refused_key = (MAX_FILE_NAME_MEMORY / one_name + 1) as u64;
-    for key in 2..=refused_key {
+    for key in 2..refused_key {
         event.payload[..8].copy_from_slice(&key.to_le_bytes());
         reducer.push(&event.raw());
     }
     assert!(reducer.memory_used() <= MAX_FILE_NAME_MEMORY);
     assert!(reducer.memory_used() + one_name > MAX_FILE_NAME_MEMORY);
-    // This destination costs at least as much as a cached source. It takes priority over
-    // those names when there is no room for both.
+    event.payload[..8].copy_from_slice(&refused_key.to_le_bytes());
+    reducer.push(&event.raw());
     reducer.push(&fixture::rename(ROOT, refused_key, &long).raw());
     reducer.push(&fixture::new_file(ROOT, &v(r"Tool\new.dll"), false).raw());
     reducer.push(&fixture::delete(ROOT, 1, &v(r"Tool\old.dll")).raw());
     let doc = reducer.finish(0, &|t| {
-        assert_eq!(t.path(), r"C:\Tool\old.dll");
-        false
+        panic!("a refused cache entry must block the probe for {t:?}")
     });
-    assert_eq!((doc.state, doc.unresolved), (TraceState::Watched, 0));
+    assert_eq!(
+        (doc.state, doc.unresolved),
+        (TraceState::WatchedWithGaps, 1)
+    );
+    assert_eq!(
+        doc.diagnostics.file_attribution_stopped,
+        Some(FileAttributionStop::Cap)
+    );
     assert_eq!(doc.created.len(), 1);
     assert_eq!(doc.created[0].target.path(), r"C:\Tool\new.dll");
-    assert_eq!(doc.cleared.len(), 1);
-    assert_eq!(doc.cleared[0].removed, 1);
+    assert!(doc.cleared.is_empty());
     assert_eq!(doc.validate(), Ok(()));
 }
 
@@ -1189,6 +1270,7 @@ fn evicted_sources_are_uncounted_and_later_cached_sources_still_work() {
         fixture::name(ROOT, 9, &v(r"Tool\cached")),
         fixture::rename(ROOT, 9, &v(r"Temp\cached")),
         fixture::name_delete(ROOT, 9, &v(r"Tool\cached")),
+        fixture::name(ROOT, 9, &v(r"Temp\cached")),
     ] {
         reducer.push(&event.raw());
     }
@@ -1235,9 +1317,37 @@ fn a_full_moved_in_cache_cannot_overstate_file_removals() {
         (doc.state, doc.unresolved),
         (TraceState::WatchedWithGaps, 1)
     );
+    assert_eq!(
+        doc.diagnostics.file_attribution_stopped,
+        Some(FileAttributionStop::Cap)
+    );
     assert_eq!(doc.created.len(), 1);
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].target.path(), r"HKLM\SOFTWARE\Vendor");
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn the_created_entry_cap_cannot_turn_a_member_creation_into_a_preexisting_removal() {
+    use crate::reduce::MAX_TRACKED;
+
+    let mut reducer = Reducer::new(config());
+    for i in 0..MAX_TRACKED {
+        let path = v(&format!(r"Tool\created-{i}"));
+        reducer.push(&fixture::new_file(ROOT, &path, false).raw());
+    }
+    let refused = v(r"Tool\refused");
+    reducer.push(&fixture::new_file(ROOT, &refused, false).raw());
+    reducer.push(&fixture::delete(ROOT, 7, &refused).raw());
+    let doc = reducer.finish(0, &all_gone);
+    assert!(doc.cleared.is_empty());
+    assert!(doc.omitted.created > 0);
+    assert_eq!(doc.unresolved, 1);
+    assert_eq!(
+        doc.diagnostics.file_attribution_stopped,
+        Some(FileAttributionStop::Cap)
+    );
+    assert_eq!(doc.state, TraceState::WatchedWithGaps);
     assert_eq!(doc.validate(), Ok(()));
 }
 
@@ -1565,6 +1675,7 @@ fn pending_removals_bound_the_number_of_end_of_watch_probes() {
     for i in MAX_REMOVALS - 1..=MAX_REMOVALS {
         reducer.push(&fixture::name(ROOT, i as u64, &v(&format!(r"leftovers\{i}"))).raw());
         reducer.push(&fixture::rename(ROOT, i as u64, &v(&format!(r"moved\{i}"))).raw());
+        reducer.push(&fixture::name(ROOT, i as u64, &v(&format!(r"moved\{i}"))).raw());
     }
     let probes = Cell::new(0);
     let doc = reducer.finish(0, &|_| {

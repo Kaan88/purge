@@ -9,16 +9,16 @@
 //!   same-key `NameCreate` from the renaming process and thread.
 //! - `cleared`: the direct parent of each file, directory, key or value the tree removed, with how
 //!   many distinct direct children went. Each `DeletePath` of class 13 or 64 is a request,
-//!   regardless of `ExtraInformation`. A rename source must come from an earlier member
-//!   `NameCreate` cached for its file key. A following `NameDelete` from the same process and
-//!   thread must agree with the cache. A file, directory or key
+//!   regardless of `ExtraInformation`. A confirmed rename can remove a source from an earlier
+//!   member `NameCreate` cached for its file key. A following `NameDelete` from the same process
+//!   and thread must agree with the cache. A file, directory or key
 //!   counts only if the end-of-watch probe proves it absent ([`Reducer::finish`]). A value counts
 //!   when its `DeleteValueKey` succeeded. A target the tree created or moved into place does not
 //!   contribute to `cleared` when it is removed later.
 //! - Known coverage limit: delete-on-close and `cmd del` can remove files without a `DeletePath`
 //!   event (VM build 26100.1742). Such removals are invisible to the watch.
-//! - An unparsed file event disables rename evidence and subsequent file removals for the rest of
-//!   the watch. For foreign events, only an unreadable file key can trigger this rule.
+//! - An unparsed file event, unresolved creation or move path, or tracking refusal disables rename
+//!   evidence and subsequent file removals. Only the key is examined on foreign file events.
 //!
 //! Nothing is taken out of `created` when a later event removes it: `X-TRACE` keeps an entry only
 //! while its target exists.
@@ -52,8 +52,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use purge_model::{
-    MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceCleared, TraceCreated, TraceDiagnostics, TraceDoc,
-    TraceOmitted, TraceReason, TraceRoute, TraceSchema, TraceState, TraceTarget,
+    FileAttributionStop, MAX_TRACE_BYTES, MAX_TRACE_ENTRIES, TraceCleared, TraceCreated,
+    TraceDiagnostics, TraceDoc, TraceOmitted, TraceReason, TraceRoute, TraceSchema, TraceState,
+    TraceTarget,
 };
 
 use crate::decode::{Event, FileEventKey, decode, file_event_key};
@@ -172,22 +173,18 @@ struct RenameSource {
 
 #[derive(Debug)]
 struct PendingRename {
-    destination: Option<TraceTarget>,
+    destination: TraceTarget,
     pid: u32,
     tid: u32,
     by: Arc<str>,
-    /// When absent, NameDelete has established a created source and only NameCreate can follow.
-    source: Option<RenameSource>,
+    source: RenameSource,
+    saw_name_delete: bool,
     creation: Option<FileCreation>,
 }
 
 impl PendingRename {
     fn cost(&self) -> usize {
-        Mem::cost(self.destination.as_ref().map_or("", TraceTarget::path))
-            + self
-                .source
-                .as_ref()
-                .map_or(0, |source| Mem::cost(source.target.path()))
+        Mem::cost(self.destination.path()) + Mem::cost(self.source.target.path())
     }
 }
 
@@ -222,13 +219,11 @@ pub struct Reducer {
     /// Latest member `NameCreate` by kernel file key, charged to the shared budget.
     file_names: HashMap<u64, CachedFile>,
     pending_file_creation: Option<PendingFileCreation>,
-    /// Renames waiting for the next event of their file key. Key order makes finish deterministic.
+    /// Renames waiting for confirmation on their file key.
     pending_renames: BTreeMap<u64, PendingRename>,
     diagnostics: TraceDiagnostics,
     moved_in: Vec<MovedIn>,
     moved_in_ix: Index,
-    /// Subsequent file removals may be of a rename destination we could not retain.
-    untracked_moves: bool,
     /// Shared charge for the source names and moved-in paths.
     file_name_bytes: usize,
     unparsed: u64,
@@ -260,7 +255,6 @@ impl Reducer {
             diagnostics: TraceDiagnostics::default(),
             moved_in: Vec::new(),
             moved_in_ix: Index::default(),
-            untracked_moves: false,
             file_name_bytes: 0,
             unparsed: 0,
             unresolved: 0,
@@ -367,11 +361,14 @@ impl Reducer {
                 self.tree.on_stop(pid, create_time);
             }
             (Event::FileName { file_key, name }, Some(by)) => {
-                if self.diagnostics.unparsed_file_events == 0
+                if self.diagnostics.file_attribution_stopped.is_none()
                     && file_key != 0
                     && let Some(target) = self.mapped_file(name.as_deref())
-                    && self.charge_file_name(Mem::cost(target.path()))
                 {
+                    if !self.charge_file_name(Mem::cost(target.path())) {
+                        self.stop_file_attribution(FileAttributionStop::Cap);
+                        return;
+                    }
                     let creation = inherited.or_else(|| {
                         let pending = pending_creation?;
                         let created = self.created.get(pending.created as usize)?;
@@ -393,12 +390,17 @@ impl Reducer {
         self.unparsed = self.unparsed.saturating_add(1);
         if raw.provider == KERNEL_FILE {
             // A file event we could not interpret may hide a move or a key reuse.
-            if self.diagnostics.unparsed_file_events == 0 {
-                self.discard_rename_tracking();
-                self.untracked_moves = true;
-            }
+            self.stop_file_attribution(FileAttributionStop::Unparsed);
             self.diagnostics.unparsed_file_events =
                 self.diagnostics.unparsed_file_events.saturating_add(1);
+        }
+    }
+
+    fn stop_file_attribution(&mut self, reason: FileAttributionStop) {
+        if self.diagnostics.file_attribution_stopped.is_none() {
+            self.diagnostics.file_attribution_stopped = Some(reason);
+            self.discard_rename_tracking();
+            self.pending_file_creation = None;
         }
     }
 
@@ -411,11 +413,11 @@ impl Reducer {
                 issuing_tid,
                 path,
             } => {
-                if self.issued_here(issuing_tid, tid)
-                    && let Some(target) = self.file_target(path.as_deref())
+                if let Some(target) = self.creating_file_target(path.as_deref())
+                    && self.issued_here(issuing_tid, tid)
                     && let Some(created) = self.add_created(target, Arc::clone(&by))
                     && file_object != 0
-                    && self.diagnostics.unparsed_file_events == 0
+                    && self.diagnostics.file_attribution_stopped.is_none()
                 {
                     self.pending_file_creation = Some(PendingFileCreation {
                         created,
@@ -431,10 +433,10 @@ impl Reducer {
             Event::FileLink {
                 issuing_tid, path, ..
             } => {
-                if self.issued_here(issuing_tid, tid) {
-                    if let Some(target) = self.file_target(path.as_deref()) {
-                        self.add_created(target, by);
-                    }
+                if let Some(target) = self.creating_file_target(path.as_deref())
+                    && self.issued_here(issuing_tid, tid)
+                {
+                    self.add_created(target, by);
                 }
             }
             Event::FileDelete {
@@ -466,10 +468,11 @@ impl Reducer {
                     });
                     cached
                 });
-                if !self.issued_here(issuing_tid, tid) {
-                    return;
+                if let Some(destination) = self.creating_file_target(path.as_deref())
+                    && self.issued_here(issuing_tid, tid)
+                {
+                    self.begin_rename(raw, file_key, cached, destination, by);
                 }
-                self.begin_rename(raw, file_key, cached, path.as_deref(), by);
             }
             Event::KeyOpen {
                 create,
@@ -499,7 +502,9 @@ impl Reducer {
                         self.add_created(target, by);
                     }
                 }
-                self.keys.insert(key_object, name, &mut self.mem);
+                if !self.keys.insert(key_object, name, &mut self.mem) {
+                    self.stop_file_attribution(FileAttributionStop::Cap);
+                }
             }
             Event::KeyDelete {
                 key_object,
@@ -563,24 +568,21 @@ impl Reducer {
         raw: &RawEvent<'_>,
         key: u64,
         cached: Option<CachedFile>,
-        destination: Option<&str>,
+        destination: TraceTarget,
         by: Arc<str>,
     ) {
         let moved_in_count = self.moved_in.len();
-        let destination = self.file_target(destination);
-        if let Some(destination) = &destination {
-            if cached
-                .as_ref()
-                .is_some_and(|source| eq_fold(source.target.path(), destination.path()))
-            {
-                return;
-            }
-            self.remember_moved_in(destination.clone());
+        if cached
+            .as_ref()
+            .is_some_and(|source| eq_fold(source.target.path(), destination.path()))
+        {
+            return;
         }
+        self.remember_moved_in(destination.clone());
         let Some(cached) = cached else {
             return;
         };
-        if self.diagnostics.unparsed_file_events != 0 || key == 0 {
+        if self.diagnostics.file_attribution_stopped.is_some() || key == 0 {
             return;
         }
         let rename = PendingRename {
@@ -588,15 +590,18 @@ impl Reducer {
             pid: raw.pid,
             tid: raw.tid,
             by,
-            source: Some(RenameSource {
+            source: RenameSource {
                 target: cached.target,
                 created_count: self.created.len(),
                 moved_in_count,
-            }),
+            },
+            saw_name_delete: false,
             creation: cached.creation,
         };
         if self.charge_file_name(rename.cost()) {
             self.pending_renames.insert(key, rename);
+        } else {
+            self.stop_file_attribution(FileAttributionStop::Cap);
         }
     }
 
@@ -613,52 +618,48 @@ impl Reducer {
         let own_thread = raw.pid == rename.pid
             && raw.tid == rename.tid
             && member.is_some_and(|image| Arc::ptr_eq(image, &rename.by));
-        if let Some(source) = rename.source.take() {
-            let name_delete = raw.id == FILE_NAME_DELETE;
-            if name_delete {
-                let agrees = if own_thread && let Some(Event::FileNameDelete { name, .. }) = event {
-                    self.mapped_file(name.as_deref())
-                        .is_some_and(|deleted| eq_fold(deleted.path(), source.target.path()))
-                } else {
-                    false
-                };
-                if !agrees {
-                    self.refund_file_names(charge);
-                    return None;
-                }
-            }
-            if rename.creation.is_none() && !self.was_created(&source.target, source.created_count)
-            {
-                self.refund_file_names(charge);
-                self.remove_existing(source.target, rename.by, source.moved_in_count);
-                return None;
-            }
-            if name_delete && rename.creation.is_some() && rename.destination.is_some() {
-                // Keep the destination's original charge while waiting for NameCreate.
-                self.refund_file_names(charge - rename.cost());
-                self.pending_renames.insert(key, rename);
-                return None;
-            }
+        if !own_thread {
+            self.refund_file_names(charge);
+            return None;
+        }
+        if !rename.saw_name_delete
+            && let Some(Event::FileNameDelete { name, .. }) = event
+            && let Some(deleted) = self.mapped_file(name.as_deref())
+            && eq_fold(deleted.path(), rename.source.target.path())
+        {
+            rename.saw_name_delete = true;
+            self.pending_renames.insert(key, rename);
+            return None;
         }
         self.refund_file_names(charge);
-        if own_thread
-            && let Some(creation) = rename.creation
-            && let Some(destination) = rename.destination
-            && let Some(Event::FileName { name, .. }) = event
+        if let Some(Event::FileName { name, .. }) = event
             && let Some(target) = self.mapped_file(name.as_deref())
-            && eq_fold(target.path(), destination.path())
+            && eq_fold(target.path(), rename.destination.path())
         {
-            self.add_created(destination, rename.by);
-            Some(creation)
-        } else {
-            None
+            if let Some(creation) = rename.creation {
+                self.add_created(rename.destination, rename.by);
+                return Some(creation);
+            }
+            if !self.was_created(&rename.source.target, rename.source.created_count) {
+                self.remove_existing(
+                    rename.source.target,
+                    rename.by,
+                    rename.source.moved_in_count,
+                );
+            }
         }
+        None
     }
 
     fn was_created(&self, target: &TraceTarget, created_count: usize) -> bool {
-        self.created_ix
-            .find(&self.created, is_key(target), target.path())
-            .is_some_and(|ix| (ix as usize) < created_count)
+        if is_key(target) {
+            self.created_ix
+                .find(&self.created, true, target.path())
+                .is_some_and(|ix| (ix as usize) < created_count)
+        } else {
+            self.created_ix
+                .contains_path_or_ancestor(&self.created, target.path(), created_count)
+        }
     }
 
     fn discard_rename_tracking(&mut self) {
@@ -694,7 +695,7 @@ impl Reducer {
     }
 
     fn remember_moved_in(&mut self, target: TraceTarget) {
-        if self.untracked_moves
+        if self.diagnostics.file_attribution_stopped.is_some()
             || self
                 .moved_in_ix
                 .find(&self.moved_in, false, target.path())
@@ -712,7 +713,7 @@ impl Reducer {
             // a later removal look like positive evidence, so give these paths priority.
             self.discard_rename_tracking();
             if !self.charge_file_name(cost) {
-                self.untracked_moves = true;
+                self.stop_file_attribution(FileAttributionStop::Cap);
                 return;
             }
         }
@@ -732,6 +733,14 @@ impl Reducer {
         let target = self.mapped_file(name);
         if target.is_none() {
             self.unresolve();
+        }
+        target
+    }
+
+    fn creating_file_target(&mut self, name: Option<&str>) -> Option<TraceTarget> {
+        let target = self.file_target(name);
+        if target.is_none() {
+            self.stop_file_attribution(FileAttributionStop::Unresolved);
         }
         target
     }
@@ -767,6 +776,7 @@ impl Reducer {
         }
         if self.created.len() >= MAX_TRACKED || !self.mem.charge(Mem::cost(target.path())) {
             self.over_created = self.over_created.saturating_add(1);
+            self.stop_file_attribution(FileAttributionStop::Cap);
             return None;
         }
         let ix = self.created.len() as u32;
@@ -786,6 +796,7 @@ impl Reducer {
         }
         if self.containers.len() >= MAX_TRACKED || !self.mem.charge(Mem::cost(target.path())) {
             self.over_cleared = self.over_cleared.saturating_add(1);
+            self.stop_file_attribution(FileAttributionStop::Cap);
             return None;
         }
         let ix = self.containers.len() as u32;
@@ -810,10 +821,11 @@ impl Reducer {
     fn remove_existing(&mut self, target: TraceTarget, by: Arc<str>, moved_in_count: usize) {
         let key = is_key(&target);
         if !key
-            && self
-                .moved_in_ix
-                .find(&self.moved_in, false, target.path())
-                .is_some_and(|ix| (ix as usize) < moved_in_count)
+            && self.moved_in_ix.contains_path_or_ancestor(
+                &self.moved_in,
+                target.path(),
+                moved_in_count,
+            )
         {
             return;
         }
@@ -824,8 +836,13 @@ impl Reducer {
         {
             return;
         }
-        if (!key && self.untracked_moves) || self.removals.len() >= MAX_REMOVALS {
+        if !key && self.diagnostics.file_attribution_stopped.is_some() {
             self.over_removals = self.over_removals.saturating_add(1);
+            return;
+        }
+        if self.removals.len() >= MAX_REMOVALS {
+            self.over_removals = self.over_removals.saturating_add(1);
+            self.stop_file_attribution(FileAttributionStop::Cap);
             return;
         }
         let Some(container) = parent(&target).filter(TraceTarget::is_canonical) else {
@@ -836,6 +853,7 @@ impl Reducer {
             return;
         };
         if !self.mem.charge(Mem::cost(target.path())) {
+            self.stop_file_attribution(FileAttributionStop::Cap);
             return; // the budget records the gap
         }
         let ix = self.removals.len() as u32;
@@ -852,22 +870,9 @@ impl Reducer {
     /// `exists` is false only for proven absence. The broker treats unreadable and uncertain
     /// targets as potentially present (review S3).
     #[must_use]
-    pub fn finish(mut self, lost: u64, exists: &dyn Fn(&TraceTarget) -> bool) -> TraceDoc {
+    pub fn finish(self, lost: u64, exists: &dyn Fn(&TraceTarget) -> bool) -> TraceDoc {
         if !self.tree.root_found() {
             return TraceDoc::not_watched(self.route, TraceReason::RootNotFound);
-        }
-        for rename in std::mem::take(&mut self.pending_renames).into_values() {
-            self.refund_file_names(rename.cost());
-            if let Some(RenameSource {
-                target,
-                created_count,
-                moved_in_count,
-            }) = rename.source
-                && rename.creation.is_none()
-                && !self.was_created(&target, created_count)
-            {
-                self.remove_existing(target, rename.by, moved_in_count);
-            }
         }
         let mut doc = TraceDoc {
             schema: TraceSchema,
@@ -941,6 +946,7 @@ impl Reducer {
             || doc.omitted.cleared > 0
             || self.over_removals > 0
             || self.mem.starved()
+            || doc.diagnostics.file_attribution_stopped.is_some()
         {
             doc.state = TraceState::WatchedWithGaps;
         }
