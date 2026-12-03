@@ -1,7 +1,7 @@
 # Run on DESKTOP-K1F333G over SSH with the verified payload staged below the evidence root.
 [CmdletBinding()]
 param(
-    [string] $Evidence = 'E:\purge-evidence\close-lockers-1',
+    [string] $Evidence = 'E:\purge-evidence\close-lockers-2',
     [Parameter(Mandatory)] [string] $Run,
     [Parameter(Mandatory)] [string] $Cases
 )
@@ -61,7 +61,7 @@ if (@($phases | Where-Object { $_ -notmatch '^[a-z0-9-]+$' }).Count) { throw 'In
 try {
     Restore-Base -Snapshot rig-base -No3D -DiagDir (Join-Path $runDir 'boot-diag')
     Assert-VBox (Invoke-Guest @('mkdir', '--parents', $guest))
-    $files = @('close-lockers.ps1', 'close-lockers-fixture.cs', 'm3sec.cs', 'm3rec.cs', 'riglib.ps1') |
+    $files = @('close-lockers.ps1', 'close-lockers-fixture.cs', 'close-lockers-pidspin.cs', 'm3sec.cs', 'm3rec.cs', 'riglib.ps1') |
         ForEach-Object { Join-Path $PSScriptRoot "guest\$_" }
     $files += @('purge-broker.exe', 'Purge.exe', 'purge-engine.exe', 'purge-mcp.exe', 'kb.zip', 'install.ps1') |
         ForEach-Object { Join-Path $payload "bin\$_" }
@@ -79,7 +79,7 @@ try {
             $null = Invoke-GuestJob -Text '& shutdown.exe /r /t 12 /d p:4:1' -Name 'close-reboot' -TimeoutSec 30
             $null = Wait-GuestReboot -BootBefore $boot -TimeoutSec 360
         } else {
-            $timeout = if ($phase -eq 'msi') { 660 } else { 420 }
+            $timeout = if ($phase -eq 'msi') { 660 } elseif ($phase -like 'pid-*') { 900 } else { 420 }
             $null = Invoke-ClosePhase $phase $timeout
         }
     }
