@@ -1721,6 +1721,7 @@ static partial class M3Sec {
             }
             if (c != IntPtr.Zero) { var t = new StringBuilder(256); GetWindowText(c, t, 256); rec["button_text"] = t.ToString(); }
             rec["button_enabled"] = c != IntPtr.Zero && IsWindowEnabled(c);
+            rec["t_press"] = Now();
             SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)id, IntPtr.Zero);
             rec["pressed"] = id;
             Thread.Sleep(1500);
@@ -2016,7 +2017,10 @@ static partial class M3Sec {
             }
             AllowSetForegroundWindow(brokerPid);
             link.ShownFile = Path.Combine(ClientDir, "consent-shown-" + k + ".json");
+            a["params"] = prm;
+            a["t_request"] = Now();
             var resp = link.Call(method, prm, 3600000);
+            a["t_response"] = Now();
             a["response"] = resp;
             string kind = S(D(D(resp, "error"), "data"), "kind", null);
             a["kind"] = kind ?? (resp != null && resp.ContainsKey("result") ? "result" : "none");

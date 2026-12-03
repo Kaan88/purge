@@ -6,7 +6,7 @@
   C:\Program Files\Purge\Purge.exe so the broker accepts it as its pipe client, started at medium integrity through a
   one-shot task. It starts the broker ("runas", UAC made silent by phase setup) with --consent taskdialog, which the
   agent approves (m5sec press, as m3-sec does). Payload (C:\cr\m5\payload.zip, from the host): purge-engine.exe,
-  purge-broker.exe, kb\, tools\etw_record.exe, tools\etw_vm.exe, tools\purge-win-live.exe (the purge-win lib tests
+  purge-broker.exe, purge-mcp.exe, kb\, tools\etw_record.exe, tools\etw_vm.exe, tools\purge-win-live.exe (the purge-win lib tests
   built with --features etw), tools\rigtool.exe; installers in C:\cr\inst\ (npp.exe, the Obsidian installer).
 
   Phases:
@@ -22,6 +22,7 @@
     medium-run                   Obsidian (per-user) through the medium route: uninstall.watch, then etw_record and
                                  tracerpt -rt (the second real-time consumer) attached to the broker's session, then
                                  the medium engine's uninstall.run_user and uninstall.observed
+    cost -Tag <app>-<on|off>      time an uninstall, record process resources and count the watch session's ETW traffic
     crash-kill                   a medium watch started, the broker killed: the session must stay (stale)
     crash-restart                a new broker: its start must stop the stale session (trace-session.txt)
     crash-decoys                 a valid-name PurgeTrace- session, a prefix-only name and another name: the next
@@ -33,7 +34,7 @@
 #>
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('setup', 'live', 'probe', 'probe-reg', 'install-app', 'snap', 'diff', 'broker-run', 'medium-run',
+    [ValidateSet('setup', 'live', 'probe', 'probe-reg', 'install-app', 'snap', 'diff', 'broker-run', 'medium-run', 'cost',
                  'crash-kill', 'crash-restart', 'crash-decoys', 'fail-stop', 'stop-elsewhere', 'pack')]
     [string] $Phase,
     [string] $Tag = '',
@@ -315,6 +316,108 @@ function Wait-SessionGone([string]$Name, [int]$Sec) {
 
 function Get-StepRec($Client, [string]$Op) { @($Client.steps | Where-Object { $_.op -eq $Op }) | Select-Object -Last 1 }
 
+# One measurement from a fresh rig-base restore. The process-only session supplies independent
+# vendor timestamps in both modes. A second consumer counts the real watch stream when present.
+function Invoke-M5Cost([string]$App, [bool]$Watch) {
+    $ErrorActionPreference = 'Stop'
+    $since = Get-Date
+    $dir = Join-Path $Out "cost-$App"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $counter = Join-Path $Tools 'm5-trace-count.exe'
+    if (-not (Test-Path -LiteralPath $counter -PathType Leaf)) { throw 'missing m5-trace-count.exe' }
+    $ready = Join-Path $dir 'counter-ready'
+    $stop = Join-Path $dir 'counter-stop'
+    $countJson = Join-Path $dir 'counter.json'
+    $marker = Join-Path $DataRoot 'fp\trace-session.txt'
+    if (@(Get-PurgeSessions).Count) { throw 'unexpected running Purge watch before cost run' }
+    $etl = Join-Path $dir 'process.etl'
+    $xml = Join-Path $dir 'process.xml'
+    $session = 'M5CostProcess'
+    $null = & logman.exe start $session -p '{22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716}' 0x10 5 -o $etl -ets 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "cannot start $session" }
+    try {
+        $counterProc = Start-Process $counter -ArgumentList @($marker, $ready, $stop) -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $countJson -RedirectStandardError (Join-Path $dir 'counter.err')
+        $null = $counterProc.Handle
+        if (-not (Wait-File $ready 15)) { throw 'trace counter did not start' }
+        $brokerRoute = $App -eq 'npp'
+        $program = if ($brokerRoute) { $NppProgram } else { (Get-Content -LiteralPath (Join-Path $Out 'obsidian-program.txt') -Raw).Trim() }
+        $steps = @(@{ op = 'prepare'; program = $program })
+        if ($brokerRoute) {
+            $runOp = if ($Watch) { 'run' } else { 'run_no_watch' }
+            $steps += @{ op = $runOp; quiet = $true }
+        } else {
+            if ($Watch) { $steps += @{ op = 'watch' } }
+            $steps += @(@{ op = 'run_user'; program = $program; quiet = $true }, @{ op = 'observed' })
+        }
+        $steps += @(@{ op = 'pause'; name = 'metrics'; timeout_ms = 60000 }, @{ op = 'shutdown' })
+        $clientDir = Start-M5Client "cost-$App" (New-Spec $steps)
+        if ($brokerRoute) {
+            $approval = Approve-Consent $clientDir 1 120
+            if (-not $approval.press.pressed) { throw 'broker consent was not approved' }
+        }
+        $paused = Join-Path $clientDir 'paused-metrics.json'
+        if (-not (Wait-File $paused 240)) { throw 'client did not reach the resource sample' }
+        try {
+            $proc = Get-Process -Id (Read-Json $paused).broker_pid -ErrorAction Stop
+            $brokerMetrics = [ordered]@{ pid = $proc.Id; peak_ws_bytes = $proc.PeakWorkingSet64; cpu_ms = $proc.TotalProcessorTime.TotalMilliseconds }
+        } finally { [IO.File]::WriteAllText((Join-Path $clientDir 'continue-metrics'), (NowIso)) }
+        $client = Wait-ClientEnd $clientDir 60
+        if (-not $client -or $client.exit_code -ne 0) { throw 'client or broker did not shut down cleanly' }
+    } finally {
+        [IO.File]::WriteAllText($stop, (NowIso))
+        $null = Stop-Logman $session
+    }
+    $counterExit = Wait-ProcExit $counterProc 30
+    $counts = Read-Json $countJson
+    $result = Invoke-Tool 'C:\Windows\System32\tracerpt.exe' @($etl, '-o', $xml, '-of', 'XML', '-y') (Join-Path $dir 'process-decode.txt') 90
+    if ($result -ne 0) { throw "tracerpt process capture failed: $result" }
+    $image = if ($brokerRoute) { 'notepad++\uninstall.exe' } else { 'uninstall obsidian.exe' }
+    $processes = Invoke-EtlSum $xml (Join-Path $dir 'process.json') @($image)
+    $roots = @($processes.tree | Where-Object { $_.image -like "*$image" })
+    if ($roots.Count -ne 1 -or @($processes.tree | Where-Object { -not $_.stop_time }).Count) {
+        throw 'uninstaller process timestamps incomplete'
+    }
+    $root = $roots[0]
+    $last = $processes.tree | Sort-Object stop_time | Select-Object -Last 1
+    $runUser = $null
+    if ($brokerRoute) {
+        $ask = @( (Get-StepRec $client $runOp).asks )[-1]
+        $before = $approval.press.t_press
+        $after = $ask.t_response
+        $uninstall = $ask.response.result
+        $trace = $uninstall.trace
+    } else {
+        $runUser = Get-StepRec $client 'run_user'
+        $observed = Get-StepRec $client 'observed'
+        $watchStep = Get-StepRec $client 'watch'
+        $before = if ($Watch) { $watchStep.t_request } else { $runUser.t }
+        $after = (Get-StepRec $client 'pause').t
+        $uninstall = $runUser.response.result
+        $trace = $observed.response.result.trace
+    }
+    if (-not $before -or -not $after) { throw 'client timing markers incomplete' }
+    $start = [DateTimeOffset]::Parse($root.start_time)
+    $end = [DateTimeOffset]::Parse($last.stop_time)
+    $docs = @(Copy-Fingerprints $since (Join-Path $dir 'fp'))
+    $traceBytes = if ($docs.Count) { [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json $docs[-1].trace -Depth 30 -Compress)) } else { 0 }
+    $row = [ordered]@{
+        app = $App; watch = $Watch; result = $uninstall; trace = $trace; trace_doc_bytes = $traceBytes
+        pre_ms = ($start - [DateTimeOffset]::Parse($before)).TotalMilliseconds
+        vendor_ms = ($end - $start).TotalMilliseconds
+        root_ms = ([DateTimeOffset]::Parse($root.stop_time) - $start).TotalMilliseconds
+        post_ms = ([DateTimeOffset]::Parse($after) - $end).TotalMilliseconds
+        broker = $brokerMetrics; engine_peak_ws_bytes = $runUser.engine_peak_ws_bytes; engine_cpu_ms = $runUser.engine_cpu_ms
+        medium_watch_rpc_ms = $watchStep.ms; medium_observed_rpc_ms = $observed.ms
+        etw = $counts; counter_exit = $counterExit; timing_start = $before; timing_done = $after; vendor_root = $root; vendor_last = $last
+    }
+    Write-JsonFile $row (Join-Path $dir 'cost.json') 20
+    if ($uninstall.outcome -ine 'Success' -or $counterExit -ne 0 -or -not $counts -or $Watch -ne $counts.attached -or
+        ($Watch -and ($trace.state -notlike 'watched*' -or $counts.events -eq 0)) -or (-not $Watch -and $trace.state -like 'watched*') -or
+        (-not $brokerRoute -and -not $runUser.engine_peak_ws_bytes)) { throw 'cost trial did not produce a valid uninstall and measurement' }
+    "M5 COST app=$App watch=$Watch pre_ms=$($row.pre_ms) vendor_ms=$($row.vendor_ms) post_ms=$($row.post_ms) broker_ws=$($brokerMetrics.peak_ws_bytes) broker_cpu_ms=$($brokerMetrics.cpu_ms) engine_ws=$($row.engine_peak_ws_bytes) engine_cpu_ms=$($row.engine_cpu_ms) events=$($counts.events) bytes=$($counts.payload_bytes) loss_notices=$($counts.loss_notices) trace_doc_bytes=$traceBytes"
+}
+
 # One medium-route client whose watch pauses at $Pause: returns {dir, session, marker} once the pause is reached.
 function Start-MediumWatch([string]$Name, [string]$Program, [string]$Pause, [object[]]$After) {
     $steps = @(@{ op = 'prepare'; program = $Program }, @{ op = 'watch' }, @{ op = 'pause'; name = $Pause; timeout_ms = 1200000 }) + $After
@@ -481,7 +584,7 @@ switch ($Phase) {
         $t0 = Get-Date
         $lm = Start-Logman 'M5RawBroker' $etl
         Start-Sleep -Seconds 2
-        $steps = @(@{ op = 'prepare'; program = $NppProgram }, @{ op = 'run_watch'; quiet = $true }, @{ op = 'scan_dump' }, @{ op = 'shutdown' })
+        $steps = @(@{ op = 'prepare'; program = $NppProgram }, @{ op = 'run'; quiet = $true }, @{ op = 'scan_dump' }, @{ op = 'shutdown' })
         $dir = Start-M5Client 'broker' (New-Spec $steps)
         $ap = Approve-Consent $dir 1 300
         $client = Wait-ClientEnd $dir $WaitSec
@@ -510,7 +613,7 @@ switch ($Phase) {
         $name = @($w.sessions) | Select-Object -First 1
         $raw = Join-Path $dir0 'raw.rec'
         Remove-Item -LiteralPath $raw -Force -ErrorAction SilentlyContinue
-        $er = Start-Process -FilePath (Join-Path $Tools 'etw_record.exe') -ArgumentList @($raw, '150') -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir0 'record.txt') -RedirectStandardError (Join-Path $dir0 'record.err')
+        $er = Start-Process -FilePath (Join-Path $Tools 'etw_record.exe') -ArgumentList @($raw, '45') -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $dir0 'record.txt') -RedirectStandardError (Join-Path $dir0 'record.err')
         $null = $er.Handle   # caches the handle: ExitCode is read after the process ended
         $second = Join-Path $dir0 'second.xml'
         $tr = $null
@@ -532,6 +635,11 @@ switch ($Phase) {
         Write-JsonFile $rec (Join-Path $dir0 'medium-run.json') 30
         $doc = $(if ($traces.Count) { $traces[-1].trace })
         "M5 MEDIUM-RUN session=$name marker_ok=$($w.marker.text -eq $name) watch=$(ConvertTo-Json $w.watch.response.result -Compress) run_user=$(ConvertTo-Json $ru.response.result -Compress) observed_ms=$([int]$obs.ms) observed=$(ConvertTo-Json $obs.response.result.trace -Compress) doc: $(Format-Trace $doc) record_exit=$recExit $(Get-ToolLine $ilog 'M5I') second_exit=$trExit second_events=$($es.events) second_tree=$(@($es.tree).Count) second_tree_events=$(@($es.tree_events).Count)"
+    }
+
+    'cost' {
+        if ($Tag -cnotmatch '^(npp|obsidian)-(on|off)$') { throw 'cost needs -Tag <npp|obsidian>-<on|off>' }
+        Invoke-M5Cost $Matches[1] ($Matches[2] -eq 'on')
     }
 
     'crash-kill' {

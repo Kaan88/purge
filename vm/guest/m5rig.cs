@@ -3,7 +3,7 @@
 // a copy as C:\Program Files\Purge\Purge.exe so the broker accepts it as its pipe client.
 //
 // Client steps (ExtStep, the spec's "steps" after m3sec's prepare / run / scan):
-//   {op:"run_watch", quiet}               uninstall.run {session_id, quiet, watch: true}, consent approved as for "run"
+//   {op:"run_watch"|"run_no_watch", quiet} uninstall.run with explicit watch: true or false; "run" omits watch
 //   {op:"watch"}                          uninstall.watch {session_id} of the session prepare made
 //   {op:"pause", name:"x", timeout_ms}    writes paused-x.json, waits for the file continue-x in the client directory
 //   {op:"run_user", program, quiet,       starts the medium engine (purge-engine.exe --stdio, a child of this client, as
@@ -46,6 +46,7 @@ static partial class M3Sec {
         switch (op) {
             case "watch": {
                 var t0 = DateTime.Now;
+                r["t_request"] = t0.ToString("o");
                 var resp = link.Call("uninstall.watch", new Dictionary<string, object> { { "session_id", session } }, I(st, "timeout_ms", 30000));
                 r["response"] = resp; r["ms"] = (DateTime.Now - t0).TotalMilliseconds;
                 handled = true;
@@ -59,10 +60,10 @@ static partial class M3Sec {
                 handled = true;
                 break;
             }
-            case "run_watch": {
-                // uninstall.run with the watch asked for explicitly (watch: true), approved as m3sec's run step.
+            case "run_watch":
+            case "run_no_watch": {
                 string sid = session;
-                Consent(link, r, brokerPid, spec, st, "uninstall.run", () => new Dictionary<string, object> { { "session_id", sid }, { "quiet", B(st, "quiet", true) }, { "watch", true } }, null);
+                Consent(link, r, brokerPid, spec, st, "uninstall.run", () => new Dictionary<string, object> { { "session_id", sid }, { "quiet", B(st, "quiet", true) }, { "watch", op == "run_watch" } }, null);
                 handled = true;
                 break;
             }
@@ -182,6 +183,11 @@ static partial class M3Sec {
         r["response"] = resp;
         LastRunUserOutcome = S(D(resp, "result"), "outcome", null);
         r["notifications"] = counts; r["progress"] = progress;
+        p.Refresh();
+        try {
+            r["engine_peak_ws_bytes"] = p.PeakWorkingSet64;
+            r["engine_cpu_ms"] = p.TotalProcessorTime.TotalMilliseconds;
+        } catch (Exception e) { r["engine_metrics_error"] = e.Message; }
         try { input.Close(); } catch { }
         if (!p.WaitForExit(30000)) { try { p.Kill(); } catch { } r["engine_killed"] = true; }
         r["engine_exit"] = p.HasExited ? (object)p.ExitCode : null;

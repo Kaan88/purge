@@ -298,3 +298,112 @@ The updated `vm-renames-links.rec` includes every `NameDelete` for its keys. It 
 as cleared children. The reducer keeps `b.txt` and other intermediate destinations as internal moved-in paths.
 Later removal of such a path supplies no `cleared` evidence. The marks share the 4 MiB source cache budget and
 are never used as creation evidence or for process membership.
+
+## Run m5-vm-4
+
+2026-12-03. Product `5cb3111` (0.2.2), built on the dev PC with `tools/pc/pc.sh`. The broker, engine, MCP and UI
+came from the release build. The ETW examples came from the same revision. The laptop's `SHA256SUMS` and each
+guest `setup.json` record the staged binaries. Notepad++ 8.9.9.1 and Obsidian 1.15.1 reused the verified vendor
+installers from m5-vm-3. Evidence is on `DESKTOP-K1F333G` in `E:\purge-evidence\m5-vm-4`. The driver ran
+`Inbound-Win11-Test` headless from `rig-base` on Windows 11 Enterprise LTSC 24H2, build 26100.1742.
+
+E: had 12.86 GiB free before staging and reached 0.11 GiB during the reconciliation capture. The independent
+Obsidian recorder ran for 45 seconds. Its raw recording and the second consumer's XML were pulled to C: and
+returned to the evidence root after the restore. The first setup attempt stopped at the installer check for
+`purge-mcp.exe`, which the older M5 rig omitted from its guest archive. See `setup-attempt`. The rig now stages
+MCP and ends the phase plan after a failed setup.
+
+### N1 — reconciliation (PASS)
+
+Both uninstallers exited successfully. The Notepad++ `uninstall.run` request omitted `watch` and returned `watched`.
+For the medium route, the protocol requires the client to start `uninstall.watch` and later call `uninstall.observed`.
+The release UI sample on the dev PC's hidden desktop independently passed `watch-switch-default-on` and
+`watch-medium-watched` with default preferences (284/284 checks, `ui-default-hidden.log`). The vendor runs used the
+live broker and engine.
+
+| Check | Notepad++ (broker) | Obsidian per-user (medium) |
+|---|---|---|
+| Trace summary | `watched`, 4 processes, 159 changes, 0 foreign children | `watched`, 8 processes, 142 changes, 0 foreign children |
+| Lost / unparsed / unresolved | 0 / 0 / 0 | 0 / 0 / 4 registry deletions below `HKU\<sid>_Classes` |
+| `unreadable_file_keys` / `unparsed_file_events` / sticky stop | 0 / 0 / none | 0 / 0 / none |
+| `created` entries (still present) | 9 (3) | 25 (4) |
+| `cleared` entries | 24 (18 file/folder parents, 6 registry parents) | 28 (10 file/folder parents, 18 registry parents) |
+| Surviving parents, trace count = snapshot diff | **8/8**. Program Files, common Start Menu `Programs`, and `AppData\Roaming` each 1=1. Registry 5/5. | **9/9**. `AppData\Local\Programs`, Desktop, and user Start Menu `Programs` each 1=1. Registry 6/6. |
+| Removed file/folder parents with matching counts | 14/15. `contextMenu` counted 1 of 2. | 7/7 |
+| File/folder removals, trace / diff | **144/145** | **95/95** |
+| Overcounted parents, including removed containers | **0** | **0** |
+| Missed surviving parents | 0 file/folder, 0 registry | 0 file/folder, 0 registry. The contract excludes the `_Classes` hive root (four direct key deletions). |
+
+The accepted undercount is `C:\Program Files\Notepad++\contextMenu\NppShell.dll`. For file key
+`0xFFFFCF8A4B81D700`, `System32\rundll32.exe` (PID 4596, TID 5156) logged `RenamePath` to `temCB5F.tmp` at
+03:41:10.1439435, then `NameDelete` for `NppShell.dll` at 03:41:10.1442219, then `NameCreate` for the destination
+at 03:41:10.1442244 (guest local time). No earlier member `NameCreate` named the DLL for that key. The snapshot
+shows that `contextMenu` was removed. The reducer gave no removal credit for the DLL.
+
+The last Notepad++ process ended at 03:41:12.602 and the broker replied at 03:41:13.885. The last Obsidian process
+ended at 03:51:18.056, `run_user` returned at 03:51:19.226 and `observed` began at 03:51:19.234 (66 ms).
+See `guest/broker/reconcile.json`, `guest/medium/reconcile.json` and the ETW and client records alongside them.
+
+### N2 — cost of watching
+
+The order was on, off, off, on. Each round restored `rig-base` and ran Notepad++ followed by Obsidian. The broker
+default supplied the on case and `watch: false` supplied the off case. The medium client called `uninstall.watch`
+in the on case and skipped that call in the off case. The same process-only ETW observer ran in both modes.
+
+Vendor wall time spans the root's `ProcessStart` through the last vendor descendant's `ProcessStop`. The broker
+pre-start interval begins at the consent button press. The medium interval begins at the watch request when on or
+at entry to the engine-launch step when off, and includes starting the short-lived rig engine in both modes.
+Post-exit ends when the broker run or medium observation returns. Broker working set and CPU are read just before
+shutdown. The separate medium engine is sampled after `run_user` and before its stdio closes. The broker route
+runs engine logic in the broker process. CPU time is process lifetime user plus kernel time through each sample,
+including startup and preparation.
+
+The second real-time consumer on the product session counts system-wide events from the three providers and sums
+`UserDataLength` as it receives them. Early events can precede attachment. The counter writes no per-event data.
+The timings include any overhead from the second consumer. Evidence includes the attach timestamp, first and last
+event timestamps, loss notices and the compact JSON trace-document size in each round's `guest/cost-*/cost.json`.
+
+The initial timing attempt ended after the broker trial. The rig treated the saved session name as proof that a watch
+was still running. The broker intentionally retains that name for its startup sweep. The counter now waits for a new
+name and the rig checks live sessions independently. The preliminary record is in `timing-instrumentation-attempt`.
+
+| App | Trial | Pre-start s | Vendor s | Post-exit s | Broker peak MiB / CPU ms | Engine peak MiB / CPU ms | ETW events / payload bytes | Trace doc bytes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Notepad++ | On 1 | 1.526 | 3.803 | 1.277 | 151.0 / 26,812.5 | — | 38,422 / 3,025,610 | 3,755 |
+| Notepad++ | Off 1 | 1.522 | 3.845 | 1.201 | 145.0 / 25,921.9 | — | 0 / 0 | 222 |
+| Notepad++ | Off 2 | 1.504 | 3.766 | 1.274 | 147.0 / 26,781.2 | — | 0 / 0 | 222 |
+| Notepad++ | On 2 | 1.635 | 3.957 | 1.116 | 152.5 / 26,468.8 | — | 47,905 / 3,803,260 | 3,751 |
+| Obsidian | On 1 | 3.989 | 8.188 | 1.922 | 129.4 / 25,328.1 | 39.4 / 1,062.5 | 660,977 / 81,584,876 | 7,505 |
+| Obsidian | Off 1 | 3.563 | 7.392 | 1.672 | 129.8 / 25,031.2 | 39.8 / 1,046.9 | 0 / 0 | 0 |
+| Obsidian | Off 2 | 3.545 | 7.382 | 1.678 | 129.3 / 24,765.6 | 40.0 / 1,078.1 | 0 / 0 | 0 |
+| Obsidian | On 2 | 3.411 | 7.550 | 1.548 | 128.6 / 24,343.8 | 39.3 / 1,031.2 | 169,459 / 21,234,340 | 7,505 |
+
+The on-minus-off means for pre-start, vendor and post-exit were +68, +74 and −41 ms for Notepad++ and +146,
++482 and +60 ms for Obsidian. Obsidian's watch RPC took 10.6–14.0 ms. Its observation RPC took 47.7–50.9 ms on
+and 12.3–12.8 ms off. The counter attached 1.41–3.95 s before vendor start in the four on trials. All watched
+trials reported zero product loss and zero secondary-consumer loss notices. Notepad++ off persisted a 222-byte
+`not_watched` document. The medium off trials had no trace document. All four rounds began with at least 12.14 GiB
+free on E:. The final restore left `Inbound-Win11-Test` powered off at `rig-base`.
+
+### Product finding — traced files shown as folders
+
+Six items with the trace warning have RPC `kind: "folder"` in the two `guest/client-*/scan-items.json` files and
+record type `F` in the corresponding after-snapshot. Notepad++ has `~nsu1.tmp\Un.exe` and `temCB5F.tmp`. Obsidian
+has `~nsu.tmp\Un_A.exe`, `StartupProfileData-NonInteractive`, and `265ec5e30e029da7.automaticDestinations-ms`
+and `f32ac30e8c8c1252.automaticDestinations-ms`. All six rows were unticked. The shared location scanner uses
+the file metadata and sets `Quarantine` for these files. Its `sized` helper also sets `child_count` to the measured
+file count, which is one for a single file. `bins/purge-broker/src/scan.rs` `item_kind` treats any present
+`child_count` as a Folder. The mismatch is in the scan row's display kind. This campaign executed no cleanup.
+
+### N3 — direct missing-file opens
+
+| Case | `CreateFileW` with `OPEN_EXISTING` | Win32 result | `NameCreate` | Any payload with the name |
+|---|---|---|---:|---:|
+| m1 | `GENERIC_READ`, missing file in an existing directory | 2 (`ERROR_FILE_NOT_FOUND`) | 0 | 0 |
+| m2 | `GENERIC_READ` and `DELETE`, missing file in an existing directory | 2 (`ERROR_FILE_NOT_FOUND`) | 0 | 0 |
+| m4 | `GENERIC_READ`, missing parent directory | 3 (`ERROR_PATH_NOT_FOUND`) | 0 | 0 |
+
+All targets remained absent. The audit searched the payload bytes of all 123,526 events for the case names and
+for m4's missing directory, in UTF-16LE and UTF-8. It found five events naming the existing disposition control.
+There were zero lost events, lost buffers and unparsed events. See `guest/dispo.json`, `guest/probe-reg.rec` and
+`guest/probe-reg-missing.json`.
