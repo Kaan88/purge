@@ -207,29 +207,31 @@ Committed with the user on 3 December 2026: this spec and `docs/design/mockups-1
 
 The design asks for the following from `markdown-shared-rs` beyond what the pinned commit offers (or beyond what the app wires today). Each is to be added there, additively, as [the repository rules](../AGENTS.md) say; these become the requests in `docs/TOOLKIT_REQUESTS.md`.
 
-| Widget or capability | Needed by | What is missing |
-| --- | --- | --- |
-| Table with tick column, sortable header, in-list group labels and full-width group rows | Programs list | `table` has a header and cells. It needs a tri-state header tick, sort direction marks, labelled groups inside the scroll area and rows that span all columns with their own buttons (Needs attention). |
-| Cell meter | Programs (Size), leftover group headers, History drives | A value with a thin proportional bar under or beside it, as a table cell; `meter` is a standalone bar. |
-| Chip with a leading glyph and tones | Expected leftovers, evidence bands, states everywhere | The chip is drawn in the app (`ui.rs` `chip`) and has text only. Move it to the toolkit with an optional 12 DIP glyph and the severity tones. |
-| Treemap | Programs → Footprint | Squarified layout over weighted items, hit testing, keyboard order by size, a hatched portion per tile, grouping of tiles too small to label. |
-| Hatch fill | Footprint tiles, Weak band, eligible portion of drive bars | A diagonal hatch as a fill for rectangles and bar segments, legible in both themes and in contrast themes. |
-| Timeline strip | History → Timeline | A horizontal line with dated markers (icon, date, name, state chip), selection, Left/Right, paging Earlier/Later and horizontal scroll. |
-| Stepper | Uninstall → run | Circular step marks joined by a line with done, current (indeterminate ring) and pending states, a label and a sub-line each. |
-| Stacked bar with legend | Leftovers review (scan by evidence band), History storage | `Ui::parts_bar` is the app's; it needs a legend with markers, counts and sizes, and the hatch above. |
-| Checklist | Programs detail (What Purge expects), Safety net | Lines of glyph, wrapping text and a right-aligned figure, with tones. |
-| Whole-window drop target | Programs intake | `dnd` handles drags inside the window. Needed: accepting a file, folder or shortcut dragged from Explorer (OLE drop target), enter/over/leave/drop events and a window-wide overlay with a dashed frame. |
-| Dashed outline | Drop overlay | A dashed rounded-rectangle stroke. |
-| In-window sheet with scrim | Dropped target review, close-lockers choice | A popup-surface panel centred over a dimmed page with a focus scope; today the choices are a full dialog or a page. |
-| Menu rows with glyphs | ⋯ menus on Programs and its detail pane, service rows, filter menu with checked state | `menu` rows need a leading glyph column and check marks in one menu. |
-| Collapsible navigation rail | Shell | Labelled ↔ icons-only with a remembered state, a badge (count or filled) per row, focus/hover labels when collapsed and an animated width. |
-| Inline statistics in a page header | Programs header | A run of glyph, figure and caption items with dividers that drops trailing items when space runs out; one item is a link. |
-| Segmented control with counts | Programs tabs | `segments` needs a secondary count per segment. |
-| Expander | Commands and registry key, View exact request | `expander` exists; it needs to sit inside a scrolling pane and keep copyable, wrapping mono text. |
-| Thin scrollbars inside cards | Programs list, leftover groups, panes | `scrollarea` with a thumb that appears inside a rounded card without clipping its corners, in the row inset. |
-| Application icon cell with fallback | All program rows and headers | Drawing an atlas icon at 22, 28 and 40 DIP with the initial tile as fallback is the app's (`Ui::tile`, `icons.rs`); a toolkit picture cell would serve every list. |
-| Search field with grouped results | Shell title bar | `palette` is a modal command list. Needed: a text field that lives in the title row (`textfield::FieldInput`, whole-field wiring) with an anchored, non-modal results popup: group labels, rows with icon, two lines, match highlight and several action buttons each, an active row driven from the field (active descendant for UIA), Tab into a row's actions, a fixed footer, and a title row that still drags the window around the field. |
-| New glyphs on the 16 grid | Assistant (spark), pause, clock, treemap, drive, registry key, window, partly put back, Likely (diamond), file | These do not exist in `glyph.rs`; the mockup draws them in the same grid and stroke. |
+| Request | Widget or capability | Needed by | What is missing |
+| --- | --- | --- | --- |
+| [TK-7](TOOLKIT_REQUESTS.md) (partly there) | Table with tick column, sortable header, in-list group labels and full-width group rows | Programs list | `table` has a header and cells. It needs a tri-state header tick, sort direction marks, labelled groups inside the scroll area and rows that span all columns with their own buttons (Needs attention). |
+| [TK-8](TOOLKIT_REQUESTS.md) (partly there) | Cell meter | Programs (Size), leftover group headers, History drives | A value with a thin proportional bar under or beside it, as a table cell; `meter` is a standalone bar. |
+| [TK-9](TOOLKIT_REQUESTS.md) (partly there) | Chip with a leading glyph and tones | Expected leftovers, evidence bands, states everywhere | The chip is drawn in the app (`ui.rs` `chip`) and has text only. Move it to the toolkit with an optional 12 DIP glyph and the severity tones. |
+| [TK-11](TOOLKIT_REQUESTS.md) (new) | Treemap | Programs → Footprint | Squarified layout over weighted items, hit testing, keyboard order by size, a hatched portion per tile, grouping of tiles too small to label. |
+| [TK-12](TOOLKIT_REQUESTS.md) (new) | Hatch fill | Footprint tiles, Weak band, eligible portion of drive bars | A diagonal hatch as a fill for rectangles and bar segments, legible in both themes and in contrast themes. |
+| [TK-22](TOOLKIT_REQUESTS.md) (new) | Timeline strip | History → Timeline | A horizontal line with dated markers (icon, date, name, state chip), selection, Left/Right, paging Earlier/Later and horizontal scroll. |
+| [TK-20](TOOLKIT_REQUESTS.md) (new) | Stepper | Uninstall → run | Circular step marks joined by a line with done, current (indeterminate ring) and pending states, a label and a sub-line each. |
+| [TK-21](TOOLKIT_REQUESTS.md) (new) | Stacked bar with legend | Leftovers review (scan by evidence band), History storage | `Ui::parts_bar` is the app's; it needs a legend with markers, counts and sizes, and the hatch above. |
+| [TK-16](TOOLKIT_REQUESTS.md) (partly there) | Checklist | Programs detail (What Purge expects), Safety net | Lines of glyph, wrapping text and a right-aligned figure, with tones. |
+| [TK-13](TOOLKIT_REQUESTS.md) (exists, no toolkit work) | Whole-window drop target | Programs intake | `dnd` handles drags inside the window. Needed: accepting a file, folder or shortcut dragged from Explorer (OLE drop target), enter/over/leave/drop events and a window-wide overlay with a dashed frame. |
+| [TK-12](TOOLKIT_REQUESTS.md) (new) | Dashed outline | Drop overlay | A dashed rounded-rectangle stroke. |
+| [TK-14](TOOLKIT_REQUESTS.md) (partly there) | In-window sheet with scrim | Dropped target review, close-lockers choice | A popup-surface panel centred over a dimmed page with a focus scope; today the choices are a full dialog or a page. |
+| [TK-15](TOOLKIT_REQUESTS.md) (exists, no toolkit work) | Menu rows with glyphs | ⋯ menus on Programs and its detail pane, service rows, filter menu with checked state | `menu` rows need a leading glyph column and check marks in one menu. |
+| [TK-2](TOOLKIT_REQUESTS.md) (new) | Collapsible navigation rail | Shell | Labelled ↔ icons-only with a remembered state, a badge (count or filled) per row, focus/hover labels when collapsed and an animated width. |
+| [TK-17](TOOLKIT_REQUESTS.md) (exists, no toolkit work) | Inline statistics in a page header | Programs header | A run of glyph, figure and caption items with dividers that drops trailing items when space runs out; one item is a link. |
+| [TK-10](TOOLKIT_REQUESTS.md) (new) | Segmented control with counts | Programs tabs | `segments` needs a secondary count per segment. |
+| [TK-18](TOOLKIT_REQUESTS.md) (exists, no toolkit work) | Expander | Commands and registry key, View exact request | `expander` exists; it needs to sit inside a scrolling pane and keep copyable, wrapping mono text. |
+| [TK-4](TOOLKIT_REQUESTS.md) (new) | Thin scrollbars inside cards | Programs list, leftover groups, panes | `scrollarea` with a thumb that appears inside a rounded card without clipping its corners, in the row inset. |
+| [TK-19](TOOLKIT_REQUESTS.md) (partly there) | Application icon cell with fallback | All program rows and headers | Drawing an atlas icon at 22, 28 and 40 DIP with the initial tile as fallback is the app's (`Ui::tile`, `icons.rs`); a toolkit picture cell would serve every list. |
+| [TK-23](TOOLKIT_REQUESTS.md) (new) | Search field with grouped results | Shell title bar | `palette` is a modal command list. Needed: a text field that lives in the title row (`textfield::FieldInput`, whole-field wiring) with an anchored, non-modal results popup: group labels, rows with icon, two lines, match highlight and several action buttons each, an active row driven from the field (active descendant for UIA), Tab into a row's actions, a fixed footer, and a title row that still drags the window around the field. |
+| [TK-3](TOOLKIT_REQUESTS.md) (new) | New glyphs on the 16 grid | Assistant (spark), pause, clock, treemap, drive, registry key, window, partly put back, Likely (diamond), file | These do not exist in `glyph.rs`; the mockup draws them in the same grid and stroke. |
+
+Each row is a request in [`docs/TOOLKIT_REQUESTS.md`](TOOLKIT_REQUESTS.md), checked against the toolkit's source at the pin and at its main. That file also holds three requests that come from the audit, not from this table: scrollbar dragging and track paging (TK-4, with the thin scrollbars above), UI Automation for open menus, drop-downs and result lists (TK-5), and keyboard reach of offscreen rows (TK-6, which the toolkit already covers).
 
 ## Optional candidates for a separate decision
 

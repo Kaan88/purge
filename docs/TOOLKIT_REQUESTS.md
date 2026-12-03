@@ -9,6 +9,30 @@ own and the section here gets the revision that closed it.
 | Id | Request | For | State |
 |---|---|---|---|
 | TK-1 | A fixed list of font files instead of the system's font collection | The broker's toolkit consent dialog (M3_DESIGN 8.3, review B1) | **Closed at `aff4312`** (toolkit PR #80, 2026-11-28); used by the broker's dialog since the pin moved there. The toolkit dialog is still not the default: M3_DESIGN 8.3, "Before the toolkit dialog can be the default" |
+| TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | Open. New model and drawing; the pieces it is made of exist at the pin |
+| TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | Open. None of the nine exists at `f70174e` or `f43818d` |
+| TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | Open. Geometry and drawing exist at the pin; the pointer model does not, at either revision |
+| TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | Open. Missing at `f70174e` and `f43818d` |
+| TK-6 | Keyboard and automation reach of rows that are scrolled out of view | Leftovers, History, Settings, assistant cards (plan step 8; UI audit P1 20, table row 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
+| TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | Open for the header tick. The styled header **exists at `f43818d`, needs only the pin move** |
+| TK-8 | A proportional bar for a table cell (cell meter) | Programs (Size), leftover group headers, History drives (plan steps 3 to 5) | Open. A fixed-look progress bar exists at the pin |
+| TK-9 | A status chip with a tone and a leading glyph | Expected leftovers, evidence bands and states on every page (plan steps 3 to 7) | Open. A neutral badge and an interactive chip exist at the pin |
+| TK-10 | A count on each option of a selector bar | Programs tabs Apps / Components / Unnamed / Recent (plan step 3) | Open. Missing at both revisions |
+| TK-11 | Treemap | Programs, Footprint view (plan step 3) | Open. New at both revisions |
+| TK-12 | Hatch fill and dashed stroke in the painter | Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5) | Open. Missing at both revisions |
+| TK-13 | Files dragged onto the window from Explorer | Programs scan intake, the whole window (plan step 3) | **Exists at `f70174e`**: no toolkit work beyond TK-12's dashed frame |
+| TK-14 | A sheet over a dimmed page | Dropped target review, close-lockers choice (plan steps 3 and 4) | Open for the scrim and the fixed footer at the pin; the footer **exists at `f43818d`** |
+| TK-15 | Menu rows with a leading glyph and check marks | The More menus on Programs and its details pane, service rows, the filter menu (plan steps 3 and 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
+| TK-16 | Checklist rows: a glyph, wrapping text and a figure at the right | Programs details (What Purge expects), Safety net (plan steps 3 and 4) | Row parts **exist at `f43818d`, need the pin move**; open for the glyph's tone |
+| TK-17 | Inline statistics in a page header | Programs header (plan step 3) | **Exists at `f70174e`** as parts: no toolkit work |
+| TK-18 | Expander inside a scrolling pane | Commands and registry key, View exact request (plan steps 3 and 7) | **Exists at `f70174e`**: no toolkit work |
+| TK-19 | A rounded-square picture cell with an initial as fallback | Program icons in every list and header (plan steps 3 to 6) | Open for the shape. Pictures and a round avatar exist at the pin |
+| TK-20 | Stepper | Uninstall, the run (plan step 4) | Open. New at both revisions |
+| TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open. New at both revisions |
+| TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
+| TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
+
+TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
 ## TK-1: draw with a fixed list of font files (review B1 of BROKER-CONSENT-UI)
 
@@ -255,3 +279,453 @@ are rules of `consent::text` for both renderers, none of the toolkit's: M3_DESIG
 
 Not seen yet: a real elevated broker drawing with them (the VM run of `m3-consent -ConsentUi toolkit`), and
 Windows 10's copies of the three files.
+
+## TK-2: A navigation rail that collapses from labels to icons
+
+For: Shell (plan step 2). State: Open. New model and drawing; the pieces it is made of exist at the pin.
+
+### Why
+
+The 1.0 shell is one sidebar, 200 DIP with labels and 64 DIP with icons only, remembered, with a count or a filled badge on a row and a label beside a collapsed icon (DESIGN_1_0 "Shell and navigation"). Purge draws its rail by hand today (`bins/purge-ui/src/screens/mod.rs`), twice, once per former design. The toolkit has no rail at `f70174e` or at `f43818d` (no `rail`, `nav` or `sidebar` module in `mdshared-ui/src`). It has the parts: the small corner badge (`controls/display.rs:109` `draw_badge_sized`, `:143` `badge_corner`), a tooltip placed beside a rectangle (`overlay/side.rs:172` `Bubble::tip_beside`; with a shortcut only at main, `overlay/shortcut.rs:112`), the vertical gradient for Bold's wash (`gfx/shapes.rs:320` `Painter::gradient`, line 349 at main) and the animator.
+
+### What exactly
+
+A module `rail` (model plus drawing), additive:
+
+- `Rail::new(items)` with `Item::new(id, glyph, label)`, `.badge(Badge)` (a muted count, or a filled accent count), `.at_foot()` for rows pinned to the bottom, and one optional collapse row.
+- `set_collapsed(bool)`, `collapsed()`, `width(anim)`: the width moves between the two measures on the animator and jumps under reduced motion; both measures and the row height (36) and radius (6) come from a `Look`.
+- `layout(area)`, `hit(x, y)`, `press` / `release` / `cancel`, `key` (Up, Down, Home, End, Enter, Space), `selected()` / `set_selected(id)`.
+- `draw(p, pal, area, look)`: the selected row with the `on` fill, a 3 DIP accent rule at the leading edge and semibold text; hover and press fills; an optional background the caller passes (flat colour, or a top and bottom colour for a wash).
+- Collapsed: labels are not drawn; `tip(id)` gives the label, shortcut and anchor for `Bubble::tip_beside` on hover and on keyboard focus.
+- `a11y`: a `tab_list` of `tab`s (`a11y.rs:552`, `:561`) with the badge in the name ("Programs, 27").
+
+### Acceptance
+
+1. Collapsing and expanding keeps the selection and the focus; the width animates and, with Windows animations off, jumps.
+2. Every row is reachable by Tab and arrows in both states; a collapsed row shows its label beside it on focus and hover.
+3. A press lost in mid-click (`Event::PressLost`) leaves no row pressed.
+4. Drawn over a gradient background, text and icons keep 4.5:1 and 3:1; under a contrast palette the selected row uses `tokens::selected`.
+
+## TK-3: Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five
+
+For: All pages (plan steps 2 to 7). State: Open. None of the nine exists at `f70174e` or `f43818d`.
+
+### Why
+
+DESIGN_1_0 gives every action and state a glyph from one family. `glyph.rs` at both revisions has no mark for the assistant, pause, a plain clock (`RECENT` at `glyph.rs:27` is the clock with the return arrow, used for History), the Footprint view, a drive, a registry key, a vendor window, "partly put back" or the Likely band. Purge also keeps five of its own in `bins/purge-ui/src/ui.rs:26-30` (`SHIELD`, `LOCK`, `FILTER`, `BOX`, `GEAR`) that other applications of the toolkit would use.
+
+### What exactly
+
+Add to `glyph.rs` and to `glyph::ALL`, on the 16 grid at `STROKE` 1.25 (`glyph.rs:16`, `:18`). Paths as the mockup draws them (`docs/design/mockups-1.0.html`, the `G` table), to be redrawn by the toolkit if it prefers:
+
+| Name | Path |
+|---|---|
+| `SPARK` | `M8 1.8l1.4 4.8 4.8 1.4-4.8 1.4L8 14.2l-1.4-4.8L1.8 8l4.8-1.4z` |
+| `PAUSE` | `M5.5 3.5v9M10.5 3.5v9` |
+| `CLOCK` | `M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM8 4.6V8l2.3 1.4` |
+| `TREEMAP` | `M2.5 2.5h11v11h-11zM8.5 2.5v11M8.5 8.5h5M2.5 9.5h6` |
+| `DRIVE` | `M2.5 9.5h11v3.5h-11zM2.5 9.5l1.8-6h7.4l1.8 6M11 11.3h.6` |
+| `KEY` | `M10.5 2.5a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM8.3 7.7l-5.8 5.8M4.5 11.5l1.6 1.6M6.5 9.5l1.4 1.4` |
+| `WINDOW` | `M2 3h12v10H2zM2 5.8h12` |
+| `HALF` | `M2 8a6 6 0 1 0 12 0a6 6 0 1 0-12 0zM8 2v12M8 5h5.2M8 8h6M8 11h5.2` |
+| `DIAMOND` | `M8 2.2l5.8 5.8L8 13.8 2.2 8z` |
+
+And take `SHIELD`, `LOCK`, `FILTER`, `BOX`, `GEAR` from Purge's `ui.rs` as they are. The file mark the mockup calls "file" is the existing `DOC` (`glyph.rs:20`); nothing to add.
+
+### Acceptance
+
+1. Each name is in `glyph::ALL` and passes the toolkit's glyph tests (parses, stays inside the grid).
+2. At 12, 14, 16 and 20 px each reads at 100 % and 150 % scale in light and dark (the toolkit's specimen page).
+3. After the pin moves Purge deletes its five constants and `xtask check-deps` passes.
+
+## TK-4: Scrollbar thumb drag and track paging in `ScrollArea`
+
+For: Every scrolled list and pane (plan step 8; UI_TODO user finding 4). State: Open. Geometry and drawing exist at the pin; the pointer model does not, at either revision.
+
+### Why
+
+Purge's scrollbars are drawn but cannot be driven with the mouse anywhere except the Programs list (docs/UI_TODO.md, user findings, item 4, and audit finding 19): the thumb does not drag, the track does not page, and a press on the bar falls through to the row under it. Each page would have to wire `scroll::scrollbar` (`scroll.rs:10`) and `offset_for_thumb` (`scroll.rs:23`) by hand, and a first attempt in Purge was stopped for that reason. `ScrollArea` (`scrollarea.rs:70`) has `wheel` (`:180`), `key` (`:193`), `reveal` (`:222`), `reveal_focus` (`:243`), `bars` (`:313`) and `draw_bars` (`:362`), and no pointer method, at `f70174e` and unchanged at `f43818d`.
+
+### What exactly
+
+On `ScrollArea`, additive:
+
+- `pointer_press(area, x, y) -> Option<BarHit>` (`Thumb(Axis)`, `Track(Axis, Before | After)`): a press on a thumb starts a drag that keeps the grab point; a press on the track pages by one view towards the pointer and, held, repeats after the system's delay until the thumb reaches the pointer.
+- `pointer_move(x, y) -> bool` (offset changed), `pointer_release()`, `cancel()` for `Event::PressLost` and `Focus(false)`, `dragging() -> Option<Axis>`, `deadline()` for the repeat.
+- `over_bar(area, x, y) -> bool`, so the owner gives the bar the press first and passes nothing to what is under it, as `popup` does for menus.
+- `draw_bars_animated` shows the thumb as active while hovered or dragged; an option to inset the bar from a rounded card's edge by the card's radius so the thumb never crosses the corner.
+- `input_event(&Event, area) -> Outcome` with the host, doing all of the above in one call, like `Dropdown::input_event`.
+
+### Acceptance
+
+1. Dragging the thumb moves the content in proportion, with no jump at the press; the drag continues while the pointer leaves the bar and the window.
+2. A press on the track pages once, then repeats while held, and stops at the pointer.
+3. Alt+Tab in mid-drag ends the drag (`PressLost`); the next move does not scroll.
+4. A press on the bar never reaches the row beneath; a press beside the bar still does.
+5. Works for both axes and inside a card with a 12 DIP radius without drawing over the corner.
+
+## TK-5: UI Automation nodes for open menus, drop-down lists and result lists
+
+For: All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8). State: Open. Missing at `f70174e` and `f43818d`.
+
+### Why
+
+The audit's probe opened More commands and the Sort drop-down on a hidden desktop and found no descendants: the choices are only painted (docs/UI_TODO.md finding 21). A screen reader, switch or voice user cannot read or choose them. `a11y.rs` has nodes for the closed controls (`combo_box` at `:453`, `menu_button` at `:477`) and for lists (`list` at `:649`, `Role::ListBox` and `ListBoxOption` at `:652`, `:677`), and nothing that turns an open `menu::Menu`, a `Dropdown`'s list, a `ComboBox`'s suggestions or the `Palette`'s rows into nodes; there is no `Role::Menu` or `MenuItem` in the file and no active-descendant helper. The same at both revisions. Purge will need it again for the title-bar search (TK-23).
+
+### What exactly
+
+In `a11y`, additive, each built from the model that draws:
+
+- `menu(tree, &Menu, author) -> NodeId`: a `Menu` node with a `MenuItem` (or `MenuItemCheckBox`, `MenuItemRadio`) per row: name, access key, shortcut, checked state, disabled, bounds; headings as group labels; submenus as children with expanded state. `submenu` trees the same.
+- `dropdown_list(tree, &Dropdown, author)` and `combo_list(tree, &ComboBox, author)`: a `ListBox` of options owned by the closed control's node (`controls` relation), with the selected option and the expanded state on the owner.
+- `palette(tree, &Palette, author)`: the text input, the result list and its group labels.
+- `set_active_descendant(tree, owner, item)`: for a field that keeps the keyboard while a row is current.
+- `request` (`a11y.rs:317`) answers Invoke, Toggle, Select, ExpandCollapse and `ScrollIntoView` (`a11y.rs:303`) on those nodes with the item's id, so the application runs the same path as a click.
+- While a popup or a modal is open, a helper that marks the nodes behind it so their actions are refused (audit finding 22 asks the same of Purge's own pages).
+
+### Acceptance
+
+1. With a menu, a drop-down, a combo box and the palette open, UIA's tree shows every row with name, role, state and a non-empty rectangle; Narrator reads the current row as the arrows move.
+2. Invoke on a row acts as a click on it and closes the popup; the focus returns as it does for the mouse.
+3. With a popup open, Invoke on a control behind it does nothing.
+4. The tree update contains only changed nodes when the highlight moves.
+
+## TK-6: Keyboard and automation reach of rows that are scrolled out of view
+
+For: Leftovers, History, Settings, assistant cards (plan step 8; UI audit P1 20, table row 7). State: **Exists at `f70174e`**: no toolkit work. Purge wires it.
+
+### Why
+
+Audit finding 20: arrow keys stop at the last visible row on Leftovers, History, Quarantine and Settings, because Purge builds its navigation from the rows it drew this frame. The toolkit's models already navigate the whole collection and say where to scroll: `rows::Rows::nav` and `reveal` (`rows.rs:130`, `:149`), `sections::Sections::nav` and `reveal` for grouped rows of different heights (`sections.rs:773`, `:830`; `:802`, `:859` at main), `ScrollArea::reveal` and `reveal_focus` (`scrollarea.rs:222`, `:243`), and `a11y::list` gives every offscreen row a node that takes `ScrollIntoView` (`a11y.rs:37-40`, `:690`).
+
+### What exactly
+
+Nothing in the toolkit. Recorded here so the finding is not sent twice. Purge moves Leftovers and History onto `Sections`, Settings and the assistant cards onto `ScrollArea::reveal_focus`, and answers `Request::ScrollIntoView`. If a case appears that these cannot express, it becomes a request of its own.
+
+### Acceptance
+
+In Purge, not the toolkit: Down from the last visible row reveals and focuses the next one on all four pages; UIA `ScrollIntoView` on an offscreen row makes its rectangle non-empty.
+
+## TK-7: Table: a tri-state tick in the header; the styled header
+
+For: Programs list (plan step 3). State: Open for the header tick. The styled header **exists at `f43818d`, needs only the pin move**.
+
+### Why
+
+The Programs list is a table with a tick column, a sortable header that shows the direction, group labels inside the list and full-width "Needs attention" rows. Most of it exists at the pin: columns, flexible widths, header hits and sort (`table.rs:61`, `:288`, `:391` `toggle_sort`, `:477` `draw_header`), a check column for rows (`table/rows.rs:93` `check_column`, `:112` `check_hit`, `:119` `draw_check`), row fills (`table/rows.rs:49`), and grouped rows with sticky headings in `sections` (`sections.rs:187`, `:688`), over which a caller draws a full-width row itself. Two things are missing at `f70174e`. The chevron sort mark and full-height header hairlines (`HeaderStyle`, `SortMark::Chevron`, `draw_header_styled`) are at main only (`table.rs:473`, `:484`, `:548`). And at neither revision does the header cell of the check column draw or hit a tick: "select all in this list" with its mixed state has no place.
+
+### What exactly
+
+- Pin move for `HeaderStyle` and `draw_header_styled`.
+- New, in `table/rows.rs`: `draw_header_check(p, pal, header_cell, Tick)` with the mixed mark, `header_check_hit(header_cell, x, y)`, and `HeaderHit::Check` from `Table::hit` and `press` for a column made with `check_column`, so a press there never sorts or resizes.
+- A documented recipe (CATALOGUE) for a `Table` header over a `Sections` body: column cells from `Table::cell(row, k)` for ordinary rows, the whole row rectangle for a group label or a spanning row.
+- `a11y`: the header tick as a `check_box` with the mixed state (`a11y.rs:387`), column headers with their sort direction (`a11y.rs:589` has no sort state).
+
+### Acceptance
+
+1. The header tick shows off, mixed and on from the caller's `Tick`; a press on it is reported as `Check` and changes neither sort nor widths.
+2. Space on the focused header tick toggles it; UIA Toggle does the same and reports the mixed state.
+3. A sorted column's header exposes ascending or descending to UIA.
+4. A table header drawn over a `Sections` list keeps its columns aligned with the rows while groups collapse and the list scrolls.
+
+## TK-8: A proportional bar for a table cell (cell meter)
+
+For: Programs (Size), leftover group headers, History drives (plan steps 3 to 5). State: Open. A fixed-look progress bar exists at the pin.
+
+### Why
+
+Programs shows each size with a 2 DIP bar beneath it (share of the largest program); leftover groups and the History drives show the same kind of bar beside a figure. `slider::draw_progress(p, pal, r, fraction)` (`slider.rs:476`, both revisions) draws a determinate bar, with the track height, colours and minimum fill fixed for a progress bar. `meter` is the audio level meter and does not fit.
+
+### What exactly
+
+`slider::draw_progress_with(p, pal, r, fraction, look)` with `ProgressLook { height, track: Option<Rgb>, fill: Rgb, min_fill_px, radius }`, defaults equal to today's `draw_progress` (pixel for pixel). A fill of at least `min_fill_px` for any fraction above zero, none at zero. Under a contrast palette the fill is the text colour and the track has an outline.
+
+### Acceptance
+
+1. `draw_progress` is unchanged.
+2. At a height of 2 DIP the bar is crisp at 100 %, 125 % and 150 % scale (whole device pixels).
+3. A fraction of 0.0001 draws the minimum fill; 0 draws only the track.
+
+## TK-9: A status chip with a tone and a leading glyph
+
+For: Expected leftovers, evidence bands and states on every page (plan steps 3 to 7). State: Open. A neutral badge and an interactive chip exist at the pin.
+
+### Why
+
+The design marks states with small pills: "~3 MB likely", "Clean", "Safe", "Interrupted", "Signed by ...". Purge draws them itself (`bins/purge-ui/src/ui.rs` `chip`, text only, 20 DIP high, with the severity colours of `infobar::severity_colors_in`). The toolkit has `controls::display::Badge` (`controls/display.rs:14`: `Label`, `Count`; `draw_badge` at `:100` with one `emphasized` flag) and `controls::chip` (`controls/chip.rs:22`), which is an interactive, removable chip. Neither has tones or a glyph, at `f70174e` or `f43818d`.
+
+### What exactly
+
+In `controls::display`, additive: `Badge::Status { label, glyph: Option<&str>, tone }` with `Tone::{Neutral, Outline, Info, Success, Warning, Error}`; fill, line and ink from `infobar::severity_colors_in` for the four severities, `hover` / `line` / `muted` for Neutral and `page` / `popup_line` / `muted` for Outline (what Purge's `chip` uses today); a 12 px glyph before the label; `badge_width` counts it. 20 DIP high at 11.5 px text in `BadgeSize::Normal`. Under a contrast palette: page fill, text-colour outline and ink, the glyph kept.
+
+### Acceptance
+
+1. Existing `Badge::Label` and `Count` draw as before.
+2. Each tone's ink on its fill is at least 4.5:1 in the light and dark palettes and for every accent Purge's presets produce.
+3. A label that does not fit is ellipsized and `badge_width` reports the full width, so a caller can give the full text to UIA and a tooltip.
+
+## TK-10: A count on each option of a selector bar
+
+For: Programs tabs Apps / Components / Unnamed / Recent (plan step 3). State: Open. Missing at both revisions.
+
+### Why
+
+The Programs tabs carry counts ("Apps 27"). `segments::draw_selector` and `selector_rects` (`segments.rs:161`, `:80`) take `labels: &[&str]` only; a count pasted into the label is drawn in the label's weight and colour and is read by UIA as part of the name.
+
+### What exactly
+
+`segments::Option { label, count: Option<u64> }` with `selector_rects_with`, `draw_selector_with` and the animated form: the count after the label in the regular weight at 80 % of the label's ink, tabular figures; widths include it. `a11y::tab` (`a11y.rs:561`) callers get the count as the tab's description, not its name.
+
+### Acceptance
+
+1. A bar without counts draws as before.
+2. Changing a count from 9 to 10 changes that option's width and the bar's, with no clipped text.
+3. UIA names the tab "Apps" and gives "27" as its description.
+
+## TK-11: Treemap
+
+For: Programs, Footprint view (plan step 3). State: Open. New at both revisions.
+
+### Why
+
+Footprint shows the installed programs as rectangles whose area is their measured size, with the expected-leftover share of each hatched (DESIGN_1_0 "Programs and scan intake"; the approved WinUI mockup 09). Nothing in `mdshared-ui` lays out weighted rectangles.
+
+### What exactly
+
+A module `treemap`, model plus drawing helpers:
+
+- `Treemap::layout(area, &[(id, weight)], Options) -> Vec<Tile>` : squarified, stable for equal input, largest first; `Options { gap, min_label: (w, h), group_below: f32 }`. Tiles smaller than `group_below` of the area are merged into one tile `Tile::Rest { count, weight }`.
+- `tile_at(x, y)`, `nav(cursor, Nav)` in size order with arrows moving to the nearest tile in that direction, `selected`.
+- `draw_tile(p, pal, &Tile, fill, hatch_share, label, value, state)`: the fill, the lower `hatch_share` of the tile hatched (TK-12), the label and value drawn only when they fit, hover and selection outlines, text ink chosen for 4.5:1 on the fill.
+- `a11y`: a list of the tiles in size order with name, value and "expected leftovers" as description.
+
+### Acceptance
+
+1. The areas are proportional to the weights within one device pixel a side; the tiles cover the area with the gap and nothing overlaps.
+2. Resizing the area relays out without reordering tiles of equal weight.
+3. Every tile is reachable by keyboard and by UIA; `Rest` opens to its members through the caller.
+4. 500 items lay out in under 1 ms on the development PC.
+
+## TK-12: Hatch fill and dashed stroke in the painter
+
+For: Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5). State: Open. Missing at both revisions.
+
+### Why
+
+Three places show a part that is an estimate or weak evidence with a diagonal hatch, so that it is not carried by colour alone, and the drop overlay frames the window with a dashed line. The painter has solid fills, gradients, paths, rings and arcs (`gfx.rs:588` `rbox`, `gfx/shapes.rs:181` `fill_path`, `:187` `stroke_path`, `:320` `gradient`; `:210`, `:216`, `:349` at main) and neither a pattern fill nor a dash.
+
+### What exactly
+
+- `Painter::hatch(r, radius, Hatch { ink, alpha, pitch, stroke, angle })`: diagonal lines clipped to the rounded rectangle, anchored to the window's origin so neighbouring hatched areas line up and the pattern does not swim when the rectangle moves; whole device pixels for the stroke.
+- `Painter::stroke_path_dashed(path, width, dash, gap, c, alpha)` and `Painter::frame_dashed(r, radius, width, dash, gap, c)` with the dashes spaced evenly around the rounded rectangle (no half dash at the join).
+
+### Acceptance
+
+1. Hatch and dashes are the same at 100 %, 125 % and 150 % scale apart from resolution, and do not shimmer while the window is resized.
+2. Two hatched rectangles side by side show one continuous pattern.
+3. Under a contrast palette the hatch is drawn in the text colour at full alpha.
+
+## TK-13: Files dragged onto the window from Explorer
+
+For: Programs scan intake, the whole window (plan step 3). State: **Exists at `f70174e`**: no toolkit work beyond TK-12's dashed frame.
+
+### Why
+
+The design lets a program, folder or shortcut be dropped anywhere on the window. The host already reports it: `Event::FileHovered`, `FileHoverCancelled` and `FileDropped` (`host.rs:288`, `:295`; `:297`, `:304` at main; from winit at `host/run.rs:998`), one event per file and with no position, which suits a whole-window target, and `dnd::FileHover` (`dnd.rs:467`; `:508` at main) keeps whether files are over the window.
+
+### What exactly
+
+Nothing. Purge draws the overlay (scrim, panel, dashed frame from TK-12) while `FileHover` says files are over the window, and resolves the dropped path itself. A shortcut arrives as the path of the `.lnk`; Purge reads its target without running it.
+
+### Acceptance
+
+In Purge: dragging a folder over any part of the window shows the overlay, leaving removes it, Escape cancels, dropping opens the target review.
+
+## TK-14: A sheet over a dimmed page
+
+For: Dropped target review, close-lockers choice (plan steps 3 and 4). State: Open for the scrim and the fixed footer at the pin; the footer **exists at `f43818d`**.
+
+### Why
+
+Two decisions are taken in a panel over the page that stays visible but dimmed. The toolkit has the dialog card's place and drawing (`overlay/mod.rs:176` `dialog_card`, `:241` `draw_dialog_card`; `:183`, `:248` at main) and focus scopes that give the focus back (`focus.rs:517` `push_scope`, `:558` `pop_scope`). It has no scrim: nothing in `overlay` dims what is behind a card (the palette says so of itself, `palette.rs:11`). A card footer that stays put while the body scrolls is at main only (`overlay/mod.rs:278` `draw_dialog_card_footer`).
+
+### What exactly
+
+- Pin move for `draw_dialog_card_footer`.
+- New in `overlay`: `draw_scrim(p, pal, area, alpha)` (the page colour, 80 % by default; the animator's value for the 100 ms entrance) and `scrim_presence_bounds`, and a small `Sheet` helper tying the scrim, `dialog_card`, a focus scope, Escape and "a press on the scrim does nothing or closes" (the caller chooses), with `cancel()` for a lost press.
+- `a11y::dialog` (`a11y.rs:577`) is used as it is; with TK-5's helper the nodes behind are refused.
+
+### Acceptance
+
+1. With a sheet open, no pointer or key event reaches the page; Tab cycles inside the sheet; Escape and the cancel button return the focus to where it was.
+2. The scrim covers the area given, including a rounded content card's corner, and fades in and out on the animator.
+3. A body taller than the sheet scrolls while the footer stays.
+
+## TK-15: Menu rows with a leading glyph and check marks
+
+For: The More menus on Programs and its details pane, service rows, the filter menu (plan steps 3 and 7). State: **Exists at `f70174e`**: no toolkit work. Purge wires it.
+
+### Why
+
+The design's menus have a glyph before each command and, in the filter menu, checked rows that keep the menu open. `menu::Item` has `icon` and `checked` (`menu.rs:34`, `:36`, `:62`, `:74`; `:39`, `:41`, `:67`, `:79` at main), radio marks (`menu.rs:84`), and `MarkedItem` has headings, danger rows, two-line rows and a lead (`menu_rows.rs:72`, `:80`, `:100`, `:128`).
+
+### What exactly
+
+Nothing. Purge's menus pass glyphs and use check rows; the words come from Purge.
+
+### Acceptance
+
+In Purge: every menu row of the mockup has its glyph; the filter menu shows the checked state and Clear all.
+
+## TK-16: Checklist rows: a glyph, wrapping text and a figure at the right
+
+For: Programs details (What Purge expects), Safety net (plan steps 3 and 4). State: Row parts **exist at `f43818d`, need the pin move**; open for the glyph's tone.
+
+### Why
+
+"What Purge expects" is a list of lines, each a tick or a warning mark, a sentence that may wrap, and a count or size at the right. `propgrid` rows gained a lead icon and a muted note at the right after the pin (`propgrid.rs:400` `set_lead_icon`, `:420` `set_note` at `f43818d`; absent at `f70174e`). What is still missing there is a colour for the lead icon by row (the tick in the success ink, the warning in the attention ink) and a row with no label column, where the value is the whole sentence.
+
+### What exactly
+
+- Pin move for `PropGrid::{set_lead_icon, set_note}`.
+- New: `PropGrid::set_lead_tone(row, Tone)` using the inks of TK-9, and `PropGrid::plain_rows()` (no label column: lead icon, wrapping value, note), or a small `checklist` module with the same three parts if the toolkit prefers to keep `propgrid` a label and value grid.
+- `a11y`: each row a list item named by the sentence, with the state word ("expected", "may stay") and the note in its description, so the meaning is not in the glyph alone.
+
+### Acceptance
+
+1. A sentence that wraps keeps the glyph on its first line and the note at the top right.
+2. The glyph's ink is at least 3:1 on a card in every palette.
+3. Narrator reads state, sentence and figure for each row.
+
+## TK-17: Inline statistics in a page header
+
+For: Programs header (plan step 3). State: **Exists at `f70174e`** as parts: no toolkit work.
+
+### Why
+
+The old Home figures sit after the Programs title as a run of glyph, figure and caption with dividers. This is a composition of `Painter::icon` (`gfx.rs:944`), text in two weights and `controls::display::draw_divider` (`controls/display.rs:191`), with one item a `link`. Dropping trailing items when space runs out is page layout.
+
+### What exactly
+
+Nothing. Listed so the DESIGN_1_0 item has a place; reopened only if a second application wants the same strip.
+
+### Acceptance
+
+In Purge: the strip never clips the title or the page actions; items drop from the end.
+
+## TK-18: Expander inside a scrolling pane
+
+For: Commands and registry key, View exact request (plan steps 3 and 7). State: **Exists at `f70174e`**: no toolkit work.
+
+### Why
+
+`expander` has the model, keys, animated body height and drawing (`expander.rs:51`, `:93`, `:127`, `:248`) and a UIA node (`a11y.rs:464`); the caller draws the body in the returned clip, so mono text that wraps and can be copied is `seltext` inside it, and `ScrollArea::reveal_focus` keeps the opened body in view.
+
+### What exactly
+
+Nothing.
+
+### Acceptance
+
+In Purge: opening the expander at the bottom of the details pane scrolls its body into view; the command can be selected and copied.
+
+## TK-19: A rounded-square picture cell with an initial as fallback
+
+For: Program icons in every list and header (plan steps 3 to 6). State: Open for the shape. Pictures and a round avatar exist at the pin.
+
+### Why
+
+Every program row shows the application's icon at 22, 28 or 40 DIP, or a coloured tile with its initial when there is none. The toolkit keeps a picture at its drawn size (`picture.rs:76`, `:184` `Picture::draw(dst, radius, alpha)`) and has `controls::display::Avatar::{Initials, Picture}` with `draw_avatar` (`controls/display.rs:212-244`), which is round and chooses its own colours. Purge's tile (`bins/purge-ui/src/ui.rs` `tile`) is a square with a radius of 23 % and one of ten colours by publisher.
+
+### What exactly
+
+`draw_avatar_with(p, pal, r, avatar, AvatarLook { radius: Radius::{Round, Share(f32), Px(f32)}, fill: Option<Rgb>, ink: Option<Rgb> })`; `draw_avatar` unchanged. The initial is the first grapheme, upper-cased, centred optically, semibold at 46 % of the height.
+
+### Acceptance
+
+1. `draw_avatar` draws as before.
+2. A 24 px icon picture drawn at 22, 28 and 40 DIP at 100 % to 200 % scale is prepared once per size and not rescaled per frame.
+3. The fallback initial is centred within half a device pixel for digits and capitals.
+
+## TK-20: Stepper
+
+For: Uninstall, the run (plan step 4). State: Open. New at both revisions.
+
+### Why
+
+A run is shown as six steps (Recorded, Installer data, Uninstaller running, Checked gone, Leftovers, Review), each a round mark joined to the next by a line, with done, current and pending states, a label and a sub-line (DESIGN_1_0 "An uninstall, end to end"; WinUI mockup 08). Purge draws numbered circles by hand (`bins/purge-ui/src/screens/pipeline.rs`). The toolkit has rings and arcs (`gfx/shapes.rs:199`, `:212`) and the indeterminate progress phase (`slider.rs:526`), and no stepper.
+
+### What exactly
+
+A module `stepper`: `Step { glyph, label, detail, state: Done | Current { indeterminate: bool } | Pending | Failed }`; `layout(area, n)` with equal columns, wrapping to two rows when a column would be narrower than its label; `draw(p, pal, anim, steps, look)`: a 32 DIP mark (done: success fill with a tick; current: accent ring, turning when indeterminate and still under reduced motion; pending: outline; failed: error ink with a cross), the joining line in the success ink up to the current step; label semibold, detail muted. Not interactive. `a11y`: a list whose items say "step 3 of 6, Uninstaller running, current".
+
+### Acceptance
+
+1. With reduced motion the current ring does not turn and the state is still distinguishable without colour (glyph and outline differ).
+2. At the compact width (about 700 DIP of page) six steps wrap without overlapping labels.
+3. UIA reads position, name and state of each step and announces a change of the current step once.
+
+## TK-21: Stacked bar with a legend
+
+For: Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5). State: Open. New at both revisions.
+
+### Why
+
+The review shows the whole scan as one bar split into Safe, Likely, Weak and Protected, with a legend that gives each band's count and size. Purge has `Ui::parts_bar` for the bar (`bins/purge-ui/src/ui.rs`) and no legend; the toolkit has neither.
+
+### What exactly
+
+In `controls::display` or a module `partsbar`: `Part { weight, fill, hatch: bool, label, value }`; `draw_parts(p, pal, r, &parts, look)`: segments in order with a 2 DIP gap, a minimum visible width for any non-zero part, hatched parts through TK-12, rounded ends; `legend(p, area, &parts) -> Vec<Rect>` and `draw_legend`: a marker (filled dot, or an open dot for hatched parts), the label, the value in the text colour, wrapping to more lines. `a11y`: one image node named by the legend's text.
+
+### Acceptance
+
+1. A part of zero weight draws nothing and still appears in the legend with its value.
+2. The smallest non-zero part is visible at any width above 40 DIP.
+3. The legend wraps instead of clipping at the compact width.
+
+## TK-22: Timeline strip
+
+For: History, Timeline (plan step 5). State: Open. New at both revisions.
+
+### Why
+
+History shows cleanups as markers on one horizontal line: date above, the program's icon on the line, its name and a state chip beneath; one is selected and its items fill the list below (DESIGN_1_0 "History and retention"; WinUI mockup 13). Today's strip in Purge is hand-drawn with retention rings, which the design drops. The toolkit has no such strip.
+
+### What exactly
+
+A module `timeline`: `Point { id, date_label, title, picture_or_initial, chip }`; `Timeline::layout(area, n)` with a minimum column of 118 DIP and horizontal scrolling through a `ScrollArea` when the points do not fit, newest at the right and revealed first; `hit`, `press` / `release` / `cancel`, `key` (Left, Right, Home, End, Page Up and Down for a view's worth), `selected`; Earlier and Later buttons that page and disable at the ends; `draw`: the line through the markers' centres, ending at the first and last marker, the selected column with the `on` fill and an accent ring round its marker. A pointer drag over the strip scrolls it and never changes the selection until release on a point. `a11y`: a list box with one option per point ("1 December, Zoom Workplace, available").
+
+### Acceptance
+
+1. Left and Right move the selection one point and keep it in view; the selection survives a resize and a switch to the list view (by id).
+2. Six points at 1080 DIP of window width fit without scrolling; twenty scroll, with the line continuous.
+3. A lost press ends a drag; a drag that began on one point and ended on another selects nothing.
+
+## TK-23: A search field with grouped results and actions per result
+
+For: The title-bar search (plan step 6); the command palette merges into it. State: Open. New at both revisions; `palette` and `combo` are the nearest parts.
+
+### Why
+
+The title-bar field becomes a real search: typing in it drops a list beneath it, grouped (Programs, Leftovers, History, Pages and settings, Commands), each row with an icon, two lines and one or more actions, and a footer with the keys (DESIGN_1_0 "Search"). The toolkit's `palette` (`palette.rs:186`) is close in content (entries with `hint`, `icon` and `group` at `palette.rs:112`, `:116`, `:120`; ranking; an edit menu) and different in kind: it is a modal card in the middle of the window (`palette.rs:11`), its rows have one action, one line and no footer, and it has no UIA nodes (TK-5). `combo::ComboBox` (`combo.rs:97`) joins a field to a drop-down, with plain one-line suggestions through `Menu`. Both are the same at `f70174e` and `f43818d`.
+
+### What exactly
+
+A module `search` (or an anchored mode of `palette`), additive:
+
+- A `FieldInput` the application places anywhere (here the title row), wired whole as the repository rules ask, and an anchored, non-modal results popup placed like `Menu::around` under the field, as wide as the caller says (up to 780 DIP), never over the field, with the popup's shadow and `popup` routing: events go to it first, a press outside closes it and is not passed on.
+- `Result { id, group, lead: Glyph | Picture | Initial, title, detail, mono_title: bool, actions: Vec<Action { id, label, glyph }>, disabled: Option<reason> }`; group labels as headings; the match in the title in semibold; rows 40 DIP.
+- Keys while the field keeps the keyboard: Up and Down through all rows across groups, wrapping; Enter runs the current row's first action; Tab or Right at the end of the text moves into the row's other actions, Shift+Tab or Left returns; Escape closes and clears, and a second Escape gives the focus back. `Outcome::{Run(result, action), Query(text), Closed}`.
+- A current row shows all its actions and the Enter hint on the first; other rows show the first action only, the rest on hover.
+- An empty-query state from the caller (recent searches, suggestions) and a no-results state with caller's words and up to two buttons.
+- A fixed footer line the caller fills (keys at the left, a sentence at the right).
+- `a11y`: the field as a combo box with expanded state, the list as a list box with group labels, the current row as active descendant (TK-5), each action a named button.
+- In a client-drawn title row the field's rectangle is excluded from the window-drag area and the caption double-click, by a rectangle the host is told (today Purge decides drags by `y < title_h` in `bins/purge-ui/src/app.rs`).
+
+### Acceptance
+
+1. Typing never loses a character while results change; the caret, selection, IME preedit and the edit menu work as in any `FieldInput`.
+2. Enter on a result with three actions runs the first; Tab reaches the second and third and Enter there runs them; Escape from an action returns to the field.
+3. With 200 results the list scrolls with the keyboard and the wheel, the footer stays, and only visible rows are laid out.
+4. A press on the window's title row beside the field still drags the window; a press in the field does not.
+5. Narrator reads group, title, detail and the number of actions of the current row as it changes.
