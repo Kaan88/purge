@@ -204,7 +204,10 @@ function Start-Holder([string]$Root, [string]$Mode, [string]$Label, [switch]$Hig
         if ($line -match 'pid=(\d+) session=(\d+) READY') {
             $id = [int]$Matches[1]; $session = [int]$Matches[2]
             $proc = Get-Process -Id $id
-            return [pscustomobject]@{ pid = $id; session = $session; created = $proc.StartTime.ToUniversalTime().ToString('o'); label = $Label; image = $Image; target = $Target }
+            $created = $proc.StartTime.ToUniversalTime().ToString('o')
+            # A live handle here would keep the PID reserved after the process ends (PID-reuse cases).
+            $proc.Dispose()
+            return [pscustomobject]@{ pid = $id; session = $session; created = $created; label = $Label; image = $Image; target = $Target }
         }
         Start-Sleep -Milliseconds 100
     } while ($timer.Elapsed.TotalSeconds -lt 35)
@@ -222,12 +225,21 @@ function New-RigService([string]$Name, [string]$Root, [string]$Spelling = 'quote
     if (-not $Image) { $Image = Join-Path $Root 'PurgeCloseHolder.exe' }
     $display = if ($Spelling -eq 'quoted') { '"' + $Image + '"' } else { $Image }
     if ($Spelling -eq 'systemroot') { $display = $Image -replace '^C:\\Windows', '%SystemRoot%' }
+    # Expanded spellings under Program Files: REG_EXPAND_SZ with %SystemDrive% or %ProgramFiles%, quoted or not.
+    $expandKind = ''
+    if ($Spelling -match '^(sysdrive|programfiles)-(quoted|unquoted)$') {
+        $expandKind = $Matches[1]
+        $quoteKind = $Matches[2]
+        $var = if ($expandKind -eq 'sysdrive') { '%SystemDrive%\Program Files' } else { '%ProgramFiles%' }
+        $bare = $Image -replace '^C:\\Program Files', $var.Replace('$', '$$')
+        $display = if ($quoteKind -eq 'quoted') { '"' + $bare + '"' } else { $bare }
+    }
     $log = Join-Path $out "$Name.trace"
     $command = '{0} service {1} "{2}" "{3}" {4}' -f $display, $Name, $Target, $log, $Delay
     $extra = @{}
     if ($Depends) { $extra.DependsOn = @($Depends) }
     $null = New-Service -Name $Name -BinaryPathName $command -DisplayName "Purge fixture $Name" -StartupType Manual @extra
-    if ($Spelling -eq 'systemroot') {
+    if ($Spelling -eq 'systemroot' -or $expandKind) {
         $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
         Set-ItemProperty -LiteralPath $key -Name ImagePath -Value $command -Type ExpandString
     }
@@ -299,6 +311,8 @@ switch ($Case) {
         & $csc /nologo /target:winexe /platform:x64 /optimize "/out:$fixture" /r:System.ServiceProcess.dll /r:System.Windows.Forms.dll `
             (Join-Path $PSScriptRoot 'close-lockers-fixture.cs')
         if ($LASTEXITCODE) { throw 'Could not compile holder fixture' }
+        & $csc /nologo /target:exe /platform:x64 /optimize "/out:$tools\pidspin.exe" (Join-Path $PSScriptRoot 'close-lockers-pidspin.cs')
+        if ($LASTEXITCODE) { throw 'Could not compile PID-reuse driver' }
         $installLog = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'install.ps1') -SkipBuild `
             -Engine (Join-Path $PSScriptRoot 'purge-engine.exe') -Broker (Join-Path $PSScriptRoot 'purge-broker.exe') `
             -Kb (Join-Path $stage 'kb') -UiPublishDir $clientDir 2>&1 | ForEach-Object { "$_" })
@@ -581,6 +595,79 @@ switch ($Case) {
                   'C:\Users\Public', 'C:\Program Files\PurgeCloseFileFixture')
         $rows = foreach ($d in $dirs) { [pscustomobject]@{ path = $d; sddl = (Get-Acl -LiteralPath $d -ErrorAction SilentlyContinue).Sddl; icacls = @(& icacls.exe $d 2>&1) } }
         Write-Record 'acl' @($rows)
+    }
+    { $_ -in 'expand-sysdrive', 'expand-programfiles' } {
+        # REG_EXPAND_SZ ImagePath under a selected admin-only folder: the SCM expands it (QueryServiceConfigW), the
+        # stop path then judges the expanded file. Quoted and unquoted-with-spaces spellings, all holding rig-data.dat.
+        $kind = $Case -replace '^expand-', ''
+        $root = New-Root "PCR-$Case"
+        $names = "PCRX$($kind)Quoted", "PCRX$($kind)Unquoted"
+        $null = New-RigService $names[0] $root -Spelling "$kind-quoted"
+        $null = New-RigService $names[1] $root -Spelling "$kind-unquoted"
+        foreach ($name in $names) { Start-Service $name }
+        Save-ServiceEvidence 'before' $names
+        $null = Start-Plan $root $root $true
+        Save-ServiceEvidence 'after' $names
+        Write-Record 'root-after' @{ root_exists = (Test-Path -LiteralPath $root) }
+        foreach ($name in $names) { Stop-Service $name -ErrorAction SilentlyContinue }
+    }
+    { $_ -in 'pid-probe', 'pid-control', 'pid-reuse', 'pid-reuse-nohold' } {
+        # Writable same-user root, window holder H. After the consent prompt and before the press the rig kills H and
+        # creates processes until one gets H's PID; that process (the window fixture, started from the tools folder so
+        # the root's own files are not held by its image) opens the picked file (pid-reuse) or another file
+        # (pid-reuse-nohold). pid-control: no reuse. pid-probe: the reuse loop alone, no consent.
+        $root = New-Root "PCR-$Case" -Writable
+        $other = Join-Path $userCases "PCR-$Case-other.dat"
+        [IO.File]::WriteAllText($other, 'not a picked file')
+        $holder = Start-Holder $root 'window' 'original' -Image $fixture
+        Write-Record 'before' $holder
+        $spin = Join-Path $out 'spin.json'
+        $newTrace = Join-Path $out 'reused.trace'
+        New-Item -ItemType File $newTrace | Out-Null
+        & icacls.exe $newTrace /grant '*S-1-5-32-545:(M)' | Out-Null
+        $spinTarget = if ($Case -eq 'pid-reuse-nohold') { $other } else { Join-Path $root 'rig-data.dat' }
+        $spinCap = if ($Case -eq 'pid-probe') { 60 } else { 600 }
+        $spinner = {
+            # The driver runs at medium integrity: it can only overwrite files the rig created and granted.
+            foreach ($f in $spin, "$spin.progress") {
+                $null = New-Item -ItemType File $f
+                & icacls.exe $f /grant '*S-1-5-32-545:(M)' | Out-Null
+            }
+            $arguments = '{0} "{1}" 200000 {5} "{2}" "window \"{3}\" \"{4}\""' -f $holder.pid, $spin, $fixture, $spinTarget, $newTrace, $spinCap
+            $null = LaunchMedium -Exe (Join-Path $tools 'pidspin.exe') -Arguments $arguments -TaskName 'PurgeCloseHolder-Spin' -StartTimeoutSec 0
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while ((Get-Item -LiteralPath $spin).Length -eq 0 -and $wait.Elapsed.TotalSeconds -lt ($spinCap + 60)) { Start-Sleep -Milliseconds 500 }
+            if ((Get-Item -LiteralPath $spin).Length -eq 0) { Write-Record 'spin-progress' @{ text = (Get-Content -LiteralPath "$spin.progress" -Raw) }; throw 'PID-reuse driver wrote no result' }
+            Start-Sleep -Milliseconds 300
+            $stage = Join-Path $out 'stage.log'
+            $result = Read-Record $spin
+            Write-Record 'spin-record' $result
+            Add-Content -LiteralPath $stage "spin result read $([datetime]::UtcNow.ToString('o'))"
+            if (-not $result.matched) { throw "PID $($holder.pid) was not reused: $($result.tries) tries in $($result.elapsed_ms) ms" }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $ready = $false
+            while (-not $ready -and $timer.Elapsed.TotalSeconds -lt 40) {
+                try { $ready = ([IO.File]::ReadAllText($newTrace) -match 'READY') } catch { }
+                if (-not $ready) { Start-Sleep -Milliseconds 200 }
+            }
+            Add-Content -LiteralPath $stage "reused ready=$ready after $($timer.ElapsedMilliseconds) ms"
+            $p = [Diagnostics.Process]::GetProcessById([int]$holder.pid)
+            Write-Record 'reused' @{ pid = $p.Id; created = $p.StartTime.ToUniversalTime().ToString('o'); original_created = $holder.created
+                                     ready = $ready; holds_picked_file = ($Case -ne 'pid-reuse-nohold') }
+            Add-Content -LiteralPath $stage "reused recorded"
+            $p.Dispose()
+        }
+        if ($Case -eq 'pid-probe') {
+            & $spinner
+            Stop-RigHolders
+        } else {
+            $before = if ($Case -eq 'pid-control') { $null } else { $spinner }
+            $null = Start-Plan $root $root $true $before
+            $alive = @(Get-Process -Id $holder.pid -ErrorAction SilentlyContinue)
+            Write-Record 'after' @{ pid = $holder.pid; pid_alive = [bool]$alive.Count; root_exists = (Test-Path -LiteralPath $root)
+                                    file_exists = (Test-Path -LiteralPath (Join-Path $root 'rig-data.dat')); other_exists = (Test-Path -LiteralPath $other) }
+            Stop-RigHolders
+        }
     }
     'cleanup' {
         Stop-ClientTask

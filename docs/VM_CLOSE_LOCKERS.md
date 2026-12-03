@@ -201,3 +201,91 @@ and no further `attempting` record exists: nothing was closed again.
   the single selected file are not-run. The `unresolved` outcome of a service that finished its stop after the budget is shown;
   the forced pass for apps never occurred (F1).
 - E: on the laptop: 14.5 GB free before and after; no snapshots were taken.
+
+
+## Run close-lockers-2 (gaps: PID reuse, expanded `ImagePath`, MSI Center)
+Date 2026-12-03. Product `9705022` (release 0.2.2), binaries built through `tools/pc/pc.sh` (Purge.exe `f173c9f0`,
+purge-broker.exe `09092807`, purge-engine.exe `630188ae`, purge-mcp.exe `6b65069a`; hashes checked by the rig on the laptop).
+Same VM and rig as run 1 (`rig-base` restored for every run, powered off and restored at the end; E: on the laptop 13.8 GB
+free before and after). No product code was changed. Evidence root `E:\purge-evidence\close-lockers-2\` on DESKTOP-K1F333G.
+
+| Run | Phases | Used for |
+| --- | --- | --- |
+| `run-2` | expand-sysdrive, expand-programfiles, systemroot | case B |
+| `run-6` | pid-probe (reuse loop alone, no consent) | feasibility of case A |
+| `run-7` | pid-control, pid-reuse, pid-reuse-nohold | case A |
+| `run-1`, `run-3`, `run-4`, `run-5` | rig bring-up only (see Rig notes), no product evidence | |
+
+| Case | Result |
+| --- | --- |
+| A. PID reuse, reused process holds the picked file | **PASS** |
+| A. PID reuse, reused process does not hold it | **PASS** |
+| A. Control (no reuse) | **PASS** (holder closed `graceful`) |
+| B. `%SystemRoot%` image outside the selected item | **PASS (refusal still holds)** |
+| B. `%SystemDrive%` ImagePath, quoted and unquoted | **PASS** |
+| B. `%ProgramFiles%` ImagePath, quoted and unquoted | **PASS** (resolves and stops; no refusal) |
+| C. MSI Center real services | **not-run** (not retried, see below) |
+
+### A. PID reuse between consent and press
+Rig (`pid-control`, `pid-reuse`, `pid-reuse-nohold` in `vm/guest/close-lockers.ps1`, driver `vm/guest/close-lockers-pidspin.cs`):
+a medium same-user window fixture H (`PurgeCloseHolder.exe window`, run from the tools folder so only `rig-data.dat` is held) holds
+the one picked file in a user-writable tree. After the consent prompt is shown (the dialog observer saw it) and before the press,
+`pidspin.exe` (medium integrity, started through a task) terminates H, then creates the window fixture suspended in batches of
+1 to 47, terminating every non-matching process, until a new process gets H's PID. The match is resumed; it opens the picked file
+(`pid-reuse`) or another file outside the selected folder (`pid-reuse-nohold`). Then the rig presses approve.
+**PID reuse is producible, and fast: Windows hands a freed PID back within milliseconds.**
+
+| Phase | Tries until same PID | Time | Distinct PIDs seen | New process holds picked file |
+| --- | --- | --- | --- | --- |
+| `pid-probe` (`run-6`, no consent) | 106 | 0.76 s | 106 | yes |
+| `pid-reuse` (`run-7`) | 579 | 2.17 s | 432 | yes |
+| `pid-reuse-nohold` (`run-7`) | 615 | 2.10 s | 460 | no |
+
+The creation times differ (pid-reuse: original `10:12:35.04Z`, reused process `10:13:02.19Z`); both appear in `reused.json`.
+- **`pid-control`:** H alive, approved: `graceful` (RM type 1, `after_graceful` 2), the folder was moved (`Done`), H gone.
+- **`pid-reuse`:** the process with the reused PID is **not closed** (still alive after). The journal has two `locker_action`
+  records for PID 5076: the reused process (new creation time) `not_closed` "This holder was not on the approved list", and the
+  approved original (old creation time) `not_closed` "This instance no longer holds a selected file". The folder item ended
+  `HeldRetry`, the picked file still present (user-writable tree: no next-restart move is offered there, product rule from run 1
+  check 7). No `attempting` record, nothing forced.
+- **`pid-reuse-nohold`:** the reused process is alive and untouched, the original is `not_closed` ("no longer holds a selected
+  file"), nothing else holds the folder so the item is `Done` (folder moved); the reused process's own file is untouched.
+The creation-time binding is therefore shown on a live system, not only by unit test.
+Evidence: `run-7\guest\out\pid-control|pid-reuse|pid-reuse-nohold` (`before.json`, `spin-record.json`, `reused.json`,
+`execute-journal.jsonl`, `after.json`), `run-6\guest\out\pid-probe`.
+
+### B. Expanded `ImagePath`
+- **`%SystemRoot%` (confirm).** `run-2\guest\out\systemroot`: `PCRSystemRoot` (`REG_EXPAND_SZ`, image `C:\Windows\PurgeCloseLockersRig\...`)
+  is `not_closed` "The service program is outside the selected administrator-only items"; still running. The Windows directory
+  cannot be inside a selectable item, so this refusal is the expected behaviour. The hung window app from the Windows folder:
+  `not_closed` "Purge cannot force a program in the Windows folder to close". Unchanged from run 1.
+- **`%SystemDrive%\Program Files\PurgeCloseLockersCases\PCR-expand-sysdrive\PurgeCloseHolder.exe service ...`** as `REG_EXPAND_SZ`,
+  quoted (`PCRXsysdriveQuoted`) and unquoted-with-spaces (`PCRXsysdriveUnquoted`), both holding `rig-data.dat` under the selected
+  admin-only folder: both resolved to the selected folder, approved, `attempting` then `graceful` (service stop pid recorded),
+  both `Stopped` afterwards, folder moved. `before.json` shows `image_kind: ExpandString` and the raw text.
+- **`%ProgramFiles%\PurgeCloseLockersCases\PCR-expand-programfiles\...`** (same two spellings): **the same result**, both `graceful`.
+  No refusal.
+- **Why (code):** the locker stop path does not expand the string itself. `purge_win::scm::stop::Configuration` is built from
+  `QueryServiceConfigW` (`crates/purge-win/src/scm/stop.rs:from_config`, `scm.rs:service_config`), which returns the `ImagePath`
+  already expanded by Windows with the **system** environment (documented at the top of `scm.rs`, spike
+  `query_config_expands_image_path`). `stop/image.rs:drive_path` then only handles the leftover `%SystemRoot%\`, `\SystemRoot\` and
+  `%WINDIR%\` prefixes and refuses any remaining `%`. So every variable the SCM knows works here, `%ProgramFiles%` included.
+  The narrower list (`SystemRoot`, `windir`, `SystemDrive`, ProgramFiles forms, `ProgramData`, `ALLUSERSPROFILE`) belongs to the
+  *service deletion* resolver, `ProgramEnv::from_guard` in `crates/purge-exec/src/act_service.rs:518` (from the run's `GuardEnv`),
+  not to closing lockers; a variable outside that list stays unexpanded there and the path is `Unresolved`. The task brief's
+  description (machine environment from `GetSystemWindowsDirectoryW` plus Session Manager\Environment) matches neither
+  exactly; I did not test a custom machine variable.
+
+### C. MSI Center
+Not-run and not retried: the staged official installer (2.0.76.0, MICRO-STAR INTERNATIONAL, Authenticode valid in run 1) is
+unchanged, it only provisions a Store (Appx) bundle and the vendor services need the app launched with internet access in the
+VM, which the rig does not do. A rerun of the same installer would repeat the empty result. The synthetic vendor stays the stand-in.
+
+### Rig notes (run 2)
+- New: `vm/guest/close-lockers-pidspin.cs` (compiled to the tools folder in `setup`), phases `pid-probe`, `pid-control`, `pid-reuse`,
+  `pid-reuse-nohold`, `expand-sysdrive`, `expand-programfiles`; service spellings `sysdrive-*` / `programfiles-*` in `New-RigService`.
+- `Start-Holder` disposes its `Process` object: a live handle in the rig would keep the dead holder's PID reserved.
+- The medium-integrity driver can only overwrite files the rig created and granted: the result files are pre-created with a Users
+  modify grant (first attempts `run-3`, `run-4` wrote nothing because the file was deleted again before launch).
+- `run-1` hung the guest-control channel (`VERR_DUPLICATE`) after a failed driver start left the phase waiting 11 minutes; its
+  evidence was not recoverable. `run-5`: a missing variable shifted the driver's arguments.
