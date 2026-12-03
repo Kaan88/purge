@@ -665,7 +665,7 @@ fn keep_rules_block_an_ancestor_and_protect_an_absorbed_child_at_binding() {
     let child = safe("kept", path(r"C:\Vendor\data\keep.db"), Action::Quarantine);
     parent.children.push(child.id.clone());
     let mut scan = scan_doc(vec![parent.clone()], vec![child]);
-    purge_plan::emit::apply_keep_rules(&mut scan, |c| c.id == cid("kept"));
+    purge_plan::emit::apply_keep_rules(&mut scan, |c| c.id == cid("kept"), |_| false);
     let tree = &scan.items[0];
     assert_eq!(tree.decision.as_ref().unwrap().band, Band::Blocked);
     assert!(

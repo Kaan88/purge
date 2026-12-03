@@ -167,7 +167,12 @@ pub fn build(app_id: &str, candidates: Vec<Candidate>, ctx: &DecideCtx<'_>) -> B
 }
 
 /// Restricts a scan for binding with the client's keep rules. Absorbed rows participate too.
-pub fn apply_keep_rules(scan: &mut ScanDoc, keeps: impl Fn(&Candidate) -> bool) {
+/// The ancestor predicate can protect a tree even when the scan did not list the kept descendant.
+pub fn apply_keep_rules(
+    scan: &mut ScanDoc,
+    keeps: impl Fn(&Candidate) -> bool,
+    contains_keep: impl Fn(&Candidate) -> bool,
+) {
     let targets: Vec<_> = scan
         .items
         .iter()
@@ -177,8 +182,8 @@ pub fn apply_keep_rules(scan: &mut ScanDoc, keeps: impl Fn(&Candidate) -> bool) 
         .collect();
     let mut changed = false;
     for item in scan.items.iter_mut().chain(&mut scan.absorbed) {
-        let descendant =
-            removes_whole(item) && targets.iter().any(|target| nests_in(target, &item.target));
+        let descendant = removes_whole(item)
+            && (contains_keep(item) || targets.iter().any(|target| nests_in(target, &item.target)));
         if !descendant && !keeps(item) {
             continue;
         }

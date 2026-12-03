@@ -2747,7 +2747,11 @@ impl PurgeApp {
 
     /// "Remove" of the rule at `index` on the Settings card "Always keep".
     fn remove_keep_rule(&mut self, cx: &mut Cx<'_, ()>, index: usize) {
-        let mut list = self.model.flow.leftovers.keep_rules().clone();
+        let l = &self.model.flow.leftovers;
+        if !l.can_edit_keep_rules() {
+            return;
+        }
+        let mut list = l.keep_rules().clone();
         match list.remove(index) {
             Err(_) => self.toast(cx, KEEP_UNREADABLE),
             Ok(None) => {}

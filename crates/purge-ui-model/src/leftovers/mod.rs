@@ -833,10 +833,18 @@ impl LeftoversModel {
 
     // ---- Always keep --------------------------------------------------------------------------
 
+    /// Whether a keep edit can be applied without changing the rules of a pending plan.
+    pub fn can_edit_keep_rules(&self) -> bool {
+        !self.is_changing()
+    }
+
     /// The user's rules changed (one was added here, or removed in Settings): every row is kept or
     /// not again. A kept row loses its tick; a row no longer kept stays unticked until the user
     /// ticks it.
     pub fn set_keep_rules(&mut self, keep: KeepList) {
+        if !self.can_edit_keep_rules() {
+            return;
+        }
         self.options.keep = keep;
         let keep = &self.options.keep;
         let mut regroup = false;
@@ -1264,6 +1272,11 @@ impl LeftoversModel {
         let Some(selected) = NonEmpty::new(chosen) else {
             return Vec::new();
         };
+        let Some(keep_rules) = crate::keep::KeepRule::restrictions(self.options.keep.rules())
+        else {
+            self.error = Some(text::KEEP_REQUEST_TOO_LARGE.into());
+            return Vec::new();
+        };
         // Read once: the request the broker gets is the one the page showed when the button was pressed.
         let delete_after = self.delete_after;
         self.asked = selected.as_slice().len();
@@ -1287,13 +1300,7 @@ impl LeftoversModel {
                 scan_id: scan.scan_id,
                 selected,
                 allow_irreversible: false,
-                keep_rules: self
-                    .options
-                    .keep
-                    .rules()
-                    .iter()
-                    .map(crate::keep::KeepRule::restriction)
-                    .collect(),
+                keep_rules,
             },
         ))]
     }

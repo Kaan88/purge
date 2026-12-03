@@ -1002,6 +1002,51 @@ fn plan_create_refuses_a_tree_with_a_row_covered_by_a_keep_rule() {
     rig.exit(SECS);
 }
 
+#[test]
+fn plan_create_refuses_a_tree_over_a_saved_folder_missing_from_the_scan() {
+    let mut rig = Rig::start();
+    let client = rig.client();
+    let mut parent = file(1);
+    parent.target = Target::Path {
+        path: r"C:\Vendor\App".into(),
+    };
+    let rule = purge_rpc::keep::KeepRule::new(
+        purge_rpc::methods::ItemKind::Folder,
+        r"c:\VENDOR\APP\Profiles\",
+    )
+    .unwrap()
+    .restriction();
+    for (seed_id, action) in [(2, Action::Quarantine), (4, Action::RemoveDirIfEmpty)] {
+        parent.action = action;
+        let scan = seed(
+            &rig,
+            &client,
+            seed_id,
+            doc_of(vec![parent.clone()]),
+            fingerprint("HKLM|64|VendorApp", Vec::new()),
+        );
+        let reply = ask(
+            &client,
+            seed_id + 1,
+            "plan.create",
+            json!({ "scan_id": scan, "selected": [parent.id.0], "keep_rules": [rule] }),
+        );
+        if action == Action::Quarantine {
+            assert_eq!(kind(&reply), "plan_refused", "{reply}");
+            assert!(
+                reply
+                    .to_string()
+                    .contains("contains an item covered by an Always keep rule"),
+                "{reply}"
+            );
+        } else {
+            assert!(reply["result"]["plan_id"].is_string(), "{reply}");
+        }
+    }
+    client.close();
+    rig.exit(SECS);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Approve, decline, reuse (B3, B4; "a plan id is used once")
 // ---------------------------------------------------------------------------------------------------

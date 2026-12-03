@@ -1058,6 +1058,11 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         let first = group.remove(lead);
         group.insert(0, first);
     }
+    let own_name_unambiguous = shared_path
+        && group.iter().skip(1).all(|c| {
+            c.owner.program_id == group[0].owner.program_id
+                || !prefix::eq_ci(&c.owner.display_name, &group[0].owner.display_name)
+        });
     let mut rest = group.into_iter();
     let Some(mut merged) = rest.next() else {
         unreachable!("a merge group holds at least one candidate");
@@ -1069,6 +1074,7 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         merged.action = action;
     }
     dedupe(&mut merged.evidence);
+    let owner_id = shared_path.then(|| merged.owner.program_id.to_string());
     for other in rest {
         if path_conflict
             || (other.action == action && other.owner.program_id == merged.owner.program_id)
@@ -1095,6 +1101,16 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
             }
         }
         for blocker in other.blockers {
+            if let Some(owner_id) = &owner_id
+                && other.owner.program_id != merged.owner.program_id
+                && let Blocker::InsideOtherApp { app }
+                | Blocker::ContainsOtherApp { app }
+                | Blocker::ReferencedByOtherApp { app } = &blocker
+                && (prefix::eq_ci(app, owner_id)
+                    || (own_name_unambiguous && prefix::eq_ci(app, &merged.owner.display_name)))
+            {
+                continue;
+            }
             push_blocker(&mut merged, blocker);
         }
         for child in other.children {
@@ -2459,6 +2475,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_shared_path_keeps_objections_about_other_apps_and_drops_inherited_self_objections() {
+        use purge_model::View;
+
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let path = r"C:\Program Files\App\shared.dll";
+        let mut a = owned_path("a", path);
+        a.owner.display_name = "App A".into();
+        let mut b = owned_path("b", path);
+        b.owner.program_id = ProgramId::machine(View::K64, "Other").unwrap();
+        b.owner.display_name = "App B".into();
+        let inside_b = Blocker::InsideOtherApp {
+            app: "App B".into(),
+        };
+        let referenced_by_b = Blocker::ReferencedByOtherApp {
+            app: b.owner.program_id.to_string(),
+        };
+        let contains_c = Blocker::ContainsOtherApp {
+            app: "App C".into(),
+        };
+        a.blockers.extend([
+            inside_b.clone(),
+            referenced_by_b.clone(),
+            contains_c.clone(),
+            Blocker::UserData,
+        ]);
+
+        for order in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            let out = decide(order, &ctx);
+            assert_eq!(out.len(), 1);
+            let row = &out[0];
+            let kept_a = row.owner.program_id == a.owner.program_id;
+            assert_eq!(row.blockers.contains(&inside_b), kept_a);
+            assert_eq!(row.blockers.contains(&referenced_by_b), kept_a);
+            assert!(row.blockers.contains(&contains_c));
+            assert!(row.blockers.contains(&Blocker::UserData));
+        }
+
+        // Two owners with the same display name give no basis for dropping a name-only objection.
+        a.owner.display_name = b.owner.display_name.clone();
+        let out = decide(vec![b, a], &ctx);
+        assert!(out[0].blockers.contains(&inside_b));
+        assert!(!out[0].blockers.contains(&referenced_by_b));
     }
 
     #[test]

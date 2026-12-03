@@ -25,6 +25,7 @@ use purge_exec::plan_in::{self, BoundPlan, ExecRequest, ExecSettings, PlanRefusa
 use purge_model::exec::op::Sha256Hex;
 use purge_model::{Band, Candidate, CandidateId, Fingerprint, ProgramId};
 use purge_rpc::error::{ErrorData, ErrorObject, Refusal};
+use purge_rpc::keep::{KeepAncestors, KeepRestriction};
 use purge_rpc::methods::{
     AttentionItem, AttentionReason, CandidateRef, ConfirmCode, LockerOffer, PlanCounts,
     PlanCreateParams, PlanCreated, PlanId, ScanId, UninstallSessionId, Warning,
@@ -135,20 +136,21 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         }]));
     }
     check_unique(&doc)?;
-    if keep_rules.len() > purge_rpc::keep::MAX_RULES {
+    if !KeepRestriction::within_limits(&keep_rules) {
         return Err(plan_refused(vec![Refusal {
             candidate_id: None,
-            reason: "the supplied Always keep rules are invalid".into(),
+            reason: "the supplied Always keep rules exceed the request limits".into(),
         }]));
     }
     if !keep_rules.is_empty() {
-        purge_plan::emit::apply_keep_rules(Arc::make_mut(&mut doc), |candidate| {
-            purge_rpc::keep::KeepRestriction::covers(
-                &keep_rules,
-                item_kind(candidate),
-                &display_name(candidate),
-            )
-        });
+        let ancestors = KeepAncestors::new(&keep_rules);
+        purge_plan::emit::apply_keep_rules(
+            Arc::make_mut(&mut doc),
+            |candidate| {
+                KeepRestriction::covers(&keep_rules, item_kind(candidate), &display_name(candidate))
+            },
+            |candidate| ancestors.contains(item_kind(candidate), &display_name(candidate)),
+        );
     }
 
     // The ids this request names, in the selection's own order (the hash sorts them).

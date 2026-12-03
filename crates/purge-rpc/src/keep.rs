@@ -1,5 +1,7 @@
 //! Always keep rules and their restricted wire form.
 
+use std::collections::HashSet;
+
 use purge_model::exec::op::Sha256Hex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,9 @@ use crate::{casefold, methods::ItemKind};
 pub const MAX_RULES: usize = 1000;
 /// The maximum byte length of a rule's name.
 pub const MAX_NAME: usize = 2048;
+/// Total ancestor digests per request. At 67 JSON bytes each this leaves room in the 4 MiB pipe
+/// frame for the rules themselves and the selection.
+pub const MAX_ANCESTOR_DIGESTS: usize = 32_768;
 
 /// One Always keep rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,10 +69,33 @@ impl KeepRule {
 
     /// Converts a local rule into a restriction that can only match broker-owned scan rows.
     pub fn restriction(&self) -> KeepRestriction {
+        let ancestors = match family(self.kind) {
+            Family::Path | Family::Registry => {
+                ancestor_names(&self.name).map(digest_name).collect()
+            }
+            Family::Other(_) => Vec::new(),
+        };
         KeepRestriction {
             kind: self.kind,
             name: digest_name(&self.name),
+            ancestors,
         }
+    }
+
+    /// Encodes the whole list, or refuses it if it cannot fit. Never omits a rule or ancestor.
+    pub fn restrictions(rules: &[Self]) -> Option<Vec<KeepRestriction>> {
+        if rules.len() > MAX_RULES {
+            return None;
+        }
+        let mut budget = MAX_ANCESTOR_DIGESTS;
+        rules
+            .iter()
+            .map(|rule| {
+                let restriction = rule.restriction();
+                budget = budget.checked_sub(restriction.ancestors.len())?;
+                Some(restriction)
+            })
+            .collect()
     }
 }
 
@@ -78,9 +106,19 @@ impl KeepRule {
 pub struct KeepRestriction {
     kind: ItemKind,
     name: Sha256Hex,
+    /// Digests of strict ancestor prefixes. Required so an older rule payload cannot silently
+    /// leave an ancestor unprotected.
+    ancestors: Vec<Sha256Hex>,
 }
 
 impl KeepRestriction {
+    /// Checks both the rule count and the per-rule and total ancestor counts.
+    pub fn within_limits(rules: &[Self]) -> bool {
+        rules.len() <= MAX_RULES
+            && rules.iter().all(|rule| rule.ancestors.len() <= MAX_NAME)
+            && rules.iter().map(|rule| rule.ancestors.len()).sum::<usize>() <= MAX_ANCESTOR_DIGESTS
+    }
+
     /// Whether any restriction covers this broker-owned scan row.
     pub fn covers(rules: &[Self], kind: ItemKind, name: &str) -> bool {
         let family = family(kind);
@@ -95,14 +133,46 @@ impl KeepRestriction {
         if trees.clone().next().is_none() {
             return false;
         }
-        for (at, _) in name.match_indices('\\') {
-            let ancestor = digest_name(&name[..at]);
+        for name in ancestor_names(name) {
+            let ancestor = digest_name(name);
             if trees.clone().any(|rule| rule.name == ancestor) {
                 return true;
             }
         }
         false
     }
+}
+
+/// The submitted strict ancestors, indexed once per plan request.
+pub struct KeepAncestors(HashSet<(Family, Sha256Hex)>);
+
+impl KeepAncestors {
+    /// Indexes ancestors of filesystem and registry rules.
+    pub fn new(rules: &[KeepRestriction]) -> Self {
+        Self(
+            rules
+                .iter()
+                .filter(|rule| matches!(family(rule.kind), Family::Path | Family::Registry))
+                .flat_map(|rule| {
+                    rule.ancestors
+                        .iter()
+                        .map(move |&digest| (family(rule.kind), digest))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether a broker-owned row would remove something strictly below it that a rule keeps.
+    pub fn contains(&self, kind: ItemKind, name: &str) -> bool {
+        !self.0.is_empty() && self.0.contains(&(family(kind), digest_name(name)))
+    }
+}
+
+fn ancestor_names(name: &str) -> impl Iterator<Item = &str> {
+    let name = name.trim_end_matches('\\');
+    name.match_indices('\\')
+        .map(|(at, _)| &name[..at])
+        .filter(|prefix| !prefix.is_empty() && !prefix.ends_with('\\'))
 }
 
 fn digest_name(name: &str) -> Sha256Hex {
@@ -122,11 +192,10 @@ fn keeps_descendants(kind: ItemKind) -> bool {
 
 fn strictly_inside(child: &str, parent: &str) -> bool {
     let parent = parent.trim_end_matches('\\');
-    child.chars().nth(parent.chars().count()) == Some('\\')
-        && casefold::starts_with_ignore_case(child, parent)
+    ancestor_names(child).any(|prefix| casefold::eq_ignore_case(prefix, parent))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Hash)]
 enum Family {
     Path,
     Registry,
@@ -140,5 +209,45 @@ fn family(kind: ItemKind) -> Family {
             Family::Registry
         }
         other => Family::Other(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ancestors_are_strict_folded_and_scoped_to_the_kind_family() {
+        let rule = KeepRule::new(ItemKind::Unknown, r"c:\Straße\App\Profiles\").unwrap();
+        let restriction = rule.restriction();
+        let ancestors = KeepAncestors::new(std::slice::from_ref(&restriction));
+        assert!(ancestors.contains(ItemKind::Folder, r"C:\STRAßE\APP\"));
+        assert!(ancestors.contains(ItemKind::Unknown, r"c:\Straße"));
+        assert!(!ancestors.contains(ItemKind::Folder, r"C:\Straße\App\Profiles"));
+        assert!(!ancestors.contains(ItemKind::Folder, r"C:\Straße\Ap"));
+        assert!(!ancestors.contains(ItemKind::RegistryKey, r"C:\Straße\App"));
+        assert!(
+            serde_json::from_value::<KeepRestriction>(serde_json::json!({
+                "kind": "unknown", "name": restriction.name,
+            }))
+            .is_err(),
+            "old rule payload without ancestors"
+        );
+    }
+
+    #[test]
+    fn request_limits_count_rules_and_ancestor_digests() {
+        let rule = KeepRule::new(ItemKind::Folder, &format!("C:\\{}", "a\\".repeat(40))).unwrap();
+        let restriction = rule.restriction();
+        assert!(KeepRestriction::within_limits(std::slice::from_ref(
+            &restriction
+        )));
+        assert!(!KeepRestriction::within_limits(&vec![
+            restriction;
+            MAX_RULES
+        ]));
+        assert!(KeepRule::restrictions(&vec![rule; MAX_RULES]).is_none());
+        let flat = KeepRule::new(ItemKind::Service, "a").unwrap().restriction();
+        assert!(!KeepRestriction::within_limits(&vec![flat; MAX_RULES + 1]));
     }
 }

@@ -120,7 +120,18 @@ impl KeepList {
         }
         let file = File {
             version: VERSION,
-            rules: self.rules.clone(),
+            rules: self
+                .rules
+                .iter()
+                .cloned()
+                .map(|mut rule| {
+                    if rule.kind == ItemKind::Unknown {
+                        // Every reader of this file version understands the same scope as Folder.
+                        rule.kind = ItemKind::Folder;
+                    }
+                    rule
+                })
+                .collect(),
         };
         serde_json::to_string_pretty(&file).ok()
     }
@@ -141,6 +152,22 @@ mod tests {
 
     fn rule(kind: ItemKind, name: &str) -> KeepRule {
         KeepRule::new(kind, name).expect("a good rule")
+    }
+
+    #[test]
+    fn unknown_is_read_but_written_as_a_downgrade_safe_folder() {
+        let list = KeepList::from_file(Some(
+            r#"{"version":1,"rules":[
+            {"kind":"unknown","name":"C:\\Vendor\\Profiles"},
+            {"kind":"file","name":"C:\\Vendor\\keep.db"}
+        ]}"#,
+        ));
+        assert_eq!(list.rules()[0].kind, ItemKind::Unknown);
+        let saved = list.to_json().unwrap();
+        let read = KeepList::from_file(Some(&saved));
+        assert_eq!(read.rules()[0].kind, ItemKind::Folder);
+        assert_eq!(read.rules()[1], list.rules()[1]);
+        assert!(read.keeps(ItemKind::File, r"C:\Vendor\Profiles\prefs.db"));
     }
 
     #[test]

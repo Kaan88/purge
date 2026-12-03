@@ -76,6 +76,13 @@
       "description": "An Always keep restriction submitted with plan creation. The name digest cannot name an\nexecutable target. The broker can only compare it against paths or names in its own scan.",
       "type": "object",
       "properties": {
+        "ancestors": {
+          "description": "Digests of strict ancestor prefixes. Required so an older rule payload cannot silently\nleave an ancestor unprotected.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Sha256Hex"
+          }
+        },
         "kind": {
           "$ref": "#/$defs/ItemKind"
         },
@@ -86,7 +93,8 @@
       "additionalProperties": false,
       "required": [
         "kind",
-        "name"
+        "name",
+        "ancestors"
       ]
     },
     "PlanPreselectedParams": {

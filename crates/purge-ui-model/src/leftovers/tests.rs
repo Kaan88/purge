@@ -2206,6 +2206,41 @@ fn a_rule_added_in_the_review_unticks_the_row_and_holds_over_a_rescan() {
     assert!(checked(&model, 2));
 }
 
+#[test]
+fn keep_rules_are_frozen_from_plan_creation_through_consent() {
+    let saved = keep(&[(ItemKind::Folder, r"C:\Other\Profiles")]);
+    let mut broker = Broker::with_rows(vec![safe(1, true)]);
+    let mut model = scanned(
+        &mut broker,
+        LeftoversOptions {
+            keep: saved.clone(),
+            ..LeftoversOptions::default()
+        },
+        false,
+    );
+    model.select(id(1));
+    assert!(model.keep_rule_for_selected().is_some());
+    assert!(!model.click_move().is_empty());
+    assert!(!model.can_edit_keep_rules());
+    assert!(model.keep_rule_for_selected().is_none());
+    model.set_keep_rules(KeepList::default());
+    assert_eq!(model.keep_rules(), &saved);
+
+    assert!(
+        !model
+            .on_plan_created(Ok(plan("A1B2-C3D4", Vec::new())))
+            .is_empty()
+    );
+    shown(&mut model, 1);
+    assert!(!model.can_edit_keep_rules());
+    model.set_keep_rules(KeepList::default());
+    assert_eq!(model.keep_rules(), &saved);
+    model.on_executed(Ok(complete(1, 0)));
+    assert!(model.can_edit_keep_rules());
+    model.set_keep_rules(KeepList::default());
+    assert!(model.keep_rules().rules().is_empty());
+}
+
 /// Package 16: a group box never ticks an Other-users, report-only, Tidy-up or kept row, even a
 /// Safe one the broker preselected.
 #[test]

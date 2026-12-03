@@ -1177,7 +1177,7 @@ fn keep_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
                         "Remove",
                         Style::Standard,
                         None,
-                        true,
+                        m.flow.leftovers.can_edit_keep_rules(),
                     );
                 }
                 y += RULE_H;

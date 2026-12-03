@@ -541,6 +541,8 @@ pub const SHOWN_ONLY: &str = "Shown only, never removed";
 
 /// "Always keep this" (`KeepAlwaysButton`).
 pub const KEEP_ALWAYS: &str = "Always keep this";
+/// The keep restrictions would exceed the broker request limit.
+pub const KEEP_REQUEST_TOO_LARGE: &str = "The Always keep rules are too large for one plan.";
 
 /// The report-only hint's link (`DHintSettingsLink`).
 pub const OPEN_SETTINGS: &str = "Open Settings";
