@@ -2930,8 +2930,8 @@ powershell -NoProfile -File vm\truth\m5-reconcile.ps1 -Guest <evidence>\guest -C
 powershell -NoProfile -File vm\truth\m5-reconcile.ps1 -Guest <evidence>\guest -Case medium -Diff diff-obs-before-obs-after.json -Tokens obsidian
 ```
 
-`-Bins` holds the binaries built on the dev PC with a `SHA256SUMS` (checked before anything is pushed): the release
-`purge-engine.exe` and `purge-broker.exe` (`cargo build --release --locked -p <package>`), `etw_record.exe` and `etw_vm.exe`
+`-Bins` holds the binaries built on the dev PC with `SHA256SUMS` (checked before anything is pushed). Include release
+`purge-engine.exe`, `purge-broker.exe` and `purge-mcp.exe` (`cargo build --release --locked -p <package>`), `etw_record.exe` and `etw_vm.exe`
 (`cargo build --release --locked -p purge-broker --example <name>`), `purge-win-live.exe` (the purge-win lib test exe of
 `cargo test --release --locked -p purge-win --features etw --no-run`), `rigtool.exe` (vm\rigtool) and the repo's `kb\`;
 `-Bins\inst` the installers with their own `SHA256SUMS` (Notepad++ from the rig cache, the Obsidian installer from its
@@ -2941,7 +2941,7 @@ One boot of `rig-base`, UAC made silent by `setup` (as m3-broker), phases in ord
 
 | Phase | What |
 |---|---|
-| `setup` | `m5sec.exe` built; `install\install.ps1 -SkipBuild` with the release engine and broker and m5sec as the UI; the Windows build (`setup.json`) |
+| `setup` | Build `m5sec.exe`, install the release engine, broker and MCP with m5sec as the pipe client, and record the Windows build (`setup.json`). A setup failure ends the phase plan. |
 | `live` | `purge-win-live.exe --ignored --test-threads=1 etw::live::`, elevated (the six `#[ignore]`d live tests) |
 | `probe` | `etw_vm probe` twice, the second with `tracerpt -rt <session>` attached as a second real-time consumer: 12 children started as the runner starts them (`JobProcess`, creation time from the retained handle) against their `ProcessStart.CreateTime`; known file operations (create, rename in and across folders, rename over a file, hard link, delete, overwrite, 2,000 creates, one create right before the stop) with every decoded event, `IssuingThreadId` against the header's thread, the names after each `RenamePath`, the delete classes; the census of every (provider, id, version) seen and the layouts it refused |
 | `probe-reg` | `etw_record` over `reg.exe` key and value creates and deletes and `cmd.exe` file operations, then `etw_vm inspect --tree \reg.exe --tree \cmd.exe` |
@@ -2949,6 +2949,7 @@ One boot of `rig-base`, UAC made silent by `setup` (as m3-broker), phases in ord
 | `snap:<name>`, `diff:<a>+<b>` | `rigtool snap` (default roots) right before and after each uninstall, `rigtool diff --json` |
 | `broker-run` | the rig client: `uninstall.prepare` of Notepad++, `uninstall.run` (watch by default), approved by `m5sec press`; `leftovers.scan` with every candidate kept; a logman file capture of the same three providers beside it, decoded by Windows (tracerpt XML) and summarised by `m5sec etlsum` |
 | `medium-run` | the rig client: `uninstall.prepare` of Obsidian, `uninstall.watch`, a pause in which `etw_record` (own session) and `tracerpt -rt` (on the broker's session) are attached, then the medium engine (`purge-engine.exe --stdio`, a child of the client, as the UI starts it) with `uninstall.run_user`, then `uninstall.observed`, `leftovers.scan` |
+| `cost:<npp\|obsidian>-<on\|off>` | Uninstall one installed vendor and write `guest\cost-<app>\cost.json`. An independent Kernel-Process capture supplies vendor timestamps in both modes. An optional second consumer counts events and payload bytes from the product session after attaching. |
 | `crash-kill`, `crash-restart` | a medium watch started and the broker killed: the session stays (stale); the next broker's start stops it (name from `trace-session.txt`) |
 | `crash-decoys` | a valid-name `PurgeTrace-` session, a prefix-only name and an unrelated name made with logman: the next broker's start stops the first only |
 | `fail-stop` | a medium watch whose session's ETW security then denies the administrators (`EventAccessControl`), so the broker's stop fails: `uninstall.observed`'s time, the broker still answering, its exit; the denial removed and the next broker's sweep |
@@ -2958,3 +2959,12 @@ Evidence: `<evidence>\rig-m5-<stamp>.log`, `summary.json` (plan, hashes, every `
 phase, `guest\` (the guest's `C:\cr\out\m5\`: `setup.json`, `live.json`, `probe-a\probe.json` and `probe.rec`,
 `probe-b\` with `second.xml`, `probe-reg-inspect.json`, the snapshots and diffs, `broker\` and `medium\` with the client
 records, the stored fingerprints with their traces, the raw captures and their summaries, the crash records).
+
+For `cost`, compile the counter from a VS x64 developer prompt and add it to `-Bins` and `SHA256SUMS`.
+
+```cmd
+cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /WX vm\guest\m5-trace-count.cpp advapi32.lib
+```
+
+Run matching on and off trials from `rig-base`, with the same phase order and versions in each boot. The release UI's
+`--sample --script` checks the initial setting and medium watch flow on the dev PC with `tools/desk/run-hidden.ps1`.

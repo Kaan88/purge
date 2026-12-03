@@ -12,10 +12,11 @@
   its key. Only a parent that still exists after the uninstall is judged (a removed container is no leftover, and
   X-TRACE drops it): for every such `cleared` entry the trace's count is set against the number of removed direct
   children the diff shows, and every such group of removals whose parent or items contain one of -Tokens that the trace
-  does not name is listed as missed, files and keys apart. A parent the trace contract refuses (a hive root such as
+  does not name is listed as missed, files and keys apart. Overcounts are checked even for removed containers.
+  A parent the trace contract refuses (a hive root such as
   `HKU\<sid>_Classes`; purge-model `canonical_key`) is listed as refused by the contract, not missed. Every `created`
   entry is looked up among the diff's additions. Writes <guest>\<case>\reconcile.json and prints one line per finding.
-  Exit 0 when every judged cleared count matches and nothing is missed, 1 otherwise.
+  Exit 0 when every judged cleared count matches, nothing is missed and there are no overcounts, 1 otherwise.
 #>
 param(
     [Parameter(Mandatory)] [string] $Guest,
@@ -76,6 +77,7 @@ foreach ($c in @($doc.created)) {
     $t = "$($c.target.path)"; $k = $t.ToLowerInvariant()
     $created += [ordered]@{ target = $t; type = "$($c.target.type)"; by = "$($c.by)"; added_in_diff = $added.ContainsKey($k); removed_in_diff = $removedSet.ContainsKey($k) }
 }
+$overcount = @($cleared | Where-Object { $_.trace_removed -gt $_.diff_removed })
 $missed = @(); $refused = @(); $other = @()
 foreach ($g in $groups.Values) {
     $pk = $g.parent.ToLowerInvariant()
@@ -103,14 +105,14 @@ $out = [ordered]@{
     missed_file_groups = @($missed | Where-Object { $_.kind -eq 'file' }).Count; missed_file_items = (& $sum $missed 'file')
     missed_registry_groups = @($missed | Where-Object { $_.kind -eq 'registry' }).Count; missed_registry_items = (& $sum $missed 'registry')
     refused_groups = $refused.Count
-    cleared = $cleared; created = $created; missed = $missed; refused_by_contract = $refused
+    cleared = $cleared; overcount = $overcount; created = $created; missed = $missed; refused_by_contract = $refused
     other_removal_groups = @($other | Sort-Object { -$_.diff_removed } | Select-Object -First 40)
 }
 $o = Join-Path $Guest "$Case\reconcile.json"
 [IO.File]::WriteAllText($o, (ConvertTo-Json $out -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
 "M5R $Case state=$($doc.state) lost=$($doc.lost) processes=$($doc.processes) unparsed=$($doc.unparsed) unreadable_file_keys=$($out.trace.unreadable_file_keys) unparsed_file_events=$($out.trace.unparsed_file_events) file_attribution_stopped=$($out.trace.file_attribution_stopped) unresolved=$($doc.unresolved) cleared=$(@($cleared).Count) judged=$($out.cleared_judged) match=$($out.cleared_match) mismatch=$($out.cleared_mismatch) created=$(@($created).Count) persisting=$($out.created_persisting) missed_file=$($out.missed_file_groups)/$($out.missed_file_items) missed_registry=$($out.missed_registry_groups)/$($out.missed_registry_items) refused=$($refused.Count)"
-foreach ($c in $cleared) { "  cleared $(if (-not $c.judged) { 'gone' } elseif ($c.match) { 'ok  ' } else { 'BAD ' }) trace=$($c.trace_removed) diff=$($c.diff_removed) by=$($c.by) $($c.target)" }
+foreach ($c in $cleared) { "  cleared $(if ($c.trace_removed -gt $c.diff_removed) { 'OVER' } elseif (-not $c.judged) { 'gone' } elseif ($c.match) { 'ok  ' } else { 'BAD ' }) trace=$($c.trace_removed) diff=$($c.diff_removed) by=$($c.by) $($c.target)" }
 foreach ($c in $created) { "  created added=$($c.added_in_diff) removed=$($c.removed_in_diff) by=$($c.by) $($c.target)" }
 foreach ($m in $missed) { "  MISSED $($m.kind) diff=$($m.diff_removed) $($m.parent)" }
 foreach ($m in $refused) { "  refused-by-contract diff=$($m.diff_removed) $($m.parent)" }
-exit $(if ($out.cleared_mismatch -or $missed.Count) { 1 } else { 0 })
+exit $(if ($out.cleared_mismatch -or $missed.Count -or $overcount.Count) { 1 } else { 0 })

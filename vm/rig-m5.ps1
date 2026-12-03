@@ -8,7 +8,7 @@
     .\vm\rig-m5.ps1 -Bins E:\purge-gate-bins\m5-vm -Evidence E:\purge-evidence\m5-vm-<name> [-Phases setup,live,...]
 
   -Bins holds the exact binaries built on the dev PC and a SHA256SUMS file (sha256sum format) naming each:
-  purge-engine.exe, purge-broker.exe (release, cargo build --release --locked -p ...), etw_record.exe and etw_vm.exe
+  purge-engine.exe, purge-broker.exe, purge-mcp.exe (release, cargo build --release --locked -p ...), etw_record.exe and etw_vm.exe
   (cargo build --release --locked -p purge-broker --example ...), purge-win-live.exe (cargo test --release --locked
   -p purge-win --features etw --no-run, the lib test exe renamed), rigtool.exe; and kb\ (the repo's kb folder, copied
   whole). Every listed hash is checked before anything is pushed. -Inst holds npp.exe and the Obsidian installer
@@ -32,7 +32,7 @@ $M5All = @('setup', 'live', 'probe', 'probe-reg', 'install-app:npp', 'snap:npp-b
            'install-app:obsidian', 'snap:obs-before', 'medium-run', 'snap:obs-after', 'diff:obs-before+obs-after',
            'install-app:obsidian', 'crash-kill', 'crash-restart', 'crash-decoys', 'fail-stop', 'install-app:obsidian', 'stop-elsewhere')
 $M5Wait = @{ 'setup' = 900; 'live' = 900; 'probe' = 900; 'probe-reg' = 600; 'install-app' = 900; 'snap' = 1800; 'diff' = 1800; 'broker-run' = 1800
-             'medium-run' = 1800; 'crash-kill' = 600; 'crash-restart' = 600; 'crash-decoys' = 600; 'fail-stop' = 1200; 'stop-elsewhere' = 1200 }
+             'medium-run' = 1800; 'cost' = 600; 'crash-kill' = 600; 'crash-restart' = 600; 'crash-decoys' = 600; 'fail-stop' = 1200; 'stop-elsewhere' = 1200 }
 $script:M5Lines = New-Object System.Collections.ArrayList
 $script:M5Fail = $false
 
@@ -58,9 +58,13 @@ function Test-M5Sums([string]$Dir) {
 function New-M5Payload {
     $stage = Join-Path (Get-HostTemp) "m5-payload-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     New-Item -ItemType Directory -Force (Join-Path $stage 'tools') | Out-Null
-    Copy-Item -LiteralPath (Join-Path $Bins 'purge-engine.exe'), (Join-Path $Bins 'purge-broker.exe') -Destination $stage
+    foreach ($t in 'purge-engine.exe', 'purge-broker.exe', 'purge-mcp.exe') {
+        Copy-Item -LiteralPath (Join-Path $Bins $t) -Destination $stage
+    }
     Copy-Item -LiteralPath (Join-Path $Bins 'kb') -Destination (Join-Path $stage 'kb') -Recurse
     foreach ($t in 'etw_record.exe', 'etw_vm.exe', 'purge-win-live.exe', 'rigtool.exe') { Copy-Item -LiteralPath (Join-Path $Bins $t) -Destination (Join-Path $stage 'tools') }
+    $counter = Join-Path $Bins 'm5-trace-count.exe'
+    if (Test-Path -LiteralPath $counter) { Copy-Item -LiteralPath $counter -Destination (Join-Path $stage 'tools') }
     $zip = "$stage.zip"
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
     Remove-Item -LiteralPath $stage -Recurse -Force
@@ -123,7 +127,12 @@ try {
     Push-M5Files
     foreach ($p in $plan) {
         $ph, $tag = "$p" -split ':', 2
-        $null = Invoke-M5Phase $ph "$tag"
+        $result = @(Invoke-M5Phase $ph "$tag")
+        if ($ph -eq 'setup' -and -not ($result -match '^M5 SETUP OK\b')) {
+            Write-RigLog '  !! setup failed; collecting its evidence without running vendor phases'
+            $script:M5Fail = $true
+            break
+        }
     }
     $null = Invoke-M5Phase 'pack'
     $zip = Join-Path $Evidence 'guest.zip'
