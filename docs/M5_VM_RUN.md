@@ -23,6 +23,7 @@
   | Obsidian-1.15.1.exe (vendor GitHub release, digest as published) | `218c7d30acc065355ce94719dd996d5e2a2347cde3811ea5dc29380583f02b58` |
 
 - Runs and evidence (laptop):
+  - (2026-12-03: `m5-vm-smoke1`, `m5-vm-1` and `m5-vm-2` were deleted from the laptop to free disk space; their results are recorded below and were superseded by `m5-vm-3` and `m5-vm-4`.)
   - `E:\purge-evidence\m5-vm-smoke1\` (setup, live, probe, probe-reg; 2026-12-03 00:31);
   - `E:\purge-evidence\m5-vm-1\` (every phase; 00:38 to 01:09);
   - `E:\purge-evidence\m5-vm-2\` (probe-reg with the disposition record, Notepad++ on the broker route again with the
