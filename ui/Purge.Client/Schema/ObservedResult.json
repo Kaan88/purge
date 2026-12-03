@@ -4,6 +4,17 @@
   "description": "`uninstall.observed`.",
   "type": "object",
   "properties": {
+    "trace": {
+      "description": "What the watch `uninstall.watch` started came to (M5); absent when none was started, or\nfrom a broker before M5.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TraceSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "verify_gone": {
       "description": "The broker's own check that the program is gone.",
       "$ref": "#/$defs/VerifyGone"
@@ -13,6 +24,113 @@
     "verify_gone"
   ],
   "$defs": {
+    "TraceReason": {
+      "description": "Why a run was not watched. Fixed wording in the UI; never free text.",
+      "oneOf": [
+        {
+          "description": "The user turned watching off in Settings.",
+          "type": "string",
+          "const": "setting_off"
+        },
+        {
+          "description": "Windows refused to start the session.",
+          "type": "string",
+          "const": "start_refused"
+        },
+        {
+          "description": "Windows has no room for another session.",
+          "type": "string",
+          "const": "too_many_sessions"
+        },
+        {
+          "description": "Medium route: the broker never saw the uninstaller's process start.",
+          "type": "string",
+          "const": "root_not_found"
+        },
+        {
+          "description": "The session hit its time limit, or did not start or stop within its budget.",
+          "type": "string",
+          "const": "timed_out"
+        },
+        {
+          "description": "Anything else went wrong; the run itself was not affected (T1).",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    },
+    "TraceState": {
+      "description": "How a watch ended, as stored and as the UI shows it after the run.",
+      "oneOf": [
+        {
+          "description": "The whole run was watched and Windows dropped nothing.",
+          "type": "string",
+          "const": "watched"
+        },
+        {
+          "description": "The run was watched, but Windows dropped events (`lost > 0`): some changes may be missing, and\nnone of the trace's evidence may count for more than Tier B (§2.5).",
+          "type": "string",
+          "const": "watched_with_gaps"
+        },
+        {
+          "description": "Nothing was watched; [`TraceDoc::reason`] says why.",
+          "type": "string",
+          "const": "not_watched"
+        }
+      ]
+    },
+    "TraceSummary": {
+      "description": "What a watch came to, in counts (display only): the `trace` member of `uninstall.run`,\n`uninstall.observed` and `history.get` results (§2.6). \"Watched: 214 changes by 3 processes\".",
+      "type": "object",
+      "properties": {
+        "changes": {
+          "description": "Creations and removals seen.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "foreign_children": {
+          "description": "Children left out of the tree.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "lost": {
+          "description": "Events Windows dropped.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "processes": {
+          "description": "Processes watched.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "reason": {
+          "description": "Why nothing was watched; absent unless `state` is `not_watched`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TraceReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "description": "How the watch ended.",
+          "$ref": "#/$defs/TraceState"
+        }
+      },
+      "required": [
+        "state",
+        "lost",
+        "processes",
+        "changes",
+        "foreign_children"
+      ]
+    },
     "VerifyGone": {
       "description": "The verify-gone check that gates the Safe band (§4.4, §5.8.3).\n\nEach part is `true` only when positively established; \"could not tell\" is `false`.\n\n`passed` is stored for readers of the document, but it is never trusted on its own: reading a document\nclears it unless all three parts hold, and consumers ask [`VerifyGone::is_passed`], which checks the\nparts again. An inconsistent `{\"arp_gone\": false, …, \"passed\": true}` therefore cannot unlock the Safe\nband.",
       "type": "object",

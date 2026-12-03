@@ -1,0 +1,1070 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentView",
+  "description": "The cleaned description of one scan that is all a model ever reads (`purge.agent-view/1`). Built by\n[`view`]; see the module docs for what it holds and what it never holds.",
+  "type": "object",
+  "properties": {
+    "app": {
+      "description": "The program.",
+      "$ref": "#/$defs/AgentApp"
+    },
+    "items": {
+      "description": "The items offered (not Blocked), unproven ones first, at most [`MAX_VIEW_ITEMS`].",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ViewItem"
+      }
+    },
+    "kept": {
+      "description": "The protected items (Blocked), at most [`MAX_VIEW_KEPT`].",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ViewItem"
+      }
+    },
+    "omitted": {
+      "description": "How many items the caps left out.",
+      "type": "integer",
+      "format": "uint32",
+      "default": 0,
+      "minimum": 0
+    },
+    "rev": {
+      "description": "The scan's revision: advice and probes name it, and a stale one is refused.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "scan_id": {
+      "description": "The scan (the broker's `s-…` id).",
+      "type": "string"
+    },
+    "schema": {
+      "description": "Always `purge.agent-view/1`.",
+      "type": "string",
+      "const": "purge.agent-view/1"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "scan_id",
+    "rev",
+    "app"
+  ],
+  "$defs": {
+    "AgeStep": {
+      "description": "When an item was last written, against the program's install and uninstall: the only time the view\ngives, so no date leaves the PC.",
+      "oneOf": [
+        {
+          "description": "Not known.",
+          "type": "string",
+          "const": "unknown"
+        },
+        {
+          "description": "Before the program was installed.",
+          "type": "string",
+          "const": "before_install"
+        },
+        {
+          "description": "Between the install and the end of the uninstall.",
+          "type": "string",
+          "const": "in_window"
+        },
+        {
+          "description": "After the uninstall ended.",
+          "type": "string",
+          "const": "after_uninstall"
+        }
+      ]
+    },
+    "AgentApp": {
+      "description": "The program the scan is about.",
+      "type": "object",
+      "properties": {
+        "installer": {
+          "description": "Its installer's kind.",
+          "$ref": "#/$defs/InstallerKind"
+        },
+        "name": {
+          "description": "Its display name.",
+          "$ref": "#/$defs/UntrustedString"
+        },
+        "publisher": {
+          "description": "Its publisher.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UntrustedString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "description": "Its version.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UntrustedString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "installer"
+      ]
+    },
+    "Band": {
+      "description": "The confidence band policy assigns to a candidate (ENGINE_PLAN.md §5.8.2).",
+      "oneOf": [
+        {
+          "description": "Proven to belong to the removed app; may be preselected.",
+          "type": "string",
+          "const": "Safe"
+        },
+        {
+          "description": "Probably the app's; shown, preselection depends on mode and category.",
+          "type": "string",
+          "const": "Likely"
+        },
+        {
+          "description": "Weak evidence only; listed, never preselected.",
+          "type": "string",
+          "const": "Weak"
+        },
+        {
+          "description": "A blocker or guard rule applies; shown for transparency, never actionable.",
+          "type": "string",
+          "const": "Blocked"
+        }
+      ]
+    },
+    "BlockerKind": {
+      "description": "The kind of a [`Blocker`](crate::Blocker), without its details, as\n[`Blocker::name`](crate::Blocker::name) spells it: a closed set (review S9 nit: an open\nstring let any text through on read).",
+      "oneOf": [
+        {
+          "description": "`DenyListed`.",
+          "type": "string",
+          "const": "DenyListed"
+        },
+        {
+          "description": "`StructuralContainer`.",
+          "type": "string",
+          "const": "StructuralContainer"
+        },
+        {
+          "description": "`WindowsBaseline`.",
+          "type": "string",
+          "const": "WindowsBaseline"
+        },
+        {
+          "description": "`OwnedByInstalledMsi`.",
+          "type": "string",
+          "const": "OwnedByInstalledMsi"
+        },
+        {
+          "description": "`ReferencedByOtherApp`.",
+          "type": "string",
+          "const": "ReferencedByOtherApp"
+        },
+        {
+          "description": "`InsideOtherApp`.",
+          "type": "string",
+          "const": "InsideOtherApp"
+        },
+        {
+          "description": "`ContainsOtherApp`.",
+          "type": "string",
+          "const": "ContainsOtherApp"
+        },
+        {
+          "description": "`SharedRefcount`.",
+          "type": "string",
+          "const": "SharedRefcount"
+        },
+        {
+          "description": "`MsiProductStillRegistered`.",
+          "type": "string",
+          "const": "MsiProductStillRegistered"
+        },
+        {
+          "description": "`BurnDependentsRemain`.",
+          "type": "string",
+          "const": "BurnDependentsRemain"
+        },
+        {
+          "description": "`ExistedBeforeInstall`.",
+          "type": "string",
+          "const": "ExistedBeforeInstall"
+        },
+        {
+          "description": "`TrustedInstallerOwned`.",
+          "type": "string",
+          "const": "TrustedInstallerOwned"
+        },
+        {
+          "description": "`MicrosoftSystemTarget`.",
+          "type": "string",
+          "const": "MicrosoftSystemTarget"
+        },
+        {
+          "description": "`SharedIid`.",
+          "type": "string",
+          "const": "SharedIid"
+        },
+        {
+          "description": "`SyncRoot`.",
+          "type": "string",
+          "const": "SyncRoot"
+        },
+        {
+          "description": "`HardLinkOutsidePlan`.",
+          "type": "string",
+          "const": "HardLinkOutsidePlan"
+        },
+        {
+          "description": "`RegLink`.",
+          "type": "string",
+          "const": "RegLink"
+        },
+        {
+          "description": "`ReparseMismatch`.",
+          "type": "string",
+          "const": "ReparseMismatch"
+        },
+        {
+          "description": "`WindowsManagedOpaque`.",
+          "type": "string",
+          "const": "WindowsManagedOpaque"
+        },
+        {
+          "description": "`CannotBackUp`.",
+          "type": "string",
+          "const": "CannotBackUp"
+        },
+        {
+          "description": "`NotGone`.",
+          "type": "string",
+          "const": "NotGone"
+        },
+        {
+          "description": "`Driver`.",
+          "type": "string",
+          "const": "Driver"
+        },
+        {
+          "description": "`HasDependents`.",
+          "type": "string",
+          "const": "HasDependents"
+        },
+        {
+          "description": "`ObjectChangedSinceHarvest`.",
+          "type": "string",
+          "const": "ObjectChangedSinceHarvest"
+        },
+        {
+          "description": "`UnmatchedChildren`.",
+          "type": "string",
+          "const": "UnmatchedChildren"
+        },
+        {
+          "description": "`UserData`.",
+          "type": "string",
+          "const": "UserData"
+        },
+        {
+          "description": "`TooLarge`.",
+          "type": "string",
+          "const": "TooLarge"
+        },
+        {
+          "description": "`OlderThanInstall`.",
+          "type": "string",
+          "const": "OlderThanInstall"
+        },
+        {
+          "description": "`MultiTargetOwner`.",
+          "type": "string",
+          "const": "MultiTargetOwner"
+        },
+        {
+          "description": "`ReversibilityNone`.",
+          "type": "string",
+          "const": "ReversibilityNone"
+        },
+        {
+          "description": "`InUse`.",
+          "type": "string",
+          "const": "InUse"
+        },
+        {
+          "description": "`MsiPackageUnreadable`.",
+          "type": "string",
+          "const": "MsiPackageUnreadable"
+        },
+        {
+          "description": "`ChangedSinceScan`.",
+          "type": "string",
+          "const": "ChangedSinceScan"
+        },
+        {
+          "description": "`ReversibilityPartial`.",
+          "type": "string",
+          "const": "ReversibilityPartial"
+        },
+        {
+          "description": "`ProgramUnresolved`.",
+          "type": "string",
+          "const": "ProgramUnresolved"
+        },
+        {
+          "description": "`BaselineInferred`.",
+          "type": "string",
+          "const": "BaselineInferred"
+        },
+        {
+          "description": "`OtherProfile`.",
+          "type": "string",
+          "const": "OtherProfile"
+        }
+      ]
+    },
+    "Category": {
+      "description": "What kind of thing a candidate is, for grouping and preselection (ENGINE_PLAN.md §5.2).",
+      "oneOf": [
+        {
+          "description": "Program files under an install root.",
+          "type": "string",
+          "const": "AppFiles"
+        },
+        {
+          "description": "Settings and state the app wrote for itself.",
+          "type": "string",
+          "const": "AppData"
+        },
+        {
+          "description": "Data the user made or would miss (profiles, saves, backups). Never preselected.",
+          "type": "string",
+          "const": "UserData"
+        },
+        {
+          "description": "Regenerable caches.",
+          "type": "string",
+          "const": "Cache"
+        },
+        {
+          "description": "Registration keys and values (uninstall entries, app keys, App Paths).",
+          "type": "string",
+          "const": "Registration"
+        },
+        {
+          "description": "File and protocol associations.",
+          "type": "string",
+          "const": "Association"
+        },
+        {
+          "description": "Shell extensions and COM registrations.",
+          "type": "string",
+          "const": "ShellCom"
+        },
+        {
+          "description": "Run entries, tasks and other autostart points.",
+          "type": "string",
+          "const": "Startup"
+        },
+        {
+          "description": "Services, drivers, firewall rules and other system integrations.",
+          "type": "string",
+          "const": "System"
+        },
+        {
+          "description": "Usage traces (MRU lists, MuiCache, prefetch).",
+          "type": "string",
+          "const": "Privacy"
+        },
+        {
+          "description": "Installer package caches and AppX packages.",
+          "type": "string",
+          "const": "Package"
+        }
+      ]
+    },
+    "EvidenceKind": {
+      "description": "A kind of evidence: one row of the §5.3 table.",
+      "oneOf": [
+        {
+          "description": "The path lies under a validated InstallRoot.",
+          "type": "string",
+          "const": "InsideInstallRoot"
+        },
+        {
+          "description": "The installer's own record names the target; read before the uninstall. A value record gives\nValue scope only, a key-create record gives Key scope.",
+          "type": "object",
+          "properties": {
+            "InstallerManifest": {
+              "$ref": "#/$defs/ManifestKind"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "InstallerManifest"
+          ]
+        },
+        {
+          "description": "M5: the watched uninstaller's process tree created this exact file, directory or key\n(`TraceDoc.created`), and it still exists. Tier [`TRACED_TABLE_TIER`] in the table, capped at\n[`TRACE_TIER_CAP`] in this version; weight 10; Path or Key scope, as observed.",
+          "type": "string",
+          "const": "Traced"
+        },
+        {
+          "description": "The harvest recorded this value referencing a root, exe, ProgID, CLSID, AUMID or token.",
+          "type": "string",
+          "const": "InPreUninstallRefSnapshot"
+        },
+        {
+          "description": "At harvest every value and subkey of the key's subtree was attributed to the app with Tier A (or\nthe key is an installer key-create record); the key is now value-free, absent from the\n(edition, build) baseline and not TrustedInstaller-owned.",
+          "type": "string",
+          "const": "ProvenOwnedSkeleton"
+        },
+        {
+          "description": "The value points to a path that no longer exists on the recorded volume, below a root's recorded\nparent.",
+          "type": "string",
+          "const": "DanglingRef"
+        },
+        {
+          "description": "The value's data or name resolves into an InstallRoot or the exe set.",
+          "type": "string",
+          "const": "PointsIntoInstallRoot"
+        },
+        {
+          "description": "A whole path, key or value segment equals a GUID or long hex token harvested from the app's own\nanchors, and no other app or the baseline has it.",
+          "type": "string",
+          "const": "HarvestedToken"
+        },
+        {
+          "description": "A `Software\\<Vendor>\\<Product>` key matching the app's tokens with at least one value into an\nInstallRoot and nothing referencing another app.",
+          "type": "string",
+          "const": "AppNamedKeyWithRootRef"
+        },
+        {
+          "description": "A CLSID/AppID/TypeLib key whose harvested server path lies in an InstallRoot, with no other\nreferrer.",
+          "type": "string",
+          "const": "ComKeyOwnership"
+        },
+        {
+          "description": "A service, scheduled task or firewall rule the harvest recorded as the app's (its program lies in\nan InstallRoot or is one of the app's exes, or an MSI `ServiceInstall` row of the product names\nit), still with the identity digest the harvest recorded (M1b).",
+          "type": "string",
+          "const": "OwnedSystemObject"
+        },
+        {
+          "description": "The app's own ARP key or uninstaller file.",
+          "type": "string",
+          "const": "UninstallerArtifact"
+        },
+        {
+          "description": "A package whose external location equals or lies under an InstallRoot, or whose family was\nharvested.",
+          "type": "string",
+          "const": "AppxExternalLocation"
+        },
+        {
+          "description": "A reference to something the app owns (an `.ext` default or OpenWithProgids value naming an owned\nProgID). Its tier is the anchor's tier, at most [`Tier::A`].",
+          "type": "string",
+          "const": "ChainedRef"
+        },
+        {
+          "description": "A rule of a knowledge pack names the target as a leftover of the app (M4, §5.9). Tier B, weight 4,\nthe scope the rule declares: a pack only suggests (I6). The pack is named in the detail facts\n(`purge_policy::explain::KB_PACK_KEY`, `KB_PACK_VERSION_KEY`). There is no anchored Tier A form;\nsee the module docs.",
+          "type": "string",
+          "const": "KnowledgeRule"
+        },
+        {
+          "description": "M5: the watched uninstaller removed this many direct children from this exact directory or key\nand left it (`TraceDoc.cleared`); it still exists and is not a structural container, a known\nfolder, a volume or hive root, or in the baseline. Tier B, weight 4, Path or Key scope. The count\nis in the detail facts (`purge_policy::explain::TRACE_REMOVED_KEY`).",
+          "type": "string",
+          "const": "TracedCleared"
+        },
+        {
+          "description": "A data directory referenced by the app's configuration. Always user data.",
+          "type": "string",
+          "const": "ReferencedByApp"
+        },
+        {
+          "description": "`<VendorAlias>\\<ProductToken>`.",
+          "type": "string",
+          "const": "ProductSubfolderOfVendor"
+        },
+        {
+          "description": "The item's name is the app's full name, directly under an AppData, ProgramData or Software root.",
+          "type": "string",
+          "const": "ExactFullName"
+        },
+        {
+          "description": "The item's name holds every significant token of the app's name (§5.4).",
+          "type": "string",
+          "const": "NameTokenExact"
+        },
+        {
+          "description": "The item is named after a vendor alias. Only ever removed when empty.",
+          "type": "string",
+          "const": "VendorContainer"
+        },
+        {
+          "description": "Created or last written within `[install − 1 d, t_end]`.",
+          "type": "string",
+          "const": "TimeWindow"
+        },
+        {
+          "description": "A container that holds nothing once the rest of the plan has run (§7.1). Added by `purge-plan`.",
+          "type": "string",
+          "const": "EmptyAfterPlan"
+        },
+        {
+          "description": "Negative: the directory holds executables.",
+          "type": "string",
+          "const": "ExecutablesPresent"
+        },
+        {
+          "description": "Negative: the directory holds many files.",
+          "type": "string",
+          "const": "ManyFiles"
+        },
+        {
+          "description": "Negative: the matching name is a generic word.",
+          "type": "string",
+          "const": "GenericName"
+        },
+        {
+          "description": "Negative: the name matched only fuzzily.",
+          "type": "string",
+          "const": "NameFuzzy"
+        },
+        {
+          "description": "Negative: the item was modified after the uninstall ended.",
+          "type": "string",
+          "const": "ModifiedAfterUninstall"
+        },
+        {
+          "description": "A note from an AI advisor (`purge.advice/1`). Never counted toward the band; a stored negative\nweight moves the item down one band (policy rule 7).",
+          "type": "string",
+          "const": "Ai"
+        }
+      ]
+    },
+    "Harm": {
+      "description": "How much the user loses if a removal turns out to be wrong (§5.8.5). Ordered from least to most.",
+      "oneOf": [
+        {
+          "description": "Nothing: an empty key or directory.",
+          "type": "string",
+          "const": "None"
+        },
+        {
+          "description": "A cache, log, registration or privacy trace.",
+          "type": "string",
+          "const": "Low"
+        },
+        {
+          "description": "Configuration, or a `PATH` edit.",
+          "type": "string",
+          "const": "Medium"
+        },
+        {
+          "description": "User data: profiles, documents, saves, databases, unknown AppData folders.",
+          "type": "string",
+          "const": "High"
+        },
+        {
+          "description": "Drivers, filters, certificates.",
+          "type": "string",
+          "const": "Critical"
+        }
+      ]
+    },
+    "InstallerKind": {
+      "description": "The installer technology behind an entry.",
+      "oneOf": [
+        {
+          "description": "Windows Installer.",
+          "type": "string",
+          "const": "Msi"
+        },
+        {
+          "description": "Inno Setup.",
+          "type": "string",
+          "const": "Inno"
+        },
+        {
+          "description": "NSIS.",
+          "type": "string",
+          "const": "Nsis"
+        },
+        {
+          "description": "A WiX Burn bundle.",
+          "type": "string",
+          "const": "Burn"
+        },
+        {
+          "description": "Anything else, or not recognised.",
+          "type": "string",
+          "const": "Unknown"
+        }
+      ]
+    },
+    "ManifestKind": {
+      "description": "Which installer record an [`EvidenceKind::InstallerManifest`] was read from. Serialised by its\nvariant name (`\"Inno\"`, `\"Msi\"`, `\"Burn\"`), the rule the enum has always followed, so M1a plans read\nunchanged.",
+      "oneOf": [
+        {
+          "description": "The Inno Setup uninstall log (`unins*.dat`), read before the uninstall.",
+          "type": "string",
+          "const": "Inno"
+        },
+        {
+          "description": "The product's cached MSI package and its Windows Installer registration, read at harvest (M1b).",
+          "type": "string",
+          "const": "Msi"
+        },
+        {
+          "description": "A Burn bundle's registration and package cache, read at harvest (M1b).",
+          "type": "string",
+          "const": "Burn"
+        }
+      ]
+    },
+    "PlaceToken": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(?:%APPDATA%|%LOCALAPPDATA%|%PROGRAMDATA%|%PROGRAMFILES%|%PROGRAMFILES\\(X86\\)%|%COMMONPROGRAMFILES%|%USERPROFILE%|%TEMP%|%PUBLIC%|HKCU\\\\Software|HKCU\\\\Software\\\\Classes|HKLM\\\\SOFTWARE|HKLM\\\\SOFTWARE\\\\WOW6432Node|HKLM\\\\SOFTWARE\\\\Classes|<OTHER>|<DRIVE:(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])>)$"
+    },
+    "RedactedPath": {
+      "description": "A place with its start replaced by a token: `%APPDATA%\\Vendor\\App`, `HKLM\\SOFTWARE\\Vendor`,\n`<DRIVE:1>\\Games\\App`, `<OTHER>\\Windows\\Temp`. A service, task, firewall rule or package has no\nplace on disk or in the registry: its name is the rest below `<OTHER>`.",
+      "type": "object",
+      "properties": {
+        "base": {
+          "description": "The token the place starts with.",
+          "$ref": "#/$defs/PlaceToken"
+        },
+        "omitted": {
+          "description": "How many segments the cap left out (from the end).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "rest": {
+          "description": "The segments below it, scrubbed, at most [`MAX_PLACE_SEGMENTS`].",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UntrustedString"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "base"
+      ]
+    },
+    "ResidueOwner": {
+      "description": "Who owns a key, as far as the scan can tell. Only TrustedInstaller ownership is read today; every\nother key is `Other`.",
+      "oneOf": [
+        {
+          "description": "Administrators.",
+          "type": "string",
+          "const": "admins"
+        },
+        {
+          "description": "The system account.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "TrustedInstaller.",
+          "type": "string",
+          "const": "ti"
+        },
+        {
+          "description": "A user account.",
+          "type": "string",
+          "const": "user"
+        },
+        {
+          "description": "Not known, or another principal.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "ResidueShape": {
+      "description": "What the scan could read about a residue key, without its values or their data.",
+      "type": "object",
+      "properties": {
+        "in_local": {
+          "description": "Whether the local set of the view has the key. Always false for a residue key: a set that had it\nwould have answered `Present`, not `Unknown`.",
+          "type": "boolean"
+        },
+        "in_neighbours": {
+          "description": "Whether each neighbour set of the view has the key, in view order. All false for a residue key.",
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          }
+        },
+        "owner": {
+          "description": "Owner of the key, as far as it is known.",
+          "$ref": "#/$defs/ResidueOwner"
+        },
+        "parent_in_view": {
+          "description": "Whether the parent key is Windows' own in any set of the view.",
+          "type": "boolean"
+        },
+        "siblings": {
+          "description": "Number of direct subkeys (`subkeys`, repeated for the model's convenience).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "siblings_in_view": {
+          "description": "How many of the direct subkeys are Windows' own in any set of the view.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "subkeys": {
+          "description": "Number of direct subkeys.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "values": {
+          "description": "Number of values.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "written": {
+          "description": "When the key was last written.",
+          "$ref": "#/$defs/ResidueWritten"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "values",
+        "subkeys",
+        "owner",
+        "written",
+        "parent_in_view",
+        "siblings_in_view",
+        "siblings",
+        "in_local",
+        "in_neighbours"
+      ]
+    },
+    "ResidueWhy": {
+      "description": "Why a key is in the residue.",
+      "oneOf": [
+        {
+          "description": "The view inferred absence, which the presence-only cap handed to the site as `Unknown`.",
+          "type": "string",
+          "const": "inferred_absent"
+        },
+        {
+          "description": "The view holds the sets but `view.json` does not mark the key's area for its trust (or the key is\nin no area, or the builder could not read it).",
+          "type": "string",
+          "const": "area_not_accepted"
+        },
+        {
+          "description": "The key is outside the capture scope, or its spelling names no bound hive.",
+          "type": "string",
+          "const": "out_of_scope"
+        },
+        {
+          "description": "There is no usable view: trust None, or an exact baseline of another Windows.",
+          "type": "string",
+          "const": "no_view"
+        }
+      ]
+    },
+    "ResidueWritten": {
+      "description": "When the key was last written, against the uninstall window of the fingerprint.",
+      "oneOf": [
+        {
+          "description": "Before the install.",
+          "type": "string",
+          "const": "before_install"
+        },
+        {
+          "description": "Between the install and the end of the uninstall.",
+          "type": "string",
+          "const": "in_window"
+        },
+        {
+          "description": "After the uninstall ended.",
+          "type": "string",
+          "const": "after_uninstall"
+        },
+        {
+          "description": "Unknown, because the key or the window could not be read.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "SizeStep": {
+      "description": "An item's size as a coarse step.",
+      "oneOf": [
+        {
+          "description": "Not measured (registry items, objects, unread folders).",
+          "type": "string",
+          "const": "unknown"
+        },
+        {
+          "description": "Zero bytes.",
+          "type": "string",
+          "const": "empty"
+        },
+        {
+          "description": "Under 1 MiB.",
+          "type": "string",
+          "const": "small"
+        },
+        {
+          "description": "1 MiB to under 100 MiB.",
+          "type": "string",
+          "const": "medium"
+        },
+        {
+          "description": "100 MiB to under 1 GiB.",
+          "type": "string",
+          "const": "large"
+        },
+        {
+          "description": "1 GiB or more.",
+          "type": "string",
+          "const": "huge"
+        }
+      ]
+    },
+    "UntrustedString": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text"
+      ]
+    },
+    "ViewBlocker": {
+      "description": "A reason against removing an item: the blocker's kind, and the other program's name where the\nblocker names one (\"still used by Mozilla Thunderbird\"). No other detail of a blocker goes out (a\ndeny rule, an MSI product code, another user's name).",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "The other program, for `ReferencedByOtherApp`, `InsideOtherApp` and `ContainsOtherApp`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UntrustedString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "description": "The blocker's kind.",
+          "$ref": "#/$defs/BlockerKind"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "ViewId": {
+      "type": "string",
+      "pattern": "^i[1-9][0-9]{0,3}$"
+    },
+    "ViewItem": {
+      "description": "One item of a view.",
+      "type": "object",
+      "properties": {
+        "age_step": {
+          "description": "When it was last written, as a step.",
+          "$ref": "#/$defs/AgeStep"
+        },
+        "band": {
+          "description": "Its confidence band.",
+          "$ref": "#/$defs/Band"
+        },
+        "blockers": {
+          "description": "Its blockers.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ViewBlocker"
+          }
+        },
+        "category": {
+          "description": "Its category.",
+          "$ref": "#/$defs/Category"
+        },
+        "evidence": {
+          "description": "The kinds of its evidence, each once, without the assistant's own notes.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EvidenceKind"
+          }
+        },
+        "harm": {
+          "description": "What is lost if removing it is wrong.",
+          "$ref": "#/$defs/Harm"
+        },
+        "id": {
+          "description": "The item's id in this view.",
+          "$ref": "#/$defs/ViewId"
+        },
+        "kind": {
+          "description": "What it is.",
+          "$ref": "#/$defs/ViewKind"
+        },
+        "name": {
+          "description": "The readable name of a service, task or firewall rule, when the system gave one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UntrustedString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "place": {
+          "description": "Where it is (the key, for a value or a list entry).",
+          "$ref": "#/$defs/RedactedPath"
+        },
+        "residue": {
+          "description": "Why it is in the scan's residue, when it is.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResidueWhy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "segment": {
+          "description": "Reserved for compatibility with earlier readers. The broker never emits registry value data.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UntrustedString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shape": {
+          "description": "What the scan could read about the key, when it is in the residue.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResidueShape"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "size_step": {
+          "description": "Its size, as a step.",
+          "$ref": "#/$defs/SizeStep"
+        },
+        "suggested": {
+          "description": "Whether an assistant suggested the place (it then starts unticked whatever its band).",
+          "type": "boolean"
+        },
+        "ticked_by_default": {
+          "description": "Whether it is ticked by default.",
+          "type": "boolean"
+        },
+        "value_name": {
+          "description": "The value's name, for a value or a list entry (empty for a key's default value).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UntrustedString"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "place",
+        "band",
+        "category",
+        "harm",
+        "size_step",
+        "age_step",
+        "ticked_by_default"
+      ]
+    },
+    "ViewKind": {
+      "description": "What an item is.",
+      "oneOf": [
+        {
+          "description": "A file or directory.",
+          "type": "string",
+          "const": "path"
+        },
+        {
+          "description": "A registry key.",
+          "type": "string",
+          "const": "key"
+        },
+        {
+          "description": "A registry value (its name is [`ViewItem::value_name`]).",
+          "type": "string",
+          "const": "value"
+        },
+        {
+          "description": "One entry of a list value ([`ViewItem::segment`]).",
+          "type": "string",
+          "const": "segment"
+        },
+        {
+          "description": "A service.",
+          "type": "string",
+          "const": "service"
+        },
+        {
+          "description": "A scheduled task.",
+          "type": "string",
+          "const": "task"
+        },
+        {
+          "description": "A firewall rule.",
+          "type": "string",
+          "const": "firewall_rule"
+        },
+        {
+          "description": "An AppX or MSIX package.",
+          "type": "string",
+          "const": "package"
+        }
+      ]
+    }
+  }
+}

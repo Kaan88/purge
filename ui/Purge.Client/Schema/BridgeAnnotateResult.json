@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BridgeAnnotateResult",
+  "description": "Result of `bridge.annotate`.",
+  "type": "object",
+  "properties": {
+    "applied": {
+      "description": "The items that got a note.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ViewId"
+      }
+    },
+    "audit_warning": {
+      "description": "The result was served but its outbox entry could not be saved.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "changed": {
+      "description": "The items whose band went down.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ViewId"
+      }
+    },
+    "dropped": {
+      "description": "The opinions not applied.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BridgeDropped"
+      }
+    },
+    "rev": {
+      "description": "The scan's revision after the call; the view ids of an older revision no longer count.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "rev",
+    "applied",
+    "dropped",
+    "changed"
+  ],
+  "$defs": {
+    "BridgeDropped": {
+      "description": "One opinion not applied, by view id.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The item it named.",
+          "$ref": "#/$defs/ViewId"
+        },
+        "why": {
+          "description": "Why.",
+          "$ref": "#/$defs/DropWhy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "why"
+      ]
+    },
+    "DropWhy": {
+      "description": "Why the broker did not apply one opinion.",
+      "oneOf": [
+        {
+          "description": "The scan has no such candidate.",
+          "type": "string",
+          "const": "not_in_scan"
+        },
+        {
+          "description": "The candidate is not one the advice may annotate (`residue::bind` did not bind it).",
+          "type": "string",
+          "const": "not_bound"
+        },
+        {
+          "description": "The candidate changed since the view was made.",
+          "type": "string",
+          "const": "changed"
+        },
+        {
+          "description": "The same candidate came twice in the call; the first one counts.",
+          "type": "string",
+          "const": "repeated"
+        }
+      ]
+    },
+    "ViewId": {
+      "type": "string",
+      "pattern": "^i[1-9][0-9]{0,3}$"
+    }
+  }
+}

@@ -25,6 +25,13 @@
       "description": "Item counts.",
       "$ref": "#/$defs/PlanCounts"
     },
+    "lockers": {
+      "description": "Programs and services Restart Manager found for the selected items.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LockerOffer"
+      }
+    },
     "plan_hash": {
       "description": "The plan hash.",
       "$ref": "#/$defs/Sha256Hex"
@@ -224,6 +231,53 @@
           "type": "string",
           "const": "package"
         }
+      ]
+    },
+    "Locker": {
+      "description": "A process that holds a file open, as Restart Manager reports it.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Application name.",
+          "type": "string"
+        },
+        "pid": {
+          "description": "Process id.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "service": {
+          "description": "Short name of the service, when the process is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pid",
+        "name"
+      ]
+    },
+    "LockerOffer": {
+      "description": "A holder displayed before asking for the administrator's approval.",
+      "type": "object",
+      "properties": {
+        "locker": {
+          "description": "The holder's display name, PID and optional service identifier.",
+          "$ref": "#/$defs/Locker"
+        },
+        "refusal": {
+          "description": "If present, the holder cannot be closed by Purge.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "locker"
       ]
     },
     "PlanCounts": {

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BridgeProbesResult",
+  "description": "Result of `bridge.probes_submit`.",
+  "type": "object",
+  "properties": {
+    "audit_warning": {
+      "description": "The result was served but its outbox entry could not be saved.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rev": {
+      "description": "The scan's revision after the call.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "verdicts": {
+      "description": "One verdict per probe, in the order sent.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BridgeProbeOutcome"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "rev",
+    "verdicts"
+  ],
+  "$defs": {
+    "BridgeProbeOutcome": {
+      "description": "One probe's outcome on the bridge.",
+      "type": "object",
+      "properties": {
+        "probe_id": {
+          "description": "The probe's number.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "verdict": {
+          "description": "What became of it: added, duplicate or refused, and nothing more (review S8: which rule\nrefused a place, or that it is missing, says what exists on the PC).",
+          "$ref": "#/$defs/ProbeAnswer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "probe_id",
+        "verdict"
+      ]
+    },
+    "ProbeAnswer": {
+      "description": "What a model or an outside client is told of one probe: whether it became an item, was already\none, or was refused, and nothing else. No rule id, no other program: \"missing\", \"no evidence\" and\n\"inside another program's folder\" would each say what exists on the PC, and 64 probes a scan\ncould map the installed programs (review S8 of M6-CONTRACT).",
+      "oneOf": [
+        {
+          "description": "The place is a new item of the next view, unticked.",
+          "type": "string",
+          "const": "added"
+        },
+        {
+          "description": "The view already lists the place.",
+          "type": "string",
+          "const": "duplicate"
+        },
+        {
+          "description": "The engine did not add it.",
+          "type": "string",
+          "const": "refused"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AnnotateParams",
+  "description": "Params of `agent.annotate`.",
+  "type": "object",
+  "properties": {
+    "advice": {
+      "description": "The opinions: 1 to [`MAX_ADVICE`].",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AdviceRef"
+      },
+      "maxItems": 500,
+      "minItems": 1
+    },
+    "rev": {
+      "description": "The revision of the view the opinions are about; a stale one is refused.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "scan_id": {
+      "description": "The scan.",
+      "$ref": "#/$defs/ScanId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "scan_id",
+    "rev",
+    "advice"
+  ],
+  "$defs": {
+    "AdviceReason": {
+      "description": "The category of an advisor's reason. Kept small; M6 may widen it.",
+      "oneOf": [
+        {
+          "description": "The item is part of Windows.",
+          "type": "string",
+          "const": "windows_component"
+        },
+        {
+          "description": "The item belongs to another application.",
+          "type": "string",
+          "const": "another_app"
+        },
+        {
+          "description": "Matched by name.",
+          "type": "string",
+          "const": "name_match"
+        },
+        {
+          "description": "Matched by path or registry reference.",
+          "type": "string",
+          "const": "path_match"
+        },
+        {
+          "description": "Matched by the shape of the key.",
+          "type": "string",
+          "const": "structure"
+        },
+        {
+          "description": "The advisor is not sure.",
+          "type": "string",
+          "const": "uncertain"
+        },
+        {
+          "description": "Anything else.",
+          "type": "string",
+          "const": "other"
+        }
+      ]
+    },
+    "AdviceRef": {
+      "description": "One opinion on one candidate, as the UI hands it to the broker.",
+      "type": "object",
+      "properties": {
+        "confidence": {
+          "description": "How sure it says it is.",
+          "$ref": "#/$defs/Percent"
+        },
+        "id": {
+          "description": "The candidate (the UI maps the view id back with `refs`).",
+          "$ref": "#/$defs/CandidateRef"
+        },
+        "reason": {
+          "description": "Why, as a category.",
+          "$ref": "#/$defs/AdviceReason"
+        },
+        "verdict": {
+          "description": "What the assistant says it is.",
+          "$ref": "#/$defs/AdviceVerdict"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "verdict",
+        "reason",
+        "confidence"
+      ]
+    },
+    "AdviceVerdict": {
+      "description": "What an advisor says about an item.",
+      "oneOf": [
+        {
+          "description": "A Windows component: negative evidence, one band down.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "Belongs to an application (this one or another): a note that changes nothing.",
+          "type": "string",
+          "const": "app"
+        },
+        {
+          "description": "No opinion: a note that changes nothing.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "CandidateRef": {
+      "type": "string",
+      "pattern": "^c-[0-9a-f]{16}$"
+    },
+    "Percent": {
+      "type": "integer",
+      "maximum": 100,
+      "minimum": 0
+    },
+    "ScanId": {
+      "type": "string",
+      "pattern": "^s-[0-9a-f]{16}$"
+    }
+  }
+}

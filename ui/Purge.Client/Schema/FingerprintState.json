@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FingerprintState",
+  "description": "`fingerprints.state`: how many of the broker's programs have a record.",
+  "type": "object",
+  "properties": {
+    "last": {
+      "description": "When the last record was written, when there is one.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FileTime"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "programs": {
+      "description": "Programs in the broker's own inventory.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "recorded": {
+      "description": "Of them, those with a stored fingerprint.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "programs",
+    "recorded"
+  ],
+  "$defs": {
+    "FileTime": {
+      "description": "A point in time as a Windows `FILETIME`: 100-nanosecond intervals since 1601-01-01 UTC.\n\nThis is what registry key LastWriteTime, file times and process start times are in, so nothing is\nconverted on the way in. Serialised as a plain integer.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  }
+}

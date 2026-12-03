@@ -22,6 +22,10 @@
     "session_id": {
       "description": "The uninstall session from `uninstall.prepare`.",
       "$ref": "#/$defs/UninstallSessionId"
+    },
+    "watch": {
+      "description": "Watch what the uninstaller changes (M5; the Settings switch). Absent is `true`, and `true` is\nleft out. `false` gives a `trace` of `not_watched` with reason `setting_off`; a watch never\nchanges whether or how the uninstaller runs (T1).",
+      "type": "boolean"
     }
   },
   "additionalProperties": false,

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BridgeHello",
+  "description": "Result of `bridge.hello`.",
+  "type": "object",
+  "properties": {
+    "proof": {
+      "description": "Hex HMAC-SHA256 of the request nonce.",
+      "type": "string"
+    },
+    "protocol": {
+      "description": "[`BRIDGE_PROTOCOL`].",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "ready": {
+      "description": "Whether the assistant's mode is Outside client now; when not, every other bridge method answers\na `runtime` error that says where to switch it on.",
+      "type": "boolean"
+    },
+    "version": {
+      "description": "Purge's version.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "protocol",
+    "ready",
+    "proof"
+  ]
+}

@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WatchResult",
+  "description": "`uninstall.watch`. A broker before M5-BROKER answers the call with its \"not implemented in this\nbuild\" error; a client takes that, like any error but a lost link, as \"not watched\" (reason\n`failed`) and runs the uninstaller all the same (T1).",
+  "type": "object",
+  "properties": {
+    "reason": {
+      "description": "Why not; absent while `watching`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TraceReason"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "state": {
+      "description": "Whether the watch started.",
+      "$ref": "#/$defs/WatchState"
+    }
+  },
+  "required": [
+    "state"
+  ],
+  "$defs": {
+    "TraceReason": {
+      "description": "Why a run was not watched. Fixed wording in the UI; never free text.",
+      "oneOf": [
+        {
+          "description": "The user turned watching off in Settings.",
+          "type": "string",
+          "const": "setting_off"
+        },
+        {
+          "description": "Windows refused to start the session.",
+          "type": "string",
+          "const": "start_refused"
+        },
+        {
+          "description": "Windows has no room for another session.",
+          "type": "string",
+          "const": "too_many_sessions"
+        },
+        {
+          "description": "Medium route: the broker never saw the uninstaller's process start.",
+          "type": "string",
+          "const": "root_not_found"
+        },
+        {
+          "description": "The session hit its time limit, or did not start or stop within its budget.",
+          "type": "string",
+          "const": "timed_out"
+        },
+        {
+          "description": "Anything else went wrong; the run itself was not affected (T1).",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    },
+    "WatchState": {
+      "description": "Whether `uninstall.watch` started a watch (M5).",
+      "oneOf": [
+        {
+          "description": "The session runs; `uninstall.observed` ends it.",
+          "type": "string",
+          "const": "watching"
+        },
+        {
+          "description": "Nothing is watched; `reason` says why. The uninstall goes ahead all the same (T1).",
+          "type": "string",
+          "const": "not_watched"
+        }
+      ]
+    }
+  }
+}

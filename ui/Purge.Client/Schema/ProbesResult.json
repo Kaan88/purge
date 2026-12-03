@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProbesResult",
+  "description": "Result of `agent.probes_submit`.",
+  "type": "object",
+  "properties": {
+    "rev": {
+      "description": "The scan's revision after the call.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "verdicts": {
+      "description": "One verdict per probe, in the order sent.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ProbeOutcome"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "rev",
+    "verdicts"
+  ],
+  "$defs": {
+    "CandidateId": {
+      "description": "Id of a candidate within one scan: a stable hash of its target, assigned by `purge-scan`.",
+      "type": "string"
+    },
+    "ProbeOutcome": {
+      "description": "What became of one probe.",
+      "type": "object",
+      "properties": {
+        "probe_id": {
+          "description": "The probe's number.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0
+        },
+        "verdict": {
+          "description": "The engine's verdict, with the refusing rule: for the UI only. Anything told to a model or an\noutside client is [`ProbeVerdict::answer`].",
+          "$ref": "#/$defs/ProbeVerdict"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "probe_id",
+        "verdict"
+      ]
+    },
+    "ProbeVerdict": {
+      "description": "What the engine made of one probe (docs/M6_PLAN.md §2.4), as the broker tells the UI. The UI only:\na model or an outside client is told the [`ProbeAnswer`] ([`ProbeVerdict::answer`]), since which\nrule refused a place says whether it exists (review S8).",
+      "oneOf": [
+        {
+          "description": "The engine found its own evidence: the place is now a candidate, unticked, marked as suggested.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "The new candidate.",
+              "$ref": "#/$defs/CandidateId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "candidate"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "The scan already lists the place.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "The candidate that lists it.",
+              "$ref": "#/$defs/CandidateId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "duplicate"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ]
+        },
+        {
+          "description": "Refused: a guard rule, a blocker, or one of [`PROBE_MISSING`], [`PROBE_NO_EVIDENCE`] and\n[`PROBE_FORM`].",
+          "type": "object",
+          "properties": {
+            "app": {
+              "description": "The other program the rule names (`fs.other-app-root`, `InsideOtherApp`, ...), unscrubbed:\nfor the UI's own line (\"inside Mozilla Thunderbird's folder\"), never for a model.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/UntrustedString"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "rejected"
+            },
+            "rule_id": {
+              "description": "The rule's id.",
+              "$ref": "#/$defs/RuleId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rule_id"
+          ]
+        }
+      ]
+    },
+    "RuleId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}$"
+    },
+    "UntrustedString": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "maxLength": 260
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text"
+      ]
+    }
+  }
+}
