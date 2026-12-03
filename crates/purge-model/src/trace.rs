@@ -227,6 +227,42 @@ pub struct TraceOmitted {
     pub cleared: u64,
 }
 
+/// The first reason a watch stopped attributing file removals and renames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAttributionStop {
+    /// A file event could not be parsed.
+    Unparsed,
+    /// A creating or moving file event's path could not be resolved.
+    Unresolved,
+    /// A tracking limit refused an entry.
+    Cap,
+}
+
+/// File attribution limits observed during a watch.
+/// Older diagnostic members can be ignored because they supply no attribution evidence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceDiagnostics {
+    /// Key-bearing file events whose key could not be read. Included in `TraceDoc::unparsed`.
+    pub unreadable_file_keys: u64,
+    /// File events that failed parsing and disabled file removals and rename evidence.
+    #[serde(default)]
+    pub unparsed_file_events: u64,
+    /// Why subsequent file removal and rename evidence was suppressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_attribution_stopped: Option<FileAttributionStop>,
+}
+
+impl TraceDiagnostics {
+    /// Whether the watch encountered no file attribution limits.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.unreadable_file_keys == 0
+            && self.unparsed_file_events == 0
+            && self.file_attribution_stopped.is_none()
+    }
+}
+
 /// A trace document, `purge.trace/1`: what one watch saw (§2.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -248,6 +284,9 @@ pub struct TraceDoc {
     pub foreign_children: u32,
     /// Events of a layout `purge-trace` does not know, skipped (T7).
     pub unparsed: u64,
+    /// File attribution limits, omitted when none were observed.
+    #[serde(default, skip_serializing_if = "TraceDiagnostics::is_empty")]
+    pub diagnostics: TraceDiagnostics,
     /// Names that could not be mapped to a canonical target (another device, an application hive, a
     /// key object never seen opened), dropped rather than guessed.
     pub unresolved: u64,
@@ -409,6 +448,7 @@ impl TraceDoc {
             processes: 0,
             foreign_children: 0,
             unparsed: 0,
+            diagnostics: TraceDiagnostics::default(),
             unresolved: 0,
             created: Vec::new(),
             cleared: Vec::new(),
@@ -450,6 +490,7 @@ impl TraceDoc {
         if not_watched {
             if self.lost > 0
                 || self.processes > 0
+                || !self.diagnostics.is_empty()
                 || !self.created.is_empty()
                 || !self.cleared.is_empty()
                 || self.omitted != TraceOmitted::default()
@@ -600,6 +641,10 @@ mod tests {
         assert_eq!(doc.trust(), SourceTrust::AdminOnly);
         let text = serde_json::to_string_pretty(&doc).unwrap();
         assert_eq!(serde_json::from_str::<TraceDoc>(&text).unwrap(), doc);
+        let mut legacy = v;
+        legacy["diagnostics"] =
+            json!({"unreadable_file_keys": 0, "rename_source_cache_lost": true});
+        assert_eq!(serde_json::from_value::<TraceDoc>(legacy).unwrap(), doc);
         // The not-watched form, as the broker writes it for a refused start.
         let off = TraceDoc::not_watched(TraceRoute::Medium, TraceReason::RootNotFound);
         assert_eq!(off.validate(), Ok(()));

@@ -647,6 +647,7 @@ fn no_scanner_offers_a_value_that_holds_foreign_text_as_safe() {
                     processes: 1,
                     foreign_children: 0,
                     unparsed: 0,
+                    diagnostics: Default::default(),
                     unresolved: 0,
                     created: vec![TraceCreated {
                         target: target.clone(),

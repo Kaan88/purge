@@ -21,17 +21,21 @@ impl KeyTable {
     /// new object is not remembered (whatever it names later is unresolved, and the budget records
     /// the gap); an object already in it is renamed, since the kernel reuses an address once the key
     /// was closed even if the close was lost.
-    pub fn insert(&mut self, object: u64, name: String, mem: &mut Mem) {
+    /// Returns false when a tracking limit refuses the name.
+    pub fn insert(&mut self, object: u64, name: String, mem: &mut Mem) -> bool {
         if object == 0 {
-            return;
+            return true;
         }
         if let Some(old) = self.names.remove(&object) {
             mem.refund(Mem::cost(&old));
         } else if self.names.len() >= MAX_TRACE_KEY_OBJECTS {
-            return;
+            return false;
         }
         if mem.charge(Mem::cost(&name)) {
             self.names.insert(object, name);
+            true
+        } else {
+            false
         }
     }
 

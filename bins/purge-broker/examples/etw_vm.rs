@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use purge_broker::trace::{PROVIDERS, raw_event};
+use purge_trace::decode::has_unreadable_file_key;
 use purge_trace::layouts::{self, KERNEL_FILE, KERNEL_PROCESS};
 use purge_trace::record::{Header, Reader, RecordedEvent, RecordedStats, Writer};
 use purge_trace::{Event, RawEvent, decode};
@@ -38,9 +39,6 @@ type Res<T> = Result<T, Box<dyn Error>>;
 const CHILDREN: usize = 12;
 const MASS: usize = 2000;
 const WORK: &str = "m5probe-work";
-/// Kernel-File `NameDelete`, used by the reducer only to invalidate a file-key cache entry.
-const NAME_DELETE: u16 = 11;
-
 fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -99,11 +97,15 @@ struct Census {
     tid_none: u64,
     tid_samples: Vec<Value>,
     events: u64,
+    unreadable_file_keys: u64,
 }
 
 impl Census {
     fn add(&mut self, e: &RecordedEvent, decoded: Option<&Event>) {
         self.events += 1;
+        if has_unreadable_file_key(&e.raw()) {
+            self.unreadable_file_keys += 1;
+        }
         let used = layouts::is_used(e.provider, e.id);
         let slot = self
             .seen
@@ -123,7 +125,8 @@ impl Census {
                             self.tid_samples.push(json!({"pid": e.pid, "tid": e.tid, "issuing": t, "event": name_of(e), "decoded": format!("{ev:?}")}));
                         }
                     }
-                    None if matches!(ev, Event::FileName { .. }) => {}
+                    None if matches!(ev, Event::FileName { .. } | Event::FileNameDelete { .. }) => {
+                    }
                     None => self.tid_none += 1,
                 }
             }
@@ -143,6 +146,7 @@ impl Census {
             .collect();
         let unparsed: u64 = self.seen.values().map(|s| s.1).sum();
         json!({"events": self.events, "rows": rows, "unparsed_total": unparsed,
+               "unreadable_file_keys": self.unreadable_file_keys,
                "issuing_tid": {"equal": self.tid_equal, "other": self.tid_other,
                                "absent_v0": self.tid_none, "other_samples": self.tid_samples}})
     }
@@ -446,7 +450,7 @@ fn probe(out: &Path, second: bool) -> Res<()> {
                 .collect()
         };
         match d {
-            Event::FileRename { file_key, path, issuing_tid } => renames.push(json!({"i": i, "path": path, "file_key": file_key,
+            Event::FileRename { file_key, path, issuing_tid, .. } => renames.push(json!({"i": i, "path": path, "file_key": file_key,
                 "tid": e.tid, "issuing_tid": issuing_tid, "names_before": prev_names(*file_key), "names_after": next_names(*file_key)})),
             Event::FileLink { file_key, path, issuing_tid } => links.push(json!({"i": i, "path": path, "file_key": file_key,
                 "tid": e.tid, "issuing_tid": issuing_tid, "names_after": next_names(*file_key)})),
@@ -484,7 +488,7 @@ fn probe(out: &Path, second: bool) -> Res<()> {
     });
     std::fs::write(out.join("probe.json"), serde_json::to_vec_pretty(&report)?)?;
     println!(
-        "M5P ctime={}/{} tid_eq={} tid_ne={} renames={} deletes={} mass={}/{} last={} lost={}/{} unparsed={} second={}",
+        "M5P ctime={}/{} tid_eq={} tid_ne={} renames={} deletes={} mass={}/{} last={} lost={}/{} unparsed={} unreadable_file_keys={} second={}",
         ctime_equal,
         kids.len(),
         tid_eq,
@@ -497,6 +501,7 @@ fn probe(out: &Path, second: bool) -> Res<()> {
         stats.events_lost,
         stats.buffers_lost,
         report["census"]["unparsed_total"],
+        census.unreadable_file_keys,
         report["second"]
     );
     std::fs::remove_dir_all(&work)?;
@@ -597,22 +602,16 @@ fn inspect(rec: &Path, out: &Path, trees: &[String]) -> Res<()> {
                     p.first_other = Some(index);
                 }
             }
-            if let Some(ev) = d.clone() {
+            if let Some(Event::FileNameDelete { file_key, name }) = &d {
+                name_deletes += 1;
+                dump.push(json!({"i": index, "pid": e.pid, "tid": e.tid, "time": e.time.0, "event": "NameDelete", "version": e.version, "file_key": file_key, "name": name}));
+            } else if let Some(ev) = d.clone() {
                 if dump.len() < 200_000 {
                     dump.push(json!({"i": index, "pid": e.pid, "tid": e.tid, "time": e.time.0, "event": name_of(&e), "version": e.version, "decoded": format!("{ev:?}")}));
                 }
                 tree_events.push((index, e.clone(), ev));
             } else if layouts::is_used(e.provider, e.id) {
                 dump.push(json!({"i": index, "pid": e.pid, "event": name_of(&e), "version": e.version, "refused_len": e.payload.len()}));
-            } else if e.provider == KERNEL_FILE && e.id == NAME_DELETE {
-                // The reducer only reads the key. For this VM inspector, show the name through
-                // the shared v0 NameCreate layout (FileKey, FileName).
-                let mut as_create = e.clone();
-                as_create.id = layouts::FILE_NAME_CREATE;
-                if let Some(Event::FileName { file_key, name }) = decode(&as_create.raw()) {
-                    name_deletes += 1;
-                    dump.push(json!({"i": index, "pid": e.pid, "tid": e.tid, "time": e.time.0, "event": "NameDelete", "version": e.version, "file_key": file_key, "name": name}));
-                }
             }
         }
     }
@@ -647,7 +646,7 @@ fn inspect(rec: &Path, out: &Path, trees: &[String]) -> Res<()> {
                 .collect()
         };
         match d {
-            Event::FileRename { file_key, path, issuing_tid } => renames.push(json!({"i": i, "pid": e.pid, "tid": e.tid,
+            Event::FileRename { file_key, path, issuing_tid, .. } => renames.push(json!({"i": i, "pid": e.pid, "tid": e.tid,
                 "issuing_tid": issuing_tid, "path": path, "file_key": file_key, "names_before": before(*file_key), "names_after": after(*file_key)})),
             Event::FileLink { file_key, path, .. } => links.push(json!({"i": i, "pid": e.pid, "path": path, "names_after": after(*file_key)})),
             Event::FileDelete { info_class, extra, path, file_key, issuing_tid } => {
@@ -689,9 +688,10 @@ fn inspect(rec: &Path, out: &Path, trees: &[String]) -> Res<()> {
     }
     w.flush()?;
     println!(
-        "M5I events={} unparsed={} tid_eq={} tid_other={} tree_procs={} tree_events={} renames={} lost={:?}",
+        "M5I events={} unparsed={} unreadable_file_keys={} tid_eq={} tid_other={} tree_procs={} tree_events={} renames={} lost={:?}",
         census.events,
         report["census"]["unparsed_total"],
+        census.unreadable_file_keys,
         census.tid_equal,
         census.tid_other,
         report["tree"]["processes"].as_array().map_or(0, Vec::len),

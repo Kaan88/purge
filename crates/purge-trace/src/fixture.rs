@@ -182,12 +182,19 @@ pub fn stop(pid: u32, time: u64) -> Ev {
 /// `CreateNewFile` v1 (a directory when `dir`: `FILE_DIRECTORY_FILE`).
 #[must_use]
 pub fn new_file(pid: u32, path: &str, dir: bool) -> Ev {
+    new_file_with_object(pid, path, dir, 0)
+}
+
+/// `CreateNewFile` with the file object used to identify the creation.
+#[must_use]
+pub fn new_file_with_object(pid: u32, path: &str, dir: bool, object: u64) -> Ev {
     ev(
         KERNEL_FILE,
         layouts::FILE_CREATE_NEW_FILE,
         1,
         pid,
         &[
+            ("FileObject", V::N(object)),
             ("IssuingThreadId", V::N(u64::from(tid(pid)))),
             ("CreateOptions", V::N(if dir { 1 } else { 0x40 })),
             ("FileName", V::S(path)),
@@ -239,6 +246,12 @@ pub fn link(pid: u32, key: u64, path: &str) -> Ev {
 /// `RenamePath` v1 for file `key` with destination `path`.
 #[must_use]
 pub fn rename(pid: u32, key: u64, path: &str) -> Ev {
+    rename_with_object(pid, key, path, 0)
+}
+
+/// `RenamePath` with the file object used by the caller.
+#[must_use]
+pub fn rename_with_object(pid: u32, key: u64, path: &str, object: u64) -> Ev {
     ev(
         KERNEL_FILE,
         layouts::FILE_RENAME_PATH,
@@ -246,6 +259,7 @@ pub fn rename(pid: u32, key: u64, path: &str) -> Ev {
         pid,
         &[
             ("FileKey", V::N(key)),
+            ("FileObject", V::N(object)),
             ("IssuingThreadId", V::N(u64::from(tid(pid)))),
             ("InfoClass", V::N(10)),
             ("FilePath", V::S(path)),
@@ -263,6 +277,21 @@ pub fn name(pid: u32, key: u64, path: &str) -> Ev {
         pid,
         &[("FileKey", V::N(key)), ("FileName", V::S(path))],
     )
+}
+
+/// `NameDelete` v0.
+#[must_use]
+pub fn name_delete(pid: u32, key: u64, path: &str) -> Ev {
+    let layout = &layouts::NAME_DELETE_V0;
+    Ev {
+        layout,
+        pid,
+        payload: payload(
+            layout,
+            8,
+            &[("FileKey", V::N(key)), ("FileName", V::S(path))],
+        ),
+    }
 }
 
 /// `CreateKey` (or `OpenKey` when `!create`) v0 with a success status.

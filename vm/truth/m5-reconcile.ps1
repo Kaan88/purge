@@ -91,7 +91,10 @@ $sum = { param($Rows, $Kind) $n = 0; foreach ($r in $Rows) { if ($r.kind -eq $Ki
 $out = [ordered]@{
     schema = 'purge.m5vm.reconcile/1'; case = $Case; diff = $Diff; tokens = $Tokens
     trace = [ordered]@{ state = $doc.state; reason = $doc.reason; route = $doc.route; lost = $doc.lost; processes = $doc.processes; foreign_children = $doc.foreign_children
-                        unparsed = $doc.unparsed; unresolved = $doc.unresolved; omitted = $doc.omitted; created = @($doc.created).Count; cleared = @($doc.cleared).Count }
+                        unparsed = $doc.unparsed; unreadable_file_keys = [uint64]$doc.diagnostics.unreadable_file_keys
+                        unparsed_file_events = [uint64]$doc.diagnostics.unparsed_file_events
+                        file_attribution_stopped = $doc.diagnostics.file_attribution_stopped
+                        unresolved = $doc.unresolved; omitted = $doc.omitted; created = @($doc.created).Count; cleared = @($doc.cleared).Count }
     diff_summary = $d.summary
     cleared_judged = @($cleared | Where-Object { $_.judged }).Count
     cleared_match = @($cleared | Where-Object { $_.judged -and $_.match }).Count
@@ -105,7 +108,7 @@ $out = [ordered]@{
 }
 $o = Join-Path $Guest "$Case\reconcile.json"
 [IO.File]::WriteAllText($o, (ConvertTo-Json $out -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
-"M5R $Case state=$($doc.state) lost=$($doc.lost) processes=$($doc.processes) unparsed=$($doc.unparsed) unresolved=$($doc.unresolved) cleared=$(@($cleared).Count) judged=$($out.cleared_judged) match=$($out.cleared_match) mismatch=$($out.cleared_mismatch) created=$(@($created).Count) persisting=$($out.created_persisting) missed_file=$($out.missed_file_groups)/$($out.missed_file_items) missed_registry=$($out.missed_registry_groups)/$($out.missed_registry_items) refused=$($refused.Count)"
+"M5R $Case state=$($doc.state) lost=$($doc.lost) processes=$($doc.processes) unparsed=$($doc.unparsed) unreadable_file_keys=$($out.trace.unreadable_file_keys) unparsed_file_events=$($out.trace.unparsed_file_events) file_attribution_stopped=$($out.trace.file_attribution_stopped) unresolved=$($doc.unresolved) cleared=$(@($cleared).Count) judged=$($out.cleared_judged) match=$($out.cleared_match) mismatch=$($out.cleared_mismatch) created=$(@($created).Count) persisting=$($out.created_persisting) missed_file=$($out.missed_file_groups)/$($out.missed_file_items) missed_registry=$($out.missed_registry_groups)/$($out.missed_registry_items) refused=$($refused.Count)"
 foreach ($c in $cleared) { "  cleared $(if (-not $c.judged) { 'gone' } elseif ($c.match) { 'ok  ' } else { 'BAD ' }) trace=$($c.trace_removed) diff=$($c.diff_removed) by=$($c.by) $($c.target)" }
 foreach ($c in $created) { "  created added=$($c.added_in_diff) removed=$($c.removed_in_diff) by=$($c.by) $($c.target)" }
 foreach ($m in $missed) { "  MISSED $($m.kind) diff=$($m.diff_removed) $($m.parent)" }
