@@ -33,6 +33,7 @@ fn a_trace_of_the_apps_exe_is_offered_on_its_name() {
     let c = get(&found, TRACE);
     assert_eq!(c.action, Action::Quarantine);
     assert_eq!(c.category, Category::Privacy);
+    assert_eq!((c.size_bytes, c.child_count), (Some(4096), None));
     assert!(has(c, EvidenceKind::ChainedRef, Tier::B));
     assert!(c.evidence.iter().all(|e| e.scope == Scope::Value));
     assert!(c.evidence.iter().all(|e| e.tier != Tier::A));

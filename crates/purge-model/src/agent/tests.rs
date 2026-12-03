@@ -40,6 +40,7 @@ fn cand(
         children: Vec::new(),
         size_bytes: None,
         child_count: None,
+        path_kind: None,
         decision: Some(Decision {
             band,
             preselected,
@@ -1012,6 +1013,7 @@ fn every_blocker_kind_is_listed() {
         ProgramUnresolved,
         BaselineInferred,
         OtherProfile { user: s() },
+        ContainsPathConflict,
     ];
     let names: Vec<&str> = all.iter().map(Blocker::name).collect();
     assert_eq!(names, BLOCKER_KINDS);

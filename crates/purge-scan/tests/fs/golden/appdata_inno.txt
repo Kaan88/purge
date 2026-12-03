@@ -8,6 +8,6 @@ FS-APPDATA Quarantine UserData C:\Users\tester\AppData\Roaming\Lumen Studio
   ! UserData
   > C:\Users\tester\AppData\Roaming\Lumen Studio\Cache
 FS-APPDATA Quarantine UserData C:\ProgramData\Brightwell\licence.dat
-  harm=High reversibility=Full size=64 files=1
+  harm=High reversibility=Full size=64 files=-
   + InstallerManifest(Inno) A/8 Path AdminOnly [inno:log] {record=DeleteFile}
   ! UserData

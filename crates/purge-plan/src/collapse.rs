@@ -12,6 +12,8 @@
 //! A delete-if-empty parent removes nothing but itself, so it absorbs nothing.
 //!
 //! 1. **Objections first.** A would-be absorbing parent is checked against every descendant at any depth:
+//!    - a report-only path with conflicting observations blocks every whole-tree ancestor with
+//!      `ContainsPathConflict`, even if the path was found only by the watch;
 //!    - a **Blocked** descendant whose blocker names another owner (`ReferencedByOtherApp`,
 //!      `InsideOtherApp`, `ContainsOtherApp`, `OwnedByInstalledMsi`, and M4's `OtherProfile`, whose owner
 //!      is another user) gives the parent the hard blocker `ContainsOtherApp`, so the parent is Blocked
@@ -21,7 +23,7 @@
 //!      `UnmatchedChildren { n }` with the number of such descendants, so the parent is Likely and
 //!      unticked.
 //!
-//!    The first of these holds for **every** parent whose action removes the whole tree, ticked or
+//!    The hard blockers apply to **every** parent whose action removes the whole tree, ticked or
 //!    not (Likely, Weak, Safe but unticked): an item the user may tick must not take with it what the
 //!    engine keeps for another owner (the URL-scheme key of a product that stays installed, offered
 //!    as a key while the command value below it is kept, x2-vscode-with-user).
@@ -193,8 +195,8 @@ fn objection(descendant: &Candidate) -> Objection {
 }
 
 /// Rule 1: the blockers each parent earns from its descendants, by index of the parent. An absorbing
-/// parent earns both kinds; any other parent offered with a whole-tree action earns only the
-/// other-owner blocker.
+/// parent may earn any of the objections. An unticked whole-tree parent still earns hard blockers
+/// for conflicting paths and other owners.
 fn objections(decided: &[Candidate]) -> Vec<(usize, Vec<Blocker>)> {
     let mut demotions: Vec<(usize, Vec<Blocker>)> = Vec::new();
     for (pi, parent) in decided.iter().enumerate() {
@@ -205,12 +207,16 @@ fn objections(decided: &[Candidate]) -> Vec<(usize, Vec<Blocker>)> {
         let mut unmatched: u32 = 0;
         let mut blockers: Vec<Blocker> = Vec::new();
         for (ci, child) in decided.iter().enumerate() {
-            // A place listed only by the watch cannot change what another scanner established.
+            let conflict = child.has_path_conflict();
+            // An ordinary watch suggestion cannot change what another scanner established.
             if ci == pi
-                || child.scanner == TRACE_SCANNER
+                || (child.scanner == TRACE_SCANNER && !conflict)
                 || !nests_in(&child.target, &parent.target)
             {
                 continue;
+            }
+            if conflict && !blockers.contains(&Blocker::ContainsPathConflict) {
+                blockers.push(Blocker::ContainsPathConflict);
             }
             match objection(child) {
                 Objection::None => {}

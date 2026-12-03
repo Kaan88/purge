@@ -50,7 +50,7 @@ use purge_model::{
     Action, AnchorKind, AnchorRef, Blocker, Candidate, Category, Evidence, EvidenceKind, Facts,
     Scope, SourceTrust, Target,
 };
-use purge_source::types::{DirEntry, SourceError};
+use purge_source::types::{DirEntry, FileMeta, SourceError};
 
 use crate::framework::{AppIdentityView, RootSpec, ScanCtx, Scanner, anchor_trust, weakest};
 use crate::fs_installdir::{clean_path, has_extension, is_plain_dir, join};
@@ -138,7 +138,7 @@ impl Scanner for FsWer {
                 ) {
                     continue;
                 }
-                out.extend(report_candidate(ctx, &dir));
+                out.extend(report_candidate(ctx, &dir, &entry.meta));
             }
         }
         out
@@ -271,7 +271,7 @@ fn warn_unlisted(ctx: &ScanCtx<'_>, path: &str, error: &SourceError) {
 }
 
 /// The candidate for the report directory `dir`, or nothing.
-fn report_candidate(ctx: &ScanCtx<'_>, dir: &str) -> Option<Candidate> {
+fn report_candidate(ctx: &ScanCtx<'_>, dir: &str, meta: &FileMeta) -> Option<Candidate> {
     // A report directory that cannot be listed (access denied, not captured) is not offered.
     let entries: Vec<DirEntry> = ctx
         .fs
@@ -355,7 +355,8 @@ fn report_candidate(ctx: &ScanCtx<'_>, dir: &str) -> Option<Candidate> {
         }
     }
     let size: u64 = entries.iter().map(|e| e.meta.size).sum();
-    b.size_bytes(size)
+    b.path_metadata(meta)
+        .size_bytes(size)
         .child_count(u32::try_from(entries.len()).unwrap_or(u32::MAX));
     b.common_blockers();
     Some(b.build())

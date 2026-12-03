@@ -868,8 +868,8 @@ fn target_key(target: &Target, ctx: &DecideCtx<'_>) -> Vec<String> {
 }
 
 /// Settles X-TRACE once all scanners have reported. An already listed target receives only the
-/// watch's observation, for display at weight zero. No action, blockers, sizing or other findings
-/// of the directed scanner can enter the listed candidate's merge or decision.
+/// watch's observation, for display at weight zero. If a path's kind or identity disagrees, all
+/// observations for that owner are kept as report-only so the merge can retain their objections.
 pub fn settle_trace(candidates: &mut Vec<Candidate>, ctx: &DecideCtx<'_>) {
     if !candidates.iter().any(|c| c.scanner == band::TRACE_SCANNER) {
         return;
@@ -886,8 +886,32 @@ pub fn settle_trace(candidates: &mut Vec<Candidate>, ctx: &DecideCtx<'_>) {
             .push(index);
         listed_ids.insert(candidate.id.clone());
     }
-    for traced in traces {
+    let mut changed_paths = HashSet::new();
+    for traced in &traces {
+        if let Some(indices) = by_target.get(&target_key(&traced.target, ctx))
+            && indices.iter().any(|&index| {
+                let candidate = &listed[index];
+                candidate.owner.program_id == traced.owner.program_id
+                    && candidate.path_observation_conflicts(traced)
+            })
+        {
+            changed_paths.insert(merge_key(traced, ctx));
+        }
+    }
+    if !changed_paths.is_empty() {
+        for candidate in &mut listed {
+            if changed_paths.contains(&merge_key(candidate, ctx)) {
+                candidate.mark_path_conflict();
+            }
+        }
+    }
+    for mut traced in traces {
         if let Some(indices) = by_target.get(&target_key(&traced.target, ctx)) {
+            if changed_paths.contains(&merge_key(&traced, ctx)) {
+                traced.mark_path_conflict();
+                listed.push(traced);
+                continue;
+            }
             let observed = traced.evidence.iter().filter_map(|e| {
                 if !matches!(e.kind, EvidenceKind::Traced | EvidenceKind::TracedCleared) {
                     return None;
@@ -950,6 +974,7 @@ pub fn colliding_ids(candidates: &[Candidate], ctx: &DecideCtx<'_>) -> BTreeSet<
 ///
 /// A candidate whose id names more than one target ([`colliding_ids`]) is dropped, all of that id: an id
 /// that cannot select exactly one target is not a usable key (review M3-R1 M2).
+/// A path group with conflicting observed kinds or identities is report-only and keeps its objections.
 #[must_use]
 pub fn merge(mut candidates: Vec<Candidate>, ctx: &DecideCtx<'_>) -> Vec<Candidate> {
     settle_trace(&mut candidates, ctx);
@@ -974,11 +999,23 @@ pub fn merge(mut candidates: Vec<Candidate>, ctx: &DecideCtx<'_>) -> Vec<Candida
 }
 
 fn merge_group(group: Vec<Candidate>) -> Candidate {
+    let first = group
+        .first()
+        .expect("a merge group holds at least one candidate");
+    let observed = group
+        .iter()
+        .find(|c| c.path_kind().is_some())
+        .unwrap_or(first);
+    let path_kind = observed.path_kind();
+    let path_conflict = group.iter().any(|c| observed.path_observation_conflicts(c));
+    let ambiguous_kind = path_conflict
+        && group.iter().any(|c| match c.path_kind() {
+            Some(kind) => Some(kind) != path_kind,
+            None => c.has_path_conflict(),
+        });
     // C-OBJECT: every candidate on one typed target must have seen the same object. An absent digest is a
     // value of its own, so a digest and no digest disagree too.
-    let typed = group
-        .first()
-        .is_some_and(|c| ObjectKind::of(&c.target).is_some());
+    let typed = ObjectKind::of(&first.target).is_some();
     let one_object = group
         .windows(2)
         .all(|pair| pair[0].object_fp == pair[1].object_fp);
@@ -1007,14 +1044,15 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
     let Some(mut merged) = rest.next() else {
         unreachable!("a merge group holds at least one candidate");
     };
-    if merged.action != action {
+    merged.path_kind = path_kind;
+    if !path_conflict && merged.action != action {
         // Evidence recorded for a weaker action says nothing about the stronger one.
         merged.evidence.clear();
         merged.action = action;
     }
     dedupe(&mut merged.evidence);
     for other in rest {
-        if other.action == action {
+        if path_conflict || other.action == action {
             for mut evidence in other.evidence {
                 if merged.evidence.contains(&evidence) {
                     continue;
@@ -1057,6 +1095,12 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         }
         // An object is removed through its own API, alone: it holds no plan items.
         merged.children.clear();
+    }
+    if path_conflict {
+        merged.mark_path_conflict();
+        if ambiguous_kind {
+            merged.path_kind = None;
+        }
     }
     merged
 }
@@ -1175,6 +1219,7 @@ pub(crate) mod testkit {
             children: Vec::new(),
             size_bytes: None,
             child_count: None,
+            path_kind: None,
             decision: None,
             item_fp: None,
             object_fp: None,
@@ -2244,6 +2289,79 @@ mod tests {
             assert_eq!(m.evidence[0].kind, EvidenceKind::AppNamedKeyWithRootRef);
             assert_eq!(m.decision.as_ref().unwrap().score, 7);
             assert_eq!(m.blockers, vec![Blocker::OlderThanInstall]);
+        }
+    }
+
+    #[test]
+    fn conflicting_scanner_or_trace_observations_preserve_descendant_objections() {
+        use purge_model::PathKind;
+        use purge_model::exec::op::FileIdHex;
+
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let parent = owned_path("parent", r"C:\Program Files\App");
+        let initial = decide(vec![parent.clone()], &ctx);
+        let initial = initial[0].decision.as_ref().unwrap();
+        assert_eq!((initial.band, initial.preselected), (Band::Safe, true));
+        let mut file = owned_path("a", r"C:\Program Files\App\target");
+        file.path_kind = Some(PathKind::File);
+        file.set_item_fp(FileIdHex([1; 16]), 17);
+        file.category = Category::UserData;
+        file.blockers.push(Blocker::UserData);
+        for (scanner, kind, id) in [
+            ("FS-APPDATA", PathKind::Directory, Some(1)),
+            ("FS-APPDATA", PathKind::Directory, Some(2)),
+            ("FS-APPDATA", PathKind::File, Some(2)),
+            ("FS-APPDATA", PathKind::File, None),
+            (band::TRACE_SCANNER, PathKind::Directory, Some(2)),
+            (band::TRACE_SCANNER, PathKind::File, Some(2)),
+        ] {
+            let mut other = cand("a", file.target.clone(), scanner);
+            other.path_kind = Some(kind);
+            other.child_count = (kind == PathKind::Directory).then_some(1);
+            other.blockers.push(Blocker::TrustedInstallerOwned);
+            if let Some(id) = id {
+                other.set_item_fp(FileIdHex([id; 16]), 17);
+            }
+            for order in [
+                vec![parent.clone(), file.clone(), other.clone()],
+                vec![other.clone(), file.clone(), parent.clone()],
+            ] {
+                let out = crate::collapse::collapse(decide(order, &ctx), &ctx);
+                assert_eq!(out.top.len(), 2, "{scanner} {kind:?} {id:?}: {out:?}");
+                assert!(out.absorbed.is_empty());
+                let child = out.top.iter().find(|c| c.id == file.id).unwrap();
+                assert!(child.has_path_conflict());
+                assert_eq!(child.item_fp, None);
+                assert_eq!(child.category, Category::UserData);
+                assert!(child.blockers.contains(&Blocker::UserData));
+                assert!(child.blockers.contains(&Blocker::TrustedInstallerOwned));
+                assert!(!child.decision.as_ref().unwrap().preselected);
+                let ancestor = out.top.iter().find(|c| c.id == parent.id).unwrap();
+                let verdict = ancestor.decision.as_ref().unwrap();
+                assert_ne!(verdict.band, Band::Safe);
+                assert!(!verdict.preselected);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_keeps_an_unmeasured_directory_kind_when_quarantine_wins() {
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let quarantine = owned_path("a", r"C:\Program Files\App\target");
+        let mut empty = cand("a", quarantine.target.clone(), "FS-VENDORPARENT");
+        empty.action = Action::RemoveDirIfEmpty;
+        for order in [
+            vec![quarantine.clone(), empty.clone()],
+            vec![empty, quarantine],
+        ] {
+            let mut merged = merge(order, &ctx);
+            assert_eq!(merged.len(), 1);
+            let item = merged.pop().unwrap();
+            assert_eq!(item.action, Action::Quarantine);
+            assert_eq!(item.child_count, None);
+            assert_eq!(item.path_kind, Some(purge_model::PathKind::Directory));
         }
     }
 

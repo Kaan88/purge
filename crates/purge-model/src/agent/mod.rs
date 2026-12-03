@@ -143,7 +143,7 @@ macro_rules! blocker_kinds {
     };
 }
 
-blocker_kinds!(37:
+blocker_kinds!(38:
     DenyListed,
     StructuralContainer,
     WindowsBaseline,
@@ -181,6 +181,7 @@ blocker_kinds!(37:
     ProgramUnresolved,
     BaselineInferred,
     OtherProfile,
+    ContainsPathConflict,
 );
 
 impl BlockerKind {

@@ -435,8 +435,10 @@ pub(crate) fn is_plain_dir(meta: &FileMeta) -> bool {
 const EXECUTABLE_EXTS: &[&str] = &["exe", "dll", "sys", "com", "scr", "ocx", "cpl", "msi"];
 
 /// What a bounded walk of a file or directory found.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Measure {
+    /// The observation of the target itself that the walk started from.
+    meta: FileMeta,
     /// Files (and reparse points, which are not followed) at or under the path.
     pub(crate) files: u32,
     /// Their total size.
@@ -472,8 +474,13 @@ impl Measure {
 pub(crate) fn measure(ctx: &ScanCtx<'_>, path: &str, meta: &FileMeta) -> Measure {
     let t_end = ctx.fp.window.t_end;
     let mut m = Measure {
+        meta: *meta,
+        files: 0,
+        bytes: 0,
+        executables: 0,
+        modified_after: 0,
+        first_modified_after: None,
         complete: true,
-        ..Measure::default()
     };
     if !is_plain_dir(meta) {
         m.note_file(path, prefix::leaf(path).unwrap_or(""), meta, t_end);
@@ -507,11 +514,14 @@ pub(crate) fn measure(ctx: &ScanCtx<'_>, path: &str, meta: &FileMeta) -> Measure
     m
 }
 
-/// Records the measured size and file count on a candidate. A walk that could not finish gives the
+/// Records the measured size and, for directories, the file count. A walk that could not finish gives the
 /// `TooLarge` soft blocker, because the blast-radius limits of `purge-plan` would otherwise see too small
 /// a number.
 pub(crate) fn sized(b: &mut CandidateBuilder<'_>, measured: &Measure) {
-    b.size_bytes(measured.bytes).child_count(measured.files);
+    b.path_metadata(&measured.meta).size_bytes(measured.bytes);
+    if measured.meta.is_dir() {
+        b.child_count(measured.files);
+    }
     if !measured.complete {
         b.blocker(Blocker::TooLarge);
     }

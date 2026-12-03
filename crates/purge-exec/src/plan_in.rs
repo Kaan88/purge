@@ -251,6 +251,9 @@ impl std::fmt::Display for NotSelectable {
             NotSelectable::HardBlocker(blocker) => write!(f, "it is blocked: {blocker:?}"),
             NotSelectable::ReportOnly => f.write_str("it is report-only"),
             NotSelectable::Unresolvable(mismatch) => write!(f, "{mismatch}"),
+            NotSelectable::ProtectedDescendant(Blocker::ContainsPathConflict) => {
+                f.write_str("a path inside it had conflicting scan observations")
+            }
             NotSelectable::ProtectedDescendant(blocker) => {
                 write!(f, "a protected plan item lies below it: {blocker:?}")
             }

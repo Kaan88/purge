@@ -53,6 +53,7 @@ fn cand(target: Target, action: Action, category: Category, evidence: Vec<Eviden
         children: Vec::new(),
         size_bytes: None,
         child_count: None,
+        path_kind: None,
         decision: None,
         item_fp: None,
         object_fp: None,
@@ -683,11 +684,15 @@ const M1A_GOLDEN_FINGERPRINT: u64 = 0x845e_d78e_266b_08df;
 /// baseline trust cap are in tests/bl_bands.rs.
 const BL_CONTEXT_LINE: &str = "baseline_trust: purge_model::BaselineTrust::Exact,";
 
+/// The scan's observed path kind is absent from the golden table's synthetic candidate.
+const PATH_KIND_LINE: &str = "        path_kind: None,";
+
 #[test]
 fn m1a_band_table_unchanged() {
     // The rows of the M1a golden table (and its property checks) are not edited for m1b.1 or bl.1: only
     // the version key moved, and bl.1 gave the two contexts their new field. Later bumps through
-    // m6.3 moved the version key only. `golden_table` still runs and passes in tests/golden.rs.
+    // m6.3 moved the version key only. The candidate model also gained an optional observation
+    // field. `golden_table` still runs and passes in tests/golden.rs.
     let golden = include_str!("golden.rs");
     let version_lines: Vec<&str> = golden
         .lines()
@@ -708,9 +713,20 @@ fn m1a_band_table_unchanged() {
             .contains("BaselineTrust"),
         "tests/golden.rs names a baseline trust outside the two context lines"
     );
+    assert_eq!(
+        golden
+            .lines()
+            .filter(|line| *line == PATH_KIND_LINE)
+            .count(),
+        1
+    );
     let rows: String = golden
         .lines()
-        .filter(|l| !l.starts_with("const GOLDEN_VERSION") && l.trim() != BL_CONTEXT_LINE)
+        .filter(|l| {
+            !l.starts_with("const GOLDEN_VERSION")
+                && l.trim() != BL_CONTEXT_LINE
+                && *l != PATH_KIND_LINE
+        })
         .map(|l| format!("{l}\n"))
         .collect();
     assert_eq!(

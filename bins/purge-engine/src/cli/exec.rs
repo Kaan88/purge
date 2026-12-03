@@ -636,6 +636,7 @@ fn rig_candidates(doc: TargetsDoc) -> Result<Vec<Candidate>, String> {
             children: Vec::new(),
             size_bytes: None,
             child_count: None,
+            path_kind: None,
             item_fp: None,
             object_fp: None,
             display_name: None,

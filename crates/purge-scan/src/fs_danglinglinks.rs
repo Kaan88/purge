@@ -101,6 +101,7 @@ impl Scanner for FsDanglingLinks {
                     Action::ReportOnly,
                     Category::AppFiles,
                 );
+                b.path_metadata(&entry.meta);
                 b.evidence_also(name_evidence(ctx, exe, "link", &entry.name));
                 b.cap_at_tier_b("a link is the app's by the exe name it carries only");
                 b.common_blockers();

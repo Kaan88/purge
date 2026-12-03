@@ -59,6 +59,7 @@ pub(crate) fn candidate(
         children: Vec::new(),
         size_bytes: None,
         child_count: None,
+        path_kind: None,
         item_fp: None,
         object_fp: None,
         display_name: None,
@@ -591,6 +592,71 @@ fn a_whole_tree_removal_over_a_protected_item_is_refused() {
     scan.items[0].children.clear();
     rehash(&mut scan);
     assert!(bind(&request(&scan, Selection::Preselected)).is_ok());
+}
+
+#[test]
+fn explicitly_selecting_a_tree_over_a_soft_blocked_path_conflict_is_refused() {
+    use purge_guard::{canon::GuardEnv, deny::DenyList};
+    use purge_model::{Evidence, EvidenceKind, Scope, SourceTrust, VerifyGone};
+    use purge_plan::{decide::DecideCtx, emit::build};
+
+    const ROOT: &str = r"C:\Program Files\Vendor\App";
+    let mut parent = candidate("tree", path(ROOT), Action::Quarantine, Band::Likely, false);
+    parent.evidence.push(
+        Evidence::new(
+            EvidenceKind::InsideInstallRoot,
+            Scope::Path,
+            SourceTrust::AdminOnly,
+            "install",
+        )
+        .unwrap(),
+    );
+    let mut child = candidate(
+        "conflict",
+        path(&format!(r"{ROOT}\data\profile.db")),
+        Action::ReportOnly,
+        Band::Likely,
+        false,
+    );
+    child.category = Category::UserData;
+    child
+        .blockers
+        .extend([Blocker::UserData, Blocker::ChangedSinceScan]);
+    assert!(child.has_path_conflict());
+    assert!(!child.has_hard_blocker());
+
+    let deny = DenyList::compile(&GuardEnv::sample());
+    let ctx = DecideCtx::new(&deny, ScanMode::Post, VerifyGone::new(true, true, true));
+    let alone = build("vendor-app", vec![parent.clone()], &ctx).scan;
+    let initial = alone.items[0].decision.as_ref().unwrap();
+    assert_eq!((initial.band, initial.preselected), (Band::Safe, true));
+
+    for ordered in [vec![parent.clone(), child.clone()], vec![child, parent]] {
+        // A scan that predates the planner's hard blocker must still be refused by the live guard.
+        let old = scan_doc(ordered.clone(), Vec::new());
+        assert_eq!(
+            not_selectable(bind(&request(&old, ids(&["tree"])))),
+            NotSelectable::ProtectedDescendant(Blocker::ContainsPathConflict),
+        );
+
+        let fresh = build("vendor-app", ordered, &ctx).scan;
+        let tree = fresh.items.iter().find(|c| c.id == cid("tree")).unwrap();
+        assert!(tree.blockers.contains(&Blocker::ContainsPathConflict));
+        let decision = tree.decision.as_ref().unwrap();
+        assert_eq!(
+            (decision.band, decision.preselected),
+            (Band::Blocked, false)
+        );
+        assert!(
+            decision
+                .explanation
+                .contains("a path inside it had conflicting scan observations")
+        );
+        assert_eq!(
+            not_selectable(bind(&request(&fresh, ids(&["tree"])))),
+            NotSelectable::Blocked,
+        );
+    }
 }
 
 #[test]

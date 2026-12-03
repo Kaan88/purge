@@ -1044,8 +1044,8 @@ fn nests_in(child: &Target, parent: &Target) -> bool {
 ///
 /// `plan` is every candidate of the scan document, top-level and absorbed, the selected item included or
 /// not. A candidate below `selected` is protected when it is in the Blocked band, carries a hard blocker,
-/// or was never decided. The removal is then refused with that candidate's first hard blocker (a
-/// `DenyListed` rule named after the reason when it has none), so the report says what lies below.
+/// was never decided, or has conflicting path observations. The refusal uses its first hard blocker,
+/// `ContainsPathConflict` for a conflict without one, or the existing `DenyListed` rule otherwise.
 /// Actions that do not remove a tree always pass.
 ///
 /// This is a verdict over the plan, not over handles: its place is the selection check when the plan is
@@ -1065,14 +1065,23 @@ pub fn check_protected_descendants<'a>(
         if !nests_in(&candidate.target, &selected.target) {
             continue;
         }
-        let hard = candidate.blockers.iter().find(|b| b.is_hard());
+        let hard = candidate
+            .blockers
+            .iter()
+            .find(|b| b.is_hard())
+            .cloned()
+            .or_else(|| {
+                candidate
+                    .has_path_conflict()
+                    .then_some(Blocker::ContainsPathConflict)
+            });
         let blocked = candidate
             .decision
             .as_ref()
             .is_none_or(|decision| decision.band == Band::Blocked);
         if blocked || hard.is_some() {
             return Err(match hard {
-                Some(blocker) => Refusal::new(blocker.clone(), reason::PROTECTED_DESCENDANT),
+                Some(blocker) => Refusal::new(blocker, reason::PROTECTED_DESCENDANT),
                 None => Refusal::rule(reason::PROTECTED_DESCENDANT),
             });
         }

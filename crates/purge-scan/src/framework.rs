@@ -50,10 +50,11 @@ use purge_model::{
     ResidueWhy, ResidueWritten, Reversibility, Root, RootKind, RootSource, ScanMode, Scope,
     SourceTrust, Target, Tier, VerifyGone, item_fp_text,
 };
+use purge_model::{ItemFp, PathKind};
 use purge_source::filesystem::FileSystemSource;
 use purge_source::registry::RegistrySource;
 use purge_source::system::SystemSource;
-use purge_source::types::{ExistsState, RegData};
+use purge_source::types::{ExistsState, FileMeta, RegData};
 
 use crate::skeleton;
 
@@ -713,7 +714,7 @@ impl<'a> ScanCtx<'a> {
     /// refuses: not by building a candidate by hand, and not by adding evidence to one after
     /// [`CandidateBuilder::build`].
     ///
-    /// It also records the scan-time identity of every path item ([`ScanCtx::record_item_fp`]).
+    /// It also seals the kind and scan-time identity of path items from the same metadata read.
     ///
     /// M1b (C-SCANEXT) adds, for every candidate of every scanner, M1a scanners included:
     ///
@@ -755,7 +756,15 @@ impl<'a> ScanCtx<'a> {
             if let Some(location) = candidate.evidence.iter().find_map(NewLocation::of) {
                 stamp_location(&mut candidate, location);
             }
-            self.record_item_fp(&mut candidate);
+            if !self.seal_path(&mut candidate) {
+                self.ext.warn(
+                    scanner.id(),
+                    format!(
+                        "{:?}: path changed or could no longer be read during the scan",
+                        candidate.target
+                    ),
+                );
+            }
             // A candidate of a co-removed product is judged as that product's: its paths and
             // ids are the product's, not the app's (`reg_software::common::for_each_app`).
             let owner = (candidate.owner != self.fp.app)
@@ -799,24 +808,37 @@ impl<'a> ScanCtx<'a> {
         sealed
     }
 
-    /// Records the identity a path item has now, as `Candidate::item_fp` (ENGINE_PLAN.md §5.10 G1:
-    /// the executor's `FileIdInfo` must equal the scan's). The identity is the file id and volume serial
-    /// of one [`FileSystemSource::metadata`] read, which opens the path itself and never follows a
-    /// reparse point (a junction or link is identified as the link). Nothing is recorded for other
-    /// targets, for a path that cannot be read, or when the source does not know both numbers (rig
-    /// snapshots and fixtures without them), so such scans give the same documents as before.
-    ///
-    /// The cost is one handle open per path item (directory listings carry no file id); the items are
-    /// a small fraction of the entries a scan reads.
-    pub fn record_item_fp(&self, candidate: &mut Candidate) {
+    /// Binds a fresh read only if it agrees with the scanner's observation. Otherwise the path
+    /// remains report-only so its objections reach ancestor checks. Metadata opens the path itself,
+    /// including links.
+    fn seal_path(&self, candidate: &mut Candidate) -> bool {
         let Target::Path { path } = &candidate.target else {
-            return;
+            return true;
         };
-        if let Ok(meta) = self.fs.metadata(path)
-            && let (Some(file_id), Some(volume_serial)) = (meta.file_id, meta.volume_serial)
+        let expected_kind = candidate.path_kind();
+        let Ok(meta) = self.fs.metadata(path) else {
+            if expected_kind.is_none() && candidate.item_fp.is_none() {
+                return true;
+            }
+            candidate.mark_path_conflict();
+            return false;
+        };
+        let (kind, fp) = path_observation(&meta);
+        let changed_kind = expected_kind.is_some_and(|expected| expected != kind);
+        if changed_kind
+            || candidate
+                .item_fp
+                .is_some_and(|expected| Some(expected) != fp)
         {
-            candidate.set_item_fp(FileIdHex(file_id.to_le_bytes()), volume_serial);
+            candidate.mark_path_conflict();
+            if changed_kind {
+                candidate.path_kind = None;
+            }
+            return false;
         }
+        candidate.path_kind = Some(kind);
+        candidate.item_fp = fp;
+        true
     }
 
     /// Builds the residue of this scan (BASELINE_LOCAL_DESIGN.md §7): the candidates that carry
@@ -1560,8 +1582,9 @@ impl<'a> ScanCtx<'a> {
                 children: Vec::new(),
                 size_bytes: None,
                 child_count: None,
+                path_kind: None,
                 decision: None,
-                // Filled in by `ScanCtx::run` for path items, after the scanner is done.
+                // Path observations are checked by `ScanCtx::run` after the scanner is done.
                 item_fp: None,
                 object_fp: None,
                 // Display-only details of services, tasks and firewall rules: the engine fills them
@@ -1571,6 +1594,22 @@ impl<'a> ScanCtx<'a> {
             },
         }
     }
+}
+
+fn path_observation(meta: &FileMeta) -> (PathKind, Option<ItemFp>) {
+    let kind = if meta.is_dir() {
+        PathKind::Directory
+    } else {
+        PathKind::File
+    };
+    let fp = meta
+        .file_id
+        .zip(meta.volume_serial)
+        .map(|(id, volume_serial)| ItemFp {
+            file_id: FileIdHex(id.to_le_bytes()),
+            volume_serial,
+        });
+    (kind, fp)
 }
 
 /// The numbered-slot stores Windows keeps in every user's hive, as keys below the hive's root
@@ -3011,6 +3050,14 @@ impl CandidateBuilder<'_> {
         self
     }
 
+    /// Records the path kind and any identity from the scanner's metadata observation.
+    pub(crate) fn path_metadata(&mut self, meta: &FileMeta) -> &mut Self {
+        let (kind, fp) = path_observation(meta);
+        self.candidate.path_kind = Some(kind);
+        self.candidate.item_fp = fp;
+        self
+    }
+
     /// Records the number of files or values inside.
     pub fn child_count(&mut self, count: u32) -> &mut Self {
         self.candidate.child_count = Some(count);
@@ -3468,6 +3515,7 @@ mod tests {
         let mut bare = found.clone();
         for c in &mut bare {
             c.item_fp = None;
+            c.path_kind = None;
         }
         let built: Vec<Candidate> = Emit(vec![(path(file), Action::Quarantine)]).scan(&ctx, &app);
         assert_eq!(bare[0], built[0]);

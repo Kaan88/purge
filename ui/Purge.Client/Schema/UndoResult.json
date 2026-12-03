@@ -585,6 +585,19 @@
             "kind",
             "user"
           ]
+        },
+        {
+          "description": "Hard. A path below this whole-tree target had conflicting scan observations.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "ContainsPathConflict"
+            }
+          },
+          "required": [
+            "kind"
+          ]
         }
       ]
     },
