@@ -19,6 +19,7 @@ mod clock;
 mod flow;
 // UI-FULLFROST.
 mod glass;
+mod glyphs;
 mod icons;
 mod keep_file;
 mod link;
@@ -28,19 +29,20 @@ mod mcp_bridge;
 mod model;
 mod paint;
 mod prefs;
+mod rail;
 mod sample_broker;
 mod screens;
 mod script;
 mod script_steps;
+mod search_bar;
 mod transition;
 mod ui;
 mod view;
 mod winplace;
 
 use app::{Options, PurgeApp};
-use look::{Choice, Design, Preset, ThemeChoice, Transition};
+use look::{Choice, Design, Preset, ThemeChoice};
 use markers::BenchUntil;
-use mdshared_app::backdrop::Backdrop;
 use model::Page;
 use prefs::Store;
 use purge_client::broker::ConsentUi;
@@ -48,15 +50,14 @@ use purge_ui_model::level::{self, LevelBar, Start};
 
 const HELP: &str = "Purge: uninstalls programs and what they leave behind.
 
-  --theme <name>       system, light or dark, for this run (the saved choice is kept)
-  --look <name>        standard or bold, for this run
+  --theme <name>       system, light, dark or bold, for this run (the saved choice is kept)
+  --look <name>        before 1.0's themes: bold is the Bold theme, standard keeps --theme
   --colour <name>      windows, blue, teal, violet, amber, rose or graphite, for this run
-  --transition <name>  none, fade, slide, slide-side, flow, slide-up, scale or depth, for this run
-  --backdrop <name>    off, mica or acrylic, for this run
-  --backdrop-covers <c> chrome (the title row and the rail) or window (the whole window),
-                       for this run
-  --backdrop-strength <n>  0 to 100: how much of the backdrop shows, for this run
-  --page <key>         open on programs, queue, leftovers, history, vault or settings
+  --backdrop <name>    on or off (mica and acrylic are on), for this run
+  --page <key>         open on programs, uninstall, history or settings (also the older
+                       queue and leftovers: Uninstall; vault: History's quarantine)
+  --transition, --backdrop-covers, --backdrop-strength
+                       older builds' settings: each takes its value and is passed over
   --sample             show the sample data without starting the engine
   --broker-consent <n> who draws the administrator part's security prompt, for this run:
                        taskdialog (Windows) or toolkit (Purge's own look, the release default)
@@ -74,7 +75,8 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
   --timeout <n>        end the process after n seconds, whatever it is doing
                        (default: 240 with --script, n + 15 with --seconds, none otherwise)
 
-In the window: Ctrl+F searches, Ctrl+1..6 opens a page, Ctrl+K opens the command palette.";
+In the window: Ctrl+1..4 opens Programs, Uninstall, History or Settings; Ctrl+K or Ctrl+F
+opens the search.";
 
 /// The hard limit of a `--script` run, in seconds: the walk itself takes about 300 (M5-UI).
 const SCRIPT_LIMIT_S: u64 = 420;
@@ -134,17 +136,29 @@ fn choice<C: Choice>(flag: &str, value: Option<String>) -> C {
     }
 }
 
+/// The theme of this run from the saved one and the command line: `--theme` names it, `bold`
+/// too; the older `--look bold` is the Bold theme, `--look standard` the plain `--theme` (or,
+/// without one, the saved theme, unless that is Bold: then the system's light or dark).
+fn run_theme(
+    saved: ThemeChoice,
+    theme: Option<ThemeChoice>,
+    design: Option<Design>,
+) -> ThemeChoice {
+    match (design, theme) {
+        (Some(Design::Bold), _) => ThemeChoice::Bold,
+        (_, Some(t)) => t,
+        (Some(Design::Standard), None) if saved == ThemeChoice::Bold => ThemeChoice::System,
+        _ => saved,
+    }
+}
+
 fn main() {
     let launched = Instant::now();
     markers::mark("main");
     let mut theme: Option<ThemeChoice> = None;
     let mut design: Option<Design> = None;
     let mut preset: Option<Preset> = None;
-    let mut transition: Option<Transition> = None;
-    let mut backdrop: Option<Backdrop> = None;
-    // UI-FULLFROST.
-    let mut covers: Option<look::Covers> = None;
-    let mut strength: Option<u8> = None;
+    let mut backdrop: Option<bool> = None;
     let mut page = Page::Programs;
     let mut seconds: Option<u64> = None;
     let mut script = false;
@@ -164,22 +178,24 @@ fn main() {
             "--theme" => theme = Some(choice("--theme", args.next())),
             "--look" | "--design" => design = Some(choice("--look", args.next())),
             "--colour" | "--color" => preset = Some(choice("--colour", args.next())),
-            "--transition" => transition = Some(choice("--transition", args.next())),
-            "--backdrop" => backdrop = Some(choice("--backdrop", args.next())),
-            // UI-FULLFROST.
-            "--backdrop-covers" => covers = Some(choice("--backdrop-covers", args.next())),
-            "--backdrop-strength" => match args.next().as_deref().and_then(glass::parse_strength) {
-                Some(n) => strength = Some(n),
+            "--backdrop" => match args.next().as_deref().and_then(look::parse_backdrop) {
+                Some(on) => backdrop = Some(on),
                 None => {
-                    eprintln!("Purge: --backdrop-strength takes a number from 0 to 100");
+                    eprintln!("Purge: --backdrop takes on or off");
                     std::process::exit(2);
                 }
             },
+            // Older builds' settings, which 1.0 does not have: the value is taken and passed
+            // over, never refused (docs/DESIGN_1_0.md, the settings' migration).
+            "--transition" | "--backdrop-covers" | "--backdrop-strength" => {
+                let _ = args.next();
+                eprintln!("Purge: {a} is an older build's setting; passed over");
+            }
             "--page" => match args.next().as_deref().and_then(Page::parse_key) {
                 Some(p) => page = p,
                 None => {
                     eprintln!(
-                        "Purge: --page takes programs, queue, leftovers, history, vault or settings"
+                        "Purge: --page takes programs, uninstall, history or settings (or queue, leftovers, vault)"
                     );
                     std::process::exit(2);
                 }
@@ -253,14 +269,9 @@ fn main() {
     let mut store = if script { Store::none() } else { Store::user() };
     let saved = store.load();
     let mut prefs = saved;
-    prefs.theme = theme.unwrap_or(prefs.theme);
-    prefs.design = design.unwrap_or(prefs.design);
+    prefs.theme = run_theme(prefs.theme, theme, design);
     prefs.preset = preset.unwrap_or(prefs.preset);
-    prefs.transition = transition.unwrap_or(prefs.transition);
     prefs.backdrop = backdrop.unwrap_or(prefs.backdrop);
-    // UI-FULLFROST.
-    prefs.glass.covers = covers.unwrap_or(prefs.glass.covers);
-    prefs.glass.strength = strength.unwrap_or(prefs.glass.strength);
 
     // The window's place is remembered only in a run a person sees: the walk, a timed run (and its
     // shot) and the launch bench keep a fixed size and the system's position, and neither read
@@ -331,7 +342,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::checks_level;
+    use super::{Design, ThemeChoice, checks_level, run_theme};
+
+    #[test]
+    fn the_old_look_switch_still_chooses_a_theme() {
+        use ThemeChoice::*;
+        assert_eq!(run_theme(Light, None, None), Light, "the saved one");
+        assert_eq!(run_theme(Light, Some(Bold), None), Bold);
+        assert_eq!(run_theme(Dark, None, Some(Design::Bold)), Bold);
+        assert_eq!(run_theme(Bold, Some(Light), Some(Design::Bold)), Bold);
+        assert_eq!(run_theme(Bold, Some(Dark), Some(Design::Standard)), Dark);
+        assert_eq!(run_theme(Light, None, Some(Design::Standard)), Light);
+        assert_eq!(run_theme(Bold, None, Some(Design::Standard)), System);
+    }
 
     #[test]
     fn only_a_run_a_person_uses_checks_its_level() {

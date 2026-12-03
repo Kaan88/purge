@@ -135,18 +135,19 @@ pub enum Owner {
 }
 
 impl Owner {
-    /// The name of the page, as the rail shows it.
+    /// The name of the part of the window that holds the session. (Before 1.0 each was a page
+    /// of the rail; the Uninstall page now holds the run and the leftovers review, and History
+    /// the quarantine. These words are redone with those pages, docs/DESIGN_1_0.md plan steps 4
+    /// and 5.)
     pub fn page_name(self) -> &'static str {
-        use crate::model::Page;
         match self {
-            Owner::Removed => Page::Programs,
-            Owner::Pipeline => Page::Pipeline,
-            Owner::Leftovers => Page::Leftovers,
-            Owner::History => Page::History,
-            Owner::Vault => Page::Quarantine,
-            Owner::Records => Page::Settings,
+            Owner::Removed => "Programs",
+            Owner::Pipeline => "Uninstall pipeline",
+            Owner::Leftovers => "Leftovers",
+            Owner::History => "History & undo",
+            Owner::Vault => "Quarantine",
+            Owner::Records => "Settings",
         }
-        .title()
     }
 }
 

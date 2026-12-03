@@ -1,27 +1,28 @@
-//! The look the user chooses (docs/UI_RUST_PLAN.md, "What the user asked for"): the design, the
-//! page transition, the colour preset, the theme mode and the backdrop. Five independent choices, each kept in
-//! the settings file by its `name`, and the palette they make together.
+//! The look the user chooses (docs/DESIGN_1_0.md, "Shell and navigation", "Tokens" and
+//! "Where everything lives", Settings → Appearance): the theme, the accent preset and the window
+//! backdrop. Three choices, each kept in the settings file by its `name`, and the palette they make
+//! together.
 //!
-//! - **Design.** `Standard` is the approved mockup's D1 (refined) and D2 (flow) in one: D1's
-//!   measures, quiet cards and stacked headings, D2's rounder cards and its uninstall flow (the
-//!   pipeline and the review of its leftovers on one page). `Bold` is D3.
-//! - **Transition.** How a page replaces the last one. The mockup tied one to each design; here it
-//!   is a setting of its own, with more choices. "None", and Windows' "Show animations" off (the
-//!   animator then animates nothing), both mean no motion.
-//! - **Colour preset.** An accent and a faint tint of the surfaces, for light and for dark, usable
-//!   with either design; or the Windows accent on the toolkit's own surfaces.
-//! - **Theme mode.** System, light or dark.
-//! - **Backdrop.** What shows behind the title row and the rail: the flat colours, Mica or
-//!   Acrylic (the toolkit's `Backdrop`), with either design. UI-FULLFROST: or behind the whole
-//!   window ([`Covers`]), at a strength of the user's (`glass`).
+//! - **Theme.** One shell, one set of measures, three looks of colour: Light and Dark are flat;
+//!   Bold is Dark with a wash of the accent down the sidebar and behind the page title, and
+//!   outlined cards. "Use Windows setting" is Light or Dark, never Bold. Bold is the default.
+//! - **Accent preset.** An accent and a faint tint of the surfaces, for light and for dark; or the
+//!   Windows accent on the toolkit's own surfaces. Violet is the default. In Bold it also colours
+//!   the wash.
+//! - **Use window backdrop.** On asks for Mica behind the title row and the sidebar, at a fixed
+//!   strength (`glass`); a `bool` in `prefs`.
 //!
 //! High contrast is none of these: under a contrast theme the system's colours replace every
-//! preset (`app::PurgeApp::retheme`), and the backdrop is off.
+//! preset (`app::PurgeApp::retheme`), Bold has no wash and no band, and the backdrop is off.
+//!
+//! Before 1.0 the look had five choices: a design (`Standard`, `Bold`), a page transition, the
+//! preset, a theme mode (system, light, dark) and a backdrop with its cover and strength.
+//! [`Design`], [`Transition`] and [`Covers`] stay here only to read an older settings file
+//! (`prefs`, the migration) and the old command-line switches (`main`).
 //!
 //! Deliberately not here: the drawing (`ui`, `screens`) and the motion itself (`transition`).
 
 use mdshared_app::backdrop::Backdrop;
-use mdshared_ui::anim::{Edge, PageEffect};
 use mdshared_ui::gfx::{Rgb, mix, rgb};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::tokens::Tokens;
@@ -61,14 +62,13 @@ pub trait Choice: Copy + PartialEq + 'static {
     }
 }
 
-// ---- design ------------------------------------------------------------------------------------
+// ---- the old choices, read from an older settings file -------------------------------------
 
-/// The two designs: one model, one set of pages, two looks.
+/// The two designs before 1.0 (settings `design=`, `--look`). Bold becomes the Bold theme; with
+/// Standard the saved theme mode is kept (`prefs::Prefs::parse`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Design {
-    /// D1 (refined) and D2 (flow) combined.
     Standard,
-    /// D3: the icon rail, the command field, rings, a band of the accent behind a title.
     Bold,
 }
 
@@ -90,27 +90,17 @@ impl Choice for Design {
     }
 }
 
-// ---- transition --------------------------------------------------------------------------------
-
-/// How a new page replaces the one before it.
+/// The page transition before 1.0 (settings `transition=`). 1.0 has one entrance
+/// (`transition::ENTRANCE`); the old value is only kept in the file for an older build.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Transition {
-    /// The new page is there at once.
     None,
-    /// The old page fades into the new one (D3's).
     Fade,
-    /// The new page rises a little and fades in (D1's, and WinUI's navigation view).
     Slide,
-    /// The same from the side: always from the left (`Transition::effect`).
     SlideSide,
-    /// The new page comes down from the top and pushes the old one out (D2's), whatever the
-    /// pages' order.
     Flow,
-    /// The new page pushes the old one up, whatever their order.
     SlideUp,
-    /// The new page grows into place over the old one as it fades in.
     Scale,
-    /// The old page sinks back and fades as the new one settles forward into place.
     Depth,
 }
 
@@ -140,53 +130,34 @@ impl Choice for Transition {
     }
 
     fn title(self) -> &'static str {
-        match self {
-            Transition::None => "None",
-            Transition::Fade => "Fade",
-            Transition::Slide => "Slide",
-            Transition::SlideSide => "Slide sideways",
-            Transition::Flow => "Flow",
-            Transition::SlideUp => "Slide up",
-            Transition::Scale => "Scale",
-            Transition::Depth => "Crossfade with depth",
-        }
+        self.name()
     }
 }
 
-/// What `transition::PageSwitch` runs: one of the toolkit's effects, or one drawn here.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Effect {
-    Toolkit(PageEffect),
-    /// The new page from 94 % to full size over the old one, fading in.
-    Scale,
-    /// The old page to 96 % and out, the new one from 103 % to full size and in.
-    Depth,
+/// What the backdrop covered before 1.0 (settings `backdrop_covers=`). 1.0's backdrop is behind
+/// the title row and the sidebar only (`Chrome`); `Window` is still the `glass` module's other
+/// area, which no setting reaches.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Covers {
+    Chrome,
+    Window,
 }
 
-impl Transition {
-    /// The effect for a move from the page at rail place `from` to the one at `to`; `None` for
-    /// no motion.
-    ///
-    /// The places do not change the direction (the user's choice): every navigation moves the
-    /// same way, the new page coming in from the left (Flow: from the top), as a move up the
-    /// rail did when the direction followed the rail's order.
-    pub fn effect(self, _from: usize, _to: usize) -> Option<Effect> {
-        Some(match self {
-            Transition::None => return None,
-            Transition::Fade => Effect::Toolkit(PageEffect::Crossfade),
-            Transition::Slide => Effect::Toolkit(PageEffect::SlideFade {
-                from: Edge::Bottom,
-                distance: 28.0,
-            }),
-            Transition::SlideSide => Effect::Toolkit(PageEffect::SlideFade {
-                from: Edge::Left,
-                distance: 40.0,
-            }),
-            Transition::Flow => Effect::Toolkit(PageEffect::Push { from: Edge::Top }),
-            Transition::SlideUp => Effect::Toolkit(PageEffect::Push { from: Edge::Bottom }),
-            Transition::Scale => Effect::Scale,
-            Transition::Depth => Effect::Depth,
-        })
+impl Choice for Covers {
+    const ALL: &'static [Covers] = &[Covers::Chrome, Covers::Window];
+
+    fn name(self) -> &'static str {
+        match self {
+            Covers::Chrome => "chrome",
+            Covers::Window => "window",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Covers::Chrome => "Title and sidebar",
+            Covers::Window => "Whole window",
+        }
     }
 }
 
@@ -231,7 +202,7 @@ impl Choice for Preset {
 
     fn title(self) -> &'static str {
         match self {
-            Preset::Windows => "Follow Windows accent",
+            Preset::Windows => "Windows accent",
             Preset::Blue => "Blue",
             Preset::Teal => "Teal",
             Preset::Violet => "Violet (default)",
@@ -243,6 +214,19 @@ impl Choice for Preset {
 }
 
 impl Preset {
+    /// Its name, for a swatch's accessible name (its title is the tooltip: "Violet (default)").
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Windows => "Windows",
+            Preset::Blue => "Blue",
+            Preset::Teal => "Teal",
+            Preset::Violet => "Violet",
+            Preset::Amber => "Amber",
+            Preset::Rose => "Rose",
+            Preset::Graphite => "Graphite",
+        }
+    }
+
     /// The accent in light and in dark, and how far the surfaces lean towards it. `None` for
     /// the Windows accent.
     fn spec(self) -> Option<(u32, u32, f32)> {
@@ -301,70 +285,72 @@ impl Preset {
     }
 }
 
+// ---- Bold --------------------------------------------------------------------------------------
+
+/// Bold's wash down the sidebar: the accent's share in the title colour at the sidebar's top and
+/// at its foot (docs/DESIGN_1_0.md, "Tokens": `mix(title, accent, 0.22 → 0)`). Over a backdrop it
+/// is `glass::RAIL_TINT` instead.
+pub const WASH: (f32, f32) = (0.22, 0.0);
+
+/// The secondary text's colour over Bold's wash (the Programs count, the collapse control): muted
+/// lifted halfway to the body text. `muted` itself reads only 3.0 : 1 at the flat wash's top with
+/// Teal and Amber, under it with some Windows accents, and over a backdrop the glass's clamp
+/// would have no room left (`glass::grounds`).
+pub fn wash_muted(pal: &Palette) -> Rgb {
+    mix(pal.muted, pal.text, 0.5)
+}
+
+/// Bold's band behind the page title: the accent's share in the page colour at its top; it
+/// fades to the page over [`BAND_H`].
+pub const BAND: f32 = 0.20;
+
+/// The band's height.
+pub const BAND_H: f32 = 78.0;
+
 // ---- backdrop ---------------------------------------------------------------------------------
 
-/// The toolkit's "Window backdrop" setting, as one of the look's choices: kept by its key
-/// (`off`, `mica`, `acrylic`), listed with the toolkit's labels.
-impl Choice for Backdrop {
-    const ALL: &'static [Backdrop] = &Backdrop::ALL;
-
-    fn name(self) -> &'static str {
-        self.key()
-    }
-
-    fn title(self) -> &'static str {
-        Backdrop::LABELS[Backdrop::index(self)]
+/// The window backdrop as the settings file and `--backdrop` give it: `on`, or before 1.0 `mica`
+/// or `acrylic`, is On (any enabled backdrop becomes On, docs/DESIGN_1_0.md); `off` is Off.
+pub fn parse_backdrop(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "mica" | "acrylic" => Some(true),
+        "off" => Some(false),
+        _ => None,
     }
 }
 
-// ---- UI-FULLFROST: what the backdrop covers ----------------------------------------------------
-
-/// Where the backdrop shows (`glass`): only behind the title row and the rail, as the toolkit's
-/// frost does, or behind the whole window, the content card and the page's surfaces too.
-/// Without a backdrop (Off, or high contrast) it means nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Covers {
-    Chrome,
-    Window,
+/// What the toolkit is asked for: Mica, or nothing.
+pub fn backdrop(on: bool) -> Backdrop {
+    if on { Backdrop::Mica } else { Backdrop::Off }
 }
 
-impl Choice for Covers {
-    const ALL: &'static [Covers] = &[Covers::Chrome, Covers::Window];
+// ---- theme ---------------------------------------------------------------------------------------
 
-    fn name(self) -> &'static str {
-        match self {
-            Covers::Chrome => "chrome",
-            Covers::Window => "window",
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Covers::Chrome => "Title and rail",
-            Covers::Window => "Whole window",
-        }
-    }
-}
-
-// ---- theme mode --------------------------------------------------------------------------------
-
-/// Light, dark, or what Windows uses.
+/// Light, dark, what Windows uses, or Bold.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ThemeChoice {
     System,
     Light,
     Dark,
+    /// Dark's palette, the accent's wash down the sidebar and behind the page title, outlined
+    /// cards.
+    Bold,
 }
 
 impl Choice for ThemeChoice {
-    const ALL: &'static [ThemeChoice] =
-        &[ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
+    const ALL: &'static [ThemeChoice] = &[
+        ThemeChoice::System,
+        ThemeChoice::Light,
+        ThemeChoice::Dark,
+        ThemeChoice::Bold,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             ThemeChoice::System => "system",
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
+            ThemeChoice::Bold => "bold",
         }
     }
 
@@ -373,18 +359,25 @@ impl Choice for ThemeChoice {
             ThemeChoice::System => "Use Windows setting",
             ThemeChoice::Light => "Light",
             ThemeChoice::Dark => "Dark",
+            ThemeChoice::Bold => "Bold",
         }
     }
 }
 
 impl ThemeChoice {
-    /// Dark or not, with `system_dark` for [`ThemeChoice::System`].
+    /// Dark or not, with `system_dark` for [`ThemeChoice::System`]. Bold is always dark.
     pub fn dark(self, system_dark: bool) -> bool {
         match self {
             ThemeChoice::System => system_dark,
             ThemeChoice::Light => false,
-            ThemeChoice::Dark => true,
+            ThemeChoice::Dark | ThemeChoice::Bold => true,
         }
+    }
+
+    /// Bold's accent wash, band and outlined cards (never under a contrast theme: the caller
+    /// checks that).
+    pub fn bold(self) -> bool {
+        self == ThemeChoice::Bold
     }
 }
 
@@ -407,40 +400,79 @@ mod tests {
         round::<Transition>();
         round::<Preset>();
         round::<ThemeChoice>();
-        round::<Backdrop>();
         round::<Covers>();
     }
 
     #[test]
-    fn at_least_the_seven_transitions_asked_for() {
-        for name in [
-            "none", "fade", "slide", "flow", "slide-up", "scale", "depth",
+    fn bold_is_dark_and_windows_never_gives_bold() {
+        assert!(ThemeChoice::Bold.dark(false));
+        assert!(ThemeChoice::Bold.dark(true));
+        assert!(ThemeChoice::Bold.bold());
+        for t in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+            assert!(!t.bold(), "{t:?}");
+        }
+        assert!(!ThemeChoice::System.dark(false));
+        assert!(ThemeChoice::System.dark(true));
+        let titles: Vec<&str> = ThemeChoice::ALL.iter().map(|t| t.title()).collect();
+        assert_eq!(titles, ["Use Windows setting", "Light", "Dark", "Bold"]);
+    }
+
+    /// The Violet preset's roles as docs/DESIGN_1_0.md ("Tokens") lists them, and Bold's wash and
+    /// band made from them (`screens::chrome`, `screens::page`).
+    #[test]
+    fn violet_matches_the_spec() {
+        let hex = |c: Rgb| format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        for (dark, want) in [
+            (
+                false,
+                [
+                    "E2E0E9", "F5F4FA", "EEEDF4", "FAF9FE", "F7F6FB", "D5D3DD", "DCDBE2", "D1CFD7",
+                    "6B4DE6",
+                ],
+            ),
+            (
+                true,
+                [
+                    "36343A", "262529", "302F33", "222124", "303033", "403E44", "403F43", "4A494D",
+                    "B8A2FF",
+                ],
+            ),
         ] {
-            assert!(Transition::parse(name).is_some(), "{name}");
+            let p = Preset::Violet.palette(dark, None);
+            let got = [
+                p.title, p.page, p.bar, p.field, p.popup, p.line, p.hover, p.press, p.accent,
+            ]
+            .map(hex);
+            assert_eq!(got, want, "dark={dark}");
         }
-        assert_eq!(Transition::None.effect(0, 3), None);
-        for t in Transition::ALL.iter().filter(|t| **t != Transition::None) {
-            assert!(t.effect(0, 3).is_some(), "{t:?}");
-        }
+        let p = Preset::Violet.palette(true, None);
+        assert_eq!(
+            hex(mix(p.title, p.accent, WASH.0)),
+            "534C65",
+            "the wash's top"
+        );
+        assert_eq!(
+            hex(mix(p.title, p.accent, WASH.1)),
+            "36343A",
+            "the wash's foot"
+        );
+        assert_eq!(hex(mix(p.page, p.accent, BAND)), "433E54", "the band's top");
     }
 
     #[test]
-    fn every_move_goes_the_same_way_whatever_the_rail_order() {
-        for t in Transition::ALL {
-            assert_eq!(t.effect(0, 2), t.effect(2, 0), "{t:?}");
-            assert_eq!(t.effect(0, 5), t.effect(4, 1), "{t:?}");
+    fn any_enabled_backdrop_is_on() {
+        for (s, on) in [
+            ("on", Some(true)),
+            ("mica", Some(true)),
+            ("ACRYLIC", Some(true)),
+            ("off", Some(false)),
+            ("glass", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_backdrop(s), on, "{s}");
         }
-        assert_eq!(
-            Transition::SlideSide.effect(3, 0),
-            Some(Effect::Toolkit(PageEffect::SlideFade {
-                from: Edge::Left,
-                distance: 40.0
-            }))
-        );
-        assert_eq!(
-            Transition::Flow.effect(0, 3),
-            Some(Effect::Toolkit(PageEffect::Push { from: Edge::Top }))
-        );
+        assert_eq!(backdrop(true), Backdrop::Mica);
+        assert_eq!(backdrop(false), Backdrop::Off);
     }
 
     #[test]
@@ -462,6 +494,35 @@ mod tests {
                 assert!(r >= 4.5, "{p:?} dark={dark}: accent on page is {r:.2}");
                 let r = contrast(pal.on_accent, pal.accent);
                 assert!(r >= 4.5, "{p:?} dark={dark}: text on accent is {r:.2}");
+            }
+        }
+    }
+
+    /// Bold (always dark): the sidebar's labels read over the flat wash, its secondary text
+    /// ([`wash_muted`]) at 3 : 1 and its icons at 3 : 1, from the wash's top to its foot; the
+    /// page's title and summary read over the band.
+    #[test]
+    fn bolds_wash_and_band_read_in_every_preset() {
+        for p in Preset::ALL {
+            for accent in [None, Some(rgb(0xE81123)), Some(rgb(0x0078D4))] {
+                let pal = p.palette(true, accent);
+                for i in 0..=20 {
+                    let t = WASH.0 + (WASH.1 - WASH.0) * i as f32 / 20.0;
+                    let ground = mix(pal.title, pal.accent, t);
+                    let text = contrast(pal.text, ground);
+                    let muted = contrast(wash_muted(&pal), ground);
+                    assert!(
+                        text >= 4.5 && muted >= 3.0,
+                        "{p:?} {accent:?} wash at {t:.2}: text {text:.2}, secondary {muted:.2}"
+                    );
+                }
+                let band = mix(pal.page, pal.accent, BAND);
+                let text = contrast(pal.text, band);
+                let muted = contrast(pal.muted, band);
+                assert!(
+                    text >= 4.5 && muted >= 3.0,
+                    "{p:?} {accent:?} band: text {text:.2}, muted {muted:.2}"
+                );
             }
         }
     }

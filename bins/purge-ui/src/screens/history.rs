@@ -3,8 +3,8 @@
 //! cleanups, oldest left), the list its rows with day headers, the pane its detail of the selected
 //! cleanup with the items "Show items" read, and the bars its bars.
 
+use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect, Rgb};
-use mdshared_ui::glyph;
 use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::history::{HistoryChip, HistoryEntry, HistoryRow, HistorySession, text};
 
@@ -72,6 +72,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let y = content.y + 38.0;
     let label = "Check for interrupted cleanups";
     let bw = ui.button_w(label, None);
+    // The quarantine's storage is History's (docs/DESIGN_1_0.md, "Where everything lives"); until
+    // plan step 5 puts it on this page as a card, its page is opened from here.
+    let storage = "Open quarantine storage";
+    let sw = ui.button_w(storage, Some(glyph::BOX));
     let sessions = page.sessions();
     let sub = if sessions.is_empty() {
         String::new()
@@ -89,7 +93,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         m.page.title(),
         id("SubtitleText"),
         &sub,
-        w - bw - 16.0,
+        w - bw - sw - 24.0,
     );
     let r = Rect::new(right - bw, y - BUTTON_H / 2.0, bw, BUTTON_H);
     ui.button(
@@ -99,6 +103,15 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         Style::Subtle,
         None,
         page.can_check_interrupted(),
+    );
+    let s = Rect::new(r.x - 8.0 - sw, r.y, sw, BUTTON_H);
+    ui.button(
+        id("OpenStorage"),
+        s,
+        storage,
+        Style::Subtle,
+        Some(glyph::BOX),
+        true,
     );
 
     let mut y = content.y + 76.0 + (lk.margin - 28.0);

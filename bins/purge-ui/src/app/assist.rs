@@ -23,7 +23,6 @@ impl PurgeApp {
         self.model.flow.leftovers.phase() == purge_ui_model::leftovers::LeftoversPhase::Review
             && (self.model.page == Page::Leftovers
                 || (self.model.page == Page::Pipeline
-                    && crate::ui::Look::of(self.model.prefs.design).flow
                     && self.ctl(Id("AssistantToggle", 0)).is_some()))
     }
 
@@ -434,11 +433,6 @@ impl PurgeApp {
                     None => text::MCP_EXE_MISSING,
                 };
                 self.toast(cx, message);
-            }
-            "OpenAssistantSettings" => {
-                let v = &mut self.view;
-                v.page_scroll
-                    .jump_to(v.assist.settings_offset, v.page_content, v.page_area.h);
             }
             "AssistServiceBox" => {
                 a.service_menu = !a.service_menu;

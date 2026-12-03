@@ -4,8 +4,8 @@
 //! as one flow: the steps in a strip across the page, the step that runs in a card of its own, and
 //! the review of the leftovers on the same page once the scan is in.
 
+use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect, Wrap};
-use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::slider::draw_spinner;
 use purge_ui_model::leftovers::LeftoversPhase;
@@ -195,8 +195,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     heading(ui, m, &pv, left, right, y);
 
     let fy = footer(ui, content, pv.footer);
+    // The sample data's notice is the status strip's (`screens::status_strip`).
     let mut y = content.y + 76.0 + (lk.margin - 28.0);
-    y = super::sample_bar(ui, m, left, y, w);
     y = bars(ui, &m.flow_bars(), left, y, w);
     if pv.empty {
         nothing_card(ui, left, y, w, pv.footer);
@@ -975,8 +975,7 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         return;
     }
     let fy = footer(ui, content, pv.footer);
-    let y = super::sample_bar(ui, m, left, area.y, w);
-    let mut y = bars(ui, &m.flow_bars(), left, y, w);
+    let mut y = bars(ui, &m.flow_bars(), left, area.y, w);
     if st == 0 {
         nothing_card(ui, left, y, w, pv.footer);
         return;

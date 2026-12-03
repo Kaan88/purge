@@ -1,20 +1,15 @@
-//! A page switch with the effects of `look::Effect`: the toolkit's three (`anim::PageEffect`:
-//! cross-fade, slide-and-fade, push), and two it does not have:
+//! A page switch with the toolkit's three effects (`anim::PageEffect`: cross-fade,
+//! slide-and-fade, push). 1.0 uses one of them for a page (`ENTRANCE`, a 120 ms ease-out
+//! entrance, docs/DESIGN_1_0.md "Tokens", Motion) and the push for the Uninstall page's stages.
 //!
-//! - **Scale**: the new page grows from 94 % to full size about the region's middle and fades in
-//!   over the old one.
-//! - **Depth**: the old page sinks back to 96 % and fades out as the new one settles from 103 % to
-//!   full size.
-//!
-//! All five are drawn here, on the toolkit's idea (`anim::page`): the old page is a copy of the
+//! All three are drawn here, on the toolkit's idea (`anim::page`): the old page is a copy of the
 //! region taken at the switch, and each frame, once the new page is drawn as always, the two are
-//! laid over each other in place, each moved or scaled about the region's middle, for a quarter of
-//! a second (Depth: a third). The toolkit's three move and mix as its `PageTransition` does (the
+//! laid over each other in place, each moved or scaled about the region's middle, for the
+//! duration the caller gives. The toolkit's three move and mix as its `PageTransition` does (the
 //! same timing, curve, distances and rounding).
 //!
 //! Why not the toolkit's own: it walks the region pixel by pixel on one core, 3.5 to 6 ms a frame
-//! on a 1360 by 860 window, and Scale and Depth, sampled pixel by pixel in floating point, took 40
-//! and 65 ms (15 to 25 frames a second). Here a move or a scale is the same along a whole row or
+//! on a 1360 by 860 window. Here a move or a scale is the same along a whole row or
 //! column, so where each column and each row samples from is worked out once a frame; the pixels
 //! are mixed as whole words (red with blue in one multiply, green in another); and the rows are
 //! shared out among the cores.
@@ -43,7 +38,18 @@ use std::time::{Duration, Instant};
 use mdshared_ui::anim::{Animator, Easing, Edge, Id, Motion, PageEffect, fluent};
 use mdshared_ui::gfx::{Painter, Rect};
 
-use crate::look::Effect;
+/// What a switch does: one of the toolkit's effects.
+pub type Effect = PageEffect;
+
+/// 1.0's one page entrance: the new page rises a little and fades in, 120 ms, ease-out
+/// (docs/DESIGN_1_0.md "Tokens", Motion). It replaces the old Transition setting.
+pub const ENTRANCE: Effect = PageEffect::SlideFade {
+    from: Edge::Bottom,
+    distance: 12.0,
+};
+
+/// How long [`ENTRANCE`] takes.
+pub const ENTRANCE_TIME: Duration = Duration::from_millis(120);
 
 /// One region's switch from an old page to a new one.
 pub struct PageSwitch {
@@ -94,7 +100,14 @@ impl PageSwitch {
 
     /// Starts a switch: the painter's bitmap must still hold the old page in `r`. A switch
     /// begun while another runs starts from what is on screen, the half-blended pages.
-    pub fn begin(&mut self, anim: &mut Animator, p: &Painter, r: Rect, e: Effect) {
+    pub fn begin(
+        &mut self,
+        anim: &mut Animator,
+        p: &Painter,
+        r: Rect,
+        e: Effect,
+        duration: Duration,
+    ) {
         let mut old = self.run.take().map(|run| run.old).unwrap_or_default();
         self.cancel(anim);
         if let Some(log) = self.log.take() {
@@ -125,11 +138,7 @@ impl PageSwitch {
             rect,
             of: (bmp.width, bmp.height),
             scale: p.scale,
-            duration: if e == Effect::Depth {
-                fluent::SLOW
-            } else {
-                fluent::NORMAL
-            },
+            duration,
             new: Vec::new(),
             held: false,
             t: 0.0,
@@ -287,8 +296,8 @@ fn places(effect: Effect, t: f32, (w, h): (i32, i32), scale: f32) -> (Place, Pla
     let still = place(1.0, (0, 0));
     // The old page's place, the new one's, and the new one's opacity.
     match effect {
-        Effect::Toolkit(PageEffect::Crossfade) => (still, still, 1.0 - left),
-        Effect::Toolkit(PageEffect::SlideFade { from, distance }) => {
+        PageEffect::Crossfade => (still, still, 1.0 - left),
+        PageEffect::SlideFade { from, distance } => {
             let (ux, uy) = direction(from);
             let d = distance * scale * left;
             let shift = ((ux * d).round() as i32, (uy * d).round() as i32);
@@ -299,7 +308,7 @@ fn places(effect: Effect, t: f32, (w, h): (i32, i32), scale: f32) -> (Place, Pla
             };
             (still, new, t * 2.0)
         }
-        Effect::Toolkit(PageEffect::Push { from }) => {
+        PageEffect::Push { from } => {
             let (ux, uy) = direction(from);
             let shift = (
                 (ux * w as f32 * left).round() as i32,
@@ -308,13 +317,6 @@ fn places(effect: Effect, t: f32, (w, h): (i32, i32), scale: f32) -> (Place, Pla
             let ahead = (shift.0 - ux as i32 * w, shift.1 - uy as i32 * h);
             (place(1.0, ahead), place(1.0, shift), 1.0)
         }
-        // The fade leads the growth, so the page is legible before it is still.
-        Effect::Scale => (still, place(0.94 + 0.06 * (1.0 - left), (0, 0)), t * 1.8),
-        Effect::Depth => (
-            place(0.96 + 0.04 * left, (0, 0)),
-            place(1.0 + 0.03 * left, (0, 0)),
-            1.0 - left,
-        ),
     }
 }
 
@@ -825,19 +827,18 @@ mod tests {
         let old: Vec<u32> = (0..200 * 300).map(|i| grey((i * 7 % 251) as u8)).collect();
         let new: Vec<u32> = (0..200 * 300).map(|i| grey((i * 13 % 241) as u8)).collect();
         let effects = [
-            Effect::Toolkit(PageEffect::Crossfade),
-            Effect::Toolkit(PageEffect::SlideFade {
+            PageEffect::Crossfade,
+            ENTRANCE,
+            PageEffect::SlideFade {
                 from: Edge::Bottom,
                 distance: 28.0,
-            }),
-            Effect::Toolkit(PageEffect::SlideFade {
+            },
+            PageEffect::SlideFade {
                 from: Edge::Left,
                 distance: 40.0,
-            }),
-            Effect::Toolkit(PageEffect::Push { from: Edge::Top }),
-            Effect::Toolkit(PageEffect::Push { from: Edge::Bottom }),
-            Effect::Scale,
-            Effect::Depth,
+            },
+            PageEffect::Push { from: Edge::Top },
+            PageEffect::Push { from: Edge::Bottom },
         ];
         for e in effects {
             let (o, n, a) = places(e, 0.0, (200, 300), 1.25);

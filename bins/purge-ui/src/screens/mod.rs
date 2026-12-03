@@ -1,26 +1,25 @@
-//! The window: title row, rail, the content card with the page in it, and what lies over the
-//! page (the confirmation, a drop-down's menu, the command palette, a toast).
+//! The window: title row, sidebar, the content card with the page and the status strip in it,
+//! and what lies over the page (the confirmation, a drop-down's menu, the command palette, a
+//! toast). One shell for every theme (docs/DESIGN_1_0.md, "Shell and navigation").
 
 use mdshared_ui::anim::{Edge, PageEffect, fluent};
 use mdshared_ui::chrome::{WIN_BTN_W, WinButton, draw_win_button};
 use mdshared_ui::dropdown::{DROPDOWN_H, draw_dropdown_menu_animated};
-use mdshared_ui::gfx::{Along, Face, Rect, Wrap, mix};
-use mdshared_ui::glyph;
+use mdshared_ui::gfx::{Face, Rect, Wrap, mix};
 use mdshared_ui::infobar::{InfoBar, Look, Severity, draw_infobar_with};
 use mdshared_ui::overlay::{
     Bubble, DIALOG_FOOTER, DIALOG_PAD, DIALOG_RISE, Side, dialog_bounds, dialog_card,
-    draw_backdrop_presence, draw_dialog_card, draw_keycaps,
+    draw_backdrop_presence, draw_dialog_card,
 };
-use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
-use crate::look::{Choice, Design, Effect, Transition};
-use purge_ui_model::leftovers::LeftoversPhase;
+use crate::glyphs as glyph;
+use crate::rail::{Background, Badge, Collapse, Item, Rail, RailLook, RowState};
 use purge_ui_model::pipeline::page::ConfirmButton;
 
-use crate::model::{Model, Page};
-use crate::ui::{BOX, BUTTON_H, GEAR, Id, Role, SHIELD, Style, Ui, id, within};
+use crate::model::{Dest, Model, Page};
+use crate::ui::{BUTTON_H, Id, Role, Style, Ui, id, within};
 use crate::view::{DD_ALL, DD_RESTORE, View};
 
 pub(crate) mod assist;
@@ -33,18 +32,33 @@ mod programs;
 mod quarantine;
 mod settings;
 
-pub const NAV: [(Page, &str); 6] = [
-    (Page::Programs, "NavPrograms"),
-    (Page::Pipeline, "NavQueue"),
-    (Page::Leftovers, "NavLeftovers"),
-    (Page::History, "NavHistory"),
-    (Page::Quarantine, "NavVault"),
-    (Page::Settings, "NavSettings"),
+/// The sidebar's four places and their automation ids. Uninstall keeps the old pipeline page's
+/// id; the old Leftovers and Quarantine pages are parts of Uninstall and History now, reached by
+/// their places' own buttons, `--page` and the palette's aliases.
+pub const NAV: [(Dest, &str); 4] = [
+    (Dest::Programs, "NavPrograms"),
+    (Dest::Uninstall, "NavQueue"),
+    (Dest::History, "NavHistory"),
+    (Dest::Settings, "NavSettings"),
 ];
+
+/// The sidebar's collapse control.
+pub const NAV_COLLAPSE: Id = id("NavCollapse");
+const COLLAPSE: Collapse = Collapse {
+    id: "NavCollapse",
+    label: "Collapse",
+    name: "Collapse or expand sidebar",
+};
+
+/// The status strip that closes the content card (DESIGN_1_0 "Shell and navigation").
+pub const STRIP_H: f32 = 30.0;
+
+/// What the strip says at its right whenever the window shows the sample data.
+pub const SAMPLE_NOTICE: &str = "Sample data \u{b7} changes stay in this demo";
 
 pub use programs::FORCE_PATH;
 pub use programs::TAB_IDS as TAB_NAMES;
-pub use settings::{AFTER_TITLES, KEEP_NONE, STRENGTH_VALUE, baseline_line, swatch_id};
+pub use settings::{AFTER_TITLES, KEEP_NONE, SECTIONS, baseline_line, section_id, swatch_id};
 
 /// The tab of the Programs page a control is, if it is one.
 pub fn programs_tab(id: Id) -> Option<crate::model::Tab> {
@@ -58,18 +72,21 @@ pub fn programs_tab_id(tab: crate::model::Tab) -> Id {
     programs::tab_id(tab)
 }
 
-pub fn nav_id(page: Page) -> Id {
-    id(NAV[page.index()].1)
+pub fn nav_id(dest: Dest) -> Id {
+    id(NAV[dest.index()].1)
 }
 
-fn nav_icon(page: Page) -> &'static str {
-    match page {
-        Page::Programs => glyph::OUTLINE,
-        Page::Pipeline => glyph::DELETE,
-        Page::Leftovers => glyph::SEARCH,
-        Page::History => glyph::RECENT,
-        Page::Quarantine => BOX,
-        Page::Settings => GEAR,
+/// The destination whose sidebar row is `name`.
+pub fn nav_dest(name: &str) -> Option<Dest> {
+    NAV.iter().find(|(_, n)| *n == name).map(|(d, _)| *d)
+}
+
+fn nav_icon(dest: Dest) -> &'static str {
+    match dest {
+        Dest::Programs => glyph::OUTLINE,
+        Dest::Uninstall => glyph::DELETE,
+        Dest::History => glyph::RECENT,
+        Dest::Settings => glyph::GEAR,
     }
 }
 
@@ -91,11 +108,62 @@ pub fn search_live(m: &Model, v: &View) -> bool {
         && v.dds.open().is_none()
 }
 
-/// The content card: everything right of the rail and under the title row.
+/// The content card: everything right of the sidebar and under the title row.
 pub fn content_rect(ui: &Ui) -> Rect {
     let (w, h) = ui.size;
     let lk = ui.look;
     Rect::new(lk.rail_w, lk.title_h, w - lk.rail_w, h - lk.title_h)
+}
+
+/// The page's part of the content card: all of it above the status strip.
+pub fn page_rect(content: Rect) -> Rect {
+    Rect::new(
+        content.x,
+        content.y,
+        content.w,
+        (content.h - STRIP_H).max(0.0),
+    )
+}
+
+/// The sidebar under the title row.
+pub fn rail_area(ui: &Ui) -> Rect {
+    let lk = ui.look;
+    Rect::new(
+        0.0,
+        lk.title_h,
+        lk.rail_w,
+        (ui.size.1 - lk.title_h).max(0.0),
+    )
+}
+
+/// The sidebar as this frame shows it: the four places with their badges and what they hold,
+/// the selected one, and the collapse row (TK-2 seam, `rail`).
+pub fn rail(m: &Model, collapsed: bool) -> Rail {
+    let items = NAV
+        .iter()
+        .map(|(dest, name)| {
+            let badge = m.badge(*dest).map(|(n, filled)| {
+                if filled {
+                    Badge::Filled(n)
+                } else {
+                    Badge::Count(n)
+                }
+            });
+            let item = Item::new(name, nav_icon(*dest), dest.title())
+                .badge(badge)
+                .shortcut(dest.shortcut())
+                .status(page_status(m, *dest));
+            if *dest == Dest::Settings {
+                item.at_foot()
+            } else {
+                item
+            }
+        })
+        .collect();
+    let mut r = Rail::new(items).with_collapse(COLLAPSE);
+    r.set_collapsed(collapsed);
+    r.set_selected(NAV[m.page.dest().index()].1);
+    r
 }
 
 fn reset_covered_assistant(dialog: Option<&crate::link::assist::Dialog>) {
@@ -133,55 +201,65 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     let pal = ui.pal;
     let lk = ui.look;
     let content = content_rect(ui);
+    let page_area = page_rect(content);
     v.dds.sync(m);
 
-    // The flow (D2's pipeline page): the next stage of the uninstall comes in from the left and
-    // pushes the old one out (the way every page comes in, `look::Transition::effect`), also
-    // when the flow starts over, unless the user chose no motion. Not while the page itself
-    // changes.
-    let moves = m.prefs.transition != Transition::None;
+    // The sidebar's width jumped (collapsed or expanded): the content card moved under any
+    // switch's picture, so the switches end and the page is drawn where it is now (`rail`).
+    let moved = v.shown_rail.is_some_and(|w| w != lk.rail_w);
+    v.shown_rail = Some(lk.rail_w);
+    if moved {
+        v.page_tx.cancel(ui.cx.anim());
+        v.flow_tx.cancel(ui.cx.anim());
+    }
+
+    // The flow: the next stage of the uninstall comes in from the left and pushes the old one
+    // out, also when the flow starts over. Not while the page itself changes, nor under
+    // Windows' "Show animations" off (the switch then does nothing).
+    let theme = m.prefs.theme;
     let stage = pipeline::flow_stage(m, &lk);
-    let flow_body = pipeline::flow_body(&lk, content);
+    let flow_body = pipeline::flow_body(&lk, page_area);
     match (v.flow_shown, stage) {
-        (Some(old), Some(new))
-            if old != new && moves && v.shown == Some((m.page, m.prefs.design)) =>
-        {
-            let push = Effect::Toolkit(PageEffect::Push { from: Edge::Left });
+        (Some(old), Some(new)) if old != new && !moved && v.shown == Some((m.page, theme)) => {
+            let push = PageEffect::Push { from: Edge::Left };
             // UI-FULLFROST: the old stage as drawn, not as the glass keyed it.
             v.glass.restore(ui.p, flow_body);
-            v.flow_tx.begin(ui.cx.anim(), ui.p, flow_body, push);
+            v.flow_tx
+                .begin(ui.cx.anim(), ui.p, flow_body, push, fluent::NORMAL);
         }
         (_, None) if v.flow_tx.running() => v.flow_tx.cancel(ui.cx.anim()),
         _ => {}
     }
     v.flow_shown = stage;
 
-    // A page that changed comes in over the old one, which the bitmap still holds, by the
-    // transition the user chose (`look::Transition`). A change of design redraws plainly.
-    if let Some((page, design)) = v.shown
-        && design == m.prefs.design
+    // A page that changed comes in over the old one, which the bitmap still holds, by 1.0's one
+    // entrance (`transition::ENTRANCE`, 120 ms ease-out); a switch still running ends where it
+    // is (rapid navigation cancels the old entrance). A change of theme redraws plainly. The
+    // chrome stays still.
+    if let Some((page, shown_theme)) = v.shown
+        && shown_theme == theme
         && page != m.page
+        && !moved
     {
-        match m.prefs.transition.effect(page.index(), m.page.index()) {
-            Some(effect) => {
-                // UI-FULLFROST: the old page as drawn, not as the glass keyed it.
-                v.glass.restore(ui.p, content);
-                v.page_tx.begin(ui.cx.anim(), ui.p, content, effect)
-            }
-            // No motion: a switch still running from the page before ends here, or the page
-            // before that would go on blending over this one.
-            None => v.page_tx.cancel(ui.cx.anim()),
-        }
+        // UI-FULLFROST: the old page as drawn, not as the glass keyed it.
+        v.glass.restore(ui.p, page_area);
+        v.page_tx.begin(
+            ui.cx.anim(),
+            ui.p,
+            page_area,
+            crate::transition::ENTRANCE,
+            v.entrance,
+        );
     }
-    v.shown = Some((m.page, m.prefs.design));
-    chrome(ui, m);
+    v.shown = Some((m.page, theme));
+    chrome(ui, m, v);
 
     // While a page comes in, the page as the switch's first frame drew it is laid over the old
     // one, and it is drawn again only when what it shows changed (`View::page_dirty`); the
     // controls it declared then stand for it in the frames between. So a frame of a switch
     // costs the chrome and the blend, not the page.
     let dirty = std::mem::take(&mut v.page_dirty);
-    let running = v.page_tx.step(ui.cx.anim(), ui.p, content);
+    let running = v.page_tx.step(ui.cx.anim(), ui.p, page_area);
     // A stage push of the Uninstall page moves every frame: the page under a switch is drawn
     // again while it runs, or the push would stand still in the held frame (review N9).
     if running && (dirty || v.flow_tx.running()) {
@@ -216,15 +294,15 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     } else {
         v.page_ctls.clear();
     }
+    // The status strip under the page: chrome, drawn every frame and never moved by a switch.
+    status_strip(ui, m, content);
     // UI-FULLFROST: the page is laid (drawn, or the switch's pictures blended): its opaque
-    // surfaces become the glass's second layer. What follows (the rail's cards, dialogs, menus,
-    // the palette, toasts) stays opaque.
-    if whole_glass(ui, m) {
+    // surfaces become the glass's second layer. What follows (the sidebar's labels, dialogs,
+    // menus, the palette, toasts) stays opaque.
+    if whole_glass(ui) {
         crate::glass::raise(ui.p, content);
     }
-    if lk.rail_icons {
-        rail_tip(ui, m);
-    }
+    rail_tips(ui, m, v);
     watch_count_tip(ui, m);
 
     if m.flow.confirm.is_some() {
@@ -293,10 +371,6 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     if search_live(m, v) {
         v.search_input.draw_menu(ui.p, &pal, window);
     }
-    // The backdrop strength's number box: its edit menu, the same way.
-    if m.page == Page::Settings && v.strength_field.is_some() {
-        v.strength_input.draw_menu(ui.p, &pal, window);
-    }
     if !v.dialog_opened && v.palette.is_none() && v.dds.open().is_none() {
         for edit in &mut v.assist.edits {
             if edit.area.is_some() {
@@ -306,8 +380,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     }
 }
 
-/// The content card and the page in it, clipped to `content`, then the pipeline's stage push
-/// over its body (`flow`).
+/// The content card and the page in it, clipped to the page's part of it, then the pipeline's
+/// stage push over its body (`flow`).
 fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_body: Rect) {
     let pal = ui.pal;
     let lk = ui.look;
@@ -319,26 +393,34 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_bo
         v.list.area = Rect::default();
     }
     card(ui, content, lk.radius.min(10.0));
-    if lk.hero && !ui.hc {
-        // D3: the accent falls away behind the page's title. Over the whole window it is
+    v.shell.band = lk.wash && !ui.hc;
+    if v.shell.band {
+        // Bold: the accent falls away behind the page's title. Over the whole window it is
         // glass, and the glass's clamp counts it as a ground (`glass::hero_tint`).
-        let band = Rect::new(content.x + 1.0, content.y + 1.0, content.w + 10.0, 78.0);
-        let from = mix(pal.page, pal.accent, crate::glass::hero_tint(pal.dark));
+        let band = Rect::new(
+            content.x + 1.0,
+            content.y + 1.0,
+            content.w + 10.0,
+            crate::look::BAND_H,
+        );
+        let from = mix(pal.page, pal.accent, crate::look::BAND);
         crate::paint::gradient_down(ui.p, band, lk.radius.min(10.0) - 1.0, from, pal.page, 1.0);
     }
     // UI-FULLFROST: over the whole window the content card is glass like the chrome; what the
     // page draws on it opaquely becomes the second layer once it is laid (`glass::raise`).
-    if whole_glass(ui, m) {
+    if whole_glass(ui) {
         ui.cx.frost(ui.p, content);
     }
-    let old = ui.clip(content);
+    let area = page_rect(content);
+    let old = ui.clip(area);
     match m.page {
-        Page::Programs => programs::draw(ui, m, v, content),
-        Page::Pipeline => pipeline::draw(ui, m, v, content),
-        Page::Leftovers => leftovers::draw(ui, m, v, content),
-        Page::History => history::draw(ui, m, v, content),
-        Page::Quarantine => quarantine::draw(ui, m, v, content),
-        Page::Settings => settings::draw(ui, m, v, content),
+        Page::Programs => programs::draw(ui, m, v, area),
+        // The leftovers review is the Uninstall page's last step (`ui::Look::flow`); the old
+        // page stays only as a route (`app::go`).
+        Page::Pipeline | Page::Leftovers => pipeline::draw(ui, m, v, area),
+        Page::History => history::draw(ui, m, v, area),
+        Page::Quarantine => quarantine::draw(ui, m, v, area),
+        Page::Settings => settings::draw(ui, m, v, area),
     }
     ui.p.restore(old);
     if flow {
@@ -346,14 +428,17 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_bo
     }
 }
 
-/// UI-FULLFROST: the backdrop covers the whole window, and the window is frosted just now.
-fn whole_glass(ui: &Ui, m: &Model) -> bool {
-    m.prefs.glass.covers == crate::look::Covers::Window && ui.cx.frosted()
+/// UI-FULLFROST: the backdrop covers the whole window, and the window is frosted just now. 1.0's
+/// backdrop is the chrome's only (`glass::FIXED`).
+fn whole_glass(ui: &Ui) -> bool {
+    crate::glass::FIXED.0 == crate::look::Covers::Window && ui.cx.frosted()
 }
 
 /// The content card: `content` and 12 px past the window's right and bottom edges, so only its
 /// top-left corner is round and shows. Outside the round the chrome's colour shows: the chrome
-/// fills only the title row and the rail (each pixel is written once), so it is laid here.
+/// fills only the title row and the sidebar (each pixel is written once), so it is laid here.
+/// Bold outlines its top and left edges; Light and Dark have no outline (a contrast theme keeps
+/// it: there a shade says nothing).
 fn card(ui: &mut Ui, content: Rect, radius: f32) {
     let pal = ui.pal;
     let card = Rect::new(content.x, content.y, content.w + 12.0, content.h + 12.0);
@@ -363,46 +448,40 @@ fn card(ui: &mut Ui, content: Rect, radius: f32) {
     let b = (radius * s).ceil() as i32 + 1;
     let corner = Rect::new(x0 as f32 / s, y0 as f32 / s, b as f32 / s, b as f32 / s);
     let old = ui.p.clip(corner);
+    // Under the corner, the chrome's colour at that place (Bold's wash begins at the title
+    // row's foot, but the card's corner is right of the sidebar: the title colour).
     ui.p.fill(card, pal.title);
     ui.p.restore(old);
-    crate::paint::frame(ui.p, card, radius, pal.page, pal.line);
-}
-
-/// Under `--sample`, the flow pages' fixed bar: nothing on this PC changes, whatever the pretend
-/// uninstall shows. Returns the y under it (`y` when there is none).
-pub(crate) fn sample_bar(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) -> f32 {
-    if !m.sample() {
-        return y;
-    }
-    let bar = InfoBar::new(Severity::Info, "", crate::model::SAMPLE_BAR).closable(false);
-    ui.infobar(id("SampleBar"), x, y, w, &bar, None) + 8.0
-}
-
-/// The place of a page's item in the rail.
-fn nav_row(ui: &Ui, i: usize, page: Page) -> Rect {
-    let lk = ui.look;
-    let h = ui.size.1;
-    let row_h = if lk.rail_icons { 44.0 } else { 36.0 };
-    let y = if page == Page::Settings {
-        h - 8.0 - row_h
+    if ui.look.outlined || ui.hc {
+        crate::paint::frame(ui.p, card, radius, pal.page, pal.line);
     } else {
-        lk.title_h + 4.0 + i as f32 * (row_h + 2.0)
-    };
-    Rect::new(8.0, y, lk.rail_w - 16.0, row_h)
+        ui.p.rbox(card, radius, pal.page);
+    }
 }
 
-/// What a page holds just now, in a few words: the second line of the rail's hover card.
-fn page_status(m: &Model, page: Page) -> String {
-    match page {
-        Page::Programs => {
+/// What a page holds, in a few words: the status strip's left part and the second line of a
+/// collapsed sidebar row's label.
+fn page_status(m: &Model, dest: Dest) -> String {
+    match dest {
+        Dest::Programs => {
             let pr = &m.programs;
-            format!(
-                "{} entries \u{b7} {} selected",
-                pr.count(pr.tab),
-                pr.sel.len()
-            )
+            let mut s = pr.view.status_left.clone();
+            let n = pr.sel.len();
+            if n > 0 {
+                s.push_str(&format!(" \u{b7} {n} selected"));
+            }
+            // While sizes are measured, the engine's line says how far it is.
+            if let Some(more) = pr
+                .view
+                .status_right
+                .strip_prefix(purge_ui_model::programs::strings::ENGINE_CONNECTED)
+                && !more.is_empty()
+            {
+                s.push_str(more);
+            }
+            s
         }
-        Page::Pipeline => {
+        Dest::Uninstall => {
             let pv = m.flow.page.view(m.flow_env());
             if pv.empty {
                 "Nothing is running".to_string()
@@ -410,30 +489,56 @@ fn page_status(m: &Model, page: Page) -> String {
                 pv.subtitle
             }
         }
-        Page::Leftovers => match m.flow.leftovers.phase() {
-            LeftoversPhase::Empty => "No scan yet".to_string(),
-            LeftoversPhase::Scanning => "Scan running".to_string(),
-            LeftoversPhase::Review => {
-                format!("{} items to review", m.flow.leftovers.items().len())
-            }
-            LeftoversPhase::Waiting => "Waiting for your confirmation".to_string(),
-            LeftoversPhase::Result => "Moved to quarantine".to_string(),
-            LeftoversPhase::Undone => "Put back".to_string(),
-            LeftoversPhase::Interrupted => "Interrupted".to_string(),
-        },
         // UI-PAGES2.
-        Page::History => format!(
-            "{} cleanups \u{b7} {} can be undone",
-            m.history.page.sessions().len(),
-            m.history.undoable()
-        ),
-        Page::Quarantine => format!(
-            "{} items \u{b7} {}",
-            m.quarantine.total_items(),
+        Dest::History => format!(
+            "{} in quarantine \u{b7} files 30 days, registry backups 180 days",
             purge_ui_model::leftovers::format_size(m.quarantine.total_bytes())
         ),
-        Page::Settings => format!("Look: {}", m.prefs.design.title()),
+        Dest::Settings => settings::about_facts(m),
     }
+}
+
+/// The strip that closes the content card: the page's facts at the left and, while the window
+/// shows the sample data, the one notice that says so at the right (no page spends a row on it).
+/// Routine "ready" status is silent.
+fn status_strip(ui: &mut Ui, m: &Model, content: Rect) {
+    let pal = ui.pal;
+    let r = Rect::new(content.x, content.bottom() - STRIP_H, content.w, STRIP_H);
+    ui.p.fill(Rect::new(r.x + 1.0, r.y, r.w, r.h), pal.page);
+    ui.divider(r.x + 1.0, r.y, r.w);
+    let cy = r.cy();
+    let pad = 32.0;
+    let mut right = r.right() - pad;
+    if m.sample() {
+        let tw = ui.p.measure(Face::Ui, 12.0, SAMPLE_NOTICE);
+        let x = right - tw;
+        ui.p.icon(glyph::INFO, 13.0, x - 6.0 - 6.5, cy, pal.muted);
+        ui.text(
+            id("StatusRight"),
+            Face::Ui,
+            12.0,
+            x,
+            cy,
+            SAMPLE_NOTICE,
+            pal.muted,
+            tw + 2.0,
+        );
+        right = x - 6.0 - 13.0 - 16.0;
+    }
+    let facts = page_status(m, m.page.dest());
+    let room = (right - (r.x + pad)).max(0.0);
+    let shown = ui.p.elide(Face::Ui, 12.0, &facts, room);
+    ui.text(
+        id("StatusLeft"),
+        Face::Ui,
+        12.0,
+        r.x + pad,
+        cy,
+        &shown,
+        pal.muted,
+        room,
+    );
+    ui.say_whole(&facts);
 }
 
 /// The watch count explains the coverage limit on hover.
@@ -458,200 +563,96 @@ fn watch_count_tip(ui: &mut Ui, m: &Model) {
     }
 }
 
-/// D3: the compact rail shows icons only, so the item under the pointer says what it is in a
-/// card beside it: the page, what it holds, and its shortcut. The toolkit's tooltip is one line
-/// of text; this one is drawn here (see GAPS.md), with the toolkit's shadow and keycaps.
-fn rail_tip(ui: &mut Ui, m: &Model) {
+/// A collapsed sidebar shows icons only, so a row says what it is in a card beside it on hover
+/// and on keyboard focus: the page, what it holds, and its shortcut (TK-2's label). Esc or a
+/// move away dismisses it (`View::rail_tip_hidden`). The collapse control's tooltip says what a
+/// press does, in either state.
+fn rail_tips(ui: &mut Ui, m: &Model, v: &View) {
     let pal = ui.pal;
-    for (i, (page, name)) in NAV.into_iter().enumerate() {
-        // Each item's card fades in and out by itself, so one can leave as the next arrives.
-        let hot = ui.hot(id(name));
-        let t = ui.cx.anim().toggle((id(name), "tip"), hot, fluent::FADE);
+    let lk = ui.look;
+    let r = rail(m, lk.rail_icons);
+    let area = rail_area(ui);
+    let rows = r.layout(area, &RailLook::default());
+    let within = Rect::new(0.0, lk.title_h, ui.size.0, area.h);
+    for (_, name) in NAV {
+        let nid = id(name);
+        let shown = (ui.hot(nid) || (ui.ringed(nid) && v.rail_tip_hidden != Some(nid)))
+            && !(ui.hot(nid) && ui.down(nid));
+        // Each card fades in and out by itself, so one can leave as the next arrives.
+        let t = ui.cx.anim().toggle((nid, "tip"), shown, fluent::FADE);
         if t <= 0.01 {
             continue;
         }
-        let row = nav_row(ui, i, page);
-        let status = page_status(m, page);
-        let keys = format!("Ctrl+{}", i + 1);
-        let tw = ui.p.measure(Face::Semibold, 13.0, page.title());
-        let sw = ui.p.measure(Face::Ui, 12.0, &status);
-        let w = (tw + 86.0).max(sw + 28.0).max(190.0);
-        let h = 54.0;
-        let y = (row.cy() - h / 2.0).clamp(ui.look.title_h + 4.0, ui.size.1 - h - 8.0);
-        let r = Rect::new(row.right() + 12.0, y.round(), w.ceil(), h);
-        let under = ui.p.snapshot(crate::ui::grow(r, 24.0));
-        ui.p.shadow(r, 8.0, pal.dark);
-        ui.p.frame(r, 8.0, pal.popup, pal.popup_line);
-        ui.p.text(
-            Face::Semibold,
-            13.0,
-            r.x + 14.0,
-            r.y + 18.0,
-            page.title(),
-            pal.text,
-            tw + 2.0,
-        );
-        ui.p.text(
-            Face::Ui,
-            12.0,
-            r.x + 14.0,
-            r.y + 37.0,
-            &status,
-            pal.muted,
-            r.w - 28.0,
-        );
-        draw_keycaps(
-            ui.p,
-            &pal,
-            Rect::new(r.x, r.y + 7.0, r.w - 2.0, 22.0),
-            &keys,
-        );
+        let Some(tip) = r.tip(name, &rows) else {
+            continue;
+        };
+        // What the card covers, for its fade: right of the row, the card's widest and tallest.
+        let under =
+            ui.p.snapshot(Rect::new(tip.anchor.right(), within.y, 480.0, within.h));
+        let card = tip.draw(ui.p, &pal, within);
         if t < 1.0 {
             ui.p.fade(&under, t);
         }
-        if hot {
-            let said = format!("{}: {status}. {keys}", page.title());
-            ui.reg(Id("NavTip", 0), r, Role::Text, &said, false);
+        if shown {
+            ui.reg(Id("NavTip", 0), card, Role::Text, &tip.said(), false);
+        }
+    }
+    // The collapse control's tooltip, on hover only (its name says the same to a reader).
+    let fold = r.collapse().map(|c| c.id);
+    if let Some((_, row)) = rows.iter().find(|(n, _)| Some(*n) == fold) {
+        let hot = ui.hot(NAV_COLLAPSE) && !ui.down(NAV_COLLAPSE);
+        let t = ui
+            .cx
+            .anim()
+            .toggle((NAV_COLLAPSE, "tip"), hot, fluent::FADE);
+        if t > 0.01 {
+            crate::rail::fold_tip(ui.p, &pal, *row, within, lk.rail_icons, t);
         }
     }
 }
 
-/// D3: the field in the title row that opens the command palette, with its shortcut as keycaps.
-fn command_field(ui: &mut Ui, after: f32, before: f32) {
+fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
+    let w = ui.size.0;
     let pal = ui.pal;
     let lk = ui.look;
-    let w = 340.0_f32.min(before - after - 32.0);
-    if w < 200.0 {
-        return;
-    }
-    let x = ((ui.size.0 - w) / 2.0).clamp(after + 16.0, before - 16.0 - w);
-    let r = Rect::new(x.round(), (lk.title_h - 28.0) / 2.0, w, 28.0);
-    let fid = id("CommandField");
-    let label = "Search pages and commands";
-    ui.reg(fid, r, Role::Button, label, false);
-    let fill = if ui.hot(fid) { pal.hover } else { pal.field };
-    ui.p.frame(r, 14.0, fill, pal.popup_line);
-    ui.p.icon(glyph::SEARCH, 14.0, r.x + 18.0, r.cy(), pal.muted);
-    ui.p.text(
-        Face::Ui,
-        12.5,
-        r.x + 34.0,
-        r.cy(),
-        label,
-        pal.muted,
-        r.w - 34.0 - 84.0,
-    );
-    field_keycaps(ui, r, &["Ctrl", "K"]);
-}
-
-/// The command field's shortcut as small keycaps inside its pill. The toolkit's keycaps are
-/// 22 px tall with 12 px text, made for menus and tooltips: in a 28 px pill they crowd its round
-/// end and their letters sit low (text centred on the line box, not on the capitals). Here they
-/// are 18 px, clear of the end by the pill's radius, with the letters centred on their capitals.
-fn field_keycaps(ui: &mut Ui, field: Rect, keys: &[&str]) {
-    let pal = ui.pal;
-    let (h, size) = (18.0, 11.0);
-    let px = ui.p.px();
-    let mut x = field.right() - 9.0;
-    let y = (field.cy() - h / 2.0).round();
-    for key in keys.iter().rev() {
-        let tw = ui.p.measure(Face::Ui, size, key);
-        let w = (tw + 12.0).max(20.0).round();
-        x -= w;
-        let cap = Rect::new(x, y, w, h);
-        ui.p.frame(
-            cap,
-            4.0,
-            mix(pal.field, pal.text, 0.08),
-            mix(pal.popup_line, pal.text, 0.10),
-        );
-        ui.p.fill(
-            Rect::new(cap.x + 3.0, cap.bottom() - 1.0 - px, cap.w - 6.0, px),
-            mix(pal.popup_line, pal.text, 0.14),
-        );
-        // Capitals and digits only: their middle is about a pixel above the line box's.
-        ui.p.text(
-            Face::Ui,
-            size,
-            (cap.x + (w - tw) / 2.0).round(),
-            cap.cy() - 1.0,
-            key,
-            pal.muted,
-            tw + 2.0,
-        );
-        x -= 4.0;
-    }
-}
-
-fn chrome(ui: &mut Ui, m: &Model) {
-    let (w, h) = ui.size;
-    let pal = ui.pal;
-    let lk = ui.look;
-    // The title row and the rail; the content card covers the rest (`card`), or the page
-    // switch's blend does.
-    ui.p.fill(Rect::new(0.0, 0.0, w, lk.title_h), pal.title);
-    ui.p.fill(
-        Rect::new(0.0, lk.title_h, lk.rail_w, h - lk.title_h),
-        pal.title,
-    );
-    if lk.design == Design::Bold && !ui.hc {
-        // D3's rail is a quiet gradient of the accent. Over a backdrop (Mica, Acrylic) it is a
-        // tint of the glass instead: what differs from the flat colour stays over the desktop
-        // (`frost`), so the accent is laid on a little stronger and never fades out wholly, or
-        // a busy desktop behind the window would wash Bold's colour out of the rail.
-        let rail = Rect::new(0.0, 0.0, lk.rail_w, h);
-        // The glass's clamp counts these tints as grounds (`glass::RAIL_TINT`).
+    // The title row, flat in every theme; the sidebar under it, the title colour or Bold's wash
+    // of the accent. The content card covers the rest (`card`), or the page switch's blend does.
+    let title = Rect::new(0.0, 0.0, w, lk.title_h);
+    ui.p.fill(title, pal.title);
+    let area = rail_area(ui);
+    let bg = if lk.wash && !ui.hc {
+        // Over a backdrop (Mica) the wash is a tint of the glass instead: what differs from the
+        // flat colour stays over the desktop (`frost`), so the accent is laid on a little
+        // stronger and never fades out wholly. The glass's clamp counts these tints as grounds
+        // (`glass::RAIL_TINT`).
         let (top, bottom) = if ui.cx.frosted() {
             crate::glass::RAIL_TINT
         } else {
-            (0.22, 0.0)
+            crate::look::WASH
         };
-        let from = mix(pal.title, pal.accent, top);
-        let to = mix(pal.title, pal.accent, bottom);
-        ui.p.gradient(rail, 0.0, from, to, Along::Y, 1.0);
-    }
-    let title = Rect::new(0.0, 0.0, w, lk.title_h);
-    let rail = Rect::new(0.0, lk.title_h, lk.rail_w, h - lk.title_h);
+        Background::Wash {
+            top: mix(pal.title, pal.accent, top),
+            bottom: mix(pal.title, pal.accent, bottom),
+        }
+    } else {
+        Background::Flat(pal.title)
+    };
+    Rail::draw_background(ui.p, area, bg);
+    v.shell.rail = Some(bg);
     ui.cx.frost(ui.p, title);
-    ui.cx.frost(ui.p, rail);
+    ui.cx.frost(ui.p, area);
 
+    // The brand: the mark in the accent and the name.
     let cy = lk.title_h / 2.0;
-    let mark_x = if lk.rail_icons { lk.rail_w / 2.0 } else { 22.0 };
-    ui.p.icon(glyph::DELETE, 16.0, mark_x, cy, pal.accent);
-    let name_x = if lk.rail_icons { lk.rail_w + 4.0 } else { 40.0 };
+    ui.p.icon(glyph::DELETE, 16.0, 22.0, cy, pal.accent);
     let name_w =
-        ui.p.text(Face::Semibold, 13.0, name_x, cy, "Purge", pal.text, 80.0);
+        ui.p.text(Face::Semibold, 13.0, 40.0, cy, "Purge", pal.text, 80.0);
 
-    // Shown only while Purge runs elevated: here, while an uninstall runs.
-    let elevated = m.flow.page.is_busy();
-    let mut title_end = w - 3.0 * WIN_BTN_W - 12.0;
-    if elevated {
-        title_end -= ui.p.measure(Face::Ui, 12.0, "Administrator") + 40.0;
-    }
-    if lk.hero {
-        command_field(ui, name_x + name_w + 14.0, title_end);
-    }
-    if elevated {
-        let label = "Administrator";
-        let cw = ui.p.measure(Face::Ui, 12.0, label) + 40.0;
-        let r = Rect::new(
-            w - 3.0 * WIN_BTN_W - 12.0 - cw,
-            (lk.title_h - 28.0) / 2.0,
-            cw,
-            28.0,
-        );
-        ui.p.frame(r, 14.0, pal.page, pal.popup_line);
-        ui.p.icon(SHIELD, 14.0, r.x + 18.0, r.cy(), pal.muted);
-        ui.text(
-            id("ElevationChip"),
-            Face::Ui,
-            12.0,
-            r.x + 30.0,
-            r.cy(),
-            label,
-            pal.text,
-            cw,
-        );
+    // The search field, centred (TK-23 seam). It is open while the palette is.
+    let captions = w - 3.0 * WIN_BTN_W;
+    if let Some(r) = crate::search_bar::rect(w, lk.title_h, 40.0 + name_w + 16.0, captions - 12.0) {
+        v.shell.field_open = v.palette.is_some();
+        crate::search_bar::draw(ui, r, v.shell.field_open);
     }
 
     for (i, (b, name, label)) in CAPTIONS.into_iter().enumerate() {
@@ -673,77 +674,57 @@ fn chrome(ui: &mut Ui, m: &Model) {
         }
     }
 
-    // The rail.
-    for (i, (page, name)) in NAV.into_iter().enumerate() {
+    // The sidebar (TK-2 seam): each place a tab, the collapse row an expander.
+    let r = rail(m, lk.rail_icons);
+    let look = RailLook::default();
+    debug_assert_eq!(
+        r.width(&look),
+        lk.rail_w,
+        "the rail's measures are the look's"
+    );
+    let rows = r.layout(area, &look);
+    for (name, row) in &rows {
         let nid = id(name);
-        let row = nav_row(ui, i, page);
-        let on = page == m.page;
-        ui.reg(nid, row, Role::Tab(on), page.title(), true);
-        let (hot, down) = (ui.hot(nid), ui.down(nid));
-        if lk.design == Design::Bold && on && !ui.hc {
-            ui.p.rbox(row, 10.0, pal.accent);
+        if let Some(item) = r.items().iter().find(|i| i.id == *name) {
+            let on = r.selected() == Some(*name);
+            ui.reg(nid, *row, Role::Tab(on), &item.name(), true);
         } else {
-            draw_row_fill(ui.p, &pal, row, hot, down, on);
-        }
-        let ink = if lk.design == Design::Bold && on && !ui.hc {
-            pal.on_accent
-        } else {
-            pal.text
-        };
-        // The pill WinUI's navigation view draws at the left of the selected item.
-        let pill_h = if lk.motion {
-            ui.cx.anim().toggle((nid, "pill"), on, fluent::MOVE) * 16.0
-        } else if on {
-            16.0
-        } else {
-            0.0
-        };
-        if pill_h > 0.5 && lk.design != Design::Bold {
-            let pill = Rect::new(row.x, row.cy() - pill_h / 2.0, 3.0, pill_h);
-            ui.p.rbox(pill, 1.5, pal.accent);
-        }
-        let badge = m.badge(page);
-        if lk.rail_icons {
-            ui.p.icon(nav_icon(page), 18.0, row.cx(), row.cy(), ink);
-            if let Some((count, true)) = &badge {
-                let r = Rect::new(row.right() - 18.0, row.y + 4.0, 16.0, 16.0);
-                ui.p.rbox(r, 8.0, if on { pal.on_accent } else { pal.accent });
-                let c = if on { pal.accent } else { pal.on_accent };
-                ui.p.text_center(Face::Semibold, 10.0, r, count, c);
-            }
-        } else {
-            ui.p.icon(nav_icon(page), 16.0, row.x + 22.0, row.cy(), ink);
-            let face = if on { Face::Semibold } else { Face::Ui };
-            ui.p.text(
-                face,
-                14.0,
-                row.x + 40.0,
-                row.cy(),
-                page.title(),
-                ink,
-                row.w - 84.0,
+            ui.reg(
+                nid,
+                *row,
+                Role::Expander(!r.collapsed()),
+                COLLAPSE.name,
+                true,
             );
-            match &badge {
-                Some((count, true)) => {
-                    let r = Rect::new(row.right() - 28.0, row.cy() - 9.0, 18.0, 18.0);
-                    ui.p.rbox(r, 9.0, pal.accent);
-                    ui.p.text_center(Face::Semibold, 11.0, r, count, pal.on_accent);
-                }
-                Some((count, false)) => {
-                    ui.p.text_right(
-                        Face::Ui,
-                        12.0,
-                        row.right() - 12.0,
-                        row.cy(),
-                        count,
-                        pal.muted,
-                    );
-                }
-                None => {}
-            }
         }
-        ui.ring(nid, row, 4.0);
     }
+    let state = |name: &'static str| {
+        let nid = id(name);
+        RowState {
+            hot: ui.hot(nid),
+            down: ui.down(nid) && ui.hot(nid),
+            ringed: ui.ringed(nid),
+        }
+    };
+    let states: Vec<(&'static str, RowState)> =
+        rows.iter().map(|(name, _)| (*name, state(name))).collect();
+    let hc = ui.hc;
+    r.draw(
+        ui.p,
+        &pal,
+        area,
+        &look,
+        bg,
+        &rows,
+        |name| {
+            states
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, s)| *s)
+                .unwrap_or_default()
+        },
+        hc,
+    );
 }
 
 /// A dialog's card rising into place over the backdrop: what `anim::pop` does, here by hand

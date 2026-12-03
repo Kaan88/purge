@@ -3,8 +3,8 @@
 //! footer with Move, the wait for the Purge security prompt, the result and "Put back all". The
 //! model decides what is ticked and what may be moved; this file only shows it.
 
+use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect};
-use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
@@ -12,7 +12,7 @@ use purge_ui_model::info_bar::Severity as ModelSeverity;
 use purge_ui_model::leftovers::{LeftoversModel, LeftoversPhase, LeftoversRow, Look, text};
 
 use crate::model::Model;
-use crate::ui::{BUTTON_H, Id, Key, LOCK, Role, Style, Tone, Ui, id, ok_ink, within};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id, ok_ink, within};
 use crate::view::View;
 
 const ROW_H: f32 = 46.0;
@@ -36,91 +36,6 @@ fn severity(s: ModelSeverity) -> Severity {
         ModelSeverity::Warning => Severity::Warning,
         ModelSeverity::Error => Severity::Error,
     }
-}
-
-pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
-    let pal = ui.pal;
-    let lk = ui.look;
-    let l = &m.flow.leftovers;
-    let left = content.x + lk.margin;
-    let right = content.right() - lk.margin;
-    let y = content.y + 38.0;
-
-    let mut x = left;
-    if let Some(initial) = l.app_initial() {
-        ui.tile(Rect::new(x, y - 18.0, 36.0, 36.0), l.program_name(), "");
-        let _ = initial;
-        x += 48.0;
-    }
-    let mut room = right - x;
-    if l.phase() == LeftoversPhase::Review {
-        room = review_buttons(ui, m, right, y) - 16.0 - x;
-    }
-    let title = l.title();
-    let sub = l.subtitle();
-    if lk.stacked {
-        let t =
-            ui.p.elide(Face::Semibold, lk.h1 - 4.0, &title, room.max(120.0));
-        ui.text(
-            id("TitleText"),
-            Face::Semibold,
-            lk.h1 - 4.0,
-            x,
-            y - 8.0,
-            &t,
-            pal.text,
-            room,
-        );
-        ui.say_whole(&title);
-        let s = ui.p.elide(Face::Ui, 13.0, &sub, room.max(0.0));
-        ui.text(
-            id("SubtitleText"),
-            Face::Ui,
-            13.0,
-            x,
-            y + 15.0,
-            &s,
-            pal.muted,
-            room,
-        );
-        ui.say_whole(&sub);
-    } else {
-        let sw = ui.p.measure(Face::Ui, 13.0, &sub) + 14.0;
-        let t =
-            ui.p.elide(Face::Semibold, lk.h1, &title, (room - sw).max(120.0));
-        let tw = ui.text(
-            id("TitleText"),
-            Face::Semibold,
-            lk.h1,
-            x,
-            y,
-            &t,
-            pal.text,
-            room,
-        );
-        ui.say_whole(&title);
-        let s =
-            ui.p.elide(Face::Ui, 13.0, &sub, (room - tw - 14.0).max(0.0));
-        ui.text(
-            id("SubtitleText"),
-            Face::Ui,
-            13.0,
-            x + tw + 14.0,
-            y + lk.h1 * 0.2,
-            &s,
-            pal.muted,
-            room,
-        );
-        ui.say_whole(&sub);
-    }
-
-    let top = content.y + 76.0 + (lk.margin - 28.0);
-    body(
-        ui,
-        m,
-        v,
-        Rect::new(content.x, top, content.w, content.bottom() - top),
-    );
 }
 
 /// The review's two buttons in a title row, laid from `right` with their middle at `cy`:
@@ -188,8 +103,8 @@ pub fn body(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
     let lk = ui.look;
     let left = area.x + lk.margin;
     let w = area.w - 2.0 * lk.margin;
-    let y = super::sample_bar(ui, m, left, area.y, w);
-    let y = bars(ui, m, left, y, w);
+    // The sample data's notice is the status strip's (`screens::status_strip`).
+    let y = bars(ui, m, left, area.y, w);
     let area = Rect::new(area.x, y, area.w, area.bottom() - y);
     let l = &m.flow.leftovers;
     match l.phase() {
@@ -363,7 +278,7 @@ fn waiting(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
     let w = (area.w - 2.0 * ui.look.margin).min(620.0);
     let x = area.cx() - w / 2.0;
     let mut y = area.y + (area.h * 0.2).min(140.0);
-    ui.p.icon(crate::ui::SHIELD, 30.0, area.cx(), y, pal.accent);
+    ui.p.icon(glyph::SHIELD, 30.0, area.cx(), y, pal.accent);
     y += 40.0;
     let title = l.waiting_title();
     let t = ui.p.elide(Face::Semibold, 22.0, title, w);
@@ -772,7 +687,7 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
             "ProtectedPill",
             bands.protected_text.as_str(),
             Tone::Outline,
-            LOCK,
+            glyph::LOCK,
         ),
     ];
     let mut lx = card.right() - 18.0;
@@ -1034,7 +949,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 }
                 let ix = rr.x + GUTTER + 16.0;
                 let icon = if item.protected || item.kept || item.other_user {
-                    LOCK
+                    glyph::LOCK
                 } else {
                     glyph::FOLDER
                 };

@@ -5,8 +5,8 @@
 //! its quarantined items, each with its own "Delete now…". The header also has "Empty
 //! quarantine…" (docs/M4_PLAN.md F7): everything held, in one request the broker asks about.
 
+use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect, Rgb};
-use mdshared_ui::glyph;
 use mdshared_ui::link::LINK_H;
 use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::leftovers::format_size;
@@ -14,7 +14,7 @@ use purge_ui_model::vault::{VaultBarAction, VaultBatch, VaultChip, VaultItem, WA
 
 use super::model_bars;
 use crate::model::Model;
-use crate::ui::{BOX, BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, within};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, within};
 use crate::view::View;
 
 const ROW_H: f32 = 62.0;
@@ -144,7 +144,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             &format!("{title} {detail}"),
             false,
         );
-        ui.p.icon(BOX, 16.0, card.x + 28.0, card.y + 28.0, pal.muted);
+        ui.p.icon(glyph::BOX, 16.0, card.x + 28.0, card.y + 28.0, pal.muted);
         ui.p.text(
             Face::Semibold,
             14.0,
@@ -323,7 +323,7 @@ fn volume_cards(ui: &mut Ui, m: &Model, top: Rect) {
                 );
                 card.y + 52.0
             } else {
-                ui.p.icon(BOX, 16.0, card.x + 24.0, card.y + 20.0, pal.muted);
+                ui.p.icon(glyph::BOX, 16.0, card.x + 24.0, card.y + 20.0, pal.muted);
                 ui.p.text(
                     Face::Semibold,
                     14.0,

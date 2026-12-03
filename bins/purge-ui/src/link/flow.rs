@@ -400,7 +400,7 @@ impl Link {
             }
             // The rail and the Leftovers page's lines read the page each time they are drawn.
             PageRequest::HeldScanChanged | PageRequest::BrokerUsersChanged => {}
-            PageRequest::NavigateLeftovers => model.page = leftovers_page(model),
+            PageRequest::NavigateLeftovers => model.page = leftovers_page(),
             PageRequest::NavigatePrograms => model.page = Page::Programs,
         }
     }
@@ -425,7 +425,7 @@ impl Link {
                 model.flow.closed_bars.clear();
                 model.flow.ltake(shown.calls);
                 if navigate {
-                    model.page = leftovers_page(model);
+                    model.page = leftovers_page();
                 }
             }
             // Refused while a change runs: `from`'s session ends, and its page is told.
@@ -827,13 +827,9 @@ impl Link {
     }
 }
 
-/// Where the Leftovers page is drawn: its own page, or inside the flow look's Uninstall page.
-fn leftovers_page(model: &Model) -> Page {
-    if crate::ui::Look::of(model.prefs.design).flow {
-        Page::Pipeline
-    } else {
-        Page::Leftovers
-    }
+/// Where the leftovers review is drawn: the Uninstall page's last step (`ui::Look::flow`).
+fn leftovers_page() -> Page {
+    Page::Pipeline
 }
 
 fn no_engine() -> CallError {
@@ -1046,7 +1042,7 @@ mod tests {
         assert_eq!(l.phase(), LeftoversPhase::Empty);
         assert!(!l.can_move());
         assert_eq!(l.waiting_for_review(), 0);
-        assert_eq!(model.badge(Page::Leftovers), None);
+        // (The sidebar carries no review count in 1.0: the phase above is what said it.)
         let (title, text) = l.empty_panel().expect("the ended panel");
         assert_eq!(title, "The administrator part ended");
         assert!(
