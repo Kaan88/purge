@@ -168,9 +168,6 @@ pub struct Look {
     pub row_h: f32,
     /// The rail's pill moves; rows fade their hover.
     pub motion: bool,
-    /// A page's secondary line stands under its title, not beside it. (1.0 puts it beside the
-    /// title; the pages move to that as steps 3 to 5 redo them, docs/DESIGN_1_0.md "1.0 UI plan".)
-    pub stacked: bool,
     /// The pages' quiet layout (the former Standard's): set for every theme. The card's outline is
     /// [`Look::outlined`].
     pub soft: bool,
@@ -209,7 +206,6 @@ impl Look {
             radius: 12.0,
             row_h: 46.0,
             motion: true,
-            stacked: true,
             soft: true,
             hero: false,
             flow: true,
@@ -423,20 +419,11 @@ impl Ui<'_, '_, '_> {
         y + self.p.paragraph(face, size, x, y, w, text, c)
     }
 
-    /// A page title with a secondary line beside it.
+    /// A page title with its summary beside it on one row (1.0's page header, DESIGN_1_0 "Shell
+    /// and navigation"): the summary in `muted`, on the title's baseline.
     pub fn heading(&mut self, x: f32, cy: f32, title: &str, sub_id: Id, sub: &str, max: f32) {
         let pal = self.pal;
         let h1 = self.look.h1;
-        if self.look.stacked {
-            // D1: the title, and what it counts on a line of its own under it.
-            self.p
-                .text(Face::Semibold, h1, x, cy - 7.0, title, pal.text, max);
-            if !sub.is_empty() {
-                let s = self.p.elide(Face::Ui, 13.0, sub, max);
-                self.text(sub_id, Face::Ui, 13.0, x, cy + 18.0, &s, pal.muted, max);
-            }
-            return;
-        }
         let w = self.p.text(Face::Semibold, h1, x, cy, title, pal.text, max);
         if !sub.is_empty() {
             let room = (max - w - 14.0).max(0.0);

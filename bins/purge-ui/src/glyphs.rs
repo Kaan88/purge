@@ -5,6 +5,10 @@
 //! moves to a toolkit with TK-3, each constant below that the toolkit then has is deleted, and the
 //! glob re-export brings the toolkit's in its place: the change is deletions only. A constant
 //! declared here shadows a glob-imported one of the same name, so nothing else changes meanwhile.
+//!
+//! TK-3 is merged on the toolkit's main (d9b4e7c) with these fourteen names and paths, the five
+//! of Purge's identical to the ones below; the pin (f70174e) does not have it yet, and moving the
+//! pin is its own commit (AGENTS.md rule 5).
 
 pub use mdshared_ui::glyph::*;
 

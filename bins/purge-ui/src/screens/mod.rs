@@ -56,6 +56,7 @@ pub const STRIP_H: f32 = 30.0;
 /// What the strip says at its right whenever the window shows the sample data.
 pub const SAMPLE_NOTICE: &str = "Sample data \u{b7} changes stay in this demo";
 
+pub use pipeline::IDLE_TEXT;
 pub use programs::FORCE_PATH;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use settings::{AFTER_TITLES, KEEP_NONE, SECTIONS, baseline_line, section_id, swatch_id};

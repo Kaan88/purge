@@ -846,7 +846,29 @@ pub fn steps() -> Vec<Step> {
                     after == before,
                     format!("the move scrolled from {before} to {after}"),
                 )?;
-                Ok("the thumb let go with the page".to_string())
+                // Nothing started yet: 1.0's idle Uninstall page (DESIGN_1_0, "Where everything
+                // lives"): the title and "Nothing is running", the card that says what an
+                // uninstall does, and Go to Programs; no stages, no route chip, no footer line.
+                want(
+                    label_of(app, "SubtitleText") == "Nothing is running",
+                    format!("the summary says {:?}", label_of(app, "SubtitleText")),
+                )?;
+                want(
+                    label_of(app, "EmptyCard") == "No uninstall in progress",
+                    "no idle card",
+                )?;
+                want(
+                    label_of(app, "EmptyText") == crate::screens::IDLE_TEXT,
+                    "the idle card's words",
+                )?;
+                has(app, "GoPrograms")?;
+                for gone in ["StepperHost", "RouteText", "FooterText"] {
+                    want(
+                        app.ctl(id(gone)).is_none(),
+                        format!("{gone} on the idle page"),
+                    )?;
+                }
+                Ok("the thumb let go with the page; Uninstall is idle".to_string())
             },
             settle: 700,
         },

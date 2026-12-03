@@ -255,8 +255,6 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let left = content.x + lk.margin;
     let room = content.w - 2.0 * lk.margin;
     // The header: the title with its summary beside it on one row (1.0's page header).
-    let stacked = ui.look.stacked;
-    ui.look.stacked = false;
     ui.heading(
         left,
         content.y + 14.0 + 20.0,
@@ -265,7 +263,6 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         "Changes apply at once and are kept for next time",
         room,
     );
-    ui.look.stacked = stacked;
     let top = content.y + 14.0 + 40.0 + 10.0;
 
     // The index beside the content, or above it when there is no room for both.
@@ -668,7 +665,7 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
     let mut rows = vec![
         row(
             "Ask before every uninstall",
-            "Always on: nothing reaches the pipeline without the confirmation.",
+            "Always on: nothing reaches the uninstaller without the confirmation.",
             Control::Locked(id("ConfirmEach"), true),
         ),
         row(
