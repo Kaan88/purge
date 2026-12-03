@@ -135,8 +135,9 @@ struct MovedIn {
 #[derive(Debug)]
 struct RenameSource {
     cached: Option<TraceTarget>,
-    /// The creation index is append-only, so its length captures the state at RenamePath.
+    /// Both indexes are append-only, so their lengths capture the state at RenamePath.
     created_count: usize,
+    moved_in_count: usize,
 }
 
 #[derive(Debug)]
@@ -267,8 +268,8 @@ impl Reducer {
             FileEventKey::Key(key) => Some(key),
             FileEventKey::NotKeyed => None,
             FileEventKey::Unreadable => {
-                // This event could have been next for any pending key.
-                self.discard_pending_renames();
+                // This event could have invalidated any cached source or pending rename.
+                self.discard_rename_tracking();
                 None
             }
         };
@@ -470,6 +471,7 @@ impl Reducer {
         destination: Option<&str>,
         by: Arc<str>,
     ) {
+        let moved_in_count = self.moved_in.len();
         let destination = self.file_target(destination);
         if let Some(destination) = &destination {
             if cached
@@ -490,6 +492,7 @@ impl Reducer {
             source: Some(RenameSource {
                 cached,
                 created_count: self.created.len(),
+                moved_in_count,
             }),
         };
         if key != 0 && self.charge_file_name(rename.cost()) {
@@ -524,7 +527,7 @@ impl Reducer {
             charge += recovered_charge;
             if !self.was_created(&target, source.created_count) {
                 self.refund_file_names(charge);
-                self.remove_existing(target, rename.by);
+                self.remove_existing(target, rename.by, source.moved_in_count);
                 return;
             }
             if own_delete && rename.destination.is_some() {
@@ -570,12 +573,17 @@ impl Reducer {
             .is_some_and(|ix| (ix as usize) < created_count)
     }
 
-    fn discard_pending_renames(&mut self) {
-        let cost = std::mem::take(&mut self.pending_renames)
+    fn discard_rename_tracking(&mut self) {
+        let cached = self
+            .file_names
+            .drain()
+            .map(|(_, target)| Mem::cost(target.path()))
+            .sum::<usize>();
+        let pending = std::mem::take(&mut self.pending_renames)
             .into_values()
             .map(|rename| rename.cost())
-            .sum();
-        self.refund_file_names(cost);
+            .sum::<usize>();
+        self.refund_file_names(cached + pending);
     }
 
     fn take_file_name(&mut self, file_key: u64) -> Option<TraceTarget> {
@@ -614,13 +622,7 @@ impl Reducer {
         if !self.charge_file_name(cost) {
             // Dropping optional sources can miss evidence. Dropping a moved-in path could make
             // a later removal look like positive evidence, so give these paths priority.
-            let reclaimed = self
-                .file_names
-                .drain()
-                .map(|(_, t)| Mem::cost(t.path()))
-                .sum();
-            self.refund_file_names(reclaimed);
-            self.discard_pending_renames();
+            self.discard_rename_tracking();
             if !self.charge_file_name(cost) {
                 self.untracked_moves = true;
                 return;
@@ -711,17 +713,18 @@ impl Reducer {
     /// `target` counts at the end if absent and the tree did not create or move it into place.
     fn remove(&mut self, target: TraceTarget, by: Arc<str>) {
         if !self.was_created(&target, self.created.len()) {
-            self.remove_existing(target, by);
+            self.remove_existing(target, by, self.moved_in.len());
         }
     }
 
-    fn remove_existing(&mut self, target: TraceTarget, by: Arc<str>) {
+    /// Queue a removal using the moved-in paths known when the removal was requested.
+    fn remove_existing(&mut self, target: TraceTarget, by: Arc<str>, moved_in_count: usize) {
         let key = is_key(&target);
         if !key
             && self
                 .moved_in_ix
                 .find(&self.moved_in, false, target.path())
-                .is_some()
+                .is_some_and(|ix| (ix as usize) < moved_in_count)
         {
             return;
         }
@@ -769,10 +772,11 @@ impl Reducer {
             if let Some(RenameSource {
                 cached: Some(source),
                 created_count,
+                moved_in_count,
             }) = rename.source
                 && !self.was_created(&source, created_count)
             {
-                self.remove_existing(source, rename.by);
+                self.remove_existing(source, rename.by, moved_in_count);
             }
         }
         let mut doc = TraceDoc {

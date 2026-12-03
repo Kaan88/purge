@@ -858,6 +858,31 @@ fn deleting_a_rename_destination_counts_only_the_original_child() {
 }
 
 #[test]
+fn a_later_move_into_the_source_path_does_not_hide_the_original_removal() {
+    let source = v(r"Tool\app.dll");
+    let destination = v(r"Temp\app.dll");
+    let events = [
+        fixture::name(ROOT, 7, &source),
+        fixture::rename(ROOT, 7, &destination),
+        fixture::rename(ROOT, 8, &source),
+        fixture::name_delete(ROOT, 7, &source),
+        fixture::delete(ROOT, 8, &source),
+    ];
+    let probes = Cell::new(0);
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        assert_eq!(t.path(), r"C:\Tool\app.dll");
+        probes.set(probes.get() + 1);
+        false
+    });
+    assert_eq!(probes.get(), 1);
+    assert!(doc.created.is_empty());
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+    assert_eq!(doc.cleared[0].removed, 1);
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
 fn an_unknown_rename_source_still_marks_its_destination_as_moved_in() {
     let dest = v(r"Temp\x.tmp");
     let doc = run(
@@ -869,6 +894,24 @@ fn an_unknown_rename_source_still_marks_its_destination_as_moved_in() {
     );
     assert!(doc.created.is_empty() && doc.cleared.is_empty());
     assert_eq!(doc.state, TraceState::Watched);
+}
+
+#[test]
+fn an_unreadable_foreign_name_delete_invalidates_cached_sources_before_a_rename() {
+    let source = v(r"Tool\app.dll");
+    let mut reducer = Reducer::new(config());
+    reducer.push(&fixture::name(ROOT, 7, &source).raw());
+    assert_eq!(reducer.memory_used(), Mem::cost(r"C:\Tool\app.dll"));
+    let deletion = fixture::name_delete(OTHER, 7, &source);
+    let mut unreadable = deletion.raw();
+    unreadable.version += 1;
+    reducer.push(&unreadable);
+    let remaining_charge = reducer.memory_used();
+    reducer.push(&fixture::rename(ROOT, 7, &v(r"Temp\app.dll")).raw());
+    let doc = reducer.finish(0, &all_gone);
+    assert!(doc.created.is_empty() && doc.cleared.is_empty());
+    assert_eq!(remaining_charge, 0);
+    assert_eq!(doc.validate(), Ok(()));
 }
 
 #[test]
