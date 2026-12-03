@@ -198,6 +198,17 @@ impl ProcessHandle {
         self.wait_exit(Some(Duration::ZERO))
     }
 
+    /// Whether Windows marks this process critical (its termination can bring down the system).
+    pub fn is_critical(&self) -> Result<bool, Win32Error> {
+        use windows_sys::Win32::System::Threading::IsProcessCritical;
+        let mut critical = 0;
+        // SAFETY: valid query handle and writable BOOL.
+        if unsafe { IsProcessCritical(raw(&self.handle), &mut critical) } == 0 {
+            return Err(Win32Error::last());
+        }
+        Ok(critical != 0)
+    }
+
     /// Waits up to `timeout` (`None`: no limit) for the process to exit; true when it has.
     pub fn wait_exit(&self, timeout: Option<Duration>) -> Result<bool, Win32Error> {
         let ms = timeout.map_or(INFINITE, |t| {

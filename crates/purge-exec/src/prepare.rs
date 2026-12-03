@@ -893,6 +893,7 @@ mod tests {
             },
             restartable: false,
             ts_session: Some(1),
+            status: 0,
         }
     }
 

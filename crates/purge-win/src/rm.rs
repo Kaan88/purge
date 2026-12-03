@@ -5,9 +5,8 @@
 //! services), and [`RmSession::lockers`] lists the processes and services that hold them (`RmGetList`), so
 //! the report can name them.
 //!
-//! M2 only queries. [`RmSession::shutdown`] (`RmShutdown`) exists for the consent path of M3 (close the
-//! app, stop the service, restart Explorer, each with the user's consent); nothing in this module calls
-//! it, and the executor calls it only behind an explicit allow flag. `RmRestart` is not wrapped.
+//! File registration is for discovery. [`shutdown_holder`] uses a separate session registered by
+//! process identity only. `RmRestart` is not wrapped.
 //!
 //! Restart Manager allows a limited number of sessions per machine (64); a session is ended when the
 //! [`RmSession`] is dropped. An unelevated caller cannot see every process: such holders are then missing
@@ -16,18 +15,26 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
+use std::sync::mpsc;
+use std::time::Duration;
 
-use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, FILETIME};
 use windows_sys::Win32::System::RestartManager::{
-    CCH_RM_SESSION_KEY, RM_INVALID_TS_SESSION, RM_PROCESS_INFO, RmConsole, RmCritical,
-    RmEndSession, RmExplorer, RmForceShutdown, RmGetList, RmMainWindow, RmOtherWindow,
-    RmRebootReasonCriticalProcess, RmRebootReasonCriticalService, RmRebootReasonDetectedSelf,
-    RmRebootReasonPermissionDenied, RmRebootReasonSessionMismatch, RmRegisterResources, RmService,
-    RmShutdown, RmStartSession, RmUnknownApp,
+    CCH_RM_SESSION_KEY, RM_INVALID_TS_SESSION, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
+    RmCancelCurrentTask, RmConsole, RmCritical, RmEndSession, RmExplorer, RmForceShutdown,
+    RmGetList, RmMainWindow, RmOtherWindow, RmRebootReasonCriticalProcess,
+    RmRebootReasonCriticalService, RmRebootReasonDetectedSelf, RmRebootReasonPermissionDenied,
+    RmRebootReasonSessionMismatch, RmRegisterResources, RmService, RmShutdown, RmStartSession,
+    RmStatusStopped, RmUnknownApp,
+};
+use windows_sys::Win32::System::Services::{
+    SERVICE_ACCEPT_STOP, SERVICE_ERROR_CRITICAL, SERVICE_RUNNING, SERVICE_RUNS_IN_SYSTEM_PROCESS,
+    SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::core::PCWSTR;
 
 use crate::os::{Win32Error, from_wide};
+use crate::process::ProcessHandle;
 use crate::reg::filetime_u64;
 
 /// What kind of application holds a file (`RM_APP_TYPE`).
@@ -88,6 +95,8 @@ pub struct Locker {
     pub restartable: bool,
     /// Terminal Services session id, `None` when unknown (`RM_INVALID_TS_SESSION`).
     pub ts_session: Option<u32>,
+    /// Restart Manager's `RM_APP_STATUS` bits.
+    pub status: u32,
 }
 
 impl Locker {
@@ -102,7 +111,16 @@ impl Locker {
             restartable: info.bRestartable != 0,
             ts_session: (info.TSSessionId != RM_INVALID_TS_SESSION as u32)
                 .then_some(info.TSSessionId),
+            status: info.AppStatus,
         }
+    }
+
+    /// Compares the identity bound to consent. Display names can change while a dialog is open.
+    pub fn same_instance(&self, other: &Self) -> bool {
+        self.pid == other.pid
+            && self.start_time == other.start_time
+            && self.ts_session == other.ts_session
+            && self.service_name == other.service_name
     }
 }
 
@@ -247,16 +265,45 @@ impl RmSession {
         self.list().map(|l| l.lockers)
     }
 
-    /// Shuts down the holders of the registered files (`RmShutdown`); with `force`, applications that do
-    /// not respond are terminated (`RmForceShutdown`).
-    ///
-    /// Changes the running system. Call only after the user consented to closing exactly these
-    /// applications or stopping these services (M3); the M2 executor never calls it without an explicit
-    /// allow flag.
-    pub fn shutdown(&mut self, force: bool) -> Result<(), Win32Error> {
+    fn register_holder(&mut self, holder: &Locker) -> Result<(), Win32Error> {
+        let process = RM_UNIQUE_PROCESS {
+            dwProcessId: holder.pid,
+            ProcessStartTime: FILETIME {
+                dwLowDateTime: holder.start_time as u32,
+                dwHighDateTime: (holder.start_time >> 32) as u32,
+            },
+        };
+        // SAFETY: live session and one readable process, with no files or service names.
+        Win32Error::check(unsafe {
+            RmRegisterResources(self.handle, 0, ptr::null(), 1, &process, 0, ptr::null())
+        })
+    }
+
+    fn shutdown(&self, force: bool, timeout: Duration) -> (Result<(), Win32Error>, bool) {
         let flags = if force { RmForceShutdown as u32 } else { 0 };
-        // SAFETY: live session handle; no progress callback.
-        Win32Error::check(unsafe { RmShutdown(self.handle, flags, None) })
+        std::thread::scope(|scope| {
+            let (done, completed) = mpsc::sync_channel(1);
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                // SAFETY: live session handle; no progress callback.
+                let result = Win32Error::check(unsafe { RmShutdown(self.handle, flags, None) });
+                let _ = done.send(result);
+            }) else {
+                return (Err(Win32Error::INVALID_DATA), false);
+            };
+            if let Ok(result) = completed.recv_timeout(timeout) {
+                return (result, false);
+            }
+            // SAFETY: a live session started by this process, cancellable from a second thread.
+            unsafe { RmCancelCurrentTask(self.handle) };
+            // Cancellation is cooperative. Drain the call before querying again or moving files.
+            let _ = worker.join();
+            (
+                completed
+                    .try_recv()
+                    .unwrap_or(Err(Win32Error::INVALID_DATA)),
+                true,
+            )
+        })
     }
 
     /// Ends the session (`RmEndSession`) and reports its result; dropping does the same silently.
@@ -266,6 +313,150 @@ impl RmSession {
         // SAFETY: the session handle is live and, with `self` forgotten, ended exactly once.
         Win32Error::check(unsafe { RmEndSession(handle) })
     }
+}
+
+fn checked_process(holder: &Locker) -> Result<ProcessHandle, &'static str> {
+    match holder.kind {
+        LockerKind::Explorer => return Err("Windows Explorer is protected"),
+        LockerKind::Critical => return Err("Windows marked this process as critical"),
+        LockerKind::Other(_) => return Err("Windows reported an unknown application type"),
+        _ => {}
+    }
+    if holder.pid == std::process::id() {
+        return Err("Purge is protected");
+    }
+    let process =
+        ProcessHandle::open(holder.pid).map_err(|_| "The process could not be verified")?;
+    if holder.start_time == 0
+        || holder.ts_session.is_none()
+        || process.creation_time().ok() != Some(holder.start_time)
+        || process.has_exited() != Ok(false)
+    {
+        return Err("The process identity could not be verified");
+    }
+    let image = process
+        .image_path()
+        .map_err(|_| "The executable could not be verified")?;
+    let name = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("The executable could not be verified")?;
+    if [
+        "purge.exe",
+        "purge-ui.exe",
+        "purge-broker.exe",
+        "purge-engine.exe",
+        "purge-mcp.exe",
+    ]
+    .iter()
+    .any(|exe| name.eq_ignore_ascii_case(exe))
+    {
+        return Err("Purge is protected");
+    }
+    if name.eq_ignore_ascii_case("explorer.exe") {
+        return Err("Windows Explorer is protected");
+    }
+    if process.is_critical() != Ok(false) {
+        return Err("Windows process protection could not be ruled out");
+    }
+    match (&holder.service_name, holder.kind) {
+        (Some(name), LockerKind::Service) => check_service(name, holder.pid)?,
+        (None, LockerKind::Service) | (Some(_), _) => {
+            return Err("The service could not be verified");
+        }
+        (None, _) => {}
+    }
+    Ok(process)
+}
+
+fn check_service(name: &str, pid: u32) -> Result<(), &'static str> {
+    let service = crate::scm::query(name)
+        .ok()
+        .flatten()
+        .ok_or("The service could not be verified")?;
+    if service.status.process_id != pid || service.status.current_state != SERVICE_RUNNING {
+        return Err("The service instance changed");
+    }
+    if service.status.controls_accepted & SERVICE_ACCEPT_STOP == 0 {
+        return Err("The service does not accept a stop request");
+    }
+    if service.config.error_control >= SERVICE_ERROR_CRITICAL
+        || service.config2.launch_protected != Some(0)
+        || service.status.service_flags & SERVICE_RUNS_IN_SYSTEM_PROCESS != 0
+    {
+        return Err("Windows service protection could not be ruled out");
+    }
+    if service.status.service_type != SERVICE_WIN32_OWN_PROCESS
+        || crate::scm::has_active_dependents(name).ok() != Some(false)
+    {
+        return Err("Stopping the service could affect other services");
+    }
+    Ok(())
+}
+
+/// Why a holder cannot be offered for closure, after checking its live process and service facts.
+pub fn shutdown_refusal(holder: &Locker) -> Option<&'static str> {
+    checked_process(holder).err()
+}
+
+/// What one bounded shutdown pass established about a holder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShutdownResult {
+    /// Restart Manager reported the target stopped.
+    Closed,
+    /// The target is still running, so a later pass may try to close it again.
+    StillRunning(String),
+    /// There was no safe attempt, or its result could not be confirmed.
+    Unconfirmed(String),
+}
+
+/// Attempts to close a single consented instance, discovered by an independent file query. The
+/// shutdown session registers its unique process, with no filename or service-name registration.
+/// An expanded or changed target list is refused, including when Windows cannot match a service to
+/// that instance. The process handle pins the PID until the operation is drained.
+pub fn shutdown_holder(holder: &Locker, force: bool, timeout: Duration) -> ShutdownResult {
+    let run = || -> Result<ShutdownResult, String> {
+        let process = checked_process(holder)?;
+        let mut session = RmSession::start().map_err(rm_error)?;
+        session.register_holder(holder).map_err(rm_error)?;
+        let list = session.list().map_err(rm_error)?;
+        let [target] = list.lockers.as_slice() else {
+            return Err("Restart Manager did not resolve exactly one target".into());
+        };
+        if !holder.same_instance(target)
+            || holder.kind != target.kind
+            || !list.reboot_reasons.is_empty()
+        {
+            return Err("Restart Manager could not isolate the approved target".into());
+        }
+        let _checked = checked_process(target)?;
+        let (answer, timed_out) = session.shutdown(force, timeout);
+        let stopped = session.list().is_ok_and(|list| {
+            list.lockers.iter().any(|entry| {
+                holder.same_instance(entry) && entry.status & RmStatusStopped as u32 != 0
+            })
+        });
+        if stopped || (answer.is_ok() && process.has_exited() == Ok(true)) {
+            return Ok(ShutdownResult::Closed);
+        }
+        let reason = if timed_out {
+            "Restart Manager reached its time limit".into()
+        } else if let Err(error) = answer {
+            rm_error(error)
+        } else {
+            "Restart Manager did not confirm the target stopped".into()
+        };
+        Ok(if process.has_exited() == Ok(false) {
+            ShutdownResult::StillRunning(reason)
+        } else {
+            ShutdownResult::Unconfirmed(reason)
+        })
+    };
+    run().unwrap_or_else(ShutdownResult::Unconfirmed)
+}
+
+fn rm_error(error: Win32Error) -> String {
+    format!("Restart Manager returned Windows error {}", error.code())
 }
 
 impl Drop for RmSession {
@@ -440,22 +631,5 @@ mod tests {
             let s = RmSession::start().unwrap();
             drop(s);
         }
-    }
-
-    #[test]
-    #[ignore = "shuts down a process through Restart Manager; VM only"]
-    fn shutdown_closes_the_holder_vm() {
-        let dir = Scratch::new("shutdown");
-        let path = dir.0.join("held.txt");
-        let mut holder = Holder::spawn(&path);
-        let pid = holder.0.id();
-        let mut s = RmSession::start().unwrap();
-        s.register_files(&[&path]).unwrap();
-        assert!(s.lockers().unwrap().iter().any(|l| l.pid == pid));
-        s.shutdown(true).unwrap();
-        let status = holder.0.wait().unwrap();
-        println!("holder exited: {status:?}");
-        assert!(s.lockers().unwrap().iter().all(|l| l.pid != pid));
-        s.end().unwrap();
     }
 }

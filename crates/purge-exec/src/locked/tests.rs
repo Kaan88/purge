@@ -408,6 +408,7 @@ fn raw_locker(pid: u32, name: &str) -> purge_win::rm::Locker {
         kind: LockerKind::MainWindow,
         restartable: false,
         ts_session: Some(1),
+        status: 0,
     }
 }
 

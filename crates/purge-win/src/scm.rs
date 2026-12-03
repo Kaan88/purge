@@ -1065,6 +1065,38 @@ pub fn query(name: &str) -> Result<Option<ScmService>, WinError> {
     }))
 }
 
+/// Whether an active dependent would be affected by stopping this service.
+#[cfg(feature = "write")]
+pub fn has_active_dependents(name: &str) -> Result<bool, WinError> {
+    use windows_sys::Win32::System::Services::{
+        EnumDependentServicesW, SERVICE_ACTIVE, SERVICE_ENUMERATE_DEPENDENTS,
+    };
+    let wname = service_name_arg(name)?;
+    let mgr = open_manager(SC_MANAGER_CONNECT)?;
+    let svc = open_service(&mgr, &wname, SERVICE_ENUMERATE_DEPENDENTS)
+        .map_err(|code| api("OpenServiceW", code))?;
+    let (mut needed, mut count) = (0, 0);
+    // SAFETY: live service handle, zero-size probe and valid output pointers.
+    let ok = unsafe {
+        EnumDependentServicesW(
+            svc.0,
+            SERVICE_ACTIVE,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+            &mut count,
+        )
+    };
+    if ok != 0 {
+        return Ok(count != 0);
+    }
+    let code = Win32Error::last().code();
+    if code == ERROR_MORE_DATA {
+        return Ok(true);
+    }
+    Err(api("EnumDependentServicesW", code))
+}
+
 /// One `QueryServiceConfig2W` level; `Ok(None)` when the OS does not support the level.
 fn config2<T>(
     svc: &ScHandle,
