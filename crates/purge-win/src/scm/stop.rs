@@ -1,6 +1,5 @@
 //! A named service stop for Leftovers. The SCM checks live dependents at dispatch.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::ERROR_DEPENDENT_SERVICES_RUNNING;
@@ -19,20 +18,30 @@ use super::{
 use crate::process::ProcessHandle;
 use crate::rm::{ShutdownResult, protected_process};
 
+mod image;
+pub use image::ResolvedImage;
+
 /// The consented service's SCM binary command and start type. Construction checks that it
 /// is a regular, unprotected service in its own process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Configuration {
     name: String,
     binary_command: String,
-    executable: String,
+    executable: ResolvedImage,
     start_type: u32,
 }
 
 impl Configuration {
     /// The executable resolved from the SCM binary command, without its arguments.
-    pub fn executable(&self) -> &str {
+    pub fn executable(&self) -> &ResolvedImage {
         &self.executable
+    }
+
+    fn matches_approval(&self, approval: &Self) -> bool {
+        self.name == approval.name
+            && self.binary_command == approval.binary_command
+            && self.start_type == approval.start_type
+            && self.executable.id == approval.executable.id
     }
 }
 
@@ -61,6 +70,7 @@ fn from_config(
     name: &str,
     config: ScmConfig,
     launch_protected: Option<u32>,
+    resolve: impl FnOnce(&str) -> Result<ResolvedImage, String>,
 ) -> Result<Configuration, String> {
     if config.service_type != SERVICE_WIN32_OWN_PROCESS {
         return Err("Stopping the service could affect other services".into());
@@ -68,16 +78,11 @@ fn from_config(
     if config.error_control >= SERVICE_ERROR_CRITICAL || launch_protected != Some(0) {
         return Err("Windows service protection could not be ruled out".into());
     }
-    let command = config.binary_path.trim();
-    let split = crate::cmdline::split(command)
-        .map_err(|_| "The service executable could not be resolved")?;
-    if !command.starts_with('"') && split.exe.contains(char::is_whitespace) {
-        return Err("The service executable path is ambiguous".into());
-    }
+    let executable = resolve(&config.binary_path)?;
     Ok(Configuration {
         name: name.to_owned(),
         binary_command: config.binary_path,
-        executable: split.exe,
+        executable,
         start_type: config.start_type,
     })
 }
@@ -95,7 +100,7 @@ pub struct StopResult {
 /// and asks the caller to revalidate the executable's path. Old process IDs convey no authority.
 pub fn approved(
     approval: &Configuration,
-    validate_path: impl FnOnce(&str) -> bool,
+    validate_path: impl FnOnce(&ResolvedImage) -> bool,
     deadline: Instant,
 ) -> StopResult {
     // SCM won't remove a marked service until open handles to it have closed.
@@ -111,7 +116,7 @@ pub fn approved(
 trait ServiceControl {
     fn configuration(&self, name: &str) -> Result<Configuration, String>;
     fn status(&self) -> Result<ScmStatus, u32>;
-    fn verify_process(&self, pid: u32, binary: &str) -> Result<Option<u64>, String>;
+    fn verify_process(&self, pid: u32, binary: &ResolvedImage) -> Result<Option<u64>, String>;
     fn send_stop(&self) -> Result<(), u32>;
 }
 
@@ -120,19 +125,17 @@ impl ServiceControl for ScHandle {
         let launch =
             config2(self, Config2Kind::LaunchProtected, parse_u32).map_err(|e| e.to_string())?;
         let config = service_config(self).map_err(|e| e.to_string())?;
-        from_config(name, config, launch)
+        from_config(name, config, launch, image::configured)
     }
 
     fn status(&self) -> Result<ScmStatus, u32> {
         status_of(self)
     }
 
-    fn verify_process(&self, pid: u32, binary: &str) -> Result<Option<u64>, String> {
+    fn verify_process(&self, pid: u32, binary: &ResolvedImage) -> Result<Option<u64>, String> {
         let process =
             ProcessHandle::open(pid).map_err(|_| "The service process could not be inspected")?;
-        let image = protected_process(&process)?;
-        // A live image from a case-sensitive sibling is not the configured executable.
-        if image != Path::new(binary) {
+        if image::live(&protected_process(&process)?)?.id != binary.id {
             return Err("The running service image differs from its approved binary".into());
         }
         Ok(process.creation_time().ok())
@@ -164,7 +167,7 @@ impl ServiceControl for ScHandle {
 fn stop(
     service: &impl ServiceControl,
     approval: &Configuration,
-    validate_path: impl FnOnce(&str) -> bool,
+    validate_path: impl FnOnce(&ResolvedImage) -> bool,
     deadline: Instant,
 ) -> StopResult {
     let mut process = None;
@@ -177,7 +180,7 @@ fn stop(
         let created = service.verify_process(status.process_id, approval.executable())?;
         process = Some((status.process_id, created));
         let current = service.configuration(&approval.name)?;
-        if current != *approval || !validate_path(current.executable()) {
+        if !current.matches_approval(approval) || !validate_path(current.executable()) {
             return Err("The service configuration or its protected binary path changed".into());
         }
         if Instant::now() >= deadline {
@@ -272,7 +275,7 @@ mod tests {
                 .pop_front()
                 .expect("unexpected status read")
         }
-        fn verify_process(&self, pid: u32, _: &str) -> Result<Option<u64>, String> {
+        fn verify_process(&self, pid: u32, _: &ResolvedImage) -> Result<Option<u64>, String> {
             Ok(Some(u64::from(pid) * 2))
         }
         fn send_stop(&self) -> Result<(), u32> {
@@ -296,6 +299,15 @@ mod tests {
                 display_name: None,
             },
             Some(0),
+            |command| {
+                Ok(ResolvedImage {
+                    path: crate::cmdline::split(command).unwrap().exe,
+                    id: crate::fs::FileId {
+                        volume_serial: 1,
+                        id: [9; 16],
+                    },
+                })
+            },
         )
     }
 

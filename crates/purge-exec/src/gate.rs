@@ -1650,14 +1650,15 @@ pub(crate) struct LockerFile {
 }
 
 impl LockerFile {
-    pub fn tree(&self) -> &str {
+    pub fn service_selection(&self) -> ServiceSelection {
+        let identity = self.root_identity;
         if self.root_is_dir {
-            &self.root
+            ServiceSelection::Directory {
+                identity,
+                depth: Path::new(&self.root).components().count(),
+            }
         } else {
-            Path::new(&self.root)
-                .parent()
-                .and_then(Path::to_str)
-                .unwrap_or_default()
+            ServiceSelection::File(identity)
         }
     }
 
@@ -1680,27 +1681,26 @@ impl LockerFile {
 
 /// Filesystem identity of the directory the user approved. Its depth identifies which ancestor
 /// to compare after opening the executable, independently of how its directory name is spelled.
-#[derive(Debug, Clone)]
-pub(crate) struct ServiceTree {
-    identity: FileIdentity,
-    depth: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ServiceSelection {
+    Directory {
+        identity: FileIdentity,
+        depth: usize,
+    },
+    File(FileIdentity),
 }
 
-impl ServiceTree {
-    pub(crate) fn capture(tree: &str) -> Option<Self> {
-        let (path, identity) = plain_service_path(Path::new(tree), true)?;
-        Some(Self {
-            identity,
-            depth: path.components().count(),
-        })
-    }
-
-    fn matches_ancestor(
+impl ServiceSelection {
+    fn matches_binary(
         &self,
         resolved_binary: &Path,
+        binary_id: FileIdentity,
         directory_identity: impl FnOnce(&Path) -> Option<FileIdentity>,
     ) -> bool {
-        let Some(distance) = resolved_binary.components().count().checked_sub(self.depth) else {
+        let Self::Directory { identity, depth } = *self else {
+            return *self == Self::File(binary_id);
+        };
+        let Some(distance) = resolved_binary.components().count().checked_sub(depth) else {
             return false;
         };
         distance > 0
@@ -1708,24 +1708,28 @@ impl ServiceTree {
                 .ancestors()
                 .nth(distance)
                 .and_then(directory_identity)
-                == Some(self.identity)
+                == Some(identity)
     }
 }
 
 pub(crate) fn service_tree_for_binary<'a>(
-    binary: &str,
-    trees: &'a [ServiceTree],
-) -> Option<&'a ServiceTree> {
-    let (resolved, _) = plain_service_path(Path::new(binary), false)?;
+    binary: &purge_win::scm::stop::ResolvedImage,
+    trees: impl IntoIterator<Item = &'a ServiceSelection>,
+) -> Option<&'a ServiceSelection> {
+    let binary_id = FileIdentity {
+        file_id: binary.id.id,
+        volume_serial: binary.id.volume_serial,
+    };
+    let resolved = Path::new(&binary.path);
     let mut identities = BTreeMap::new();
-    let matching = trees.iter().find(|tree| {
-        tree.matches_ancestor(&resolved, |ancestor| {
+    let matching = trees.into_iter().find(|tree| {
+        tree.matches_binary(resolved, binary_id, |ancestor| {
             *identities
                 .entry(ancestor.to_owned())
                 .or_insert_with(|| plain_service_path(ancestor, true).map(|(_, identity)| identity))
         })
     })?;
-    matches!(admin_only_ancestors(binary), BootMove::Allowed).then_some(matching)
+    matches!(admin_only_ancestors(&binary.path), BootMove::Allowed).then_some(matching)
 }
 
 fn plain_service_path(path: &Path, is_dir: bool) -> Option<(PathBuf, FileIdentity)> {
@@ -1764,8 +1768,13 @@ fn locker_identity(path: &str, is_dir: bool) -> Option<FileIdentity> {
 }
 
 /// Collects bounded plain files, including their identities and the validated root they came from.
-pub(crate) fn locker_paths(facts: &FileFacts, budget: &mut u64, paths: &mut Vec<LockerFile>) {
-    if facts.reparse_tag != 0 || *budget == 0 {
+pub(crate) fn locker_paths(
+    facts: &FileFacts,
+    budget: &mut u64,
+    paths: &mut Vec<LockerFile>,
+    expired: impl Fn() -> bool,
+) {
+    if expired() || facts.reparse_tag != 0 || *budget == 0 {
         return;
     }
     let path = &facts.final_path;
@@ -1790,6 +1799,9 @@ pub(crate) fn locker_paths(facts: &FileFacts, budget: &mut u64, paths: &mut Vec<
     }
     let mut stack = vec![path.clone()];
     while let Some(dir) = stack.pop() {
+        if expired() {
+            break;
+        }
         let Some(extended) = plain_dir(&dir, None) else {
             continue;
         };
@@ -1800,6 +1812,9 @@ pub(crate) fn locker_paths(facts: &FileFacts, budget: &mut u64, paths: &mut Vec<
         for entry in entries.into_iter().filter(|entry| {
             !entry.is_reparse_point() && entry.attributes & PLACEHOLDER_ATTRIBUTES == 0
         }) {
+            if expired() {
+                return;
+            }
             let child = format!(r"{}\{}", dir.trim_end_matches('\\'), entry.name);
             if entry.is_dir() {
                 stack.push(child);

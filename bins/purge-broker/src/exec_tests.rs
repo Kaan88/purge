@@ -402,8 +402,11 @@ impl ExecBackend for FakeExec {
         FileTime(134_080_000_000_000_000)
     }
 
-    fn preview_lockers(&self, _: &Plan) -> Result<Vec<purge_exec::close_lockers::Offer>, String> {
-        Ok(self.previewed.lock().unwrap().clone())
+    fn preview_lockers(&self, _: &Plan) -> Result<purge_exec::close_lockers::Preview, String> {
+        Ok(purge_exec::close_lockers::Preview {
+            offers: self.previewed.lock().unwrap().clone(),
+            incomplete: false,
+        })
     }
 
     fn execute(
@@ -684,6 +687,7 @@ fn broker_prompts_for_only_the_frozen_eligible_holders() {
     *rig.exec.previewed.lock().unwrap() = vec![
         Offer {
             holder: first.clone(),
+            context: Default::default(),
             refusal: None,
             service: None,
         },
@@ -694,10 +698,15 @@ fn broker_prompts_for_only_the_frozen_eligible_holders() {
                 ..first.clone()
             },
             refusal: Some("Critical".into()),
+            context: Default::default(),
             service: None,
         },
     ];
     let p = planned(&rig, &c, &[broker_id()]);
+    let preview = &p.reply["result"]["lockers"][0];
+    assert_eq!(preview["locker"]["pid"], 42);
+    assert_eq!(preview["locker"]["service"], "VendorSvc");
+    assert!(preview.get("context").is_none() && preview["locker"].get("ts_session").is_none());
     rig.exec.previewed.lock().unwrap().clear();
     c.send_line(&request(
         5,
@@ -767,6 +776,7 @@ struct Planned {
     scan: String,
     item: String,
     plan: String,
+    reply: Value,
 }
 
 /// Prepares `programs`, scans the first as `forced` and plans its first selectable item. Request ids
@@ -789,6 +799,7 @@ fn planned(rig: &Rig, c: &Client, programs: &[purge_model::ProgramId]) -> Planne
         scan: scan_id,
         item,
         plan,
+        reply,
     }
 }
 

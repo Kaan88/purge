@@ -58,6 +58,25 @@ pub enum LockerKind {
 }
 
 impl LockerKind {
+    /// The original Windows `RM_APP_TYPE` value for diagnostics.
+    pub fn raw(self) -> i32 {
+        match self {
+            Self::Unknown => RmUnknownApp,
+            Self::MainWindow => RmMainWindow,
+            Self::OtherWindow => RmOtherWindow,
+            Self::Service => RmService,
+            Self::Explorer => RmExplorer,
+            Self::Console => RmConsole,
+            Self::Critical => RmCritical,
+            Self::Other(raw) => raw,
+        }
+    }
+
+    /// Whether Restart Manager can ask this application to close.
+    pub fn can_ask(self) -> bool {
+        matches!(self, Self::MainWindow | Self::OtherWindow | Self::Console)
+    }
+
     fn from_raw(raw: i32) -> LockerKind {
         [
             (RmUnknownApp, LockerKind::Unknown),
@@ -380,18 +399,50 @@ fn permitted_medium(
 /// the broker's authenticated user and session at medium integrity or below. An unreadable identity
 /// clears the session so the holder cannot be approved. Service session IDs from RM are not used.
 pub fn identify_holder(holder: &mut Locker) -> bool {
+    holder_context(holder, None).own_medium
+}
+
+/// Token facts used for authorization and for the broker's consent note. No account name or SID
+/// is exposed to the client.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HolderContext {
+    /// The broker user's own unelevated medium-or-lower process in the required session.
+    pub own_medium: bool,
+    /// The process runs as LocalSystem.
+    pub system: bool,
+    /// The process runs as an account other than the broker's user.
+    pub other_user: bool,
+    /// The process runs in a session other than the requesting client's session.
+    pub other_session: bool,
+}
+
+/// Reads token facts for the PID and creation time supplied by Restart Manager.
+pub fn holder_context(holder: &mut Locker, client_session: Option<u32>) -> HolderContext {
     holder.ts_session = None;
     let Some(token) = process_instance(holder, false)
         .ok()
         .and_then(|p| Token::of_process(&p).ok())
     else {
-        return false;
+        return HolderContext::default();
     };
     let Ok(session) = token.session_id() else {
-        return false;
+        return HolderContext::default();
     };
     holder.ts_session = Some(session);
-    Token::current_process().is_ok_and(|owner| own_medium(&token, &owner, session))
+    let owner = Token::current_process().ok();
+    let sid = token.user_sid().ok();
+    let owner_sid = owner.as_ref().and_then(|token| token.user_sid().ok());
+    let system = sid.as_deref() == Some("S-1-5-18");
+    let other_session = client_session.is_some_and(|client| client != session);
+    HolderContext {
+        own_medium: !other_session
+            && owner
+                .as_ref()
+                .is_some_and(|owner| own_medium(&token, owner, session)),
+        system,
+        other_user: !system && sid.zip(owner_sid).is_some_and(|(sid, owner)| sid != owner),
+        other_session,
+    }
 }
 
 fn checked_process(
@@ -423,8 +474,42 @@ fn checked_process(
     {
         return Err("This holder needs a file in a folder writable only by administrators");
     }
-    protected_process(&process)?;
+    let image = protected_process(&process)?;
+    if force {
+        check_force_target(
+            holder.kind,
+            &image,
+            crate::known_folders::system_windows_dir,
+            |path| std::fs::canonicalize(path).ok(),
+        )?;
+    }
     Ok(process)
+}
+
+fn check_force_target(
+    kind: LockerKind,
+    image: &Path,
+    windows_dir: impl FnOnce() -> Result<PathBuf, Win32Error>,
+    canonical: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<(), &'static str> {
+    if !kind.can_ask() {
+        return Err("Restart Manager could not ask this kind of program to close");
+    }
+    let image = canonical(image).ok_or("The executable location could not be verified")?;
+    let windows = windows_dir()
+        .ok()
+        .and_then(|path| canonical(&path))
+        .ok_or("The Windows folder could not be verified")?;
+    if image.starts_with(&windows)
+        || windows.components().count() <= image.components().count()
+            && windows
+                .components()
+                .zip(image.components())
+                .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+    {
+        return Err("Purge cannot force a program in the Windows folder to close");
+    }
+    Ok(())
 }
 
 pub(crate) fn protected_process(process: &ProcessHandle) -> Result<PathBuf, &'static str> {
@@ -485,6 +570,9 @@ pub enum ShutdownResult {
     Unresolved(String),
 }
 
+/// The closure result and, when available, the `RM_APP_STATUS` bits after the graceful request.
+pub type AppAttempt = (ShutdownResult, Option<u32>);
+
 /// Attempts to close a single consented app instance discovered by an independent file query.
 /// Graceful closure registers its unique process. Forced closure uses the verified process handle.
 pub fn shutdown_holder(
@@ -492,8 +580,8 @@ pub fn shutdown_holder(
     force: bool,
     admin_tree: bool,
     deadline: Instant,
-) -> ShutdownResult {
-    let run = || -> Result<ShutdownResult, String> {
+) -> AppAttempt {
+    let run = || -> Result<AppAttempt, String> {
         if holder.service_name.is_some() || holder.kind == LockerKind::Service {
             return Err("A service requires a separate stop approval".into());
         }
@@ -519,7 +607,7 @@ pub fn shutdown_holder(
         if force {
             before_dispatch(deadline, || process.terminate())?
                 .map_err(|e| format!("Windows refused to end the process ({})", e.code()))?;
-            return Ok(
+            return Ok((
                 if process.wait_exit(Some(deadline.saturating_duration_since(Instant::now())))
                     == Ok(true)
                 {
@@ -529,11 +617,12 @@ pub fn shutdown_holder(
                         "Windows did not confirm the process exited before the deadline".into(),
                     )
                 },
-            );
+                None,
+            ));
         }
         Ok(graceful(session, process, holder.clone(), deadline))
     };
-    run().unwrap_or_else(ShutdownResult::Unconfirmed)
+    run().unwrap_or_else(|reason| (ShutdownResult::Unconfirmed(reason), None))
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, String> {
@@ -612,13 +701,17 @@ fn graceful(
     process: ProcessHandle,
     holder: Locker,
     deadline: Instant,
-) -> ShutdownResult {
-    if let Err(reason) = remaining(deadline) {
-        return ShutdownResult::Unconfirmed(reason);
+) -> AppAttempt {
+    let cutoff = deadline.checked_sub(CANCEL_DRAIN).unwrap_or(deadline);
+    if let Err(reason) = remaining(cutoff) {
+        return (ShutdownResult::Unconfirmed(reason), None);
     }
     if RM_BUSY.swap(true, Ordering::AcqRel) {
-        return ShutdownResult::Unconfirmed(
-            "A previous Restart Manager call is still finishing".into(),
+        return (
+            ShutdownResult::Unconfirmed(
+                "A previous Restart Manager call is still finishing".into(),
+            ),
+            None,
         );
     }
     let worker = Arc::new(GracefulCall {
@@ -635,7 +728,7 @@ fn graceful(
     if std::thread::Builder::new()
         .spawn(move || {
             let result = worker_gate.dispatch(
-                deadline,
+                cutoff,
                 || {
                     if worker.process.has_exited() == Ok(false)
                         && worker.process.creation_time() == Ok(holder.start_time)
@@ -650,19 +743,22 @@ fn graceful(
                     Win32Error::check(unsafe { RmShutdown(worker.session.handle, 0, None) })
                 },
             );
+            let mut status_after = None;
             let outcome = match result {
                 Ok(answer) => graceful_outcome(
                     answer,
                     || {
-                        worker.session.list().map(|list| {
-                            list.lockers
+                        worker.session.list_before(Some(deadline)).map(|list| {
+                            status_after = list
+                                .lockers
                                 .into_iter()
                                 .find(|entry| {
                                     holder.pid == entry.pid
                                         && holder.start_time == entry.start_time
                                         && entry.service_name.is_none()
                                 })
-                                .map(|entry| entry.status)
+                                .map(|entry| entry.status);
+                            status_after
                         })
                     },
                     || worker.process.has_exited(),
@@ -670,23 +766,32 @@ fn graceful(
                 Err(reason) => ShutdownResult::Unconfirmed(reason),
             };
             drop(worker);
-            let _ = done.send(outcome);
+            let _ = done.send((outcome, status_after));
         })
         .is_err()
     {
-        return ShutdownResult::Unconfirmed("Windows could not start the shutdown worker".into());
+        return (
+            ShutdownResult::Unconfirmed("Windows could not start the shutdown worker".into()),
+            None,
+        );
     }
-    match completed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    match completed.recv_timeout(cutoff.saturating_duration_since(Instant::now())) {
         Ok(result) => return result,
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return ShutdownResult::Unresolved(
-                "The Restart Manager worker exited without an answer".into(),
+            return (
+                ShutdownResult::Unresolved(
+                    "The Restart Manager worker exited without an answer".into(),
+                ),
+                None,
             );
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {}
     }
     if !gate.cancel() {
-        return ShutdownResult::Unconfirmed("Shutdown was cancelled before it started".into());
+        return (
+            ShutdownResult::Unconfirmed("Shutdown was cancelled before it started".into()),
+            None,
+        );
     }
     let (sent, cancelled) = mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
@@ -700,7 +805,7 @@ fn graceful(
         .is_ok();
     // Windows offers a cancellation request, not a bounded join. The worker and canceller retain
     // the session, PID pin and one broker-wide slot until both calls have returned.
-    let result = completed.recv_timeout(CANCEL_DRAIN);
+    let result = completed.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let cancellation = match cancelled.try_recv() {
         Ok(Some(Ok(()))) => "Windows accepted the cancellation request".into(),
         Ok(Some(Err(error))) => format!("Windows rejected cancellation ({})", error.code()),
@@ -708,7 +813,11 @@ fn graceful(
         Err(_) if !spawned => "Windows could not start the cancellation worker".into(),
         Err(_) => "Windows has not answered the cancellation request".into(),
     };
-    cancelled_outcome(result, cancellation)
+    let status_after = result.as_ref().ok().and_then(|(_, status)| *status);
+    (
+        cancelled_outcome(result.map(|(outcome, _)| outcome), cancellation),
+        status_after,
+    )
 }
 
 fn cancelled_outcome(
@@ -781,6 +890,69 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn force_rejects_unaskable_kinds_and_canonical_windows_images() {
+        let windows = || Ok(PathBuf::from(r"C:\Windows"));
+        let alias = Path::new(r"C:\WIN~1\System32\program.exe");
+        let canonical = |path: &Path| {
+            Some(if path == alias {
+                PathBuf::from(r"C:\Windows\System32\program.exe")
+            } else {
+                path.to_owned()
+            })
+        };
+        assert!(
+            check_force_target(
+                LockerKind::Unknown,
+                Path::new(r"C:\Vendor\tool.exe"),
+                windows,
+                canonical
+            )
+            .is_err()
+        );
+        assert!(check_force_target(LockerKind::Console, alias, windows, canonical).is_err());
+        assert!(
+            check_force_target(
+                LockerKind::MainWindow,
+                Path::new(r"C:\WindowsTools\app.exe"),
+                windows,
+                canonical
+            )
+            .is_ok()
+        );
+        assert!(check_force_target(LockerKind::MainWindow, alias, windows, |_| None).is_err());
+    }
+
+    #[test]
+    fn over_the_shoulder_session_uses_the_brokers_account_for_same_user() {
+        let desktop_user = "S-1-5-21-100-200-300-1001";
+        let broker_user = "S-1-5-21-100-200-300-1002";
+        assert!(!permitted_medium(
+            desktop_user,
+            5,
+            false,
+            INTEGRITY_MEDIUM,
+            broker_user,
+            5
+        ));
+        assert!(permitted_medium(
+            broker_user,
+            5,
+            false,
+            INTEGRITY_MEDIUM,
+            broker_user,
+            5
+        ));
+        assert!(!permitted_medium(
+            broker_user,
+            6,
+            false,
+            INTEGRITY_MEDIUM,
+            broker_user,
+            5
+        ));
+    }
 
     #[test]
     fn expired_discovery_starts_neither_a_list_read_nor_a_retry() {

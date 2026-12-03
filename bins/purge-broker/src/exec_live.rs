@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use purge_engine::pipeline::{self, Sources};
 use purge_exec::act_typed::WinPackages;
-use purge_exec::close_lockers::{self, Closure, Offer, Shutdown};
+use purge_exec::close_lockers::{self, Closure, Shutdown};
 use purge_exec::execute::{ExecEnv, ExecOutput, Progress, execute_bound};
 use purge_exec::locked::SystemPendingRenames;
 use purge_exec::plan_in::{BoundPlan, GoneLists};
@@ -24,7 +24,7 @@ use purge_exec::storage::StorageRoots;
 use purge_guard::deny::DenyList;
 use purge_model::{FileTime, ProgramId};
 use purge_source::live::Live;
-use purge_win::rm::{Locker, ShutdownResult};
+use purge_win::rm::{self, AppAttempt, HolderContext, Locker, ShutdownResult};
 
 use crate::execute::{ExecBackend, ExecFailure, ExecJob};
 use crate::live_host::{LiveObjects, live_deny_list};
@@ -64,14 +64,15 @@ impl LiveExec {
 }
 
 impl Shutdown for LiveExec {
-    fn identify(&self, holder: &mut Locker) -> bool {
-        RestartManager.identify(holder)
-            && holder.ts_session.is_some()
-            && holder.ts_session == self.client_session
+    fn identify(&self, holder: &mut Locker) -> HolderContext {
+        let mut context = rm::holder_context(holder, self.client_session);
+        context.own_medium &=
+            holder.ts_session.is_some() && holder.ts_session == self.client_session;
+        context
     }
 
-    fn refusal(&self, holder: &Locker) -> Option<String> {
-        RestartManager.refusal(holder)
+    fn refusal(&self, holder: &Locker, deadline: Instant) -> Option<String> {
+        RestartManager.refusal(holder, deadline)
     }
 
     fn shutdown(
@@ -80,11 +81,14 @@ impl Shutdown for LiveExec {
         force: bool,
         admin_tree: bool,
         deadline: Instant,
-    ) -> ShutdownResult {
+    ) -> AppAttempt {
         if !admin_tree && (holder.ts_session.is_none() || holder.ts_session != self.client_session)
         {
-            return ShutdownResult::Unconfirmed(
-                "The holder's Windows session could not be matched to the client".into(),
+            return (
+                ShutdownResult::Unconfirmed(
+                    "The holder's Windows session could not be matched to the client".into(),
+                ),
+                None,
             );
         }
         RestartManager.shutdown(holder, force, admin_tree, deadline)
@@ -104,7 +108,7 @@ impl ExecBackend for LiveExec {
         crate::purge::system_now()
     }
 
-    fn preview_lockers(&self, plan: &Plan) -> Result<Vec<Offer>, String> {
+    fn preview_lockers(&self, plan: &Plan) -> Result<close_lockers::Preview, String> {
         use purge_model::exec::op::ExecOp;
         if !plan
             .bound
@@ -112,7 +116,7 @@ impl ExecBackend for LiveExec {
             .iter()
             .any(|item| matches!(item.exec_op, Some(ExecOp::QuarantineMove { .. })))
         {
-            return Ok(Vec::new());
+            return Ok(close_lockers::Preview::default());
         }
         let live = Live::new();
         let sources = Sources {

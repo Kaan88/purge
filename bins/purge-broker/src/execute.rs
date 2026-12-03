@@ -120,8 +120,8 @@ pub trait ExecBackend: Send + Sync + 'static {
     fn now(&self) -> FileTime;
 
     /// Read-only discovery for a frozen plan. Only the live broker queries the machine.
-    fn preview_lockers(&self, _plan: &Plan) -> Result<Vec<Offer>, String> {
-        Ok(Vec::new())
+    fn preview_lockers(&self, _plan: &Plan) -> Result<close_lockers::Preview, String> {
+        Ok(close_lockers::Preview::default())
     }
 
     /// Runs `job` ([`purge_exec::execute::execute_bound`]), telling `progress` what it does.
@@ -268,7 +268,7 @@ fn execute_plan<H: FlowHandler>(
             plan.lockers
                 .iter()
                 .filter(|offer| offer.refusal.is_none())
-                .map(|offer| close_lockers::display(&offer.holder)),
+                .map(|offer| (close_lockers::display(&offer.holder), offer.context)),
         );
     if !consent.describes_plan(&bound) || consent.code != plan.code {
         return Err(ErrorObject::runtime(

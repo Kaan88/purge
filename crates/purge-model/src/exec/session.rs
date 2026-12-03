@@ -414,8 +414,22 @@ pub struct LockerAction {
     /// and application records use only the process identity above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_stop: Option<ServiceStopObservation>,
+    /// Windows Restart Manager's classification and status bits, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_manager: Option<RestartManagerObservation>,
     /// What was attempted or established.
     pub disposition: LockerDisposition,
+}
+
+/// Raw Windows values kept for diagnosing closure behavior by holder kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RestartManagerObservation {
+    /// `RM_APP_TYPE` of the holder at discovery or the last attempt.
+    pub application_type: i32,
+    /// `RM_APP_STATUS` flags from discovery before attempting closure.
+    pub before: u32,
+    /// Status flags reported after the graceful request, if the query completed.
+    pub after_graceful: Option<u32>,
 }
 
 /// The current service process observed at the stop attempt, when Windows reported it.

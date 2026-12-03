@@ -459,14 +459,17 @@ fn quarantine(id: &str, p: &str) -> Candidate {
 fn closure_is_journalled_before_moves_and_reported_afterward() {
     use crate::close_lockers::{Closure, Offer, Shutdown};
     use purge_model::exec::session::LockerDisposition;
-    use purge_win::rm::ShutdownResult;
+    use purge_win::rm::{AppAttempt, HolderContext, ShutdownResult};
 
     struct FakeClose;
     impl Shutdown for FakeClose {
-        fn identify(&self, _: &mut purge_win::rm::Locker) -> bool {
-            true
+        fn identify(&self, _: &mut purge_win::rm::Locker) -> HolderContext {
+            HolderContext {
+                own_medium: true,
+                ..HolderContext::default()
+            }
         }
-        fn refusal(&self, _: &purge_win::rm::Locker) -> Option<String> {
+        fn refusal(&self, _: &purge_win::rm::Locker, _: Instant) -> Option<String> {
             None
         }
         fn shutdown(
@@ -475,9 +478,9 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
             force: bool,
             _: bool,
             _: Instant,
-        ) -> ShutdownResult {
+        ) -> AppAttempt {
             assert!(!force, "graceful closure already succeeded");
-            ShutdownResult::Closed
+            (ShutdownResult::Closed, Some(2))
         }
     }
 
@@ -488,6 +491,7 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
     rig.rm.holders.borrow_mut().push(app.clone());
     let offers = [Offer {
         holder: app,
+        context: HolderContext::default(),
         refusal: None,
         service: None,
     }];
@@ -531,29 +535,57 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
                 .unwrap()
     );
     assert_eq!(output.report.locker_actions, [actions[1].1.clone()]);
+
+    let mut restart = Rig::new("no-holder-query-on-restart");
+    let path = restart.s.file(r"app\vendor.exe", b"exe");
+    restart
+        .rm
+        .holders
+        .borrow_mut()
+        .push(offers[0].holder.clone());
+    let restore = FakeRestore(restart.restore_calls.clone());
+    let mut env = restart.env(None);
+    env.closure = Some(Closure {
+        offers: &offers,
+        close: false,
+        backend: &FakeClose,
+    });
+    let output = execute(
+        preselected(vec![quarantine("c-1", &path)], Vec::new()),
+        env,
+        restore,
+    )
+    .unwrap();
+    assert_eq!(output.report.counts.done, 1);
+    assert_eq!(restart.rm.calls.get(), 0);
+    assert!(output.report.locker_actions.is_empty());
+    assert!(
+        !restart
+            .journal(&output.session)
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::LockerAction(_)))
+    );
 }
 
 #[test]
 fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_moves_the_file() {
     use crate::close_lockers::{Closure, Offer, Shutdown};
     use purge_model::exec::session::LockerDisposition;
-    use purge_win::rm::ShutdownResult;
+    use purge_win::rm::{AppAttempt, HolderContext};
 
     struct Crashes(Cell<u32>);
     impl Shutdown for Crashes {
-        fn identify(&self, _: &mut purge_win::rm::Locker) -> bool {
-            true
+        fn identify(&self, _: &mut purge_win::rm::Locker) -> HolderContext {
+            HolderContext {
+                own_medium: true,
+                ..HolderContext::default()
+            }
         }
-        fn refusal(&self, _: &purge_win::rm::Locker) -> Option<String> {
+        fn refusal(&self, _: &purge_win::rm::Locker, _: Instant) -> Option<String> {
             None
         }
-        fn shutdown(
-            &self,
-            _: &purge_win::rm::Locker,
-            _: bool,
-            _: bool,
-            _: Instant,
-        ) -> ShutdownResult {
+        fn shutdown(&self, _: &purge_win::rm::Locker, _: bool, _: bool, _: Instant) -> AppAttempt {
             self.0.set(self.0.get() + 1);
             panic!("simulated crash inside the shutdown call");
         }
@@ -564,6 +596,7 @@ fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_move
     rig.rm.holders.borrow_mut().push(holder.clone());
     let offers = [Offer {
         holder,
+        context: HolderContext::default(),
         refusal: None,
         service: None,
     }];
@@ -606,7 +639,7 @@ fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_move
 fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
     use crate::close_lockers::{self, Closure, Offer, Shutdown};
     use purge_model::exec::session::LockerDisposition;
-    use purge_win::rm::{Locker, ShutdownResult};
+    use purge_win::rm::{AppAttempt, HolderContext, Locker};
 
     struct ReplacesFile(Locker);
     impl LockerQuery for ReplacesFile {
@@ -628,13 +661,16 @@ fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
         }
     }
     impl Shutdown for ReplacesFile {
-        fn identify(&self, _: &mut Locker) -> bool {
-            true
+        fn identify(&self, _: &mut Locker) -> HolderContext {
+            HolderContext {
+                own_medium: true,
+                ..HolderContext::default()
+            }
         }
-        fn refusal(&self, _: &Locker) -> Option<String> {
+        fn refusal(&self, _: &Locker, _: Instant) -> Option<String> {
             None
         }
-        fn shutdown(&self, _: &Locker, _: bool, _: bool, _: Instant) -> ShutdownResult {
+        fn shutdown(&self, _: &Locker, _: bool, _: bool, _: Instant) -> AppAttempt {
             panic!("replacement passed the post-query identity check")
         }
     }
@@ -650,6 +686,7 @@ fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
     let backend = ReplacesFile(holder(424242, "Vendor"));
     let offers = [Offer {
         holder: backend.0.clone(),
+        context: HolderContext::default(),
         refusal: None,
         service: None,
     }];

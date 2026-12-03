@@ -209,11 +209,14 @@ mod tests {
     fn the_sheet_requires_review_of_sanitized_holder_names() {
         use purge_model::exec::session::Locker;
         let mut view = samples::all().remove(0).view;
-        view.show_closures([Locker {
-            pid: 41,
-            name: "Editor\u{202e}\nA\u{301}\u{301}\u{301}".into(),
-            service: Some("EditSvc\u{200b}".into()),
-        }]);
+        view.show_closures([(
+            Locker {
+                pid: 41,
+                name: "Editor\u{202e}\nA\u{301}\u{301}\u{301}".into(),
+                service: Some("EditSvc\u{200b}".into()),
+            },
+            Default::default(),
+        )]);
         let sheet = sheet(&view);
         assert!(sheet.verification.is_some());
         let notice = super::super::view::SERVICE_RESTART_NOTICE;
@@ -244,10 +247,15 @@ mod tests {
     fn holder_pages_fit_after_escaping_and_a_list_that_cannot_fit_is_refused() {
         use purge_model::exec::session::Locker;
         let names = |n| {
-            (1..=n).map(|pid| Locker {
-                pid,
-                name: format!("Service{}", "\u{202e}".repeat(46)),
-                service: Some(format!("Svc{}", "\u{202e}".repeat(46))),
+            (1..=n).map(|pid| {
+                (
+                    Locker {
+                        pid,
+                        name: format!("Service{}", "\u{202e}".repeat(46)),
+                        service: Some(format!("Svc{}", "\u{202e}".repeat(46))),
+                    },
+                    Default::default(),
+                )
             })
         };
         let mut view = samples::all().remove(0).view;
@@ -286,11 +294,56 @@ mod tests {
                 .iter()
                 .any(|line| line == super::super::view::CLOSURE_LIST_LIMIT)
         );
-        assert!(!capped.show_closures([Locker {
-            pid: 1,
-            name: "\u{202e}".repeat(super::super::text::LINE_COST + 1),
-            service: None
-        }]));
+        assert!(!capped.show_closures([(
+            Locker {
+                pid: 1,
+                name: "\u{202e}".repeat(super::super::text::LINE_COST + 1),
+                service: None
+            },
+            Default::default()
+        )]));
+    }
+
+    #[test]
+    fn app_consent_marks_foreign_accounts_and_sessions_alongside_the_sanitized_name() {
+        use purge_model::exec::session::Locker;
+        use purge_win::rm::HolderContext;
+        let mut view = samples::all().remove(0).view;
+        assert!(view.show_closures([
+            (
+                Locker {
+                    pid: 12,
+                    name: "System app\u{202e}".into(),
+                    service: None
+                },
+                HolderContext {
+                    system: true,
+                    other_session: true,
+                    ..HolderContext::default()
+                }
+            ),
+            (
+                Locker {
+                    pid: 13,
+                    name: "Second app".into(),
+                    service: None
+                },
+                HolderContext {
+                    other_user: true,
+                    ..HolderContext::default()
+                }
+            ),
+        ]));
+        let all = pages(&view)
+            .into_iter()
+            .map(|page| page.content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains(r#""System app\u{202e}" (PID 12) (runs as SYSTEM) (runs in another Windows session)"#), "{all}");
+        assert!(
+            all.contains(r#""Second app" (PID 13) (runs as another user)"#),
+            "{all}"
+        );
     }
 
     /// TK-1 review S1: a code point the Segoe fonts draw as a blank glyph is escaped where the

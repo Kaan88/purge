@@ -51,11 +51,13 @@ pub(super) const SERVICE_RESTART_NOTICE: &str = "If a named service restarts, yo
 
 /// Builds the entire approval list, or refuses it before anything can be approved. Allow for the
 /// toolkit renderer writing out missing non-ASCII glyphs as escapes as well.
-pub(crate) fn closure_lines(holders: impl IntoIterator<Item = Locker>) -> Option<Vec<String>> {
+pub(crate) fn closure_lines(
+    holders: impl IntoIterator<Item = (Locker, purge_win::rm::HolderContext)>,
+) -> Option<Vec<String>> {
     let mut lines = Vec::new();
     let mut chars = 0;
     let mut explained_service_restart = false;
-    for (index, locker) in holders.into_iter().enumerate() {
+    for (index, (locker, context)) in holders.into_iter().enumerate() {
         if index == MAX_CLOSURE_ROWS {
             return None;
         }
@@ -74,7 +76,20 @@ pub(crate) fn closure_lines(holders: impl IntoIterator<Item = Locker>) -> Option
         };
         let line = match service {
             Some(service) => format!("Stop the service: {name} ({})", service.text),
-            None => format!("{name} (PID {pid})"),
+            None => {
+                let mut line = format!("{name} (PID {pid})");
+                for (show, note) in [
+                    (context.system, "(runs as SYSTEM)"),
+                    (context.other_user, "(runs as another user)"),
+                    (context.other_session, "(runs in another Windows session)"),
+                ] {
+                    if show {
+                        line.push(' ');
+                        line.push_str(&super::text::shown_line(note).text);
+                    }
+                }
+                line
+            }
         };
         for line in notice.into_iter().chain([line]) {
             chars += 1 + line
@@ -341,7 +356,10 @@ pub struct UninstallDrawn {
 impl ConsentView {
     /// Adds the broker's frozen list of eligible holders. Every line passes through the same
     /// sanitizer as the program name and is required reading in the scrolling prompt.
-    pub fn show_closures(&mut self, holders: impl IntoIterator<Item = Locker>) -> bool {
+    pub fn show_closures(
+        &mut self,
+        holders: impl IntoIterator<Item = (Locker, purge_win::rm::HolderContext)>,
+    ) -> bool {
         self.closing.clear();
         let Some(lines) = closure_lines(holders) else {
             self.summary.push(CLOSURE_LIST_LIMIT.into());

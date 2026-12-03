@@ -725,26 +725,28 @@ fn the_holder_decision_precedes_execution_and_preserves_the_restart_undo() {
         if !close {
             result.counts.pending_reboot = 1;
             result.outcome = Outcome::Partial;
+        } else {
+            result.locker_actions.push(LockerAction {
+                locker,
+                start_time: 1,
+                ts_session: Some(0),
+                restart_manager: None,
+                service_stop: Some(purge_model::exec::session::ServiceStopObservation {
+                    pid: Some(101),
+                    start_time: Some(2),
+                }),
+                disposition: LockerDisposition::Graceful,
+            });
         }
-        result.locker_actions.push(LockerAction {
-            locker,
-            start_time: 1,
-            ts_session: Some(0),
-            service_stop: Some(purge_model::exec::session::ServiceStopObservation {
-                pid: close.then_some(101),
-                start_time: close.then_some(2),
-            }),
-            disposition: if close {
-                LockerDisposition::Graceful
-            } else {
-                LockerDisposition::NotClosed {
-                    reason: "Closure was not approved for this run".into(),
-                }
-            },
-        });
         model.on_executed(Ok(result));
         assert!(model.can_undo(), "a queued move can also be undone");
-        assert_eq!(model.locker_outcomes()[0].starts_with("Closed 1"), close);
+        assert_eq!(
+            model
+                .locker_outcomes()
+                .first()
+                .is_some_and(|line| line.starts_with("Closed 1")),
+            close
+        );
         assert!(
             model
                 .locker_outcomes()

@@ -2427,8 +2427,12 @@ fn drive<R: RestorePointBackend>(
         Ok(validated) => validated,
         Err(abort) => return Ok(run.abort(abort)),
     };
-    run.prepare(&validated, restore_points);
-    if let Some(closure) = run.env.closure {
+    let restart_only = run.env.closure.is_some_and(|closure| !closure.close);
+    if restart_only {
+        run.env.lockers = &prepare::NoLockerDiscovery;
+    }
+    run.prepare(if restart_only { &[] } else { &validated }, restore_points);
+    if let Some(closure) = run.env.closure.filter(|closure| closure.close) {
         let paths = crate::close_lockers::paths(validated.iter().filter_map(|item| {
             if matches!(
                 run.plan.item(item.op)?.exec_op,

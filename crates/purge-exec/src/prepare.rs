@@ -338,18 +338,40 @@ impl LockerQuery for RestartManager {
         files: &[PathBuf],
         deadline: Option<Instant>,
     ) -> Result<LockerList, Win32Error> {
-        check_locker_deadline(deadline)?;
-        let mut session = RmSession::start()?;
-        register_locker_chunks(
-            files,
-            || check_locker_deadline(deadline),
-            |chunk| session.register_files_before(chunk, deadline),
-        )?;
-        let list = session.list_before(deadline)?;
-        // The list is complete at this point; a failure to end the session does not change it (dropping
-        // would end it the same way, silently).
-        let _ = session.end();
-        Ok(list)
+        static DISCOVERY: crate::close_lockers::WindowsWorkers<2> =
+            crate::close_lockers::WindowsWorkers::new();
+        if let Some(deadline) = deadline {
+            let files = files.to_vec();
+            DISCOVERY.run(deadline, move || live_locker_query(&files, Some(deadline)))?
+        } else {
+            live_locker_query(files, None)
+        }
+    }
+}
+
+fn live_locker_query(
+    files: &[PathBuf],
+    deadline: Option<Instant>,
+) -> Result<LockerList, Win32Error> {
+    check_locker_deadline(deadline)?;
+    let mut session = RmSession::start()?;
+    register_locker_chunks(
+        files,
+        || check_locker_deadline(deadline),
+        |chunk| session.register_files_before(chunk, deadline),
+    )?;
+    let list = session.list_before(deadline)?;
+    // The list is complete at this point; a failure to end the session does not change it (dropping
+    // would end it the same way, silently).
+    let _ = session.end();
+    Ok(list)
+}
+
+/// The restart-only choice needs the lock ladder, without a holder query.
+pub(crate) struct NoLockerDiscovery;
+impl LockerQuery for NoLockerDiscovery {
+    fn query(&self, _: &[PathBuf], _: Option<Instant>) -> Result<LockerList, Win32Error> {
+        Ok(LockerList::default())
     }
 }
 

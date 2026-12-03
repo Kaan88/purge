@@ -298,7 +298,15 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
     };
     if let Some(backend) = backend {
         match backend.preview_lockers(&plan) {
-            Ok(lockers) => plan.lockers = lockers,
+            Ok(preview) => {
+                plan.lockers = preview.offers;
+                if preview.incomplete {
+                    plan.warnings.push(Warning {
+                        code: "locker_query_incomplete".into(),
+                        message: "The holder check ran out of time. Locked files with unknown holders will use the restart fallback.".into(),
+                    });
+                }
+            }
             Err(message) => plan.warnings.push(Warning {
                 code: "locker_query".into(),
                 message,
@@ -309,7 +317,7 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         plan.lockers
             .iter()
             .filter(|offer| offer.refusal.is_none())
-            .map(|offer| close_lockers::display(&offer.holder)),
+            .map(|offer| (close_lockers::display(&offer.holder), offer.context)),
     )
     .is_none()
     {

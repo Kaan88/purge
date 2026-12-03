@@ -1084,6 +1084,7 @@ mod tests {
             ts_session: Some(0),
             disposition: LockerDisposition::Attempting { force: false },
             service_stop: Some(ServiceStopObservation::default()),
+            restart_manager: None,
         };
         let attempted = locker_key(&action);
         action.locker.service = Some("vendorsvc".into());

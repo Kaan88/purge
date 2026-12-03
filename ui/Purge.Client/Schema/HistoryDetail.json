@@ -954,6 +954,17 @@
           "description": "The holder's name and consent-time PID, with the service short name when applicable.",
           "$ref": "#/$defs/Locker"
         },
+        "restart_manager": {
+          "description": "Windows Restart Manager's classification and status bits, when recorded.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestartManagerObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "service_stop": {
           "description": "Service stop observations. Presence marks a service-name-bound record. Older records\nand application records use only the process identity above.",
           "anyOf": [
@@ -1077,6 +1088,36 @@
       "type": "integer",
       "format": "uint32",
       "minimum": 1
+    },
+    "RestartManagerObservation": {
+      "description": "Raw Windows values kept for diagnosing closure behavior by holder kind.",
+      "type": "object",
+      "properties": {
+        "after_graceful": {
+          "description": "Status flags reported after the graceful request, if the query completed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "application_type": {
+          "description": "`RM_APP_TYPE` of the holder at discovery or the last attempt.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "before": {
+          "description": "`RM_APP_STATUS` flags from discovery before attempting closure.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "application_type",
+        "before"
+      ]
     },
     "ServiceStopObservation": {
       "description": "The current service process observed at the stop attempt, when Windows reported it.",
