@@ -21,7 +21,8 @@ use windows_sys::Win32::Foundation::{ERROR_NO_TOKEN, HANDLE};
 use windows_sys::Win32::Security::{
     GetTokenInformation, PSID, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenElevationType, TokenElevationTypeDefault,
-    TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenUser,
+    TokenElevationTypeFull, TokenElevationTypeLimited, TokenIntegrityLevel, TokenSessionId,
+    TokenUser,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
@@ -119,6 +120,13 @@ impl Token {
         // SAFETY: on success the buffer starts with a TOKEN_USER (8-byte aligned buffer).
         let psid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
         sid_in_buffer(&buf, psid)
+    }
+
+    /// Terminal Services session of this token (`TokenSessionId`).
+    pub fn session_id(&self) -> Result<u32, Win32Error> {
+        let mut session = 0u32;
+        self.fixed(TokenSessionId, &mut session)?;
+        Ok(session)
     }
 
     /// `TokenElevation`.

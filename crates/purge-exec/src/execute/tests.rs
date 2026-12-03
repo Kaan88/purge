@@ -463,10 +463,19 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
 
     struct FakeClose;
     impl Shutdown for FakeClose {
+        fn identify(&self, _: &mut purge_win::rm::Locker) -> bool {
+            true
+        }
         fn refusal(&self, _: &purge_win::rm::Locker) -> Option<String> {
             None
         }
-        fn shutdown(&self, _: &purge_win::rm::Locker, force: bool, _: Duration) -> ShutdownResult {
+        fn shutdown(
+            &self,
+            _: &purge_win::rm::Locker,
+            force: bool,
+            _: bool,
+            _: Duration,
+        ) -> ShutdownResult {
             assert!(!force, "graceful closure already succeeded");
             ShutdownResult::Closed
         }
@@ -521,6 +530,139 @@ fn closure_is_journalled_before_moves_and_reported_afterward() {
                 .unwrap()
     );
     assert_eq!(output.report.locker_actions, [actions[1].1.clone()]);
+}
+
+#[test]
+fn a_crash_inside_shutdown_leaves_its_attempt_for_history_and_recovery_only_moves_the_file() {
+    use crate::close_lockers::{Closure, Offer, Shutdown};
+    use purge_model::exec::session::LockerDisposition;
+    use purge_win::rm::ShutdownResult;
+
+    struct Crashes(Cell<u32>);
+    impl Shutdown for Crashes {
+        fn identify(&self, _: &mut purge_win::rm::Locker) -> bool {
+            true
+        }
+        fn refusal(&self, _: &purge_win::rm::Locker) -> Option<String> {
+            None
+        }
+        fn shutdown(
+            &self,
+            _: &purge_win::rm::Locker,
+            _: bool,
+            _: bool,
+            _: Duration,
+        ) -> ShutdownResult {
+            self.0.set(self.0.get() + 1);
+            panic!("simulated crash inside the shutdown call");
+        }
+    }
+    let mut rig = Rig::new("locker-crash");
+    let file = rig.s.file(r"app\vendor.exe", b"exe");
+    let holder = holder(424242, "Vendor");
+    rig.rm.holders.borrow_mut().push(holder.clone());
+    let offers = [Offer {
+        holder,
+        refusal: None,
+    }];
+    let backend = Crashes(Cell::new(0));
+    let request = preselected(vec![quarantine("c-1", &file)], Vec::new());
+    let restore = FakeRestore(rig.restore_calls.clone());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut env = rig.env(None);
+            env.closure = Some(Closure {
+                offers: &offers,
+                close: true,
+                backend: &backend,
+            });
+            let _ = execute(request, env, restore);
+        }))
+        .is_err()
+    );
+    assert_eq!(backend.0.get(), 1);
+    assert!(exists(&file));
+    let id = rig.sessions().pop().unwrap();
+    let read = rig.journal(&id);
+    let action = read.state.locker_actions().next().unwrap().clone();
+    assert_eq!(
+        action.disposition,
+        LockerDisposition::Attempting { force: false }
+    );
+    assert!(!read.records.iter().any(|r| matches!(r, Record::Intent(_))));
+    let report = crate::recover::resume(&id, rig.recover_env())
+        .unwrap()
+        .report
+        .unwrap();
+    assert_eq!(report.counts.done, 1);
+    assert_eq!(report.locker_actions, [action]);
+    assert_eq!(backend.0.get(), 1);
+    assert!(!exists(&file));
+}
+
+#[test]
+fn a_file_replaced_inside_the_rm_query_cannot_authorize_closure() {
+    use crate::close_lockers::{self, Closure, Offer, Shutdown};
+    use purge_model::exec::session::LockerDisposition;
+    use purge_win::rm::{Locker, ShutdownResult};
+
+    struct ReplacesFile(Locker);
+    impl LockerQuery for ReplacesFile {
+        fn query(&self, files: &[PathBuf]) -> Result<LockerList, Win32Error> {
+            let [path] = files else {
+                panic!("expected one selected file")
+            };
+            std::fs::rename(path, path.with_extension("old")).unwrap();
+            std::fs::write(path, b"replacement").unwrap();
+            Ok(LockerList {
+                lockers: vec![self.0.clone()],
+                reboot_reasons: RebootReasons::default(),
+            })
+        }
+    }
+    impl Shutdown for ReplacesFile {
+        fn identify(&self, _: &mut Locker) -> bool {
+            true
+        }
+        fn refusal(&self, _: &Locker) -> Option<String> {
+            None
+        }
+        fn shutdown(&self, _: &Locker, _: bool, _: bool, _: Duration) -> ShutdownResult {
+            panic!("replacement passed the post-query identity check")
+        }
+    }
+    let mut rig = Rig::new("locker-replaced");
+    let file = rig.s.file(r"app\vendor.exe", b"exe");
+    let request = preselected(vec![quarantine("c-1", &file)], Vec::new());
+    let mut run = Run::start(request, rig.env(None)).unwrap();
+    let validated = run.validate().unwrap();
+    let ItemFacts::File(facts) = &validated[0].facts else {
+        panic!("expected path validation")
+    };
+    let paths = close_lockers::paths([facts]);
+    let backend = ReplacesFile(holder(424242, "Vendor"));
+    let offers = [Offer {
+        holder: backend.0.clone(),
+        refusal: None,
+    }];
+    let mut actions = Vec::new();
+    close_lockers::run(
+        Closure {
+            offers: &offers,
+            close: true,
+            backend: &backend,
+        },
+        &backend,
+        &paths,
+        |action| {
+            actions.push(action);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(&actions[0].disposition, LockerDisposition::NotClosed { reason } if reason.contains("changed while Windows was checking"))
+    );
 }
 
 /// The outcome of every op, in op order, as the journal records it.

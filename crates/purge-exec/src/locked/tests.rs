@@ -828,10 +828,12 @@ fn serial_zero_and_cross_volume_are_held() {
 }
 
 #[test]
-fn a_directory_is_never_moved_at_boot() {
-    let fx = Fx::with("dir", 1, |_, source| {
-        std::fs::remove_file(source).unwrap();
-        std::fs::create_dir(source).unwrap();
+fn restart_queues_an_eligible_plain_file_and_holds_a_locked_directory() {
+    let fx = Fx::with("dir", 2, |op, source| {
+        if op == 2 {
+            std::fs::remove_file(source).unwrap();
+            std::fs::create_dir(source).unwrap();
+        }
     });
     // A directory's acting handle is refused with access denied when something below it is open (the
     // gate's `LockedPath` carries the Win32 error; `DirInUseOrDenied` reports as `ACCESS_DENIED`).
@@ -841,9 +843,9 @@ fn a_directory_is_never_moved_at_boot() {
     );
     let locked = LockedItem::from_gate(
         &fx.ctx,
-        OpId(1),
-        &locked_path(stamp_of(&fx.it(1).facts), Win32Error::ACCESS_DENIED),
-        fx.it(1).quarantine.clone(),
+        OpId(2),
+        &locked_path(stamp_of(&fx.it(2).facts), Win32Error::ACCESS_DENIED),
+        fx.it(2).quarantine.clone(),
     )
     .unwrap();
     let mut store = MemoryPendingRenames::default();
@@ -855,6 +857,11 @@ fn a_directory_is_never_moved_at_boot() {
     assert_eq!(rm.calls.get(), 0, "Restart Manager takes files only");
     assert!(!result.lockers_complete);
     assert_eq!(store.registers, 0);
+    let result = fx.run(&l, 1, &mut store);
+    let (pair, confirmed) = pending(&result);
+    assert!(confirmed);
+    assert_eq!(win(&pair), nt_pair(&fx, 1));
+    assert_eq!(store.registers, 1);
 }
 
 #[test]

@@ -414,7 +414,7 @@ pub struct LockerAction {
     pub disposition: LockerDisposition,
 }
 
-/// A Restart Manager closure attempt or outcome. Attempt records survive a crash during shutdown.
+/// A closure attempt or outcome. Attempt records survive a crash during shutdown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LockerDisposition {
@@ -430,6 +430,11 @@ pub enum LockerDisposition {
     /// The broker left the holder running or could not confirm closure.
     NotClosed {
         /// Why the holder was left alone or why the outcome is uncertain.
+        reason: String,
+    },
+    /// The request could still be in flight or Windows could not confirm its outcome.
+    Unresolved {
+        /// What happened at the deadline.
         reason: String,
     },
 }

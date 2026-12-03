@@ -2816,7 +2816,7 @@ fn check(root: &Path) -> Result<Report> {
             trace::WIN32_CRATES.join(", ")
         ),
         format!(
-            "purge-win names none of {}, no `INetFwRules` removal, no {}",
+            "purge-win forbids {} (only ControlServiceExW in scm/stop.rs is allowed), no `INetFwRules` removal, no {}",
             FORBIDDEN_WIN_IDENTS.join(", "),
             FORBIDDEN_WIN_WORDS.join(" or ")
         ),
@@ -2920,8 +2920,15 @@ pub fn identifier_violations(file: &str, src: &str) -> Vec<String> {
     let code = strip_test_modules(src);
     let lower = code.to_ascii_lowercase();
     let mut out = Vec::new();
+    let approved_stop = file.replace('\\', "/") == "crates/purge-win/src/scm/stop.rs";
     for ident in FORBIDDEN_WIN_IDENTS {
-        if code.contains(ident) {
+        let forbidden = if approved_stop && *ident == "ControlService" {
+            code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word != "ControlServiceExW" && word.contains(ident))
+        } else {
+            code.contains(ident)
+        };
+        if forbidden {
             out.push(format!("{file} names {ident}"));
         }
     }
@@ -2976,6 +2983,18 @@ fn win_source_violations(root: &Path) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_leftovers_stop_module_can_call_the_exact_scm_entry_point() {
+        let stop = "crates/purge-win/src/scm/stop.rs";
+        let call = "ControlServiceExW(h, SERVICE_CONTROL_STOP, info, data)";
+        assert!(identifier_violations(stop, call).is_empty());
+        assert!(!identifier_violations("crates/purge-win/src/scm.rs", call).is_empty());
+        assert!(
+            !identifier_violations(stop, "ControlService(h, SERVICE_CONTROL_STOP, status)")
+                .is_empty()
+        );
+    }
 
     /// Rule 5: each forbidden name in code fails, in any spelling the rule covers; the same names in a
     /// test module, and an `INetFwRules` mention without a removal, pass. The real purge-win passes.

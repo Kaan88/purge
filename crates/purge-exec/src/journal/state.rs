@@ -711,6 +711,9 @@ impl JournalState {
                         previous.is_none()
                             || matches!(previous, Some(LockerDisposition::Attempting { .. }))
                     }
+                    LockerDisposition::Unresolved { .. } => {
+                        matches!(previous, Some(LockerDisposition::Attempting { .. }))
+                    }
                 };
                 if self.phase != Phase::Validating || !valid {
                     return Err(Violation::LockerActionOrder);

@@ -1641,32 +1641,70 @@ fn plain_dir(dir: &str, identity: Option<FileIdentity>) -> Option<PathBuf> {
     .then_some(p)
 }
 
-/// Collects plain files for a query-only Restart Manager session. Roots were validated as
-/// quarantine moves. Recheck their identity and skip links during the walk. The shared budget
-/// counts entries, including directories, before they can add more work.
-pub(crate) fn locker_paths(facts: &FileFacts, budget: &mut u64, paths: &mut Vec<PathBuf>) {
+pub(crate) struct LockerFile {
+    pub path: PathBuf,
+    root: String,
+    identity: FileIdentity,
+    root_identity: FileIdentity,
+    root_is_dir: bool,
+}
+
+impl LockerFile {
+    pub fn matches(&self) -> bool {
+        locker_identity(&self.root, self.root_is_dir) == Some(self.root_identity)
+            && (!self.root_is_dir
+                || locker_identity(self.path.to_str().unwrap_or_default(), false)
+                    == Some(self.identity))
+    }
+
+    pub fn admin_only(&self) -> bool {
+        matches!(admin_only_ancestors(&self.root), BootMove::Allowed)
+            && (!self.root_is_dir
+                || matches!(
+                    admin_only_ancestors(self.path.to_str().unwrap_or_default()),
+                    BootMove::Allowed
+                ))
+    }
+}
+
+fn locker_identity(path: &str, is_dir: bool) -> Option<FileIdentity> {
+    let handle = FileHandle::open(&ext(path)?).ok()?;
+    let meta = handle.metadata().ok()?;
+    let final_path = handle.final_path().ok()?;
+    let identity = FileIdentity {
+        file_id: meta.file_id.id,
+        volume_serial: meta.file_id.volume_serial,
+    };
+    (meta.reparse_tag == 0
+        && meta.is_dir == is_dir
+        && identity.is_valid()
+        && prefix::is_same(strip_verbatim(&final_path), path))
+    .then_some(identity)
+}
+
+/// Collects bounded plain files, including their identities and the validated root they came from.
+pub(crate) fn locker_paths(facts: &FileFacts, budget: &mut u64, paths: &mut Vec<LockerFile>) {
     if facts.reparse_tag != 0 || *budget == 0 {
         return;
     }
     let path = &facts.final_path;
-    let Some(extended) = ext(path) else { return };
-    let Ok(handle) = FileHandle::open(&extended) else {
-        return;
+    let root_identity = FileIdentity {
+        file_id: *facts.file_id.as_bytes(),
+        volume_serial: facts.volume_serial,
     };
-    let Ok(meta) = handle.metadata() else { return };
-    if &meta.file_id.id != facts.file_id.as_bytes()
-        || meta.file_id.volume_serial != facts.volume_serial
-        || meta.reparse_tag != 0
-        || meta.is_dir != facts.is_dir
-        || !handle
-            .final_path()
-            .is_ok_and(|name| prefix::is_same(strip_verbatim(&name), path))
-    {
+    if locker_identity(path, facts.is_dir) != Some(root_identity) {
         return;
     }
+    let listed = |file: &str, identity| LockerFile {
+        path: PathBuf::from(file),
+        root: path.clone(),
+        identity,
+        root_identity,
+        root_is_dir: facts.is_dir,
+    };
     *budget -= 1;
     if !facts.is_dir {
-        paths.push(PathBuf::from(path));
+        paths.push(listed(path, root_identity));
         return;
     }
     let mut stack = vec![path.clone()];
@@ -1684,8 +1722,8 @@ pub(crate) fn locker_paths(facts: &FileFacts, budget: &mut u64, paths: &mut Vec<
             let child = format!(r"{}\{}", dir.trim_end_matches('\\'), entry.name);
             if entry.is_dir() {
                 stack.push(child);
-            } else {
-                paths.push(PathBuf::from(child));
+            } else if let Some(identity) = locker_identity(&child, false) {
+                paths.push(listed(&child, identity));
             }
         }
     }

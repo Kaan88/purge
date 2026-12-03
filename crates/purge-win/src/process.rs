@@ -147,10 +147,22 @@ pub struct ProcessHandle {
 impl ProcessHandle {
     /// Opens process `pid`. The handle's own `GetProcessId` must equal `pid`.
     pub fn open(pid: u32) -> Result<ProcessHandle, Win32Error> {
+        Self::open_with(pid, 0)
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn open_for_termination(pid: u32) -> Result<ProcessHandle, Win32Error> {
+        Self::open_with(
+            pid,
+            windows_sys::Win32::System::Threading::PROCESS_TERMINATE,
+        )
+    }
+
+    fn open_with(pid: u32, access: u32) -> Result<ProcessHandle, Win32Error> {
         // SAFETY: plain call; the handle is not inheritable.
         let h = unsafe {
             OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | access,
                 0,
                 pid,
             )
@@ -170,6 +182,17 @@ impl ProcessHandle {
             });
         }
         Ok(ProcessHandle { handle, pid })
+    }
+
+    #[cfg(feature = "write")]
+    pub(crate) fn terminate(&self) -> Result<(), Win32Error> {
+        // SAFETY: this handle identifies the original process even if its PID was recycled.
+        if unsafe { windows_sys::Win32::System::Threading::TerminateProcess(raw(&self.handle), 1) }
+            == 0
+        {
+            return Err(Win32Error::last());
+        }
+        Ok(())
     }
 
     /// This process.

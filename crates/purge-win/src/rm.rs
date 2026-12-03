@@ -5,8 +5,8 @@
 //! services), and [`RmSession::lockers`] lists the processes and services that hold them (`RmGetList`), so
 //! the report can name them.
 //!
-//! File registration is for discovery. [`shutdown_holder`] uses a separate session registered by
-//! process identity only. `RmRestart` is not wrapped.
+//! File registration is for discovery. Only the graceful pass for an ordinary application uses a
+//! separate Restart Manager shutdown session. Service stops go directly to the SCM.
 //!
 //! Restart Manager allows a limited number of sessions per machine (64); a session is ended when the
 //! [`RmSession`] is dropped. An unelevated caller cannot see every process: such holders are then missing
@@ -15,17 +15,17 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, FILETIME};
 use windows_sys::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_INVALID_TS_SESSION, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
-    RmCancelCurrentTask, RmConsole, RmCritical, RmEndSession, RmExplorer, RmForceShutdown,
-    RmGetList, RmMainWindow, RmOtherWindow, RmRebootReasonCriticalProcess,
-    RmRebootReasonCriticalService, RmRebootReasonDetectedSelf, RmRebootReasonPermissionDenied,
-    RmRebootReasonSessionMismatch, RmRegisterResources, RmService, RmShutdown, RmStartSession,
-    RmStatusStopped, RmUnknownApp,
+    RmCancelCurrentTask, RmConsole, RmCritical, RmEndSession, RmExplorer, RmGetList, RmMainWindow,
+    RmOtherWindow, RmRebootReasonCriticalProcess, RmRebootReasonCriticalService,
+    RmRebootReasonDetectedSelf, RmRebootReasonPermissionDenied, RmRebootReasonSessionMismatch,
+    RmRegisterResources, RmService, RmShutdown, RmStartSession, RmStatusStopped, RmUnknownApp,
 };
 use windows_sys::Win32::System::Services::{
     SERVICE_ACCEPT_STOP, SERVICE_ERROR_CRITICAL, SERVICE_RUNNING, SERVICE_RUNS_IN_SYSTEM_PROCESS,
@@ -36,6 +36,7 @@ use windows_sys::core::PCWSTR;
 use crate::os::{Win32Error, from_wide};
 use crate::process::ProcessHandle;
 use crate::reg::filetime_u64;
+use crate::token::{INTEGRITY_MEDIUM, Token};
 
 /// What kind of application holds a file (`RM_APP_TYPE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,33 +280,6 @@ impl RmSession {
         })
     }
 
-    fn shutdown(&self, force: bool, timeout: Duration) -> (Result<(), Win32Error>, bool) {
-        let flags = if force { RmForceShutdown as u32 } else { 0 };
-        std::thread::scope(|scope| {
-            let (done, completed) = mpsc::sync_channel(1);
-            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
-                // SAFETY: live session handle; no progress callback.
-                let result = Win32Error::check(unsafe { RmShutdown(self.handle, flags, None) });
-                let _ = done.send(result);
-            }) else {
-                return (Err(Win32Error::INVALID_DATA), false);
-            };
-            if let Ok(result) = completed.recv_timeout(timeout) {
-                return (result, false);
-            }
-            // SAFETY: a live session started by this process, cancellable from a second thread.
-            unsafe { RmCancelCurrentTask(self.handle) };
-            // Cancellation is cooperative. Drain the call before querying again or moving files.
-            let _ = worker.join();
-            (
-                completed
-                    .try_recv()
-                    .unwrap_or(Err(Win32Error::INVALID_DATA)),
-                true,
-            )
-        })
-    }
-
     /// Ends the session (`RmEndSession`) and reports its result; dropping does the same silently.
     pub fn end(self) -> Result<(), Win32Error> {
         let handle = self.handle;
@@ -315,7 +289,80 @@ impl RmSession {
     }
 }
 
-fn checked_process(holder: &Locker) -> Result<ProcessHandle, &'static str> {
+fn process_instance(holder: &Locker, force: bool) -> Result<ProcessHandle, &'static str> {
+    let process = if force {
+        ProcessHandle::open_for_termination(holder.pid)
+    } else {
+        ProcessHandle::open(holder.pid)
+    }
+    .map_err(|_| "The process could not be verified")?;
+    if holder.start_time == 0
+        || process.creation_time().ok() != Some(holder.start_time)
+        || process.has_exited() != Ok(false)
+    {
+        return Err("The process identity could not be verified");
+    }
+    Ok(process)
+}
+
+fn own_medium(token: &Token, owner: &Token, session: u32) -> bool {
+    let (Ok(sid), Ok(owner_sid), Ok(owner_session), Ok(elevated), Ok(integrity)) = (
+        token.user_sid(),
+        owner.user_sid(),
+        owner.session_id(),
+        token.elevated(),
+        token.integrity_rid(),
+    ) else {
+        return false;
+    };
+    permitted_medium(
+        &sid,
+        session,
+        elevated,
+        integrity,
+        &owner_sid,
+        owner_session,
+    )
+}
+
+fn permitted_medium(
+    sid: &str,
+    session: u32,
+    elevated: bool,
+    integrity: u32,
+    owner: &str,
+    owner_session: u32,
+) -> bool {
+    sid != "S-1-5-18"
+        && sid == owner
+        && session == owner_session
+        && !elevated
+        && integrity <= INTEGRITY_MEDIUM
+}
+
+/// Resolves the holder's session from the verified process token, and reports whether it belongs to
+/// the broker's authenticated user and session at medium integrity or below. An unreadable identity
+/// clears the session so the holder cannot be approved. Service session IDs from RM are not used.
+pub fn identify_holder(holder: &mut Locker) -> bool {
+    holder.ts_session = None;
+    let Some(token) = process_instance(holder, false)
+        .ok()
+        .and_then(|p| Token::of_process(&p).ok())
+    else {
+        return false;
+    };
+    let Ok(session) = token.session_id() else {
+        return false;
+    };
+    holder.ts_session = Some(session);
+    Token::current_process().is_ok_and(|owner| own_medium(&token, &owner, session))
+}
+
+fn checked_process(
+    holder: &Locker,
+    force: bool,
+    admin_tree: bool,
+) -> Result<ProcessHandle, &'static str> {
     match holder.kind {
         LockerKind::Explorer => return Err("Windows Explorer is protected"),
         LockerKind::Critical => return Err("Windows marked this process as critical"),
@@ -325,14 +372,20 @@ fn checked_process(holder: &Locker) -> Result<ProcessHandle, &'static str> {
     if holder.pid == std::process::id() {
         return Err("Purge is protected");
     }
-    let process =
-        ProcessHandle::open(holder.pid).map_err(|_| "The process could not be verified")?;
-    if holder.start_time == 0
-        || holder.ts_session.is_none()
-        || process.creation_time().ok() != Some(holder.start_time)
-        || process.has_exited() != Ok(false)
+    let process = process_instance(holder, force)?;
+    let token =
+        Token::of_process(&process).map_err(|_| "The process token could not be verified")?;
+    let session = token
+        .session_id()
+        .map_err(|_| "The Windows session could not be verified")?;
+    if Some(session) != holder.ts_session {
+        return Err("The process is no longer in its approved Windows session");
+    }
+    if !admin_tree
+        && (holder.service_name.is_some()
+            || !Token::current_process().is_ok_and(|owner| own_medium(&token, &owner, session)))
     {
-        return Err("The process identity could not be verified");
+        return Err("This holder needs a file in a folder writable only by administrators");
     }
     let image = process
         .image_path()
@@ -360,7 +413,7 @@ fn checked_process(holder: &Locker) -> Result<ProcessHandle, &'static str> {
         return Err("Windows process protection could not be ruled out");
     }
     match (&holder.service_name, holder.kind) {
-        (Some(name), LockerKind::Service) => check_service(name, holder.pid)?,
+        (Some(name), LockerKind::Service) if !force => check_service(name, holder.pid)?,
         (None, LockerKind::Service) | (Some(_), _) => {
             return Err("The service could not be verified");
         }
@@ -386,9 +439,7 @@ fn check_service(name: &str, pid: u32) -> Result<(), &'static str> {
     {
         return Err("Windows service protection could not be ruled out");
     }
-    if service.status.service_type != SERVICE_WIN32_OWN_PROCESS
-        || crate::scm::has_active_dependents(name).ok() != Some(false)
-    {
+    if service.status.service_type != SERVICE_WIN32_OWN_PROCESS {
         return Err("Stopping the service could affect other services");
     }
     Ok(())
@@ -396,63 +447,223 @@ fn check_service(name: &str, pid: u32) -> Result<(), &'static str> {
 
 /// Why a holder cannot be offered for closure, after checking its live process and service facts.
 pub fn shutdown_refusal(holder: &Locker) -> Option<&'static str> {
-    checked_process(holder).err()
+    checked_process(holder, false, true).err()
 }
 
 /// What one bounded shutdown pass established about a holder.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ShutdownResult {
-    /// Restart Manager reported the target stopped.
+    /// Windows confirmed the target stopped.
     Closed,
     /// The target is still running, so a later pass may try to close it again.
     StillRunning(String),
     /// There was no safe attempt, or its result could not be confirmed.
     Unconfirmed(String),
+    /// Windows has not finished handling the request. Do not send a second request.
+    Unresolved(String),
 }
 
 /// Attempts to close a single consented instance, discovered by an independent file query. The
-/// shutdown session registers its unique process, with no filename or service-name registration.
-/// An expanded or changed target list is refused, including when Windows cannot match a service to
-/// that instance. The process handle pins the PID until the operation is drained.
-pub fn shutdown_holder(holder: &Locker, force: bool, timeout: Duration) -> ShutdownResult {
+/// graceful application pass registers its unique process only. A forced pass terminates just the
+/// identity-checked process handle. Services can only receive an SCM stop, with no forced retry.
+pub fn shutdown_holder(
+    holder: &Locker,
+    force: bool,
+    admin_tree: bool,
+    timeout: Duration,
+) -> ShutdownResult {
     let run = || -> Result<ShutdownResult, String> {
-        let process = checked_process(holder)?;
+        if force && (holder.service_name.is_some() || holder.kind == LockerKind::Service) {
+            return Err("Purge cannot force a service to stop".into());
+        }
+        let process = checked_process(holder, force, admin_tree)?;
+        if let Some(name) = &holder.service_name {
+            return Ok(crate::scm::stop::approved(name, &process, timeout));
+        }
+        // Reject an ordinary-process target if RM now resolves it to a service, and reject
+        // critical or expanded target lists before either application pass.
         let mut session = RmSession::start().map_err(rm_error)?;
         session.register_holder(holder).map_err(rm_error)?;
         let list = session.list().map_err(rm_error)?;
         let [target] = list.lockers.as_slice() else {
             return Err("Restart Manager did not resolve exactly one target".into());
         };
-        if !holder.same_instance(target)
+        let mut target = target.clone();
+        identify_holder(&mut target);
+        if !holder.same_instance(&target)
             || holder.kind != target.kind
             || !list.reboot_reasons.is_empty()
         {
             return Err("Restart Manager could not isolate the approved target".into());
         }
-        let _checked = checked_process(target)?;
-        let (answer, timed_out) = session.shutdown(force, timeout);
-        let stopped = session.list().is_ok_and(|list| {
-            list.lockers.iter().any(|entry| {
-                holder.same_instance(entry) && entry.status & RmStatusStopped as u32 != 0
-            })
-        });
-        if stopped || (answer.is_ok() && process.has_exited() == Ok(true)) {
-            return Ok(ShutdownResult::Closed);
+        let process = checked_process(&target, force, admin_tree)?;
+        if force {
+            process
+                .terminate()
+                .map_err(|e| format!("Windows refused to end the process ({})", e.code()))?;
+            return Ok(if process.wait_exit(Some(timeout)) == Ok(true) {
+                ShutdownResult::Closed
+            } else {
+                ShutdownResult::Unresolved(
+                    "Windows did not confirm the process exited before the deadline".into(),
+                )
+            });
         }
-        let reason = if timed_out {
-            "Restart Manager reached its time limit".into()
-        } else if let Err(error) = answer {
-            rm_error(error)
-        } else {
-            "Restart Manager did not confirm the target stopped".into()
-        };
-        Ok(if process.has_exited() == Ok(false) {
-            ShutdownResult::StillRunning(reason)
-        } else {
-            ShutdownResult::Unconfirmed(reason)
-        })
+        Ok(graceful(session, process, holder.clone(), timeout))
     };
     run().unwrap_or_else(ShutdownResult::Unconfirmed)
+}
+
+#[derive(Default)]
+enum CallState {
+    #[default]
+    Waiting,
+    Entered,
+    Cancelled,
+}
+
+#[derive(Default)]
+struct StartGate(Mutex<CallState>);
+
+impl StartGate {
+    fn enter<T>(&self, run: impl FnOnce() -> T) -> Option<T> {
+        let mut state = self.0.lock().unwrap();
+        if !matches!(*state, CallState::Waiting) {
+            return None;
+        }
+        *state = CallState::Entered;
+        // The OS call must be cancellable from a second thread. Once entry has been committed,
+        // cancellation goes to Windows. Cancellation before entry prevents the call altogether.
+        drop(state);
+        Some(run())
+    }
+
+    fn cancel(&self) -> bool {
+        matches!(
+            std::mem::replace(&mut *self.0.lock().unwrap(), CallState::Cancelled),
+            CallState::Entered
+        )
+    }
+}
+
+static RM_BUSY: AtomicBool = AtomicBool::new(false);
+const CANCEL_DRAIN: Duration = Duration::from_secs(2);
+
+struct RmLease;
+
+impl Drop for RmLease {
+    fn drop(&mut self) {
+        RM_BUSY.store(false, Ordering::Release);
+    }
+}
+
+struct GracefulCall {
+    session: RmSession,
+    process: ProcessHandle,
+    _lease: RmLease,
+}
+
+fn graceful(
+    session: RmSession,
+    process: ProcessHandle,
+    holder: Locker,
+    timeout: Duration,
+) -> ShutdownResult {
+    if RM_BUSY.swap(true, Ordering::AcqRel) {
+        return ShutdownResult::Unconfirmed(
+            "A previous Restart Manager call is still finishing".into(),
+        );
+    }
+    let worker = Arc::new(GracefulCall {
+        session,
+        process,
+        _lease: RmLease,
+    });
+    // Keep only a weak reference on the reply path. Even ending the session belongs to the
+    // worker or canceller, so the final handle drop cannot block the RPC thread.
+    let call = Arc::downgrade(&worker);
+    let gate = Arc::new(StartGate::default());
+    let worker_gate = Arc::clone(&gate);
+    let (done, completed) = mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let result = worker_gate.enter(|| {
+                // SAFETY: this session registered one verified ordinary process and no other resources.
+                let answer =
+                    Win32Error::check(unsafe { RmShutdown(worker.session.handle, 0, None) });
+                let stopped = worker.session.list().is_ok_and(|list| {
+                    list.lockers.iter().any(|entry| {
+                        holder.pid == entry.pid
+                            && holder.start_time == entry.start_time
+                            && entry.service_name.is_none()
+                            && entry.status & RmStatusStopped as u32 != 0
+                    })
+                });
+                if stopped || (answer.is_ok() && worker.process.has_exited() == Ok(true)) {
+                    ShutdownResult::Closed
+                } else {
+                    let reason = answer.err().map_or_else(
+                        || "Restart Manager did not confirm the target stopped".into(),
+                        rm_error,
+                    );
+                    if worker.process.has_exited() == Ok(false) {
+                        ShutdownResult::StillRunning(reason)
+                    } else {
+                        ShutdownResult::Unconfirmed(reason)
+                    }
+                }
+            });
+            drop(worker);
+            let _ = done.send(result.unwrap_or_else(|| {
+                ShutdownResult::Unconfirmed("Shutdown was cancelled before it started".into())
+            }));
+        })
+        .is_err()
+    {
+        return ShutdownResult::Unconfirmed("Windows could not start the shutdown worker".into());
+    }
+    match completed.recv_timeout(timeout) {
+        Ok(result) => return result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return ShutdownResult::Unresolved(
+                "The Restart Manager worker exited without an answer".into(),
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+    }
+    if !gate.cancel() {
+        return ShutdownResult::Unconfirmed("Shutdown was cancelled before it started".into());
+    }
+    let (sent, cancelled) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            let result = call.upgrade().map(|canceller| {
+                // SAFETY: a second thread in the same process can cancel this live session.
+                Win32Error::check(unsafe { RmCancelCurrentTask(canceller.session.handle) })
+            });
+            let _ = sent.send(result);
+        })
+        .is_ok();
+    // Windows offers a cancellation request, not a bounded join. The worker and canceller retain
+    // the session, PID pin and one broker-wide slot until both calls have returned.
+    let result = completed.recv_timeout(CANCEL_DRAIN);
+    let cancellation = match cancelled.try_recv() {
+        Ok(Some(Ok(()))) => "Windows accepted the cancellation request".into(),
+        Ok(Some(Err(error))) => format!("Windows rejected cancellation ({})", error.code()),
+        Ok(None) => "The worker finished before cancellation could be requested".into(),
+        Err(_) if !spawned => "Windows could not start the cancellation worker".into(),
+        Err(_) => "Windows has not answered the cancellation request".into(),
+    };
+    match result {
+        Ok(ShutdownResult::Closed) => ShutdownResult::Closed,
+        Ok(ShutdownResult::StillRunning(_)) => ShutdownResult::StillRunning(cancellation),
+        Ok(ShutdownResult::Unconfirmed(reason)) => {
+            ShutdownResult::Unconfirmed(format!("{reason}. {cancellation}"))
+        }
+        _ => ShutdownResult::Unresolved(format!(
+            "Restart Manager did not finish after its deadline. {cancellation}"
+        )),
+    }
 }
 
 fn rm_error(error: Win32Error) -> String {
@@ -473,6 +684,65 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancellation_before_worker_entry_prevents_the_windows_call() {
+        let gate = StartGate::default();
+        assert!(!gate.cancel());
+        assert_eq!(
+            gate.enter(|| panic!("cancelled worker called Windows")),
+            None::<()>
+        );
+    }
+
+    #[test]
+    fn the_writable_tree_token_boundary_checks_account_session_elevation_and_integrity() {
+        let me = "S-1-5-21-100-200-300-1001";
+        let other = "S-1-5-21-100-200-300-1002";
+        for (sid, session, elevated, integrity, expected) in [
+            (me, 2, false, 0x1000, true),
+            (me, 2, false, INTEGRITY_MEDIUM, true),
+            (me, 2, true, INTEGRITY_MEDIUM, false),
+            (me, 2, false, 0x3000, false),
+            (other, 2, false, INTEGRITY_MEDIUM, false),
+            (me, 3, false, INTEGRITY_MEDIUM, false),
+            ("S-1-5-18", 2, false, INTEGRITY_MEDIUM, false),
+        ] {
+            assert_eq!(
+                permitted_medium(sid, session, elevated, integrity, me, 2),
+                expected
+            );
+        }
+        assert!(!permitted_medium(
+            "S-1-5-18",
+            0,
+            false,
+            INTEGRITY_MEDIUM,
+            "S-1-5-18",
+            0
+        ));
+    }
+
+    #[test]
+    fn a_service_session_is_taken_from_the_verified_process_token() {
+        let process = ProcessHandle::current().unwrap();
+        let session = Token::of_process(&process).unwrap().session_id().unwrap();
+        let mut report = Locker {
+            pid: process.pid(),
+            start_time: process.creation_time().unwrap(),
+            app_name: "Sample".into(),
+            service_name: Some("SampleService".into()),
+            kind: LockerKind::Service,
+            restartable: false,
+            ts_session: None,
+            status: 0,
+        };
+        identify_holder(&mut report);
+        assert_eq!(report.ts_session, Some(session));
+        report.start_time += 1;
+        assert!(!identify_holder(&mut report));
+        assert_eq!(report.ts_session, None);
+    }
 
     /// A unique scratch directory under `std::env::temp_dir()`, removed on drop.
     struct Scratch(PathBuf);
