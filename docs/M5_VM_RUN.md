@@ -277,3 +277,24 @@ add it to `unresolved`. No delete-on-close or `cmd del` removal occurred in eith
 
 **Verdict: every check passes** (check 6's failed stop is closed by the 2026-12-03 reducer row). The watch default goes
 on in a separate commit (DECISIONS row "Watching defaults to off").
+
+### Rename follow-up after the rerun
+
+The raw run-1 `guest/probe-a/probe.rec` and the Windows-decoded run-3 broker `guest/broker/etlsum.json` show the
+same order for every rename in those workloads. Each row's three events share the same file key, process and thread.
+
+| Recording | `RenamePath` | `NameDelete` | `NameCreate` |
+|---|---|---|---|
+| Run 1, probe-a | `b.txt` | `a.txt` | `b.txt` |
+| Run 1, probe-a | `sub\b2.txt` | `b.txt` | `sub\b2.txt` |
+| Run 1, probe-a | `y.txt` | `x.txt` | `y.txt` |
+| Run 3, Notepad++ broker | `temCB40.tmp` at 16:10:20.8461349 | `NppShell.dll` at 16:10:20.8462774 | `temCB40.tmp` at 16:10:20.8462800 |
+
+In the probe, the original names came from earlier `NameCreate` events. The `NameDelete` arrived after the rename
+had used that source, so immediate invalidation is correct for the observed order. The broker rename had no earlier
+member `NameCreate` for the DLL. Its subsequent `NameDelete` is still used only for invalidation.
+
+The updated `vm-renames-links.rec` includes every `NameDelete` for its keys. It counts only `a.txt` and `x.txt`
+as cleared children. The reducer keeps `b.txt` and other intermediate destinations as internal moved-in paths.
+Later removal of such a path supplies no `cleared` evidence. The marks share the 4 MiB source cache budget and
+are never used as creation evidence or for process membership.

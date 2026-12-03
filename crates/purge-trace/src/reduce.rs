@@ -12,8 +12,8 @@
 //!   earlier member `NameCreate` supplies its name for the same file key and no intervening
 //!   notification invalidates it. A file, directory or key
 //!   counts only if the end-of-watch probe proves it absent ([`Reducer::finish`]). A value counts
-//!   when its `DeleteValueKey` succeeded. Removals of targets the tree created do not contribute to
-//!   `cleared`.
+//!   when its `DeleteValueKey` succeeded. A target the tree created or moved into place does not
+//!   contribute to `cleared` when it is removed later.
 //! - Known coverage limit: delete-on-close and `cmd del` can remove files without a `DeletePath`
 //!   event (VM build 26100.1742). Such removals are invisible to the watch.
 //!
@@ -33,8 +33,9 @@
 //!   [`TraceDoc::json_len_bound`]. `cleared` is filled first, up to [`MAX_TRACE_BYTES`] less
 //!   [`CREATED_RESERVE`], which is kept for `created`.
 //! - Memory: everything stored is charged to one budget (`store.rs`); past it the reducer counts
-//!   instead of storing and the trace is "watched with gaps". The optional rename source cache
-//!   has its own sub-limit and drops names without marking a gap.
+//!   instead of storing and the trace is "watched with gaps". Rename source names and moved-in
+//!   paths share a sub-limit. Source names can be discarded without marking a gap. If a moved-in
+//!   path cannot be kept, subsequent file removals are skipped and counted as gaps.
 //!
 //! # What is never looked at (T2)
 //!
@@ -67,7 +68,7 @@ use crate::tree::{Root, Rules, Tree};
 pub const MAX_TRACKED: usize = 4 * MAX_TRACE_ENTRIES;
 /// Most distinct removed paths and keys retained for end-of-watch existence probes.
 pub const MAX_REMOVALS: usize = 4_096;
-/// Most bytes of the shared budget that optional rename source names may use.
+/// Most bytes of the shared budget that rename source names and moved-in paths may use.
 pub const MAX_FILE_NAME_MEMORY: usize = 4 << 20;
 /// Bytes of [`MAX_TRACE_BYTES`] that `cleared` may not take: kept for `created` (review S4).
 pub const CREATED_RESERVE: usize = 1 << 20;
@@ -122,6 +123,13 @@ struct Removal {
     next: u32,
 }
 
+/// A rename destination kept only to exclude its later removal from `cleared`.
+#[derive(Debug)]
+struct MovedIn {
+    target: TraceTarget,
+    next: u32,
+}
+
 macro_rules! chained {
     ($($t:ty),*) => {$(
         impl Chained for $t {
@@ -134,7 +142,7 @@ macro_rules! chained {
         }
     )*};
 }
-chained!(Created, Container, Removal);
+chained!(Created, Container, Removal, MovedIn);
 
 /// Reduces one watch's events to its [`TraceDoc`].
 #[derive(Debug)]
@@ -152,6 +160,11 @@ pub struct Reducer {
     removals_ix: Index,
     /// Latest member `NameCreate` by kernel file key, charged to the shared budget.
     file_names: HashMap<u64, TraceTarget>,
+    moved_in: Vec<MovedIn>,
+    moved_in_ix: Index,
+    /// Subsequent file removals may be of a rename destination we could not retain.
+    untracked_moves: bool,
+    /// Shared charge for the source names and moved-in paths.
     file_name_bytes: usize,
     unparsed: u64,
     unresolved: u64,
@@ -177,6 +190,9 @@ impl Reducer {
             removals: Vec::new(),
             removals_ix: Index::default(),
             file_names: HashMap::new(),
+            moved_in: Vec::new(),
+            moved_in_ix: Index::default(),
+            untracked_moves: false,
             file_name_bytes: 0,
             unparsed: 0,
             unresolved: 0,
@@ -301,22 +317,26 @@ impl Reducer {
                     return;
                 }
                 let new = self.file_target(path.as_deref());
-                let Some(old) = old else {
-                    return;
-                };
-                if new.as_ref().is_some_and(|n| eq_fold(n.path(), old.path())) {
+                if let (Some(old), Some(new)) = (&old, &new)
+                    && eq_fold(old.path(), new.path())
+                {
                     return;
                 }
-                if self
-                    .created_ix
-                    .find(&self.created, false, old.path())
-                    .is_some()
-                {
-                    if let Some(new) = new {
-                        self.add_created(new, by);
+                if let Some(old) = old {
+                    if self
+                        .created_ix
+                        .find(&self.created, false, old.path())
+                        .is_some()
+                    {
+                        if let Some(new) = new {
+                            self.add_created(new, by);
+                        }
+                        return;
                     }
-                } else {
                     self.remove(old, by);
+                }
+                if let Some(new) = new {
+                    self.remember_moved_in(new);
                 }
             }
             Event::FileName { file_key, name } => {
@@ -324,11 +344,7 @@ impl Reducer {
                     return;
                 }
                 if let Some(target) = self.mapped_file(name.as_deref()) {
-                    let cost = Mem::cost(target.path());
-                    if cost <= MAX_FILE_NAME_MEMORY - self.file_name_bytes
-                        && self.mem.try_charge(cost)
-                    {
-                        self.file_name_bytes += cost;
+                    if self.charge_file_name(Mem::cost(target.path())) {
                         self.file_names.insert(file_key, target);
                     }
                 }
@@ -419,10 +435,54 @@ impl Reducer {
 
     fn take_file_name(&mut self, file_key: u64) -> Option<TraceTarget> {
         let target = self.file_names.remove(&file_key)?;
-        let cost = Mem::cost(target.path());
+        self.refund_file_names(Mem::cost(target.path()));
+        Some(target)
+    }
+
+    fn charge_file_name(&mut self, cost: usize) -> bool {
+        if cost > MAX_FILE_NAME_MEMORY - self.file_name_bytes || !self.mem.try_charge(cost) {
+            return false;
+        }
+        self.file_name_bytes += cost;
+        true
+    }
+
+    fn refund_file_names(&mut self, cost: usize) {
         self.file_name_bytes -= cost;
         self.mem.refund(cost);
-        Some(target)
+    }
+
+    fn remember_moved_in(&mut self, target: TraceTarget) {
+        if self.untracked_moves
+            || self
+                .moved_in_ix
+                .find(&self.moved_in, false, target.path())
+                .is_some()
+            || self
+                .created_ix
+                .find(&self.created, false, target.path())
+                .is_some()
+        {
+            return;
+        }
+        let cost = Mem::cost(target.path());
+        if !self.charge_file_name(cost) {
+            // Dropping optional sources can miss evidence. Dropping a moved-in path could make
+            // a later removal look like positive evidence, so give these paths priority.
+            let reclaimed = self
+                .file_names
+                .drain()
+                .map(|(_, t)| Mem::cost(t.path()))
+                .sum();
+            self.refund_file_names(reclaimed);
+            if !self.charge_file_name(cost) {
+                self.untracked_moves = true;
+                return;
+            }
+        }
+        let ix = self.moved_in.len() as u32;
+        let next = self.moved_in_ix.insert(false, target.path(), ix);
+        self.moved_in.push(MovedIn { target, next });
     }
 
     fn mapped_file(&self, name: Option<&str>) -> Option<TraceTarget> {
@@ -502,13 +562,18 @@ impl Reducer {
         Some(ix)
     }
 
-    /// `target` was removed (it counts at the end if it is gone then), unless the tree made it.
+    /// `target` counts at the end if absent and the tree did not create or move it into place.
     fn remove(&mut self, target: TraceTarget, by: Arc<str>) {
         let key = is_key(&target);
         if self
             .created_ix
             .find(&self.created, key, target.path())
             .is_some()
+            || (!key
+                && self
+                    .moved_in_ix
+                    .find(&self.moved_in, false, target.path())
+                    .is_some())
         {
             return;
         }
@@ -519,7 +584,7 @@ impl Reducer {
         {
             return;
         }
-        if self.removals.len() >= MAX_REMOVALS {
+        if (!key && self.untracked_moves) || self.removals.len() >= MAX_REMOVALS {
             self.over_removals = self.over_removals.saturating_add(1);
             return;
         }

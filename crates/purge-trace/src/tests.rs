@@ -486,6 +486,41 @@ fn renaming_a_preexisting_directory_cannot_admit_a_child_by_rule_b() {
 }
 
 #[test]
+fn deleting_a_rename_destination_counts_only_the_original_child() {
+    for moved in [r"Tool\app.dll.old", r"Temp\x.tmp"] {
+        let events = [
+            fixture::name(ROOT, 7, &v(r"Tool\app.dll")),
+            fixture::rename(ROOT, 7, &v(moved)),
+            fixture::name(ROOT, 7, &v(moved)),
+            fixture::delete(ROOT, 7, &v(&moved.to_ascii_uppercase())),
+        ];
+        let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+            assert_eq!(t.path(), r"C:\Tool\app.dll");
+            false
+        });
+        assert!(doc.created.is_empty());
+        assert_eq!(doc.cleared.len(), 1);
+        assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+        assert_eq!(doc.cleared[0].removed, 1);
+        assert_eq!(doc.validate(), Ok(()));
+    }
+}
+
+#[test]
+fn an_unknown_rename_source_still_marks_its_destination_as_moved_in() {
+    let dest = v(r"Temp\x.tmp");
+    let doc = run(
+        &[
+            fixture::rename(ROOT, 7, &dest),
+            fixture::delete(ROOT, 7, &dest),
+        ],
+        0,
+    );
+    assert!(doc.created.is_empty() && doc.cleared.is_empty());
+    assert_eq!(doc.state, TraceState::Watched);
+}
+
+#[test]
 fn name_notifications_invalidate_a_reused_file_key() {
     let key = 0xffff_b58d_1229_1170;
     let old = fixture::name(ROOT, key, &v(r"old\first-dir"));
@@ -648,11 +683,11 @@ fn vm_replay_keeps_rename_sources_and_creates_the_link() {
         .map(|c| c.target.path().strip_prefix(dir).unwrap())
         .collect();
     assert_eq!(paths, [r"\c.txt"]);
-    // The excerpt includes names and moves, with no CreateNewFile for any rename source.
-    assert_eq!(probes.into_inner(), ["a.txt", "b.txt", "x.txt"]);
+    // b.txt is the first rename's destination. Its next rename does not clear another child.
+    assert_eq!(probes.into_inner(), ["a.txt", "x.txt"]);
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].target.path(), dir);
-    assert_eq!(doc.cleared[0].removed, 3);
+    assert_eq!(doc.cleared[0].removed, 2);
 }
 
 #[test]
@@ -673,7 +708,9 @@ fn a_full_rename_source_cache_leaves_room_for_changes() {
     }
     assert!(reducer.memory_used() <= MAX_FILE_NAME_MEMORY);
     assert!(reducer.memory_used() + one_name > MAX_FILE_NAME_MEMORY);
-    reducer.push(&fixture::rename(ROOT, refused_key, &v(r"Tool\moved.dll")).raw());
+    // This destination costs at least as much as a cached source. It takes priority over
+    // those names when there is no room for both.
+    reducer.push(&fixture::rename(ROOT, refused_key, &long).raw());
     reducer.push(&fixture::new_file(ROOT, &v(r"Tool\new.dll"), false).raw());
     reducer.push(&fixture::delete(ROOT, 1, &v(r"Tool\old.dll")).raw());
     let doc = reducer.finish(0, &|t| {
@@ -685,6 +722,44 @@ fn a_full_rename_source_cache_leaves_room_for_changes() {
     assert_eq!(doc.created[0].target.path(), r"C:\Tool\new.dll");
     assert_eq!(doc.cleared.len(), 1);
     assert_eq!(doc.cleared[0].removed, 1);
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn a_full_moved_in_cache_cannot_overstate_file_removals() {
+    let mut reducer = Reducer::new(config());
+    let long = "x".repeat(30_000);
+    for i in 0..=MAX_FILE_NAME_MEMORY / long.len() {
+        let path = v(&format!(r"Temp\{long}{i}"));
+        reducer.push(&fixture::rename(ROOT, 1, &path).raw());
+    }
+    assert!(reducer.memory_used() <= MAX_FILE_NAME_MEMORY);
+    reducer.push(&fixture::delete(ROOT, 2, &v(r"Temp\gone")).raw());
+    reducer.push(&fixture::new_file(ROOT, &v(r"Temp\made"), false).raw());
+    reducer.push(
+        &fixture::key_open(
+            ROOT,
+            false,
+            0,
+            3,
+            2,
+            "",
+            r"\REGISTRY\MACHINE\SOFTWARE\Vendor\Key",
+        )
+        .raw(),
+    );
+    reducer.push(&fixture::key_delete(ROOT, 3, 0).raw());
+    let doc = reducer.finish(0, &|t| {
+        assert!(matches!(t, TraceTarget::RegKey { .. }));
+        false
+    });
+    assert_eq!(
+        (doc.state, doc.unresolved),
+        (TraceState::WatchedWithGaps, 1)
+    );
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"HKLM\SOFTWARE\Vendor");
     assert_eq!(doc.validate(), Ok(()));
 }
 

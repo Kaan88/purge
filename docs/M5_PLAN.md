@@ -149,13 +149,14 @@ admin-only fp store with the fingerprint.
   with how many direct children were removed. DeletePath of class 13 or 64 requests a removal regardless of
   ExtraInformation. RenamePath requests removal of its old name when an earlier member NameCreate supplied
   it for the same FileKey. A file, directory or key counts only when the end-of-watch probe proves it absent.
-  A value counts on successful DeleteValueKey. A child the tree created contributes no removal.
+  A value counts on successful DeleteValueKey. A child the tree created or moved into place contributes no removal.
 - On Windows build 26100.1742, delete-on-close and `cmd del` can remove files without logging DeletePath.
   This is a coverage limit of the watch. It does not raise a trace gap.
 - A canonical member NameCreate may be cached as the rename source. NameCreate and NameDelete from any
   process and foreign RenamePath events invalidate the previous name by file key. A member rename consumes
-  the cached name. The cache uses up to 4 MiB of the 64 MiB reducer budget and may decline an entry without
-  raising a gap. Target indexes store hashes and compare paths case-insensitively.
+  the cached name. Source names and internal moved-in paths share 4 MiB of the 64 MiB reducer budget. Moved-in
+  paths take priority. Sources may be dropped without a gap. If a moved-in path cannot be retained, later
+  file removals are skipped and counted as gaps. Target indexes store hashes and compare paths case-insensitively.
 - X-TRACE uses `cleared` as positive evidence only. It makes no inference from an absent entry.
   Gaps can only lower the applicable evidence tier.
 - Targets are in the engine's canonical spelling. `\Device\HarddiskVolumeN\…` is mapped through the drive table
