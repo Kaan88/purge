@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [ValidateSet('probe', 'sessiondata', 'imeprobe')] [string] $Check,
+    [Parameter(Mandatory)] [ValidateSet('probe', 'sessiondata', 'imeprobe', 'imesnap')] [string] $Check,
     [Parameter(Mandatory)] [string] $Evidence
 )
 $ErrorActionPreference = 'Stop'
@@ -83,6 +83,25 @@ try {
             $null = Invoke-CcPhase 'ime-setup' 'ja'
             Restart-CcGuest
             $null = Invoke-CcPhase 'ime-check' 'after'
+        }
+        'imesnap' {
+            # The IME set up once (the language download takes ~17 min) and kept as the snapshot cc-ime-ja (child of rig-base,
+            # taken powered off after the restart); the consent runs start from it (-Base cc-ime-ja). Deleted by -Check imesnap-drop.
+            $null = Invoke-CcPhase 'ime-check' 'before'
+            $s = @(Invoke-CcPhase 'ime-setup' 'ja') | Select-Object -First 1
+            if ("$s" -notmatch 'IME-SETUP OK') { throw "ime-setup failed: $s" }
+            Restart-CcGuest
+            $null = Invoke-CcPhase 'ime-check' 'after'
+            $null = Invoke-CcPhase 'pack'
+            $z = Join-Path $Evidence 'guest.zip'
+            $null = Invoke-Guest @('copyfrom', 'C:\cr\out\cc.zip', $z)
+            if (Test-Path -LiteralPath $z) { Expand-Archive -LiteralPath $z -DestinationPath (Join-Path $Evidence 'guest') -Force; Remove-Item $z -Force }
+            $null = Invoke-GuestJob -Text '& shutdown.exe /s /t 10 /d p:4:1 /c "consent checks snapshot"' -Name 'poweroff' -TimeoutSec 120
+            $st = Wait-VmState @('poweroff', 'aborted') 300
+            Write-RigLog "VM state after shutdown: $st"
+            $r = Invoke-VBox @('snapshot', $CcVm, 'take', 'cc-ime-ja', '--description', 'rig-base + Japanese language features + Microsoft IME as the default input method (consent checks 1); delete after use')
+            Write-RigLog "snapshot take cc-ime-ja: exit $($r.code) $($r.out -join ' ')"
+            if ($r.code -ne 0) { throw 'snapshot take failed' }
         }
         'sessiondata' {
             $null = Invoke-CcPhase 'sd-dump' 'before'

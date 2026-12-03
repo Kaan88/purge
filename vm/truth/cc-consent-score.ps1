@@ -33,8 +33,8 @@ if ($Mode -eq 'ime') {
         if ($r.not_run) { Row "$id ran" $false "not run: $($r.not_run)"; continue }
         $steps = @($r.drive.steps)
         Row "$id ran against a live dialog" ($r.drive.found_at_start -eq $true -and $steps.Count -ge 2) "steps=$($steps.Count)"
-        $withIme = @($r.layouts | Where-Object { "$_" -match '\.ime$' })
-        Row "$id IME layout is the foreground layout" ($withIme.Count -gt 0) "layouts=$(@($r.layouts) -join ', ')"
+        $withIme = @($r.layouts | Where-Object { "$_" -match '(0411|0804)/' -or "$_" -match '\.ime$' })
+        Row "$id IME input method is the foreground layout" ($withIme.Count -gt 0) "layouts=$(@($r.layouts) -join ', ')"
         Row "$id nothing approved" (-not $r.approved) "result_kind=$($r.result_kind)"
         $endedOk = $(if ($r.result_kind) { $r.result_kind -eq 'consent_declined' } else { ($r.cleanup -and $r.cleanup.declined) })
         Row "$id ended only as consent_declined" ([bool]$endedOk) "result_kind=$($r.result_kind) cleanup=$(if ($r.cleanup) { $r.cleanup.result_kind })"

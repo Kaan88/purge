@@ -456,7 +456,7 @@ function Start-M3Sec([string]$Fixture) {
     if ("$b" -notmatch '^M3S BUILD OK') { throw "the guest build of m3sec.exe failed: $b" }
     $i = @(Invoke-M3SecPhase 'install' $Fixture -WaitSec 600) | Select-Object -First 1
     if ("$i" -notmatch '^M3S INSTALL OK') { throw "install failed: $i" }
-    if ($M3.ime) { Initialize-M3Ime $M3.ime }
+    if ($M3.ime -and $M3.base) { $null = Invoke-M3SecPhase 'ime-check' 'snapshot' -WaitSec 120 } elseif ($M3.ime) { Initialize-M3Ime $M3.ime }
     $base
 }
 

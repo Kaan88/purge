@@ -11,7 +11,7 @@
   m3-consent-ime; dpi-<ui> -> rig-m3.ps1 -Mode m3-consent-dpi.
 #>
 param(
-    [Parameter(Mandatory)] [ValidateSet('probe', 'sessiondata', 'imeprobe', 'ime-taskdialog', 'ime-toolkit', 'ime-attack', 'dpi-taskdialog', 'dpi-toolkit')] [string] $Run,
+    [Parameter(Mandatory)] [ValidateSet('probe', 'sessiondata', 'imeprobe', 'imesnap', 'ime-taskdialog', 'ime-toolkit', 'ime-attack', 'dpi-taskdialog', 'dpi-toolkit')] [string] $Run,
     [string] $Name = '',
     [string] $ImeLayout = 'ja',
     [string] $Monitors = '2',
@@ -40,11 +40,12 @@ foreach ($l in Get-Content (Join-Path $bins 'SHA256SUMS')) {
 $log = "$root\$Name.log"
 switch -Wildcard ($Run) {
     'probe' { & .\vm\rig-consent-checks.ps1 -Check probe -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
+    'imesnap' { & .\vm\rig-consent-checks.ps1 -Check imesnap -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
     'imeprobe' { & .\vm\rig-consent-checks.ps1 -Check imeprobe -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
     'sessiondata' { & .\vm\rig-consent-checks.ps1 -Check sessiondata -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
-    'ime-taskdialog' { & .\vm\rig-m3.ps1 -Mode m3-consent -ConsentUi taskdialog -ImeLayout $ImeLayout -ReleaseBroker -Engine "$bins\purge-engine.exe" -Broker "$bins\purge-broker.exe" -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
-    'ime-toolkit' { & .\vm\rig-m3.ps1 -Mode m3-consent -ConsentUi toolkit -ImeLayout $ImeLayout -ReleaseBroker -Engine "$bins\purge-engine.exe" -Broker "$bins\purge-broker.exe" -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
-    'ime-attack' { & .\vm\rig-m3.ps1 -Mode m3-consent-ime -ImeLayout $ImeLayout -ReleaseBroker -Engine "$bins\purge-engine.exe" -Broker "$bins\purge-broker.exe" -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
+    'ime-taskdialog' { & .\vm\rig-m3.ps1 -Mode m3-consent -ConsentUi taskdialog -ImeLayout $ImeLayout -Base cc-ime-ja -ReleaseBroker -Engine "$bins\purge-engine.exe" -Broker "$bins\purge-broker.exe" -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
+    'ime-toolkit' { & .\vm\rig-m3.ps1 -Mode m3-consent -ConsentUi toolkit -ImeLayout $ImeLayout -Base cc-ime-ja -ReleaseBroker -Engine "$bins\purge-engine.exe" -Broker "$bins\purge-broker.exe" -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
+    'ime-attack' { & .\vm\rig-m3.ps1 -Mode m3-consent-ime -ImeLayout $ImeLayout -Base cc-ime-ja -ReleaseBroker -Engine "$bins\purge-engine.exe" -Broker "$bins\purge-broker.exe" -Evidence $ev *>> $log; "rig exit $LASTEXITCODE" | Out-File $log -Append }
     'dpi-*' {
         $ui = $Run.Substring(4)
         & .\vm\rig-m3.ps1 -Mode m3-consent-dpi -ConsentUi $ui -MonitorCount ([int]$Monitors) -Scales $Scales -ReleaseBroker -Engine "$bins\purge-engine.exe" -Broker "$bins\purge-broker.exe" -Evidence $ev *>> $log
