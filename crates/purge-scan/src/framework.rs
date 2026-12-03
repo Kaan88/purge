@@ -764,7 +764,6 @@ impl<'a> ScanCtx<'a> {
                         candidate.target
                     ),
                 );
-                continue;
             }
             // A candidate of a co-removed product is judged as that product's: its paths and
             // ids are the product's, not the app's (`reg_software::common::for_each_app`).
@@ -809,22 +808,32 @@ impl<'a> ScanCtx<'a> {
         sealed
     }
 
-    /// Binds a fresh read only if it agrees with the scanner's observation. A directory listing
-    /// can supply the kind without the identity. Metadata opens the path itself, including links.
+    /// Binds a fresh read only if it agrees with the scanner's observation. Otherwise the path
+    /// remains report-only so its objections reach ancestor checks. Metadata opens the path itself,
+    /// including links.
     fn seal_path(&self, candidate: &mut Candidate) -> bool {
         let Target::Path { path } = &candidate.target else {
             return true;
         };
         let expected_kind = candidate.path_kind();
         let Ok(meta) = self.fs.metadata(path) else {
-            return candidate.action == Action::ReportOnly || expected_kind.is_none();
+            if expected_kind.is_none() && candidate.item_fp.is_none() {
+                return true;
+            }
+            candidate.mark_path_conflict();
+            return false;
         };
         let (kind, fp) = path_observation(&meta);
-        if expected_kind.is_some_and(|expected| expected != kind)
+        let changed_kind = expected_kind.is_some_and(|expected| expected != kind);
+        if changed_kind
             || candidate
                 .item_fp
                 .is_some_and(|expected| Some(expected) != fp)
         {
+            candidate.mark_path_conflict();
+            if changed_kind {
+                candidate.path_kind = None;
+            }
             return false;
         }
         candidate.path_kind = Some(kind);

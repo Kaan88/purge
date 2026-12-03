@@ -3211,13 +3211,6 @@ fn run_scan_threads<'scope, 'env>(
         ));
     }
     candidates.extend(in_other_profiles);
-    // M4-KB-MATCH: the packs add rows only where no scanner has one, and their protective rules
-    // mark or block the candidates of every scanner.
-    purge_scan::x_kb::settle(&ctx, &mut candidates);
-    // Display only: the readable name and the program of every service, task and firewall rule
-    // candidate (M3-ENGINE-OUT). Outside the plan hash and the plan itself.
-    attach_object_display(&mut candidates, &ext.sysobj, &env);
-
     // Decide, collapse, emit.
     let deny = DenyList::compile(&guard);
     if let Some(why) = deny.invalid() {
@@ -3250,9 +3243,10 @@ fn run_scan_threads<'scope, 'env>(
         // Exact is believed only with the shipped baseline of its own Windows in hand.
         baseline_trust,
     };
-    // Settle before counting, checking ids and saving raw candidates for the caller. The plan
-    // merge also settles its input for callers that don't go through this pipeline.
-    settle_trace(&mut candidates, &decide);
+    settle_scanner_candidates(&ctx, &decide, &mut candidates);
+    // Display only: the readable name and the program of every service, task and firewall rule
+    // candidate (M3-ENGINE-OUT). Outside the plan hash and the plan itself.
+    attach_object_display(&mut candidates, &ext.sysobj, &env);
     if let Some((id, count)) = per_scanner.last_mut()
         && *id == purge_scan::x_trace::ID
     {
@@ -3304,6 +3298,16 @@ fn run_scan_threads<'scope, 'env>(
         baseline_trust,
         context,
     })
+}
+
+/// Settles duplicate and protective observations before checking ids and saving raw candidates.
+fn settle_scanner_candidates(
+    ctx: &ScanCtx<'_>,
+    decide: &DecideCtx<'_>,
+    candidates: &mut Vec<Candidate>,
+) {
+    purge_scan::x_kb::settle(ctx, candidates);
+    settle_trace(candidates, decide);
 }
 
 /// The program text of `program`, for display: a resolved file, or the raw text when it could not be
@@ -6201,5 +6205,116 @@ mod tests {
         assert_eq!(kr.detail.get("pack"), Some("mozilla-firefox"));
         assert_eq!(kr.detail.get("pack_version"), Some("2"));
         assert!(kb_rows(&probe).is_empty());
+    }
+
+    #[test]
+    fn pipeline_keeps_conflicting_kb_duplicates_as_descendant_objections() {
+        use purge_model::exec::op::FileIdHex;
+        use purge_model::{
+            Action, Band, Category, Evidence, EvidenceKind, PathKind, Scope, SourceTrust,
+        };
+
+        const ROOT: &str = r"C:\ProgramData\Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38";
+        let updates = format!(r"{ROOT}\updates");
+        let fixture = probe_machine().dir(&updates).build();
+        let sources = sources(&fixture);
+        let settings = Settings {
+            retain_scan_context: true,
+            ..Settings::default()
+        };
+        let mut fp = harvest(sources, "Probe", Kb::shipped(), &settings, &mut |_| {})
+            .unwrap()
+            .report
+            .fingerprint;
+        fp.app.display_name = "Mozilla Firefox (x64 en-US)".into();
+        fp.identity.vendors = vec!["Mozilla".into()];
+        let scanned = scan(sources, &fp, ScanMode::Forced, None, &settings, &mut |_| {}).unwrap();
+        let context = scanned.context.as_ref().unwrap();
+        let scan_ctx = context.scan(sources, &fp);
+        let decide_ctx = DecideCtx {
+            mode: ScanMode::Post,
+            verify_gone: VerifyGone::new(true, true, true),
+            ..context.decide(&fp.user_sid)
+        };
+        let child_target = Target::Path { path: updates };
+        let mut kb = scanned
+            .candidates
+            .into_iter()
+            .find(|c| c.target == child_target && c.scanner == purge_scan::x_kb::ID)
+            .expect("the matching pack offers its update directory");
+        assert_eq!(kb.path_kind(), Some(PathKind::Directory));
+        kb.blockers.push(Blocker::TrustedInstallerOwned);
+        let mut ordinary = scan_ctx
+            .candidate(
+                "FS-APPDATA",
+                child_target,
+                Action::Quarantine,
+                Category::UserData,
+            )
+            .build();
+        ordinary.path_kind = kb.path_kind;
+        ordinary.item_fp = kb.item_fp;
+        ordinary.blockers.push(Blocker::UserData);
+        let mut compatible = vec![ordinary.clone(), kb.clone()];
+        settle_scanner_candidates(&scan_ctx, &decide_ctx, &mut compatible);
+        assert_eq!(
+            compatible.len(),
+            1,
+            "the agreeing duplicate is still suppressed"
+        );
+        assert_eq!(compatible[0].scanner, ordinary.scanner);
+
+        let mut parent = scan_ctx
+            .candidate(
+                "FS-INSTALLDIR",
+                Target::Path { path: ROOT.into() },
+                Action::Quarantine,
+                Category::AppFiles,
+            )
+            .build();
+        parent.evidence.push(
+            Evidence::new(
+                EvidenceKind::InsideInstallRoot,
+                Scope::Path,
+                SourceTrust::AdminOnly,
+                "install",
+            )
+            .unwrap(),
+        );
+        let initial = build("firefox", vec![parent.clone()], &decide_ctx);
+        let initial = initial.scan.items[0].decision.as_ref().unwrap();
+        assert_eq!((initial.band, initial.preselected), (Band::Safe, true));
+
+        let mut file = ordinary.clone();
+        file.path_kind = Some(PathKind::File);
+        ordinary.set_item_fp(FileIdHex([1; 16]), 17);
+        for peer in [file, ordinary] {
+            for mut order in [
+                vec![parent.clone(), peer.clone(), kb.clone()],
+                vec![kb.clone(), peer.clone(), parent.clone()],
+            ] {
+                settle_scanner_candidates(&scan_ctx, &decide_ctx, &mut order);
+                let child_count = order
+                    .iter()
+                    .filter(|c| c.target == kb.target && c.has_path_conflict())
+                    .count();
+                assert_eq!(child_count, 2, "{order:?}");
+                let scan = build("firefox", order, &decide_ctx).scan;
+                assert_eq!(scan.items.len(), 2, "{scan:?}");
+                assert!(scan.absorbed.is_empty());
+                let child = scan.items.iter().find(|c| c.target == kb.target).unwrap();
+                assert!(child.has_path_conflict());
+                assert!(child.blockers.contains(&Blocker::UserData));
+                assert!(child.blockers.contains(&Blocker::TrustedInstallerOwned));
+                let parent = scan
+                    .items
+                    .iter()
+                    .find(|c| c.target == parent.target)
+                    .unwrap();
+                let verdict = parent.decision.as_ref().unwrap();
+                assert_ne!(verdict.band, Band::Safe);
+                assert!(!verdict.preselected);
+            }
+        }
     }
 }

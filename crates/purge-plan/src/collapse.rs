@@ -12,6 +12,8 @@
 //! A delete-if-empty parent removes nothing but itself, so it absorbs nothing.
 //!
 //! 1. **Objections first.** A would-be absorbing parent is checked against every descendant at any depth:
+//!    - a report-only path with conflicting observations keeps every whole-tree ancestor out of
+//!      Safe with `ChangedSinceScan`, even if the path was found only by the watch;
 //!    - a **Blocked** descendant whose blocker names another owner (`ReferencedByOtherApp`,
 //!      `InsideOtherApp`, `ContainsOtherApp`, `OwnedByInstalledMsi`, and M4's `OtherProfile`, whose owner
 //!      is another user) gives the parent the hard blocker `ContainsOtherApp`, so the parent is Blocked
@@ -205,12 +207,16 @@ fn objections(decided: &[Candidate]) -> Vec<(usize, Vec<Blocker>)> {
         let mut unmatched: u32 = 0;
         let mut blockers: Vec<Blocker> = Vec::new();
         for (ci, child) in decided.iter().enumerate() {
-            // A place listed only by the watch cannot change what another scanner established.
+            let conflict = child.has_path_conflict();
+            // An ordinary watch suggestion cannot change what another scanner established.
             if ci == pi
-                || child.scanner == TRACE_SCANNER
+                || (child.scanner == TRACE_SCANNER && !conflict)
                 || !nests_in(&child.target, &parent.target)
             {
                 continue;
+            }
+            if conflict && !blockers.contains(&Blocker::ChangedSinceScan) {
+                blockers.push(Blocker::ChangedSinceScan);
             }
             match objection(child) {
                 Objection::None => {}

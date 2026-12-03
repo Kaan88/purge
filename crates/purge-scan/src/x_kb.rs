@@ -39,9 +39,8 @@
 //! at most Likely, and X-KB is in `UNVALIDATED_SCANNERS` (I5). So no `leftovers` or
 //! `parent_if_empty` rule makes anything Safe or ticked, in any mode (I6), even a delete-if-empty
 //! container the rest of the plan empties (`EmptyAfterPlan`, `purge-plan/tests/m4_kb.rs`). This
-//! does not cover `vendor_aliases` (above). A pack only adds rows that **no other scanner** found
-//! ([`settle`]): the row of another scanner on the same target is left exactly as that scanner made
-//! it.
+//! does not cover `vendor_aliases` (above). A pack adds its own rows where another scanner has no
+//! candidate. Conflicting filesystem observations are kept as report-only ([`settle`]).
 //!
 //! The dedupe is by target, whatever the action: when another scanner has only a delete-if-empty
 //! row on a target the pack names as a leftover (quarantine), the pack's quarantine row is dropped
@@ -564,8 +563,8 @@ fn guarded<'p>(ctx: &ScanCtx<'_>, packs: &[&'p Pack]) -> Vec<Guarded<'p>> {
 /// The last step of X-KB, run by the pipeline once over the candidates of every scanner, after the
 /// catalog (see the module docs):
 ///
-/// 1. a candidate of X-KB on a target another scanner has a candidate on is dropped: the pack adds
-///    rows, it never changes one (a merged `Signature` origin would lower the other scanner's row);
+/// 1. compatible X-KB duplicates are suppressed (a merged `Signature` origin would lower the
+///    other scanner's row). Conflicting path observations are kept for a report-only merge;
 /// 2. the `user_data` and `protect` rules of the packs that apply mark or block candidates of any
 ///    scanner.
 ///
@@ -578,19 +577,38 @@ pub fn settle(ctx: &ScanCtx<'_>, candidates: &mut Vec<Candidate>) {
     if applying.is_empty() {
         return;
     }
-    let others: Vec<Target> = candidates
+    let others: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| c.scanner != ID && c.scanner != purge_policy::band::TRACE_SCANNER)
+        .collect();
+    let conflicts: Vec<Target> = candidates
+        .iter()
+        .filter(|c| c.scanner == ID)
+        .filter(|c| {
+            others.iter().any(|other| {
+                ctx.same_target(&other.target, &c.target) && c.path_observation_conflicts(other)
+            })
+        })
         .map(|c| c.target.clone())
         .collect();
-    candidates.retain(|c| c.scanner != ID || !others.iter().any(|t| ctx.same_target(t, &c.target)));
+    let other_targets: Vec<Target> = others.into_iter().map(|c| c.target.clone()).collect();
+    let conflicts_at = |candidate: &Candidate| {
+        conflicts
+            .iter()
+            .any(|target| ctx.same_target(target, &candidate.target))
+    };
+    candidates.retain(|c| {
+        c.scanner != ID
+            || conflicts_at(c)
+            || !other_targets.iter().any(|t| ctx.same_target(t, &c.target))
+    });
     let guarded = guarded(ctx, &applying);
-    if guarded.is_empty() {
-        return;
-    }
     for candidate in candidates.iter_mut() {
         for g in &guarded {
             apply(ctx, g, candidate);
+        }
+        if conflicts_at(candidate) {
+            candidate.mark_path_conflict();
         }
     }
 }

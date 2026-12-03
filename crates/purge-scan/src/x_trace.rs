@@ -122,9 +122,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_replacement_between_location_sizing_and_identity_sealing() {
-        use purge_model::PathKind;
+    fn retains_a_conflicting_child_when_a_path_changes_during_sealing() {
         use purge_model::exec::op::FileIdHex;
+        use purge_model::{Evidence, PathKind, Scope};
         use purge_source::filesystem::FileSystemSource;
         use purge_source::types::FILE_ATTRIBUTE_DIRECTORY;
 
@@ -146,19 +146,23 @@ mod tests {
             }
         }
 
-        let mut fixture = Fixture::builder().file(FILE, 10).build();
-        let mut original = fixture.metadata(FILE).unwrap();
+        const PARENT: &str = r"C:\Program Files\Acme";
+        const CHILD: &str = r"C:\Program Files\Acme\profile.bin";
+        let mut fixture = Fixture::builder().file(CHILD, 10).build();
+        let mut original = fixture.metadata(CHILD).unwrap();
         original.file_id = Some(1);
         original.volume_serial = Some(17);
-        fixture.set_meta(FILE, original);
+        fixture.set_meta(CHILD, original);
         let mut world = World::new(fixture);
-        world.fp.trace = Some(watched(&[path(FILE)], &[]));
+        world.fp.trace = Some(watched(&[path(CHILD)], &[]));
         let found = scan(&world, ScanMode::Post);
         let [file] = found.as_slice() else {
             panic!("{found:?}")
         };
         assert_eq!(file.path_kind(), Some(PathKind::File));
         assert_eq!(file.size_bytes, Some(10));
+        assert_eq!(file.category, Category::UserData);
+        assert!(file.blockers.contains(&Blocker::UserData));
         assert!(
             file.item_fp
                 .unwrap()
@@ -166,6 +170,30 @@ mod tests {
         );
 
         let app = AppIdentityView::from_fingerprint(&world.fp, &world.env);
+        let mut parent = world
+            .ctx()
+            .candidate(
+                "FS-INSTALLDIR",
+                path(PARENT).to_target(),
+                Action::Quarantine,
+                Category::AppFiles,
+            )
+            .build();
+        parent.evidence.push(
+            Evidence::new(
+                EvidenceKind::InsideInstallRoot,
+                Scope::Path,
+                SourceTrust::AdminOnly,
+                "install",
+            )
+            .unwrap(),
+        );
+        let deny = DenyList::compile(&world.guard);
+        let mut decide_ctx = DecideCtx::new(&deny, ScanMode::Post, world.verify_gone.unwrap());
+        decide_ctx.user_sid = Some(&world.fp.user_sid);
+        let initial = decide(vec![parent.clone()], &decide_ctx);
+        let initial = initial[0].decision.as_ref().unwrap();
+        assert_eq!((initial.band, initial.preselected), (Band::Safe, true));
         for (attrs, id) in [
             (FILE_ATTRIBUTE_DIRECTORY, 2),
             (FILE_ATTRIBUTE_DIRECTORY, 1),
@@ -173,7 +201,7 @@ mod tests {
         ] {
             let mut after = world.fixture.clone();
             after.set_meta(
-                FILE,
+                CHILD,
                 purge_source::types::FileMeta {
                     attrs,
                     file_id: Some(id),
@@ -185,7 +213,25 @@ mod tests {
                 ..world.ctx()
             };
             let found = ctx.run(&Before(&world.fixture), &app);
-            assert!(found.is_empty(), "{found:?}");
+            let [child] = found.as_slice() else {
+                panic!("{found:?}")
+            };
+            assert!(child.has_path_conflict());
+            assert_eq!(child.item_fp, None);
+            assert_eq!(child.category, Category::UserData);
+            assert!(child.blockers.contains(&Blocker::UserData));
+            for order in [
+                vec![parent.clone(), child.clone()],
+                vec![child.clone(), parent.clone()],
+            ] {
+                let out = collapse(decide(order, &decide_ctx), &decide_ctx);
+                assert_eq!(out.top.len(), 2, "{out:?}");
+                assert!(out.absorbed.is_empty());
+                let parent = out.top.iter().find(|c| c.target == parent.target).unwrap();
+                let decision = parent.decision.as_ref().unwrap();
+                assert_ne!(decision.band, Band::Safe);
+                assert!(!decision.preselected);
+            }
         }
     }
 

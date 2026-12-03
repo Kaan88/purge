@@ -278,6 +278,36 @@ impl Candidate {
             .or_else(|| (self.action == Action::RemoveDirIfEmpty).then_some(PathKind::Directory))
     }
 
+    /// Whether inconsistent observations made this path report-only.
+    pub fn has_path_conflict(&self) -> bool {
+        matches!(self.target, Target::Path { .. })
+            && self.action == Action::ReportOnly
+            && self.blockers.contains(&Blocker::ChangedSinceScan)
+    }
+
+    /// Whether two observations of the same target disagree about its kind or identity.
+    /// An observation already marked as conflicting stays conflicting in later merges.
+    pub fn path_observation_conflicts(&self, other: &Self) -> bool {
+        matches!(
+            (&self.target, &other.target),
+            (Target::Path { .. }, Target::Path { .. })
+        ) && (self.has_path_conflict()
+            || other.has_path_conflict()
+            || self.item_fp != other.item_fp
+            || matches!((self.path_kind(), other.path_kind()), (Some(a), Some(b)) if a != b))
+    }
+
+    /// Keeps a conflicting path visible with its objections and removes its authority to act.
+    pub fn mark_path_conflict(&mut self) {
+        self.path_kind = self.path_kind();
+        self.action = Action::ReportOnly;
+        self.item_fp = None;
+        self.decision = None;
+        if !self.blockers.contains(&Blocker::ChangedSinceScan) {
+            self.blockers.push(Blocker::ChangedSinceScan);
+        }
+    }
+
     /// Records the scan-time identity of a path item ([`Candidate::item_fp`]). Does nothing for any other
     /// target, which has no file identity.
     pub fn set_item_fp(&mut self, file_id: FileIdHex, volume_serial: u64) {
