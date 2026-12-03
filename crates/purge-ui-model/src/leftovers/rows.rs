@@ -508,7 +508,10 @@ impl LeftoversModel {
         let kinds = |kinds: &[ItemKind]| chosen.iter().filter(|i| kinds.contains(&i.kind)).count();
         let mut parts = vec![bytes.clone()];
         for (n, (one, many)) in [
-            (kinds(&[ItemKind::File, ItemKind::Folder]), text::FILE_ITEM),
+            (
+                kinds(&[ItemKind::File, ItemKind::Folder, ItemKind::Unknown]),
+                text::FILE_ITEM,
+            ),
             (
                 kinds(&[
                     ItemKind::RegistryKey,

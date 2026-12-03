@@ -632,6 +632,12 @@ fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
             message: "Shown only: Purge does not remove this kind of item.".to_owned(),
         });
     }
+    if candidate.action == Action::RemoveDirIfEmpty {
+        warnings.push(Warning {
+            code: row_mark::REMOVE_IF_EMPTY.into(),
+            message: "Removed only if empty.".into(),
+        });
+    }
     // I5 (M4): found by a scanner or a location without rig coverage yet, so at most Likely.
     if let Some(note) = purge_policy::band::new_scanner_note(candidate) {
         warnings.push(Warning {
@@ -679,13 +685,14 @@ const TIDY_UP_SCANNER: &str = "X-SYSTIDY";
 /// What kind of item a candidate is, for display.
 pub(crate) fn item_kind(candidate: &Candidate) -> ItemKind {
     match &candidate.target {
-        Target::Path { .. } => {
-            if candidate.path_kind() == Some(purge_model::PathKind::Directory) {
+        Target::Path { .. } => match candidate.path_kind() {
+            Some(purge_model::PathKind::Directory) => ItemKind::Folder,
+            Some(purge_model::PathKind::File) => ItemKind::File,
+            None if candidate.child_count.is_some() && !candidate.has_path_conflict() => {
                 ItemKind::Folder
-            } else {
-                ItemKind::File
             }
-        }
+            None => ItemKind::Unknown,
+        },
         Target::RegKey { .. } => ItemKind::RegistryKey,
         Target::RegValue { .. } | Target::RegValueChanged { .. } => ItemKind::RegistryValue,
         Target::RegMultiSzSegment { .. } => ItemKind::RegistryData,
@@ -783,6 +790,19 @@ mod tests {
             path: r"C:\Empty".into(),
         };
         assert_eq!(row(&item).kind, ItemKind::Folder);
+    }
+
+    #[test]
+    fn a_path_without_a_recorded_kind_is_unknown_unless_it_has_a_legacy_count() {
+        let mut item = candidate(Action::Quarantine);
+        item.target = Target::Path {
+            path: r"C:\Vendor\old".into(),
+        };
+        assert_eq!(row(&item).kind, ItemKind::Unknown);
+        item.child_count = Some(1);
+        assert_eq!(row(&item).kind, ItemKind::Folder);
+        item.mark_path_conflict();
+        assert_eq!(row(&item).kind, ItemKind::Unknown);
     }
 
     #[test]

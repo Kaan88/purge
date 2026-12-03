@@ -280,6 +280,7 @@ fn kind_words(kind: ItemKind) -> &'static str {
         ItemKind::FirewallRule => "Firewall rule",
         ItemKind::Package => "Package",
         ItemKind::File => "File",
+        ItemKind::Unknown => "File or folder",
     }
 }
 

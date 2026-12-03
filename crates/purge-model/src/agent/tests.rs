@@ -1014,6 +1014,7 @@ fn every_blocker_kind_is_listed() {
         BaselineInferred,
         OtherProfile { user: s() },
         ContainsPathConflict,
+        KeepRule { descendant: true },
     ];
     let names: Vec<&str> = all.iter().map(Blocker::name).collect();
     assert_eq!(names, BLOCKER_KINDS);

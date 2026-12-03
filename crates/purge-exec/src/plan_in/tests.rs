@@ -660,6 +660,32 @@ fn explicitly_selecting_a_tree_over_a_soft_blocked_path_conflict_is_refused() {
 }
 
 #[test]
+fn keep_rules_block_an_ancestor_and_protect_an_absorbed_child_at_binding() {
+    let mut parent = safe("tree", path(r"C:\Vendor"), Action::Quarantine);
+    let child = safe("kept", path(r"C:\Vendor\data\keep.db"), Action::Quarantine);
+    parent.children.push(child.id.clone());
+    let mut scan = scan_doc(vec![parent.clone()], vec![child]);
+    purge_plan::emit::apply_keep_rules(&mut scan, |c| c.id == cid("kept"), |_| false);
+    let tree = &scan.items[0];
+    assert_eq!(tree.decision.as_ref().unwrap().band, Band::Blocked);
+    assert!(
+        tree.blockers
+            .contains(&Blocker::KeepRule { descendant: true })
+    );
+    assert_eq!(
+        not_selectable(bind(&request(&scan, ids(&["tree"])))),
+        NotSelectable::HardBlocker(Blocker::KeepRule { descendant: true }),
+    );
+    // A prebuilt plan that only marks the kept child is refused by the guard as well.
+    scan.items[0] = parent;
+    rehash(&mut scan);
+    assert_eq!(
+        not_selectable(bind(&request(&scan, ids(&["tree"])))),
+        NotSelectable::ProtectedDescendant(Blocker::KeepRule { descendant: true }),
+    );
+}
+
+#[test]
 fn the_inner_item_must_come_first() {
     let inner = safe("file", path(r"C:\Vendor\a.txt"), Action::Quarantine);
     let outer = safe("dir", path(r"C:\Vendor"), Action::RemoveDirIfEmpty);

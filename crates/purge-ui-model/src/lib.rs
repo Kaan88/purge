@@ -4,7 +4,7 @@
 pub mod assist;
 pub mod broker_link;
 mod call_error;
-mod casefold;
+use purge_rpc::casefold;
 pub mod history;
 pub mod info_bar;
 pub mod keep;

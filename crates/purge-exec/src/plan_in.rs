@@ -248,6 +248,13 @@ impl std::fmt::Display for NotSelectable {
         match self {
             NotSelectable::Undecided => f.write_str("the plan never decided it"),
             NotSelectable::Blocked => f.write_str("it is in the Blocked band"),
+            NotSelectable::HardBlocker(Blocker::KeepRule { descendant: false }) => {
+                f.write_str("an Always keep rule covers this item")
+            }
+            NotSelectable::HardBlocker(Blocker::KeepRule { descendant: true })
+            | NotSelectable::ProtectedDescendant(Blocker::KeepRule { .. }) => {
+                f.write_str("it contains an item covered by an Always keep rule")
+            }
             NotSelectable::HardBlocker(blocker) => write!(f, "it is blocked: {blocker:?}"),
             NotSelectable::ReportOnly => f.write_str("it is report-only"),
             NotSelectable::Unresolvable(mismatch) => write!(f, "{mismatch}"),
@@ -833,6 +840,13 @@ fn selectable(
         .decision
         .as_ref()
         .ok_or(NotSelectable::Undecided)?;
+    if let Some(rule) = candidate
+        .blockers
+        .iter()
+        .find(|b| matches!(b, Blocker::KeepRule { .. }))
+    {
+        return Err(NotSelectable::HardBlocker(rule.clone()));
+    }
     if decision.band == Band::Blocked {
         return Err(NotSelectable::Blocked);
     }

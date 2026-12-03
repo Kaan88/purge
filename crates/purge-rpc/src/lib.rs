@@ -21,8 +21,10 @@
 //! are M6's ([`assist`]).
 
 pub mod assist;
+pub mod casefold;
 pub mod error;
 pub mod frame;
+pub mod keep;
 pub mod methods;
 pub mod sets;
 pub mod table;
@@ -629,6 +631,7 @@ mod api_tests {
                     scan_id: scan(),
                     selected: ne(vec![cand(1), cand(2)]),
                     allow_irreversible: true,
+                    keep_rules: Vec::new(),
                 })),
             );
             put(
@@ -636,6 +639,7 @@ mod api_tests {
                 v(PlanCreateParams::Preselected(PlanPreselectedParams {
                     scan_id: scan(),
                     preselected: True,
+                    keep_rules: Vec::new(),
                 })),
             );
             put(
@@ -1831,7 +1835,7 @@ mod api_tests {
 
     /// The names of the types a broker request may hold besides integers, booleans and enums. Each is a
     /// string of one fixed form, checked when read.
-    const ID_TYPES: [&str; 8] = [
+    const ID_TYPES: [&str; 9] = [
         "ViewId",
         "ProgramId",
         "SessionId",
@@ -1840,6 +1844,7 @@ mod api_tests {
         "PlanId",
         "ExpiryId",
         "CandidateRef",
+        "Sha256Hex",
     ];
 
     /// The one path type a broker request may hold (M4, `leftovers.scan {path}`): a bounded string of
@@ -1990,6 +1995,13 @@ mod api_tests {
                     holds_path,
                     dto.type_name == "LeftoversScanParams",
                     "{} ({}): a path type outside leftovers.scan",
+                    dto.stem,
+                    dto.type_name
+                );
+                assert_eq!(
+                    schema.to_string().contains("Sha256Hex"),
+                    dto.type_name == "PlanCreateParams",
+                    "{} ({}): a keep digest outside plan.create",
                     dto.stem,
                     dto.type_name
                 );

@@ -360,6 +360,11 @@
           "description": "`ContainsPathConflict`.",
           "type": "string",
           "const": "ContainsPathConflict"
+        },
+        {
+          "description": "`KeepRule`.",
+          "type": "string",
+          "const": "KeepRule"
         }
       ]
     },

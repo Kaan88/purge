@@ -535,6 +535,26 @@ pub enum ItemKind {
     FirewallRule,
     /// An AppX package.
     Package,
+    /// A filesystem path whose kind was not observed.
+    Unknown,
+}
+
+impl ItemKind {
+    /// What the item is called in review.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Folder => "Folder",
+            Self::Unknown => "File or folder",
+            Self::RegistryKey => "Registry key",
+            Self::RegistryValue => "Registry value",
+            Self::RegistryData => "Registry data",
+            Self::Service => "Service",
+            Self::Task => "Scheduled task",
+            Self::FirewallRule => "Firewall rule",
+            Self::Package => "App package",
+        }
+    }
 }
 
 /// Why an item is in a plan's attention list (design 8.1).
@@ -861,6 +881,9 @@ pub struct PlanSelectedParams {
     /// this flag only lets it be asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_irreversible: bool,
+    /// The client's Always keep rules, applied as restrictions when the plan is bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_rules: Vec<crate::keep::KeepRestriction>,
 }
 
 /// `plan.create` with the scan's preselection: `{scan_id, preselected: true}`.
@@ -871,6 +894,9 @@ pub struct PlanPreselectedParams {
     pub scan_id: ScanId,
     /// Always `true`.
     pub preselected: True,
+    /// The client's Always keep rules, applied as restrictions when the plan is bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_rules: Vec<crate::keep::KeepRestriction>,
 }
 
 /// `plan.create`: one of two forms.
@@ -1317,6 +1343,8 @@ pub struct ScanResult {
 /// The codes of the row marks a broker puts on [`CandidateRow::warnings`] (M4, docs/M4_PLAN.md
 /// §3.1), beside the blocker names it puts there. A client matches them as written.
 pub mod row_mark {
+    /// This container is removed only when empty.
+    pub const REMOVE_IF_EMPTY: &str = "RemoveIfEmpty";
     /// The candidate's action is report-only: it is shown and never put in a plan.
     pub const REPORT_ONLY: &str = "ReportOnly";
     /// The candidate lies in another user's profile or hive (report-only, M4 F5).

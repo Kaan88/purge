@@ -266,7 +266,7 @@ impl PurgeApp {
         );
         model.page = o.page;
         model.level = o.level;
-        // M4 F6: the user's "Always keep" rules, applied by the Leftovers page only.
+        // The Leftovers page applies Always keep rules and sends their digests when binding a plan.
         let keep = o.keep.load();
         model.flow.leftovers.set_keep_rules(keep);
         let mut view = View::new();
@@ -2747,7 +2747,11 @@ impl PurgeApp {
 
     /// "Remove" of the rule at `index` on the Settings card "Always keep".
     fn remove_keep_rule(&mut self, cx: &mut Cx<'_, ()>, index: usize) {
-        let mut list = self.model.flow.leftovers.keep_rules().clone();
+        let l = &self.model.flow.leftovers;
+        if !l.can_edit_keep_rules() {
+            return;
+        }
+        let mut list = l.keep_rules().clone();
         match list.remove(index) {
             Err(_) => self.toast(cx, KEEP_UNREADABLE),
             Ok(None) => {}

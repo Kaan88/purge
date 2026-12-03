@@ -25,6 +25,7 @@ use purge_exec::plan_in::{self, BoundPlan, ExecRequest, ExecSettings, PlanRefusa
 use purge_model::exec::op::Sha256Hex;
 use purge_model::{Band, Candidate, CandidateId, Fingerprint, ProgramId};
 use purge_rpc::error::{ErrorData, ErrorObject, Refusal};
+use purge_rpc::keep::{KeepAncestors, KeepRestriction};
 use purge_rpc::methods::{
     AttentionItem, AttentionReason, CandidateRef, ConfirmCode, LockerOffer, PlanCounts,
     PlanCreateParams, PlanCreated, PlanId, ScanId, UninstallSessionId, Warning,
@@ -95,7 +96,7 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
     params: PlanCreateParams,
     backend: Option<&dyn ExecBackend>,
 ) -> Result<Value, ErrorObject> {
-    let (scan_id, selection, allow_irreversible) = match params {
+    let (scan_id, selection, allow_irreversible, keep_rules) = match params {
         PlanCreateParams::Selected(params) => (
             params.scan_id,
             Selection::Ids(
@@ -107,13 +108,19 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
                     .collect(),
             ),
             params.allow_irreversible,
+            params.keep_rules,
         ),
         // The scan's preselection never holds a removal without an undo, so there is nothing to offer.
-        PlanCreateParams::Preselected(params) => (params.scan_id, Selection::Preselected, false),
+        PlanCreateParams::Preselected(params) => (
+            params.scan_id,
+            Selection::Preselected,
+            false,
+            params.keep_rules,
+        ),
     };
     let slot = ctx.tables().scans.get(scan_id)?;
     let scan = &slot.scan;
-    let (rev, doc) = scan.snapshot();
+    let (rev, mut doc) = scan.snapshot();
     if scan.spent() {
         return Err(plan_refused(vec![Refusal {
             candidate_id: None,
@@ -129,6 +136,22 @@ pub(crate) fn create<H: crate::uninstall::FlowHandler>(
         }]));
     }
     check_unique(&doc)?;
+    if !KeepRestriction::within_limits(&keep_rules) {
+        return Err(plan_refused(vec![Refusal {
+            candidate_id: None,
+            reason: "the supplied Always keep rules exceed the request limits".into(),
+        }]));
+    }
+    if !keep_rules.is_empty() {
+        let ancestors = KeepAncestors::new(&keep_rules);
+        purge_plan::emit::apply_keep_rules(
+            Arc::make_mut(&mut doc),
+            |candidate| {
+                KeepRestriction::covers(&keep_rules, item_kind(candidate), &display_name(candidate))
+            },
+            |candidate| ancestors.contains(item_kind(candidate), &display_name(candidate)),
+        );
+    }
 
     // The ids this request names, in the selection's own order (the hash sorts them).
     let mut ids: Vec<CandidateId> = match &selection {
