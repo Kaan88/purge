@@ -49,7 +49,7 @@ impl LeftoversModel {
                 self.options.describe_label,
                 self.options.current_user_sid.as_deref(),
             );
-            item.kept = self.options.keep.keeps(item.kind, &item.display_name);
+            item.apply_keep(&self.options.keep);
             item.checked = false;
             if let Some(previous) = previous {
                 item.refused = previous.refused;

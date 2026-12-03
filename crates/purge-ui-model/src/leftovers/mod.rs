@@ -163,8 +163,7 @@ pub struct LeftoversOptions {
     pub can_relaunch: bool,
     /// Turns a registry path into words (the Programs model's `RegistryLabel`).
     pub describe_label: Option<DescribeLabel>,
-    /// The user's "Always keep" rules (M4 F6). Applied here only, to the page's own ticks: the
-    /// broker never sees them, and `plan.create` names only what is ticked (`selected`).
+    /// The user's Always keep rules, applied to review rows and sent with plan creation.
     pub keep: KeepList,
 }
 
@@ -840,13 +839,20 @@ impl LeftoversModel {
     pub fn set_keep_rules(&mut self, keep: KeepList) {
         self.options.keep = keep;
         let keep = &self.options.keep;
+        let mut regroup = false;
         for item in &mut self.items {
-            item.kept = keep.keeps(item.kind, &item.display_name);
+            let was_protected = item.is_protected();
+            item.apply_keep(keep);
+            regroup |= was_protected != item.is_protected();
             if !item.selectable() {
                 item.checked = false;
             }
         }
-        self.list_version += 1;
+        if regroup {
+            self.build_groups();
+        } else {
+            self.list_version += 1;
+        }
     }
 
     /// The rules the page applies.
@@ -1169,7 +1175,7 @@ impl LeftoversModel {
             item.refused = false;
             item.refusal_reason.clear();
             // Before the tick: a kept row is not selectable.
-            item.kept = keep.keeps(item.kind, &item.display_name);
+            item.apply_keep(keep);
             item.checked = match ticks {
                 // Nor does it tick what a new scanner, a pack or Tidy-up found (I5, I6), or what
                 // the user keeps, whatever the broker preselected.
@@ -1281,6 +1287,13 @@ impl LeftoversModel {
                 scan_id: scan.scan_id,
                 selected,
                 allow_irreversible: false,
+                keep_rules: self
+                    .options
+                    .keep
+                    .rules()
+                    .iter()
+                    .map(crate::keep::KeepRule::restriction)
+                    .collect(),
             },
         ))]
     }

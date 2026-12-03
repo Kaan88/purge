@@ -117,8 +117,10 @@ pub struct LeftoverItem {
     /// The blocker lines of `candidate.explain` (or the explain call's failure).
     pub blockers: Vec<String>,
     /// An "Always keep" rule of the user names it (M4 F6): unticked and not tickable. Set by the
-    /// page from the rules the UI holds; the broker never knows them.
+    /// page from the rules the UI holds.
     pub kept: bool,
+    /// A whole-tree move of this row would take something covered by a keep rule.
+    pub contains_kept: bool,
 }
 
 impl LeftoverItem {
@@ -150,6 +152,7 @@ impl LeftoverItem {
             evidence: Vec::new(),
             blockers: Vec::new(),
             kept: false,
+            contains_kept: false,
         }
     }
 
@@ -172,12 +175,12 @@ impl LeftoverItem {
 
     /// Blocked items are listed under "Protected" and never ticked.
     pub fn is_protected(&self) -> bool {
-        self.wire_band == Band::Blocked
+        self.wire_band == Band::Blocked || self.contains_kept
     }
 
     /// A weak match: hidden by default, never ticked for you.
     pub fn is_weak(&self) -> bool {
-        self.wire_band == Band::Weak
+        self.wire_band == Band::Weak && !self.contains_kept
     }
 
     /// Report-only items are shown, never acted on. The row does not carry the plan action, so this
@@ -247,17 +250,15 @@ impl LeftoverItem {
 
     /// What the item is and what it belongs to, in words (the detail pane's "Kind" line).
     pub fn kind_text(&self) -> String {
-        format!(
-            "{} · {}",
-            kind_words(self.kind),
-            category_words(self.category)
-        )
+        format!("{} · {}", self.kind.label(), category_words(self.category))
     }
 
     /// The row's reason line: the user's rule, another user's profile or the Tidy-up group first,
     /// then the broker's words.
     pub fn why(&self) -> Cow<'_, str> {
-        if self.kept {
+        if self.contains_kept {
+            Cow::Borrowed(text::WHY_CONTAINS_KEPT)
+        } else if self.kept {
             Cow::Borrowed(text::WHY_KEPT)
         } else if self.is_other_profile() {
             Cow::Owned(text::why_other_user(&self.other_user()))
@@ -277,6 +278,21 @@ impl LeftoverItem {
                 Look::Protected => text::WHY_PROTECTED,
             })
         }
+    }
+
+    pub(crate) fn apply_keep(&mut self, keep: &crate::keep::KeepList) {
+        self.kept = keep.keeps(self.kind, &self.display_name);
+        self.contains_kept = !self.is_report_only()
+            && !self.has_mark(row_mark::REMOVE_IF_EMPTY)
+            && keep
+                .rules()
+                .iter()
+                .any(|rule| rule.lies_inside(self.kind, &self.display_name));
+        self.look = Look::of(if self.contains_kept {
+            Band::Blocked
+        } else {
+            self.wire_band
+        });
     }
 
     fn warning_code_has(&self, needle: &str) -> bool {
@@ -367,20 +383,6 @@ impl ReportHint {
             ReportHint::UserChoice => Some("ms-settings:defaultapps"),
             ReportHint::Installer | ReportHint::Link => None,
         }
-    }
-}
-
-fn kind_words(kind: ItemKind) -> &'static str {
-    match kind {
-        ItemKind::File => "File",
-        ItemKind::Folder => "Folder",
-        ItemKind::RegistryKey => "Registry key",
-        ItemKind::RegistryValue => "Registry value",
-        ItemKind::RegistryData => "Registry data",
-        ItemKind::Service => "Service",
-        ItemKind::Task => "Scheduled task",
-        ItemKind::FirewallRule => "Firewall rule",
-        ItemKind::Package => "App package",
     }
 }
 
@@ -708,5 +710,6 @@ fn sample_item(
             vec![why.into()]
         },
         kept: false,
+        contains_kept: false,
     }
 }

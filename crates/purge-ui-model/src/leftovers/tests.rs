@@ -2084,8 +2084,7 @@ fn group_of(model: &LeftoversModel, n: u64) -> &LeftoverGroup {
         .expect("the row's group")
 }
 
-/// Package 16, I10: a kept row is never in `selected`, also when the broker preselected it; the
-/// rules reach no broker call (the page sends its own selection).
+/// A kept row is never in `selected`, even when the broker preselected it.
 #[test]
 fn a_kept_row_is_never_in_selected_even_when_the_broker_preselected_it() {
     let kept_name = r"C:\Users\tester\AppData\Roaming\Notepad++\backup";
@@ -2099,7 +2098,6 @@ fn a_kept_row_is_never_in_selected_even_when_the_broker_preselected_it() {
         keep: keep(&[(ItemKind::Folder, kept_name)]),
         ..LeftoversOptions::default()
     };
-    // A file rule does not keep the folder of that name, a folder rule keeps what is inside it.
     let mut model = scanned(&mut broker, options, false);
     assert!(checked(&model, 1));
     assert!(!checked(&model, 2), "kept although preselected");
@@ -2124,6 +2122,48 @@ fn a_kept_row_is_never_in_selected_even_when_the_broker_preselected_it() {
     model.set_checked(&id(4), true);
     let calls = model.click_move();
     assert_eq!(selected_of(&calls), [id(1), id(4)]);
+    let LeftoversCall::CreatePlan(PlanCreateParams::Selected(params)) = &calls[0] else {
+        panic!("{calls:?}");
+    };
+    assert_eq!(
+        params.keep_rules,
+        [crate::keep::KeepRule::new(ItemKind::Folder, kept_name)
+            .unwrap()
+            .restriction()]
+    );
+}
+
+#[test]
+fn an_unknown_kind_keeps_descendants_and_blocks_the_parent_in_review() {
+    let parent = r"C:\Vendor";
+    let unknown = r"C:\Vendor\data";
+    let mut broker = Broker::with_rows(vec![
+        named(
+            row(1, Band::Safe, Category::AppFiles, ItemKind::Folder, true),
+            parent,
+        ),
+        named(
+            row(2, Band::Safe, Category::AppFiles, ItemKind::Unknown, true),
+            unknown,
+        ),
+        named(safe(3, true), r"C:\Vendor\data\child.bin"),
+    ]);
+    let mut model = scanned(&mut broker, LeftoversOptions::default(), false);
+    model.select(id(2));
+    let rule = model.keep_rule_for_selected().unwrap();
+    assert!(rule.keeps(ItemKind::File, r"C:\Vendor\data\child.bin"));
+    assert!(
+        model
+            .item(&id(2))
+            .unwrap()
+            .kind_text()
+            .starts_with("File or folder")
+    );
+    model.set_keep_rules(keep(&[(rule.kind, &rule.name)]));
+    let ancestor = model.item(&id(1)).unwrap();
+    assert!(ancestor.is_protected() && !ancestor.selectable());
+    assert_eq!(ancestor.why(), text::WHY_CONTAINS_KEPT);
+    assert!(!checked(&model, 1) && !checked(&model, 2) && !checked(&model, 3));
 }
 
 /// A rule made during the review takes the row's tick at once and stays over a re-scan; a rule

@@ -4,16 +4,15 @@
 //! it is. A row of a later scan that the rule names, or that lies inside a kept folder or key, is
 //! "Kept by your rule": unticked and not tickable. Rules only ever take ticks away.
 //!
-//! **The rules live in the UI only** (I10). The UI saves them in `%LOCALAPPDATA%\Purge\keep.json`,
-//! a file the user can write, so the broker never reads it: the page applies the rules to its own
-//! ticks and sends `plan.create` in its `selected` form, which names only what is ticked. This module
-//! does no I/O; the window reads and writes the file and hands the text here.
+//! The UI saves the rules in `%LOCALAPPDATA%\Purge\keep.json` and sends them as restrictions with
+//! `plan.create`. The broker applies them to its own scan. This module does no I/O.
 //!
 //! A file that is there but cannot be read as a whole (bad JSON, a newer version, a rule that is not
 //! well formed, too many rules) keeps **nothing** and is **never written over**: it may hold rules a
 //! newer Purge wrote, and an empty list saved over it would lose them. [`KeepList::to_json`] answers
 //! `None` then, and every change is refused.
 
+pub use purge_rpc::keep::{KeepRule, MAX_NAME, MAX_RULES};
 use purge_rpc::methods::ItemKind;
 use serde::{Deserialize, Serialize};
 
@@ -24,91 +23,6 @@ pub const FILE_NAME: &str = "keep.json";
 
 /// The file's format. A file of a higher version is not read (and so never written over).
 pub const VERSION: u32 = 1;
-
-/// At most this many rules: a longer file is not one this version wrote.
-pub const MAX_RULES: usize = 1000;
-
-/// A rule's name is at most this long (the broker's longest names are well below).
-pub const MAX_NAME: usize = 2048;
-
-/// One "Always keep" rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeepRule {
-    /// What kind of thing it names.
-    pub kind: ItemKind,
-    /// The broker's name of it: a path, a registry wire path, a service or task name.
-    pub name: String,
-}
-
-impl KeepRule {
-    /// A rule for an item of `kind` named `name`; `None` for a name no rule may hold (empty,
-    /// overlong, with a control character).
-    pub fn new(kind: ItemKind, name: &str) -> Option<KeepRule> {
-        let name = name.trim();
-        well_formed(name).then(|| KeepRule {
-            kind,
-            name: name.to_owned(),
-        })
-    }
-
-    /// Whether the rule keeps an item of `kind` named `name`: the same item, or one inside a kept
-    /// folder or registry key. Names are compared ignoring case, as Windows does.
-    pub fn keeps(&self, kind: ItemKind, name: &str) -> bool {
-        if family(self.kind) != family(kind) {
-            return false;
-        }
-        if casefold::eq_ignore_case(name, &self.name) {
-            return true;
-        }
-        // Folding keeps one character per character, so the rule's length in characters is where
-        // the inner part of `name` starts.
-        matches!(self.kind, ItemKind::Folder | ItemKind::RegistryKey)
-            && !self.name.ends_with('\\')
-            && casefold::starts_with_ignore_case(name, &self.name)
-            && name.chars().nth(self.name.chars().count()) == Some('\\')
-    }
-
-    /// The rule in words for the Settings card: "Folder · C:\…".
-    pub fn text(&self) -> String {
-        format!("{} · {}", kind_word(self.kind), self.name)
-    }
-}
-
-/// Which kinds of item can be the same thing under two names (a key and its values).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    Path,
-    Registry,
-    Other(ItemKind),
-}
-
-fn family(kind: ItemKind) -> Family {
-    match kind {
-        ItemKind::File | ItemKind::Folder => Family::Path,
-        ItemKind::RegistryKey | ItemKind::RegistryValue | ItemKind::RegistryData => {
-            Family::Registry
-        }
-        other => Family::Other(other),
-    }
-}
-
-fn kind_word(kind: ItemKind) -> &'static str {
-    match kind {
-        ItemKind::File => "File",
-        ItemKind::Folder => "Folder",
-        ItemKind::RegistryKey => "Registry key",
-        ItemKind::RegistryValue => "Registry value",
-        ItemKind::RegistryData => "Registry data",
-        ItemKind::Service => "Service",
-        ItemKind::Task => "Scheduled task",
-        ItemKind::FirewallRule => "Firewall rule",
-        ItemKind::Package => "App package",
-    }
-}
-
-fn well_formed(name: &str) -> bool {
-    !name.is_empty() && name.len() <= MAX_NAME && !name.chars().any(char::is_control)
-}
 
 /// The file as written.
 #[derive(Debug, Serialize, Deserialize)]
@@ -217,10 +131,7 @@ fn parse(text: &str) -> Option<Vec<KeepRule>> {
     let file: File = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let good = file.version == VERSION
         && file.rules.len() <= MAX_RULES
-        && file
-            .rules
-            .iter()
-            .all(|r| well_formed(&r.name) && r.name == r.name.trim());
+        && file.rules.iter().all(KeepRule::is_valid);
     good.then_some(file.rules)
 }
 

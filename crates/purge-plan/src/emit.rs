@@ -21,11 +21,13 @@
 
 use std::borrow::Cow;
 
-use purge_model::{Band, Candidate, Plan, PlanItem, PlanSchema, ScanMode, Target, Tool};
+use purge_model::{
+    Band, Blocker, Candidate, Decision, Plan, PlanItem, PlanSchema, ScanMode, Target, Tool,
+};
 use purge_policy::band::POLICY_VERSION;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::collapse::{Collapsed, collapse};
+use crate::collapse::{Collapsed, collapse, nests_in, removes_whole};
 use crate::decide::{DecideCtx, SCANNER_KEY, decide};
 use crate::hash::plan_hash;
 use crate::order;
@@ -162,6 +164,36 @@ pub fn build(app_id: &str, candidates: Vec<Candidate>, ctx: &DecideCtx<'_>) -> B
     let plan = to_plan0(app_id, ctx.mode, &collapsed.top);
     let scan = to_scan0(app_id, ctx.mode, collapsed);
     Built { plan, scan }
+}
+
+/// Restricts a scan for binding with the client's keep rules. Absorbed rows participate too.
+pub fn apply_keep_rules(scan: &mut ScanDoc, keeps: impl Fn(&Candidate) -> bool) {
+    let targets: Vec<_> = scan
+        .items
+        .iter()
+        .chain(&scan.absorbed)
+        .filter(|item| keeps(item))
+        .map(|item| item.target.clone())
+        .collect();
+    let mut changed = false;
+    for item in scan.items.iter_mut().chain(&mut scan.absorbed) {
+        let descendant =
+            removes_whole(item) && targets.iter().any(|target| nests_in(target, &item.target));
+        if !descendant && !keeps(item) {
+            continue;
+        }
+        crate::decide::push_blocker(item, Blocker::KeepRule { descendant });
+        item.decision = Some(Decision {
+            band: Band::Blocked,
+            preselected: false,
+            score: item.decision.as_ref().map_or(0, |decision| decision.score),
+            explanation: purge_policy::explain::render_joined(item, Band::Blocked, &[]),
+        });
+        changed = true;
+    }
+    if changed {
+        scan.plan_hash = plan_hash(&scan.items, &scan.policy_version, scan.mode);
+    }
 }
 
 #[cfg(test)]

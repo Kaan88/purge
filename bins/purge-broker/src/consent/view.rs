@@ -748,6 +748,9 @@ fn child_row(child: &Candidate, rules: Rules) -> (Option<Entry>, Flags) {
     }
     name_reasons(child_target.flags, &mut reasons);
     let verb = match rules.verb {
+        Verb::Exec if crate::scan::item_kind(child) == purge_rpc::methods::ItemKind::Unknown => {
+            "Taken with its parent (File or folder)"
+        }
         Verb::Exec => VERB_WITH_PARENT,
         Verb::PutBack => VERB_BACK_WITH_PARENT,
     };
@@ -797,6 +800,13 @@ fn build_rows(
         };
         let verb = match (rules.verb, op) {
             (Verb::PutBack, _) => VERB_PUT_BACK,
+            (Verb::Exec, Some(ExecOp::QuarantineMove { .. }))
+                if acts
+                    && crate::scan::item_kind(candidate)
+                        == purge_rpc::methods::ItemKind::Unknown =>
+            {
+                "Move to quarantine (File or folder)"
+            }
             (Verb::Exec, Some(op)) if acts => verb_of(op),
             (Verb::Exec, Some(_)) => VERB_NOT_ACKNOWLEDGED,
             (Verb::Exec, None) => VERB_SKIPPED,

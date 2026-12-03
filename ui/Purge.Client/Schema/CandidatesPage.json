@@ -230,6 +230,11 @@
           "description": "An AppX package.",
           "type": "string",
           "const": "package"
+        },
+        {
+          "description": "A filesystem path whose kind was not observed.",
+          "type": "string",
+          "const": "unknown"
         }
       ]
     },

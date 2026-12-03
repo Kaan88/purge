@@ -129,7 +129,7 @@ fn band(candidate: &Candidate) -> Option<Band> {
 }
 
 /// Whether the candidate's action removes everything below its target.
-fn removes_whole(candidate: &Candidate) -> bool {
+pub(crate) fn removes_whole(candidate: &Candidate) -> bool {
     matches!(
         (&candidate.target, candidate.action),
         (Target::Path { .. }, Action::Quarantine) | (Target::RegKey { .. }, Action::DeleteKey)

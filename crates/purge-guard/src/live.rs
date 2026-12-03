@@ -1044,8 +1044,9 @@ fn nests_in(child: &Target, parent: &Target) -> bool {
 ///
 /// `plan` is every candidate of the scan document, top-level and absorbed, the selected item included or
 /// not. A candidate below `selected` is protected when it is in the Blocked band, carries a hard blocker,
-/// was never decided, or has conflicting path observations. The refusal uses its first hard blocker,
-/// `ContainsPathConflict` for a conflict without one, or the existing `DenyListed` rule otherwise.
+/// was never decided, or has conflicting path observations. A plan's Always keep mark is hard and
+/// is reported against the selected ancestor. Otherwise the refusal uses the child's first hard
+/// blocker, `ContainsPathConflict` for a conflict without one, or the generic nesting rule.
 /// Actions that do not remove a tree always pass.
 ///
 /// This is a verdict over the plan, not over handles: its place is the selection check when the plan is
@@ -1070,6 +1071,10 @@ pub fn check_protected_descendants<'a>(
             .iter()
             .find(|b| b.is_hard())
             .cloned()
+            .map(|blocker| match blocker {
+                Blocker::KeepRule { .. } => Blocker::KeepRule { descendant: true },
+                other => other,
+            })
             .or_else(|| {
                 candidate
                     .has_path_conflict()

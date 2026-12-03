@@ -532,6 +532,8 @@ pub const NOTE_KB_PACK: &str =
 pub const NOTE_TIDY_UP: &str = "Tidy-up: an empty key the program left that nothing else claims. Purge never ticks it; tick it yourself to tidy up.";
 /// The detail pane's note of a kept row.
 pub const NOTE_KEPT: &str = "Kept by your rule: Purge never ticks it and it cannot be ticked. Remove the rule in Settings, under Always keep.";
+/// Why the tree containing a kept item cannot be selected.
+pub const WHY_CONTAINS_KEPT: &str = "Kept: it contains an item covered by an Always keep rule.";
 
 /// The detail pane's preselect line of a row that cannot be ticked.
 pub const KEPT_STATE: &str = "Kept by your rule";

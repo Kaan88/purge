@@ -124,6 +124,11 @@ pub enum Blocker {
     },
     /// Hard. A path below this whole-tree target had conflicting scan observations.
     ContainsPathConflict,
+    /// Hard. An Always keep rule protects this item or a descendant it would remove.
+    KeepRule {
+        /// The rule protects a descendant of this whole-tree item.
+        descendant: bool,
+    },
 }
 
 impl Blocker {
@@ -156,7 +161,8 @@ impl Blocker {
             | HasDependents { .. }
             | ObjectChangedSinceHarvest
             | OtherProfile { .. }
-            | ContainsPathConflict => true,
+            | ContainsPathConflict
+            | KeepRule { .. } => true,
             UnmatchedChildren { .. }
             | UserData
             | TooLarge
@@ -214,6 +220,7 @@ impl Blocker {
             BaselineInferred => "BaselineInferred",
             OtherProfile { .. } => "OtherProfile",
             ContainsPathConflict => "ContainsPathConflict",
+            KeepRule { .. } => "KeepRule",
         }
     }
 }
@@ -260,6 +267,7 @@ mod tests {
             ObjectChangedSinceHarvest,
             OtherProfile { user: "bob".into() },
             ContainsPathConflict,
+            KeepRule { descendant: true },
         ]
     }
 
@@ -281,11 +289,11 @@ mod tests {
         ]
     }
 
-    /// The hard/soft split of §5.3: 26 hard blockers and 12 soft ones.
+    /// The hard/soft split of §5.3.
     #[test]
     fn hard_and_soft_split_matches_the_plan() {
         let (hard, soft) = (hard(), soft());
-        assert_eq!((hard.len(), soft.len()), (26, 12));
+        assert_eq!((hard.len(), soft.len()), (27, 12));
         for b in &hard {
             assert!(b.is_hard(), "{b:?} must be hard");
         }
@@ -295,7 +303,7 @@ mod tests {
         let mut names: Vec<_> = hard.iter().chain(&soft).map(Blocker::name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 38, "a blocker is listed twice");
+        assert_eq!(names.len(), 39, "a blocker is listed twice");
     }
 
     /// C-MODEL-SCOPE: the classes of the M1b blockers, and the lists above cover every variant. The
@@ -357,6 +365,7 @@ mod tests {
                 BaselineInferred => 35,
                 OtherProfile { .. } => 36,
                 ContainsPathConflict => 37,
+                KeepRule { .. } => 38,
             };
             // Hard: the M1a and M1b block (0 to 23) and blockers appended after the soft ones.
             assert_eq!(b.is_hard(), !(24..36).contains(&position), "{b:?}");
@@ -365,7 +374,7 @@ mod tests {
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..38).collect::<Vec<_>>(),
+            (0..39).collect::<Vec<_>>(),
             "a variant is missing from the lists"
         );
         assert_eq!(

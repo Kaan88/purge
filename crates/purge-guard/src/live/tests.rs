@@ -1842,6 +1842,26 @@ fn a_path_conflict_with_only_soft_blockers_protects_the_child() {
 }
 
 #[test]
+fn a_kept_descendant_refuses_manual_whole_tree_removal() {
+    let mut parent = candidate("dir", path_target(APP), Action::Quarantine);
+    let mut child = candidate(
+        "keep",
+        path_target(&format!(r"{APP}\data\keep.db")),
+        Action::Quarantine,
+    );
+    child.blockers.push(Blocker::KeepRule { descendant: false });
+    for plan in [[&parent, &child], [&child, &parent]] {
+        refused(
+            check_protected_descendants(&parent, plan),
+            Blocker::KeepRule { descendant: true },
+            reason::PROTECTED_DESCENDANT,
+        );
+    }
+    parent.action = Action::RemoveDirIfEmpty;
+    assert_eq!(check_protected_descendants(&parent, [&child]), Ok(()));
+}
+
+#[test]
 fn protected_registry_items_below_a_key_delete() {
     let parent = banded(
         candidate("key", key(APP_KEY), Action::DeleteKey),

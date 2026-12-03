@@ -422,6 +422,10 @@ pub fn blocker_line(blocker: &Blocker) -> String {
             clean_text(user).unwrap_or_else(|| "another user".to_owned())
         ),
         ContainsPathConflict => s("Kept: a path inside it had conflicting scan observations"),
+        KeepRule { descendant: true } => {
+            s("Kept: it contains an item covered by an Always keep rule")
+        }
+        KeepRule { descendant: false } => s("Kept: an Always keep rule covers this item"),
     }
 }
 
@@ -610,6 +614,8 @@ mod tests {
             Blocker::BaselineInferred,
             Blocker::OtherProfile { user: "bob".into() },
             Blocker::ContainsPathConflict,
+            Blocker::KeepRule { descendant: true },
+            Blocker::KeepRule { descendant: false },
         ];
         for b in &all {
             assert_eq!(blocker_line(b).starts_with("Kept: "), b.is_hard(), "{b:?}");

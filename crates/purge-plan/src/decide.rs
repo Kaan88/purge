@@ -823,14 +823,16 @@ fn action_strength(action: Action) -> u8 {
     }
 }
 
-/// The key candidates are merged on: the owner and the canonical target, folded for comparison. A target
-/// that does not canonicalise is keyed by its own spelling.
+/// Filesystem observations identify one physical path regardless of owner. Other targets are keyed
+/// by owner and canonical target. A target that does not canonicalise uses its own spelling.
 fn merge_key(candidate: &Candidate, ctx: &DecideCtx<'_>) -> Vec<String> {
     let mut parts = target_key(&candidate.target, ctx);
-    parts.insert(
-        0,
-        serde_json::to_string(&candidate.owner.program_id).unwrap_or_default(),
-    );
+    if !matches!(candidate.target, Target::Path { .. }) {
+        parts.insert(
+            0,
+            serde_json::to_string(&candidate.owner.program_id).unwrap_or_default(),
+        );
+    }
     parts
 }
 
@@ -869,7 +871,7 @@ fn target_key(target: &Target, ctx: &DecideCtx<'_>) -> Vec<String> {
 
 /// Settles X-TRACE once all scanners have reported. An already listed target receives only the
 /// watch's observation, for display at weight zero. If a path's kind or identity disagrees, all
-/// observations for that owner are kept as report-only so the merge can retain their objections.
+/// observations for the path are kept as report-only so the merge can retain their objections.
 pub fn settle_trace(candidates: &mut Vec<Candidate>, ctx: &DecideCtx<'_>) {
     if !candidates.iter().any(|c| c.scanner == band::TRACE_SCANNER) {
         return;
@@ -887,15 +889,24 @@ pub fn settle_trace(candidates: &mut Vec<Candidate>, ctx: &DecideCtx<'_>) {
         listed_ids.insert(candidate.id.clone());
     }
     let mut changed_paths = HashSet::new();
+    let mut trace_kinds = HashMap::new();
     for traced in &traces {
-        if let Some(indices) = by_target.get(&target_key(&traced.target, ctx))
-            && indices.iter().any(|&index| {
-                let candidate = &listed[index];
-                candidate.owner.program_id == traced.owner.program_id
-                    && candidate.path_observation_conflicts(traced)
-            })
+        let target = target_key(&traced.target, ctx);
+        let Some(indices) = by_target.get(&target) else {
+            continue;
+        };
+        // Trace observations can disagree on kind even when the listed observation has none.
+        let kind_conflict = traced.path_kind().is_some_and(|kind| {
+            trace_kinds
+                .insert(target.clone(), kind)
+                .is_some_and(|previous| previous != kind)
+        });
+        if kind_conflict
+            || indices
+                .iter()
+                .any(|&index| listed[index].path_observation_conflicts(traced))
         {
-            changed_paths.insert(merge_key(traced, ctx));
+            changed_paths.insert(target);
         }
     }
     if !changed_paths.is_empty() {
@@ -931,6 +942,11 @@ pub fn settle_trace(candidates: &mut Vec<Candidate>, ctx: &DecideCtx<'_>) {
                             candidate.evidence.push(e);
                         }
                     }
+                } else if matches!(traced.target, Target::Path { .. })
+                    && crate::collapse::is_user_data(&traced)
+                {
+                    candidate.category = Category::UserData;
+                    push_blocker(candidate, Blocker::UserData);
                 }
             }
         } else if !listed_ids.contains(&traced.id) {
@@ -940,8 +956,8 @@ pub fn settle_trace(candidates: &mut Vec<Candidate>, ctx: &DecideCtx<'_>) {
     *candidates = listed;
 }
 
-/// The candidate ids that name more than one merge target (folded owner and canonical target, as
-/// [`merge_key`]): an id collision in a scan (review M3-R1 M2).
+/// The candidate ids that name more than one merge target ([`merge_key`]): an id collision in a scan
+/// (review M3-R1 M2).
 ///
 /// Two candidates of one id on the same target are one item and merge; on different targets the id
 /// cannot select exactly one of them, so [`merge`] drops all of that id's candidates. The pipeline
@@ -1008,6 +1024,10 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         .unwrap_or(first);
     let path_kind = observed.path_kind();
     let path_conflict = group.iter().any(|c| observed.path_observation_conflicts(c));
+    let shared_path = matches!(first.target, Target::Path { .. })
+        && group
+            .iter()
+            .any(|c| c.owner.program_id != first.owner.program_id);
     let ambiguous_kind = path_conflict
         && group.iter().any(|c| match c.path_kind() {
             Some(kind) => Some(kind) != path_kind,
@@ -1019,16 +1039,14 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
     let one_object = group
         .windows(2)
         .all(|pair| pair[0].object_fp == pair[1].object_fp);
-    let strongest = group
-        .iter()
-        .map(|c| action_strength(c.action))
-        .max()
-        .unwrap_or(0);
-    // The action of the first candidate among those with the strongest action.
-    let action = group
-        .iter()
-        .find(|c| action_strength(c.action) == strongest)
-        .map_or(Action::ReportOnly, |c| c.action);
+    // Across owners, take the least destructive action. One owner's evidence cannot promote
+    // another owner's weaker action.
+    let action = if shared_path {
+        group.iter().min_by_key(|c| action_strength(c.action))
+    } else {
+        group.iter().rev().max_by_key(|c| action_strength(c.action))
+    }
+    .map_or(Action::ReportOnly, |c| c.action);
     // M4 (I5): the lead is the first candidate of a validated scanner, so whether evidence counts as
     // an unvalidated scanner's suggestion does not depend on the input order. The others keep theirs.
     let mut group = group;
@@ -1052,7 +1070,9 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
     }
     dedupe(&mut merged.evidence);
     for other in rest {
-        if path_conflict || other.action == action {
+        if path_conflict
+            || (other.action == action && other.owner.program_id == merged.owner.program_id)
+        {
             for mut evidence in other.evidence {
                 if merged.evidence.contains(&evidence) {
                     continue;
@@ -1101,6 +1121,9 @@ fn merge_group(group: Vec<Candidate>) -> Candidate {
         if ambiguous_kind {
             merged.path_kind = None;
         }
+    }
+    if shared_path {
+        push_blocker(&mut merged, Blocker::MultiTargetOwner);
     }
     merged
 }
@@ -2386,13 +2409,86 @@ mod tests {
         assert_eq!((m.size_bytes, m.child_count), (Some(10), Some(3)));
         assert_eq!(m.children.len(), 1);
         assert_ne!(band(m), Band::Safe);
-        // Different owners never merge.
-        let a = owned_path("a", r"C:\Program Files\App\a.dll");
+        // Registry targets retain owner-specific attribution.
+        let a = owned_key("a", r"HKLM\SOFTWARE\App");
         let mut b = a.clone();
         b.id = purge_model::CandidateId("b".into());
         b.owner.program_id =
             purge_model::ProgramId::machine(purge_model::View::K64, "Other").unwrap();
         assert_eq!(decide(vec![a, b], &ctx).len(), 2);
+    }
+
+    #[test]
+    fn different_owners_share_path_objections_without_sharing_attribution() {
+        use purge_model::exec::op::FileIdHex;
+        use purge_model::{PathKind, View};
+
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let mut first = owned_path("same-id", r"C:\Program Files\App\profile.db");
+        first.path_kind = Some(PathKind::File);
+        first.set_item_fp(FileIdHex([1; 16]), 17);
+        for scanner in ["FS-APPDATA", band::TRACE_SCANNER] {
+            let mut other = first.clone();
+            other.scanner = scanner.into();
+            other.owner.program_id = ProgramId::machine(View::K64, "Other").unwrap();
+            other.category = Category::UserData;
+            other.blockers.push(Blocker::UserData);
+            for order in [
+                vec![first.clone(), other.clone()],
+                vec![other.clone(), first.clone()],
+            ] {
+                let out = decide(order, &ctx);
+                assert_eq!(out.len(), 1, "{out:?}");
+                assert_eq!(out[0].category, Category::UserData);
+                assert!(out[0].blockers.contains(&Blocker::UserData));
+                assert_ne!(band(&out[0]), Band::Safe);
+            }
+            for (kind, id) in [(PathKind::Directory, 1), (PathKind::File, 2)] {
+                other.path_kind = Some(kind);
+                other.set_item_fp(FileIdHex([id; 16]), 17);
+                for order in [
+                    vec![first.clone(), other.clone()],
+                    vec![other.clone(), first.clone()],
+                ] {
+                    let out = decide(order, &ctx);
+                    assert_eq!(out.len(), 1, "{out:?}");
+                    assert!(out[0].has_path_conflict());
+                    assert!(out[0].blockers.contains(&Blocker::UserData));
+                    assert!(!out[0].decision.as_ref().unwrap().preselected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn competing_trace_owners_detect_a_kind_conflict_when_the_listed_path_has_no_kind() {
+        use purge_model::{PathKind, View};
+
+        let deny = deny();
+        let ctx = ctx(&deny);
+        let listed = owned_path("listed", r"C:\Program Files\App\profile.db");
+        let mut file = listed.clone();
+        file.id = CandidateId("trace-file".into());
+        file.scanner = band::TRACE_SCANNER.into();
+        file.owner.program_id = ProgramId::machine(View::K64, "FileOwner").unwrap();
+        file.path_kind = Some(PathKind::File);
+        file.blockers.push(Blocker::UserData);
+        let mut directory = file.clone();
+        directory.id = CandidateId("trace-directory".into());
+        directory.owner.program_id = ProgramId::machine(View::K64, "DirectoryOwner").unwrap();
+        directory.path_kind = Some(PathKind::Directory);
+        directory.blockers.clear();
+        for order in [
+            vec![listed.clone(), file.clone(), directory.clone()],
+            vec![directory, file, listed],
+        ] {
+            let out = decide(order, &ctx);
+            assert_eq!(out.len(), 1);
+            assert!(out[0].has_path_conflict());
+            assert!(out[0].blockers.contains(&Blocker::UserData));
+            assert_eq!(out[0].path_kind(), None);
+        }
     }
 
     #[test]

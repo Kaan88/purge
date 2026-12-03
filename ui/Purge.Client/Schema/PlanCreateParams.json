@@ -17,10 +17,89 @@
       "type": "string",
       "pattern": "^c-[0-9a-f]{16}$"
     },
+    "ItemKind": {
+      "description": "What kind of thing an item is, for display.",
+      "oneOf": [
+        {
+          "description": "A file.",
+          "type": "string",
+          "const": "file"
+        },
+        {
+          "description": "A folder.",
+          "type": "string",
+          "const": "folder"
+        },
+        {
+          "description": "A registry key.",
+          "type": "string",
+          "const": "registry_key"
+        },
+        {
+          "description": "A registry value.",
+          "type": "string",
+          "const": "registry_value"
+        },
+        {
+          "description": "Data inside a registry value (a changed value, a multi-string segment).",
+          "type": "string",
+          "const": "registry_data"
+        },
+        {
+          "description": "A service.",
+          "type": "string",
+          "const": "service"
+        },
+        {
+          "description": "A scheduled task.",
+          "type": "string",
+          "const": "task"
+        },
+        {
+          "description": "A firewall rule.",
+          "type": "string",
+          "const": "firewall_rule"
+        },
+        {
+          "description": "An AppX package.",
+          "type": "string",
+          "const": "package"
+        },
+        {
+          "description": "A filesystem path whose kind was not observed.",
+          "type": "string",
+          "const": "unknown"
+        }
+      ]
+    },
+    "KeepRestriction": {
+      "description": "An Always keep restriction submitted with plan creation. The name digest cannot name an\nexecutable target. The broker can only compare it against paths or names in its own scan.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ItemKind"
+        },
+        "name": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "name"
+      ]
+    },
     "PlanPreselectedParams": {
       "description": "`plan.create` with the scan's preselection: `{scan_id, preselected: true}`.",
       "type": "object",
       "properties": {
+        "keep_rules": {
+          "description": "The client's Always keep rules, applied as restrictions when the plan is bound.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KeepRestriction"
+          }
+        },
         "preselected": {
           "description": "Always `true`.",
           "type": "boolean",
@@ -45,6 +124,13 @@
           "description": "Offer the removals that cannot be put back (packages) to the consent dialog. Off (the default),\nthe dialog lists them as \"Leave alone\". On, the dialog names each of them, warns that it cannot\nbe put back and gates its button behind the verification box: the dialog is the acknowledgement,\nthis flag only lets it be asked.",
           "type": "boolean"
         },
+        "keep_rules": {
+          "description": "The client's Always keep rules, applied as restrictions when the plan is bound.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KeepRestriction"
+          }
+        },
         "scan_id": {
           "description": "The scan.",
           "$ref": "#/$defs/ScanId"
@@ -67,6 +153,10 @@
     "ScanId": {
       "type": "string",
       "pattern": "^s-[0-9a-f]{16}$"
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
     }
   }
 }

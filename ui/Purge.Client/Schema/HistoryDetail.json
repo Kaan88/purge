@@ -613,6 +613,24 @@
           "required": [
             "kind"
           ]
+        },
+        {
+          "description": "Hard. An Always keep rule protects this item or a descendant it would remove.",
+          "type": "object",
+          "properties": {
+            "descendant": {
+              "description": "The rule protects a descendant of this whole-tree item.",
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "KeepRule"
+            }
+          },
+          "required": [
+            "kind",
+            "descendant"
+          ]
         }
       ]
     },
@@ -796,6 +814,11 @@
           "description": "An AppX package.",
           "type": "string",
           "const": "package"
+        },
+        {
+          "description": "A filesystem path whose kind was not observed.",
+          "type": "string",
+          "const": "unknown"
         }
       ]
     },

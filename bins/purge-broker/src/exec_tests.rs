@@ -959,6 +959,49 @@ fn plan_selected(
     )
 }
 
+#[test]
+fn plan_create_refuses_a_tree_with_a_row_covered_by_a_keep_rule() {
+    let mut rig = Rig::start();
+    let client = rig.client();
+    let mut parent = file(1);
+    parent.target = Target::Path {
+        path: r"C:\Vendor".into(),
+    };
+    let mut child = file(2);
+    child.target = Target::Path {
+        path: r"C:\Vendor\saved\profile\prefs.db".into(),
+    };
+    let rule = purge_rpc::keep::KeepRule::new(
+        purge_rpc::methods::ItemKind::Unknown,
+        r"c:\vendor\SAVED\PROFILE",
+    )
+    .unwrap()
+    .restriction();
+    let scan = seed(
+        &rig,
+        &client,
+        2,
+        doc_of(vec![parent.clone(), child]),
+        fingerprint("HKLM|64|VendorApp", Vec::new()),
+    );
+    let reply = ask(
+        &client,
+        3,
+        "plan.create",
+        json!({
+            "scan_id": scan, "selected": [parent.id.0],
+            "keep_rules": [rule],
+        }),
+    );
+    assert_eq!(kind(&reply), "plan_refused", "{reply}");
+    assert!(
+        reply.to_string().contains("covered by an Always keep rule"),
+        "{reply}"
+    );
+    client.close();
+    rig.exit(SECS);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Approve, decline, reuse (B3, B4; "a plan id is used once")
 // ---------------------------------------------------------------------------------------------------
