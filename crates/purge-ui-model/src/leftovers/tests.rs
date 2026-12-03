@@ -706,7 +706,7 @@ fn the_holder_decision_precedes_execution_and_preserves_the_restart_undo() {
         };
         assert_eq!(
             text::locker_offer(offer),
-            "Vendor Update Service (service VendorSvc, PID 42)"
+            "Vendor Update Service (service VendorSvc)"
         );
         assert_eq!(text::CLOSE_LOCKERS, "Close them and move");
         assert_eq!(text::REBOOT_LOCKERS, "Move at the next restart instead");
