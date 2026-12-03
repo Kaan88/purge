@@ -72,7 +72,7 @@ pub struct StartValues {
     pub restore_point: RestorePoint,
     /// Scan at once, or ask first.
     pub after_uninstall: AfterUninstall,
-    /// M5, the switch "Watch what the uninstaller changes" (off by default): off, `uninstall.run`
+    /// M5, the switch "Watch what the uninstaller changes" (on by default): off, `uninstall.run`
     /// says `watch: false` and the medium route sends no `uninstall.watch`. `None` while this
     /// build's broker does not watch (the switch is absent): nothing is asked and nothing said.
     pub watch: Option<bool>,
@@ -84,7 +84,7 @@ impl Default for StartValues {
             quiet: true,
             restore_point: RestorePoint::HighRisk,
             after_uninstall: AfterUninstall::Scan,
-            watch: Some(false),
+            watch: Some(true),
         }
     }
 }

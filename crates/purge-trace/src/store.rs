@@ -1,6 +1,6 @@
 //! What the reducer may hold while it runs (Fable review of M5-PARSE, B1): one memory budget over
-//! everything a hostile stream can make it store (the key-object table, the created entries, the
-//! containers, the removals waiting for the end and the hard links waiting for their name), and
+//! everything a hostile stream can make it store (the key-object table, file names seen before a
+//! rename, the created entries, the containers and removals waiting for the end), and
 //! the index that finds a stored target without a second copy of its path.
 //!
 //! The caps on entries alone do not bound memory: names may be 32 767 characters, so 100 000 key
@@ -35,19 +35,23 @@ impl Mem {
 
     /// Takes `bytes` from the budget, or refuses and remembers that something was not stored.
     pub fn charge(&mut self, bytes: usize) -> bool {
+        let charged = self.try_charge(bytes);
+        self.starved |= !charged;
+        charged
+    }
+
+    /// Takes `bytes` for optional name caching. Refusal alone does not mark a trace gap.
+    pub(crate) fn try_charge(&mut self, bytes: usize) -> bool {
         match self.used.checked_add(bytes) {
             Some(total) if total <= MAX_MEMORY => {
                 self.used = total;
                 true
             }
-            _ => {
-                self.starved = true;
-                false
-            }
+            _ => false,
         }
     }
 
-    /// Gives `bytes` back (a key object closed).
+    /// Gives `bytes` back when a stored name is discarded.
     pub fn refund(&mut self, bytes: usize) {
         self.used = self.used.saturating_sub(bytes);
     }

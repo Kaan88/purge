@@ -11,6 +11,9 @@ use crate::info_bar::{InfoBar, Severity};
 
 /// The Run step's line while the uninstaller runs and the broker watches it.
 pub const WATCHING: &str = "Watching what the uninstaller changes";
+/// Help for the count shown after a watch.
+pub const COUNT_HINT: &str =
+    "Some ways of deleting files leave no trace, so this can miss changes.";
 /// The Leftovers page's bar, when the watch had gaps or did not run although it was on.
 pub const INCOMPLETE_TITLE: &str = "Watching was incomplete";
 /// The bar's text.
@@ -39,6 +42,18 @@ impl WatchStatus {
             WatchStatus::Off => Some(not_watched_text(Some(TraceReason::SettingOff))),
             WatchStatus::Watching => Some(WATCHING.to_owned()),
             WatchStatus::Reported(summary) => Some(summary_text(summary)),
+        }
+    }
+
+    /// The Run step's help when the watch line shows a count.
+    pub fn count_hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Reported(summary)
+                if summary.state == TraceState::Watched && !summary.has_gaps() =>
+            {
+                Some(COUNT_HINT)
+            }
+            _ => None,
         }
     }
 

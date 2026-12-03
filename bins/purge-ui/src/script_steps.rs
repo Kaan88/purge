@@ -4962,7 +4962,7 @@ fn watch_steps() -> Vec<Step> {
     use purge_ui_model::pipeline::WatchStatus;
     use purge_ui_model::pipeline::watch::WATCHING;
     vec![
-        // Watching starts off. Turn it on for the sample uninstalls.
+        // Watching starts on (DECISIONS 2026-12-03, the M5 VM rerun): the sample uninstalls are watched as is.
         Step {
             name: "watch-settings",
             act: |app, cx| {
@@ -4977,26 +4977,13 @@ fn watch_steps() -> Vec<Step> {
             settle: 700,
         },
         Step {
-            name: "watch-switch-default-off",
+            name: "watch-switch-default-on",
             act: |app, _| uninstalling_into_view(app),
             check: |app| {
-                want(!app.model.prefs.watch, "watching starts off")?;
-                let c = app.ctl(id("PrefWatchSwitch")).ok_or("no switch")?;
-                want(c.role == Role::Switch(false), format!("{:?}", c.role))?;
-                Ok("PrefWatchSwitch off by default".to_string())
-            },
-            settle: 700,
-        },
-        Step {
-            name: "watch-switch-on",
-            act: |app, cx| {
-                app.click(cx, id("PrefWatchSwitch"));
-            },
-            check: |app| {
-                want(app.model.prefs.watch, "watching was turned on")?;
+                want(app.model.prefs.watch, "watching starts on")?;
                 let c = app.ctl(id("PrefWatchSwitch")).ok_or("no switch")?;
                 want(c.role == Role::Switch(true), format!("{:?}", c.role))?;
-                Ok("PrefWatchSwitch on".to_string())
+                Ok("PrefWatchSwitch on by default".to_string())
             },
             settle: 700,
         },
@@ -5047,6 +5034,31 @@ fn watch_steps() -> Vec<Step> {
                 Ok(said)
             },
             settle: 6000,
+        },
+        Step {
+            name: "watch-count-hint",
+            act: |app, cx| {
+                if let Some(status) = app.ctl(id("TraceStatusText")) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: status.rect.x + 10.0,
+                            y: status.rect.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(id("TraceStatusTip"))
+                    .ok_or("the watch count has no tooltip")?;
+                want(
+                    tip.label == purge_ui_model::pipeline::watch::COUNT_HINT,
+                    &tip.label,
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 500,
         },
         Step {
             name: "watch-medium-review",
