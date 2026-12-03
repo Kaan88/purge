@@ -20,6 +20,7 @@ Evidence root on the laptop DESKTOP-K1F333G: `E:\purge-evidence\close-lockers-1\
 | `run-C2` | crash, single-file | checks 8, 11 |
 | `run-D` | undo-before, cap, undo-stage, reboot, undo-after | checks 9, 10 |
 | `run-E` | msi | check 1, real vendor |
+| `run-F` | apps, systemroot, crash with HEAD `89472a0` (rerun after fixes F1 and F3) | checks 2 and 8 again |
 | `smoke-1..4`, `run-C`, `acl-*` | rig bring-up only (not product evidence) | |
 
 ## Results
@@ -27,13 +28,13 @@ Evidence root on the laptop DESKTOP-K1F333G: `E:\purge-evidence\close-lockers-1\
 | # | Check | Result |
 | --- | --- | --- |
 | 1 | Services within the budgets, watchdog | **PASS (synthetic vendor); MSI Center not-run** |
-| 2 | RM type and status by holder kind | **PASS for the no-force rules; FAIL for the truly hung holder (see F1)** |
+| 2 | RM type and status by holder kind | **PASS after fix `735270c` (run-F); first run FAIL for the hung holder (F1)** |
 | 3 | `ImagePath` spelling | **PASS quoted and unquoted; `%SystemRoot%` partial** |
 | 4 | Restart between consent and dispatch | **PASS** |
 | 5 | Active dependent | **PASS, with the STOP count shown only by the journal** |
 | 6 | PID reuse, new holder after consent | **new holder PASS; PID reuse not-run** |
 | 7 | Writable tree | **PASS** |
-| 8 | Broker killed mid-shutdown | **PASS for the resume; History wording see F3** |
+| 8 | Broker killed mid-shutdown | **PASS after fix `89472a0` (run-F); first run showed `attempting` (F3)** |
 | 9 | Undo of a boot-time move | **PASS before and after reboot** |
 | 10 | Holder list over the cap | **PASS** |
 | 11 | Single file in a shared folder | **PASS** |
@@ -56,7 +57,7 @@ and `inventory.json` are empty). The vendor's services need the store app to ins
 the synthetic vendor stands in. A real run needs the app launched with internet access in the VM.
 
 ### 2. Restart Manager type and status by holder kind
-All five fixtures hold `rig-data.dat` in a user-writable tree, same user, medium integrity (`smoke-5\guest\out\apps`):
+First run on `b5318e1`; the rerun on `89472a0` is below. All five fixtures hold `rig-data.dat` in a user-writable tree, same user, medium integrity (`smoke-5\guest\out\apps`):
 
 | Holder | RM type | before | after graceful | Disposition | Alive after |
 | --- | --- | --- | --- | --- | --- |
@@ -69,7 +70,7 @@ All five fixtures hold `rig-data.dat` in a user-writable tree, same user, medium
 - Unknown kinds are never forced: PASS.
 - Windows-directory program (`systemroot`, a hung fixture copied to `C:\Windows\PurgeCloseLockersRig`): graceful attempt
   only, `not_closed` 351, `force` never attempted, still alive: PASS.
-- **No holder ended `forced`.** The hung main-window holder ended unconfirmed, see F1.
+- **First run (`b5318e1`): no holder ended `forced`.** The hung main-window holder ended unconfirmed, see F1.
 No `unresolved` case occurred for apps (it occurred for services, check 1).
 
 ### 3. `ImagePath` spelling
@@ -139,9 +140,33 @@ only as a refusal ("Closing this holder requires a file in a folder writable onl
 ran, the service kept running and the item stayed held (`run-C2\guest\out\single-file`). A service whose own binary is the
 selected file was not tested (see Gaps). PASS for "not offered".
 
-## Findings
+## Rerun after the fixes (run-F, product `89472a0`)
+Binaries built from HEAD through `tools/pc/pc.sh` (one cargo at a time) and copied with SHA256SUMS, hashes verified on the
+laptop and again by the rig: Purge.exe `e88ca01c`, purge-broker.exe `f8c80aea`, purge-engine.exe `ac7a77a9`, purge-mcp.exe
+`ffbd3a4f`. Evidence: `run-F\guest\outpps`, `systemroot`, `crash`.
 
-- **F1 (product, check 2): a truly hung program is never forced.** On build 26100 `RmShutdown` returns error 351
+**Check 2 (apps case, hung window app).** PASS. The hung main-window holder (type 1, status 1) got the graceful request, RM
+returned error 351 with status still 1, and the journal then holds `attempting force:true` and `forced`, both with
+`restart_manager: {application_type:1, before:1, after_graceful:1, graceful_error:351}`; the process is gone. The same
+record is in the broker's reply (`consent-result-1.json`). Regression, same run:
+- windowless (Unknown, type 0): `not_closed` "Restart Manager could not ask this kind of program to close", `graceful_error:351`,
+  no `force:true` record, still alive. Never forced.
+- Windows-directory holder (`systemroot`, type 1 hung fixture under `C:\Windows\PurgeCloseLockersRig`): `not_closed` "Purge
+  cannot force a program in the Windows folder to close", no `force:true` record, still alive. Never forced.
+- window, console and Save-dialog holders closed gracefully as before; the service of that case stayed refused ("outside the
+  selected administrator-only items").
+
+**Check 8 (crash case).** PASS. The broker was killed 8.4 s into approval at the service's `SERVICE_STOP_ENTER`
+(`broker-killed.json`). Before resume History still reported `attempting`/`Open` (the live state; `resume\history-before.json`).
+After `journal.resume` the journal has the new record `disposition: {kind:"interrupted"}` for the attempt, then `done HeldRetry`
+and `commit` (`resume-journal.jsonl`), and `history.get` returns `locker_actions[0].disposition.kind = "interrupted"` with
+the session `Committed` (`after-resume\history-before.json`). The service kept the same PID (3544) before and after the resume
+and no further `attempting` record exists: nothing was closed again.
+
+## Findings
+(F1 and F3 are fixed, see the rerun above; F2 is open.)
+
+- **F1 (product, check 2): a truly hung program is never forced. FIXED in `735270c`, verified in run-F.** On build 26100 `RmShutdown` returns error 351
   (`ERROR_FAIL_SHUTDOWN`) and the status after the request is `1` (registered) without the error-on-stop bit.
   `graceful_outcome` in `crates/purge-win/src/rm.rs` only returns `AskedStillRunning` (which leads to the forced pass) when
   `answer.is_ok()` or that bit is set, so the result is `Unconfirmed` and the executor does not force. The prompt tells the user
@@ -156,7 +181,7 @@ selected file was not tested (see Gaps). PASS for "not offered".
   base-image property; whether it is Windows' default for the first account is unknown. If it is, a locked Start Menu
   shortcut of the owner's own account never gets the restart fallback. For the boot-move checks the rig removes that grant
   inside the guest (`setup`, record `startmenu-acl-before.json` and `boot-dir-acl.json`); the snapshot restore undoes it.
-- **F3 (check 8): History reports `attempting`, not "interrupted".** The RPC record is `disposition.kind: "attempting"` with
+- **F3 (check 8): History reports `attempting`, not "interrupted". FIXED in `89472a0`, verified in run-F.** The RPC record is `disposition.kind: "attempting"` with
   session `state: "Open"`. The UI's wording was not observed (UI tests are out of scope here). Decide whether the data needs an
   explicit interrupted state or the UI maps it.
 
