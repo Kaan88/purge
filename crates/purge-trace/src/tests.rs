@@ -9,6 +9,7 @@ use purge_model::{
 };
 use serde_json::json;
 
+use crate::decode::has_unreadable_file_key;
 use crate::fixture::{self, Ev, V};
 use crate::layouts::{FILE_NAME_DELETE, KERNEL_FILE, KERNEL_PROCESS, KERNEL_REGISTRY, LAYOUTS};
 use crate::raw::{Guid, RawEvent};
@@ -212,8 +213,8 @@ fn losses_and_unparsed_events_are_gaps() {
     assert!(doc.has_gaps());
 }
 
-/// T2: 10 000 events of processes outside the tree, of every kind (unknown versions and broken
-/// payloads among them), change nothing, not even a count.
+/// T2: 10 000 foreign events, including truncated payloads with readable keys where required,
+/// supply no evidence or counts.
 #[test]
 fn foreign_events_leave_no_trace() {
     let clean = run(&nsis(), 0);
@@ -233,7 +234,13 @@ fn foreign_events_leave_no_trace() {
         };
         if i % 3 == 0 {
             let cut = rng.below(e.payload.len() + 1);
-            e.payload.truncate(cut);
+            let truncated = RawEvent {
+                payload: &e.payload[..cut],
+                ..e.raw()
+            };
+            if !has_unreadable_file_key(&truncated) {
+                e.payload.truncate(cut);
+            }
         }
         let at = 1 + rng.below(events.len() - 1);
         events.insert(at, e);
@@ -252,7 +259,6 @@ fn unused_events_are_not_counted() {
             for (provider, id) in [
                 (KERNEL_REGISTRY, 5u16),
                 (KERNEL_REGISTRY, 4),
-                (KERNEL_FILE, 11),
                 (KERNEL_FILE, 12),
                 (KERNEL_PROCESS, 5),
                 (Guid::from_u128(1), 1),
@@ -911,6 +917,65 @@ fn an_unreadable_foreign_name_delete_invalidates_cached_sources_before_a_rename(
     let doc = reducer.finish(0, &all_gone);
     assert!(doc.created.is_empty() && doc.cleared.is_empty());
     assert_eq!(remaining_charge, 0);
+    assert_eq!((doc.state, doc.unparsed), (TraceState::WatchedWithGaps, 1));
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn a_truncated_foreign_delete_disables_recovery_after_cached_names_are_lost() {
+    let named = fixture::name(ROOT, 7, &v(r"Tool\a.dll"));
+    let mut foreign_delete = fixture::delete(OTHER, 8, &v(r"Other\unrelated.dll"));
+    foreign_delete.payload.truncate(23); // One byte short of the v1 FileKey.
+    let rename = fixture::rename(ROOT, 7, &v(r"Temp\d.dll"));
+    let deleted = fixture::name_delete(ROOT, 7, &v(r"Tool\c.dll"));
+    let doc = reduce(
+        config(),
+        [
+            named.raw(),
+            foreign_delete.raw(),
+            rename.raw(),
+            deleted.raw(),
+        ],
+        0,
+        &all_gone,
+    );
+    assert!(doc.created.is_empty() && doc.cleared.is_empty());
+    assert_eq!((doc.state, doc.unparsed), (TraceState::WatchedWithGaps, 1));
+    assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn readable_creates_and_deletes_still_count_after_rename_evidence_is_disabled() {
+    let mut unreadable = fixture::delete(OTHER, 8, &v(r"Other\unrelated.dll"));
+    unreadable.payload.truncate(23);
+    let created = v(r"Tool\made.dll");
+    let destination = v(r"Temp\renamed.dll");
+    let existing = v(r"Tool\original.dll");
+    let events = [
+        unreadable,
+        fixture::new_file(ROOT, &created, false),
+        fixture::name(ROOT, 7, &created),
+        fixture::rename(ROOT, 7, &destination),
+        fixture::name_delete(ROOT, 7, &created),
+        fixture::name(ROOT, 7, &destination),
+        fixture::delete(ROOT, 7, &destination),
+        fixture::name(ROOT, 9, &existing),
+        fixture::rename(ROOT, 9, &v(r"Temp\original.dll")),
+        fixture::delete(ROOT, 10, &v(r"Tool\plain-delete.dll")),
+    ];
+    let probes = Cell::new(0);
+    let doc = reduce(config(), events.iter().map(Ev::raw), 0, &|t| {
+        assert_eq!(t.path(), r"C:\Tool\plain-delete.dll");
+        probes.set(probes.get() + 1);
+        false
+    });
+    assert_eq!(probes.get(), 1);
+    assert_eq!(doc.created.len(), 1);
+    assert_eq!(doc.created[0].target.path(), r"C:\Tool\made.dll");
+    assert_eq!(doc.cleared.len(), 1);
+    assert_eq!(doc.cleared[0].target.path(), r"C:\Tool");
+    assert_eq!(doc.cleared[0].removed, 1);
+    assert_eq!((doc.state, doc.unparsed), (TraceState::WatchedWithGaps, 1));
     assert_eq!(doc.validate(), Ok(()));
 }
 

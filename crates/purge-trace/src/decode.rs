@@ -169,6 +169,12 @@ pub(crate) fn file_event_key(raw: &RawEvent<'_>) -> FileEventKey {
     key.map_or(FileEventKey::Unreadable, FileEventKey::Key)
 }
 
+/// Whether a key-bearing file event cannot identify its key and would disable rename evidence.
+#[must_use]
+pub fn has_unreadable_file_key(raw: &RawEvent<'_>) -> bool {
+    matches!(file_event_key(raw), FileEventKey::Unreadable)
+}
+
 /// The source name in a matching member's NameDelete. Other NameDelete events need only their key.
 pub(crate) fn deleted_file_name(raw: &RawEvent<'_>) -> Option<String> {
     let layout = &layouts::NAME_DELETE_V0;

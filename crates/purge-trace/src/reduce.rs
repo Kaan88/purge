@@ -17,6 +17,8 @@
 //!   contribute to `cleared` when it is removed later.
 //! - Known coverage limit: delete-on-close and `cmd del` can remove files without a `DeletePath`
 //!   event (VM build 26100.1742). Such removals are invisible to the watch.
+//! - An unreadable file key disables rename evidence for the rest of the watch. The event counts
+//!   in `unparsed`, including when only the key of a foreign event was examined.
 //!
 //! Nothing is taken out of `created` when a later event removes it: `X-TRACE` keeps an entry only
 //! while its target exists.
@@ -193,6 +195,7 @@ pub struct Reducer {
     file_names: HashMap<u64, TraceTarget>,
     /// Renames waiting for the next event of their file key. Key order makes finish deterministic.
     pending_renames: BTreeMap<u64, PendingRename>,
+    rename_evidence_disabled: bool,
     moved_in: Vec<MovedIn>,
     moved_in_ix: Index,
     /// Subsequent file removals may be of a rename destination we could not retain.
@@ -224,6 +227,7 @@ impl Reducer {
             removals_ix: Index::default(),
             file_names: HashMap::new(),
             pending_renames: BTreeMap::new(),
+            rename_evidence_disabled: false,
             moved_in: Vec::new(),
             moved_in_ix: Index::default(),
             untracked_moves: false,
@@ -268,9 +272,12 @@ impl Reducer {
             FileEventKey::Key(key) => Some(key),
             FileEventKey::NotKeyed => None,
             FileEventKey::Unreadable => {
-                // This event could have invalidated any cached source or pending rename.
-                self.discard_rename_tracking();
-                None
+                self.unparsed = self.unparsed.saturating_add(1);
+                if !self.rename_evidence_disabled {
+                    self.rename_evidence_disabled = true;
+                    self.discard_rename_tracking();
+                }
+                return;
             }
         };
         let name_event = matches!(raw.id, FILE_NAME_CREATE | FILE_NAME_DELETE);
@@ -370,7 +377,7 @@ impl Reducer {
                 self.begin_rename(raw, file_key, cached, path.as_deref(), by);
             }
             Event::FileName { file_key, name } => {
-                if file_key == 0 {
+                if self.rename_evidence_disabled || file_key == 0 {
                     return;
                 }
                 if let Some(target) = self.mapped_file(name.as_deref()) {
@@ -482,6 +489,10 @@ impl Reducer {
             }
             self.remember_moved_in(destination.clone());
         } else if cached.is_none() {
+            return;
+        }
+        // Keep excluding moved-in destinations from later DeletePath evidence.
+        if self.rename_evidence_disabled {
             return;
         }
         let rename = PendingRename {
