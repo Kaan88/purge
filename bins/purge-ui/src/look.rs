@@ -276,12 +276,17 @@ impl Preset {
             pal.press = lean(pal.press, 1.2);
             pal.line = lean(pal.line, 1.5);
         }
-        Tokens {
+        let mut pal = Tokens {
             palette: pal,
             ..base
         }
         .with_accent(accent)
-        .palette
+        .palette;
+        // The selected fill is always made from the accent (DESIGN_1_0 "Tokens": `on` is
+        // `mix(pane, accent, 0.16 light / 0.28 dark)`). The toolkit keeps its own palette's `on`
+        // when the accent is its own (Blue in Dark), which is a different tint.
+        pal.on = mix(pal.pane, pal.accent, if dark { 0.28 } else { 0.16 });
+        pal
     }
 }
 
@@ -457,6 +462,75 @@ mod tests {
             "the wash's foot"
         );
         assert_eq!(hex(mix(p.page, p.accent, BAND)), "433E54", "the band's top");
+    }
+
+    /// Every preset's surfaces in Light and Dark (Bold is Dark's) and Bold's wash and band, as
+    /// the mockup's `palette()` makes them from the raw accents (docs/DESIGN_1_0.md "Tokens"):
+    /// title, page, bar, field, popup, line, hover, press, the selected fill (`on`), the wash's
+    /// top and the band's top; each channel within 1 of the table. Follow Windows has no table:
+    /// it is the system's accent.
+    #[test]
+    fn every_preset_matches_the_mockups_palette() {
+        let hex = |c: Rgb| format!("{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        let near = |a: Rgb, b: &str| {
+            let b = rgb(u32::from_str_radix(b, 16).unwrap());
+            (0..3).all(|i| a[i].abs_diff(b[i]) <= 1)
+        };
+        #[rustfmt::skip]
+        let light = [
+            (Preset::Blue, ["E9E9E9", "FBFBFB", "F5F5F5", "FFFFFF", "FCFCFC", "DCDCDC", "E2E2E2", "D6D6D6", "CFDDEA"]),
+            (Preset::Teal, ["DEE4E4", "F2F7F7", "EBF0F0", "F8FBFC", "F5F9F9", "D1D7D7", "D9DEDE", "CDD2D2", "C4DCDD"]),
+            (Preset::Violet, ["E2E0E9", "F5F4FA", "EEEDF4", "FAF9FE", "F7F6FB", "D5D3DD", "DCDBE2", "D1CFD7", "D7D2F0"]),
+            (Preset::Amber, ["E6E2DE", "F8F5F2", "F2EEEB", "FDFAF8", "FAF7F5", "D9D5D0", "E0DCD9", "D4D0CD", "E4D4C4"]),
+            (Preset::Rose, ["E7E0E1", "F9F4F5", "F3ECEE", "FDF9FA", "FAF6F7", "DAD3D5", "E1DADC", "D5CFD0", "E9CCD3"]),
+            (Preset::Graphite, ["E2E3E3", "F6F6F7", "EFEFF0", "FBFBFB", "F8F8F8", "D5D6D7", "DDDDDE", "D1D1D2", "D3D5D8"]),
+        ];
+        #[rustfmt::skip]
+        let dark = [
+            (Preset::Blue, ["2E2E2E", "202020", "292929", "1D1D1D", "2C2C2C", "383838", "3A3A3A", "444444", "365563"]),
+            (Preset::Teal, ["303636", "222626", "2B3030", "1E2222", "2D3130", "394040", "3B4140", "444A4A", "335D59"]),
+            (Preset::Violet, ["36343A", "262529", "302F33", "222124", "303033", "403E44", "403F43", "4A494D", "544D6A"]),
+            (Preset::Amber, ["38352F", "282521", "322F2A", "23211E", "32302D", "423F39", "423F3B", "4C4944", "695230"]),
+            (Preset::Rose, ["383334", "282425", "322D2E", "232021", "322F2F", "423D3E", "423E3F", "4C4748", "69464E"]),
+            (Preset::Graphite, ["343435", "242525", "2E2E2F", "212121", "2F3030", "3E3E3F", "3E3F3F", "484849", "515559"]),
+        ];
+        #[rustfmt::skip]
+        let bold = [
+            (Preset::Blue, ["39515C", "2D434D"]),
+            (Preset::Teal, ["375A57", "2B4A47"]),
+            (Preset::Violet, ["534C65", "433E54"]),
+            (Preset::Amber, ["645134", "534229"]),
+            (Preset::Rose, ["64474E", "53393F"]),
+            (Preset::Graphite, ["505356", "414446"]),
+        ];
+        let mut wrong = Vec::new();
+        for (is_dark, table) in [(false, &light), (true, &dark)] {
+            for (preset, want) in table {
+                let p = preset.palette(is_dark, None);
+                let (on, _) = mdshared_ui::tokens::selected(&p, false);
+                let got = [
+                    p.title, p.page, p.bar, p.field, p.popup, p.line, p.hover, p.press, on,
+                ];
+                for (k, (g, w)) in got.iter().zip(want).enumerate() {
+                    if !near(*g, w) {
+                        wrong.push(format!(
+                            "{preset:?} dark={is_dark} role {k}: {} not {w}",
+                            hex(*g)
+                        ));
+                    }
+                }
+            }
+        }
+        for (preset, [wash, band]) in bold {
+            let p = preset.palette(true, None);
+            let got = [mix(p.title, p.accent, WASH.0), mix(p.page, p.accent, BAND)];
+            for (g, w) in got.iter().zip([wash, band]) {
+                if !near(*g, w) {
+                    wrong.push(format!("{preset:?} bold: {} not {w}", hex(*g)));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
