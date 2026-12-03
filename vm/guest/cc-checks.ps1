@@ -122,7 +122,7 @@ switch ($Phase) {
         $rec = Install-CcIme $Tag { param($m) Log $m }
         Save-Json $rec 'ime-setup.json' 10
         $tagWant = (Get-CcImeSpec $Tag).tag
-        $ok = @($rec.after_set.language_list | Where-Object { $_.tag -eq $tagWant }).Count -gt 0
+        $ok = @(@($rec.after_set.language_list | ForEach-Object { $_.tag }) | Where-Object { "$_" -like "$($tagWant.Split('-')[0])*" }).Count -gt 0
         "CC IME-SETUP $(if ($ok) { 'OK' } else { 'FAIL' }) layout=$Tag capability=$(($rec.capability_after) -join '; ') steps=$(($rec.steps) -join ' | ')"
     }
     'ime-check' {

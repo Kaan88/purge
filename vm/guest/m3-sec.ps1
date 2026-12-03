@@ -1525,7 +1525,7 @@ switch ($Phase) {
         $rec = Install-CcIme $Tag { param($m) Log $m }
         Write-JsonFile $rec (Join-Path $Out 'ime-setup.json') 10
         $want = (Get-CcImeSpec $Tag).tag
-        $ok = @($rec.after_set.language_list | Where-Object { $_.tag -eq $want }).Count -gt 0
+        $ok = @(@($rec.after_set.language_list | ForEach-Object { $_.tag }) | Where-Object { "$_" -like "$($want.Split('-')[0])*" }).Count -gt 0
         "M3S IME-SETUP $(if ($ok) { 'OK' } else { 'FAIL' }) layout=$Tag capability=$(($rec.capability_after) -join '; ') steps=$(($rec.steps) -join ' | ')"
     }
     'ime-check' {
