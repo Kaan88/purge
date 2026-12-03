@@ -923,7 +923,7 @@ Purge never raises its own access (no take-ownership, no ACL edits, no SeBackup/
 ### 7.3 Prepare
 
 - The Leftovers discovery session registers validated plain files and a bounded walk of selected folders.
-- The broker can close an approved app instance or stop an approved service by name after explicit Leftovers consent. Graceful app closure registers a single verified process with Restart Manager. Force uses a verified process handle only after a completed graceful request for the still-running app. Before an SCM stop, recheck the service binary in the approved administrator-only tree, its start type and independent hosting. SCM checks live dependents at dispatch. Writable paths authorize only ordinary same-user, same-session holders at medium integrity or lower. See M3_DESIGN answer 5.
+- The broker can close an approved app instance or stop an approved service by name after explicit Leftovers consent. Graceful app closure registers a single verified process with Restart Manager. Force requires a verified, still-running app that Windows could ask to close. Unknown app kinds and images under the Windows directory are graceful-only. Before an SCM stop, recheck the executable identity, start type and independent hosting. The approved administrator-only selection must be the executable itself or a directory containing it. SCM checks live dependents at dispatch. Writable paths authorize only ordinary same-user, same-session holders at medium integrity or lower. See M3_DESIGN answer 5.
 - Restore point in parallel when the policy requires one (§7.7).
 
 ### 7.4 Backup and storage integrity
