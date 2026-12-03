@@ -498,6 +498,59 @@ fn renaming_the_created_file_identity_carries_creation_to_the_destination() {
     assert!(doc.cleared.is_empty());
 }
 
+fn renamed_worker_trace(confirm: bool) -> TraceDoc {
+    let stage = v(r"Temp\stage.exe");
+    let worker = v(r"Temp\worker.exe");
+    let scratch = v(r"Existing\scratch.tmp");
+    let mut events = vec![
+        fixture::new_file_with_object(ROOT, &stage, false, FILE_OBJECT),
+        fixture::name(ROOT, 7, &stage),
+        fixture::rename_with_object(ROOT, 7, &worker, FILE_OBJECT),
+        fixture::start(ROOT, AU, 80, ROOT, &worker),
+    ];
+    if confirm {
+        events.push(fixture::name(ROOT, 7, &worker));
+    }
+    events.extend([
+        fixture::new_file(AU, &scratch, false),
+        fixture::delete(ROOT, 8, &scratch),
+    ]);
+    run(&events, 0)
+}
+
+#[test]
+fn a_created_rename_destination_admits_a_helper_before_confirmation() {
+    let doc = renamed_worker_trace(true);
+    assert_eq!((doc.processes, doc.foreign_children), (2, 0));
+    assert!(doc.cleared.is_empty());
+    let created: Vec<_> = doc
+        .created
+        .iter()
+        .map(|entry| entry.target.path())
+        .collect();
+    assert_eq!(
+        created,
+        [
+            r"C:\Temp\stage.exe",
+            r"C:\Temp\worker.exe",
+            r"C:\Existing\scratch.tmp"
+        ]
+    );
+}
+
+#[test]
+fn an_unconfirmed_rename_admits_the_helper_without_crediting_the_destination() {
+    let doc = renamed_worker_trace(false);
+    assert_eq!((doc.processes, doc.foreign_children), (2, 0));
+    assert!(doc.cleared.is_empty());
+    let created: Vec<_> = doc
+        .created
+        .iter()
+        .map(|entry| entry.target.path())
+        .collect();
+    assert_eq!(created, [r"C:\Temp\stage.exe", r"C:\Existing\scratch.tmp"]);
+}
+
 #[test]
 fn a_foreign_replacement_at_a_created_path_cannot_inherit_creation() {
     let source = v(r"Tool\A");
@@ -1310,20 +1363,18 @@ fn a_full_moved_in_cache_cannot_overstate_file_removals() {
     );
     reducer.push(&fixture::key_delete(ROOT, 3, 0).raw());
     let doc = reducer.finish(0, &|t| {
-        assert!(matches!(t, TraceTarget::RegKey { .. }));
-        false
+        panic!("the tracking cap must block the probe for {t:?}")
     });
     assert_eq!(
         (doc.state, doc.unresolved),
-        (TraceState::WatchedWithGaps, 1)
+        (TraceState::WatchedWithGaps, 2)
     );
     assert_eq!(
         doc.diagnostics.file_attribution_stopped,
         Some(FileAttributionStop::Cap)
     );
     assert_eq!(doc.created.len(), 1);
-    assert_eq!(doc.cleared.len(), 1);
-    assert_eq!(doc.cleared[0].target.path(), r"HKLM\SOFTWARE\Vendor");
+    assert!(doc.cleared.is_empty());
     assert_eq!(doc.validate(), Ok(()));
 }
 
@@ -1349,6 +1400,48 @@ fn the_created_entry_cap_cannot_turn_a_member_creation_into_a_preexisting_remova
     );
     assert_eq!(doc.state, TraceState::WatchedWithGaps);
     assert_eq!(doc.validate(), Ok(()));
+}
+
+#[test]
+fn the_created_entry_cap_suppresses_registry_key_and_value_removals() {
+    use crate::reduce::MAX_TRACKED;
+
+    for prior_stop in [false, true] {
+        let mut reducer = Reducer::new(config());
+        if prior_stop {
+            reducer.push(&fixture::new_file(ROOT, r"\??\C:\Temp\unknown", false).raw());
+        }
+        for i in 0..MAX_TRACKED {
+            let path = v(&format!(r"Tool\created-{i}"));
+            reducer.push(&fixture::new_file(ROOT, &path, false).raw());
+        }
+        for event in [
+            fixture::key_open(
+                ROOT,
+                true,
+                0,
+                7,
+                1,
+                "",
+                r"\REGISTRY\MACHINE\SOFTWARE\Tool\K",
+            ),
+            fixture::value_delete(ROOT, 7, "v", 0),
+            fixture::key_delete(ROOT, 7, 0),
+        ] {
+            reducer.push(&event.raw());
+        }
+        let doc = reducer.finish(0, &all_gone);
+        assert!(doc.cleared.is_empty());
+        assert!(doc.omitted.created > 0);
+        assert_eq!(doc.unresolved, 2 + u64::from(prior_stop));
+        let first_reason = if prior_stop {
+            FileAttributionStop::Unresolved
+        } else {
+            FileAttributionStop::Cap
+        };
+        assert_eq!(doc.diagnostics.file_attribution_stopped, Some(first_reason));
+        assert_eq!(doc.validate(), Ok(()));
+    }
 }
 
 /// Review B1: hostile volumes of long names stay within the memory budget; past it the reducer

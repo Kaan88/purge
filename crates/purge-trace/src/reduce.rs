@@ -18,7 +18,8 @@
 //! - Known coverage limit: delete-on-close and `cmd del` can remove files without a `DeletePath`
 //!   event (VM build 26100.1742). Such removals are invisible to the watch.
 //! - An unparsed file event, unresolved creation or move path, or tracking refusal disables rename
-//!   evidence and subsequent file removals. Only the key is examined on foreign file events.
+//!   evidence and subsequent file removals. A tracking refusal also disables registry removals.
+//!   Only the key is examined on foreign file events.
 //!
 //! Nothing is taken out of `created` when a later event removes it: `X-TRACE` keeps an entry only
 //! while its target exists.
@@ -128,11 +129,12 @@ struct Removal {
     next: u32,
 }
 
-/// A rename destination kept only to exclude its later removal from `cleared`.
+/// A rename destination excluded from `cleared` and, for a created source, used by tree rule (b).
 #[derive(Debug)]
 struct MovedIn {
     target: TraceTarget,
     next: u32,
+    admits_children: bool,
 }
 
 #[derive(Debug)]
@@ -222,6 +224,7 @@ pub struct Reducer {
     /// Renames waiting for confirmation on their file key.
     pending_renames: BTreeMap<u64, PendingRename>,
     diagnostics: TraceDiagnostics,
+    registry_removals_stopped: bool,
     moved_in: Vec<MovedIn>,
     moved_in_ix: Index,
     /// Shared charge for the source names and moved-in paths.
@@ -253,6 +256,7 @@ impl Reducer {
             pending_file_creation: None,
             pending_renames: BTreeMap::new(),
             diagnostics: TraceDiagnostics::default(),
+            registry_removals_stopped: false,
             moved_in: Vec::new(),
             moved_in_ix: Index::default(),
             file_name_bytes: 0,
@@ -346,7 +350,8 @@ impl Reducer {
                 _,
             ) => {
                 let (index, created) = (&self.created_ix, &self.created);
-                let made = |dos: &str| made_by_tree(index, created, dos);
+                let (moved_in_ix, moved_in) = (&self.moved_in_ix, &self.moved_in);
+                let made = |dos: &str| made_by_tree(index, created, moved_in_ix, moved_in, dos);
                 self.tree.on_start(
                     raw.pid,
                     pid,
@@ -397,6 +402,10 @@ impl Reducer {
     }
 
     fn stop_file_attribution(&mut self, reason: FileAttributionStop) {
+        if reason == FileAttributionStop::Cap {
+            // A refused creation can also hide that a registry key was made during the watch.
+            self.registry_removals_stopped = true;
+        }
         if self.diagnostics.file_attribution_stopped.is_none() {
             self.diagnostics.file_attribution_stopped = Some(reason);
             self.discard_rename_tracking();
@@ -526,6 +535,10 @@ impl Reducer {
                 if !nt_success(status) {
                     return;
                 }
+                if self.registry_removals_stopped {
+                    self.over_removals = self.over_removals.saturating_add(1);
+                    return;
+                }
                 if let Some(key) = self.object_target(key_object, key_name.as_deref()) {
                     if self
                         .created_ix
@@ -578,7 +591,10 @@ impl Reducer {
         {
             return;
         }
-        self.remember_moved_in(destination.clone());
+        let admits_children = cached
+            .as_ref()
+            .is_some_and(|source| source.creation.is_some());
+        self.remember_moved_in(destination.clone(), admits_children);
         let Some(cached) = cached else {
             return;
         };
@@ -694,17 +710,19 @@ impl Reducer {
         self.mem.refund(cost);
     }
 
-    fn remember_moved_in(&mut self, target: TraceTarget) {
+    fn remember_moved_in(&mut self, target: TraceTarget, admits_children: bool) {
         if self.diagnostics.file_attribution_stopped.is_some()
-            || self
-                .moved_in_ix
-                .find(&self.moved_in, false, target.path())
-                .is_some()
             || self
                 .created_ix
                 .find(&self.created, false, target.path())
                 .is_some()
         {
+            return;
+        }
+        if let Some(ix) = self.moved_in_ix.find(&self.moved_in, false, target.path()) {
+            if let Some(moved) = self.moved_in.get_mut(ix as usize) {
+                moved.admits_children |= admits_children;
+            }
             return;
         }
         let cost = Mem::cost(target.path());
@@ -719,7 +737,11 @@ impl Reducer {
         }
         let ix = self.moved_in.len() as u32;
         let next = self.moved_in_ix.insert(false, target.path(), ix);
-        self.moved_in.push(MovedIn { target, next });
+        self.moved_in.push(MovedIn {
+            target,
+            next,
+            admits_children,
+        });
     }
 
     fn mapped_file(&self, name: Option<&str>) -> Option<TraceTarget> {
@@ -836,7 +858,12 @@ impl Reducer {
         {
             return;
         }
-        if !key && self.diagnostics.file_attribution_stopped.is_some() {
+        let stopped = if key {
+            self.registry_removals_stopped
+        } else {
+            self.diagnostics.file_attribution_stopped.is_some()
+        };
+        if stopped {
             self.over_removals = self.over_removals.saturating_add(1);
             return;
         }
@@ -970,14 +997,26 @@ pub fn reduce<'a>(
     reducer.finish(lost, exists)
 }
 
-/// Whether the tree created `dos` or a directory it is in (tree rule b), without allocating.
-fn made_by_tree(index: &Index, created: &[Created], dos: &str) -> bool {
+/// Rule (b) uses both recorded creations and the destinations of renames of created files.
+/// Admission starts at RenamePath and persists even if its creation credit never confirms.
+fn made_by_tree(
+    index: &Index,
+    created: &[Created],
+    moved_in_ix: &Index,
+    moved_in: &[MovedIn],
+    dos: &str,
+) -> bool {
     let mut end = dos.len();
     loop {
         let Some(part) = dos.get(..end) else {
             return false;
         };
-        if index.find(created, false, part).is_some() {
+        if index.find(created, false, part).is_some()
+            || moved_in_ix
+                .find(moved_in, false, part)
+                .and_then(|ix| moved_in.get(ix as usize))
+                .is_some_and(|moved| moved.admits_children)
+        {
             return true;
         }
         match part.rfind('\\') {
