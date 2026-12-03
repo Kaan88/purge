@@ -572,7 +572,12 @@ fn an_engine_that_dies_mid_run_asks_for_a_restart_of_purge() {
         Broker::new(prepared_for(Route::Medium, Some(QUIET))),
         medium,
     );
+    // Watching off: a run with no watch attempt needs no observation.
     let mut c = UninstallController::new();
+    c.set_start_values(StartValues {
+        watch: Some(false),
+        ..StartValues::default()
+    });
     run_through(&mut rig, &mut c);
 
     let notice = single(&c);
@@ -610,6 +615,10 @@ fn an_engine_level_refusal_is_the_level_bar_never_the_raw_text() {
             medium,
         );
         let mut c = UninstallController::new();
+        c.set_start_values(StartValues {
+            watch: Some(false),
+            ..StartValues::default()
+        });
         run_through(&mut rig, &mut c);
 
         let notice = single(&c);
@@ -637,6 +646,10 @@ fn an_engine_level_refusal_is_the_level_bar_never_the_raw_text() {
         medium,
     );
     let mut c = UninstallController::new();
+    c.set_start_values(StartValues {
+        watch: Some(false),
+        ..StartValues::default()
+    });
     run_through(&mut rig, &mut c);
     assert_eq!(single(&c).message, crate::level::text::ELEVATED);
     assert!(single(&c).can_restart_normally);
@@ -649,6 +662,10 @@ fn an_engine_level_refusal_is_the_level_bar_never_the_raw_text() {
         medium,
     );
     let mut c = UninstallController::new();
+    c.set_start_values(StartValues {
+        watch: Some(false),
+        ..StartValues::default()
+    });
     run_through(&mut rig, &mut c);
     assert!(!single(&c).can_restart_normally);
     assert!(single(&c).can_start_over);
@@ -1316,7 +1333,7 @@ mod watch {
     fn without_a_watch_attempt_a_run_user_error_needs_no_observation() {
         let mut rig = medium_rig();
         rig.medium.run_error = Some(fixture_error("error.wrong_route"));
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(false));
         run_through(&mut rig, &mut c);
         assert_eq!(rig.broker.watch_calls, 0);
         assert_eq!(rig.broker.observed_calls, 0);
@@ -1324,14 +1341,33 @@ mod watch {
     }
 
     #[test]
-    fn by_default_nothing_is_watched_and_the_line_says_why() {
+    fn by_default_both_routes_watch() {
+        // The switch starts on (DECISIONS 2026-12-03): the broker route says watch: true and the
+        // medium route sends uninstall.watch before uninstall.run_user.
+        let mut rig = Rig::new(
+            Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+            Medium::new(),
+        );
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+        assert_eq!(rig.broker.run_watch, Some(true));
+
+        let mut rig = medium_rig();
+        let mut c = UninstallController::new();
+        run_through(&mut rig, &mut c);
+        assert_eq!(rig.broker.watch_calls, 1);
+        assert!(rig.broker.watch_before_run_user, "watch, then run_user");
+    }
+
+    #[test]
+    fn with_the_switch_off_nothing_is_watched_and_the_line_says_why() {
         // The broker route says watch: false and the broker reports `setting_off`.
         let mut rig = Rig::new(
             Broker::new(prepared_for(Route::Broker, Some(QUIET))),
             Medium::new(),
         );
         rig.broker.run.trace = Some(TraceSummary::not_watched(TraceReason::SettingOff));
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(false));
         run_through(&mut rig, &mut c);
         assert_eq!(rig.broker.run_watch, Some(false));
         assert_eq!(
@@ -1350,7 +1386,7 @@ mod watch {
 
         // The medium route sends no uninstall.watch; the broker has nothing to say.
         let mut rig = medium_rig();
-        let mut c = UninstallController::new();
+        let mut c = with_watch(Some(false));
         run_through(&mut rig, &mut c);
         assert_eq!(rig.broker.watch_calls, 0);
         assert_eq!(rig.medium.run_calls, 1);

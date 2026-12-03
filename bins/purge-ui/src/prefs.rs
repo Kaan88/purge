@@ -137,7 +137,8 @@ pub struct Prefs {
     pub show_weak: bool,
     /// "Include other user profiles" ([`OTHER_PROFILES_SERVED`]).
     pub other_profiles: bool,
-    /// M5, "Watch what the uninstaller changes" ([`WATCH_SERVED`]): off until the VM checks pass.
+    /// M5, "Watch what the uninstaller changes" ([`WATCH_SERVED`]): on by default since the VM checks
+    /// passed (DECISIONS 2026-12-03).
     pub watch: bool,
     /// The Programs list's sort and whether it runs backwards, as the user last left it
     /// (`sort=`, `sort_order=`); `None` until they change it, so the list starts by name.
@@ -160,7 +161,7 @@ impl Default for Prefs {
             after_uninstall: AfterUninstall::Scan,
             show_weak: false,
             other_profiles: false,
-            watch: false,
+            watch: true,
             sort: None,
         }
     }
@@ -690,8 +691,8 @@ sort_order=sideways
             ),
         );
         assert_eq!(d.start_values(true), StartValues::default());
-        assert_eq!(d.start_values(false).watch, Some(false));
-        assert_eq!(d.start_values(true).watch, Some(false));
+        assert_eq!(d.start_values(false).watch, Some(true));
+        assert_eq!(d.start_values(true).watch, Some(true));
         let cases = [
             (
                 Prefs {
@@ -752,18 +753,24 @@ sort_order=sideways
     }
 
     #[test]
-    fn a_beta_settings_file_does_not_opt_in_to_watching() {
-        let prefs =
-            Prefs::parse("[purge-ui]\nversion=1\nquiet=off\nafter_uninstall=ask\nwatch=on\n");
-        assert_eq!(
-            prefs,
-            Prefs {
-                prefer_quiet: false,
-                after_uninstall: AfterUninstall::Ask,
-                ..Prefs::default()
-            }
-        );
-        assert_eq!(prefs.start_values(false).watch, Some(false));
+    fn a_beta_settings_file_does_not_set_watching() {
+        // The beta builds wrote `watch=` while the switch was hidden: that key is ignored either way,
+        // and the default (on) applies.
+        for old in ["watch=on", "watch=off"] {
+            let prefs = Prefs::parse(&format!(
+                "[purge-ui]\nversion=1\nquiet=off\nafter_uninstall=ask\n{old}\n"
+            ));
+            assert_eq!(
+                prefs,
+                Prefs {
+                    prefer_quiet: false,
+                    after_uninstall: AfterUninstall::Ask,
+                    ..Prefs::default()
+                },
+                "{old}"
+            );
+            assert_eq!(prefs.start_values(false).watch, Some(true), "{old}");
+        }
     }
 
     #[test]
