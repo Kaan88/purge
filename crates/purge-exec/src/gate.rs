@@ -1641,6 +1641,56 @@ fn plain_dir(dir: &str, identity: Option<FileIdentity>) -> Option<PathBuf> {
     .then_some(p)
 }
 
+/// Collects plain files for a query-only Restart Manager session. Roots were validated as
+/// quarantine moves. Recheck their identity and skip links during the walk. The shared budget
+/// counts entries, including directories, before they can add more work.
+pub(crate) fn locker_paths(facts: &FileFacts, budget: &mut u64, paths: &mut Vec<PathBuf>) {
+    if facts.reparse_tag != 0 || *budget == 0 {
+        return;
+    }
+    let path = &facts.final_path;
+    let Some(extended) = ext(path) else { return };
+    let Ok(handle) = FileHandle::open(&extended) else {
+        return;
+    };
+    let Ok(meta) = handle.metadata() else { return };
+    if &meta.file_id.id != facts.file_id.as_bytes()
+        || meta.file_id.volume_serial != facts.volume_serial
+        || meta.reparse_tag != 0
+        || meta.is_dir != facts.is_dir
+        || !handle
+            .final_path()
+            .is_ok_and(|name| prefix::is_same(strip_verbatim(&name), path))
+    {
+        return;
+    }
+    *budget -= 1;
+    if !facts.is_dir {
+        paths.push(PathBuf::from(path));
+        return;
+    }
+    let mut stack = vec![path.clone()];
+    while let Some(dir) = stack.pop() {
+        let Some(extended) = plain_dir(&dir, None) else {
+            continue;
+        };
+        let Ok(Some(entries)) = ffi::list_dir_capped(&extended, *budget) else {
+            continue;
+        };
+        *budget -= entries.len() as u64;
+        for entry in entries.into_iter().filter(|entry| {
+            !entry.is_reparse_point() && entry.attributes & PLACEHOLDER_ATTRIBUTES == 0
+        }) {
+            let child = format!(r"{}\{}", dir.trim_end_matches('\\'), entry.name);
+            if entry.is_dir() {
+                stack.push(child);
+            } else {
+                paths.push(PathBuf::from(child));
+            }
+        }
+    }
+}
+
 /// The bounded walk below a directory that is moved whole (G6, G7, blast radius). Never descends into a
 /// reparse point; opens every non-directory entry without following it to read its link count. Holds at
 /// most `2 * max` listed entries of one directory at a time.

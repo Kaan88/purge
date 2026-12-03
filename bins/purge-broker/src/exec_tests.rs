@@ -383,6 +383,7 @@ fn output_with(plan: &BoundPlan, items: Vec<purge_model::exec::session::ItemRepo
             backup_bytes: 0,
             pending_reboot: false,
             restore_point: RestorePointOutcome::NotRequested,
+            locker_actions: Vec::new(),
             warnings: Vec::new(),
         },
         closed: true,

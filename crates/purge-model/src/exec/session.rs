@@ -401,6 +401,39 @@ pub struct Locker {
     pub service: Option<String>,
 }
 
+/// A holder identified for a Leftovers run, and the last recorded closure decision for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LockerAction {
+    /// The name and PID shown, with the service short name when applicable.
+    pub locker: Locker,
+    /// Process creation time in Windows FILETIME ticks.
+    pub start_time: u64,
+    /// The holder's Windows session.
+    pub ts_session: Option<u32>,
+    /// What was attempted or established.
+    pub disposition: LockerDisposition,
+}
+
+/// A Restart Manager closure attempt or outcome. Attempt records survive a crash during shutdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LockerDisposition {
+    /// The broker started a shutdown pass and its outcome is not yet recorded.
+    Attempting {
+        /// Whether the pass allowed Windows to force shutdown.
+        force: bool,
+    },
+    /// The holder stopped during the graceful pass.
+    Graceful,
+    /// The holder stopped during the pass that allowed Windows to force shutdown.
+    Forced,
+    /// The broker left the holder running or could not confirm closure.
+    NotClosed {
+        /// Why the holder was left alone or why the outcome is uncertain.
+        reason: String,
+    },
+}
+
 /// What became of the restore point (§7.7). Serialised as an object tagged by `"kind"`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind")]
@@ -475,6 +508,9 @@ pub struct ExecReport {
     pub pending_reboot: bool,
     /// What became of the restore point.
     pub restore_point: RestorePointOutcome,
+    /// Leftovers holders and the recorded outcomes of closing them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locker_actions: Vec<LockerAction>,
     /// Anything else the user should know, one message per entry.
     #[serde(default)]
     pub warnings: Vec<String>,

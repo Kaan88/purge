@@ -739,6 +739,8 @@ pub enum Record {
     Header(Header),
     /// The state of one selected item when the run started.
     Validated(Validated),
+    /// An intent or outcome of closing a holder before quarantine moves.
+    LockerAction(super::session::LockerAction),
     /// An op is about to run.
     Intent(Intent),
     /// An item ended.
@@ -775,6 +777,7 @@ impl Record {
             Record::Settings(_) => "settings",
             Record::RetryIntent(_) => "retry_intent",
             Record::Validated(_) => "validated",
+            Record::LockerAction(_) => "locker_action",
             Record::Intent(_) => "intent",
             Record::Done(_) => "done",
             Record::GroupEnd(_) => "group_end",
@@ -802,6 +805,7 @@ impl Record {
             Record::Expire(r) => Some(r.op),
             Record::RetryIntent(r) => Some(r.op),
             Record::Header(_)
+            | Record::LockerAction(_)
             | Record::Settings(_)
             | Record::GroupEnd(_)
             | Record::Commit(_)

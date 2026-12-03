@@ -455,6 +455,74 @@ fn quarantine(id: &str, p: &str) -> Candidate {
     safe(id, path(p), Action::Quarantine)
 }
 
+#[test]
+fn closure_is_journalled_before_moves_and_reported_afterward() {
+    use crate::close_lockers::{Closure, Offer, Shutdown};
+    use purge_model::exec::session::LockerDisposition;
+    use purge_win::rm::ShutdownResult;
+
+    struct FakeClose;
+    impl Shutdown for FakeClose {
+        fn refusal(&self, _: &purge_win::rm::Locker) -> Option<String> {
+            None
+        }
+        fn shutdown(&self, _: &purge_win::rm::Locker, force: bool, _: Duration) -> ShutdownResult {
+            assert!(!force, "graceful closure already succeeded");
+            ShutdownResult::Closed
+        }
+    }
+
+    let mut rig = Rig::new("locker-actions");
+    let dir = rig.s.dir("app");
+    let exe = rig.s.file(r"app\vendor.exe", b"exe");
+    let app = holder(424242, "Vendor");
+    rig.rm.holders.borrow_mut().push(app.clone());
+    let offers = [Offer {
+        holder: app,
+        refusal: None,
+    }];
+    let request = preselected(vec![quarantine("c-1", &dir)], Vec::new());
+    let restore = FakeRestore(rig.restore_calls.clone());
+    let mut env = rig.env(None);
+    env.closure = Some(Closure {
+        offers: &offers,
+        close: true,
+        backend: &FakeClose,
+    });
+    let output = execute(request, env, restore).unwrap();
+    assert_eq!(output.report.counts.done, 1);
+    assert!(!exists(&exe));
+
+    let read = rig.journal(&output.session);
+    let actions: Vec<_> = read
+        .records
+        .iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            if let Record::LockerAction(action) = record {
+                Some((index, action))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(
+        actions[0].1.disposition,
+        LockerDisposition::Attempting { force: false }
+    );
+    assert_eq!(actions[1].1.disposition, LockerDisposition::Graceful);
+    assert!(
+        actions[1].0
+            < read
+                .records
+                .iter()
+                .position(|r| matches!(r, Record::Intent(_)))
+                .unwrap()
+    );
+    assert_eq!(output.report.locker_actions, [actions[1].1.clone()]);
+}
+
 /// The outcome of every op, in op order, as the journal records it.
 fn outcomes(read: &JournalRead) -> Vec<Option<ItemOutcome>> {
     read.state.ops().map(|op| op.outcome.clone()).collect()

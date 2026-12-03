@@ -17,9 +17,9 @@
 //!
 //! 1. **Name the lockers** ([`LockerQuery`], query only, this process filtered out). Directories are not
 //!    queried (Restart Manager takes files).
-//! 2. **Closing them needs consent** ([`ConsentCallback`], asked only when there are lockers). The default
-//!    answer is [`DenyAll`]. Nothing is ever closed, stopped or restarted in M2, whatever the answer: the
-//!    answer is only recorded ([`LockResult::close_consent`]).
+//! 2. **The ladder can record an advisory consent answer** ([`ConsentCallback`], asked only when
+//!    there are lockers). The default is [`DenyAll`]. The broker handles the separate Leftovers
+//!    shutdown approval before entering the item loop ([`crate::close_lockers`]).
 //! 3. **Boot-time move into quarantine**, only when every row below holds; the first that fails holds the
 //!    item ([`ItemOutcome::HeldRetry`], "retry at the next run", where the handle-based gate validates it
 //!    again):
@@ -1063,11 +1063,8 @@ impl<'a> Ladder<'a> {
             named.close_consent = match answer {
                 Consent::Deny => ConsentAnswer::Denied,
                 Consent::Allow => {
-                    notes.push(
-                        "closing programs was allowed, but this version never closes programs or \
-                         stops services; nothing was closed"
-                            .to_owned(),
-                    );
+                    notes
+                        .push("the file retry does not close programs or stop services".to_owned());
                     ConsentAnswer::Allowed
                 }
             };

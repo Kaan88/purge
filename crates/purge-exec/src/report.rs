@@ -377,6 +377,7 @@ pub fn build(state: &JournalState, scan: &ScanDoc, notes: &RunNotes, at: FileTim
         items,
         counts,
         restore_point: notes.restore_point.clone(),
+        locker_actions: state.locker_actions().cloned().collect(),
         warnings,
     }
 }

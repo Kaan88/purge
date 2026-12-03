@@ -17,8 +17,8 @@
 //! 3. **Restart Manager, query only.** The selected items that validation saw as plain files (not
 //!    directories) are registered with a [`LockerQuery`] ([`RestartManager`] = `purge_win::rm`), and the
 //!    processes and services holding them are listed for the report, per item where it can tell
-//!    ([`LockerReport`]). Nothing is shut down or restarted: the trait has no such method. A session that
-//!    cannot be started or queried is a warning, never a failure of the run.
+//!    ([`LockerReport`]). This reporting step has no shutdown authority. Leftovers can run the separate
+//!    broker-authorized [`crate::close_lockers`] pass. A failed reporting query is a warning.
 //!
 //! # A restore point never replaces a backup
 //!
@@ -317,8 +317,8 @@ impl RestorePointBackend for SystemRestore {
     }
 }
 
-/// Asks who holds files. Query only: there is deliberately no way to shut anything down through this
-/// trait.
+/// Asks who holds files. The broker's separate [`crate::close_lockers::Shutdown`] backend handles
+/// closure for the specific instances that were shown and approved.
 pub trait LockerQuery {
     /// The processes and services holding any of `files` (absolute paths of files, not directories),
     /// with the reboot reasons. Each call is a session of its own, ended before it returns.

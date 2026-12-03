@@ -12,6 +12,7 @@ use purge_model::exec::journal::{
     UndoDone, UndoIntent, UndoOutcome, UndoPlan,
 };
 use purge_model::exec::op::{ExecOp, ItemOutcome, OpId, Sha256Hex};
+use purge_model::exec::session::LockerAction;
 use purge_model::{CandidateId, FileTime};
 
 use super::frame::{CHAIN_SEED, frame};
@@ -323,6 +324,11 @@ impl JournalWriter {
     /// Flushes the journal to disk (`FlushFileBuffers`).
     pub fn sync(&mut self) -> Result<(), JournalError> {
         self.flush()
+    }
+
+    /// Flushes a holder's shutdown intent or outcome before continuing.
+    pub fn locker_action(&mut self, action: LockerAction) -> Result<(), JournalError> {
+        self.append(&Record::LockerAction(action), true)
     }
 
     /// Writes and flushes the run's `settings` record. Only right after the header

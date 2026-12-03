@@ -1009,7 +1009,9 @@ fn the_consent_callback_defaults_to_deny_and_nothing_is_ever_closed() {
     assert_eq!(allowed.close_consent, ConsentAnswer::Allowed);
     assert_eq!(allowed.outcome, denied.outcome);
     assert!(
-        allowed.detail.contains("nothing was closed"),
+        allowed
+            .detail
+            .contains("the file retry does not close programs"),
         "{}",
         allowed.detail
     );
