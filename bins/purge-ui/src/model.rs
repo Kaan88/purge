@@ -1161,6 +1161,8 @@ impl Model {
             leftovers_changing: self.flow.leftovers.is_changing(),
             // The review is the Uninstall page's last step (`ui::Look::flow`).
             leftovers_on_screen: matches!(self.page, Page::Leftovers | Page::Pipeline),
+            leftovers_reviewing: self.flow.leftovers.phase()
+                == purge_ui_model::leftovers::LeftoversPhase::Review,
         }
     }
 

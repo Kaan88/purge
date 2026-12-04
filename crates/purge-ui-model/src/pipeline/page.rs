@@ -30,6 +30,9 @@ pub struct PageEnv {
     pub leftovers_changing: bool,
     /// The Leftovers page is on screen.
     pub leftovers_on_screen: bool,
+    /// The Leftovers page holds a live review: the next program waits until it is moved or
+    /// skipped (starting one would orphan it).
+    pub leftovers_reviewing: bool,
 }
 
 /// What the page asks the UI to do.
@@ -1001,6 +1004,8 @@ impl UninstallPage {
             Some(strings::NEXT_WAITS_STEP)
         } else if env.check_running {
             Some(strings::CHECK_RUNNING_HINT)
+        } else if env.leftovers_reviewing {
+            Some(strings::NEXT_WAITS_REVIEW)
         } else if env.leftovers_changing {
             Some(strings::NEXT_WAITS_LEFTOVERS)
         } else if self.held.is_some() {

@@ -281,6 +281,12 @@ The real Claude and Codex executables each answered one short question through P
    every selectable row of the group, and a second click unticks them. It should still never tick
    Other-users, report-only, Tidy-up or kept rows (Package 16 test). This reverses 9.4, so record a
    DECISIONS row when it's done.
+2. **Traced rows need a broker row mark (RPC).** Step 4 (fix round 2): the group box should leave a
+   row found only by the watch of the uninstaller to its own tick, like a new scanner's or a knowledge
+   pack's, but `CandidateRow` carries no mark for it; the trace line is in `candidate.explain`'s
+   evidence, loaded only when the row is inspected, and eligibility must not change on inspection. Until
+   the broker adds a `row_mark` for trace-only candidates (an RPC change), the box treats such a row like
+   any other selectable one.
 
 ## From 0.2.1 (2026-12-03)
 

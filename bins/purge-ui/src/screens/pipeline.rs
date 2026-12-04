@@ -170,7 +170,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         let mut top = super::leftovers::header(ui, m, v, &pv, left, right, y);
         // A batch goes on from here: while another program waits, its Next card ("Uninstall
         // next", Skip) stands above the review, the receipt and the skipped card.
-        if let Some(h) = next_card(ui, &pv, left, top, w) {
+        if let Some(h) = next_card(ui, &pv, m.flow.page.queue_paused(), left, top, w) {
             top += h + 12.0;
         }
         let area = Rect::new(content.x, top, content.w, content.bottom() - top);
@@ -186,7 +186,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         return;
     }
     y = bars(ui, &m.flow_bars(), left, y, w);
-    if let Some(h) = next_card(ui, &pv, left, y, w) {
+    if let Some(h) = next_card(ui, &pv, false, left, y, w) {
         y += h + 12.0;
     }
     run_view(
@@ -1140,13 +1140,32 @@ fn safety_card(ui: &mut Ui, m: &Model, v: &View, r: Rect) -> f32 {
 
 /// The card of the next queued program, with Skip (DESIGN_1_0: Skip and Resume are kept).
 /// Returns its height, when there is one.
-fn next_card(ui: &mut Ui, pv: &UninstallPageView, left: f32, y: f32, w: f32) -> Option<f32> {
+fn next_card(
+    ui: &mut Ui,
+    pv: &UninstallPageView,
+    paused: bool,
+    left: f32,
+    y: f32,
+    w: f32,
+) -> Option<f32> {
     let pal = ui.pal;
     let next = pv.next.as_ref()?;
     let card = Rect::new(left, y, w, 66.0);
     ui.card(card);
     ui.p.icon(glyph::RIGHT, 18.0, card.x + 27.0, card.cy(), pal.accent);
-    let list = [
+    let mut list = Vec::new();
+    // A paused queue goes on from here too (the review, the receipt and the skipped card have
+    // no run header with its Resume queue).
+    if paused {
+        list.push((
+            id("ResumeQueueButton"),
+            strings::RESUME_QUEUE,
+            Style::Standard,
+            Some(glyph::PLAY),
+            true,
+        ));
+    }
+    list.extend([
         (id("SkipButton"), "Skip", Style::Standard, None, true),
         (
             id("NextButton"),
@@ -1155,7 +1174,7 @@ fn next_card(ui: &mut Ui, pv: &UninstallPageView, left: f32, y: f32, w: f32) -> 
             None,
             next.enabled,
         ),
-    ];
+    ]);
     let bx = ui.buttons_right(card.right() - 18.0, card.cy() - BUTTON_H / 2.0, &list);
     if let Some(tip) = next.tooltip {
         ui.describe(tip);

@@ -2837,3 +2837,76 @@ fn weak_matches_are_revealed_group_by_group() {
     assert!(!model.weak_shown(a) && !model.weak_shown(b));
     assert!(!checked(&model, 4));
 }
+
+/// Review 2 F1: a row found by the watch of the uninstaller carries no mark on its row, so the
+/// group box's eligibility never depends on evidence loaded later: inspecting it (its trace line
+/// arriving) changes nothing.
+#[test]
+fn inspecting_a_traced_row_never_changes_the_group_box() {
+    let mut broker = Broker::with_rows(vec![safe(1, false), safe(2, false)]);
+    let mut model = scanned_default(&mut broker);
+    let g = group_at(&model, 2);
+    let before = model.group_eligible(g);
+    let header = model.group_header(g, 0).expect("a header").checked;
+    let _ = model.select(id(2));
+    model.on_explain(
+        &id(2),
+        Ok(purge_rpc::methods::Explanation {
+            candidate_id: id(2),
+            evidence: vec![purge_model::TRACED_LINE.to_owned()],
+            blockers: vec![],
+        }),
+    );
+    assert_eq!(model.group_eligible(g), before);
+    assert_eq!(model.group_header(g, 0).expect("a header").checked, header);
+}
+
+/// Review 2 F3: a group's reveal of its weak matches is kept by the group's name, so a regroup
+/// (a keep rule that protects a row) never hands it to another group.
+#[test]
+fn a_weak_reveal_follows_its_group_through_a_regroup() {
+    let mut broker = Broker::with_rows(vec![
+        named(
+            row(1, Band::Safe, Category::AppFiles, ItemKind::Folder, false),
+            r"C:\Vendor",
+        ),
+        named(
+            row(2, Band::Weak, Category::AppFiles, ItemKind::File, false),
+            r"C:\Vendor\a.bin",
+        ),
+        row(
+            3,
+            Band::Safe,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+        row(
+            4,
+            Band::Weak,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let b = group_at(&model, 3);
+    let b_name = model.groups()[b].name.clone();
+    let a_name = model.groups()[group_at(&model, 1)].name.clone();
+    assert_ne!(a_name, b_name);
+    assert_eq!(model.toggle_group(b), GroupTick::Revealed(1));
+    assert_eq!(model.toggle_group(b), GroupTick::Ticked);
+    assert!(checked(&model, 4));
+    // Keeping the file protects its folder: the groups are made again.
+    let version = model.list_version();
+    model.set_keep_rules(keep(&[(ItemKind::File, r"C:\Vendor\a.bin")]));
+    assert!(model.item(&id(1)).expect("row").is_protected());
+    assert_ne!(model.list_version(), version);
+    let by_name = |m: &LeftoversModel, n: &str| m.groups().iter().position(|g| g.name == n);
+    let b = by_name(&model, &b_name).expect("its group");
+    assert!(model.weak_shown(b), "the reveal stays with its group");
+    assert!(checked(&model, 4));
+    if let Some(a) = by_name(&model, &a_name) {
+        assert!(!model.weak_shown(a), "and never moves to another");
+    }
+}

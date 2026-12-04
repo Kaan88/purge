@@ -1243,7 +1243,7 @@ impl PurgeApp {
             "SkipButton" => self.model.flow_skip(),
             "RecheckButton" => self.model.flow_recheck(),
             // Step 4: the run's header and the review's questions.
-            "PauseQueueButton" => {
+            "PauseQueueButton" | "ResumeQueueButton" => {
                 let paused = !self.model.flow.page.queue_paused();
                 let r = self.model.flow.page.set_queue_paused(paused);
                 self.model.flow.take(r);
@@ -1264,7 +1264,19 @@ impl PurgeApp {
                 Some(crate::view::Ask::SkipReview) => {
                     self.model.flow.leftovers.skip_review();
                 }
-                Some(crate::view::Ask::KeepItem(row, _)) => self.keep_always(cx, &row),
+                // Only for the row it named: a list changed under the question (a rescan, a
+                // new scan) asks nothing of another item.
+                Some(crate::view::Ask::KeepItem(row, name)) => {
+                    let same = self
+                        .model
+                        .flow
+                        .leftovers
+                        .item(&row)
+                        .is_some_and(|i| i.display_name == name);
+                    if same {
+                        self.keep_always(cx, &row);
+                    }
+                }
                 None => {}
             },
             "BackToReview" => {
@@ -1428,6 +1440,8 @@ impl PurgeApp {
                     .leftovers
                     .choose_lockers(id.0 == "CloseLockersButton");
                 self.model.flow.ltake(calls);
+                // The holder choice's scroll is not the wait's or the receipt's.
+                self.view.page_scroll = scroll::SmoothScroll::new();
             }
             "UndoAllButton" => {
                 let r = self.model.flow.leftovers.click_undo_all();
@@ -1448,11 +1462,13 @@ impl PurgeApp {
                     .view(env)
                     .next
                     .is_some_and(|n| n.enabled);
+                // When the next one cannot start yet (the queue paused, a step still going), its
+                // card says why and holds Resume queue; Done then goes to Programs, the queue
+                // waiting on the Uninstall page (its badge) rather than a click that stays put.
                 if next_ready {
                     self.model.flow_next();
                 } else {
-                    let to = self.model.flow_done_page();
-                    self.go(to);
+                    self.go(Page::Programs);
                 }
             }
             "OpenHistory" => self.go(Page::History),

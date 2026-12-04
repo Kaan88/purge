@@ -480,16 +480,6 @@ impl Model {
         bars
     }
 
-    /// Where the Leftovers page's "Done" goes: back to the Uninstall page when another program
-    /// waits, else to Programs.
-    pub fn flow_done_page(&self) -> Page {
-        if self.flow.page.queued_next().is_some() {
-            Page::Pipeline
-        } else {
-            Page::Programs
-        }
-    }
-
     /// The action button of the Leftovers page's bar `k`.
     pub fn flow_lbar(&mut self, k: usize) {
         if let Some(action) = self.flow_leftovers_bars().get(k).and_then(|b| b.action) {

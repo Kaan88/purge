@@ -214,12 +214,6 @@ impl LeftoverItem {
         self.has_mark(row_mark::KB_PACK)
     }
 
-    /// Found by the watch of the uninstaller (M5): its evidence carries a trace line. A
-    /// suggestion, never preselected.
-    pub fn is_traced(&self) -> bool {
-        self.evidence.iter().any(|l| purge_model::is_trace_line(l))
-    }
-
     /// An empty key nobody claims, for the opt-in Tidy-up group (X-SYSTIDY).
     pub fn is_tidy_up(&self) -> bool {
         self.has_mark(TIDY_UP_MARK)

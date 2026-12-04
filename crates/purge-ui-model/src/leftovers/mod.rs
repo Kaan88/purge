@@ -278,7 +278,9 @@ pub struct LeftoversModel {
     show_weak: bool,
     /// Groups whose weak matches a group box revealed (each group's own: a reveal in one group
     /// never lets another group's box tick weak rows unseen).
-    weak_groups: HashSet<usize>,
+    /// Kept by the group's name, so a regroup (a keep rule, a rescan) never moves a reveal to
+    /// another group.
+    weak_groups: HashSet<String>,
     delete_after: bool,
     delete_after_result: Option<String>,
 
@@ -597,7 +599,11 @@ impl LeftoversModel {
 
     /// Whether `group` shows its weak matches: all are shown, or its box revealed them.
     pub fn weak_shown(&self, group: usize) -> bool {
-        self.show_weak || self.weak_groups.contains(&group)
+        self.show_weak
+            || self
+                .groups
+                .get(group)
+                .is_some_and(|g| self.weak_groups.contains(&g.name))
     }
 
     /// The view's weak-match button: shows or hides them, and unticks them when it hides them.
@@ -790,7 +796,9 @@ impl LeftoversModel {
     /// its band (DESIGN_1_0 "Group header", which reverses design 9.4's Safe only), hidden weak
     /// matches included. Rows that keep their own gates (DESIGN_1_0 step 6) are left to their
     /// own tick: user data, and suggestions Purge never preselects (a new scanner's, a
-    /// knowledge pack's, the watch of the uninstaller's).
+    /// knowledge pack's), all from the row itself. A row found only by the watch of the
+    /// uninstaller is not told apart here: the row carries no mark for it (UI_TODO), and
+    /// eligibility never reads evidence loaded later, so inspecting a row never changes the box.
     pub fn group_eligible(&self, group: usize) -> Vec<usize> {
         self.groups.get(group).map_or_else(Vec::new, |g| {
             if g.kind == GroupKind::TidyUp {
@@ -805,7 +813,6 @@ impl LeftoversModel {
                         && !item.is_tidy_up()
                         && !item.is_user_data()
                         && !item.never_preselected()
-                        && !item.is_traced()
                 })
                 .collect()
         })
@@ -894,7 +901,9 @@ impl LeftoversModel {
             .count();
         if hidden > 0 {
             // This group's only: another group's box reveals its own first.
-            self.weak_groups.insert(group);
+            if let Some(name) = self.groups.get(group).map(|g| g.name.clone()) {
+                self.weak_groups.insert(name);
+            }
             if let Some(g) = self.groups.get_mut(group) {
                 g.expanded = true;
             }
@@ -1282,6 +1291,19 @@ impl LeftoversModel {
         ] {
             if !items.is_empty() {
                 self.groups.push(group(name, kind, items));
+            }
+        }
+        // A weak match whose group no longer shows them (the reveal was another group's) is
+        // not ticked: nothing hidden is ever ticked.
+        for g in 0..self.groups.len() {
+            if self.weak_shown(g) {
+                continue;
+            }
+            for k in 0..self.groups[g].items.len() {
+                let i = self.groups[g].items[k];
+                if self.items[i].is_weak() {
+                    self.items[i].checked = false;
+                }
             }
         }
         self.list_version += 1;

@@ -279,6 +279,7 @@ mod tests {
             check_running: false,
             leftovers_changing: false,
             leftovers_on_screen: false,
+            leftovers_reviewing: false,
         };
         let mut v = crate::pipeline::UninstallPage::new().view(env);
         v.steps = UninstallStep::ALL

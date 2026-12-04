@@ -420,6 +420,9 @@ pub const THE_LAST_PROGRAM: &str = "the last program";
 
 /// Why "Uninstall next" waits: a step runs.
 pub const NEXT_WAITS_STEP: &str = "Waits until this program's step has finished.";
+/// Why "Uninstall next" waits: a review is open (starting the next would orphan it).
+pub const NEXT_WAITS_REVIEW: &str =
+    "Waits until this review is done: move the selected items or skip the review.";
 /// Why "Uninstall next" waits: the Leftovers page changes.
 pub const NEXT_WAITS_LEFTOVERS: &str = "Waits until the Leftovers page has finished its change.";
 /// Why "Uninstall next" waits: a scan is held.

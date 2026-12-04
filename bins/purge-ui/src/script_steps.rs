@@ -9291,9 +9291,17 @@ fn uninstall_step4_steps() -> Vec<Step> {
             act: find_leftovers_if_asked,
             check: |app| {
                 reviewing(app)?;
-                has(app, "NextButton")?;
+                // Review 2 F4: the next program waits while this review is live (starting it
+                // would orphan the review); Skip stays.
+                let next = app
+                    .ctl(id("NextButton"))
+                    .ok_or("no Next card on the review")?;
+                want(
+                    next.disabled,
+                    "Uninstall next is enabled during a live review",
+                )?;
                 has(app, "SkipButton")?;
-                Ok(label_of(app, "NextText"))
+                Ok(label_of(app, "NextDetail"))
             },
             settle: 9000,
         },
@@ -9370,7 +9378,21 @@ fn uninstall_step4_steps() -> Vec<Step> {
                     app.model.flow.page.queue().count()
                 ))
             },
-            settle: 6000,
+            settle: 1500,
+        },
+        Step {
+            name: "u4-next-second-pause",
+            act: |app, cx| {
+                app.click(cx, id("PauseQueueButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.page.queue_paused(),
+                    "the queue is not paused",
+                )?;
+                Ok("paused during the run".to_string())
+            },
+            settle: 4500,
         },
         Step {
             name: "u4-next-second-review",
@@ -9402,11 +9424,33 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 let next = app
                     .ctl(id("NextButton"))
                     .ok_or("no Uninstall next on the receipt")?;
-                want(!next.disabled, "Uninstall next is disabled")?;
+                // Paused: Uninstall next waits, and the card holds Resume queue.
+                want(next.disabled, "Uninstall next is enabled while paused")?;
+                has(app, "ResumeQueueButton")?;
                 has(app, "DoneButton")?;
                 Ok(next.label.clone())
             },
             settle: 9000,
+        },
+        Step {
+            name: "u4-next-resume-from-receipt",
+            act: |app, cx| {
+                app.click(cx, id("ResumeQueueButton"));
+            },
+            check: |app| {
+                want(
+                    !app.model.flow.page.queue_paused(),
+                    "the queue is still paused",
+                )?;
+                let next = app.ctl(id("NextButton")).ok_or("no Uninstall next")?;
+                want(!next.disabled, "Uninstall next is disabled after Resume")?;
+                want(
+                    app.ctl(id("ResumeQueueButton")).is_none(),
+                    "Resume queue stayed",
+                )?;
+                Ok(next.label.clone())
+            },
+            settle: 500,
         },
         Step {
             name: "u4-next-done-goes-on",

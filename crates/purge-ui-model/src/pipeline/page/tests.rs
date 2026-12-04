@@ -11,11 +11,13 @@ const IDLE: PageEnv = PageEnv {
     check_running: false,
     leftovers_changing: false,
     leftovers_on_screen: false,
+    leftovers_reviewing: false,
 };
 const CHANGING: PageEnv = PageEnv {
     check_running: false,
     leftovers_changing: true,
     leftovers_on_screen: false,
+    leftovers_reviewing: false,
 };
 
 fn rig() -> Rig {
