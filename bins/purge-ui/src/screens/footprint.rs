@@ -121,9 +121,17 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) -> Vec<super::Tip>
                     on,
                 )
             }
-            Some(_) => continue,
+            Some(_) => {
+                // Not one of the model's tiles (the two disagree on the smaller programs, which
+                // `grouping` rules out): drawn as nothing, as a tile with no room.
+                v.tiles_labelled.push(false);
+                continue;
+            }
             None => {
-                let Some(rest) = &f.rest else { continue };
+                let Some(rest) = &f.rest else {
+                    v.tiles_labelled.push(false);
+                    continue;
+                };
                 let said = format!("{}, {}", rest.label, rest.size);
                 (
                     mix(card_fill, pal.muted, 0.55),
