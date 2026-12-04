@@ -2975,7 +2975,9 @@ fn flow_steps() -> Vec<Step> {
         },
         Step {
             name: "flow-arrives-at-review",
-            act: nothing,
+            // From here the stages change in place (user 2026-12-04): `flow-moved` checks no
+            // page entrance began since.
+            act: |app, _| app.note = app.view.entrances.to_string(),
             check: |app| {
                 want(
                     app.model.page == Page::Pipeline,
@@ -3031,6 +3033,13 @@ fn flow_steps() -> Vec<Step> {
                 ] {
                     has(app, name)?;
                 }
+                want(
+                    app.view.entrances.to_string() == app.note,
+                    format!(
+                        "a stage change played the page entrance ({} then {})",
+                        app.note, app.view.entrances
+                    ),
+                )?;
                 Ok(app.model.flow.leftovers.result_title_text().to_string())
             },
             settle: 5000,

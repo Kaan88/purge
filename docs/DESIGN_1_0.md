@@ -35,7 +35,7 @@ Every value below is the app's own, read from the code named beside it and compa
 | Icons | 16 DIP grid, 1.25 DIP round stroke, no fills. 15 in buttons, 14 in rows, 12 in chips. | toolkit `glyph.rs` (`GRID`, `STROKE`); `ui.rs` `SHIELD`, `LOCK`, `FILTER`, `BOX`, `GEAR` |
 | Spacing | 4 label to value, 8 between controls, 10 cell padding and between stacked cards, 14 between list and detail pane, 16 card padding. | toolkit `table.rs` `CELL_PAD`; `screens/*` |
 | Elevation | Chrome, page and cards are flat. Menus and in-window sheets use the `popup` fill, `popup_line` edge and a 0/8/28 shadow. Modal scrim is the page colour at 80%. In contrast themes use system outlines. | toolkit `shadow.rs`, `popup.rs` |
-| Motion | One 120 ms ease-out entrance of the new page surface. Keep chrome stationary. Rapid navigation cancels the old entrance. Windows animations off, reduced motion or a scale change settles immediately. Approval delays are independent. | `look.rs` `Transition`, `transition.rs` |
+| Motion | One 120 ms ease-out entrance of the new page surface, only when the place or page changes: the Uninstall page's stages change in place with no motion (DECISIONS 2026-12-04). Keep chrome stationary. Rapid navigation cancels the old entrance. Windows animations off, reduced motion or a scale change settles immediately. Approval delays are independent. | `look.rs` `Transition`, `transition.rs` |
 
 The values shown are for `Preset::Violet` (`look.rs`), the default: accent `#6B4DE6` light and `#B8A2FF` dark, with every surface of the toolkit's `LIGHT` and `DARK` palettes (`theme.rs`) leaned 4% × a per-surface factor towards the accent (`Preset::palette`), then `tokens.rs` `accented` for the selection colours.
 

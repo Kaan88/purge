@@ -2,7 +2,7 @@
 //! and what lies over the page (the confirmation, a drop-down's menu, the command palette, a
 //! toast). One shell for every theme (docs/DESIGN_1_0.md, "Shell and navigation").
 
-use mdshared_ui::anim::{Edge, PageEffect, fluent};
+use mdshared_ui::anim::fluent;
 use mdshared_ui::chrome::{WIN_BTN_W, WinButton, draw_win_button};
 use mdshared_ui::dropdown::{DROPDOWN_H, draw_dropdown_menu_animated};
 use mdshared_ui::gfx::{Face, Rect, Wrap, mix};
@@ -176,39 +176,24 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     v.shown_rail = Some(lk.rail_w);
     if moved {
         v.page_tx.cancel(ui.cx.anim());
-        v.flow_tx.cancel(ui.cx.anim());
     }
 
-    // The flow: the next stage of the uninstall comes in from the left and pushes the old one
-    // out, also when the flow starts over. Not while the page itself changes, nor under
-    // Windows' "Show animations" off (the switch then does nothing).
+    // A place that changed comes in over the old one, which the bitmap still holds, by 1.0's
+    // one entrance (`transition::ENTRANCE`, 120 ms ease-out); a switch still running ends where
+    // it is (rapid navigation cancels the old entrance). A change of theme redraws plainly. The
+    // chrome stays still. The Uninstall page's stages (confirm, run, leftovers review, receipt)
+    // change in place, the run's page and the review's page alike: the spec gives a state
+    // change inside a page no motion (docs/DESIGN_1_0.md "Tokens", Motion; user 2026-12-04,
+    // "uninstall steps slides the page in after every step").
     let theme = m.prefs.theme;
-    let stage = pipeline::flow_stage(m, &lk);
-    let flow_body = pipeline::flow_body(page_area);
-    match (v.flow_shown, stage) {
-        (Some(old), Some(new)) if old != new && !moved && v.shown == Some((m.page, theme)) => {
-            let push = PageEffect::Push { from: Edge::Left };
-            // UI-FULLFROST: the old stage as drawn, not as the glass keyed it.
-            v.glass.restore(ui.p, flow_body);
-            v.flow_tx
-                .begin(ui.cx.anim(), ui.p, flow_body, push, fluent::NORMAL);
-        }
-        (_, None) if v.flow_tx.running() => v.flow_tx.cancel(ui.cx.anim()),
-        _ => {}
-    }
-    v.flow_shown = stage;
-
-    // A page that changed comes in over the old one, which the bitmap still holds, by 1.0's one
-    // entrance (`transition::ENTRANCE`, 120 ms ease-out); a switch still running ends where it
-    // is (rapid navigation cancels the old entrance). A change of theme redraws plainly. The
-    // chrome stays still.
     if let Some((page, shown_theme)) = v.shown
         && shown_theme == theme
-        && page != m.page
+        && enters(page, m.page)
         && !moved
     {
         // UI-FULLFROST: the old page as drawn, not as the glass keyed it.
         v.glass.restore(ui.p, page_area);
+        v.entrances = v.entrances.wrapping_add(1);
         v.page_tx.begin(
             ui.cx.anim(),
             ui.p,
@@ -226,9 +211,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // costs the chrome and the blend, not the page.
     let dirty = std::mem::take(&mut v.page_dirty);
     let running = v.page_tx.step(ui.cx.anim(), ui.p, page_area);
-    // A stage push of the Uninstall page moves every frame: the page under a switch is drawn
-    // again while it runs, or the push would stand still in the held frame (review N9).
-    if running && (dirty || v.flow_tx.running()) {
+    if running && dirty {
         v.page_tx.drop_held();
     }
     v.page_drawn = !(running && v.page_tx.holds());
@@ -238,7 +221,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         }
         v.assist.cards_area = Rect::default();
         let first = ui.ctls.len();
-        page(ui, m, v, content, stage.is_some(), flow_body);
+        page(ui, m, v, content);
         if running {
             v.page_tx.hold(ui.p);
             v.page_ctls = ui.ctls[first..].to_vec();
@@ -349,7 +332,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
 
 /// The content card and the page in it, clipped to the page's part of it, then the pipeline's
 /// stage push over its body (`flow`).
-fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_body: Rect) {
+fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let pal = ui.pal;
     let lk = ui.look;
     // The scrolled areas are the ones this frame draws: a page left behind keeps none, or the
@@ -390,9 +373,29 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_bo
         Page::Settings => settings::draw(ui, m, v, area),
     }
     ui.p.restore(old);
-    if flow {
-        v.flow_tx.apply(ui.cx.anim(), ui.p, flow_body);
+}
+
+/// Whether going from page `from` to `to` plays the page entrance: only when the page changes
+/// and it is not a stage of the Uninstall page (the run's page and the leftovers review's page
+/// are its stages, docs/DESIGN_1_0.md "Where everything lives").
+pub fn enters(from: Page, to: Page) -> bool {
+    from != to && !(from.dest() == Dest::Uninstall && to.dest() == Dest::Uninstall)
+}
+
+#[test]
+fn only_a_change_of_place_or_page_enters() {
+    for a in Page::ALL {
+        for b in Page::ALL {
+            let stage = a.dest() == Dest::Uninstall && b.dest() == Dest::Uninstall;
+            assert_eq!(enters(a, b), a != b && !stage, "{a:?} -> {b:?}");
+        }
     }
+    // The run's page and the review's page are one place.
+    assert!(!enters(Page::Pipeline, Page::Leftovers));
+    assert!(!enters(Page::Leftovers, Page::Pipeline));
+    assert!(enters(Page::Programs, Page::Pipeline));
+    assert!(enters(Page::Leftovers, Page::History));
+    assert!(enters(Page::History, Page::Quarantine));
 }
 
 /// UI-FULLFROST: the backdrop covers the whole window, and the window is frosted just now. 1.0's

@@ -286,6 +286,9 @@ pub struct View {
     pub settings_section: Option<usize>,
     pub settings_pick: Option<(usize, f32)>,
     pub page_tx: PageSwitch,
+    /// How many page entrances have begun, for the walk: a stage of the Uninstall page plays
+    /// none (`screens::enters`).
+    pub entrances: u32,
     /// While a page comes in (`page_tx`), the page is drawn once and laid over the old one
     /// from then on: what it shows changed since (an event, the engine), so the next frame
     /// draws it again; whether the last frame drew it; and the controls it declared when it
@@ -293,9 +296,6 @@ pub struct View {
     pub page_dirty: bool,
     pub page_drawn: bool,
     pub page_ctls: Vec<Ctl>,
-    /// D2: the stage of the flow the last frame drew, and the push from one stage to the next.
-    pub flow_shown: Option<usize>,
-    pub flow_tx: PageSwitch,
     /// UI-FULLFROST: the frame as drawn while the window shows it keyed (`glass`).
     pub glass: crate::glass::Glass,
     /// A development run (a debug build, or `--script`): the launch markers' expander shows.
@@ -365,11 +365,10 @@ impl View {
             settings_section: None,
             settings_pick: None,
             page_tx: PageSwitch::new("page"),
+            entrances: 0,
             page_dirty: false,
             page_drawn: true,
             page_ctls: Vec::new(),
-            flow_shown: None,
-            flow_tx: PageSwitch::new("flow"),
             glass: crate::glass::Glass::default(),
             dev: cfg!(debug_assertions),
             toast: None,

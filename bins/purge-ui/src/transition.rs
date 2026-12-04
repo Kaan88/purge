@@ -1,6 +1,7 @@
 //! A page switch with the toolkit's three effects (`anim::PageEffect`: cross-fade,
 //! slide-and-fade, push). 1.0 uses one of them for a page (`ENTRANCE`, a 120 ms ease-out
-//! entrance, docs/DESIGN_1_0.md "Tokens", Motion) and the push for the Uninstall page's stages.
+//! entrance, docs/DESIGN_1_0.md "Tokens", Motion); the Uninstall page's stages change in place
+//! (`screens::enters`).
 //!
 //! All three are drawn here, on the toolkit's idea (`anim::page`): the old page is a copy of the
 //! region taken at the switch, and each frame, once the new page is drawn as always, the two are
@@ -19,9 +20,7 @@
 //! without drawing it again (`step`, `holds`, `lay`), until what the page shows changes
 //! (`drop_held`: the next frame draws and keeps it again) or the switch ends (the page is drawn
 //! live from then on). The first frame shows the old page alone in every effect, so it is put
-//! back by a copy rather than a blend, on the frame that also draws the new page. A region that
-//! is drawn every frame anyway (Settings' preview, the pipeline's stage push) uses `apply`,
-//! which keeps it afresh each frame.
+//! back by a copy rather than a blend, on the frame that also draws the new page.
 //!
 //! Like the toolkit's, a switch ends at once when the bitmap's size, the scale or the region's
 //! place changed under it, and nothing starts when the animator does not animate (Windows' "Show
@@ -154,19 +153,6 @@ impl PageSwitch {
                 redrawn: 0,
             });
         }
-    }
-
-    /// Blends the old page into `r`, which holds the new page as this frame drew it. Call it
-    /// every frame after the region is drawn and before anything over it. Returns whether the
-    /// switch still runs. (A region that is drawn every frame: the Settings page's preview, the
-    /// pipeline's stage push.)
-    pub fn apply(&mut self, anim: &mut Animator, p: &mut Painter, r: Rect) -> bool {
-        if !self.step(anim, p, r) {
-            return false;
-        }
-        self.hold(p);
-        self.lay(p);
-        true
     }
 
     /// The first half of a frame of a region that is drawn once (the page): before the region

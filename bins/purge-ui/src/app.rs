@@ -2101,10 +2101,6 @@ impl PurgeApp {
             self.view.page_tx.note_draw(ms, self.view.page_drawn);
             return;
         }
-        if self.view.flow_tx.running() {
-            self.view.flow_tx.note_draw(ms, true);
-            return;
-        }
         if switching {
             // The switch's last frame: it printed its line.
             return;
