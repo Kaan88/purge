@@ -9,6 +9,7 @@ use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::history::{HistoryChip, HistoryEntry, HistoryRow, HistorySession, text};
 
 use super::model_bars;
+use crate::bars::Pane;
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, within};
 use crate::view::View;
@@ -69,9 +70,13 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
     let w = right - left;
 
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let label = "Check for interrupted cleanups";
     let bw = ui.button_w(label, None);
+    // The quarantine's storage is History's (docs/DESIGN_1_0.md, "Where everything lives"); until
+    // plan step 5 puts it on this page as a card, its page is opened from here.
+    let storage = "Open quarantine storage";
+    let sw = ui.button_w(storage, Some(glyph::BOX));
     let sessions = page.sessions();
     let sub = if sessions.is_empty() {
         String::new()
@@ -89,7 +94,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         m.page.title(),
         id("SubtitleText"),
         &sub,
-        w - bw - 16.0,
+        w - bw - sw - 24.0,
     );
     let r = Rect::new(right - bw, y - BUTTON_H / 2.0, bw, BUTTON_H);
     ui.button(
@@ -100,8 +105,17 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         None,
         page.can_check_interrupted(),
     );
+    let s = Rect::new(r.x - 8.0 - sw, r.y, sw, BUTTON_H);
+    ui.button(
+        id("OpenStorage"),
+        s,
+        storage,
+        Style::Subtle,
+        Some(glyph::BOX),
+        true,
+    );
 
-    let mut y = content.y + 76.0 + (lk.margin - 28.0);
+    let mut y = content.y + super::BODY_TOP;
     let mut shown = 0u32;
     for (k, bar) in page.bars().iter().enumerate() {
         let said = format!("{} {}", bar.title, bar.message);
@@ -459,6 +473,20 @@ fn ops(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
         }
     }
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Left,
+        "history-bar",
+        Rect::new(
+            view.x,
+            view.y + 2.0,
+            list.right() - 3.0 - view.x,
+            view.h - 4.0,
+        ),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 fn op_row(ui: &mut Ui, m: &Model, hit: Rect, row: Rect, i: usize, s: &HistorySession, on: bool) {
@@ -732,6 +760,15 @@ fn detail(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         false,
     );
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Page,
+        "history-detail-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 /// One item "Show items" read: its tick box (only one that can be put back can be ticked), its

@@ -22,7 +22,7 @@ use purge_ui_model::pipeline::{
 use purge_ui_model::registry_label::RegistryLabel;
 
 use crate::link::Owner;
-use crate::model::{Mode, Model, Page};
+use crate::model::{Dest, Mode, Model, Page};
 use crate::screens::ARM_DELAY;
 use purge_ui_model::programs::ProgramCommand;
 
@@ -493,17 +493,24 @@ impl Model {
     }
 
     /// The page changed from `from`: the Uninstall page forgets the bars closed on it, and a scan
-    /// the Uninstall page holds goes to the Leftovers page once the user left that page.
+    /// the Uninstall page holds goes to the review once the user left the place that shows it.
     pub fn flow_left(&mut self, from: Page) {
         if from == Page::Pipeline {
             self.flow.hidden.clear();
         }
-        if from == Page::Leftovers {
+        if left_review(from, self.page) {
             let env = self.flow_env();
             let r = self.flow.page.on_leftovers_left(env);
             self.flow.take(r);
         }
     }
+}
+
+/// Whether going from `from` to `to` leaves the leftovers review. In 1.0 the review is the
+/// Uninstall page's last step, so it is on screen on the whole Uninstall place (`Model::flow_env`),
+/// and leaving that place is what lets a held scan go on to it (and the queue after it).
+fn left_review(from: Page, to: Page) -> bool {
+    from.dest() == Dest::Uninstall && to.dest() != Dest::Uninstall
 }
 
 /// The Leftovers page's bars for a forced removal the user chose (M4 F1, F2): the forced bar says
@@ -717,6 +724,26 @@ mod tests {
         opened.drawn(t1);
         assert!(!opened.armed(t1 + ARM_DELAY / 2));
         assert!(opened.armed(t1 + ARM_DELAY));
+    }
+
+    /// Review round 3: the review is on screen on the whole Uninstall place, so leaving that
+    /// place (from either of its pages) is what hands a held scan on; moving inside it is not.
+    #[test]
+    fn leaving_the_uninstall_place_leaves_the_review() {
+        for from in [Page::Pipeline, Page::Leftovers] {
+            for to in [
+                Page::Programs,
+                Page::History,
+                Page::Quarantine,
+                Page::Settings,
+            ] {
+                assert!(left_review(from, to), "{from:?} -> {to:?}");
+            }
+        }
+        assert!(!left_review(Page::Pipeline, Page::Leftovers));
+        assert!(!left_review(Page::Leftovers, Page::Pipeline));
+        assert!(!left_review(Page::Programs, Page::Settings));
+        assert!(!left_review(Page::History, Page::Pipeline));
     }
 
     #[test]

@@ -21,17 +21,20 @@
 
 use std::path::PathBuf;
 
-use mdshared_app::backdrop::Backdrop;
 use mdshared_app::settings;
 use mdshared_ui::window_state::WindowState;
 use purge_rpc::methods::RestorePoint;
 use purge_ui_model::pipeline::{AfterUninstall, StartValues};
 
-use crate::look::{Choice, Design, Preset, ThemeChoice, Transition};
+use crate::look::{Choice, Covers, Design, Preset, ThemeChoice, Transition};
 
 /// The file's format. Raise it when a key changes meaning, not when one is added (`backdrop`
 /// came later than version 1 and needed none: a file without it has the default).
-pub const VERSION: u32 = 1;
+///
+/// Version 2 (1.0): `theme` gained `bold` and the old `design` is folded into it, so a version-1
+/// file is migrated as it is read ([`Prefs::parse`]); `backdrop` is `on` or `off`. `design` is
+/// still written, for an older build only, and never read from a version-2 file.
+pub const VERSION: u32 = 2;
 const SECTION: &str = "purge-ui";
 /// The key of the window's place.
 const WINDOW: &str = "window";
@@ -112,18 +115,61 @@ fn switch_name(on: bool) -> &'static str {
     if on { "on" } else { "off" }
 }
 
+/// Settings an older build had and 1.0 does not show: kept from the file as they were and written
+/// back unchanged, so going back to an older build finds them (`None`: the file had none).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Kept {
+    /// The old build's Use Windows setting, Light or Dark beside its Bold design, which applied to
+    /// Bold there: 1.0's Bold theme has no such choice. Written as an earlier `theme` line than
+    /// `theme=bold` while the theme is Bold: an older build keeps the last word it knows, this one
+    /// the last line ([`Prefs::parse`]). Never [`ThemeChoice::Bold`].
+    pub theme: Option<ThemeChoice>,
+    /// The old build's backdrop kind, the last `mica` or `acrylic` in the file: 1.0's backdrop is
+    /// on or off. Written as an earlier `backdrop` line than `backdrop=on` while it is on, for the
+    /// same reason as [`Self::theme`]; nothing is kept while it is off (`off` means off in both).
+    pub backdrop: Option<OldBackdrop>,
+    pub transition: Option<Transition>,
+    pub covers: Option<Covers>,
+    pub strength: Option<u8>,
+}
+
+/// An older build's kind of backdrop ([`Kept::backdrop`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OldBackdrop {
+    Mica,
+    Acrylic,
+}
+
+impl OldBackdrop {
+    fn parse(s: &str) -> Option<OldBackdrop> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mica" => Some(OldBackdrop::Mica),
+            "acrylic" => Some(OldBackdrop::Acrylic),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            OldBackdrop::Mica => "mica",
+            OldBackdrop::Acrylic => "acrylic",
+        }
+    }
+}
+
 /// What the user chose on the Settings page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Prefs {
-    pub design: Design,
-    pub transition: Transition,
-    pub preset: Preset,
+    /// Use Windows setting, Light, Dark or Bold.
     pub theme: ThemeChoice,
-    /// What shows behind the title row and the rail, in either design.
-    pub backdrop: Backdrop,
-    /// UI-FULLFROST: where the backdrop shows and how strongly (`backdrop_covers`,
-    /// `backdrop_strength`; `glass::Glass`).
-    pub glass: crate::glass::GlassPrefs,
+    pub preset: Preset,
+    /// "Use window backdrop": Mica behind the title row and the sidebar, at a fixed strength.
+    pub backdrop: bool,
+    /// The sidebar shows icons only (`Some(true)`) or labels (`Some(false)`), as the user last
+    /// left it; `None` until they toggle it: icons only below 1200 DIP (`ui::Look::collapsed`).
+    pub sidebar_icons: Option<bool>,
+    /// The old build's transition and backdrop cover and strength ([`Kept`]).
+    pub kept: Kept,
     /// M4-EXT-UI: the Programs page's one-time bar about recording was answered ("Record now"
     /// or its close), so it never shows again (`records_bar=seen`). Not a choice on the page.
     pub records_bar_seen: bool,
@@ -148,13 +194,12 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Prefs {
         Prefs {
-            design: Design::Bold,
-            transition: Transition::Slide,
+            theme: ThemeChoice::Bold,
             preset: Preset::Violet,
-            theme: ThemeChoice::System,
-            backdrop: Backdrop::Acrylic,
-            // UI-FULLFROST.
-            glass: crate::glass::GlassPrefs::default(),
+            // Proposed default Off (docs/DESIGN_1_0.md, Settings → Appearance).
+            backdrop: false,
+            sidebar_icons: None,
+            kept: Kept::default(),
             records_bar_seen: false,
             prefer_quiet: true,
             restore_point: RestorePoint::HighRisk,
@@ -185,20 +230,44 @@ impl Prefs {
     }
 
     /// Reads the text of a settings file; defaults for whatever it lacks.
+    ///
+    /// A file before version 2 is migrated (docs/DESIGN_1_0.md, "Where everything lives",
+    /// Settings → Appearance): no saved theme gives Bold; a saved design of Bold gives Bold,
+    /// whatever `theme` says; a saved Light, Dark or Use Windows setting with the Standard design
+    /// is kept; the accent is kept; any enabled backdrop (Mica, Acrylic) is On. A file without a
+    /// `design` key had the old default, Bold.
     pub fn parse(text: &str) -> Prefs {
         let mut p = Prefs::default();
+        let mut version: Option<u32> = None;
+        let mut design: Option<Design> = None;
+        let mut theme: Option<ThemeChoice> = None;
+        // The last theme other than Bold, for [`Kept::theme`].
+        let mut plain: Option<ThemeChoice> = None;
         for (key, value) in settings::pairs(text) {
             let v = settings::unescape(value.trim());
-            // UI-FULLFROST: the backdrop's two keys.
-            if p.glass.read(key, &v) {
-                continue;
-            }
             match key {
-                "design" => p.design = Design::parse(&v).unwrap_or(p.design),
-                "transition" => p.transition = Transition::parse(&v).unwrap_or(p.transition),
+                "version" => version = v.trim().parse().ok().or(version),
+                "design" => design = Design::parse(&v),
+                "theme" => {
+                    theme = ThemeChoice::parse(&v);
+                    plain = theme.filter(|t| *t != ThemeChoice::Bold).or(plain);
+                }
                 "colour" => p.preset = Preset::parse(&v).unwrap_or(p.preset),
-                "theme" => p.theme = ThemeChoice::parse(&v).unwrap_or(p.theme),
-                "backdrop" => p.backdrop = Backdrop::parse(&v).unwrap_or(p.backdrop),
+                "backdrop" => {
+                    p.backdrop = crate::look::parse_backdrop(&v).unwrap_or(p.backdrop);
+                    p.kept.backdrop = OldBackdrop::parse(&v).or(p.kept.backdrop);
+                }
+                "sidebar" => match v.as_str() {
+                    "icons" => p.sidebar_icons = Some(true),
+                    "labels" => p.sidebar_icons = Some(false),
+                    _ => {}
+                },
+                // Kept for an older build, as they were.
+                "transition" => p.kept.transition = Transition::parse(&v).or(p.kept.transition),
+                "backdrop_covers" => p.kept.covers = Covers::parse(&v).or(p.kept.covers),
+                "backdrop_strength" => {
+                    p.kept.strength = crate::glass::parse_strength(&v).or(p.kept.strength);
+                }
                 "records_bar" => p.records_bar_seen = v == "seen",
                 // A value that is not one of the words is passed over: the default stays.
                 "quiet" => p.prefer_quiet = parse_switch(&v).unwrap_or(p.prefer_quiet),
@@ -235,6 +304,16 @@ impl Prefs {
                 _ => {}
             }
         }
+        p.theme = if version.unwrap_or(1) >= 2 {
+            theme.unwrap_or(p.theme)
+        } else {
+            migrated_theme(design, theme)
+        };
+        // Version 1: the theme beside a design that became Bold. Version 2: the earlier `theme`
+        // line before `theme=bold`. Either way only while the theme is Bold.
+        if p.theme == ThemeChoice::Bold {
+            p.kept.theme = plain;
+        }
         p
     }
 
@@ -248,11 +327,23 @@ impl Prefs {
     pub fn text_with(&self, window: Option<&WindowState>) -> String {
         let mut w = settings::Writer::new(SECTION);
         w.line("version", &VERSION.to_string());
-        w.line("design", self.design.name());
-        w.line("transition", self.transition.name());
-        w.line("colour", self.preset.name());
-        w.line("backdrop", self.backdrop.key());
+        // For an older build only (version 2 reads no `design`): the design that shows this theme
+        // there, so a downgrade looks the same and what it saves migrates back to this theme.
+        w.line("design", compat_design(self.theme).name());
+        // The older build's own theme first, while it shows the Bold design ([`Kept::theme`]).
+        if let (ThemeChoice::Bold, Some(old)) = (self.theme, self.kept.theme) {
+            w.line("theme", old.name());
+        }
         w.line("theme", self.theme.name());
+        w.line("colour", self.preset.name());
+        // The older build's own kind first, while the backdrop is on ([`Kept::backdrop`]).
+        if let (true, Some(old)) = (self.backdrop, self.kept.backdrop) {
+            w.line("backdrop", old.name());
+        }
+        w.line("backdrop", switch_name(self.backdrop));
+        if let Some(icons) = self.sidebar_icons {
+            w.line("sidebar", if icons { "icons" } else { "labels" });
+        }
         w.line("quiet", switch_name(self.prefer_quiet));
         let restore = RESTORE_POINTS
             .iter()
@@ -277,12 +368,37 @@ impl Prefs {
         if let Some(state) = window {
             w.line(WINDOW, &state.to_setting());
         }
-        // UI-FULLFROST.
-        self.glass.write(&mut w);
+        // An older build's settings, as the file had them.
+        if let Some(t) = self.kept.transition {
+            w.line("transition", t.name());
+        }
+        if let Some(c) = self.kept.covers {
+            w.line("backdrop_covers", c.name());
+        }
+        if let Some(n) = self.kept.strength {
+            w.line("backdrop_strength", &n.to_string());
+        }
         if self.records_bar_seen {
             w.line("records_bar", "seen");
         }
         w.finish()
+    }
+}
+
+/// The `design` a version-2 file still writes for a version-1 build: Bold for the Bold theme,
+/// Standard (which honours `theme`) for Use Windows setting, Light and Dark.
+fn compat_design(theme: ThemeChoice) -> Design {
+    match theme {
+        ThemeChoice::Bold => Design::Bold,
+        ThemeChoice::System | ThemeChoice::Light | ThemeChoice::Dark => Design::Standard,
+    }
+}
+
+/// The theme of a file before version 2, from its `design` and `theme` ([`Prefs::parse`]).
+fn migrated_theme(design: Option<Design>, theme: Option<ThemeChoice>) -> ThemeChoice {
+    match (design, theme) {
+        (Some(Design::Standard), Some(t)) => t,
+        _ => ThemeChoice::Bold,
     }
 }
 
@@ -507,16 +623,19 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let p = Prefs {
-            design: Design::Bold,
-            transition: Transition::Depth,
-            preset: Preset::Amber,
-            theme: ThemeChoice::Dark,
-            backdrop: Backdrop::Mica,
-            ..Prefs::default()
-        };
-        assert_eq!(Prefs::parse(&p.text()), p);
-        assert!(p.text().starts_with("[purge-ui]\nversion=1\n"));
+        for theme in ThemeChoice::ALL {
+            for sidebar_icons in [None, Some(false), Some(true)] {
+                let p = Prefs {
+                    theme: *theme,
+                    preset: Preset::Amber,
+                    backdrop: true,
+                    sidebar_icons,
+                    ..Prefs::default()
+                };
+                assert_eq!(Prefs::parse(&p.text()), p, "{theme:?} {sidebar_icons:?}");
+                assert!(p.text().starts_with("[purge-ui]\nversion=2\n"));
+            }
+        }
     }
 
     /// The Programs list's sort comes back as the user left it; an unknown word or a missing
@@ -552,42 +671,351 @@ sort_order=sideways
     }
 
     #[test]
-    fn the_defaults_are_bold_violet_and_acrylic() {
+    fn the_defaults_are_bold_violet_and_no_backdrop() {
         let p = Prefs::default();
         assert_eq!(
-            (p.design, p.preset, p.backdrop),
-            (Design::Bold, Preset::Violet, Backdrop::Acrylic)
+            (p.theme, p.preset, p.backdrop, p.sidebar_icons),
+            (ThemeChoice::Bold, Preset::Violet, false, None)
         );
-        // A version-1 file from before the backdrop key keeps what it says, and gets the
-        // default backdrop.
-        let old = Prefs::parse("[purge-ui]\nversion=1\ndesign=standard\ncolour=blue\n");
-        assert_eq!(
-            (old.design, old.preset, old.backdrop),
-            (Design::Standard, Preset::Blue, Backdrop::Acrylic)
+        let text = p.text();
+        assert!(!text.contains("sidebar="), "unset until toggled: {text}");
+        assert!(
+            text.contains(
+                "design=bold
+"
+            ),
+            "for an older build: {text}"
         );
+        assert!(text.contains("theme=bold\n"), "{text}");
+        assert!(text.contains("backdrop=off\n"), "{text}");
+    }
+
+    // ---- 1.0: the migration of a version-1 file (docs/DESIGN_1_0.md, "Where everything lives",
+    // Settings → Appearance) ----
+
+    fn v1(lines: &str) -> Prefs {
+        Prefs::parse(&format!("[purge-ui]\nversion=1\n{lines}"))
     }
 
     #[test]
-    fn unknown_and_missing_values_are_the_defaults() {
-        let p = Prefs::parse("[purge-ui]\nversion=7\ndesign=sparkly\ncolour=teal\nnew-key=1\n");
+    fn no_saved_theme_gives_bold() {
+        for text in [
+            "",
+            "[purge-ui]\n",
+            "[purge-ui]\nversion=1\n",
+            "[purge-ui]\nversion=1\ncolour=teal\n",
+            // The Standard design with no theme saved: no saved theme.
+            "[purge-ui]\nversion=1\ndesign=standard\n",
+            "[purge-ui]\nversion=1\ndesign=standard\ntheme=sparkly\n",
+        ] {
+            assert_eq!(Prefs::parse(text).theme, ThemeChoice::Bold, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_bold_design_gives_bold_whatever_the_theme() {
+        for theme in ["system", "light", "dark", "", "sparkly"] {
+            let p = v1(&format!("design=bold\ntheme={theme}\n"));
+            assert_eq!(p.theme, ThemeChoice::Bold, "{theme}");
+        }
+        // A design that does not read was the old default, Bold, too.
+        assert_eq!(v1("design=sparkly\ntheme=light\n").theme, ThemeChoice::Bold);
+        // So was a file with a theme but no design (`design` was always written beside it).
+        assert_eq!(v1("theme=light\n").theme, ThemeChoice::Bold);
+    }
+
+    #[test]
+    fn a_saved_theme_with_the_standard_design_is_kept() {
+        for (name, theme) in [
+            ("system", ThemeChoice::System),
+            ("light", ThemeChoice::Light),
+            ("dark", ThemeChoice::Dark),
+            ("LIGHT", ThemeChoice::Light),
+        ] {
+            assert_eq!(
+                v1(&format!("design=standard\ntheme={name}\n")).theme,
+                theme,
+                "{name}"
+            );
+            assert_eq!(
+                v1(&format!("theme={name}\ndesign=standard\n")).theme,
+                theme,
+                "{name}: the keys' order does not matter"
+            );
+            // A file with no version is the first format.
+            let p = Prefs::parse(&format!("[purge-ui]\ndesign=standard\ntheme={name}\n"));
+            assert_eq!(p.theme, theme, "{name}: no version");
+        }
+    }
+
+    #[test]
+    fn the_accent_is_kept_and_any_enabled_backdrop_is_on() {
+        for preset in Preset::ALL {
+            let p = v1(&format!("design=bold\ncolour={}\n", preset.name()));
+            assert_eq!(p.preset, *preset);
+        }
+        for (backdrop, on) in [
+            ("acrylic", true),
+            ("mica", true),
+            ("off", false),
+            ("glass", false),
+        ] {
+            assert_eq!(
+                v1(&format!("backdrop={backdrop}\n")).backdrop,
+                on,
+                "{backdrop}"
+            );
+        }
+        assert!(!v1("").backdrop, "none saved: the new default");
+    }
+
+    /// A whole file the old writer made (every key, always) becomes the same choices in 1.0, and
+    /// what 1.0 does not show is written back for an older build; nothing else is lost.
+    #[test]
+    fn an_old_file_migrates_without_losing_anything() {
+        let old = "[purge-ui]
+version=1
+design=standard
+transition=depth
+colour=rose
+backdrop=acrylic
+theme=light
+quiet=off
+restore_point=always
+after_uninstall=ask
+weak_matches=on
+other_profiles=off
+watch_opt_in=off
+sort=size
+sort_order=descending
+backdrop_covers=window
+backdrop_strength=35
+records_bar=seen
+";
+        let p = Prefs::parse(old);
         assert_eq!(
             p,
             Prefs {
-                preset: Preset::Teal,
-                ..Prefs::default()
+                theme: ThemeChoice::Light,
+                preset: Preset::Rose,
+                backdrop: true,
+                sidebar_icons: None,
+                kept: Kept {
+                    theme: None,
+                    backdrop: Some(OldBackdrop::Acrylic),
+                    transition: Some(Transition::Depth),
+                    covers: Some(Covers::Window),
+                    strength: Some(35),
+                },
+                records_bar_seen: true,
+                prefer_quiet: false,
+                restore_point: RestorePoint::Always,
+                after_uninstall: AfterUninstall::Ask,
+                show_weak: true,
+                other_profiles: false,
+                watch: false,
+                sort: Some((crate::model::SortKey::Size, true)),
             }
         );
-        assert_eq!(Prefs::parse(""), Prefs::default());
-        assert_eq!(
-            Prefs::parse("[purge-ui]\nversion=1\nbackdrop=MICA\n").backdrop,
-            Backdrop::Mica
+        let text = p.text();
+        for line in [
+            "version=2\n",
+            "theme=light\n",
+            "colour=rose\n",
+            "backdrop=acrylic\nbackdrop=on\n",
+            "transition=depth\n",
+            "backdrop_covers=window\n",
+            "backdrop_strength=35\n",
+            "records_bar=seen\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(
+            text.contains(
+                "design=standard
+"
+            ),
+            "{text}"
         );
+        // Read again it is the same: a migrated file is not migrated a second time.
+        assert_eq!(Prefs::parse(&text), p);
+    }
+
+    /// Version 2's `theme=light` is Light, though a version-1 file without the Standard design
+    /// would make it Bold; and a file of a later version is read for the keys this build knows.
+    #[test]
+    fn a_version_2_file_is_not_migrated() {
+        let p = Prefs::parse("[purge-ui]\nversion=2\ntheme=light\n");
+        assert_eq!(p.theme, ThemeChoice::Light);
+        let p = Prefs::parse("[purge-ui]\nversion=2\ndesign=bold\ntheme=dark\n");
         assert_eq!(
-            Prefs::parse("[purge-ui]\nversion=1\nbackdrop=glass\n").backdrop,
-            Backdrop::Acrylic,
-            "unknown is the default"
+            p.theme,
+            ThemeChoice::Dark,
+            "design means nothing in version 2"
         );
-        assert_eq!(Prefs::parse("garbage \u{0} lines"), Prefs::default());
+        let p = Prefs::parse("[purge-ui]\nversion=9\ntheme=system\nnew-key=1\n");
+        assert_eq!(p.theme, ThemeChoice::System);
+        assert_eq!(
+            Prefs::parse("[purge-ui]\nversion=2\ntheme=sparkly\n").theme,
+            ThemeChoice::Bold,
+            "not understood: the default"
+        );
+        let p = Prefs::parse("[purge-ui]\nversion=2\nsidebar=icons\n");
+        assert_eq!(p.sidebar_icons, Some(true));
+        let p = Prefs::parse("[purge-ui]\nversion=2\nsidebar=labels\n");
+        assert_eq!(p.sidebar_icons, Some(false));
+        let p = Prefs::parse("[purge-ui]\nversion=2\nsidebar=wide\n");
+        assert_eq!(p.sidebar_icons, None);
+    }
+
+    /// What a version-1 build (e4ce1bb) does with a file: its own reading of `design`, `theme`
+    /// and `backdrop` (a word it does not know is its default: Bold, Use Windows setting,
+    /// Acrylic), and the version-1 file it writes back on any change.
+    fn older_build_round_trip(text: &str) -> (Design, Option<ThemeChoice>, String) {
+        let (mut design, mut theme, mut backdrop) = (Design::Bold, None, "acrylic".to_string());
+        for (key, value) in settings::pairs(text) {
+            let v = value.trim();
+            match key {
+                "design" => design = Design::parse(v).unwrap_or(design),
+                "theme" => match v {
+                    "system" => theme = Some(ThemeChoice::System),
+                    "light" => theme = Some(ThemeChoice::Light),
+                    "dark" => theme = Some(ThemeChoice::Dark),
+                    _ => {}
+                },
+                "backdrop" if ["off", "mica", "acrylic"].contains(&v) => backdrop = v.to_string(),
+                _ => {}
+            }
+        }
+        let saved = format!(
+            "[purge-ui]
+version=1
+design={}
+backdrop={backdrop}
+theme={}
+",
+            design.name(),
+            theme.unwrap_or(ThemeChoice::System).name()
+        );
+        (design, theme, saved)
+    }
+
+    /// A downgrade keeps the look, and what the older build saves comes back as the same theme
+    /// and backdrop: version 2 still writes `design` for it (Standard for Use Windows setting,
+    /// Light and Dark; Bold for Bold). Never a refusal.
+    #[test]
+    fn a_downgrade_and_back_keeps_the_theme() {
+        for theme in ThemeChoice::ALL {
+            for backdrop in [false, true] {
+                let p = Prefs {
+                    theme: *theme,
+                    backdrop,
+                    ..Prefs::default()
+                };
+                let (design, old_theme, saved) = older_build_round_trip(&p.text());
+                if *theme == ThemeChoice::Bold {
+                    assert_eq!(design, Design::Bold);
+                } else {
+                    assert_eq!((design, old_theme), (Design::Standard, Some(*theme)));
+                }
+                let back = Prefs::parse(&saved);
+                assert_eq!((back.theme, back.backdrop), (*theme, backdrop), "{saved}");
+            }
+        }
+    }
+
+    /// An old file with the Bold design and its own Use Windows setting, Light or Dark (which
+    /// applied to Bold there) is the Bold theme in 1.0, and after 1.0 writes it an older build
+    /// still finds that theme; what the older build saves comes back as Bold with it kept.
+    #[test]
+    fn a_downgrade_from_a_migrated_bold_file_keeps_the_old_theme() {
+        for old in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+            for design in [
+                "design=bold
+",
+                "",
+            ] {
+                let p = v1(&format!(
+                    "{design}theme={}
+",
+                    old.name()
+                ));
+                assert_eq!(p.theme, ThemeChoice::Bold, "{old:?} {design:?}");
+                assert_eq!(p.kept.theme, Some(old), "{old:?} {design:?}");
+                let text = p.text();
+                assert_eq!(
+                    Prefs::parse(&text),
+                    p,
+                    "1.0 reads its own file back: {text}"
+                );
+                let (design, old_theme, saved) = older_build_round_trip(&text);
+                assert_eq!((design, old_theme), (Design::Bold, Some(old)), "{text}");
+                let back = Prefs::parse(&saved);
+                assert_eq!(
+                    (back.theme, back.kept.theme),
+                    (ThemeChoice::Bold, Some(old))
+                );
+                // A later pick of Light or Dark in 1.0 is what both builds then show.
+                let dark = Prefs {
+                    theme: ThemeChoice::Dark,
+                    ..p
+                };
+                let (design, old_theme, _) = older_build_round_trip(&dark.text());
+                assert_eq!(
+                    (design, old_theme),
+                    (Design::Standard, Some(ThemeChoice::Dark))
+                );
+                assert_eq!(Prefs::parse(&dark.text()).kept.theme, None);
+            }
+        }
+        // The Standard design's theme is the theme itself: nothing to keep.
+        assert_eq!(
+            v1("design=standard
+theme=dark
+")
+            .kept
+            .theme,
+            None
+        );
+        // Bold picked fresh in 1.0 keeps nothing, and writes one `theme` line.
+        let fresh = Prefs::default().text();
+        assert_eq!(fresh.matches("theme=").count(), 1, "{fresh}");
+        assert_eq!(Prefs::parse(&fresh).kept.theme, None);
+    }
+
+    /// Review round 3: an older build's Mica or Acrylic is kept while the backdrop is on, so a
+    /// downgrade finds the kind picked there and what it saves comes back On with it kept.
+    #[test]
+    fn a_downgrade_keeps_the_old_backdrop_kind() {
+        for old in [OldBackdrop::Mica, OldBackdrop::Acrylic] {
+            let p = v1(&format!("backdrop={}\n", old.name()));
+            assert_eq!((p.backdrop, p.kept.backdrop), (true, Some(old)));
+            let text = p.text();
+            assert_eq!(
+                Prefs::parse(&text),
+                p,
+                "1.0 reads its own file back: {text}"
+            );
+            let (_, _, saved) = older_build_round_trip(&text);
+            let line = format!("backdrop={}\n", old.name());
+            assert!(saved.contains(&line), "{saved}");
+            let back = Prefs::parse(&saved);
+            assert_eq!((back.backdrop, back.kept.backdrop), (true, Some(old)));
+            // Turned off in 1.0: off in both builds, and the old kind is not written.
+            let off = Prefs {
+                backdrop: false,
+                ..p
+            };
+            assert!(!off.text().contains(&line), "{}", off.text());
+            let (_, _, saved) = older_build_round_trip(&off.text());
+            assert!(saved.contains("backdrop=off\n"), "{saved}");
+        }
+        // Turned on fresh in 1.0: nothing kept, one `backdrop` line.
+        let fresh = Prefs {
+            backdrop: true,
+            ..Prefs::default()
+        };
+        assert_eq!(fresh.text().matches("backdrop=").count(), 1);
     }
 
     #[test]
@@ -597,7 +1025,7 @@ sort_order=sideways
         let mut store = Store::at(path.clone());
         assert_eq!(store.load(), Prefs::default(), "no file yet");
         let p = Prefs {
-            transition: Transition::None,
+            theme: ThemeChoice::Dark,
             ..Prefs::default()
         };
         store.save(&p);
@@ -616,7 +1044,7 @@ sort_order=sideways
     fn the_window_key_reads_back_and_keeps_the_version() {
         let s = state();
         let text = Prefs::default().text_with(Some(&s));
-        assert!(text.starts_with("[purge-ui]\nversion=1\n"));
+        assert!(text.starts_with("[purge-ui]\nversion=2\n"));
         assert!(text.contains("\nwindow=x=120.50;y=64.00;w=1480.00;h=940.00;max=1;"));
         assert_eq!(window_of(&text), Some(s.clone()));
         assert_eq!(Prefs::parse(&text), Prefs::default(), "the prefs ignore it");
@@ -793,6 +1221,10 @@ sort_order=sideways
             Prefs::parse("[purge-ui]\nversion=1\ndesign=bold\n"),
             Prefs::default()
         );
+        assert_eq!(
+            Prefs::parse("[purge-ui]\nversion=2\ntheme=bold\n"),
+            Prefs::default()
+        );
     }
 
     #[test]
@@ -822,37 +1254,24 @@ sort_order=sideways
     }
 
     #[test]
-    fn the_backdrop_keys_round_trip_and_default_when_missing() {
-        use crate::glass::{GlassPrefs, STRENGTH_DEFAULT};
-        use crate::look::Covers;
-        let p = Prefs {
-            glass: GlassPrefs {
-                covers: Covers::Window,
-                strength: 35,
-            },
-            ..Prefs::default()
-        };
+    fn the_old_backdrop_keys_are_kept_as_they_were() {
+        let p =
+            Prefs::parse("[purge-ui]\nversion=2\nbackdrop_covers=window\nbackdrop_strength=35\n");
+        assert_eq!(p.kept.covers, Some(Covers::Window));
+        assert_eq!(p.kept.strength, Some(35));
         let text = p.text();
         assert!(text.contains("backdrop_covers=window\n"), "{text}");
         assert!(text.contains("backdrop_strength=35\n"), "{text}");
-        assert!(
-            text.starts_with("[purge-ui]\nversion=1\n"),
-            "the version stays 1"
-        );
         assert_eq!(Prefs::parse(&text), p);
-        // A file from before the two keys: today's look, the default strength.
-        let old = Prefs::parse("[purge-ui]\nversion=1\nbackdrop=mica\n");
-        assert_eq!(
-            (old.glass.covers, old.glass.strength),
-            (Covers::Chrome, STRENGTH_DEFAULT)
-        );
-        // Not understood: the default; past the end: the end.
-        let odd = Prefs::parse(
-            "[purge-ui]\nversion=1\nbackdrop_covers=everything\nbackdrop_strength=lots\n",
-        );
-        assert_eq!(odd.glass, GlassPrefs::default());
+        // None saved: none written.
+        let text = Prefs::default().text();
+        assert!(!text.contains("backdrop_"), "{text}");
+        assert!(!text.contains("transition"), "{text}");
+        // Not understood: none; past the end: the end.
+        let odd = Prefs::parse("[purge-ui]\nbackdrop_covers=everything\nbackdrop_strength=lots\n");
+        assert_eq!(odd.kept, Kept::default());
         let big = Prefs::parse("[purge-ui]\nversion=1\nbackdrop_strength=250\n");
-        assert_eq!(big.glass.strength, 100);
+        assert_eq!(big.kept.strength, Some(100));
     }
 
     fn other_state() -> WindowState {
@@ -884,7 +1303,7 @@ sort_order=sideways
         // B moves and saves its place; then A changes a setting: B's place stays.
         b.save_window(&b_prefs, other_state());
         let a_change = Prefs {
-            design: Design::Standard,
+            theme: ThemeChoice::Light,
             ..b_prefs
         };
         a.save(&a_change);
@@ -941,7 +1360,7 @@ sort_order=sideways
             store.save_window(&p, state());
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(
-                text.starts_with("[purge-ui]\nversion=1\n"),
+                text.starts_with("[purge-ui]\nversion=2\n"),
                 "{damaged:?}: {text}"
             );
             assert_eq!(text.matches("window=").count(), 1, "{text}");

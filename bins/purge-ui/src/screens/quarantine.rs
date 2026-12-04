@@ -13,8 +13,9 @@ use purge_ui_model::leftovers::format_size;
 use purge_ui_model::vault::{VaultBarAction, VaultBatch, VaultChip, VaultItem, WARN_DAYS, text};
 
 use super::model_bars;
+use crate::bars::Pane;
 use crate::model::Model;
-use crate::ui::{BOX, BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, within};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, within};
 use crate::view::View;
 
 const ROW_H: f32 = 62.0;
@@ -60,7 +61,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
     let w = right - left;
 
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let review = page.review_button();
     let can_empty = page.can_empty();
     let list = [
@@ -109,7 +110,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         bx - 16.0 - left,
     );
 
-    let mut y = content.y + 76.0 + (lk.margin - 28.0);
+    let mut y = content.y + super::BODY_TOP;
     let volumes = page.volumes();
     if !volumes.is_empty() {
         let top_h = if lk.hero { 124.0 } else { 74.0 };
@@ -144,7 +145,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             &format!("{title} {detail}"),
             false,
         );
-        ui.p.icon(BOX, 16.0, card.x + 28.0, card.y + 28.0, pal.muted);
+        ui.p.icon(glyph::BOX, 16.0, card.x + 28.0, card.y + 28.0, pal.muted);
         ui.p.text(
             Face::Semibold,
             14.0,
@@ -323,7 +324,7 @@ fn volume_cards(ui: &mut Ui, m: &Model, top: Rect) {
                 );
                 card.y + 52.0
             } else {
-                ui.p.icon(BOX, 16.0, card.x + 24.0, card.y + 20.0, pal.muted);
+                ui.p.icon(glyph::BOX, 16.0, card.x + 24.0, card.y + 20.0, pal.muted);
                 ui.p.text(
                     Face::Semibold,
                     14.0,
@@ -423,6 +424,15 @@ fn batches(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
         batch_row(ui, m, within(row, view), row, i, Some(i) == selected);
     }
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Left,
+        "vault-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 fn batch_row(ui: &mut Ui, m: &Model, hit: Rect, row: Rect, i: usize, on: bool) {
@@ -683,6 +693,15 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
     }
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Page,
+        "vault-side-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 /// The "Delete now" choice (the WinUI flyout), under the cleanup's buttons: what it deletes, the

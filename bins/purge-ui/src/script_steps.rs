@@ -6,13 +6,13 @@ use mdshared_ui::a11y::{self, accesskit};
 use mdshared_ui::host::{App, Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
 
-use mdshared_app::backdrop::Backdrop;
+use std::time::Duration;
 
 use crate::app::PurgeApp;
-use crate::look::{Choice, Design, Preset, ThemeChoice, Transition};
+use crate::look::{Choice, Preset, ThemeChoice};
 use purge_ui_model::leftovers::{GroupKind, LeftoverItem, LeftoversPhase, text as ltext};
 
-use crate::model::{Page, SortKey, Tab};
+use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{Id, Role, id};
 
@@ -53,6 +53,18 @@ fn row_middle(app: &PurgeApp, row: usize) -> (f32, f32) {
     (r.x + 220.0, r.cy())
 }
 
+/// The scrollbar `pane` the last frame drew on the page shown, its track and thumb.
+fn page_bar(
+    app: &PurgeApp,
+    pane: crate::bars::Pane,
+) -> Option<(
+    crate::bars::Drawn,
+    (mdshared_ui::gfx::Rect, mdshared_ui::gfx::Rect),
+)> {
+    let d = app.bars_drawn.iter().rev().find(|d| d.pane == pane)?;
+    Some((*d, d.bars.0?))
+}
+
 /// A press of `button` at `x, y` after a move there, as the host sends it.
 fn press_at(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, x: f32, y: f32, button: Button) {
     app.event(cx, Event::PointerMove { x, y });
@@ -87,7 +99,7 @@ fn refocus(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
 
 /// Replaces the search field's text by typing, with the keyboard in it.
 fn retype_search(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, text: &str) {
-    app.press_key(cx, KeyName::Char('f'), CTRL);
+    app.focus_filter();
     app.press_key(cx, KeyName::Char('a'), CTRL);
     app.type_text(cx, text);
 }
@@ -158,33 +170,35 @@ pub fn steps() -> Vec<Step> {
             check: |app| {
                 let p = app.model.prefs;
                 want(
-                    (p.design, p.preset, p.backdrop)
-                        == (Design::Bold, Preset::Violet, Backdrop::Acrylic),
+                    (p.theme, p.preset, p.backdrop, p.sidebar_icons)
+                        == (ThemeChoice::Bold, Preset::Violet, false, None),
                     format!(
-                        "the walk opens on the defaults, not {:?} {:?} {:?}",
-                        p.design, p.preset, p.backdrop
+                        "the walk opens on the defaults, not {:?} {:?} {:?} {:?}",
+                        p.theme, p.preset, p.backdrop, p.sidebar_icons
                     ),
                 )?;
-                on(app, Page::Programs, Design::Bold)
+                // 1360 wide, no choice saved: the sidebar has its labels.
+                want(look(app).rail_w == 200.0, "the sidebar has its labels")?;
+                on(app, Page::Programs, ThemeChoice::Bold)
             },
             settle: 300,
         },
         Step {
             name: "programs",
-            // The walk's first half is the standard look's, in the blue it was written in; the
-            // Bold steps come at the end and choose their own look.
+            // The walk's first half is in the Windows setting's theme and the blue it was written
+            // in; the theme steps come later and choose their own.
             act: |app, cx| {
-                app.set_design(cx, Design::Standard);
+                app.set_theme(cx, ThemeChoice::System);
                 app.set_preset(cx, Preset::Blue);
             },
             check: |app| {
                 for name in [
                     "NavPrograms",
                     "NavQueue",
-                    "NavLeftovers",
                     "NavHistory",
-                    "NavVault",
                     "NavSettings",
+                    "NavCollapse",
+                    "CommandField",
                     "UninstallButton",
                     "SearchBox",
                     "TabApps",
@@ -445,17 +459,17 @@ pub fn steps() -> Vec<Step> {
             settle: 500,
         },
         Step {
-            name: "search-ctrl-f",
+            name: "search-filter-field",
             act: |app, cx| {
                 app.click(cx, id("SortName"));
-                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.focus_filter();
                 app.type_text(cx, "fire");
             },
             check: |app| {
                 let pr = &app.model.programs;
                 want(
                     app.focus.focused() == Some(id("SearchBox")),
-                    "Ctrl+F put the keyboard in the search field",
+                    "the filter field has the keyboard",
                 )?;
                 want(pr.query == "fire", format!("query is {:?}", pr.query))?;
                 want(
@@ -645,36 +659,202 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "search-menu-closes-on-an-action",
             act: |app, cx| {
-                // Review S2: the edit menu open (Shift+F10), then a UIA or Narrator invoke of a
-                // rail item. No pointer or key event reaches the field: the page change alone
-                // closes the menu, and it is not painted over the page coming in.
+                // Review S2, and TK-5: the edit menu open (Shift+F10), then a UIA or Narrator
+                // invoke of a rail item. While the menu is open nothing behind it is acted on
+                // (the menu hides the rest of the tree): the invoke is refused and the menu
+                // stays. Esc closes it, and the same invoke then goes to History.
                 app.press_key(cx, KeyName::F(10), SHIFT);
-                app.note = app.view.search_input.menu_open().to_string();
-                app.event(
-                    cx,
-                    Event::Action(accesskit::ActionRequest {
-                        action: accesskit::Action::Click,
-                        target_tree: accesskit::TreeId::ROOT,
-                        target_node: a11y::id("NavHistory"),
-                        data: None,
-                    }),
-                );
-                // At once, not after the settle (its wake-ups would close it anyway).
-                let after = app.view.search_input.menu_open();
-                app.note = format!("{} {after}", app.note);
+                let opened = app.view.search_input.menu_open();
+                let history = app
+                    .view
+                    .rail
+                    .a11y_node(crate::rail::LIST_AUTHOR, 2)
+                    .unwrap_or(a11y::id("NavHistory"));
+                let invoke = |app: &mut PurgeApp, cx: &mut Cx<'_, ()>| {
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: history,
+                            data: None,
+                        }),
+                    );
+                };
+                invoke(app, cx);
+                let refused = app.model.page == Page::Programs && app.view.search_input.menu_open();
+                app.press_key(cx, KeyName::Escape, NONE);
+                let closed = !app.view.search_input.menu_open();
+                invoke(app, cx);
+                app.note = format!("{opened} {refused} {closed}");
             },
             check: |app| {
-                let (before, after) = app.note.split_once(' ').unwrap_or_default();
-                want(before == "true", "Shift+F10 opened no edit menu")?;
-                want(after == "false", "the action left the menu open")?;
+                want(
+                    app.note == "true true true",
+                    format!(
+                        "opened, refused behind the menu, closed by Esc: {}",
+                        app.note
+                    ),
+                )?;
                 want(
                     app.model.page == Page::History,
                     format!("the invoke went to {:?}", app.model.page),
                 )?;
                 want(!app.view.search_input.menu_open(), "the menu is still open")?;
-                Ok("the page change by an action closed the menu".to_string())
+                Ok("refused behind the menu, then went to History".to_string())
             },
             settle: 700,
+        },
+        // TK-5: the palette's rows and a drop-down's options are nodes a client chooses from.
+        Step {
+            name: "palette-open-for-automation",
+            act: |app, _| app.open_palette(),
+            check: |app| {
+                want(app.view.palette.is_some(), "no palette")?;
+                Ok("the palette is open over History".to_string())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "palette-row-by-automation",
+            act: |app, cx| {
+                // The palette open (and drawn) over History: a rail tab behind it is refused,
+                // and its "Programs" row, invoked, runs as Enter on it does.
+                let settings = app.view.rail.a11y_node(crate::rail::LIST_AUTHOR, 3);
+                let row = a11y::item_id(a11y::id("CommandPaletteResults"), 0);
+                for node in [settings.unwrap_or(row), row] {
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: node,
+                            data: None,
+                        }),
+                    );
+                    if node != row {
+                        app.note = format!("{:?}", app.model.page);
+                    }
+                }
+            },
+            check: |app| {
+                want(
+                    app.note == "History",
+                    format!("behind the palette: {}", app.note),
+                )?;
+                want(app.view.palette.is_none(), "the palette is still open")?;
+                want(
+                    app.model.page == Page::Programs,
+                    format!("the row went to {:?}", app.model.page),
+                )?;
+                Ok("the tab behind refused; the row ran".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "sort-option-by-automation",
+            act: |app, cx| {
+                // The sort drop-down open: its second option, invoked, sorts by it and closes
+                // the list, as a click on it does; then the first sort is chosen back the same way.
+                use crate::view::DD_SORT;
+                let Some(field) = app.ctl(DD_SORT).map(|c| c.rect) else {
+                    app.note = "no sort drop-down".to_string();
+                    return;
+                };
+                let was = app.view.dds.get_ref(DD_SORT).and_then(|d| d.selected());
+                let pick = |app: &mut PurgeApp, cx: &mut Cx<'_, ()>, k: usize| {
+                    if let Some(d) = app.view.dds.get(DD_SORT) {
+                        d.open_menu(field);
+                    }
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: a11y::item_id(a11y::id("SortButtonList"), k),
+                            data: None,
+                        }),
+                    );
+                };
+                let other = if was == Some(1) { 2 } else { 1 };
+                pick(app, cx, other);
+                let sorted = app.model.programs.sort == SortKey::ALL[other];
+                let closed = app.view.dds.open().is_none();
+                pick(app, cx, was.unwrap_or(0));
+                app.note = format!(
+                    "{sorted} {closed} {}",
+                    app.model.programs.sort == SortKey::ALL[was.unwrap_or(0)]
+                );
+            },
+            check: |app| {
+                want(
+                    app.note == "true true true",
+                    format!("sorted, closed, sorted back: {}", app.note),
+                )?;
+                Ok("the option chose the sort".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "popup-nodes-in-the-tree",
+            act: |app, _| {
+                // TK-5: an open drop-down's list is a list box its field controls, with the
+                // current option as the field's active descendant; the open palette is a dialog
+                // with its results, and everything else is hidden behind it.
+                use crate::view::DD_SORT;
+                let build = |app: &PurgeApp| {
+                    let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                    tree.begin();
+                    let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                    tree.end(focus)
+                };
+                let field = app.ctl(DD_SORT).map(|c| c.rect).unwrap_or_default();
+                if let Some(d) = app.view.dds.get(DD_SORT) {
+                    d.open_menu(field);
+                }
+                let u = build(app);
+                let node = |u: &accesskit::TreeUpdate, n: accesskit::NodeId| {
+                    u.nodes
+                        .iter()
+                        .find(|(i, _)| *i == n)
+                        .map(|(_, x)| x.clone())
+                };
+                let list = node(&u, a11y::id("SortButtonList"));
+                let owner = node(&u, a11y::id("SortButton"));
+                let options = list.as_ref().map_or(0, |l| l.children().len());
+                let controlled = owner
+                    .as_ref()
+                    .is_some_and(|o| o.controls().contains(&a11y::id("SortButtonList")));
+                let active = owner.as_ref().and_then(|o| o.active_descendant()).is_some();
+                app.close_dropdowns();
+                app.open_palette();
+                let u = build(app);
+                let palette = node(&u, a11y::id("CommandPalette"));
+                let results = node(&u, a11y::id("CommandPaletteResults"));
+                let rail_hidden =
+                    node(&u, a11y::id(crate::rail::LIST_AUTHOR)).is_some_and(|n| n.is_hidden());
+                app.view.palette = None;
+                app.note = format!(
+                    "{} {options} {controlled} {active} {} {} {rail_hidden} {:?}",
+                    list.is_some_and(|l| l.role() == accesskit::Role::ListBox),
+                    palette.is_some_and(|p| p.role() == accesskit::Role::Dialog),
+                    results.is_some_and(|r| r.role() == accesskit::Role::ListBox),
+                    u.focus == a11y::id("CommandPaletteQuery"),
+                );
+            },
+            check: |app| {
+                let want_note =
+                    format!("true {} true true true true true true", SortKey::ALL.len());
+                want(
+                    app.note == want_note,
+                    format!(
+                        "list, options, controls, active, palette, results, hidden, focus: {}",
+                        app.note
+                    ),
+                )?;
+                Ok("the popups are in the tree".to_string())
+            },
+            settle: 400,
         },
         Step {
             name: "search-long-query",
@@ -773,7 +953,14 @@ pub fn steps() -> Vec<Step> {
                 };
                 press_at(app, cx, thumb.cx(), thumb.cy(), Button::Left);
                 let l = &app.view.list;
-                app.note = format!("{} {}", l.drag.is_some(), l.scroll.target());
+                app.note = format!(
+                    "{} {}",
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .dragging()
+                        .is_some(),
+                    l.scroll.target()
+                );
                 app.event(
                     cx,
                     Event::PressLost {
@@ -795,7 +982,13 @@ pub fn steps() -> Vec<Step> {
                     held == "true",
                     format!("the thumb was not held: {}", app.note),
                 )?;
-                want(l.drag.is_none(), "the thumb is still held")?;
+                want(
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .held()
+                        .is_none(),
+                    "the thumb is still held",
+                )?;
                 let after = l.scroll.target().to_string();
                 want(
                     after == before,
@@ -816,7 +1009,14 @@ pub fn steps() -> Vec<Step> {
                 };
                 press_at(app, cx, thumb.cx(), thumb.cy(), Button::Left);
                 let l = &app.view.list;
-                app.note = format!("{} {}", l.drag.is_some(), l.scroll.target());
+                app.note = format!(
+                    "{} {}",
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .dragging()
+                        .is_some(),
+                    l.scroll.target()
+                );
                 app.press_key(cx, KeyName::Char('2'), CTRL);
                 app.event(
                     cx,
@@ -838,13 +1038,41 @@ pub fn steps() -> Vec<Step> {
                     app.model.page == Page::Pipeline,
                     format!("Ctrl+2 went to {:?}", app.model.page),
                 )?;
-                want(l.drag.is_none(), "the thumb is still held")?;
+                want(
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .held()
+                        .is_none(),
+                    "the thumb is still held",
+                )?;
                 let after = l.scroll.target().to_string();
                 want(
                     after == before,
                     format!("the move scrolled from {before} to {after}"),
                 )?;
-                Ok("the thumb let go with the page".to_string())
+                // Nothing started yet: 1.0's idle Uninstall page (DESIGN_1_0, "Where everything
+                // lives"): the title and "Nothing is running", the card that says what an
+                // uninstall does, and Go to Programs; no stages, no route chip, no footer line.
+                want(
+                    label_of(app, "SubtitleText") == "Nothing is running",
+                    format!("the summary says {:?}", label_of(app, "SubtitleText")),
+                )?;
+                want(
+                    label_of(app, "EmptyCard") == "No uninstall in progress",
+                    "no idle card",
+                )?;
+                want(
+                    label_of(app, "EmptyText") == crate::screens::IDLE_TEXT,
+                    "the idle card's words",
+                )?;
+                has(app, "GoPrograms")?;
+                for gone in ["StepperHost", "RouteText", "FooterText"] {
+                    want(
+                        app.ctl(id(gone)).is_none(),
+                        format!("{gone} on the idle page"),
+                    )?;
+                }
+                Ok("the thumb let go with the page; Uninstall is idle".to_string())
             },
             settle: 700,
         },
@@ -899,7 +1127,7 @@ pub fn steps() -> Vec<Step> {
                 // list unticks them first.
                 app.focus.focus(LIST);
                 app.press_key(cx, KeyName::Escape, NONE);
-                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.focus_filter();
                 app.type_text(cx, "firefox");
                 app.press_key(cx, KeyName::Down, NONE);
             },
@@ -1310,10 +1538,11 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "leftovers-review",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('3'), CTRL);
+                app.press_key(cx, KeyName::Char('2'), CTRL);
             },
             check: |app| {
-                want(app.model.page == Page::Leftovers, "on the leftovers page")?;
+                // The review is the Uninstall page's last step (`ui::Look::flow`).
+                want(app.model.page == Page::Pipeline, "on the Uninstall page")?;
                 let l = &app.model.flow.leftovers;
                 for i in l.items() {
                     want(
@@ -1321,8 +1550,10 @@ pub fn steps() -> Vec<Step> {
                         format!("{} starts {}", i.display_name, i.checked),
                     )?;
                 }
+                // The Uninstall page's heading (its summary line) stands for the old page's
+                // title.
                 for name in [
-                    "TitleText",
+                    "SubtitleText",
                     "MoveButton",
                     "MoveText",
                     "FooterCount",
@@ -1530,7 +1761,7 @@ pub fn steps() -> Vec<Step> {
             settle: 500,
         },
         page_step("takeover-back-to-leftovers", |app, cx| {
-            app.press_key(cx, KeyName::Char('3'), CTRL);
+            app.press_key(cx, KeyName::Char('2'), CTRL);
         }),
         Step {
             name: "leftovers-asks-about-holder",
@@ -1747,8 +1978,9 @@ pub fn steps() -> Vec<Step> {
         },
         Step {
             name: "quarantine",
-            act: |app, cx| {
-                app.click(cx, id("NavVault"));
+            act: |app, _| {
+                // The quarantine's storage is History's (docs/DESIGN_1_0.md).
+                app.go(Page::Quarantine);
             },
             check: |app| {
                 want(app.model.page == Page::Quarantine, "on Quarantine")?;
@@ -1841,38 +2073,159 @@ pub fn steps() -> Vec<Step> {
             },
             check: |app| {
                 want(app.model.page == Page::Settings, "on Settings")?;
-                // Theme and Look are segmented rows: an option each (toolkit #154).
-                for (name, n) in [("ThemeChoice", ThemeChoice::ALL.len()), ("LookChoice", 2)] {
-                    for k in 1..=n {
-                        has_id(app, Id(name, k as u32))?;
-                    }
+                // Theme is a segmented row: an option each (toolkit #154).
+                for k in 1..=ThemeChoice::ALL.len() {
+                    has_id(app, Id("ThemeChoice", k as u32))?;
                 }
-                for name in [
-                    "ColourChoice",
-                    "TransitionChoice",
-                    "BackdropChoice",
-                    "PreviewTransition",
-                    "TransitionPreview",
-                    "ConfirmEach",
-                ] {
+                for name in ["BackdropSwitch", "ConfirmEach"] {
                     has(app, name)?;
                 }
                 for i in 0..Preset::ALL.len() {
                     let sid = crate::screens::swatch_id(i);
                     want(app.ctl(sid).is_some(), format!("no swatch {sid:?}"))?;
                 }
+                // The version facts are the status strip's on this page (About itself is far
+                // down: `settings-scrolled-down`), and the sample notice is the strip's too.
                 let about = app
-                    .ctl(id("AboutLine"))
+                    .ctl(id("StatusLeft"))
                     .map(|c| c.label.clone())
                     .unwrap_or_default();
                 want(
-                    about.starts_with(&format!("Purge {}", env!("CARGO_PKG_VERSION")))
-                        && about.ends_with("sample data"),
-                    format!("About says {about:?}"),
+                    about.starts_with(&format!("Purge {}", env!("CARGO_PKG_VERSION"))),
+                    format!("the strip says {about:?}"),
+                )?;
+                let notice = app
+                    .ctl(id("StatusRight"))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    notice == crate::screens::SAMPLE_NOTICE,
+                    format!("the notice is {notice:?}"),
                 )?;
                 Ok(about)
             },
             settle: 700,
+        },
+        // TK-4: the Settings pane's scrollbar takes the mouse (docs/UI_TODO.md user finding 4).
+        Step {
+            name: "bars-settings-thumb-drag",
+            act: |app, cx| {
+                use crate::bars::Pane;
+                let Some((d, (track, thumb))) = page_bar(app, Pane::Page) else {
+                    app.note = "no bar".to_string();
+                    return;
+                };
+                let before = app.view.page_scroll.target();
+                press_at(app, cx, thumb.cx(), thumb.cy(), Button::Left);
+                let held = app.bar_ptrs.get(Pane::Page).dragging().is_some();
+                let pressed = app.pressed;
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: thumb.cx(),
+                        y: thumb.cy() + 60.0,
+                    },
+                );
+                let moved = app.view.page_scroll.target();
+                // Far off the bar, and off the window: the drag goes on.
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: thumb.cx() + 2000.0,
+                        y: thumb.cy() + 60.0,
+                    },
+                );
+                let outside = app.view.page_scroll.target();
+                release_at(app, cx, thumb.cx() + 2000.0, thumb.cy() + 60.0);
+                let want = 60.0 / (track.h - thumb.h) * (d.content - d.view);
+                app.note = format!(
+                    "{held} {} {before} {moved} {outside} {want} {}",
+                    pressed.is_none(),
+                    app.bar_ptrs.get(Pane::Page).held().is_none()
+                );
+            },
+            check: |app| {
+                let f: Vec<&str> = app.note.split(' ').collect();
+                want(f.len() == 7, format!("no drag: {}", app.note))?;
+                want(f[0] == "true", "the thumb was not taken")?;
+                want(f[1] == "true", "the press reached what is under the bar")?;
+                let n = |k: usize| f[k].parse::<f32>().unwrap_or(f32::NAN);
+                want(
+                    ((n(3) - n(2)) - n(5)).abs() <= 1.0,
+                    format!("60 px of thumb moved {} of {}", n(3) - n(2), n(5)),
+                )?;
+                want(n(4) == n(3), "the drag stopped off the window")?;
+                want(f[6] == "true", "the release did not let go")?;
+                Ok(format!("{} px of the page for 60 of thumb", n(3) - n(2)))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "bars-settings-top",
+            act: |app, _| {
+                app.view.page_scroll = mdshared_ui::scroll::SmoothScroll::new();
+            },
+            check: |app| {
+                want(app.view.page_scroll.target() == 0.0, "not at the top")?;
+                Ok("at the top".to_string())
+            },
+            settle: 300,
+        },
+        Step {
+            name: "bars-settings-track-page",
+            act: |app, cx| {
+                use crate::bars::Pane;
+                let Some((d, (track, thumb))) = page_bar(app, Pane::Page) else {
+                    app.note = "no bar".to_string();
+                    return;
+                };
+                let y = (thumb.bottom() + 6.0).min(track.bottom() - 2.0);
+                press_at(app, cx, track.cx(), y, Button::Left);
+                let paged = app.view.page_scroll.target();
+                let repeats = app.bar_ptrs.get(Pane::Page).deadline().is_some();
+                // Alt+Tab with the track held: the repeat ends and the move after scrolls nothing.
+                app.event(
+                    cx,
+                    Event::PressLost {
+                        button: Button::Left,
+                    },
+                );
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: track.cx(),
+                        y: y + 100.0,
+                    },
+                );
+                app.note = format!(
+                    "{paged} {} {repeats} {} {}",
+                    d.view,
+                    app.bar_ptrs.get(Pane::Page).deadline().is_none(),
+                    app.view.page_scroll.target()
+                );
+            },
+            check: |app| {
+                let f: Vec<&str> = app.note.split(' ').collect();
+                want(f.len() == 5, format!("no page: {}", app.note))?;
+                let n = |k: usize| f[k].parse::<f32>().unwrap_or(f32::NAN);
+                want(
+                    n(0) > 0.0 && n(0) <= n(1),
+                    format!("one track press paged to {} (a view is {})", n(0), n(1)),
+                )?;
+                want(f[2] == "true", "the held track set no repeat")?;
+                want(f[3] == "true", "the lost press left the repeat on")?;
+                want(n(4) == n(0), "the move after the lost press scrolled")?;
+                Ok(format!("paged {} of a {} view", n(0), n(1)))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "bars-settings-back-to-top",
+            act: |app, _| {
+                app.view.page_scroll = mdshared_ui::scroll::SmoothScroll::new();
+            },
+            check: ok,
+            settle: 300,
         },
         Step {
             // UI-FULLFROST: the backdrop's two rows took the room the tick rules had at the
@@ -1912,14 +2265,19 @@ pub fn steps() -> Vec<Step> {
                 }
             },
             check: |app| {
-                for name in [
-                    "MarkersExpander",
-                    "AboutLine",
-                    "ThirdPartyNoticesLink",
-                    "OpenQuarantine",
-                ] {
+                for name in ["MarkersExpander", "AboutLine", "ThirdPartyNoticesLink"] {
                     has(app, name)?;
                 }
+                let about = app
+                    .ctl(id("AboutLine"))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    about.starts_with(&format!("Purge {}", env!("CARGO_PKG_VERSION")))
+                        && about.ends_with("sample data"),
+                    format!("About says {about:?}"),
+                )?;
+                has_id(app, Id("Shortcut", 1))?;
                 Ok("the foot of the page".to_string())
             },
             settle: 900,
@@ -1948,15 +2306,21 @@ pub fn steps() -> Vec<Step> {
             name: "settings-theme-by-keys",
             act: |app, cx| {
                 // The theme's segmented row by keyboard: the keyboard on the chosen option,
-                // Home to the first ("Use Windows setting"), then End to Dark.
+                // Home to the first ("Use Windows setting"), End to the last (Bold), then Left
+                // to Dark.
                 let on = app.model.prefs.theme.index() as u32 + 1;
                 app.focus.focus(Id("ThemeChoice", on));
                 app.press_key(cx, KeyName::Home, NONE);
                 app.note = format!("{:?}", app.model.prefs.theme);
                 app.press_key(cx, KeyName::End, NONE);
+                app.note += &format!(" {:?}", app.model.prefs.theme);
+                app.press_key(cx, KeyName::Left, NONE);
             },
             check: |app| {
-                want(app.note == "System", format!("Home chose {}", app.note))?;
+                want(
+                    app.note == "System Bold",
+                    format!("Home, End chose {}", app.note),
+                )?;
                 want(
                     app.focus.is_focused(Id("ThemeChoice", 3)),
                     "the keyboard followed the choice",
@@ -1984,21 +2348,16 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "settings-segments-by-mouse",
             act: |app, cx| {
-                // Light by a click, then Dark again by a click; and the Look's row the same.
+                // Light by a click, Bold by a click, then Dark again by a click.
                 app.click(cx, Id("ThemeChoice", 2));
                 app.note = format!("{:?}", app.model.prefs.theme);
+                app.click(cx, Id("ThemeChoice", 4));
+                app.note += &format!(" {:?}", app.model.prefs.theme);
                 app.click(cx, Id("ThemeChoice", 3));
-                let was = app.model.prefs.design;
-                let other = Design::ALL.iter().position(|d| *d != was).unwrap_or(0);
-                app.click(cx, Id("LookChoice", other as u32 + 1));
-                app.note += &format!(" {:?}", app.model.prefs.design != was);
-                // The other look lays the page out anew: back by the setter, not a click on
-                // where the last frame put the option.
-                app.set_design(cx, was);
             },
             check: |app| {
                 want(
-                    app.note == "Light true",
+                    app.note == "Light Bold",
                     format!("the clicks gave {}", app.note),
                 )?;
                 want(
@@ -2016,7 +2375,7 @@ pub fn steps() -> Vec<Step> {
                 app.press_key(cx, KeyName::Char('1'), CTRL);
                 // The search still says "firefox", which is uninstalled by now: clear it, so
                 // this frame and the ones after it show a list.
-                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.focus_filter();
                 app.press_key(cx, KeyName::Escape, NONE);
             },
             check: |app| {
@@ -2047,10 +2406,10 @@ pub fn steps() -> Vec<Step> {
             settle: 700,
         },
         page_step("high-contrast-leftovers", |app, cx| {
-            app.press_key(cx, KeyName::Char('3'), CTRL);
+            app.press_key(cx, KeyName::Char('2'), CTRL);
         }),
         page_step("high-contrast-settings", |app, cx| {
-            app.press_key(cx, KeyName::Char('6'), CTRL);
+            app.press_key(cx, KeyName::Char('4'), CTRL);
         }),
         Step {
             name: "contrast-off-light",
@@ -2069,7 +2428,7 @@ pub fn steps() -> Vec<Step> {
     ]);
     s.extend(flow_steps());
     s.extend(appearance_steps());
-    s.extend(bold_steps());
+    s.extend(shell_steps());
     s.extend(force_steps());
     s.extend(records_steps());
     s.extend(settings_steps());
@@ -2487,17 +2846,16 @@ fn leftovers_m4_steps() -> Vec<Step> {
             settle: 500,
         },
         page_step("keep-to-settings", |app, cx| {
-            app.press_key(cx, KeyName::Char('6'), CTRL);
+            app.press_key(cx, KeyName::Char('4'), CTRL);
             let v = &mut app.view;
             let content = v.page_content.max(20_000.0);
             v.page_scroll.jump_to(content, content, v.page_area.h);
         }),
         Step {
             name: "settings-keep-and-packs",
-            act: |app, _| {
-                let v = &mut app.view;
-                let to = (v.assist.settings_offset - v.page_area.h).max(0.0);
-                v.page_scroll.jump_to(to, v.page_content, v.page_area.h);
+            act: |app, cx| {
+                // The index's "Leftovers".
+                app.click(cx, crate::screens::section_id(3));
             },
             check: |app| {
                 want(app.model.page == Page::Settings, "on Settings")?;
@@ -2547,7 +2905,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
             settle: 600,
         },
         page_step("keep-back-to-leftovers", |app, cx| {
-            app.press_key(cx, KeyName::Char('3'), CTRL);
+            app.press_key(cx, KeyName::Char('2'), CTRL);
             leftovers_scroll(app, false);
         }),
     ]
@@ -2556,33 +2914,6 @@ fn leftovers_m4_steps() -> Vec<Step> {
 /// What the "Always keep" card says without a rule.
 fn ltext_keep_none() -> &'static str {
     crate::screens::KEEP_NONE
-}
-
-fn on(app: &PurgeApp, page: Page, design: Design) -> Result<String, String> {
-    want(
-        app.model.prefs.design == design,
-        format!("design is {:?}", app.model.prefs.design),
-    )?;
-    want(
-        app.model.page == page,
-        format!("page is {:?}", app.model.page),
-    )?;
-    want(app.ctls.len() > 12, "controls are declared")?;
-    Ok(format!("{} controls", app.ctls.len()))
-}
-
-macro_rules! page {
-    ($name:literal, $page:expr, $key:literal, $design:expr) => {
-        Step {
-            name: $name,
-            act: |app, cx| {
-                app.set_design(cx, $design);
-                app.press_key(cx, KeyName::Char($key), CTRL);
-            },
-            check: |a| on(a, $page, $design),
-            settle: 800,
-        }
-    };
 }
 
 /// The flow of the standard look: the run and then the review of its leftovers on one page.
@@ -2722,17 +3053,97 @@ fn flow_steps() -> Vec<Step> {
     ]
 }
 
-/// The look's choices: presets in light and dark, the transitions, and none.
+fn on(app: &PurgeApp, page: Page, theme: ThemeChoice) -> Result<String, String> {
+    want(
+        app.model.prefs.theme == theme,
+        format!("theme is {:?}", app.model.prefs.theme),
+    )?;
+    want(
+        app.model.page == page,
+        format!("page is {:?}", app.model.page),
+    )?;
+    want(app.ctls.len() > 12, "controls are declared")?;
+    Ok(format!("{} controls", app.ctls.len()))
+}
+
+/// The sidebar row of `dest` is the selected tab, and no other is.
+fn selected_place(app: &PurgeApp, dest: Dest) -> Result<(), String> {
+    for (d, name) in crate::screens::NAV {
+        let c = app.ctl(id(name)).ok_or(format!("no {name}"))?;
+        let on = matches!(c.role, Role::Tab(true));
+        want(on == (d == dest), format!("{name} selected: {on}"))?;
+    }
+    Ok(())
+}
+
+/// The shell's measures as the walk's window has them.
+fn look(app: &PurgeApp) -> crate::ui::Look {
+    app.look_at(crate::winplace::FIXED.0)
+}
+
+/// The look's choices on Settings → Appearance: the theme's four options, the accent's swatches,
+/// the backdrop's switch, and the section index.
 fn appearance_steps() -> Vec<Step> {
     vec![
         page_step("settings-again", |app, cx| {
-            app.press_key(cx, KeyName::Char('6'), CTRL);
+            app.press_key(cx, KeyName::Char('4'), CTRL);
         }),
+        Step {
+            name: "appearance-rows",
+            act: nothing,
+            check: |app| {
+                let titles = ["Use Windows setting", "Light", "Dark", "Bold"];
+                for (k, title) in titles.iter().enumerate() {
+                    let c = app
+                        .ctl(Id("ThemeChoice", k as u32 + 1))
+                        .ok_or(format!("no theme option {title}"))?;
+                    want(c.label == *title, format!("option {k} is {:?}", c.label))?;
+                }
+                for (i, p) in Preset::ALL.iter().enumerate() {
+                    let c = app
+                        .ctl(crate::screens::swatch_id(i))
+                        .ok_or(format!("no swatch {p:?}"))?;
+                    want(c.label == p.label(), format!("swatch {i} is {:?}", c.label))?;
+                }
+                let b = app.ctl(id("BackdropSwitch")).ok_or("no backdrop switch")?;
+                want(
+                    b.role == Role::Switch(false) && b.label == "Use window backdrop",
+                    format!("the switch says {:?} {:?}", b.label, b.role),
+                )?;
+                for (k, (name, _)) in crate::screens::SECTIONS.iter().enumerate() {
+                    let c = app
+                        .ctl(crate::screens::section_id(k))
+                        .ok_or(format!("no index entry {name}"))?;
+                    want(c.label == *name, format!("entry {k} is {:?}", c.label))?;
+                }
+                want(
+                    app.ctl(crate::screens::section_id(0))
+                        .is_some_and(|c| c.role == Role::Item(true)),
+                    "Appearance is the current section",
+                )?;
+                for gone in [
+                    "LookChoice",
+                    "TransitionChoice",
+                    "BackdropChoice",
+                    "BackdropCoversChoice",
+                    "BackdropStrength",
+                    "ColourChoice",
+                    "PreviewTransition",
+                ] {
+                    want(
+                        app.ctls.iter().all(|c| c.id.0 != gone),
+                        format!("{gone} is still there"),
+                    )?;
+                }
+                Ok("Theme, Accent colour, Use window backdrop".to_string())
+            },
+            settle: 300,
+        },
         Step {
             name: "preset-teal-light",
             act: |app, cx| {
                 app.click(cx, crate::screens::swatch_id(Preset::Teal.index()));
-                app.press_key(cx, KeyName::Char('1'), CTRL);
+                app.click(cx, Id("ThemeChoice", 2));
             },
             check: |app| {
                 want(
@@ -2740,319 +3151,253 @@ fn appearance_steps() -> Vec<Step> {
                     "a click on the swatch chose Teal",
                 )?;
                 want(
+                    app.model.prefs.theme == ThemeChoice::Light && !app.pal.dark,
+                    "a click on Light chose it",
+                )?;
+                want(
                     app.pal.accent == Preset::Teal.palette(false, None).accent,
                     "the palette is Teal's",
+                )?;
+                want(
+                    app.ctl(crate::screens::swatch_id(Preset::Teal.index()))
+                        .is_some_and(|c| matches!(c.role, Role::Segment { on: true, .. })),
+                    "the Teal swatch is the chosen one",
                 )?;
                 Ok("Teal, light".to_string())
             },
             settle: 800,
         },
         Step {
-            name: "preset-teal-dark",
-            act: |app, cx| app.set_theme(cx, ThemeChoice::Dark),
+            name: "light-is-flat",
+            act: nothing,
             check: |app| {
-                want(app.pal.dark, "dark")?;
+                let s = app.view.shell;
                 want(
-                    app.pal.accent == Preset::Teal.palette(true, None).accent,
-                    "the palette is Teal's dark one",
+                    s.rail == Some(crate::rail::Background::Flat(app.pal.title)),
+                    format!("the sidebar is {:?}", s.rail),
                 )?;
-                Ok("Teal, dark".to_string())
+                want(!s.band, "no band behind the title")?;
+                want(!look(app).outlined, "cards without an outline")?;
+                Ok("flat".to_string())
             },
-            settle: 700,
+            settle: 100,
         },
-        page_step("settings-dark", |app, cx| {
-            app.press_key(cx, KeyName::Char('6'), CTRL);
-        }),
         Step {
-            name: "preset-rose-dark-settings",
+            name: "preset-rose-dark-keys",
             act: |app, cx| {
-                app.focus.focus(id("ColourChoice"));
-                // Enter opens the menu on Teal; Rose is three further down.
-                app.press_key(cx, KeyName::Enter, NONE);
-                for _ in 0..(Preset::Rose.index() - Preset::Teal.index()) {
-                    app.press_key(cx, KeyName::Down, NONE);
+                app.click(cx, Id("ThemeChoice", 3));
+                // The swatches are a radio group: Right (and Down) choose the next one, and the
+                // keyboard's ring stays on it.
+                app.focus
+                    .focus(crate::screens::swatch_id(Preset::Teal.index()));
+                app.press_key(cx, KeyName::Down, NONE);
+                for _ in 1..(Preset::Rose.index() - Preset::Teal.index()) {
+                    app.press_key(cx, KeyName::Right, NONE);
                 }
-                app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
                 want(
                     app.model.prefs.preset == Preset::Rose,
-                    format!("the drop-down chose {:?}", app.model.prefs.preset),
+                    format!("the arrows chose {:?}", app.model.prefs.preset),
                 )?;
-                want(app.pal.dark, "still dark")?;
+                let rose = crate::screens::swatch_id(Preset::Rose.index());
+                want(
+                    app.focus.ring_visible(rose),
+                    "the ring is on the chosen swatch",
+                )?;
+                let stops = (0..Preset::ALL.len())
+                    .filter_map(|i| app.ctl(crate::screens::swatch_id(i)))
+                    .filter(|c| c.focusable)
+                    .count();
+                want(stops == 1, format!("{stops} Tab stops among the swatches"))?;
+                want(app.pal.dark, "dark")?;
+                let s = app.view.shell;
+                want(
+                    s.rail == Some(crate::rail::Background::Flat(app.pal.title)) && !s.band,
+                    "Dark is flat too",
+                )?;
+                let tip = app
+                    .ctl(crate::screens::SWATCH_TIP)
+                    .ok_or("no name beside the ringed swatch")?;
+                want(
+                    tip.label == "Rose",
+                    format!("the name says {:?}", tip.label),
+                )?;
                 Ok("Rose, dark".to_string())
             },
             settle: 800,
         },
+        // WCAG 1.4.13: Esc dismisses the swatch's name with the keyboard still on it.
         Step {
-            name: "preset-rose-light-history",
-            act: |app, cx| {
-                app.set_theme(cx, ThemeChoice::Light);
-                app.press_key(cx, KeyName::Char('4'), CTRL);
-            },
-            check: |app| {
-                want(!app.pal.dark, "light")?;
-                want(app.model.page == Page::History, "on History")?;
-                Ok("Rose, light".to_string())
-            },
-            settle: 800,
-        },
-        page_step("settings-light", |app, cx| {
-            app.press_key(cx, KeyName::Char('6'), CTRL);
-        }),
-        Step {
-            name: "backdrop-by-keys",
-            act: |app, cx| {
-                // From Acrylic (the last) up to Mica.
-                app.focus.focus(id("BackdropChoice"));
-                app.press_key(cx, KeyName::Enter, NONE);
-                app.press_key(cx, KeyName::Up, NONE);
-                app.press_key(cx, KeyName::Enter, NONE);
-            },
+            name: "preset-tip-esc",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
             check: |app| {
                 want(
-                    app.model.prefs.backdrop == Backdrop::Mica,
-                    format!("chose {:?}", app.model.prefs.backdrop),
+                    app.ctl(crate::screens::SWATCH_TIP).is_none(),
+                    "Esc left the swatch's name",
                 )?;
-                let said = app
-                    .ctl(id("BackdropChoice"))
-                    .map(|c| c.label.clone())
-                    .unwrap_or_default();
                 want(
-                    said.contains("Window backdrop"),
-                    format!("the drop-down is named {said:?}"),
+                    app.focus
+                        .ring_visible(crate::screens::swatch_id(Preset::Rose.index())),
+                    "the ring stays on the swatch",
                 )?;
-                Ok("Mica".to_string())
-            },
-            settle: 600,
-        },
-        // ---- UI-FULLFROST: the backdrop's cover and strength ----
-        Step {
-            name: "glass-whole-window-by-keys",
-            act: |app, cx| {
-                // "Title and rail" down to "Whole window", then the slider two steps up.
-                app.focus.focus(id("BackdropCoversChoice"));
-                app.press_key(cx, KeyName::Enter, NONE);
-                app.press_key(cx, KeyName::Down, NONE);
-                app.press_key(cx, KeyName::Enter, NONE);
-                app.focus.focus(id("BackdropStrength"));
-                app.press_key(cx, KeyName::Right, NONE);
-                app.press_key(cx, KeyName::Right, NONE);
-            },
-            check: |app| {
-                let g = app.model.prefs.glass;
-                want(
-                    g.covers == crate::look::Covers::Window,
-                    format!("covers {:?}", g.covers),
-                )?;
-                let to = (crate::glass::STRENGTH_DEFAULT + 10).min(100);
-                want(
-                    g.strength == to,
-                    format!("strength {} (want {to})", g.strength),
-                )?;
-                let c = app
-                    .ctl(id("BackdropStrength"))
-                    .ok_or("no strength slider")?;
-                want(
-                    c.role == Role::Slider(f32::from(to)) && c.label == "Backdrop strength",
-                    format!("the slider says {:?} {:?}", c.label, c.role),
-                )?;
-                want(!c.disabled, "the slider is usable")?;
-                Ok(format!("whole window, {to}%"))
-            },
-            settle: 600,
-        },
-        Step {
-            name: "glass-strength-by-pointer",
-            act: |app, cx| {
-                // A press a fifth of the way along the slider's travel, then the arrows
-                // and Home.
-                if let Some(r) = app.ctl(id("BackdropStrength")).map(|c| c.rect) {
-                    let t = mdshared_ui::slider::THUMB;
-                    app.click_at(cx, r.x + t / 2.0 + 0.2 * (r.w - t), r.cy());
-                }
-                app.note = app.model.prefs.glass.strength.to_string();
-                app.press_key(cx, KeyName::Left, NONE);
-                app.press_key(cx, KeyName::PageUp, NONE);
-            },
-            check: |app| {
-                want(app.note == "20", format!("the press set {}", app.note))?;
-                let s = app.model.prefs.glass.strength;
-                want(s == 40, format!("Left then Page Up gave {s}"))?;
-                Ok("20% by a press, 40% by the keys".to_string())
-            },
-            settle: 600,
-        },
-        Step {
-            name: "glass-strength-press-lost",
-            act: |app, cx| {
-                // The thumb in hand at 40 %, the press lost (PressLost alone): the move after
-                // it to the far end of the slider changes nothing.
-                if let Some(r) = app.ctl(id("BackdropStrength")).map(|c| c.rect) {
-                    let t = mdshared_ui::slider::THUMB;
-                    press_at(
-                        app,
-                        cx,
-                        r.x + t / 2.0 + 0.4 * (r.w - t),
-                        r.cy(),
-                        Button::Left,
-                    );
-                    app.event(
-                        cx,
-                        Event::PressLost {
-                            button: Button::Left,
-                        },
-                    );
-                    app.event(
-                        cx,
-                        Event::PointerMove {
-                            x: r.right(),
-                            y: r.cy(),
-                        },
-                    );
-                }
-            },
-            check: |app| {
-                let s = app.model.prefs.glass.strength;
-                want(s == 40, format!("the move after the lost press set {s}"))?;
-                want(app.pressed.is_none(), "the slider is still held")?;
-                Ok("the slider let go at 40%".to_string())
+                want(app.model.prefs.preset == Preset::Rose, "Esc chose nothing")?;
+                Ok("dismissed".to_string())
             },
             settle: 400,
         },
         Step {
-            // The number beside the slider (toolkit `NumberField`): its up button, the arrows
-            // and Page Up, typed text committed by Enter, and Escape putting typed text back.
-            name: "glass-strength-number",
+            name: "theme-bold",
             act: |app, cx| {
-                let value = crate::screens::STRENGTH_VALUE;
-                if let Some(r) = app.ctl(value).map(|c| c.rect) {
-                    let up = app.view.strength_num.up_rect(r);
-                    app.click_at(cx, up.cx(), up.cy());
-                }
-                app.note = app.model.prefs.glass.strength.to_string();
-                app.focus.focus(value);
-                app.press_key(cx, KeyName::Down, NONE);
-                app.press_key(cx, KeyName::PageUp, NONE);
-                app.note += &format!(" {}", app.model.prefs.glass.strength);
-                app.press_key(cx, KeyName::Char('a'), CTRL);
-                app.type_text(cx, "33");
-                app.note += &format!(" {}", app.model.prefs.glass.strength);
-                app.press_key(cx, KeyName::Enter, NONE);
-                app.type_text(cx, "9");
-                app.press_key(cx, KeyName::Escape, NONE);
+                app.click(cx, crate::screens::swatch_id(Preset::Violet.index()));
+                app.click(cx, Id("ThemeChoice", 4));
             },
             check: |app| {
                 want(
-                    app.note == "45 65 65",
-                    format!("up button, Down, Page Up, typing gave {}", app.note),
+                    app.model.prefs.theme == ThemeChoice::Bold && app.pal.dark,
+                    "Bold is dark",
                 )?;
-                let s = app.model.prefs.glass.strength;
-                want(s == 33, format!("Enter committed {s}"))?;
+                let p = app.pal;
+                let wash = crate::rail::Background::Wash {
+                    top: mdshared_ui::gfx::mix(p.title, p.accent, crate::look::WASH.0),
+                    bottom: mdshared_ui::gfx::mix(p.title, p.accent, crate::look::WASH.1),
+                };
+                let s = app.view.shell;
+                want(s.rail == Some(wash), format!("the sidebar is {:?}", s.rail))?;
+                want(s.band, "the band behind the title")?;
+                want(look(app).outlined, "outlined cards")?;
+                Ok("Bold: the wash, the band, outlined cards".to_string())
+            },
+            settle: 800,
+        },
+        Step {
+            name: "theme-by-keys",
+            act: |app, cx| {
+                // The keyboard on the chosen option (Bold), Home to "Use Windows setting", End
+                // back to Bold.
+                app.focus.focus(Id("ThemeChoice", 4));
+                app.press_key(cx, KeyName::Home, NONE);
+                app.note = format!("{:?}", app.model.prefs.theme);
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                want(app.note == "System", format!("Home chose {}", app.note))?;
+                want(app.model.prefs.theme == ThemeChoice::Bold, "End chose Bold")?;
                 want(
-                    app.view.strength_num.text() == "33",
-                    format!("Escape left {:?}", app.view.strength_num.text()),
+                    app.focus.is_focused(Id("ThemeChoice", 4)),
+                    "the keyboard followed the choice",
                 )?;
-                let c = app
-                    .ctl(crate::screens::STRENGTH_VALUE)
-                    .ok_or("no strength number")?;
+                Ok("System, then Bold".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "backdrop-switch",
+            act: |app, cx| {
+                app.click(cx, id("BackdropSwitch"));
+                app.note = format!("{}", app.model.prefs.backdrop);
+            },
+            check: |app| {
+                want(app.note == "true", "a click turned it on")?;
+                let b = app.ctl(id("BackdropSwitch")).ok_or("no switch")?;
                 want(
-                    c.role == Role::Spin(33.0) && c.label == "Backdrop strength, percent",
-                    format!("the number says {:?} {:?}", c.label, c.role),
+                    b.role == Role::Switch(true),
+                    format!("it says {:?}", b.role),
                 )?;
-                Ok("45, 65, typed 33".to_string())
+                Ok("on".to_string())
             },
             settle: 500,
         },
         Step {
-            name: "glass-waits-without-a-backdrop",
-            act: |app, cx| app.set_backdrop(cx, Backdrop::Off),
+            name: "backdrop-switch-off",
+            act: |app, cx| {
+                app.focus.focus(id("BackdropSwitch"));
+                app.press_key(cx, KeyName::Space, NONE);
+            },
             check: |app| {
-                for name in [
-                    "BackdropCoversChoice",
-                    "BackdropStrength",
-                    "BackdropStrengthValue",
-                ] {
-                    let c = app.ctl(id(name)).ok_or(format!("no {name}"))?;
-                    want(c.disabled && !c.focusable, format!("{name} still usable"))?;
-                }
-                Ok("both wait".to_string())
+                want(!app.model.prefs.backdrop, "Space turned it off")?;
+                Ok("off".to_string())
             },
             settle: 500,
         },
         Step {
-            name: "glass-back",
+            name: "settings-index-about",
             act: |app, cx| {
-                app.set_backdrop(cx, Backdrop::Mica);
-                app.set_covers(cx, crate::look::Covers::Chrome);
-                app.set_strength(cx, crate::glass::STRENGTH_DEFAULT);
+                app.click(cx, crate::screens::section_id(9));
             },
             check: |app| {
+                has(app, "AboutLine")?;
                 want(
-                    app.model.prefs.glass == crate::glass::GlassPrefs::default(),
-                    "back to the defaults",
+                    app.ctl(crate::screens::section_id(9))
+                        .is_some_and(|c| c.role == Role::Item(true)),
+                    "About is the current section",
                 )?;
-                Ok("title and rail, the default strength".to_string())
+                Ok("About".to_string())
             },
             settle: 500,
         },
         Step {
-            name: "transition-by-keys",
+            name: "settings-index-request-history",
             act: |app, cx| {
-                app.focus.focus(id("TransitionChoice"));
-                app.press_key(cx, KeyName::Enter, NONE);
-                // From Slide (the third) down to Scale (the seventh).
-                for _ in 0..4 {
-                    app.press_key(cx, KeyName::Down, NONE);
-                }
-                app.press_key(cx, KeyName::Enter, NONE);
-                app.note = format!("{}", app.view.preview_tx.running());
+                app.click(cx, crate::screens::section_id(6));
+            },
+            check: |app| {
+                has(app, "CardAssistant")?;
+                want(
+                    app.ctl(crate::screens::section_id(6))
+                        .is_some_and(|c| c.role == Role::Item(true)),
+                    "Request history is the current section",
+                )?;
+                Ok("the assistant's card".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "settings-index-by-keys",
+            act: |app, cx| {
+                app.focus.focus(crate::screens::section_id(1));
+                app.press_key(cx, KeyName::Up, NONE);
             },
             check: |app| {
                 want(
-                    app.model.prefs.transition == Transition::Scale,
-                    format!("chose {:?}", app.model.prefs.transition),
+                    app.ctl(crate::screens::section_id(0))
+                        .is_some_and(|c| c.role == Role::Item(true)),
+                    "Up chose Appearance",
                 )?;
-                Ok("Scale; its preview played".to_string())
+                want(
+                    app.focus.ring_visible(crate::screens::section_id(0)),
+                    "the ring stays on the entry the arrow chose",
+                )?;
+                has_id(app, Id("ThemeChoice", 1))?;
+                Ok("Appearance".to_string())
             },
-            settle: 120,
+            settle: 500,
         },
+        // 1.0's one page entrance, slowed down so the walk can act in the middle of it.
         Step {
-            name: "transition-scale-midway",
-            act: |app, cx| app.press_key(cx, KeyName::Char('1'), CTRL),
-            check: |app| {
-                want(app.view.page_tx.running(), "the page is still scaling in")?;
-                Ok("midway".to_string())
-            },
-            settle: 90,
-        },
-        Step {
-            name: "transition-depth-midway",
+            name: "entrance-runs",
             act: |app, cx| {
-                app.set_transition(cx, Transition::Depth);
-                app.press_key(cx, KeyName::Char('5'), CTRL);
-            },
-            check: |app| {
-                want(app.view.page_tx.running(), "the page is still settling")?;
-                Ok("midway".to_string())
-            },
-            settle: 120,
-        },
-        Step {
-            name: "transition-none-is-still",
-            act: |app, cx| {
-                app.set_transition(cx, Transition::None);
+                app.view.entrance = Duration::from_millis(900);
                 app.press_key(cx, KeyName::Char('1'), CTRL);
             },
             check: |app| {
-                want(!app.view.page_tx.running(), "no motion")?;
-                want(app.model.page == Page::Programs, "on Programs")?;
-                Ok("none".to_string())
+                want(app.view.page_tx.running(), "the page is still coming in")?;
+                Ok("midway".to_string())
             },
-            settle: 60,
+            settle: 120,
         },
-        // UI-REDRAW: a page coming in is drawn once and laid over the old one from then on, and
-        // a click on it is passed over until it is in place.
+        Step {
+            name: "entrance-rapid-navigation",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('3'), CTRL);
+            },
+            check: |app| {
+                want(app.view.page_tx.running(), "the new page is coming in")?;
+                want(app.model.page == Page::History, "on History")?;
+                Ok("the old entrance gave way".to_string())
+            },
+            settle: 120,
+        },
         Step {
             name: "paint-matches-the-toolkit",
             act: |_, _| {},
@@ -3064,22 +3409,10 @@ fn appearance_steps() -> Vec<Step> {
             settle: 10,
         },
         Step {
-            name: "transition-away-plainly",
-            act: |app, cx| app.press_key(cx, KeyName::Char('3'), CTRL),
+            name: "entrance-lays-the-held-page",
+            act: |app, cx| app.press_key(cx, KeyName::Char('1'), CTRL),
             check: |app| {
-                want(app.model.page == Page::Leftovers, "on Leftovers")?;
-                Ok("Leftovers".to_string())
-            },
-            settle: 60,
-        },
-        Step {
-            name: "transition-lays-the-held-page",
-            act: |app, cx| {
-                app.set_transition(cx, Transition::Depth);
-                app.press_key(cx, KeyName::Char('1'), CTRL);
-            },
-            check: |app| {
-                want(app.view.page_tx.running(), "the page is still settling")?;
+                want(app.view.page_tx.running(), "the page is still coming in")?;
                 want(!app.view.page_drawn, "the last frame drew the page again")?;
                 want(
                     app.ctl(crate::screens::programs_tab_id(Tab::Apps))
@@ -3088,10 +3421,10 @@ fn appearance_steps() -> Vec<Step> {
                 )?;
                 Ok("laid, not drawn".to_string())
             },
-            settle: 60,
+            settle: 120,
         },
         Step {
-            name: "transition-passes-over-a-click",
+            name: "entrance-passes-over-a-click",
             act: |app, cx| {
                 let from = app.model.programs.tab;
                 app.note = format!("{from:?}");
@@ -3103,7 +3436,7 @@ fn appearance_steps() -> Vec<Step> {
                 app.click(cx, crate::screens::programs_tab_id(to));
             },
             check: |app| {
-                want(app.view.page_tx.running(), "the page is still settling")?;
+                want(app.view.page_tx.running(), "the page is still coming in")?;
                 want(
                     format!("{:?}", app.model.programs.tab) == app.note,
                     format!("the click went through: {:?}", app.model.programs.tab),
@@ -3113,15 +3446,16 @@ fn appearance_steps() -> Vec<Step> {
             settle: 20,
         },
         Step {
-            name: "transition-in-place-takes-clicks",
+            name: "entrance-in-place-takes-clicks",
             act: |app, cx| {
+                app.view.entrance = crate::transition::ENTRANCE_TIME;
+                app.view.page_tx.cancel(cx.anim());
                 let to = if app.model.programs.tab == Tab::Apps {
                     Tab::Components
                 } else {
                     Tab::Apps
                 };
                 app.click(cx, crate::screens::programs_tab_id(to));
-                app.set_transition(cx, Transition::None);
             },
             check: |app| {
                 want(!app.view.page_tx.running(), "still moving")?;
@@ -3134,7 +3468,7 @@ fn appearance_steps() -> Vec<Step> {
             settle: 100,
         },
         Step {
-            name: "transition-tab-back",
+            name: "entrance-tab-back",
             act: |app, cx| {
                 let back = Tab::ALL
                     .iter()
@@ -3153,55 +3487,528 @@ fn appearance_steps() -> Vec<Step> {
             },
             settle: 100,
         },
+        Step {
+            name: "entrance-is-120-ms",
+            act: |app, cx| app.press_key(cx, KeyName::Char('2'), CTRL),
+            check: |app| {
+                want(
+                    !app.view.page_tx.running(),
+                    "the entrance outlasted 120 ms and a frame",
+                )?;
+                want(app.model.page == Page::Pipeline, "on Uninstall")?;
+                Ok("settled".to_string())
+            },
+            settle: 400,
+        },
     ]
 }
 
-/// Bold: every page, the palette, the rail's card, the command field, dark and contrast.
-fn bold_steps() -> Vec<Step> {
+/// The shell (docs/DESIGN_1_0.md, "Shell and navigation"): the four places and their keys, the
+/// sidebar collapsing to icons with its labels on focus and hover, the title row's search field
+/// (the palette until plan step 6), the old pages' aliases, the status strip, and Bold under a
+/// contrast theme.
+fn shell_steps() -> Vec<Step> {
     vec![
         Step {
-            name: "bold-keeps-state",
-            act: |app, cx| {
-                app.set_transition(cx, Transition::Fade);
-                click_row(app, cx, 2);
-                app.note = format!("{:?}", app.model.programs.selected());
-                app.set_preset(cx, Preset::Violet);
-                app.set_design(cx, Design::Bold);
-            },
+            name: "shell-four-places",
+            act: |app, cx| app.press_key(cx, KeyName::Char('1'), CTRL),
             check: |app| {
-                on(app, Page::Programs, Design::Bold)?;
+                let want_names = [
+                    ("NavPrograms", "Programs, "),
+                    ("NavQueue", "Uninstall"),
+                    ("NavHistory", "History"),
+                    ("NavSettings", "Settings"),
+                ];
+                for (name, label) in want_names {
+                    let c = app.ctl(id(name)).ok_or(format!("no {name}"))?;
+                    want(
+                        c.label.starts_with(label),
+                        format!("{name} is {:?}", c.label),
+                    )?;
+                }
+                let count = app.model.programs.count(Tab::Apps);
                 want(
-                    !app.model.programs.sel.is_empty()
-                        && app.note == format!("{:?}", app.model.programs.selected()),
-                    "the selection is kept",
+                    label_of(app, "NavPrograms") == format!("Programs, {count}"),
+                    "the Programs row carries its count",
                 )?;
-                Ok("Bold, violet, same selection".to_string())
+                for gone in ["NavLeftovers", "NavVault", "ElevationChip"] {
+                    want(
+                        app.ctl(id(gone)).is_none(),
+                        format!("{gone} is still there"),
+                    )?;
+                }
+                let c = app.ctl(crate::screens::NAV_COLLAPSE).ok_or("no collapse")?;
+                want(
+                    c.role == Role::Expander(true) && c.label == "Collapse or expand sidebar",
+                    format!("the collapse control says {:?} {:?}", c.label, c.role),
+                )?;
+                want(look(app).rail_w == 200.0, "the sidebar has its labels")?;
+                let f = app.ctl(id("CommandField")).ok_or("no search field")?;
+                want(
+                    f.label == crate::search_bar::PLACEHOLDER,
+                    format!("the search field is {:?}", f.label),
+                )?;
+                let w = crate::winplace::FIXED.0;
+                want(
+                    (f.rect.cx() - w / 2.0).abs() < 1.0 && f.rect.w == 460.0 && f.rect.h == 28.0,
+                    format!("the field is at {:?}", f.rect),
+                )?;
+                selected_place(app, Dest::Programs)?;
+                Ok("Programs, Uninstall, History, Settings".to_string())
             },
-            settle: 800,
+            settle: 600,
         },
         Step {
-            name: "bold-palette",
+            name: "shell-status-strip",
+            act: nothing,
+            check: |app| {
+                let right = label_of(app, "StatusRight");
+                want(
+                    right == crate::screens::SAMPLE_NOTICE,
+                    format!("the strip's notice is {right:?}"),
+                )?;
+                let left = label_of(app, "StatusLeft");
+                want(
+                    left.contains(" apps \u{b7} "),
+                    format!("the facts are {left:?}"),
+                )?;
+                want(
+                    app.ctls.iter().all(|c| c.id.0 != "SampleBar"),
+                    "no page spends a row on the sample's notice",
+                )?;
+                Ok(left)
+            },
+            settle: 100,
+        },
+        Step {
+            name: "shell-ctrl-2",
+            act: |app, cx| app.press_key(cx, KeyName::Char('2'), CTRL),
+            check: |app| {
+                want(app.model.page == Page::Pipeline, "Ctrl+2 opened Uninstall")?;
+                want(
+                    app.focus.focused() == Some(id("NavQueue")),
+                    "the keyboard went with the page",
+                )?;
+                selected_place(app, Dest::Uninstall)?;
+                Ok(label_of(app, "StatusLeft"))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "shell-ctrl-3",
+            act: |app, cx| app.press_key(cx, KeyName::Char('3'), CTRL),
+            check: |app| {
+                want(app.model.page == Page::History, "Ctrl+3 opened History")?;
+                selected_place(app, Dest::History)?;
+                has(app, "OpenStorage")?;
+                Ok(label_of(app, "StatusLeft"))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "shell-history-storage",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('k'), CTRL);
-                app.type_text(cx, "quar");
+                app.click(cx, id("OpenStorage"));
             },
             check: |app| {
-                let p = app
-                    .view
-                    .palette
-                    .as_ref()
-                    .ok_or("Ctrl+K opened no palette")?;
+                want(app.model.page == Page::Quarantine, "the storage opened")?;
+                selected_place(app, Dest::History)?;
+                Ok("Quarantine storage, under History".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-ctrl-4-and-5",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('4'), CTRL);
+                // Ctrl+5 and Ctrl+6 have no place now.
+                app.press_key(cx, KeyName::Char('5'), CTRL);
+                app.press_key(cx, KeyName::Char('6'), CTRL);
+            },
+            check: |app| {
+                want(app.model.page == Page::Settings, "Ctrl+4 opened Settings")?;
+                selected_place(app, Dest::Settings)?;
+                Ok(label_of(app, "StatusLeft"))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "shell-arrows",
+            act: |app, cx| {
+                app.focus.focus(id("NavPrograms"));
+                app.press_key(cx, KeyName::Down, NONE);
+                app.note = format!("{:?}", app.focus.focused());
+                app.press_key(cx, KeyName::End, NONE);
+                app.note += &format!(" {:?}", app.focus.focused());
+                app.press_key(cx, KeyName::Home, NONE);
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                // The toolkit's rail (TK-2): End goes to the last row, the collapse control.
+                want(
+                    app.note == "Some(Id(\"NavQueue\", 0)) Some(Id(\"NavCollapse\", 0))",
+                    format!("Down, End went to {}", app.note),
+                )?;
+                want(
+                    app.model.page == Page::Programs,
+                    "Home, Enter opened Programs",
+                )?;
+                Ok("Down, End, Home, Enter".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapse-left",
+            act: |app, cx| {
+                // The collapse control is an expander: Left folds the sidebar, Right opens it
+                // (as before TK-2); the arrows' walk along the rows does not take them. What
+                // the user had chosen is kept in the note and put back after Right.
+                let kept = app.model.prefs.sidebar_icons;
+                app.focus.focus(crate::screens::NAV_COLLAPSE);
+                app.press_key(cx, KeyName::Left, NONE);
+                app.note = format!("{kept:?}");
+            },
+            check: |app| {
+                want(
+                    app.model.prefs.sidebar_icons == Some(true),
+                    "Left did not fold the sidebar",
+                )?;
+                Ok("Left folds".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapse-right",
+            act: |app, cx| {
+                let kept = match app.note.as_str() {
+                    "Some(true)" => Some(true),
+                    "Some(false)" => Some(false),
+                    _ => None,
+                };
+                app.press_key(cx, KeyName::Right, NONE);
+                app.note = format!("{:?}", app.model.prefs.sidebar_icons);
+                app.model.prefs.sidebar_icons = kept;
+            },
+            check: |app| {
+                want(
+                    app.note == "Some(false)",
+                    format!("Right left the sidebar at {}", app.note),
+                )?;
+                Ok("Right opens".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapse",
+            act: |app, cx| {
+                click_row(app, cx, 2);
+                app.note = format!("{:?}", app.model.programs.selected());
+                app.click(cx, crate::screens::NAV_COLLAPSE);
+            },
+            check: |app| {
+                want(
+                    app.model.prefs.sidebar_icons == Some(true),
+                    "the choice is remembered",
+                )?;
+                want(look(app).rail_w == 64.0, "the sidebar shows icons only")?;
+                let row = app.ctl(id("NavPrograms")).ok_or("no Programs row")?;
+                want(row.rect.w == 48.0, format!("the row is {:?}", row.rect))?;
+                let c = app.ctl(crate::screens::NAV_COLLAPSE).ok_or("no collapse")?;
+                want(c.role == Role::Expander(false), "it says collapsed")?;
+                want(
+                    app.focus.focused() == Some(crate::screens::NAV_COLLAPSE),
+                    "the keyboard stays on the control",
+                )?;
+                want(app.model.page == Page::Programs, "the page stays")?;
+                want(
+                    app.note == format!("{:?}", app.model.programs.selected()),
+                    "the selection stays",
+                )?;
+                selected_place(app, Dest::Programs)?;
+                want(
+                    !app.view.page_tx.running(),
+                    "no switch runs over the moved card",
+                )?;
+                Ok("icons only".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "shell-collapsed-label-on-focus",
+            act: |app, cx| {
+                app.focus.focus(id("NavQueue"));
+                app.press_key(cx, KeyName::Down, NONE);
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(Id("NavTip", 0))
+                    .ok_or("no label beside the focused icon")?;
+                want(
+                    tip.label.starts_with("History: ") && tip.label.ends_with("Ctrl+3"),
+                    format!("the label says {:?}", tip.label),
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapsed-label-esc",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(app.ctl(Id("NavTip", 0)).is_none(), "Esc left the label")?;
+                want(
+                    app.focus.focused() == Some(id("NavHistory")),
+                    "the keyboard stays on the row",
+                )?;
+                Ok("dismissed".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapsed-label-after-tab-back",
+            act: |app, cx| {
+                // The keyboard leaves the row whose label Esc dismissed and comes back: the
+                // label shows again.
+                app.press_key(cx, KeyName::Tab, NONE);
+                app.press_key(cx, KeyName::Tab, SHIFT);
+            },
+            check: |app| {
+                want(
+                    app.focus.focused() == Some(id("NavHistory")),
+                    format!("the keyboard is on {:?}", app.focus.focused()),
+                )?;
+                let tip = app
+                    .ctl(crate::screens::NAV_TIP)
+                    .ok_or("no label once the keyboard came back")?;
+                want(
+                    tip.label.starts_with("History: "),
+                    format!("the label says {:?}", tip.label),
+                )?;
+                // Shown by the keyboard alone it is the card, not the gap beside its row.
+                let row = app.ctl(id("NavHistory")).ok_or("no History row")?;
+                want(
+                    tip.rect.x > row.rect.right(),
+                    format!("the label is {:?} beside {:?}", tip.rect, row.rect),
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 600,
+        },
+        // One tip at a time (DECISIONS (c)): the pointer on the collapse row wins over the
+        // ringed row's label.
+        Step {
+            name: "shell-collapsed-one-tip",
+            act: |app, cx| {
+                if let Some(r) = app.ctl(crate::screens::NAV_COLLAPSE).map(|c| c.rect) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: r.cx(),
+                            y: r.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                want(
+                    app.ctl(crate::screens::FOLD_TIP).is_some(),
+                    "no tooltip on the collapse row under the pointer",
+                )?;
+                want(
+                    app.ctl(crate::screens::NAV_TIP).is_none(),
+                    "the ringed row's label shows beside the collapse row's tooltip",
+                )?;
+                want(
+                    app.focus.focused() == Some(id("NavHistory")),
+                    "the keyboard stays on the row",
+                )?;
+                Ok("one".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapsed-label-on-hover",
+            act: |app, cx| {
+                if let Some(r) = app.ctl(id("NavSettings")).map(|c| c.rect) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: r.cx(),
+                            y: r.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(Id("NavTip", 0))
+                    .ok_or("no label beside the icon under the pointer")?;
+                want(
+                    tip.label.starts_with("Settings: Purge ") && tip.label.ends_with("Ctrl+4"),
+                    format!("the label says {:?}", tip.label),
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 600,
+        },
+        // WCAG 1.4.13: the pointer can move onto the label, a press there reaches nothing under
+        // it, and Esc dismisses it with the pointer resting and the keyboard elsewhere.
+        Step {
+            name: "shell-collapsed-label-hoverable",
+            act: |app, cx| {
+                let (row, tip) = (
+                    app.ctl(id("NavSettings")).map(|c| c.rect),
+                    app.ctl(crate::screens::NAV_TIP).map(|c| c.rect),
+                );
+                if let (Some(row), Some(tip)) = (row, tip) {
+                    // Across the gap, then onto the card, then a press and a release there.
+                    let (x, y) = (row.right() + 4.0, row.cy());
+                    app.event(cx, Event::PointerMove { x, y });
+                    let (x, y) = (tip.right() - 8.0, tip.cy());
+                    app.event(cx, Event::PointerMove { x, y });
+                    app.note = format!("{:?} {:?}", app.model.page, app.model.programs.selected());
+                    press_at(app, cx, x, y, Button::Left);
+                    release_at(app, cx, x, y);
+                }
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(crate::screens::NAV_TIP)
+                    .ok_or("the label left as the pointer moved onto it")?;
+                want(
+                    tip.label.starts_with("Settings: "),
+                    format!("the label says {:?}", tip.label),
+                )?;
+                want(
+                    app.note == format!("{:?} {:?}", app.model.page, app.model.programs.selected()),
+                    "a press on the label went to the page under it",
+                )?;
+                Ok("held".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapsed-label-esc-on-hover",
+            act: |app, cx| {
+                app.focus
+                    .focus(crate::screens::programs_tab_id(crate::model::Tab::Apps));
+                app.note = format!("{:?}", app.model.programs.selected());
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                want(
+                    app.ctl(crate::screens::NAV_TIP).is_none(),
+                    "Esc left the label under the pointer",
+                )?;
+                want(
+                    app.note == format!("{:?}", app.model.programs.selected()),
+                    "Esc took the label, not the selection",
+                )?;
+                Ok("dismissed".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-expand-by-keys",
+            act: |app, cx| {
+                app.event(cx, Event::PointerMove { x: 600.0, y: 400.0 });
+                // Where the Programs tabs are with the sidebar collapsed: the same with labels
+                // (`.compact main` changes only the side padding).
+                app.note = format!(
+                    "{:?}",
+                    app.ctl(crate::screens::programs_tab_id(crate::model::Tab::Apps))
+                        .map(|c| c.rect.y)
+                );
+                app.focus.focus(crate::screens::NAV_COLLAPSE);
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let y = app
+                    .ctl(crate::screens::programs_tab_id(crate::model::Tab::Apps))
+                    .map(|c| c.rect.y);
+                want(
+                    y.is_some() && app.note == format!("{y:?}"),
+                    format!("the tabs moved from {} to {y:?}", app.note),
+                )?;
+                want(
+                    app.model.prefs.sidebar_icons == Some(false),
+                    "labels, remembered",
+                )?;
+                want(look(app).rail_w == 200.0, "the sidebar has its labels")?;
+                want(
+                    app.ctl(Id("NavTip", 0)).is_none(),
+                    "no label with labels shown",
+                )?;
+                Ok("labels".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-search-field-click",
+            act: |app, cx| {
+                app.click(cx, id("CommandField"));
+            },
+            check: |app| {
+                want(app.view.palette.is_some(), "the field opens the search")?;
+                want(app.view.shell.field_open, "the field is drawn open")?;
+                Ok("open".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "shell-search-field-keys",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.focus.focus(id("CommandField"));
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    app.ctl(id("CommandField")).is_some_and(|c| c.focusable),
+                    "the field is a Tab stop",
+                )?;
+                want(
+                    app.view.palette.is_some(),
+                    "Enter on the field opens the search",
+                )?;
+                Ok("open".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "shell-search-ctrl-f",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.note = format!("{}", app.view.palette.is_some());
+                app.press_key(cx, KeyName::Char('3'), CTRL);
+                app.press_key(cx, KeyName::Char('f'), CTRL);
+            },
+            check: |app| {
+                want(app.note == "false", "Esc closed the search")?;
+                want(
+                    app.view.palette.is_some() && app.model.page == Page::History,
+                    "Ctrl+F opened the search on History",
+                )?;
+                Ok("Ctrl+F".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "palette-finds-an-alias",
+            act: |app, cx| app.type_text(cx, "quar"),
+            check: |app| {
+                let p = app.view.palette.as_ref().ok_or("the search closed")?;
                 want(
                     p.query() == "quar",
                     format!("the palette's query is {:?}", p.query()),
                 )?;
                 want(
-                    p.selected_id() == Some(4),
+                    p.selected_id() == Some(7),
                     format!("it found {:?}", p.selected_id()),
                 )?;
-                Ok("palette open, Quarantine found".to_string())
+                Ok("Quarantine found".to_string())
             },
-            settle: 700,
+            settle: 600,
         },
         // The palette's query box on the toolkit's pointer route (its whole field input).
         Step {
@@ -3259,7 +4066,7 @@ fn bold_steps() -> Vec<Step> {
                     .as_ref()
                     .ok_or("the release after a lost press chose a row")?;
                 want(
-                    p.selected_id() == Some(4),
+                    p.selected_id() == Some(7),
                     format!("the palette lost its row: {:?}", p.selected_id()),
                 )?;
                 Ok("nothing chosen".to_string())
@@ -3267,143 +4074,113 @@ fn bold_steps() -> Vec<Step> {
             settle: 300,
         },
         Step {
-            name: "bold-palette-runs",
+            name: "palette-alias-runs",
             act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
             check: |app| {
                 want(app.view.palette.is_none(), "closed")?;
-                on(app, Page::Quarantine, Design::Bold)?;
+                on(app, Page::Quarantine, ThemeChoice::Bold)?;
+                selected_place(app, Dest::History)?;
                 want(
-                    app.focus.focused() == Some(crate::screens::nav_id(Page::Quarantine)),
+                    app.focus.focused() == Some(id("NavHistory")),
                     format!(
                         "the keyboard went with the page, is on {:?}",
                         app.focus.focused()
                     ),
                 )?;
-                Ok("Quarantine".to_string())
+                Ok("Quarantine, under History".to_string())
             },
             settle: 800,
         },
-        page!("bold-pipeline", Page::Pipeline, '2', Design::Bold),
-        page!("bold-leftovers", Page::Leftovers, '3', Design::Bold),
-        page!("bold-history", Page::History, '4', Design::Bold),
-        page!("bold-settings", Page::Settings, '6', Design::Bold),
-        // The compact rail says what an icon is when the pointer is over it.
         Step {
-            name: "bold-rail-hover",
+            name: "palette-leftovers-alias",
             act: |app, cx| {
-                if let Some(r) = app
-                    .ctl(crate::screens::nav_id(Page::History))
-                    .map(|c| c.rect)
-                {
-                    app.event(
-                        cx,
-                        Event::PointerMove {
-                            x: r.cx(),
-                            y: r.cy(),
-                        },
-                    );
-                }
+                app.press_key(cx, KeyName::Char('k'), CTRL);
+                app.type_text(cx, "leftovers");
+                app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
-                let tip = app
-                    .ctl(Id("NavTip", 0))
-                    .ok_or("no card beside the rail's item")?;
+                want(app.view.palette.is_none(), "closed")?;
                 want(
-                    tip.label.starts_with("History"),
-                    format!("the card says {:?}", tip.label),
+                    app.model.page == Page::Pipeline,
+                    format!("Leftovers opened {:?}", app.model.page),
                 )?;
-                want(tip.label.ends_with("Ctrl+4"), "the card names the shortcut")?;
-                Ok(tip.label.clone())
+                selected_place(app, Dest::Uninstall)?;
+                Ok("Uninstall".to_string())
             },
-            settle: 700,
-        },
-        Step {
-            name: "bold-command-field",
-            act: |app, cx| {
-                app.click(cx, id("CommandField"));
-            },
-            check: |app| {
-                want(
-                    app.view.palette.is_some(),
-                    "the field in the title row opens the palette",
-                )?;
-                want(
-                    app.ctl(Id("NavTip", 0)).is_none(),
-                    "the rail's card is gone",
-                )?;
-                Ok("palette open".to_string())
-            },
-            settle: 700,
+            settle: 800,
         },
         Step {
             name: "bold-programs",
-            act: |app, cx| {
-                app.press_key(cx, KeyName::Escape, NONE);
-                app.press_key(cx, KeyName::Char('1'), CTRL);
-            },
-            check: |a| on(a, Page::Programs, Design::Bold),
-            settle: 800,
-        },
-        Step {
-            name: "bold-dark",
-            act: |app, cx| {
-                app.press_key(cx, KeyName::Escape, NONE);
-                app.set_theme(cx, ThemeChoice::Dark);
-                app.press_key(cx, KeyName::Char('5'), CTRL);
-            },
+            act: |app, cx| app.press_key(cx, KeyName::Char('1'), CTRL),
             check: |app| {
-                want(app.pal.dark, "dark")?;
-                Ok("dark".to_string())
-            },
-            settle: 800,
-        },
-        page_step("bold-dark-programs", |app, cx| {
-            app.press_key(cx, KeyName::Char('1'), CTRL);
-        }),
-        Step {
-            name: "bold-backdrop-acrylic",
-            act: |app, cx| app.set_backdrop(cx, Backdrop::Acrylic),
-            check: |app| {
-                on(app, Page::Programs, Design::Bold)?;
-                want(app.model.prefs.backdrop == Backdrop::Acrylic, "Acrylic")?;
-                Ok("Bold over Acrylic".to_string())
+                on(app, Page::Programs, ThemeChoice::Bold)?;
+                selected_place(app, Dest::Programs)?;
+                Ok("Programs".to_string())
             },
             settle: 600,
         },
         Step {
-            name: "bold-backdrop-off",
-            act: |app, cx| app.set_backdrop(cx, Backdrop::Off),
+            name: "bold-keeps-state",
+            act: |app, cx| {
+                click_row(app, cx, 2);
+                app.note = format!("{:?}", app.model.programs.selected());
+                app.set_theme(cx, ThemeChoice::Light);
+                app.set_theme(cx, ThemeChoice::Bold);
+            },
             check: |app| {
-                want(app.model.prefs.backdrop == Backdrop::Off, "Off")?;
-                Ok("Bold, flat".to_string())
+                on(app, Page::Programs, ThemeChoice::Bold)?;
+                want(
+                    !app.model.programs.sel.is_empty()
+                        && app.note == format!("{:?}", app.model.programs.selected()),
+                    "the selection is kept",
+                )?;
+                Ok("Bold, violet, same selection".to_string())
+            },
+            settle: 800,
+        },
+        Step {
+            name: "bold-backdrop-on",
+            act: |app, cx| app.set_backdrop(cx, true),
+            check: |app| {
+                on(app, Page::Programs, ThemeChoice::Bold)?;
+                want(app.model.prefs.backdrop, "on")?;
+                Ok("Bold over Mica".to_string())
             },
             settle: 600,
         },
         Step {
             name: "bold-high-contrast",
             act: |app, cx| {
+                app.set_backdrop(cx, false);
                 app.hc_forced = Some(true);
                 app.event(cx, Event::Contrast(true));
                 app.press_key(cx, KeyName::Char('2'), CTRL);
             },
             check: |app| {
                 want(app.hc, "the high-contrast palette is in use")?;
-                Ok("Bold under high contrast".to_string())
+                let s = app.view.shell;
+                want(
+                    s.rail == Some(crate::rail::Background::Flat(app.pal.title)),
+                    format!("no wash under a contrast theme: {:?}", s.rail),
+                )?;
+                want(!s.band, "no band under a contrast theme")?;
+                Ok("Bold under high contrast: the system's colours".to_string())
             },
             settle: 700,
         },
         Step {
-            name: "back-to-standard",
+            name: "back-to-system",
             act: |app, cx| {
                 app.hc_forced = None;
                 app.event(cx, Event::Contrast(false));
-                app.set_design(cx, Design::Standard);
+                app.set_theme(cx, ThemeChoice::System);
+                app.set_preset(cx, Preset::Blue);
                 app.press_key(cx, KeyName::Char('1'), CTRL);
             },
             check: |app| {
-                on(app, Page::Programs, Design::Standard)?;
+                on(app, Page::Programs, ThemeChoice::System)?;
                 want(!app.hc, "contrast off")?;
-                Ok("standard again".to_string())
+                Ok("the walk's own look again".to_string())
             },
             settle: 700,
         },
@@ -3471,8 +4248,7 @@ fn force_open(app: &PurgeApp, title: &str, start: &'static str) -> Result<String
 /// of a removal the user chose.
 fn forced_review(app: &PurgeApp) -> Result<Vec<String>, String> {
     want(!app.model.flow.page.is_busy(), "the run ended")?;
-    // The standard look shows the review on the pipeline page (D2's flow), the others on the
-    // Leftovers page.
+    // The review is the Uninstall page's last step (the flow).
     want(
         matches!(app.model.page, Page::Leftovers | Page::Pipeline),
         format!("on the review, is {:?}", app.model.page),
@@ -3521,7 +4297,7 @@ fn force_steps() -> Vec<Step> {
             act: |app, cx| {
                 app.press_key(cx, KeyName::Char('1'), CTRL);
                 // An empty search: Esc in the field clears what an earlier step left there.
-                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.focus_filter();
                 app.press_key(cx, KeyName::Escape, NONE);
                 app.click(cx, id("TabUnnamed"));
                 refocus(app, cx);
@@ -4107,7 +4883,7 @@ fn records_steps() -> Vec<Step> {
         Step {
             name: "records-card",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('6'), CTRL);
+                app.press_key(cx, KeyName::Char('4'), CTRL);
                 records_into_view(app);
             },
             check: |app| {
@@ -4421,7 +5197,7 @@ fn settings_steps() -> Vec<Step> {
         Step {
             name: "prefs-open",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('6'), CTRL);
+                app.press_key(cx, KeyName::Char('4'), CTRL);
                 let v = &mut app.view;
                 v.page_scroll.jump_to(0.0, v.page_content, v.page_area.h);
             },
@@ -4509,7 +5285,7 @@ fn settings_steps() -> Vec<Step> {
             name: "prefs-pick-a-program",
             act: |app, cx| {
                 app.press_key(cx, KeyName::Char('1'), CTRL);
-                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.focus_filter();
                 app.press_key(cx, KeyName::Escape, NONE);
                 app.click(cx, id("TabApps"));
                 refocus(app, cx);
@@ -4610,7 +5386,7 @@ fn settings_steps() -> Vec<Step> {
         Step {
             name: "prefs-about-baseline",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('6'), CTRL);
+                app.press_key(cx, KeyName::Char('4'), CTRL);
                 let v = &mut app.view;
                 v.page_scroll
                     .jump_to(v.page_content, v.page_content, v.page_area.h);
@@ -4628,8 +5404,9 @@ fn settings_steps() -> Vec<Step> {
         // "Empty quarantine…": the sample broker lists, and refuses the purge.
         Step {
             name: "prefs-empty-quarantine",
-            act: |app, cx| {
-                app.click(cx, id("NavVault"));
+            act: |app, _| {
+                // The quarantine's storage is History's (docs/DESIGN_1_0.md).
+                app.go(Page::Quarantine);
             },
             check: |app| {
                 want(app.model.page == Page::Quarantine, "on Quarantine")?;
@@ -5002,7 +5779,7 @@ fn watch_steps() -> Vec<Step> {
         Step {
             name: "watch-settings",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('6'), CTRL);
+                app.press_key(cx, KeyName::Char('4'), CTRL);
                 let v = &mut app.view;
                 v.page_scroll.jump_to(0.0, v.page_content, v.page_area.h);
             },
@@ -5213,7 +5990,7 @@ fn watch_steps() -> Vec<Step> {
         Step {
             name: "watch-settings-again",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('6'), CTRL);
+                app.press_key(cx, KeyName::Char('4'), CTRL);
                 let v = &mut app.view;
                 v.page_scroll.jump_to(0.0, v.page_content, v.page_area.h);
             },
@@ -5389,7 +6166,7 @@ fn assist_steps() -> Vec<Step> {
 
     fn assist_click<const N: usize>(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
         const CONTROLS: [&str; 11] = [
-            "OpenAssistantSettings",
+            "SettingsSection",
             "AssistModeLocal",
             "AssistantToggle",
             "AssistReviewButton",
@@ -5401,7 +6178,13 @@ fn assist_steps() -> Vec<Step> {
             "AssistModeOnline",
             "AssistTestButton",
         ];
-        app.click(cx, id(CONTROLS[N]));
+        // The first is the Settings index's "Assistant" (`screens::SECTIONS`).
+        let control = if N == 0 {
+            crate::screens::section_id(5)
+        } else {
+            id(CONTROLS[N])
+        };
+        app.click(cx, control);
     }
 
     fn preview(app: &PurgeApp) -> Result<String, String> {
@@ -5807,7 +6590,7 @@ fn assist_steps() -> Vec<Step> {
                 app.click(cx, id("NavSettings"));
             },
             check: |app| {
-                has(app, "OpenAssistantSettings")?;
+                has_id(app, crate::screens::section_id(5))?;
                 Ok("Settings".into())
             },
             settle: 500,

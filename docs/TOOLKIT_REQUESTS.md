@@ -9,10 +9,10 @@ own and the section here gets the revision that closed it.
 | Id | Request | For | State |
 |---|---|---|---|
 | TK-1 | A fixed list of font files instead of the system's font collection | The broker's toolkit consent dialog (M3_DESIGN 8.3, review B1) | **Closed at `aff4312`** (toolkit PR #80, 2026-11-28); used by the broker's dialog since the pin moved there. The toolkit dialog is still not the default: M3_DESIGN 8.3, "Before the toolkit dialog can be the default" |
-| TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | Open. New model and drawing; the pieces it is made of exist at the pin |
-| TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | Open. None of the nine exists at `f70174e` or `f43818d` |
-| TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | Open. Geometry and drawing exist at the pin; the pointer model does not, at either revision |
-| TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | Open. Missing at `f70174e` and `f43818d` |
+| TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | **Closed at `56dbab1`** (toolkit PR #218); Purge's sidebar is the toolkit's `rail::Rail` (model, layout, keys, animated width, tips' words, tab list). Its drawing is still Purge's: `Rail::draw` differs from mockup rev 4 in the points listed under "Closed at `56dbab1`" below |
+| TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | **Closed at `56dbab1`** (toolkit PR #217, merged at `d9b4e7c`); Purge's own glyph seam and its five constants are gone |
+| TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | **Closed at `56dbab1`** (toolkit PR #220) as `scroll::BarPointer`; every scrollbar Purge draws takes the mouse through it (`bins/purge-ui/src/bars.rs`) |
+| TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | **Closed at `56dbab1`** (toolkit PR #222); Purge's drop-down lists, text fields' edit menus and the command palette are in the tree and take UIA's requests |
 | TK-6 | Keyboard and automation reach of rows that are scrolled out of view | Leftovers, History, Settings, assistant cards (plan step 8; UI audit P1 20, table row 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
 | TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | Open for the header tick. The styled header **exists at `f43818d`, needs only the pin move** |
 | TK-8 | A proportional bar for a table cell (cell meter) | Programs (Size), leftover group headers, History drives (plan steps 3 to 5) | Open. A fixed-look progress bar exists at the pin |
@@ -31,6 +31,22 @@ own and the section here gets the revision that closed it.
 | TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open. New at both revisions |
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
+| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
+
+### Follow-ups at `56dbab1`
+
+What the pin move to `56dbab1` left open on the toolkit's side. Purge does not change the toolkit's repository
+(rules 5 and 6 of `AGENTS.md` ask for a pull request and roadmap rows there): each line is for the coordinator to
+hand over and track.
+
+| For | What | Why |
+|---|---|---|
+| TK-2 | `rail::Look` opt-ins for the five points under TK-2 "Closed at `56dbab1`" (a leading icon inset, a top pad, a translucent hover with a contrast outline, a contrast floor for muted text, the rule's and pill's measures), so Purge can call `Rail::draw` | Purge draws the rows itself until then |
+| TK-2 | A tooltip on a labelled row: the mockup's `title` "Programs (Ctrl+1)" (mockup rev 4 line 677). `Rail::tip` answers only while collapsed (toolkit `rail.rs:636`), so Purge's labelled rows have none; step 2 fix round 1 (j) left this to TK-2 | Still open: a mockup detail not drawn |
+| TK-5 | The palette's query box's edit menu as nodes (`a11y::palette` does not expose it) and a `docs/ROADMAP.md` row for it | Its rows cannot be read or invoked by UIA |
+| TK-5 | A UI Automation client run over Purge (like the toolkit's `tests/uia/popup_access.ps1`, on the rig): invoke `NavHistory` behind an open edit menu and behind the palette | The walk skips `Cx::accessibility_accepts` (its tree is the first frame's), so the host's refusal of hidden nodes is not exercised by any Purge test |
+| TK-25 | The request below | — |
+| Rule 5 | The sibling revision row for Purge at `56dbab1` in the toolkit's `docs/CATALOGUE.md` | Not sent: the task that moved the pin forbade pull requests to the toolkit |
 
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
@@ -306,6 +322,59 @@ A module `rail` (model plus drawing), additive:
 3. A press lost in mid-click (`Event::PressLost`) leaves no row pressed.
 4. Drawn over a gradient background, text and icons keep 4.5:1 and 3:1; under a contrast palette the selected row uses `tokens::selected`.
 
+### Closed at `56dbab1`
+
+The toolkit's PR #218 (`618b865`, in the pin `56dbab1`; notes in its `docs/features/purge-tk2-rail.md`) adds
+`mdshared_ui::rail`: `Rail`, `Item` (`badge`, `at_foot`, `shortcut`), `Badge::{muted, accent}`, `collapse_row`,
+`with_id`, `set_collapsed`, `width(anim, &look)` (200 to 64 on `fluent::MOVE`, a jump under reduced motion), `layout`,
+`hit`, `press` / `release` / `cancel` / `hover` / `leave`, `key` and `enter` answering `Outcome`, `tip` and `tip_shown`
+with `Tip::place`, `draw(p, pal, area, &look)` with `Look::background` and `Look::high_contrast`, and with `a11y`
+`Rail::a11y` giving `RailNodes { list, collapse, focus }`, `a11y_node` and `a11y_row`.
+
+How Purge uses it (`bins/purge-ui/src/rail.rs`, `screens::chrome`, `screens::rail_tips`, `PurgeApp::rail_tree`):
+
+- One `Rail` in the view for the run (`with_id("purge.rail")`), given the page, the two counts and the collapsed
+  state each frame (`rail::sync`). Its width is the sidebar's: the content card follows it while it moves, and a page
+  switch under way ends while it moves (as it did when it jumped).
+- Its layout places the rows, in the sidebar raised by 4 DIP (`rail::rows_area`): the mockup pads the rail 4 above and
+  8 at the sides, the toolkit's one `pad` is 8 all round. The rows' places are then step 2's, pixel for pixel.
+- The keyboard walks the rows with `Rail::key`: Up, Down, Home and End without wrapping and without choosing, the
+  collapse row included as the last row (a change from step 2, where it was not on the arrows' path). Enter and Space
+  are the window's activation, as a click.
+- A collapsed row's card takes the shortcut and the anchor from `Rail::tip`, and its title and its second line (what
+  the page holds) from Purge; the collapse row's tooltip says the rail's own words for it ("Collapse sidebar",
+  "Expand sidebar").
+- The tree has the rail's tab list (`Rail::a11y`, author `NavView`), with each tab's AutomationId set back to the one
+  the rig finds (`NavPrograms`, `NavQueue`, `NavHistory`, `NavSettings`), its shortcut and what its page holds; the
+  collapse button is `NavCollapse`, named "Collapse or expand sidebar" (the mockup's `aria-label`) with its expanded
+  state and Expand, Collapse and Click. UI Automation's requests come back through `Rail::a11y_row`.
+- The rows stay the window's declared controls, so the pointer, the Tab order and the one-at-a-time labels of step 2
+  (DECISIONS, step 2 fix rounds 1 to 3) are unchanged; the rail's `press`, `release`, `hover` and `tip_shown` are not
+  used. Nor is `enter`: the toolkit's model is one Tab stop for the tab list, while step 2 (and this request's
+  acceptance 2) reach every row by Tab as well as by the arrows; changing that is a decision for the user, not for the
+  pin move.
+- UI Automation's Expand and Collapse on `NavCollapse` ask for a state: an Expand of a sidebar already expanded (or a
+  Collapse of one collapsed) does nothing, as for every expander and drop-down field of Purge's.
+
+Not taken: `Rail::draw`. At `56dbab1` it differs from mockup rev 4 and from step 2's review decisions, and none of these
+has a `Look` field yet, so Purge draws the rows itself over the rail's state, as approved:
+
+1. The icon stays at the collapsed centre in both states (24 DIP into the row); the mockup sets it 12 in with labels
+   (centre 20), and the label 12 after it (40, not 44).
+2. One `pad` for the top and the sides; the mockup has 4 above (Purge lays out in a raised area, above).
+3. Hover and press fill with the palette's opaque `hover` and `press`; the mockup lays the text colour at 6 % over
+   whatever is beneath (Bold's wash included), and under a contrast theme step 2 outlines the row in Highlight
+   (DECISIONS step 2 fix round 1 (g)).
+4. The muted count and the collapse row are plain `muted`; step 2 lifts them to 4.5 : 1 over what lies beneath
+   (`look::legible_muted`, fix round 1 (b)), which over Bold's wash plain `muted` does not reach.
+5. The accent rule is 16 high (the mockup's is inset 9 of 36: 18); the filled count is the toolkit's badge
+   (`BadgeSize::Normal`; the mockup's `.badge.live` is 16 high, fix round 1 (h)); the collapse glyph is `Look::icon`
+   (the mockup's is 15 at 19.5); counts of 1,000 and more get separators (the mockup writes the digits).
+
+A request to add these as opt-ins of `rail::Look` (a leading icon inset, a top pad, a translucent hover over the
+background with a contrast outline, a contrast floor for muted text, the rule's and pill's measures) is open for the
+toolkit: with them Purge would call `Rail::draw` and drop its own row painter.
+
 ## TK-3: Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five
 
 For: All pages (plan steps 2 to 7). State: Open. None of the nine exists at `f70174e` or `f43818d`.
@@ -338,6 +407,19 @@ And take `SHIELD`, `LOCK`, `FILTER`, `BOX`, `GEAR` from Purge's `ui.rs` as they 
 2. At 12, 14, 16 and 20 px each reads at 100 % and 150 % scale in light and dark (the toolkit's specimen page).
 3. After the pin moves Purge deletes its five constants and `xtask check-deps` passes.
 
+### Closed at `56dbab1`
+
+The toolkit's PR #217 (merged at `d9b4e7c`, in the pin `56dbab1`; notes in its `docs/features/tk3-glyphs.md`) adds the
+fourteen names to `glyph.rs` and `glyph::ALL`, with one more of its own (`MAIL`). Purge's five (`SHIELD`, `LOCK`,
+`FILTER`, `BOX`, `GEAR`) and eight of the nine are the paths above, character for character. `WINDOW` was redrawn
+on half units so its edges are whole pixels at 16 px (`M2.5 3.5h11v9h-11zM2.5 6.5h11`, an 11 by 9 box with the bar
+at 6.5, for the mockup's `M2 3h12v10H2zM2 5.8h12`, 12 by 10 with the bar at 5.8): Purge does not draw it yet. Which of
+the two it draws departs from mockup rev 4 either way and is a look decision for the user or the coordinator at plan
+step 4, not taken here.
+
+After the move Purge's `bins/purge-ui/src/glyphs.rs` (the seam that held the nine and the five, which had left
+`ui.rs` earlier) is deleted and every screen names `mdshared_ui::glyph` again.
+
 ## TK-4: Scrollbar thumb drag and track paging in `ScrollArea`
 
 For: Every scrolled list and pane (plan step 8; UI_TODO user finding 4). State: Open. Geometry and drawing exist at the pin; the pointer model does not, at either revision.
@@ -364,6 +446,31 @@ On `ScrollArea`, additive:
 4. A press on the bar never reaches the row beneath; a press beside the bar still does.
 5. Works for both axes and inside a card with a 12 DIP radius without drawing over the corner.
 
+### Closed at `56dbab1`
+
+The toolkit's PR #220 (`ed64ed7`, in the pin `56dbab1`; notes in its `docs/features/tk4-scrollbar-pointer.md`) puts the
+model beside the geometry rather than on `ScrollArea` alone, since Purge's panes are not `ScrollArea`s:
+`scroll::BarPointer` drives any pair of bars (`press`, `pointer_move`, `release`, `other_press`, `leave`, `cancel`,
+`tick`, `deadline`; with `host`, `input_event` and `on_timer`), answering `BarOutcome { over, changed, scrolled }`;
+`ScrollArea` wraps it. A track press pages by the view and, held, repeats after 200 ms every 50 ms until the thumb
+reaches the pointer; `Focus(false)`, `PressLost` and `Scale` let go.
+
+How Purge uses it (`bins/purge-ui/src/bars.rs`, `Ui::scrollbar`, `PurgeApp::bar_event`, `bar_timer`):
+
+- Every pane draws its bar through `Ui::scrollbar`, which draws it as before and records where it is. The panes: the
+  programs list, the leftover groups, Settings, the uninstall confirmation's body, the assistant's cards and its
+  dialog's body, which drew bars before; and the history list and detail, the quarantine detail, the leftovers result
+  card and the close-lockers offers, which scrolled with the wheel and keys but drew no bar, and now draw the same thin
+  bar while their content is taller than their view.
+- The window gives every pointer event to the bars' pointers (one each, with a timer each) after the text fields'
+  inputs and before anything on the page; an event a bar takes (`over`) goes no further, and the row under the
+  pointer loses its hover. A page's bars are live while nothing is open over them and their page is shown; a
+  dialog's while it is open. Others let go.
+- A thumb drag puts the pane's `SmoothScroll` at the place at once (`jump_to`); a track page glides as the wheel does
+  (`scroll_to`). `PurgeApp::let_go` cancels every bar.
+- The programs list's own drag and track paging (a press within 4 DIP of the track, a page of the view less a row)
+  are gone: its bar is the toolkit's like the rest (a page is now the whole view).
+
 ## TK-5: UI Automation nodes for open menus, drop-down lists and result lists
 
 For: All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8). State: Open. Missing at `f70174e` and `f43818d`.
@@ -389,6 +496,44 @@ In `a11y`, additive, each built from the model that draws:
 2. Invoke on a row acts as a click on it and closes the popup; the focus returns as it does for the mouse.
 3. With a popup open, Invoke on a control behind it does nothing.
 4. The tree update contains only changed nodes when the highlight moves.
+
+### Closed at `56dbab1`
+
+The toolkit's PR #222 (`56dbab1` itself; notes in its `docs/features/purge-tk5-popup-nodes.md`, example
+`examples/popup_access.rs`) adds to `a11y`, built from the models that draw: `menu`, `cascade`, `dropdown_list`,
+`combo_list`, `palette` (each giving `PopupNodes { popup, active, field }`), `editable_combo_box`,
+`set_active_descendant`, `set_controls`, `cascade_row`, `palette_entry` and `Request::node`; `Tree::hide_behind` and
+`Tree::accepts`, and with `host` `Cx::accessibility_accepts`; and `Cascade::highlight`, `Palette::select`. Its
+departures from the request: no separate invoke (a request lights the row and the app passes Enter, so a request does
+what a click does); drop-down rows are `SelectionItem`s (choosing the row already chosen sends nothing, which Purge's
+drop-downs never need); the shortcut is in a row's description too (`accesskit_windows` 0.35 maps no AcceleratorKey).
+
+How Purge uses it (`PurgeApp::popup_tree`, `popup_request`, `request`):
+
+- **The four drop-downs** (Sort, the confirmation's restore point, Settings' restore point and After uninstalling):
+  an open list is a list box `"{field}List"` (`SortButtonList`, ...), inside the dialog when its field is, which its
+  field controls, with the lit option as the field's active descendant; the field keeps the keyboard. A request on
+  an option lights it and gives the drop-down Enter.
+- **The text fields' edit menus** (the Programs search field, the forced removal's folder field, the assistant's five
+  fields): an open menu is a cascade (`SearchEditMenu`, `ForcePathEditMenu`, `AssistEditMenu{n}`) over everything,
+  `hide_behind` it, its lit row the focus. A request on a row lights it and sends the field's input Enter (Right for a
+  submenu) through the window's own event path.
+- **The command palette** (the title row's search until TK-23): a modal dialog `CommandPalette` with its query box
+  (`CommandPaletteQuery`, the focus, its active descendant the current row) and results (`CommandPaletteResults`, in
+  the "Go to" and "Do" groups), `hide_behind` it. A request on a row selects it and gives the palette Enter.
+- **Refusals.** Every request is first asked of `Cx::accessibility_accepts` (a node behind a popup or a dialog, or of
+  an older frame, does nothing), and while the palette or an edit menu is open nothing but its own rows is acted on.
+  The walk sends its actions with no assistive technology connected, when the host's tree is the one built before the
+  window showed, so it relies on Purge's own refusals (the palette's and edit menus', and those of a dialog) and skips
+  the host's check.
+- The walk checks it: the nodes and relations of an open drop-down and the palette (`popup-nodes-in-the-tree`), a
+  palette row and a sort option chosen by request, a tab behind the palette refused, and a rail tab behind the search
+  field's edit menu refused until Esc closes it (review S2's step, changed: before TK-5 that request went through and
+  closed the menu).
+
+Not wired: the palette's own query box's edit menu (the toolkit does not expose it; a follow-up above); the toolkit's
+`menu` for a menu of Purge's own (Purge has none yet: the More menus come with plan step 3). Not tried with Narrator or
+a UIA client (the walk drives the requests in process); a rig check is a follow-up above.
 
 ## TK-6: Keyboard and automation reach of rows that are scrolled out of view
 
@@ -729,3 +874,33 @@ A module `search` (or an anchored mode of `palette`), additive:
 3. With 200 results the list scrolls with the keyboard and the wheel, the footer stays, and only visible rows are laid out.
 4. A press on the window's title row beside the field still drags the window; a press in the field does not.
 5. Narrator reads group, title, detail and the number of actions of the current row as it changes.
+
+## TK-25: A fixed Information fill (an opt-out of the accent's tint)
+
+For: Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens", Information). State: Open.
+
+### Why
+
+Mockup rev 4 and DESIGN_1_0 give Information a fixed fill with the accent's ink: `--infobg` #EEF5FC light and #1B2A33
+dark, the edge `--infoline` #B3A9F2 / #62608F (the fill mixed 0.45 toward Violet's accent). Up to `f70174e`
+`infobar::severity_colors_in` gave exactly that. The toolkit's InfoBar F (`f9b2c5d`, for another application's report)
+moves the fill 0.10 light and 0.12 dark of the way the accent is from the toolkit's own accent
+(`infobar.rs` `info_fill` at `56dbab1`; the toolkit's accents are #005FB8 light, #60CDFF dark), and the edge with it.
+With Purge's default Violet that is #F9F3FF light and #262533 dark, edges #B9A8F4 and #685D8F, so every Information
+chip and Info bar of Purge's leaves the mockup, in every preset but Blue in Dark (Purge's Blue in Light is #0F6CBD). Purge draws its chips from `severity_colors_in` and could keep the old values there, but the bars are drawn by
+`draw_infobar_with`, which takes no colours: the chips and bars would then disagree, which the mockup never does.
+
+### What exactly
+
+Additive, either of:
+
+- a field of `infobar::Look` (and an argument of a `severity_colors_*` variant) choosing the Info fill: the accent's
+  tint (today's default) or the fixed blue tint (`f70174e`'s), or
+- `draw_infobar_with` taking the `SeverityColors` the caller computed.
+
+### Acceptance
+
+1. With the opt-in, Info's fill is #EEF5FC light and #1B2A33 dark whatever the accent, and its edge is
+   `mix(fill, accent, 0.45)` (Violet: #B3A9F2 / #62608F), for a bar and for `severity_colors_in`.
+2. Without it nothing changes from `56dbab1`.
+3. Contrast themes unchanged (the page as fill, the ink as edge).

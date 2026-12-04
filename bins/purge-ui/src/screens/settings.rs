@@ -1,17 +1,17 @@
-//! The Settings page: the mockup's cards of rows, with the look's five choices (design, colour,
-//! theme, page transition, window backdrop) and a live preview of them, and what the WinUI app's
-//! `Views/SettingsView.xaml` has: the rule of what Purge ticks for you, the quarantine's keeping
-//! times with "Open quarantine", About with the version and a link to the third-party notices
-//! (`THIRD-PARTY-NOTICES.txt` beside Purge.exe), and the launch markers' expander in a
-//! development build.
+//! The Settings page (docs/DESIGN_1_0.md, "Where everything lives", Settings; the mockup's
+//! Settings page): a section index at the left and the sections' cards of rows beside it,
+//! scrolled. Appearance holds the look's three choices (Theme, Accent colour, Use window
+//! backdrop); the other sections hold what the WinUI app's `Views/SettingsView.xaml` had: the
+//! choices a run starts from and the rule of what Purge ticks for you, the records card, the
+//! "Always keep" rules and the knowledge packs, the quarantine's keeping times with "Open
+//! quarantine", the assistant's services, privacy, the keyboard, and About with the version, a
+//! link to the third-party notices (`THIRD-PARTY-NOTICES.txt` beside Purge.exe) and the launch
+//! markers' expander in a development build.
 //!
-//! M4-EXT-UI adds the card `CardRecords`, "Programs Purge has recorded" (docs/M4_PLAN.md F3), under
-//! "Uninstalling": its state line, "Record now" with the run's progress and Cancel, the run's bar
-//! and the programs it could not record ([`records_card`]).
-//!
-//! M4-SETTINGS (docs/M4_PLAN.md F7) adds the choices that work: where a run's quiet switch and
-//! restore-point box start (`PrefQuietSwitch`, `PrefRestorePoint`), scan or ask after the
-//! uninstaller (`PrefAfterUninstall`), the weak matches' start (`PrefWeakSwitch`), other
+//! M4-EXT-UI adds the card `CardRecords`, "Programs Purge has recorded" (docs/M4_PLAN.md F3)
+//! ([`records_card`]). M4-SETTINGS (docs/M4_PLAN.md F7) adds the choices that work: where a run's
+//! quiet switch and restore-point box start (`PrefQuietSwitch`, `PrefRestorePoint`), scan or ask
+//! after the uninstaller (`PrefAfterUninstall`), the weak matches' start (`PrefWeakSwitch`), other
 //! profiles once the broker serves them (`PrefOtherProfilesSwitch`,
 //! [`crate::prefs::OTHER_PROFILES_SERVED`]), and the About card's baseline line
 //! (`AboutBaselineText`).
@@ -20,36 +20,39 @@
 //! pretends: a row whose subject this version does not let the user change says so and stays as
 //! it is (DECISIONS 2026-11-24, "nothing on screen may pretend").
 
-use mdshared_app::backdrop::Backdrop;
+use crate::bars::Pane;
 use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
-use mdshared_ui::gfx::{Face, Rect, Rgb, mix};
+use mdshared_ui::gfx::{Face, Rect};
 use mdshared_ui::overlay::draw_keycaps;
-use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
-use crate::look::ThemeChoice;
-use crate::look::{Choice, Design, Preset};
+use crate::look::{Choice, Preset, ThemeChoice};
 use crate::model::{Model, Packs};
 use crate::ui::{BUTTON_H, Id, Role, Style, Ui, grow, id};
-use crate::view::{DD_AFTER, DD_PREF_RESTORE};
-use crate::view::{DD_BACKDROP, DD_PRESET, DD_TRANSITION, LOOK_CHOICE, THEME_CHOICE, View};
+use crate::view::{DD_AFTER, DD_PREF_RESTORE, THEME_CHOICE, View};
+use mdshared_ui::glyph;
 use mdshared_ui::segments::{self, SEGMENT_H};
-// UI-FULLFROST.
-use crate::view::DD_COVERS;
-use mdshared_ui::{dropdown, slider};
 
 const ROW_H: f32 = 66.0;
 const GAP: f32 = 18.0;
 const LABEL_H: f32 = 28.0;
 const DD_W: f32 = 240.0;
-/// The preview under the appearance rows: the colour swatches and the transition's tile.
-const PREVIEW_H: f32 = 132.0;
 const SWATCH: f32 = 26.0;
+/// Between two swatches.
+const SWATCH_GAP: f32 = 8.0;
 /// The About card: the version line, the credit line and the third-party notices link.
 const ABOUT_H: f32 = 104.0;
 /// M4-SETTINGS: the About card's baseline line, when `engine.hello` answered.
 const BASELINE_H: f32 = 22.0;
+/// The section index's width, the gap beside it, the content's widest, and the width under which
+/// the index goes above the content (the mockup's `.setgrid` and its 900 container query).
+const INDEX_W: f32 = 168.0;
+const INDEX_GAP: f32 = 20.0;
+const BODY_MAX: f32 = 760.0;
+const ONE_COLUMN_BELOW: f32 = 900.0;
+/// One button of the index.
+const INDEX_ROW: f32 = 32.0;
 
 /// What a row holds at its right.
 enum Control {
@@ -64,12 +67,8 @@ enum Control {
     Button(Id, &'static str),
     /// Lines of text under the title instead of a control.
     Facts(&'static [&'static str]),
-    /// UI-FULLFROST: what the backdrop covers, a drop-down that waits while there is no
-    /// backdrop (`true`).
-    Covers(bool),
-    /// UI-FULLFROST: the backdrop's strength, 0 to 100, a slider that waits while there is no
-    /// backdrop.
-    Strength(u8, bool),
+    /// The accent presets' swatches.
+    Swatches,
 }
 
 struct Row {
@@ -83,107 +82,112 @@ pub fn swatch_id(i: usize) -> Id {
     Id("ColourSwatch", i as u32 + 1)
 }
 
-pub const PREVIEW_BUTTON: Id = Id("PreviewTransition", 0);
+/// The index's sections, in order, with their glyphs (the mockup's `sections`).
+pub const SECTIONS: [(&str, &str); 10] = [
+    ("Appearance", glyph::SUN),
+    ("Uninstalling", glyph::DELETE),
+    ("Records", glyph::SAVE),
+    ("Leftovers", glyph::SEARCH),
+    ("Quarantine", glyph::BOX),
+    ("Assistant", glyph::SPARK),
+    ("Request history", glyph::RECENT),
+    ("Privacy", glyph::SHIELD),
+    ("Keyboard", glyph::KEYBOARD),
+    ("About", glyph::INFO),
+];
+
+/// "Request history" in [`SECTIONS`]: the assistant's card holds it (its outbox), so it opens
+/// the same part as "Assistant".
+const REQUEST_HISTORY: usize = 6;
+
+/// The index's button of section `i`.
+pub fn section_id(i: usize) -> Id {
+    Id("SettingsSection", i as u32 + 1)
+}
+
+/// Where section `i` of [`SECTIONS`] is among the page's parts ([`parts`]).
+fn part_of(section: usize) -> usize {
+    match section {
+        s if s < REQUEST_HISTORY => s,
+        REQUEST_HISTORY => REQUEST_HISTORY - 1,
+        s => s - 1,
+    }
+}
+
+/// The section of [`SECTIONS`] the page's part `k` is.
+fn section_of(part: usize) -> usize {
+    if part < REQUEST_HISTORY {
+        part
+    } else {
+        part + 1
+    }
+}
 
 const TICKS: &[&str] = &[
     "After an uninstall, Purge ticks only leftovers it rates Safe. Likely items and weak matches wait for your own tick, and Protected items can never be ticked.",
     "When the uninstaller failed or Purge could not check that the program is gone, the scan is a forced one and nothing is ticked.",
-    "You see the whole list and confirm it in Purge's security prompt before anything moves. Everything moved can be put back from History & undo.",
+    "You see the whole list and confirm it in Purge's security prompt before anything moves. Everything moved can be put back from History.",
 ];
 
-fn sections(m: &Model, animates: bool) -> Vec<(&'static str, Vec<Row>)> {
-    let row = |title, detail: &str, control| Row {
-        title,
-        detail: detail.to_string(),
-        control,
-    };
-    let titles = |all: Vec<&'static str>, at: usize| (all, at);
-    let (looks, look_at) = titles(
-        Design::ALL.iter().map(|d| d.title()).collect(),
-        m.prefs.design.index(),
-    );
-    let (themes, theme_at) = titles(
-        ThemeChoice::ALL.iter().map(|t| t.title()).collect(),
-        m.prefs.theme.index(),
-    );
-    let motion = if animates {
-        "How a page comes in. None, or Windows' animation effects off, means no motion."
-    } else {
-        "Windows' animation effects are off, so pages change without motion."
-    };
-    let mut out = vec![
-        (
-            "Appearance",
-            vec![
-                row(
-                    "Look",
-                    "Standard is calm and roomy; Bold has an icon rail, a command field and rings.",
-                    Control::Segments(LOOK_CHOICE, looks, look_at),
-                ),
-                row(
-                    "Colour",
-                    "An accent and a tint, in light and dark. High contrast uses the Windows colours.",
-                    Control::Dropdown(DD_PRESET),
-                ),
-                row(
-                    "Theme",
-                    "Light, dark, or follow Windows.",
-                    Control::Segments(THEME_CHOICE, themes, theme_at),
-                ),
-                row("Page transition", motion, Control::Dropdown(DD_TRANSITION)),
-                row(
-                    Backdrop::TITLE,
-                    "Mica or Acrylic, with either look. Windows 11; off under high contrast.",
-                    Control::Dropdown(DD_BACKDROP),
-                ),
-            ]
-            .into_iter()
-            .chain(glass_rows(m))
-            .collect(),
-        ),
-        ("Uninstalling", uninstalling_rows(m)),
-        (
-            "Quarantine",
-            vec![row(
-                "Keeping times",
-                "Files are kept 30 days; registry, service and task backups 180 days. When something expires, Purge offers to delete it and asks first; nothing is deleted on its own.",
-                Control::Button(id("OpenQuarantine"), "Open quarantine"),
-            )],
-        ),
-        (
-            "Privacy",
-            vec![row(
-                "Send nothing",
-                "Purge has no telemetry. The optional assistant asks before sending a request.",
-                Control::Locked(id("SendNothing"), true),
-            )],
-        ),
-    ];
-    if m.prefs.design == Design::Bold {
-        out.push((
-            "Keyboard",
-            vec![row(
-                "Command palette",
-                "Every page and command by name. Ctrl+K opens it from anywhere.",
-                Control::Button(id("PaletteButton"), "Open"),
-            )],
-        ));
-    }
-    out
+/// The three Appearance rows (DESIGN_1_0, Settings → Appearance; the mockup's words).
+fn appearance_rows(m: &Model) -> Vec<Row> {
+    let themes = ThemeChoice::ALL.iter().map(|t| t.title()).collect();
+    vec![
+        Row {
+            title: "Theme",
+            detail: "Light and Dark are flat. Bold is dark with a wash of the accent down the sidebar and behind the page title, and outlined cards.".into(),
+            control: Control::Segments(THEME_CHOICE, themes, m.prefs.theme.index()),
+        },
+        Row {
+            title: "Accent colour",
+            detail: "An accent and a faint tint of the surfaces; in Bold it also colours the wash. High contrast uses the Windows colours.".into(),
+            control: Control::Swatches,
+        },
+        Row {
+            title: "Use window backdrop",
+            detail: "Mica behind the title bar and sidebar where Windows supports it. Off under high contrast.".into(),
+            control: Control::Switch(id("BackdropSwitch"), m.prefs.backdrop),
+        },
+    ]
+}
+
+fn quarantine_rows() -> Vec<Row> {
+    vec![Row {
+        title: "Keeping times",
+        detail: "Files are kept 30 days; registry, service and task backups 180 days. When something expires, Purge offers to delete it and asks first; nothing is deleted on its own.".into(),
+        control: Control::Button(id("OpenQuarantine"), "Open quarantine"),
+    }]
+}
+
+fn privacy_rows() -> Vec<Row> {
+    vec![Row {
+        title: "Send nothing",
+        detail: "Purge has no telemetry. The optional assistant asks before sending a request."
+            .into(),
+        control: Control::Locked(id("SendNothing"), true),
+    }]
 }
 
 /// The width the title and detail of a row with a control have.
 fn control_room(ui: &mut Ui, row: &Row, w: f32) -> f32 {
-    let control_w = match &row.control {
-        Control::Dropdown(_) | Control::Covers(_) => DD_W.min(w * 0.4),
-        // The slider and, beside it, its number (toolkit `NumberField`) with "%".
-        Control::Strength(..) => (DD_W + 60.0).min(w * 0.45),
+    let control_w = control_w(ui, row, w);
+    w - 36.0 - control_w - 20.0
+}
+
+fn control_w(ui: &mut Ui, row: &Row, w: f32) -> f32 {
+    match &row.control {
+        Control::Dropdown(_) => DD_W.min(w * 0.4),
         Control::Locked(..) | Control::Switch(..) => TOGGLE_W,
         Control::Button(_, label) => ui.button_w(label, None),
-        Control::Segments(_, labels, _) => segments::switch_width(ui.p, labels).min(w * 0.5),
+        Control::Segments(_, labels, _) => segments::switch_width(ui.p, labels).min(w * 0.55),
+        Control::Swatches => swatches_w(),
         Control::Facts(_) => 0.0,
-    };
-    w - 36.0 - control_w - 20.0
+    }
+}
+
+fn swatches_w() -> f32 {
+    let n = Preset::ALL.len() as f32;
+    n * SWATCH + (n - 1.0) * SWATCH_GAP
 }
 
 /// The height of a row: a fact row is as tall as its paragraphs, and a detail too long for one
@@ -205,170 +209,314 @@ fn row_h(ui: &mut Ui, row: &Row, w: f32) -> f32 {
     (ROW_H - 18.0 + lines).max(ROW_H)
 }
 
+/// One part of the page beside the index, as it is laid out top to bottom.
+enum Part {
+    /// A card of rows under a section's label.
+    Rows(&'static str, Vec<Row>),
+    Records,
+    /// The "Always keep" and "Knowledge packs" cards.
+    Leftovers,
+    Assistant,
+    Keyboard,
+    About,
+}
+
+impl Part {
+    fn label(&self) -> &'static str {
+        match self {
+            Part::Rows(label, _) => label,
+            Part::Records => "Records",
+            Part::Leftovers => "Leftovers",
+            Part::Assistant => "Assistant",
+            Part::Keyboard => "Keyboard",
+            Part::About => "About",
+        }
+    }
+}
+
+/// The page's parts in the index's order ([`SECTIONS`], less "Request history").
+fn parts(m: &Model) -> Vec<Part> {
+    vec![
+        Part::Rows("Appearance", appearance_rows(m)),
+        Part::Rows("Uninstalling", uninstalling_rows(m)),
+        Part::Records,
+        Part::Leftovers,
+        Part::Rows("Quarantine", quarantine_rows()),
+        Part::Assistant,
+        Part::Rows("Privacy", privacy_rows()),
+        Part::Keyboard,
+        Part::About,
+    ]
+}
+
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
-    let pal = ui.pal;
     let lk = ui.look;
     let left = content.x + lk.margin;
     let room = content.w - 2.0 * lk.margin;
-    // Bold keeps a column at the right for the keyboard, when the window has the room.
-    let keys_w = if lk.hero && room >= 760.0 + 20.0 + 300.0 {
-        340.0_f32.min(room - 780.0)
-    } else {
-        0.0
-    };
-    let w = (room - if keys_w > 0.0 { keys_w + 20.0 } else { 0.0 }).min(820.0);
+    // The header: the title with its summary beside it on one row (1.0's page header).
     ui.heading(
         left,
-        content.y + 38.0,
+        content.y + super::HEAD_CY,
         m.page.title(),
         id("SubtitleText"),
         "Changes apply at once and are kept for next time",
-        w,
+        room,
     );
-    let shortcut = "Assistant";
-    let shortcut_w = ui.button_w(shortcut, None);
-    ui.button(
-        id("OpenAssistantSettings"),
-        Rect::new(
-            left + w - shortcut_w,
-            content.y + 22.0,
-            shortcut_w,
-            BUTTON_H,
-        ),
-        shortcut,
-        Style::Subtle,
-        None,
-        true,
-    );
+    let top = content.y + super::BODY_TOP;
 
-    let top = content.y + 70.0 + (lk.margin - 28.0);
-    let view = Rect::new(
-        content.x + 1.0,
-        top,
-        content.w - 2.0,
-        content.bottom() - top,
-    );
-    let animates = ui.cx.anim().animates();
-    let secs = sections(m, animates);
-    let heights: Vec<Vec<f32>> = secs
-        .iter()
-        .map(|(_, rows)| rows.iter().map(|r| row_h(ui, r, w)).collect())
-        .collect();
-
-    // The markers' text is measured before the layout: the expander is as tall as it shows.
-    let markers = markers(m, v);
-    let marker_h = 12.0 + markers.len() as f32 * 18.0;
-    let exp = id("MarkersExpander");
-    let exp_h = if v.dev {
-        expander::height(ui.cx.anim(), exp, m.settings.markers_open, marker_h) + 8.0
+    // The index beside the content, or above it when there is no room for both.
+    let one_column = room < ONE_COLUMN_BELOW;
+    let (index, body_x, body_w) = if one_column {
+        (Rect::new(left, top, room, 0.0), left, room.min(BODY_MAX))
+    } else {
+        let w = (room - INDEX_W - INDEX_GAP).min(BODY_MAX);
+        (
+            Rect::new(left, top, INDEX_W, 0.0),
+            left + INDEX_W + INDEX_GAP,
+            w,
+        )
+    };
+    let index_rows = index_layout(ui, index);
+    let index_h = if one_column {
+        index_rows.last().map_or(0.0, |r| r.bottom() - top) + 10.0
     } else {
         0.0
     };
-    let records_h = records_height(ui, m, w);
-    // M4-LEFTOVERS-UI: the cards "Always keep" and "Knowledge packs".
-    let keep_h = keep_height(ui, m, w);
-    let packs_h = packs_height(ui, m, w);
-    let assist_h = super::assist::settings_height(&m.assist);
-    let baseline = m.settings.facts.baseline.as_deref();
-    let about_h = ABOUT_H + baseline.map_or(0.0, |_| BASELINE_H);
-    let total: f32 = heights
-        .iter()
-        .map(|hs| LABEL_H + hs.iter().sum::<f32>() + GAP)
-        .sum::<f32>()
-        + LABEL_H
-        + records_h
-        + GAP
-        + LABEL_H
-        + keep_h
-        + GAP
-        + packs_h
-        + GAP
-        + assist_h
-        + GAP
-        + PREVIEW_H
-        + LABEL_H
-        + about_h
-        + 8.0
-        + exp_h
-        + 24.0;
+    let view_top = top + index_h;
+    let view_x = if one_column {
+        content.x + 1.0
+    } else {
+        body_x - 8.0
+    };
+    let view = Rect::new(
+        view_x,
+        view_top,
+        content.right() - view_x,
+        (content.bottom() - view_top).max(0.0),
+    );
+
+    let parts = parts(m);
+    let heights: Vec<f32> = parts.iter().map(|p| part_h(ui, m, v, p, body_w)).collect();
+    let mut offsets = Vec::with_capacity(parts.len());
+    let mut at = 0.0;
+    for h in &heights {
+        offsets.push(at);
+        at += LABEL_H + h + GAP;
+    }
+    let total = at + 6.0;
     v.page_area = view;
     v.page_content = total;
-    v.assist.settings_offset = total - assist_h - 24.0;
+    let assist_at = offsets[part_of(5)] + LABEL_H;
     if m.assist.scroll_to_settings && !v.assist.reveal_settings {
-        v.page_scroll
-            .jump_to(v.assist.settings_offset, total, view.h);
+        v.page_scroll.jump_to(assist_at, total, view.h);
     }
     v.assist.reveal_settings = m.assist.scroll_to_settings;
+    // The index asked for a section: its part to the top of the view, at once.
+    if let Some(section) = v.settings_section.take() {
+        let k = part_of(section.min(SECTIONS.len() - 1));
+        v.page_scroll.jump_to(offsets[k], total, view.h);
+        v.settings_pick = Some((section, v.page_scroll.target()));
+    }
     let off = v
         .page_scroll
         .offset(ui.cx.anim(), "settings-scroll", total, view.h);
 
-    // Set again below while the strength's number can be used (`strength_slider`).
-    v.strength_field = None;
+    // The current section: the one whose part is at the top of the view; the one the index chose
+    // stays current while the view is where that put it.
+    let target = v.page_scroll.target();
+    let current = match v.settings_pick {
+        Some((section, at)) if (target - at).abs() < 0.5 => section,
+        _ => {
+            v.settings_pick = None;
+            let k = offsets
+                .iter()
+                .rposition(|o| *o <= target + 1.0)
+                .unwrap_or(0);
+            section_of(k)
+        }
+    };
+    section_index(ui, &index_rows, current);
+
     let old = ui.clip(view);
     let mut y = view.y + 6.0 - off;
-    if keys_w > 0.0 {
-        shortcuts(ui, left + w + 20.0, y, keys_w, view);
-    }
     let seen = |r: Rect| r.bottom() > view.y + 8.0 && r.y < view.bottom() - 8.0;
-    for (s, (title, rows)) in secs.iter().enumerate() {
-        section_label(ui, left, y, w, title);
-        y += LABEL_H;
-        let appearance = s == 0;
-        let rows_h: f32 = heights[s].iter().sum();
-        let card_h = rows_h + if appearance { PREVIEW_H } else { 0.0 };
-        let card = Rect::new(left, y, w, card_h);
-        ui.card(card);
-        let mut ry = card.y;
-        for (k, row) in rows.iter().enumerate() {
-            let r = Rect::new(card.x, ry, card.w, heights[s][k]);
-            if k > 0 {
-                ui.divider(r.x + 1.0, r.y, r.w - 2.0);
-            }
-            // A row scrolled out of the page declares nothing: its controls could not be seen.
-            if seen(r) {
-                setting(ui, v, r, row);
-            }
-            ry += r.h;
+    for (k, part) in parts.iter().enumerate() {
+        let h = heights[k];
+        if y + LABEL_H + h >= view.y && y <= view.bottom() {
+            section_label(ui, body_x, y, body_w, part.label());
+            let card = Rect::new(body_x, y + LABEL_H, body_w, h);
+            draw_part(ui, m, v, part, card, view, &seen);
         }
-        if appearance {
-            let r = Rect::new(card.x, ry, card.w, PREVIEW_H);
-            ui.divider(r.x + 1.0, r.y, r.w - 2.0);
-            if seen(r) {
-                preview(ui, m, v, r);
-            } else if v.preview_tx.running() {
-                v.preview_tx.cancel(ui.cx.anim());
-            }
-        }
-        y += card.h + GAP;
-        // M4-EXT-UI: the records card follows the uninstalling rules.
-        if *title == "Uninstalling" {
-            section_label(ui, left, y, w, "Records");
-            y += LABEL_H;
-            let card = Rect::new(left, y, w, records_h);
-            if card.bottom() > view.y && card.y < view.bottom() {
-                records_card(ui, m, card, view);
-            }
-            y += records_h + GAP;
-            // M4-LEFTOVERS-UI: what the Leftovers page keeps and knows.
-            section_label(ui, left, y, w, "Leftovers");
-            y += LABEL_H;
-            let card = Rect::new(left, y, w, keep_h);
-            if card.bottom() > view.y && card.y < view.bottom() {
-                keep_card(ui, m, card, view);
-            }
-            y += keep_h + GAP;
-            let card = Rect::new(left, y, w, packs_h);
-            if card.bottom() > view.y && card.y < view.bottom() {
-                packs_card(ui, m, card, view);
-            }
-            y += packs_h + GAP;
+        y += LABEL_H + h + GAP;
+    }
+    ui.p.restore(old);
+
+    ui.scrollbar(
+        Pane::Page,
+        "settings-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        total,
+        view.h,
+        off,
+        false,
+    );
+}
+
+/// A part's height under its label, `w` wide.
+fn part_h(ui: &mut Ui, m: &Model, v: &View, part: &Part, w: f32) -> f32 {
+    match part {
+        Part::Rows(_, rows) => rows.iter().map(|r| row_h(ui, r, w)).sum(),
+        Part::Records => records_height(ui, m, w),
+        Part::Leftovers => keep_height(ui, m, w) + GAP + packs_height(ui, m, w),
+        Part::Assistant => super::assist::settings_height(&m.assist),
+        Part::Keyboard => SHORTCUTS.len() as f32 * SHORTCUT_H + 12.0,
+        Part::About => {
+            let baseline = m.settings.facts.baseline.as_deref();
+            let about_h = ABOUT_H + baseline.map_or(0.0, |_| BASELINE_H);
+            let exp_h = if v.dev {
+                let marker_h = 12.0 + markers(m, v).len() as f32 * 18.0;
+                expander::height(
+                    ui.cx.anim(),
+                    id("MarkersExpander"),
+                    m.settings.markers_open,
+                    marker_h,
+                ) + 8.0
+            } else {
+                0.0
+            };
+            about_h + exp_h
         }
     }
+}
 
-    section_label(ui, left, y, w, "About");
-    y += LABEL_H;
-    let about = Rect::new(left, y, w, about_h);
+fn draw_part(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    part: &Part,
+    card: Rect,
+    view: Rect,
+    seen: &dyn Fn(Rect) -> bool,
+) {
+    match part {
+        Part::Rows(_, rows) => {
+            ui.card(card);
+            let mut ry = card.y;
+            for row in rows {
+                let h = row_h(ui, row, card.w);
+                let r = Rect::new(card.x, ry, card.w, h);
+                if ry > card.y {
+                    ui.divider(r.x + 1.0, r.y, r.w - 2.0);
+                }
+                // A row scrolled out of the page declares nothing: its controls could not be
+                // seen.
+                if seen(r) {
+                    setting(ui, m, v, r, row);
+                }
+                ry += h;
+            }
+        }
+        Part::Records => records_card(ui, m, card, view),
+        Part::Leftovers => {
+            let keep = Rect::new(card.x, card.y, card.w, keep_height(ui, m, card.w));
+            if seen(keep) {
+                keep_card(ui, m, keep, view);
+            }
+            let packs = Rect::new(
+                card.x,
+                keep.bottom() + GAP,
+                card.w,
+                packs_height(ui, m, card.w),
+            );
+            if seen(packs) {
+                packs_card(ui, m, packs, view);
+            }
+        }
+        Part::Assistant => {
+            if seen(card) {
+                super::assist::settings(ui, m, v, card, view);
+            }
+        }
+        Part::Keyboard => shortcuts(ui, card, view),
+        Part::About => about(ui, m, v, card, seen),
+    }
+}
+
+/// The index's buttons in `area`: a column, or rows that wrap when it is above the content.
+fn index_layout(ui: &mut Ui, area: Rect) -> Vec<Rect> {
+    let column = area.w <= INDEX_W;
+    let mut out = Vec::with_capacity(SECTIONS.len());
+    let (mut x, mut y) = (area.x, area.y);
+    for (name, _) in SECTIONS {
+        if column {
+            out.push(Rect::new(area.x, y, area.w, INDEX_ROW));
+            y += INDEX_ROW + 2.0;
+        } else {
+            let w = (35.0 + ui.p.measure(Face::Ui, 13.0, name) + 10.0).ceil();
+            if x + w > area.right() && x > area.x {
+                x = area.x;
+                y += INDEX_ROW + 2.0;
+            }
+            out.push(Rect::new(x, y, w, INDEX_ROW));
+            x += w + 2.0;
+        }
+    }
+    out
+}
+
+/// The section index: a button per section (32 high, the glyph at 15), the current one with the
+/// `on` fill and semibold text.
+fn section_index(ui: &mut Ui, rows: &[Rect], current: usize) {
+    let pal = ui.pal;
+    let (on_fill, on_ink) = mdshared_ui::tokens::selected(&pal, ui.hc);
+    for (k, ((name, g), r)) in SECTIONS.iter().zip(rows).enumerate() {
+        let sid = section_id(k);
+        let on = k == current;
+        ui.reg(sid, *r, Role::Item(on), name, true);
+        if on {
+            ui.p.rbox(*r, 5.0, on_fill);
+        } else if ui.hot(sid) {
+            ui.p.rbox(*r, 5.0, if ui.down(sid) { pal.press } else { pal.hover });
+        }
+        let ink = if on { on_ink } else { pal.text };
+        ui.p.icon(g, 15.0, r.x + 17.5, r.cy(), ink);
+        let face = if on { Face::Semibold } else { Face::Ui };
+        ui.p.text(face, 13.0, r.x + 35.0, r.cy(), name, ink, r.w - 45.0);
+        ui.ring(sid, *r, 5.0);
+    }
+}
+
+/// "Purge 0.1.9 · engine … · policy …", with "sample data" while the window shows the sample
+/// data: the WinUI app's About line.
+pub fn about_line(m: &Model) -> String {
+    let mut line = about_facts(m);
+    if m.settings.facts.engine.is_none() {
+        line.push_str(" \u{b7} sample data");
+    }
+    line
+}
+
+/// "Purge 0.1.9 · engine … · policy …": the version facts (the status strip's on this page).
+pub fn about_facts(m: &Model) -> String {
+    let f = &m.settings.facts;
+    let mut parts = vec![format!("Purge {}", f.version)];
+    if let Some(engine) = &f.engine {
+        parts.push(format!("engine {engine}"));
+    }
+    if let Some(policy) = &f.policy {
+        parts.push(format!("policy {policy}"));
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// The About card: the version line, the credit, the baseline line, the notices link, and in a
+/// development run the launch markers' expander under it.
+fn about(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, seen: &dyn Fn(Rect) -> bool) {
+    let pal = ui.pal;
+    let w = card.w;
+    let baseline = m.settings.facts.baseline.as_deref();
+    let about_h = ABOUT_H + baseline.map_or(0.0, |_| BASELINE_H);
+    let about = Rect::new(card.x, card.y, w, about_h);
     ui.card(about);
     let line = about_line(m);
     let line = ui.p.elide(Face::Ui, 14.0, &line, w - 36.0);
@@ -413,95 +561,63 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         about.y + about_h - ABOUT_H + 66.0,
         "Third-party notices",
     );
-    y += about_h + 8.0;
-
-    if v.dev {
-        let area = Rect::new(left, y, w, exp_h - 8.0);
-        let head = expander::header_rect(area);
-        if seen(head) {
-            ui.reg(
-                exp,
-                head,
-                Role::Expander(m.settings.markers_open),
-                "Launch markers (this start)",
-                true,
-            );
-        }
-        let look = expander::Look {
-            hovered: ui.hot(exp),
-            pressed: ui.down(exp),
-            focused: ui.ringed(exp),
-            disabled: false,
-        };
-        let body = expander::draw_expander_animated(
-            ui.p,
-            &pal,
-            ui.cx.anim(),
+    if !v.dev {
+        return;
+    }
+    let markers = markers(m, v);
+    let marker_h = 12.0 + markers.len() as f32 * 18.0;
+    let exp = id("MarkersExpander");
+    let area = Rect::new(
+        card.x,
+        about.bottom() + 8.0,
+        w,
+        (card.bottom() - about.bottom() - 8.0).max(0.0),
+    );
+    let head = expander::header_rect(area);
+    if seen(head) {
+        ui.reg(
             exp,
-            area,
+            head,
+            Role::Expander(m.settings.markers_open),
             "Launch markers (this start)",
-            m.settings.markers_open,
-            look,
-            marker_h,
+            true,
         );
-        if body.h > 0.5 {
-            let inner = ui.clip(body);
-            let mut my = body.y + 6.0;
-            for line in &markers {
-                ui.p.text(
-                    Face::Mono,
-                    12.0,
-                    body.x + 28.0,
-                    my + 9.0,
-                    line,
-                    pal.text,
-                    body.w - 40.0,
-                );
-                my += 18.0;
-            }
-            ui.reg(id("Markers"), body, Role::Text, &markers.join("; "), false);
-            ui.p.restore(inner);
+    }
+    let look = expander::Look {
+        hovered: ui.hot(exp),
+        pressed: ui.down(exp),
+        focused: ui.ringed(exp),
+        disabled: false,
+    };
+    let body = expander::draw_expander_animated(
+        ui.p,
+        &pal,
+        ui.cx.anim(),
+        exp,
+        area,
+        "Launch markers (this start)",
+        m.settings.markers_open,
+        look,
+        marker_h,
+    );
+    if body.h > 0.5 {
+        let inner = ui.clip(body);
+        let mut my = body.y + 6.0;
+        for line in &markers {
+            ui.p.text(
+                Face::Mono,
+                12.0,
+                body.x + 28.0,
+                my + 9.0,
+                line,
+                pal.text,
+                body.w - 40.0,
+            );
+            my += 18.0;
         }
+        ui.reg(id("Markers"), body, Role::Text, &markers.join("; "), false);
+        ui.p.restore(inner);
     }
-    let assistant = Rect::new(left, y + exp_h + GAP, w, assist_h);
-    if seen(assistant) {
-        super::assist::settings(ui, m, v, assistant, view);
-    }
-    ui.p.restore(old);
-
-    if let Some((track, thumb)) = scrollbar(
-        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
-        total,
-        view.h,
-        off,
-    ) {
-        draw_scrollbar_animated(
-            ui.p,
-            &pal,
-            ui.cx.anim(),
-            "settings-bar",
-            track,
-            thumb,
-            false,
-        );
-    }
-}
-
-/// "Purge 0.1.9 · engine … · policy …", with "sample data" while the window shows the sample
-/// data: the WinUI app's About line.
-pub fn about_line(m: &Model) -> String {
-    let f = &m.settings.facts;
-    let mut parts = vec![format!("Purge {}", f.version)];
-    if let Some(engine) = &f.engine {
-        parts.push(format!("engine {engine}"));
-    }
-    if let Some(policy) = &f.policy {
-        parts.push(format!("policy {policy}"));
-    }
-    if f.engine.is_none() {
-        parts.push("sample data".to_string());
-    }
-    parts.join(" \u{b7} ")
 }
 
 /// M4-SETTINGS: what `engine.hello` says of the Windows baseline, as the About card says it.
@@ -541,7 +657,7 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
     let mut rows = vec![
         row(
             "Ask before every uninstall",
-            "Always on: nothing reaches the pipeline without the confirmation.",
+            "Always on: nothing reaches the uninstaller without the confirmation.",
             Control::Locked(id("ConfirmEach"), true),
         ),
         row(
@@ -584,55 +700,63 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
     rows
 }
 
-/// The name over a group of settings. The soft look sets it small and in capitals.
+/// The name over a section: small, semibold and in capitals, `muted`.
 fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
     let pal = ui.pal;
-    if ui.look.soft {
-        ui.p.text(
-            Face::Semibold,
-            11.0,
-            x + 2.0,
-            y + 14.0,
-            &title.to_uppercase(),
-            pal.muted,
-            w,
-        );
-    } else {
-        ui.p.text(Face::Semibold, 13.0, x, y + 12.0, title, pal.text, w);
-    }
+    ui.p.text(
+        Face::Semibold,
+        11.0,
+        x + 2.0,
+        y + 14.0,
+        &title.to_uppercase(),
+        pal.muted,
+        w,
+    );
 }
 
-/// The live preview under the appearance rows: a swatch for each colour preset (a click
-/// chooses it), and a tile of two small pages that changes by the chosen transition.
-fn preview(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
+/// The accent presets' swatches in `field`, each in its accent for the theme in force (the
+/// Windows one in the system's accent), the chosen one ringed: 2 DIP of the card's colour, then
+/// 2 DIP of text. A radio group named "Accent colour", one Tab stop (the chosen swatch), the
+/// arrows choosing as in the Theme row. A click chooses one; the tooltip names it ("Violet
+/// (default)") on hover and on keyboard focus, so the colours are not told apart by hue alone.
+/// One tooltip: the swatch under the pointer's, else the ringed one's; drawn over the page with
+/// the sidebar's tips (`screens::swatch_tip`), which the pointer may rest on and Esc dismisses
+/// (WCAG 1.4.13), until neither the pointer nor the ring is on that swatch.
+fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
+    const ACCENT_GROUP: &str = "Accent colour";
     let pal = ui.pal;
-    let x = r.x + 18.0;
-    ui.p.text(Face::Ui, 14.0, x, r.y + 24.0, "Preview", pal.text, 200.0);
-    ui.p.text(
-        Face::Ui,
-        12.0,
-        x,
-        r.y + 44.0,
-        if ui.hc {
-            "High contrast is on: Windows' colours are used"
-        } else {
-            "Colours: a click chooses one"
-        },
-        pal.muted,
-        260.0,
-    );
     let accent = mdshared_ui::platform::system_accent();
-    let cy = r.y + 84.0;
+    let cy = field.cy();
+    let ring_ground = ui.card_fill();
+    let on_tip = ui.hot(super::SWATCH_TIP);
+    if let Some(d) = v.swatch_tip_hidden
+        && !(ui.hot(d) || ui.ringed(d) || on_tip)
+    {
+        v.swatch_tip_hidden = None;
+    }
+    let open = |n: Id| v.swatch_tip_hidden != Some(n);
+    let (mut pointed, mut ringed) = (None, None);
+    let mut kept = None;
     for (i, preset) in Preset::ALL.iter().enumerate() {
         let sid = swatch_id(i);
-        let cx = x + SWATCH / 2.0 + 4.0 + i as f32 * (SWATCH + 12.0);
-        let sr = Rect::new(cx - SWATCH / 2.0, cy - SWATCH / 2.0, SWATCH, SWATCH);
+        let x = field.x + i as f32 * (SWATCH + SWATCH_GAP);
+        let sr = Rect::new(x, cy - SWATCH / 2.0, SWATCH, SWATCH);
+        let cx = sr.cx();
         let on = m.prefs.preset == *preset;
-        ui.reg(sid, grow(sr, 4.0), Role::Item(on), preset.title(), true);
+        ui.reg(
+            sid,
+            grow(sr, 3.0),
+            Role::Segment {
+                on,
+                group: ACCENT_GROUP,
+            },
+            preset.label(),
+            on,
+        );
+        // No hover ring: the mockup's `.swatch` has no hover style (as `.cmd`, DECISIONS (f)).
         if on {
-            ui.p.ring(cx, cy, SWATCH / 2.0 + 4.0, 2.0, pal.text, 1.0);
-        } else if ui.hot(sid) {
-            ui.p.ring(cx, cy, SWATCH / 2.0 + 4.0, 1.0, pal.muted, 1.0);
+            ui.p.ring(cx, cy, SWATCH / 2.0 + 1.0, 2.0, ring_ground, 1.0);
+            ui.p.ring(cx, cy, SWATCH / 2.0 + 3.0, 2.0, pal.text, 1.0);
         }
         if ui.hc {
             // Under a contrast theme the presets wait: an outline each, the chosen one filled.
@@ -641,140 +765,63 @@ fn preview(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         } else {
             ui.p.rbox(sr, SWATCH / 2.0, preset.swatch(pal.dark, accent));
         }
-        if *preset == Preset::Windows && (on || !ui.hc) {
-            // The Windows accent's swatch carries four small panes, as the Windows mark does.
-            let ink = if ui.hc { pal.page } else { [255, 255, 255] };
-            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let q = Rect::new(cx + dx * 3.0 - 2.5, cy + dy * 3.0 - 2.5, 5.0, 5.0);
-                ui.p.fill(q, ink);
-            }
+        ui.ring(sid, grow(sr, 5.0), SWATCH / 2.0 + 5.0);
+        let at = (sid, sr, preset.title());
+        if ui.hot(sid) && open(sid) {
+            pointed = Some(at);
+        } else if on_tip && v.swatch_tip_shown == Some(sid) && open(sid) {
+            kept = Some(at);
         }
-        ui.ring(sid, grow(sr, 6.0), SWATCH / 2.0 + 6.0);
-    }
-
-    // The transition's tile and the button that plays it.
-    let bw = ui.button_w("Play transition", None);
-    let tile = Rect::new(r.right() - 18.0 - 190.0, r.y + 16.0, 190.0, 100.0);
-    let b = Rect::new(tile.x - 16.0 - bw, tile.cy() - BUTTON_H / 2.0, bw, BUTTON_H);
-    ui.button(
-        PREVIEW_BUTTON,
-        b,
-        "Play transition",
-        Style::Standard,
-        None,
-        true,
-    );
-    if v.preview_shown != Some(v.preview_b) {
-        if v.preview_shown.is_some()
-            && let Some(e) = m
-                .prefs
-                .transition
-                .effect(usize::from(!v.preview_b), usize::from(v.preview_b))
-        {
-            v.preview_tx.begin(ui.cx.anim(), ui.p, tile, e);
-        }
-        v.preview_shown = Some(v.preview_b);
-    }
-    let clip = ui.clip(tile);
-    mini_page(ui, tile, v.preview_b);
-    ui.p.restore(clip);
-    v.preview_tx.apply(ui.cx.anim(), ui.p, tile);
-    ui.p.stroke_path(
-        &mdshared_ui::gfx::Path::polygon(&[
-            (tile.x, tile.y),
-            (tile.right(), tile.y),
-            (tile.right(), tile.bottom()),
-            (tile.x, tile.bottom()),
-        ]),
-        1.0,
-        pal.line,
-        1.0,
-    );
-    ui.reg(
-        id("TransitionPreview"),
-        tile,
-        Role::Text,
-        &format!("Preview of {}", m.prefs.transition.title()),
-        false,
-    );
-}
-
-/// One of the preview's two small pages: a list (`false`) or a page of cards (`true`).
-fn mini_page(ui: &mut Ui, r: Rect, second: bool) {
-    let pal = ui.pal;
-    ui.p.fill(r, pal.page);
-    let ink = |k: f32| -> Rgb { mix(pal.page, pal.text, k) };
-    let x = r.x + 12.0;
-    ui.p.rbox(Rect::new(x, r.y + 10.0, 70.0, 8.0), 4.0, ink(0.7));
-    if second {
-        for i in 0..2 {
-            let c = Rect::new(x + i as f32 * 84.0, r.y + 30.0, 76.0, 58.0);
-            ui.p.rbox(c, 6.0, ink(0.08));
-            ui.p.rbox(Rect::new(c.x + 8.0, c.y + 10.0, 40.0, 6.0), 3.0, ink(0.5));
-            ui.p.rbox(
-                Rect::new(c.x + 8.0, c.y + 36.0, 50.0, 10.0),
-                5.0,
-                pal.accent,
-            );
-        }
-    } else {
-        for i in 0..4 {
-            let row = Rect::new(x, r.y + 30.0 + i as f32 * 16.0, r.w - 24.0, 12.0);
-            if i == 1 {
-                ui.p.rbox(row, 3.0, mix(pal.page, pal.accent, 0.25));
-            }
-            ui.p.rbox(
-                Rect::new(row.x + 4.0, row.y + 3.0, 8.0, 6.0),
-                2.0,
-                pal.accent,
-            );
-            let len = 60.0 + (i * 13 % 30) as f32;
-            ui.p.rbox(
-                Rect::new(row.x + 18.0, row.y + 3.0, len, 6.0),
-                3.0,
-                ink(0.45),
-            );
+        if ui.ringed(sid) && open(sid) {
+            ringed = ringed.or(Some(at));
         }
     }
+    let pointed = pointed.or(kept);
+    v.swatch_tip = pointed
+        .map(|(n, r, t)| (n, r, t, true))
+        .or(ringed.map(|(n, r, t)| (n, r, t, false)));
 }
 
 /// What the keyboard does, each with its keys as the toolkit's keycaps.
-const SHORTCUTS: [(&str, &str); 11] = [
-    ("Command palette", "Ctrl+K"),
+const SHORTCUTS: [(&str, &str); 9] = [
+    ("Search", "Ctrl+K, Ctrl+F"),
     ("Programs", "Ctrl+1"),
-    ("Uninstall pipeline", "Ctrl+2"),
-    ("Leftovers", "Ctrl+3"),
-    ("History & undo", "Ctrl+4"),
-    ("Quarantine", "Ctrl+5"),
-    ("Settings", "Ctrl+6"),
-    ("Search programs", "Ctrl+F"),
+    ("Uninstall", "Ctrl+2"),
+    ("History", "Ctrl+3"),
+    ("Settings", "Ctrl+4"),
     ("Select every program", "Ctrl+A"),
     ("Uninstall the selected", "Del, Enter"),
+    ("Move along the sidebar", "Up, Down"),
     ("Close, or clear the search", "Esc"),
 ];
 
-/// Bold: the keyboard's column, beside the settings and scrolled with them.
-fn shortcuts(ui: &mut Ui, x: f32, y: f32, w: f32, view: Rect) {
+/// One shortcut's row.
+const SHORTCUT_H: f32 = 34.0;
+
+/// The Keyboard section's card: each shortcut with its keycaps.
+fn shortcuts(ui: &mut Ui, card: Rect, view: Rect) {
     let pal = ui.pal;
-    section_label(ui, x, y, w, "Keyboard");
-    let row_h = 34.0;
-    let card = Rect::new(x, y + LABEL_H, w, SHORTCUTS.len() as f32 * row_h + 12.0);
     ui.card(card);
     for (k, (what, keys)) in SHORTCUTS.into_iter().enumerate() {
-        let row = Rect::new(card.x, card.y + 6.0 + k as f32 * row_h, card.w, row_h);
+        let row = Rect::new(
+            card.x,
+            card.y + 6.0 + k as f32 * SHORTCUT_H,
+            card.w,
+            SHORTCUT_H,
+        );
         ui.p.text(
             Face::Ui,
             13.0,
-            row.x + 16.0,
+            row.x + 18.0,
             row.cy(),
             what,
             pal.text,
-            row.w - 150.0,
+            (row.w - 300.0).max(0.0),
         );
         draw_keycaps(
             ui.p,
             &pal,
-            Rect::new(row.x, row.y, row.w - 4.0, row.h),
+            Rect::new(row.x, row.y, row.w - 6.0, row.h),
             keys,
         );
         if row.bottom() > view.y + 8.0 && row.y < view.bottom() - 8.0 {
@@ -793,16 +840,15 @@ fn markers(m: &Model, v: &View) -> Vec<String> {
         out.push(format!("{name:<15} {ms:8.1}"));
     }
     out.push(format!(
-        "look            {} \u{b7} {} \u{b7} {} \u{b7} {}",
-        m.prefs.design.name(),
+        "look            {} \u{b7} {} \u{b7} backdrop {}",
+        m.prefs.theme.name(),
         m.prefs.preset.name(),
-        m.prefs.transition.name(),
-        m.prefs.backdrop.key()
+        if m.prefs.backdrop { "on" } else { "off" }
     ));
     out
 }
 
-fn setting(ui: &mut Ui, v: &mut View, r: Rect, row: &Row) {
+fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
     let pal = ui.pal;
     let x = r.x + 18.0;
     if let Control::Facts(lines) = &row.control {
@@ -834,11 +880,8 @@ fn setting(ui: &mut Ui, v: &mut View, r: Rect, row: &Row) {
         Control::Dropdown(did) => {
             let field = Rect::new(cx, r.cy() - DROPDOWN_H / 2.0, control_w, DROPDOWN_H);
             let dd = match *did {
-                DD_PRESET => &v.dds.preset,
-                DD_BACKDROP => &v.dds.backdrop,
-                DD_PREF_RESTORE => &v.dds.pref_restore,
                 DD_AFTER => &v.dds.after,
-                _ => &v.dds.transition,
+                _ => &v.dds.pref_restore,
             };
             ui.dropdown(*did, field, dd, row.title);
         }
@@ -853,16 +896,11 @@ fn setting(ui: &mut Ui, v: &mut View, r: Rect, row: &Row) {
             let field = Rect::new(cx, r.cy() - SEGMENT_H / 2.0, control_w, SEGMENT_H);
             segmented(ui, field, row.title, name, labels, *chosen);
         }
+        Control::Swatches => {
+            let field = Rect::new(cx, r.cy() - SWATCH / 2.0, control_w, SWATCH);
+            swatches(ui, m, v, field);
+        }
         Control::Facts(_) => {}
-        // UI-FULLFROST.
-        Control::Covers(off) => {
-            let field = Rect::new(cx, r.cy() - DROPDOWN_H / 2.0, control_w, DROPDOWN_H);
-            covers_dropdown(ui, v, field, row.title, *off || ui.hc);
-        }
-        Control::Strength(value, off) => {
-            let field = Rect::new(cx, r.cy() - 16.0, control_w, 32.0);
-            strength_slider(ui, v, field, row.title, *value, *off || ui.hc);
-        }
     }
 }
 
@@ -1273,143 +1311,6 @@ fn packs_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
     }
 }
 
-// ---- UI-FULLFROST: the backdrop's cover and strength ------------------------------------------
-
-/// The slider of the backdrop's strength.
-pub const STRENGTH: Id = Id("BackdropStrength", 0);
-
-/// The two rows under "Window backdrop". They wait while there is no backdrop.
-fn glass_rows(m: &Model) -> Vec<Row> {
-    let off = m.prefs.backdrop == Backdrop::Off;
-    let g = m.prefs.glass;
-    let (covers, strength) = if off {
-        (
-            "Choose Mica or Acrylic to use these.".to_string(),
-            "Choose Mica or Acrylic to use these.".to_string(),
-        )
-    } else {
-        (
-            "Only the title row and the rail, or the whole window: the page and its cards too."
-                .to_string(),
-            "How much of the backdrop shows through. 100% is the most that keeps text readable."
-                .to_string(),
-        )
-    };
-    vec![
-        Row {
-            title: "Backdrop covers",
-            detail: covers,
-            control: Control::Covers(off),
-        },
-        Row {
-            title: "Backdrop strength",
-            detail: strength,
-            control: Control::Strength(g.strength, off),
-        },
-    ]
-}
-
-/// The drop-down of what the backdrop covers; drawn quiet and passed over while `off`.
-fn covers_dropdown(ui: &mut Ui, v: &View, field: Rect, title: &str, off: bool) {
-    let dd = &v.dds.covers;
-    if !off {
-        return ui.dropdown(DD_COVERS, field, dd, title);
-    }
-    let pal = ui.pal;
-    let role = Role::Combo {
-        value: dd.selected_label().to_string(),
-        open: false,
-    };
-    ui.reg_disabled(DD_COVERS, field, role, title);
-    let look = dropdown::Look {
-        hovered: false,
-        focused: false,
-        disabled: true,
-    };
-    dropdown::draw_dropdown_animated(ui.p, &pal, ui.cx.anim(), DD_COVERS, field, dd, look);
-}
-
-/// The id of the strength's number beside the slider.
-pub const STRENGTH_VALUE: Id = Id("BackdropStrengthValue", 0);
-/// The number box's width: "100" and the step buttons.
-const STRENGTH_NUM_W: f32 = 68.0;
-
-/// The strength's slider in `field`, then its number (the toolkit's `NumberField`, the same
-/// range and step: typed, stepped by its buttons, the arrows, Page Up and Down and the wheel)
-/// and "%"; drawn quiet and passed over while `off`. The slider: the arrows move it by 5 %, Page
-/// Up and Down by 25 %. The number's events are `PurgeApp::strength_event`.
-fn strength_slider(ui: &mut Ui, v: &mut View, field: Rect, title: &str, value: u8, off: bool) {
-    use mdshared_ui::controls::number;
-    let pal = ui.pal;
-    let pct_w = 16.0;
-    let num_h = number::HEIGHT.min(field.h);
-    let num = Rect::new(
-        field.right() - pct_w - STRENGTH_NUM_W,
-        field.cy() - num_h / 2.0,
-        STRENGTH_NUM_W,
-        num_h,
-    );
-    let r = Rect::new(field.x, field.y, num.x - 10.0 - field.x, field.h);
-    let fv = f32::from(value);
-    if off {
-        ui.reg_disabled(STRENGTH, r, Role::Slider(fv), title);
-    } else {
-        ui.reg(STRENGTH, r, Role::Slider(fv), title, true);
-    }
-    let s = slider::Slider::new(0.0, 100.0, fv).step(crate::glass::STEP);
-    let look = slider::Look {
-        hot: !off && ui.hot(STRENGTH),
-        pressed: !off && ui.down(STRENGTH),
-        focused: !off && ui.ringed(STRENGTH),
-        disabled: off,
-        buffered: None,
-    };
-    slider::draw_animated(ui.p, &pal, ui.cx.anim(), STRENGTH, r, &s, look);
-
-    // The number shows the value the rest of the window has, unless the keyboard is on it with
-    // typed text not yet committed (Enter or leaving it commits).
-    let focused = !off && ui.focus.is_focused(STRENGTH_VALUE) && ui.cx.focused();
-    let n = &mut v.strength_num;
-    if (!focused || n.is_committed()) && n.value() != f64::from(value) {
-        n.set_value(f64::from(value));
-    }
-    let label = format!("{title}, percent");
-    if off {
-        ui.reg_disabled(STRENGTH_VALUE, num, Role::Spin(f32::from(value)), &label);
-    } else {
-        ui.reg(
-            STRENGTH_VALUE,
-            num,
-            Role::Spin(f32::from(value)),
-            &label,
-            true,
-        );
-        v.strength_field = Some((num, v.strength_num.input_area(num, ui.p.scale)));
-    }
-    let look = number::Look {
-        focused,
-        disabled: off,
-        hovered: if off {
-            number::Hit::Outside
-        } else {
-            v.strength_hover
-        },
-        high_contrast: ui.hc,
-    };
-    number::draw_blinking(
-        ui.p,
-        &pal,
-        ui.cx.anim(),
-        "strength-caret",
-        v.blink,
-        num,
-        &mut v.strength_num,
-        look,
-    );
-    let ink = if off { pal.faint } else { pal.text };
-    ui.p.text_right(Face::Ui, 13.0, field.right(), field.cy(), "%", ink);
-}
-
 /// A segmented row's options in `field` (toolkit `segments`, #154): drawn as the Programs page's
 /// tabs are, each option an `Id(name, n)` radio button of the group `title`. Only the chosen one
 /// is a Tab stop; the arrows, Home and End move the choice (`PurgeApp::key`).
@@ -1438,5 +1339,25 @@ fn segmented(
         let on = k == chosen;
         ui.reg(sid, *r, Role::Segment { on, group: title }, label, on);
         ui.ring(sid, *r, 4.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_section_opens_a_part_and_request_history_the_assistants() {
+        for s in 0..SECTIONS.len() {
+            assert!(part_of(s) < 9, "{s}");
+        }
+        assert_eq!(part_of(5), 5);
+        assert_eq!(part_of(REQUEST_HISTORY), 5);
+        assert_eq!(part_of(7), 6, "Privacy");
+        assert_eq!(part_of(9), 8, "About");
+        for k in 0..9 {
+            assert_eq!(part_of(section_of(k)), k, "{k}");
+        }
+        assert_eq!(SECTIONS[REQUEST_HISTORY].0, "Request history");
     }
 }

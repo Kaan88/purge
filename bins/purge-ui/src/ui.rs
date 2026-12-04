@@ -17,17 +17,8 @@ use mdshared_ui::slider;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, TOGGLE_H, TOGGLE_W, Toggle, draw_toggle_animated};
 
-use crate::look::Design;
-
 /// The height of a push button.
 pub const BUTTON_H: f32 = 32.0;
-
-// Icons the toolkit's `glyph` set does not have, on the same 16 grid.
-pub const SHIELD: &str = "M8 1.8l5.2 1.9v4c0 3.2-2.2 5.5-5.2 6.6-3-1.1-5.2-3.4-5.2-6.6v-4z";
-pub const LOCK: &str = "M4 7h8a.5 .5 0 0 1 .5 .5v6a.5 .5 0 0 1-.5 .5H4a.5 .5 0 0 1-.5-.5v-6A.5 .5 0 0 1 4 7zM5.5 7V5a2.5 2.5 0 0 1 5 0v2";
-pub const FILTER: &str = "M2.5 3h11L9.5 8v5l-3-1.5V8z";
-pub const BOX: &str = "M2 3h12v3H2zM3 6v7h10V6M6.500 8.500h3";
-pub const GEAR: &str = "M5.800 8a2.200 2.200 0 1 0 4.400 0a2.200 2.200 0 1 0-4.400 0zM8 1.500v2M8 12.500v2M1.500 8h2M12.500 8h2M3.400 3.400l1.400 1.400M11.200 11.200l1.400 1.400M3.400 12.600l1.400-1.400M11.200 4.800l1.400-1.400";
 
 // ---- ids and controls ------------------------------------------------------------------------
 
@@ -75,17 +66,12 @@ pub enum Role {
     List,
     /// One row of a short list, selected or not.
     Item(bool),
-    /// UI-FULLFROST: a slider, at its value (0 to 100). UIA RangeValue.
-    Slider(f32),
     /// One option of a segmented row, chosen or not: a radio button in a radio group named
     /// `group` (the row's title), whose AutomationId is the option's id name.
     Segment {
         on: bool,
         group: &'static str,
     },
-    /// The backdrop strength's number box (toolkit `NumberField`), at its value (0 to 100): UIA
-    /// RangeValue, as the slider beside it.
-    Spin(f32),
 }
 
 /// What a row's control stands for, kept with the control when it is drawn (UI-REVIEW1 S7): a
@@ -160,18 +146,19 @@ pub struct Ctl {
     pub modal: bool,
 }
 
-// ---- the look of a design --------------------------------------------------------------------
+// ---- the look ----------------------------------------------------------------------------------
 
-/// The measures that differ between the designs. The screens read these and never the design's
-/// name, except where a design lays a screen out differently.
+/// The shell's measures and the theme's colour treatment (docs/DESIGN_1_0.md, "Shell and
+/// navigation", "Tokens"): one set of measures for every theme. The screens read these and never
+/// the theme's name.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
-    pub design: Design,
     pub title_h: f32,
+    /// The sidebar's width: 200 with labels, 64 with icons only.
     pub rail_w: f32,
-    /// The rail shows icons only.
+    /// The sidebar shows icons only.
     pub rail_icons: bool,
-    /// The page's side margin.
+    /// The page's side margin: 32, 20 with the sidebar collapsed.
     pub margin: f32,
     /// The size of a page's title.
     pub h1: f32,
@@ -179,56 +166,58 @@ pub struct Look {
     pub radius: f32,
     /// The height of a row of the programs list.
     pub row_h: f32,
-    /// The rail's pill moves; rows fade their hover. (Page transitions are a setting of their
-    /// own: `look::Transition`.)
+    /// The rail's pill moves; rows fade their hover.
     pub motion: bool,
-    /// D1: a page's secondary line stands under its title, not beside it.
-    pub stacked: bool,
-    /// D1: a card is a quiet panel a shade off the page, with no outline.
+    /// The pages' quiet layout (the former Standard's): set for every theme. The card's outline is
+    /// [`Look::outlined`].
     pub soft: bool,
-    /// D3: a tinted band behind the page's title, the command field in the title row, and
-    /// rings where the other designs have bars.
+    /// The former Bold design's layouts (rings, the band, its own columns): off in 1.0; the
+    /// branches go as steps 3 to 5 redo the pages.
     pub hero: bool,
-    /// D2: the pipeline page is the whole uninstall, the review of its leftovers included.
+    /// The Uninstall page is the whole uninstall, the review of its leftovers included.
     pub flow: bool,
+    /// Bold: the accent's wash down the sidebar and the band behind the page title (never under
+    /// a contrast theme: `Ui::hc`).
+    pub wash: bool,
+    /// Bold: a card is the bar colour framed with a line; otherwise a fill with no outline.
+    pub outlined: bool,
 }
 
+/// Below this width (DIP) the sidebar starts collapsed, until the user toggles it.
+pub const COLLAPSE_BELOW: f32 = 1200.0;
+
 impl Look {
-    pub fn of(design: Design) -> Look {
-        match design {
-            // D1's measures, quiet cards and stacked headings, with D2's rounder cards and its
-            // uninstall flow on the pipeline page.
-            Design::Standard => Look {
-                design,
-                title_h: 48.0,
-                rail_w: 248.0,
-                rail_icons: false,
-                margin: 36.0,
-                h1: 30.0,
-                radius: 12.0,
-                row_h: 46.0,
-                motion: true,
-                stacked: true,
-                soft: true,
-                hero: false,
-                flow: true,
+    /// The sidebar's two widths.
+    pub const RAIL_LABELLED: f32 = 200.0;
+    pub const RAIL_ICONS: f32 = 64.0;
+
+    pub fn of(theme: crate::look::ThemeChoice, rail_icons: bool) -> Look {
+        let bold = theme.bold();
+        Look {
+            title_h: 48.0,
+            rail_w: if rail_icons {
+                Look::RAIL_ICONS
+            } else {
+                Look::RAIL_LABELLED
             },
-            Design::Bold => Look {
-                design,
-                title_h: 44.0,
-                rail_w: 64.0,
-                rail_icons: true,
-                margin: 32.0,
-                h1: 34.0,
-                radius: 14.0,
-                row_h: 44.0,
-                motion: true,
-                stacked: false,
-                soft: false,
-                hero: true,
-                flow: false,
-            },
+            rail_icons,
+            margin: if rail_icons { 20.0 } else { 32.0 },
+            h1: 30.0,
+            radius: 12.0,
+            row_h: 46.0,
+            motion: true,
+            soft: true,
+            hero: false,
+            flow: true,
+            wash: bold,
+            outlined: bold,
         }
+    }
+
+    /// Whether the sidebar shows icons only: as the user left it, or below
+    /// [`COLLAPSE_BELOW`] while they have not chosen.
+    pub fn collapsed(saved: Option<bool>, width: f32) -> bool {
+        saved.unwrap_or(width < COLLAPSE_BELOW)
     }
 }
 
@@ -304,9 +293,61 @@ pub struct Ui<'a, 'p, 'c> {
     pub modal: bool,
     /// The window, logical px.
     pub size: (f32, f32),
+    /// The scrollbars this frame draws, for the pointer (`bars`).
+    pub bars: Vec<crate::bars::Drawn>,
+    /// Which panes' bars are hovered or held, by `bars::Pane::ALL`'s order.
+    pub bar_active: [bool; 6],
+    /// The page this frame draws.
+    pub page: crate::model::Page,
 }
 
 impl Ui<'_, '_, '_> {
+    /// Draws the scrollbar of `pane` for the view `area` (`scroll::scrollbar`: the track along
+    /// its right edge) of `content` scrolled to `offset`, and records it for the pointer (TK-4):
+    /// its thumb drags and its track pages. Thin at rest and wider while hovered or held, its
+    /// motion named `anim` in the animator; `wide` draws it wide always (the assistant's cards
+    /// and dialog). Nothing when everything fits.
+    #[allow(clippy::too_many_arguments)] // the pane, its look, and scroll::scrollbar's four
+    pub fn scrollbar(
+        &mut self,
+        pane: crate::bars::Pane,
+        anim: &'static str,
+        area: Rect,
+        content: f32,
+        view: f32,
+        offset: f32,
+        wide: bool,
+    ) -> Option<(Rect, Rect)> {
+        let bar = mdshared_ui::scroll::scrollbar(area, content, view, offset)?;
+        let (track, thumb) = bar;
+        let active = self.bar_active[crate::bars::Pane::ALL
+            .iter()
+            .position(|p| *p == pane)
+            .unwrap_or(0)];
+        if wide {
+            mdshared_ui::scroll::draw_scrollbar(self.p, &self.pal, track, thumb, true);
+        } else {
+            mdshared_ui::scroll::draw_scrollbar_animated(
+                self.p,
+                &self.pal,
+                self.cx.anim(),
+                anim,
+                track,
+                thumb,
+                active,
+            );
+        }
+        self.bars.push(crate::bars::Drawn {
+            pane,
+            bars: (Some(bar), None),
+            content,
+            view,
+            modal: self.modal,
+            page: self.page,
+        });
+        Some(bar)
+    }
+
     // -- declaring controls --
 
     /// Declares a control: it takes the pointer where `rect` is, and the keyboard when
@@ -430,21 +471,20 @@ impl Ui<'_, '_, '_> {
         y + self.p.paragraph(face, size, x, y, w, text, c)
     }
 
-    /// A page title with a secondary line beside it.
+    /// A page title with its summary beside it on one row (1.0's page header, DESIGN_1_0 "Shell
+    /// and navigation"): the summary in `muted`, on the title's baseline.
     pub fn heading(&mut self, x: f32, cy: f32, title: &str, sub_id: Id, sub: &str, max: f32) {
         let pal = self.pal;
         let h1 = self.look.h1;
-        if self.look.stacked {
-            // D1: the title, and what it counts on a line of its own under it.
-            self.p
-                .text(Face::Semibold, h1, x, cy - 7.0, title, pal.text, max);
-            if !sub.is_empty() {
-                let s = self.p.elide(Face::Ui, 13.0, sub, max);
-                self.text(sub_id, Face::Ui, 13.0, x, cy + 18.0, &s, pal.muted, max);
-            }
-            return;
-        }
         let w = self.p.text(Face::Semibold, h1, x, cy, title, pal.text, max);
+        // Over Bold's band the summary is lifted to read at 4.5 : 1 on the band's strongest
+        // tint (the band only fades to the page from there).
+        let ink = if self.look.wash && !self.hc {
+            let band = mix(pal.page, pal.accent, crate::look::BAND);
+            crate::look::legible_muted(&pal, pal.muted, band)
+        } else {
+            pal.muted
+        };
         if !sub.is_empty() {
             let room = (max - w - 14.0).max(0.0);
             let s = self.p.elide(Face::Ui, 13.0, sub, room);
@@ -455,7 +495,7 @@ impl Ui<'_, '_, '_> {
                 x + w + 14.0,
                 cy + h1 * 0.2,
                 &s,
-                pal.muted,
+                ink,
                 room,
             );
         }
@@ -797,10 +837,11 @@ impl Ui<'_, '_, '_> {
 
     // -- pieces the toolkit has no widget for --
 
-    /// The fill of a card in this design.
+    /// The fill of a card in this theme: Light and Dark a shade off the page, Bold the bar
+    /// colour (docs/DESIGN_1_0.md, "Tokens", card).
     pub fn card_fill(&self) -> Rgb {
         let pal = self.pal;
-        if self.look.soft && !self.hc {
+        if !self.look.outlined && !self.hc {
             mix(pal.page, pal.text, if pal.dark { 0.07 } else { 0.04 })
         } else if pal.dark {
             pal.bar
@@ -813,22 +854,25 @@ impl Ui<'_, '_, '_> {
         let pal = self.pal;
         let fill = self.card_fill();
         let radius = self.look.radius;
-        if self.look.soft && !self.hc {
-            // D1: no outline. A contrast theme keeps it: there a shade says nothing.
+        if !self.look.outlined && !self.hc {
+            // Light and Dark: no outline. A contrast theme keeps it: there a shade says nothing.
             self.p.rbox(r, radius, fill);
         } else {
             crate::paint::frame(self.p, r, radius, fill, pal.line);
         }
     }
 
-    /// A sunken box inside a card, for a group of facts.
+    /// A sunken box inside a card, for a group of facts: the mockup's `.well`, radius 8 with a
+    /// 1 DIP `line` edge in every theme, the page's colour in Light and the field's in Dark and
+    /// Bold (`.window.dark .well`).
     pub fn well(&mut self, r: Rect) {
         let pal = self.pal;
-        if self.look.soft && !self.hc {
-            self.p.rbox(r, 8.0, pal.page);
+        let fill = if pal.dark && !self.hc {
+            pal.field
         } else {
-            crate::paint::frame(self.p, r, 6.0, pal.page, pal.line);
-        }
+            pal.page
+        };
+        crate::paint::frame(self.p, r, 8.0, fill, pal.line);
     }
 
     pub fn divider(&mut self, x: f32, y: f32, w: f32) {

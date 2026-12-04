@@ -8,9 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::a11y::{self, accesskit};
-use mdshared_ui::controls::number::Outcome as NumOutcome;
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::dropdown::Outcome as DdOutcome;
 use mdshared_ui::focus::Focus;
@@ -19,6 +17,7 @@ use mdshared_ui::host::{App, Button, Cx, Event, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::palette::{Entry, Outcome as PaletteOutcome, Palette as CommandPalette};
 use mdshared_ui::platform;
+use mdshared_ui::rail::Outcome as RailOutcome;
 use mdshared_ui::rows::Nav;
 use mdshared_ui::scroll;
 use mdshared_ui::segments;
@@ -31,25 +30,20 @@ use purge_ui_model::programs::strings as program_strings;
 use purge_ui_model::programs::{Filter, ProgramCommand};
 
 use crate::link::{Link, Source};
-use crate::look::{Choice, Design, Preset, ThemeChoice, Transition};
+use crate::look::{Choice, Preset, ThemeChoice};
 use crate::markers::{self, BenchUntil};
 use purge_ui_model::keep::KeepRefused;
 use purge_ui_model::leftovers::LeftoversPhase;
 
 use crate::model::DeleteFlyout;
-use crate::model::{Model, Page, Programs, SortKey, Tab};
+use crate::model::{Dest, Model, Page, Programs, SortKey, Tab};
 use crate::prefs::{Prefs, Store};
-use crate::screens::{self, NAV, nav_id};
+use crate::screens::{self, nav_id};
 use crate::script::Script;
 use crate::ui::{Ctl, Id, Key, Look, Role, SCOPE, Ui, id};
-use crate::view::{
-    DD_ALL, DD_BACKDROP, DD_PRESET, DD_RESTORE, DD_SORT, DD_TRANSITION, EDIT_LABELS, LOOK_CHOICE,
-    THEME_CHOICE, Toast, View,
-};
-use crate::winplace::Placer;
-// UI-FULLFROST.
-use crate::view::DD_COVERS;
 use crate::view::{DD_AFTER, DD_PREF_RESTORE};
+use crate::view::{DD_ALL, DD_RESTORE, DD_SORT, EDIT_LABELS, THEME_CHOICE, Toast, View};
+use crate::winplace::Placer;
 
 mod assist;
 
@@ -96,6 +90,10 @@ pub struct Options {
     pub level: Option<purge_ui_model::level::LevelBar>,
 }
 
+/// The short lists of `Role::Item`s the accessibility tree gathers under a list box: the
+/// items' id name, and the list's name.
+const ITEM_LISTS: [(&str, &str); 1] = [("SettingsSection", "Settings sections")];
+
 /// One row of tabs while the accessibility tree is built: its tabs so far and the rectangle
 /// around them.
 struct TabRow {
@@ -136,6 +134,9 @@ pub struct PurgeApp {
     pub focus: Focus<Id>,
     /// The controls the last frame declared.
     pub ctls: Vec<Ctl>,
+    /// The scrollbars the last frame drew, and the mouse on them (TK-4, `bars`).
+    pub bars_drawn: Vec<crate::bars::Drawn>,
+    pub bar_ptrs: crate::bars::Pointers,
     pub hover: Option<Id>,
     pub pressed: Option<Id>,
     /// The control the open overlay's focus scope started on (which dialog it was opened for).
@@ -206,13 +207,9 @@ pub struct PurgeApp {
     /// For the walk: whether `paint`'s boxes and gradients came out as the toolkit's, checked
     /// on the first frame.
     pub paint_check: Option<Result<usize, String>>,
-    /// UI-FULLFROST: the keys of the look in force and what they were made for.
-    glass_keys: Option<(
-        Palette,
-        crate::glass::GlassPrefs,
-        crate::look::Design,
-        crate::glass::Keys,
-    )>,
+    /// UI-FULLFROST: the keys of the look in force and what they were made for (the palette,
+    /// Bold's wash).
+    glass_keys: Option<(Palette, bool, crate::glass::Keys)>,
     /// The folder the Windows folder dialog of a forced removal chose (M4 F2), handed over from
     /// the dialog's thread: `Some(None)` when it was cancelled.
     picked_folder: std::sync::Arc<std::sync::Mutex<Option<Option<PathBuf>>>>,
@@ -226,6 +223,16 @@ pub struct PurgeApp {
 
 /// The folder field of a forced removal (M4 F2).
 const FORCE_PATH: Id = screens::FORCE_PATH;
+
+/// The old pages' names in the palette, as aliases of their places now: the entry's number, its
+/// name and where it goes (docs/DESIGN_1_0.md: Queue, Leftovers, History & undo and Quarantine
+/// stay search aliases).
+const PAGE_ALIASES: [(u32, &str, &str); 4] = [
+    (4, "Queue", "Uninstall"),
+    (5, "Leftovers", "Uninstall"),
+    (6, "History & undo", "History"),
+    (7, "Quarantine", "History"),
+];
 
 /// "Always keep" (M4 F6) when `keep.json` could not be read: it is left as it is.
 const KEEP_UNREADABLE: &str = "keep.json could not be read, so Purge keeps it as it is and makes no rule. Fix or delete the file to make rules again.";
@@ -264,7 +271,12 @@ impl PurgeApp {
             move |id| probe(id),
             o.prefs.records_bar_seen || o.script,
         );
-        model.page = o.page;
+        // The old Leftovers page is the Uninstall page's review (`go`).
+        model.page = if o.page == Page::Leftovers {
+            Page::Pipeline
+        } else {
+            o.page
+        };
         model.level = o.level;
         // The Leftovers page applies Always keep rules and sends their digests when binding a plan.
         let keep = o.keep.load();
@@ -290,6 +302,8 @@ impl PurgeApp {
             view,
             focus: Focus::new(),
             ctls: Vec::new(),
+            bars_drawn: Vec::new(),
+            bar_ptrs: crate::bars::Pointers::new(),
             hover: None,
             pressed: None,
             scope_start: None,
@@ -388,7 +402,8 @@ impl PurgeApp {
             None
         };
         cx.set_dark(dark);
-        let backdrop = tokens::allowed_backdrop(self.model.prefs.backdrop, hc);
+        let backdrop =
+            tokens::allowed_backdrop(crate::look::backdrop(self.model.prefs.backdrop), hc);
         cx.set_backdrop(backdrop, &self.pal);
         cx.request_redraw_all();
     }
@@ -399,32 +414,22 @@ impl PurgeApp {
             return;
         }
         let old = self.model.prefs;
-        let looks = (prefs.design, prefs.preset, prefs.theme, prefs.backdrop)
-            != (old.design, old.preset, old.theme, old.backdrop);
+        let looks =
+            (prefs.preset, prefs.theme, prefs.backdrop) != (old.preset, old.theme, old.backdrop);
         // Only what changed is written over the saved settings: what the command line chose
         // for this run stays this run's.
         let s = &mut self.saved;
-        if prefs.design != old.design {
-            s.design = prefs.design;
-        }
         if prefs.preset != old.preset {
             s.preset = prefs.preset;
         }
         if prefs.theme != old.theme {
             s.theme = prefs.theme;
         }
-        if prefs.transition != old.transition {
-            s.transition = prefs.transition;
-        }
         if prefs.backdrop != old.backdrop {
             s.backdrop = prefs.backdrop;
         }
-        // UI-FULLFROST: each of the backdrop's two settings on its own.
-        if prefs.glass.covers != old.glass.covers {
-            s.glass.covers = prefs.glass.covers;
-        }
-        if prefs.glass.strength != old.glass.strength {
-            s.glass.strength = prefs.glass.strength;
+        if prefs.sidebar_icons != old.sidebar_icons {
+            s.sidebar_icons = prefs.sidebar_icons;
         }
         // M4-SETTINGS.
         if prefs.prefer_quiet != old.prefer_quiet {
@@ -457,14 +462,6 @@ impl PurgeApp {
         cx.request_redraw_all();
     }
 
-    pub fn set_design(&mut self, cx: &mut Cx<'_, ()>, design: Design) {
-        let p = Prefs {
-            design,
-            ..self.model.prefs
-        };
-        self.set_prefs(cx, p);
-    }
-
     pub fn set_preset(&mut self, cx: &mut Cx<'_, ()>, preset: Preset) {
         let p = Prefs {
             preset,
@@ -473,7 +470,7 @@ impl PurgeApp {
         self.set_prefs(cx, p);
     }
 
-    pub fn set_backdrop(&mut self, cx: &mut Cx<'_, ()>, backdrop: Backdrop) {
+    pub fn set_backdrop(&mut self, cx: &mut Cx<'_, ()>, backdrop: bool) {
         let p = Prefs {
             backdrop,
             ..self.model.prefs
@@ -489,16 +486,22 @@ impl PurgeApp {
         self.set_prefs(cx, p);
     }
 
-    /// A new transition also plays itself in the Settings page's preview.
-    pub fn set_transition(&mut self, cx: &mut Cx<'_, ()>, transition: Transition) {
+    /// The sidebar's collapse control: icons only, or labels; remembered from now on. The
+    /// selection stays, and the keyboard stays on the control.
+    pub fn toggle_sidebar(&mut self, cx: &mut Cx<'_, ()>) {
+        let now = self.look_at(cx.size().0).rail_icons;
         let p = Prefs {
-            transition,
+            sidebar_icons: Some(!now),
             ..self.model.prefs
         };
-        if p != self.model.prefs {
-            self.view.preview_b = !self.view.preview_b;
-        }
         self.set_prefs(cx, p);
+    }
+
+    /// The shell's measures at a window `width` wide (DIP): the theme's, with the sidebar as the
+    /// user left it or, while they have not chosen, collapsed below 1200 (`ui::Look`).
+    pub fn look_at(&self, width: f32) -> Look {
+        let prefs = &self.model.prefs;
+        Look::of(prefs.theme, Look::collapsed(prefs.sidebar_icons, width))
     }
 
     /// Opens `THIRD-PARTY-NOTICES.txt` beside Purge.exe (the setup installs it there) with the
@@ -543,9 +546,11 @@ impl PurgeApp {
         if !self.view.page_tx.running() || self.overlay() || self.view.dds.open().is_some() {
             return false;
         }
-        let lk = Look::of(self.model.prefs.design);
         let (w, h) = cx.size();
-        x >= lk.rail_w && y >= lk.title_h && x < w && y < h
+        let lk = self.look_at(w);
+        let rail_w = self.view.shown_rail.unwrap_or(lk.rail_w);
+        // The page's part of the content card: the status strip under it is chrome.
+        x >= rail_w && y >= lk.title_h && x < w && y < h - screens::STRIP_H
     }
 
     /// Whether the page the switch lays declared `id` (no switch: no page held).
@@ -570,12 +575,14 @@ impl PurgeApp {
     }
 
     /// The control under a point: the last declared wins, and while something is open over the
-    /// page only its own controls answer.
+    /// page only its own controls answer. Text takes no pointer, but for the sidebar's labels
+    /// and tooltip, which hold themselves under the pointer and cover the page.
     fn hit(&self, x: f32, y: f32) -> Option<&Ctl> {
         let overlay = self.overlay();
         self.ctls.iter().rev().find(|c| {
             !c.disabled
-                && !matches!(c.role, Role::Text | Role::Progress(_))
+                && (screens::holds_pointer(c.id)
+                    || !matches!(c.role, Role::Text | Role::Progress(_)))
                 && c.rect.contains(x, y)
                 && (c.modal || !overlay)
         })
@@ -630,7 +637,7 @@ impl PurgeApp {
         }
     }
 
-    fn close_dropdowns(&mut self) -> bool {
+    pub(crate) fn close_dropdowns(&mut self) -> bool {
         let mut any = false;
         for dd in DD_ALL {
             if let Some(d) = self.view.dds.get(dd) {
@@ -641,13 +648,13 @@ impl PurgeApp {
     }
 
     /// Lets go of every press in hand with no change where the pointer is: the button pressed,
-    /// the strength slider's thumb (it follows `pressed`), the list's scroll thumb, the
+    /// every pane's scrollbar (its thumb or its paging track), the
     /// drop-downs, the palette (its rows, its scroll bar, its query box and the box's menu) and
     /// the search field (its drag and its menu). For a press the window lost, and a press passed
     /// over on a page coming in. True when anything was held.
     fn let_go(&mut self) -> bool {
         let mut ended = self.pressed.take().is_some();
-        ended |= self.view.list.drag.take().is_some();
+        ended |= self.bar_ptrs.cancel();
         for dd in DD_ALL {
             if let Some(d) = self.view.dds.get(dd) {
                 ended |= d.cancel();
@@ -661,12 +668,130 @@ impl PurgeApp {
         // M4 F2: the folder field of a forced removal.
         let dragging = self.view.force_input.is_dragging();
         ended |= self.view.force_input.cancel() || dragging;
-        // The backdrop strength's number: its text field and a held step button.
-        let dragging = self.view.strength_input.is_dragging();
-        ended |= self.view.strength_input.cancel() || dragging;
-        ended |= self.view.strength_num.cancel_press();
         ended |= self.view.assist.cancel();
         ended
+    }
+
+    /// Gives one event to the pointers of the scrollbars the last frame drew (TK-4,
+    /// `scroll::BarPointer`): a press on a thumb takes it and a drag moves the pane at once, a
+    /// press on a track pages it towards the press and, held, repeats on the bar's timer, and a
+    /// lost press, the window's focus going or a new scale let go. True when the event was a
+    /// bar's (`BarOutcome::over`): it reaches nothing under the bar, and the row under the
+    /// pointer is no longer hot. A bar is live while what it was drawn in takes the pointer: a
+    /// page's bars not while a dialog, the palette or a drop-down's menu is open over them, or
+    /// once the page it was drawn on is gone; the bars of what is open over the page while it
+    /// is (`Drawn::modal`). One that is not lets go of whatever it held.
+    fn bar_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        use crate::bars::Pane;
+        use mdshared_ui::viewport::Viewport;
+        if !matches!(
+            event,
+            Event::Press { .. }
+                | Event::Release { .. }
+                | Event::PointerMove { .. }
+                | Event::PointerLeave
+                | Event::Focus(false)
+                | Event::PressLost { .. }
+                | Event::Scale(_)
+        ) {
+            return false;
+        }
+        let mut taken = false;
+        for pane in Pane::ALL {
+            let live = self.live_bar(pane);
+            let ptr = self.bar_ptrs.get_mut(pane);
+            let Some(d) = live else {
+                if ptr.cancel() {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+                continue;
+            };
+            let scroll = pane_scroll(&mut self.view, pane);
+            let mut vp = Viewport::new((0.0, f64::from(d.content)), (0.0, f64::from(d.view)));
+            vp.offset.1 = scroll.target_f64();
+            let out = ptr.input_event(cx, &mut vp, d.bars, event);
+            if out.scrolled {
+                let to = vp.at().1;
+                if ptr.dragging().is_some() {
+                    scroll.jump_to(to, d.content, d.view);
+                } else {
+                    scroll.scroll_to(to, d.content, d.view);
+                }
+            }
+            if out.redraw() {
+                self.view.page_dirty = true;
+            }
+            taken |= out.over;
+        }
+        if taken && matches!(event, Event::PointerMove { .. }) {
+            // The pointer is on a bar (or drags one): nothing beneath it is hot.
+            if self.hover.is_some() || self.view.list.hot.is_some() {
+                self.hover = None;
+                self.view.list.hot = None;
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+            }
+            cx.set_cursor(Cursor::Default);
+        }
+        if taken && let Event::PointerMove { x, y } = event {
+            self.pointer = (*x, *y);
+        }
+        taken
+    }
+
+    /// The bar of `pane` the last frame drew, while it is live (`bar_event`): not under the
+    /// palette or a drop-down's menu, a page's bar only while no dialog is over it and its page
+    /// is still the one shown, a dialog's only while a dialog is open.
+    fn live_bar(&self, pane: crate::bars::Pane) -> Option<crate::bars::Drawn> {
+        let popup = self.view.palette.is_some() || self.view.dds.open().is_some();
+        let overlay = self.overlay();
+        let page = self.model.page;
+        self.bars_drawn
+            .iter()
+            .rev()
+            .find(|d| d.pane == pane)
+            .copied()
+            .filter(|d| {
+                !popup
+                    && (if overlay {
+                        d.modal
+                    } else {
+                        !d.modal && d.page == page
+                    })
+            })
+    }
+
+    /// Answers a bar's repeat timer (a held track pages again). True when `name` was one. A
+    /// bar no longer live (`live_bar`: a popup or dialog opened, or the page changed while the
+    /// track was held) lets go instead of paging what is now there.
+    fn bar_timer(&mut self, cx: &mut Cx<'_, ()>, name: &str) -> bool {
+        use crate::bars::Pane;
+        use mdshared_ui::viewport::Viewport;
+        let Some(pane) = Pane::ALL.into_iter().find(|p| p.timer() == name) else {
+            return false;
+        };
+        let Some(d) = self.live_bar(pane) else {
+            if self.bar_ptrs.get_mut(pane).cancel() {
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+            }
+            return true;
+        };
+        let scroll = pane_scroll(&mut self.view, pane);
+        let mut vp = Viewport::new((0.0, f64::from(d.content)), (0.0, f64::from(d.view)));
+        vp.offset.1 = scroll.target_f64();
+        let out = self
+            .bar_ptrs
+            .get_mut(pane)
+            .on_timer(cx, &mut vp, d.bars, name);
+        if out.scrolled {
+            scroll.scroll_to(vp.at().1, d.content, d.view);
+        }
+        if out.redraw() {
+            self.view.page_dirty = true;
+        }
+        true
     }
 
     /// Whether the force-remove dialog is the one shown (no other dialog over it).
@@ -729,150 +854,6 @@ impl PurgeApp {
             }
             FieldOutcome::Edited => self.model.flow_force_edited(),
             _ => {}
-        }
-        cx.request_redraw_all();
-        true
-    }
-
-    /// Whether the backdrop strength's number takes the pointer and the keys now: drawn usable
-    /// on the Settings page, nothing open over it.
-    fn strength_live(&self) -> bool {
-        self.model.page == Page::Settings
-            && self.view.strength_field.is_some()
-            && !self.overlay()
-            && self.view.palette.is_none()
-            && self.view.dds.open().is_none()
-    }
-
-    /// What the number box's model answered: a new value applies at once, as the slider's does.
-    fn strength_outcome(&mut self, cx: &mut Cx<'_, ()>, o: NumOutcome) {
-        if let NumOutcome::Changed(v) = o {
-            self.set_strength(cx, v.round().clamp(0.0, 100.0) as u8);
-        }
-        cx.request_redraw_all();
-    }
-
-    /// Commits typed text once the keyboard has left the number box, as the toolkit asks
-    /// (`NumberField::commit` on blur).
-    fn strength_blur(&mut self, cx: &mut Cx<'_, ()>) {
-        if !self.focus.is_focused(screens::STRENGTH_VALUE) && !self.view.strength_num.is_committed()
-        {
-            let o = self.view.strength_num.commit();
-            self.strength_outcome(cx, o);
-        }
-    }
-
-    /// Gives one event to the backdrop strength's number box: its step buttons, its number keys
-    /// (the arrows, Page Up and Down, Enter, Escape) and the wheel while it has the keyboard go
-    /// to the `NumberField`; the rest of the text editing to its `FieldInput` (AGENTS.md rule
-    /// 2), as [`Self::force_event`] does. True when it took the event.
-    fn strength_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
-        use mdshared_ui::controls::number::Hit;
-        let Some((r, area)) = self.view.strength_field else {
-            return false;
-        };
-        if !self.strength_live() {
-            let held = self.view.strength_num.cancel_press();
-            if self.view.strength_input.cancel() || held {
-                cx.request_redraw_all();
-            }
-            return false;
-        }
-        let focused = self.focus.is_focused(screens::STRENGTH_VALUE);
-        match event {
-            Event::PointerMove { x, y } => {
-                let hover = self.view.strength_num.hit(r, *x, *y);
-                if hover != self.view.strength_hover {
-                    self.view.strength_hover = hover;
-                    self.view.page_dirty = true;
-                    cx.request_redraw_all();
-                }
-            }
-            Event::Press {
-                x,
-                y,
-                button: Button::Left,
-                ..
-            } if self.view.strength_num.buttons_rect(r).contains(*x, *y) => {
-                self.pointer = (*x, *y);
-                self.close_dropdowns();
-                self.focus.pointer_used();
-                self.focus.focus(screens::STRENGTH_VALUE);
-                self.pressed = None;
-                let (_, o) = self.view.strength_num.press(r, *x, *y);
-                self.strength_outcome(cx, o);
-                return true;
-            }
-            Event::Release {
-                button: Button::Left,
-                ..
-            } if self.view.strength_num.held() != Hit::Outside => {
-                self.view.strength_num.release();
-                cx.request_redraw_all();
-                return true;
-            }
-            Event::Wheel { dy, .. }
-                if focused && r.contains(self.pointer.0, self.pointer.1) && *dy != 0.0 =>
-            {
-                let o = self.view.strength_num.wheel(dy.signum());
-                self.strength_outcome(cx, o);
-                return true;
-            }
-            Event::Key(k) if focused => {
-                let number_key = matches!(
-                    k.name,
-                    Some(
-                        KeyName::Up
-                            | KeyName::Down
-                            | KeyName::PageUp
-                            | KeyName::PageDown
-                            | KeyName::Enter
-                            | KeyName::Escape
-                    )
-                );
-                if number_key && !self.view.strength_input.menu_open() {
-                    let name = k.name.clone().unwrap_or(KeyName::Escape);
-                    match self
-                        .view
-                        .strength_num
-                        .key(&name, k.mods, None, false, k.repeat)
-                    {
-                        NumOutcome::Unused => {}
-                        o => {
-                            self.focus.key_used();
-                            self.strength_outcome(cx, o);
-                            return true;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let v = &mut self.view;
-        let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
-        let o = v
-            .strength_input
-            .event(cx, v.strength_num.field_mut(), gfx, area, focused, event);
-        if !o.taken() {
-            return false;
-        }
-        match event {
-            Event::PointerMove { x, y } => {
-                let cursor = v.strength_input.cursor_at(area, (*x, *y));
-                cx.set_cursor(cursor.unwrap_or(Cursor::Default));
-                self.pointer = (*x, *y);
-            }
-            Event::Press { x, y, .. } => {
-                self.pointer = (*x, *y);
-                self.close_dropdowns();
-                self.focus.pointer_used();
-                self.pressed = None;
-            }
-            Event::Key(_) => self.focus.key_used(),
-            _ => {}
-        }
-        if let FieldOutcome::Focus = o {
-            self.focus.focus(screens::STRENGTH_VALUE);
         }
         cx.request_redraw_all();
         true
@@ -1013,7 +994,23 @@ impl PurgeApp {
 
     // ---- what a control does -----------------------------------------------------------------
 
+    /// The Programs page's own "Filter this list" field, its text selected (it has no shortcut:
+    /// Ctrl+F is the title row's search).
+    pub fn focus_filter(&mut self) {
+        self.go(Page::Programs);
+        self.focus.focus(SEARCH);
+        self.view.search.select_all();
+    }
+
+    /// Opens `page`. The old Leftovers page is the Uninstall page's last step: it opens the
+    /// current review there, or Uninstall's idle state (docs/DESIGN_1_0.md, "Shell and
+    /// navigation"). Nothing of the run, the queue, the ticks or a selected point changes.
     pub fn go(&mut self, page: Page) {
+        let page = if page == Page::Leftovers {
+            Page::Pipeline
+        } else {
+            page
+        };
         if self.model.page != page {
             self.model.page = page;
             self.close_dropdowns();
@@ -1054,8 +1051,9 @@ impl PurgeApp {
             return;
         }
         let n = id.1 as usize;
-        if let Some((page, _)) = NAV.iter().find(|(_, name)| *name == id.0) {
-            self.go(*page);
+        if let Some(dest) = screens::nav_dest(id.0) {
+            self.go(dest.page());
+            self.view.rail_tip_hidden = None;
             cx.request_redraw_all();
             return;
         }
@@ -1307,7 +1305,7 @@ impl PurgeApp {
                 self.go(to);
             }
             "OpenHistory" => self.go(Page::History),
-            "OpenVault" => self.go(Page::Quarantine),
+            "OpenVault" | "OpenStorage" => self.go(Page::Quarantine),
 
             // History and Quarantine (UI-PAGES2).
             name if self.pages_activate(cx, name, n) => {}
@@ -1325,9 +1323,13 @@ impl PurgeApp {
                 "Purge sends nothing and has nothing to send: there is no switch.",
             ),
             "OpenQuarantine" => self.go(Page::Quarantine),
-            // The segmented rows of Theme and Look: option n (from 1) of the choice's list.
+            // The sidebar's collapse control: the keyboard stays on it.
+            "NavCollapse" => self.toggle_sidebar(cx),
+            // The segmented row of Theme: option n (from 1) of the choice's list.
             THEME_CHOICE if n > 0 => self.set_theme(cx, ThemeChoice::at(n - 1)),
-            LOOK_CHOICE if n > 0 => self.set_design(cx, Design::at(n - 1)),
+            "BackdropSwitch" => self.set_backdrop(cx, !self.model.prefs.backdrop),
+            // The Settings page's index: its section into view.
+            "SettingsSection" if n > 0 => self.view.settings_section = Some(n - 1),
             // M4-SETTINGS: the switches.
             "PrefQuietSwitch" => {
                 let p = Prefs {
@@ -1371,10 +1373,10 @@ impl PurgeApp {
             "RecordBarClose" => self.model.records.page.close_notice(),
             "ThirdPartyNoticesLink" => self.open_notices(cx),
             "ColourSwatch" => self.set_preset(cx, Preset::at(n.saturating_sub(1))),
-            "PreviewTransition" => self.view.preview_b = !self.view.preview_b,
             "MarkersExpander" => {
                 self.model.settings.markers_open = !self.model.settings.markers_open
             }
+            // The title row's search field (TK-23 seam): the palette until plan step 6.
             "PaletteButton" | "CommandField" => self.open_palette(),
             _ => {}
         }
@@ -1390,11 +1392,6 @@ impl PurgeApp {
                     self.sort_changed();
                 }
             }
-            DD_TRANSITION => self.set_transition(cx, Transition::at(i)),
-            DD_PRESET => self.set_preset(cx, Preset::at(i)),
-            DD_BACKDROP => self.set_backdrop(cx, Backdrop::at(i)),
-            // UI-FULLFROST.
-            DD_COVERS => self.set_covers(cx, crate::look::Covers::at(i)),
             DD_RESTORE => self.model.flow_restore_point(i.min(2)),
             // M4-SETTINGS.
             DD_PREF_RESTORE => {
@@ -1424,20 +1421,20 @@ impl PurgeApp {
         // AGENTS rule 4: the query box's edit menu speaks the app's words.
         p.set_edit_labels(EDIT_LABELS);
         p.set_placeholder("Type a command or a page");
-        p.set_groups(vec![
-            (0, "Go to".to_string()),
-            (1, "Do".to_string()),
-            (2, "Look".to_string()),
-        ]);
-        let mut entries: Vec<Entry> = Page::ALL
+        p.set_groups(vec![(0, "Go to".to_string()), (1, "Do".to_string())]);
+        // The four places, Ctrl+1 to Ctrl+4, and the old pages' names as aliases of where they
+        // live now (docs/DESIGN_1_0.md, "Shell and navigation").
+        let mut entries: Vec<Entry> = Dest::ALL
             .iter()
-            .enumerate()
-            .map(|(i, page)| {
-                Entry::new(i as u32, page.title())
+            .map(|d| {
+                Entry::new(d.index() as u32, d.title())
                     .group(0)
-                    .hint(format!("Ctrl+{}", i + 1))
+                    .hint(d.shortcut())
             })
             .collect();
+        for (no, alias, place) in PAGE_ALIASES {
+            entries.push(Entry::new(no, alias).group(0).hint(place));
+        }
         let n = self.model.programs.sel.len();
         entries.push(
             Entry::new(20, format!("Uninstall the {n} selected\u{2026}"))
@@ -1445,7 +1442,7 @@ impl PurgeApp {
                 .hint("Del")
                 .enabled(n > 0),
         );
-        entries.push(Entry::new(21, "Search programs").group(1).hint("Ctrl+F"));
+        entries.push(Entry::new(21, "Filter the programs list").group(1));
         let c = &self.model.programs.view.commands;
         entries.push(
             Entry::new(26, "Open install folder")
@@ -1473,10 +1470,8 @@ impl PurgeApp {
         );
         entries.push(Entry::new(23, "Theme: light").group(1));
         entries.push(Entry::new(24, "Theme: dark").group(1));
-        entries.push(Entry::new(25, "Theme: use system setting").group(1));
-        for (i, d) in Design::ALL.iter().enumerate() {
-            entries.push(Entry::new(10 + i as u32, format!("Look: {}", d.title())).group(2));
-        }
+        entries.push(Entry::new(25, "Theme: use Windows setting").group(1));
+        entries.push(Entry::new(31, "Theme: bold").group(1));
         p.set_entries(entries);
         // The toolkit writes "Enter to choose  Esc to close" at the right of the footer itself.
         // It has room for about thirty characters before it is cut short.
@@ -1488,32 +1483,36 @@ impl PurgeApp {
     fn run_command(&mut self, cx: &mut Cx<'_, ()>, command: u32) {
         self.view.palette = None;
         match command {
-            // Like Ctrl+1..6: focus goes with the page, so no ring stays on the page just left.
-            0..=5 => {
-                let page = Page::ALL[command as usize];
-                self.go(page);
+            // Like Ctrl+1..4: focus goes with the page, so no ring stays on the page just left.
+            0..=3 => {
+                let dest = Dest::ALL[command as usize];
+                self.go(dest.page());
                 // The palette's scope is closed first, or closing it later would put the
                 // keyboard back where it was before the palette opened.
                 self.sync_scope();
-                self.focus.focus(nav_id(page));
+                self.focus.focus(nav_id(dest));
             }
-            10..=13 => self.set_design(cx, Design::at(command as usize - 10)),
+            // The old pages' names: where each lives now.
+            4..=7 => {
+                let page = match command {
+                    4 => Page::Pipeline,
+                    5 => Page::Leftovers,
+                    6 => Page::History,
+                    _ => Page::Quarantine,
+                };
+                self.go(page);
+                self.sync_scope();
+                self.focus.focus(nav_id(page.dest()));
+            }
             20 => {
                 self.go(Page::Programs);
                 self.ask_uninstall(cx);
             }
             21 => {
-                self.go(Page::Programs);
                 self.sync_scope();
-                self.focus.focus(SEARCH);
-                self.view.search.select_all();
+                self.focus_filter();
             }
-            // In the flow the review is part of the pipeline page while its run is still shown.
-            22 if Look::of(self.model.prefs.design).flow
-                && self.model.flow.page.target().is_some() =>
-            {
-                self.go(Page::Pipeline)
-            }
+            // The review is the Uninstall page's last step.
             22 => self.go(Page::Leftovers),
             26..=28 => {
                 self.go(Page::Programs);
@@ -1540,20 +1539,23 @@ impl PurgeApp {
                     [command as usize - 23];
                 self.set_theme(cx, theme);
             }
+            31 => self.set_theme(cx, ThemeChoice::Bold),
             _ => {}
         }
         cx.request_redraw_all();
     }
 
+    /// What the palette answered, read as the title row's search answers (TK-23 seam).
     fn palette_outcome(&mut self, cx: &mut Cx<'_, ()>, o: PaletteOutcome) {
-        match o {
-            PaletteOutcome::Chosen(c) => self.run_command(cx, c),
-            PaletteOutcome::Closed => {
+        use crate::search_bar::Outcome;
+        match crate::search_bar::outcome(o) {
+            Outcome::Run { result, .. } => self.run_command(cx, result),
+            Outcome::Closed => {
                 self.view.palette = None;
                 cx.request_redraw_all();
             }
-            PaletteOutcome::None | PaletteOutcome::Unused => {}
-            _ => cx.request_redraw_all(),
+            Outcome::None => {}
+            Outcome::Changed => cx.request_redraw_all(),
         }
     }
 
@@ -1561,25 +1563,12 @@ impl PurgeApp {
 
     fn pointer_move(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
         self.pointer = (x, y);
-        // UI-FULLFROST: the strength slider's thumb in hand follows the pointer.
-        if self.slider_drag(cx, x, y) {
-            return;
-        }
         if let Some(p) = &mut self.view.palette {
             let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
             if p.pointer_motion((x, y), cx.now(), gfx) {
                 cx.request_redraw_all();
             }
             cx.set_cursor(p.cursor_at((x, y)).unwrap_or(Cursor::Default));
-            return;
-        }
-        if let Some(grip) = self.view.list.drag {
-            if let Some((track, thumb)) = self.view.list.bar {
-                let l = &mut self.view.list;
-                let to = scroll::offset_for_thumb(track, thumb.h, y - grip, l.content(), l.area.h);
-                l.scroll.jump_to(to, l.content(), l.area.h);
-                cx.request_redraw_all();
-            }
             return;
         }
         if let Some(open) = self.view.dds.open()
@@ -1611,23 +1600,12 @@ impl PurgeApp {
         } else {
             None
         };
-        let bar = over_list
-            && self
-                .view
-                .list
-                .bar
-                .is_some_and(|(track, _)| x >= track.x - 4.0);
-        if hover != self.hover || row != self.view.list.hot || bar != self.view.list.bar_hot {
-            if row != self.view.list.hot
-                || bar != self.view.list.bar_hot
-                || self.on_page(hover)
-                || self.on_page(self.hover)
-            {
+        if hover != self.hover || row != self.view.list.hot {
+            if row != self.view.list.hot || self.on_page(hover) || self.on_page(self.hover) {
                 self.view.page_dirty = true;
             }
             self.hover = hover;
-            self.view.list.hot = if bar { None } else { row };
-            self.view.list.bar_hot = bar;
+            self.view.list.hot = row;
             cx.request_redraw_all();
         }
         cx.set_cursor(match hit {
@@ -1657,7 +1635,7 @@ impl PurgeApp {
         }
         let Some(c) = self.hit(x, y).cloned() else {
             // The title row: drag the window, or maximize it on a double click.
-            if y < Look::of(self.model.prefs.design).title_h && !self.overlay() {
+            if y < self.look_at(cx.size().0).title_h && !self.overlay() {
                 if clicks == 2 {
                     cx.title_double_click();
                 } else {
@@ -1677,30 +1655,14 @@ impl PurgeApp {
                     d.press(c.rect, x, y);
                 }
             }
-            // UI-FULLFROST.
-            Role::Slider(_) => {
-                self.slider_drag(cx, x, y);
-            }
             // The search field's own presses are its input's (`search_event`), before this.
             _ => {}
         }
     }
 
     fn press_list(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
+        // A press on the list's scrollbar was the bar's (`bar_event`), before this.
         let l = &mut self.view.list;
-        if let Some((track, thumb)) = l.bar
-            && x >= track.x - 4.0
-        {
-            if thumb.contains(x, y) || (y >= thumb.y && y <= thumb.bottom()) {
-                l.drag = Some(y - thumb.y);
-            } else {
-                // A press on the track goes a page towards it.
-                let page = l.area.h - l.row_h;
-                let by = if y < thumb.y { -page } else { page };
-                l.scroll.scroll_by(by, l.content(), l.area.h);
-            }
-            return;
-        }
         let mods = self.fake_mods.unwrap_or(cx.mods());
         match l.row_at(x, y) {
             Some(row) => {
@@ -1725,7 +1687,6 @@ impl PurgeApp {
             let o = p.pointer_release((x, y), cx.now(), gfx);
             return self.palette_outcome(cx, o);
         }
-        self.view.list.drag = None;
         let Some(pressed) = self.pressed.take() else {
             return;
         };
@@ -1863,6 +1824,13 @@ impl PurgeApp {
                     self.model.flow_force_close();
                 } else if self.model.assist.dialog.is_some() {
                     self.assist_close_dialog(cx, false);
+                } else if let Some(t) = self.view.rail_tip_shown {
+                    // A collapsed sidebar row's label, under the pointer or the ring, goes
+                    // first (WCAG 1.4.13: dismissable without moving either).
+                    self.view.rail_tip_hidden = Some(t);
+                } else if let Some(t) = self.view.swatch_tip_shown {
+                    // An accent swatch's name, the same.
+                    self.view.swatch_tip_hidden = Some(t);
                 } else if self.focus.is_focused(SEARCH) {
                     if self.view.search.is_empty() {
                         self.focus.focus(LIST);
@@ -1881,24 +1849,32 @@ impl PurgeApp {
                 return;
             }
             KeyName::Tab if !mods.ctrl && !mods.alt => {
+                let from = self.focus.focused();
                 self.focus.tab(mods.shift);
+                // A sidebar label Esc dismissed on keyboard focus shows again once the keyboard
+                // comes back to its row (unless the pointer still rests on it).
+                if from.is_some()
+                    && self.view.rail_tip_hidden == from
+                    && self.focus.focused() != from
+                    && self.hover != from
+                {
+                    self.view.rail_tip_hidden = None;
+                }
                 return;
             }
             _ => {}
         }
         if !self.overlay() && mods.ctrl && !mods.alt && !mods.shift {
             match name {
-                KeyName::Char('f') => {
-                    self.go(Page::Programs);
-                    self.focus.focus(SEARCH);
-                    self.view.search.select_all();
-                    return;
-                }
-                KeyName::Char('k') => return self.open_palette(),
-                KeyName::Char(c @ '1'..='6') => {
-                    let page = Page::ALL[c as usize - '1' as usize];
-                    self.go(page);
-                    self.focus.focus(nav_id(page));
+                // The title row's search, from any page (TK-23 seam: the palette until plan
+                // step 6). The Programs page's own filter has no shortcut of its own.
+                KeyName::Char('f' | 'k') => return self.open_palette(),
+                // The four places; focus goes with the page. Ctrl+5 and Ctrl+6 (the old
+                // Quarantine and Settings) have no place now.
+                KeyName::Char(c @ '1'..='4') => {
+                    let dest = Dest::ALL[c as usize - '1' as usize];
+                    self.go(dest.page());
+                    self.focus.focus(nav_id(dest));
                     return;
                 }
                 _ => {}
@@ -1950,18 +1926,34 @@ impl PurgeApp {
                     self.activate(cx, c.id);
                 }
             }
+            // The sidebar (TK-2): Up, Down, Home and End move along its rows, the collapse row
+            // last, without wrapping and without choosing (`Rail::key`). Enter or Space opens the
+            // page (the tabs below) or collapses, and Left and Right fold the collapse control
+            // (the expander below), as before.
+            Role::Tab(_) | Role::Expander(_)
+                if crate::rail::row_of(c.id).is_some()
+                    && matches!(
+                        name,
+                        KeyName::Up | KeyName::Down | KeyName::Home | KeyName::End
+                    ) =>
+            {
+                let rail = &mut self.view.rail;
+                rail.focus(crate::rail::row_of(c.id));
+                let to = (rail.key(&name) == RailOutcome::Moved)
+                    .then(|| rail.focused())
+                    .flatten()
+                    .and_then(crate::rail::ctl_of);
+                rail.focus(None);
+                if let Some(to) = to.filter(|to| *to != c.id) {
+                    // The keyboard moved it: the ring (and a collapsed row's label) shows.
+                    self.focus.focus(to);
+                    self.focus.key_used();
+                    self.view.rail_tip_hidden = None;
+                }
+            }
             Role::Tab(_) => {
-                // The rail: the arrows move along it, Enter or Space opens the page.
-                let at = NAV.iter().position(|(_, n)| *n == c.id.0);
-                match (at, &name) {
-                    (Some(i), KeyName::Down) if i + 1 < NAV.len() => {
-                        self.focus.focus(id(NAV[i + 1].1));
-                    }
-                    (Some(i), KeyName::Up) if i > 0 => {
-                        self.focus.focus(id(NAV[i - 1].1));
-                    }
-                    _ if press => self.activate(cx, c.id),
-                    _ => {}
+                if press {
+                    self.activate(cx, c.id);
                 }
             }
             Role::Item(_) => {
@@ -1982,7 +1974,9 @@ impl PurgeApp {
                         let to = at as i64 + step;
                         if to >= 0 && (to as usize) < same.len() {
                             let to = same[to as usize];
+                            // The keyboard moved it: the ring stays.
                             self.focus.focus(to);
+                            self.focus.key_used();
                             if to.0 == "Item" {
                                 // A leftover row: the arrows show it in the pane and tick
                                 // nothing; Space or Enter ticks it.
@@ -2009,8 +2003,16 @@ impl PurgeApp {
                     .map(|o| o.id)
                     .collect();
                 let at = same.iter().position(|o| *o == c.id);
-                if plain && let Some(to) = segments::selector_key(at, same.len(), &name) {
+                // A radio group: Up and Down move as Left and Right do.
+                let along = match name {
+                    KeyName::Up => KeyName::Left,
+                    KeyName::Down => KeyName::Right,
+                    _ => name.clone(),
+                };
+                if plain && let Some(to) = segments::selector_key(at, same.len(), &along) {
+                    // The keyboard moved it: the ring stays.
                     self.focus.focus(same[to]);
+                    self.focus.key_used();
                     self.activate(cx, same[to]);
                 } else if press {
                     self.activate(cx, c.id);
@@ -2028,7 +2030,6 @@ impl PurgeApp {
                 self.activate(cx, c.id);
             }
             // UI-FULLFROST.
-            Role::Slider(_) if !mods.ctrl && !mods.alt => self.slider_key(cx, c.id, &name),
             _ => {}
         }
     }
@@ -2358,6 +2359,14 @@ impl PurgeApp {
         pr.sel.cursor().hash(&mut h);
         self.view.list.offset.to_bits().hash(&mut h);
         self.focus.focused().hash(&mut h);
+        // An open popup's rows, their highlight and the palette's query change no control:
+        // while one is open the tree is built every frame (the update holds what changed only).
+        if self.view.palette.is_some()
+            || self.view.dds.open().is_some()
+            || !self.edit_menus().is_empty()
+        {
+            self.frames.hash(&mut h);
+        }
         h.finish()
     }
 
@@ -2391,13 +2400,6 @@ impl PurgeApp {
             }
             Role::Progress(f) => a11y::progress(label, &author, r, *f),
             // UI-FULLFROST.
-            Role::Slider(v) => slider_node(label, &author, r, *v, c.disabled),
-            // The strength's number box: the same range, a spin button.
-            Role::Spin(v) => {
-                let mut n = slider_node(label, &author, r, *v, c.disabled);
-                n.set_role(accesskit::Role::SpinButton);
-                n
-            }
             Role::Segment { on, .. } => {
                 let mut n = a11y::button(label, &author, r, c.disabled);
                 n.set_role(accesskit::Role::RadioButton);
@@ -2419,7 +2421,12 @@ impl PurgeApp {
 
     /// Adds what the last frame declared to the host's tree and answers the node that has the
     /// keyboard. The host begins and ends the tree.
-    fn build_tree(&self, tree: &mut a11y::Tree, title: &str, scale: f32) -> accesskit::NodeId {
+    pub(crate) fn build_tree(
+        &self,
+        tree: &mut a11y::Tree,
+        title: &str,
+        scale: f32,
+    ) -> accesskit::NodeId {
         let overlay = self.overlay();
         let mut seen: HashSet<accesskit::NodeId> = HashSet::new();
         let mut top = Vec::new();
@@ -2427,17 +2434,35 @@ impl PurgeApp {
         let mut dialog_rect: Option<Rect> = None;
         let mut focus = tree.root();
         let focused = self.focus.focused();
-        // The two rows of tabs: the rail's pages and the Programs page's filters. Each is one
-        // tab list, which is where a reader's "2 of 6" comes from.
-        let mut rows: [TabRow; 2] = [
-            TabRow::new("Pages", "NavView"),
-            TabRow::new("Show", "ProgramTabs"),
-        ];
-        // The segmented rows' radio groups (Settings: Look, Theme), in the order declared.
+        // The Programs page's filters: one tab list, which is where a reader's "2 of 4" comes
+        // from. The sidebar's pages are the rail's own tab list (`Rail::a11y`).
+        let mut rows: [TabRow; 1] = [TabRow::new("Show", "ProgramTabs")];
+        let mut rail_done = false;
+        // The segmented rows' radio groups (Settings: Theme, Accent colour), in the order
+        // declared.
         let mut radios: Vec<TabRow> = Vec::new();
+        // Short lists whose items are declared one by one: a list box each, named.
+        let mut lists: Vec<TabRow> = ITEM_LISTS
+            .iter()
+            .map(|(author, label)| TabRow::new(label, author))
+            .collect();
         for c in &self.ctls {
             let nid = a11y::id(&c.id.author());
             if !seen.insert(nid) {
+                continue;
+            }
+            if let Some(row) = crate::rail::row_of(c.id) {
+                // The sidebar (TK-2): the rail's tab list where its first row was declared, and
+                // its collapse button beside it.
+                if !rail_done {
+                    rail_done = true;
+                    top.extend(self.rail_tree(tree, overlay));
+                }
+                if focused == Some(c.id)
+                    && let Some(n) = self.view.rail.a11y_node(crate::rail::LIST_AUTHOR, row)
+                {
+                    focus = n;
+                }
                 continue;
             }
             if c.role == Role::List && c.id == LIST {
@@ -2538,8 +2563,23 @@ impl PurgeApp {
                 tree.add(nid, node);
                 continue;
             }
+            if matches!(c.role, Role::Item(_))
+                && !c.modal
+                && let Some(l) = lists.iter_mut().find(|l| l.author == c.id.0)
+            {
+                node.set_position_in_set(l.tabs.len());
+                if overlay {
+                    node.set_hidden();
+                }
+                if l.tabs.is_empty() {
+                    top.push(a11y::id(l.author));
+                }
+                l.add(nid, c.rect);
+                tree.add(nid, node);
+                continue;
+            }
             if matches!(c.role, Role::Tab(_)) && !c.modal {
-                let row = &mut rows[usize::from(screens::programs_tab(c.id).is_some())];
+                let row = &mut rows[0];
                 node.set_position_in_set(row.tabs.len());
                 if overlay {
                     node.set_hidden();
@@ -2583,6 +2623,21 @@ impl PurgeApp {
             }
             tree.add(a11y::id(row.author), n);
         }
+        for l in lists {
+            if l.tabs.is_empty() {
+                continue;
+            }
+            let mut n = accesskit::Node::new(accesskit::Role::ListBox);
+            n.set_label(l.label);
+            n.set_author_id(l.author);
+            n.set_bounds(a11y::bounds(l.rect));
+            n.set_size_of_set(l.tabs.len());
+            n.set_children(l.tabs);
+            if overlay {
+                n.set_hidden();
+            }
+            tree.add(a11y::id(l.author), n);
+        }
         for g in radios {
             let mut n = accesskit::Node::new(accesskit::Role::RadioGroup);
             n.set_label(g.label);
@@ -2596,6 +2651,8 @@ impl PurgeApp {
             }
             tree.add(a11y::id(g.author), n);
         }
+        // TK-5: what is open over the page, as nodes a reader reads and a client chooses from.
+        focus = self.popup_tree(tree, &mut top, &mut inside, focus);
         if !inside.is_empty() {
             let what = if let Some(c) = &self.model.flow.confirm {
                 c.dialog.title.clone()
@@ -2620,20 +2677,245 @@ impl PurgeApp {
         focus
     }
 
+    /// The sidebar's nodes (TK-2): the rail's tab list, each tab with the AutomationId the rig
+    /// finds it by (`NavPrograms`, `NavQueue`, ...), its shortcut and what its page holds
+    /// (DESIGN_1_0 "Shell and navigation": what the collapsed icon's label shows); and the
+    /// collapse row's button, named as the mockup names it, with its expanded state and the
+    /// Expand and Collapse it takes. Hidden while something is open over the page. Gives the
+    /// nodes to name in the window's children.
+    fn rail_tree(&self, tree: &mut a11y::Tree, overlay: bool) -> Vec<accesskit::NodeId> {
+        use crate::rail::{LIST_AUTHOR, NAV};
+        let rail = &self.view.rail;
+        let look = crate::rail::look(self.hc);
+        let nodes = rail.a11y(tree, "Pages", LIST_AUTHOR, self.view.rail_rows, &look);
+        for (k, (dest, name)) in NAV.iter().enumerate() {
+            if let Some(n) = rail
+                .a11y_node(LIST_AUTHOR, k as u32)
+                .and_then(|nid| tree.get_mut(nid))
+            {
+                n.set_author_id(*name);
+                n.set_keyboard_shortcut(dest.shortcut());
+                n.set_description(screens::page_status(&self.model, *dest));
+            }
+        }
+        if let Some(n) = nodes.collapse.and_then(|nid| tree.get_mut(nid)) {
+            n.set_author_id(screens::NAV_COLLAPSE.0);
+            n.set_label(crate::rail::COLLAPSE_NAME);
+            n.add_action(accesskit::Action::Expand);
+            n.add_action(accesskit::Action::Collapse);
+        }
+        let mut top = vec![nodes.list];
+        top.extend(nodes.collapse);
+        if overlay {
+            for nid in &top {
+                if let Some(n) = tree.get_mut(*nid) {
+                    n.set_hidden();
+                }
+            }
+        }
+        top
+    }
+
+    /// The window's control a node stands for: by its AutomationId, or a sidebar row's node in
+    /// the rail's tab list.
+    fn ctl_of_node(&self, node: accesskit::NodeId) -> Option<Ctl> {
+        let rail = self
+            .view
+            .rail
+            .a11y_row(crate::rail::LIST_AUTHOR, node)
+            .and_then(crate::rail::ctl_of);
+        self.ctls
+            .iter()
+            .find(|c| Some(c.id) == rail || a11y::id(&c.id.author()) == node)
+            .cloned()
+    }
+
+    /// The open popups' nodes (TK-5, `a11y`'s popup builders): a drop-down's open list, tied
+    /// to its field (which keeps the keyboard, the list's current row its active descendant);
+    /// a text field's edit menu, over everything, with nothing behind it reachable and its
+    /// current row the focus; and the command palette, a modal card whose query box keeps the
+    /// keyboard, with nothing behind it reachable. Gives the focus the frame ends with.
+    fn popup_tree(
+        &self,
+        tree: &mut a11y::Tree,
+        top: &mut Vec<accesskit::NodeId>,
+        inside: &mut Vec<accesskit::NodeId>,
+        mut focus: accesskit::NodeId,
+    ) -> accesskit::NodeId {
+        for dd in DD_ALL {
+            let (Some(d), Some(c)) = (self.view.dds.get_ref(dd), self.ctl(dd)) else {
+                continue;
+            };
+            let Some(n) = a11y::dropdown_list(tree, d, &c.label, &dd_list_author(dd)) else {
+                continue;
+            };
+            let owner = a11y::id(&dd.author());
+            a11y::set_controls(tree, owner, n.popup);
+            a11y::set_active_descendant(tree, owner, n.active);
+            if c.modal {
+                inside.push(n.popup);
+            } else {
+                top.push(n.popup);
+            }
+        }
+        for which in self.edit_menus() {
+            let Some(menu) = self.edit_input(which).menu() else {
+                continue;
+            };
+            let n = a11y::cascade(tree, menu, EDIT_MENU_LABEL, &which.author());
+            top.push(n.popup);
+            tree.hide_behind(n.popup);
+            focus = n.active.unwrap_or(n.popup);
+        }
+        if let Some(p) = &self.view.palette {
+            let n = a11y::palette(tree, p, PALETTE_LABEL, PALETTE_AUTHOR);
+            top.push(n.popup);
+            tree.hide_behind(n.popup);
+            if let Some(field) = n.field {
+                a11y::set_active_descendant(tree, field, n.active);
+                focus = field;
+            }
+        }
+        focus
+    }
+
+    /// The text fields whose edit menu is open.
+    fn edit_menus(&self) -> Vec<EditMenu> {
+        let mut out = Vec::new();
+        if self.view.search_input.menu().is_some() {
+            out.push(EditMenu::Search);
+        }
+        if self.view.force_input.menu().is_some() {
+            out.push(EditMenu::Force);
+        }
+        for (i, e) in self.view.assist.edits.iter().enumerate() {
+            if e.input.menu().is_some() {
+                out.push(EditMenu::Assist(i));
+            }
+        }
+        out
+    }
+
+    fn edit_input(&self, which: EditMenu) -> &mdshared_ui::textfield::FieldInput {
+        match which {
+            EditMenu::Search => &self.view.search_input,
+            EditMenu::Force => &self.view.force_input,
+            EditMenu::Assist(i) => &self.view.assist.edits[i].input,
+        }
+    }
+
+    fn edit_input_mut(&mut self, which: EditMenu) -> &mut mdshared_ui::textfield::FieldInput {
+        match which {
+            EditMenu::Search => &mut self.view.search_input,
+            EditMenu::Force => &mut self.view.force_input,
+            EditMenu::Assist(i) => &mut self.view.assist.edits[i].input,
+        }
+    }
+
+    /// A request for a row of an open popup (TK-5): the row is lit as the keys light it, and a
+    /// click is the key that chooses it, so it does exactly what a click or Enter does. True
+    /// when the node was a popup's.
+    fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
+        let node = r.node();
+        let click = matches!(r, a11y::Request::Click(_));
+        // The palette: an entry is selected, then Enter runs it. Nothing behind it is acted on
+        // while it is open (it hides the rest of the tree).
+        if let Some(p) = &mut self.view.palette {
+            let message = a11y::id(&format!("{PALETTE_AUTHOR}Message"));
+            let entry = a11y::palette_entry(PALETTE_AUTHOR, p, node);
+            if entry.is_none() && node != message {
+                return true;
+            }
+            let chosen = match entry {
+                Some(e) => p
+                    .listed_ids()
+                    .iter()
+                    .position(|i| *i == e)
+                    .is_some_and(|at| p.select(at)),
+                None => true,
+            };
+            cx.request_redraw_all();
+            if click && chosen {
+                let o = p.key(&KeyName::Enter, Mods::default(), None);
+                self.palette_outcome(cx, o);
+            }
+            return true;
+        }
+        // A drop-down's open list: the option is lit, then Enter chooses it.
+        for dd in DD_ALL {
+            let field = self.ctl(dd).map(|c| c.rect).unwrap_or_default();
+            let Some(d) = self.view.dds.get(dd) else {
+                continue;
+            };
+            if !d.is_open() {
+                continue;
+            }
+            let Some(row) = a11y::key_of(&dd_list_author(dd), d.len(), node) else {
+                continue;
+            };
+            if let Some(m) = d.menu_mut() {
+                m.highlight(row);
+            }
+            cx.request_redraw_all();
+            if click && let DdOutcome::Changed(i) = d.key(field, &KeyName::Enter, Mods::default()) {
+                self.dropdown_changed(cx, dd, i);
+            }
+            return true;
+        }
+        // A text field's edit menu: the row is lit, then Enter (or Right, for a submenu) goes
+        // to the field's input as the key would. Nothing behind it is acted on while it is open.
+        let menus = self.edit_menus();
+        for which in menus.iter().copied() {
+            let author = which.author();
+            let Some(menu) = self.edit_input_mut(which).menu_mut() else {
+                continue;
+            };
+            let Some((level, row)) = a11y::cascade_row(&author, menu, node) else {
+                continue;
+            };
+            menu.highlight(level, row);
+            cx.request_redraw_all();
+            let key = match r {
+                a11y::Request::Click(_) => Some(KeyName::Enter),
+                a11y::Request::Expand(_) => Some(KeyName::Right),
+                _ => None,
+            };
+            if let Some(name) = key {
+                self.event(
+                    cx,
+                    Event::Key(KeyPress {
+                        name: Some(name),
+                        mods: Mods::default(),
+                        text: None,
+                        repeat: false,
+                    }),
+                );
+            }
+            return true;
+        }
+        !menus.is_empty()
+    }
+
     fn request(&mut self, cx: &mut Cx<'_, ()>, req: accesskit::ActionRequest) {
-        let find = |app: &PurgeApp, node: accesskit::NodeId| {
-            app.ctls
-                .iter()
-                .find(|c| a11y::id(&c.id.author()) == node)
-                .cloned()
-        };
+        let req = a11y::request(req);
+        // Nothing behind an open popup or dialog, and nothing of an older frame, is acted on
+        // (TK-5). The host's tree is the one an assistive technology was last given; the walk
+        // sends its actions with none connected, when that tree is the first frame's, so it
+        // relies on the refusals below and in `popup_request` alone.
+        if !self.scripted && !cx.accessibility_accepts(req.node()) {
+            return;
+        }
+        if self.popup_request(cx, &req) {
+            return;
+        }
+        let find = |app: &PurgeApp, node: accesskit::NodeId| app.ctl_of_node(node);
         let row_of = |app: &PurgeApp, node: accesskit::NodeId| {
             let pr = &app.model.programs;
             let key = a11y::key_of(LIST.0, pr.all.len(), node)?;
             pr.rows.iter().position(|r| *r == key)
         };
         cx.request_redraw_all();
-        match a11y::request(req) {
+        match req {
             a11y::Request::Click(node) => {
                 if let Some(c) = find(self, node) {
                     if c.disabled || (self.overlay() && !c.modal) {
@@ -2670,10 +2952,13 @@ impl PurgeApp {
                 }
             }
             a11y::Request::Expand(node) | a11y::Request::Collapse(node) => {
+                // UIA's ExpandCollapse asks for a state, not a toggle: an Expand of what is
+                // already open (or a Collapse of what is shut) does nothing.
+                let expand = matches!(req, a11y::Request::Expand(_));
                 if let Some(c) = find(self, node) {
                     match c.role {
-                        Role::Expander(_) => self.activate(cx, c.id),
-                        Role::Combo { open, .. } => {
+                        Role::Expander(open) if open != expand => self.activate(cx, c.id),
+                        Role::Combo { open, .. } if open != expand => {
                             if let Some(d) = self.view.dds.get(c.id) {
                                 if open {
                                     d.close();
@@ -2700,8 +2985,7 @@ impl PurgeApp {
             a11y::Request::SetValue(node, text) => {
                 self.assist_set_value(node, &text);
             }
-            // UI-FULLFROST: the strength slider's RangeValue.
-            other => self.slider_request(cx, other),
+            _ => {}
         }
     }
 }
@@ -2982,28 +3266,14 @@ impl App for PurgeApp {
         if name == MCP_BRIDGE_RETRY_TIMER {
             return self.pump(cx);
         }
+        if self.bar_timer(cx, name) {
+            return;
+        }
         if self.assist_timer(cx, name) {
             return;
         }
         if name == crate::view::FORCE_PATH_TIMER {
             return self.force_timer_fired(cx, name);
-        }
-        if name == crate::view::STRENGTH_TIMER {
-            if !self.strength_live() {
-                let _ = self.view.strength_input.cancel();
-                return;
-            }
-            if let Some((_, area)) = self.view.strength_field {
-                let v = &mut self.view;
-                let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
-                if v.strength_input
-                    .timer_fired(cx, v.strength_num.field_mut(), gfx, area, name)
-                    .redraw()
-                {
-                    cx.request_redraw_all();
-                }
-            }
-            return;
         }
         // The search field's input: a drag's edge scroll, its edit menu's delay. A field that
         // is covered or gone scrolls nothing: its drag ends instead (review N1).
@@ -3024,6 +3294,11 @@ impl App for PurgeApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, ()>, event: Event) {
+        match event {
+            Event::PointerMove { .. } => self.view.pointer_newer = true,
+            Event::Key(_) => self.view.pointer_newer = false,
+            _ => {}
+        }
         // What may change what the page shows has it drawn again while it comes in
         // (`View::page_dirty`): the pointer's moves and the timers say so themselves, the
         // modifiers alone change nothing, and the presses, releases and wheel turns on a page
@@ -3048,11 +3323,13 @@ impl App for PurgeApp {
         };
         // The search field's input sees every event first, wherever it happened: a press
         // elsewhere is what ends its drag and closes its menu.
+        // Then the scrollbars: a press on one, and everything while one is held, is the bar's
+        // and reaches nothing under it (TK-4).
         let taken = !blocked
             && (self.force_event(cx, &event)
                 || self.assist_field_event(cx, &event)
-                || self.strength_event(cx, &event)
-                || self.search_event(cx, &event));
+                || self.search_event(cx, &event)
+                || self.bar_event(cx, &event));
         match event {
             _ if blocked || taken => {}
             Event::PointerMove { x, y } => self.pointer_move(cx, x, y),
@@ -3062,7 +3339,6 @@ impl App for PurgeApp {
                 if self.hover.is_some() || self.view.list.hot.is_some() {
                     self.hover = None;
                     self.view.list.hot = None;
-                    self.view.list.bar_hot = false;
                     cx.request_redraw_all();
                 }
             }
@@ -3124,7 +3400,6 @@ impl App for PurgeApp {
             Event::Action(req) => self.request(cx, req),
             _ => {}
         }
-        self.strength_blur(cx);
         self.pump(cx);
         // An action (UIA, Narrator) or the link's answer may have changed the page or opened
         // something over it, with no event the field saw.
@@ -3147,12 +3422,18 @@ impl App for PurgeApp {
         self.view.glass.begin(p);
         self.focus.begin_frame();
         let switching = self.view.page_tx.running();
+        let look = self.look_at(size.0);
+        self.view.list.bar_held = self
+            .bar_ptrs
+            .get(crate::bars::Pane::Programs)
+            .held()
+            .is_some();
         let ctls = {
             let mut ui = Ui {
                 p: &mut *p,
                 cx: &mut *cx,
                 pal: self.pal,
-                look: Look::of(self.model.prefs.design),
+                look,
                 hc: self.hc,
                 link_ink: self.link_ink,
                 focus: &mut self.focus,
@@ -3161,8 +3442,12 @@ impl App for PurgeApp {
                 pressed: self.pressed,
                 modal: false,
                 size,
+                bars: Vec::new(),
+                bar_active: self.bar_ptrs.active(),
+                page: self.model.page,
             };
             screens::draw(&mut ui, &self.model, &mut self.view);
+            self.bars_drawn = std::mem::take(&mut ui.bars);
             ui.ctls
         };
         self.focus.end_frame();
@@ -3210,15 +3495,17 @@ impl App for PurgeApp {
                     Ok(()) => println!("shot over a made-up desktop: {}", over.display()),
                     Err(e) => println!("shot failed: {}: {e}", over.display()),
                 }
-            } else if self.model.prefs.backdrop != Backdrop::Off && self.script.is_none() {
+            } else if self.model.prefs.backdrop && self.script.is_none() {
                 println!("shot: the chrome was not frosted (no keyboard, or no backdrop here)");
             }
         }
-        // UI-FULLFROST: the marked pixels keyed with the user's strength, the frame as drawn
-        // kept for the next (`glass`). After the shot: it is the frame as drawn.
+        // UI-FULLFROST: the marked pixels keyed at the fixed strength, the frame as drawn kept
+        // for the next (`glass`). After the shot: it is the frame as drawn.
         let keys = cx.frosted().then(|| self.glass_keys());
-        let lk = Look::of(self.model.prefs.design);
-        let areas = crate::glass::areas(self.model.prefs.glass.covers, lk.title_h, lk.rail_w, size);
+        let lk = self.look_at(size.0);
+        // The sidebar as this frame drew it: its width moves while it collapses (TK-2).
+        let rail_w = self.view.shown_rail.unwrap_or(lk.rail_w);
+        let areas = crate::glass::areas(crate::glass::FIXED.0, lk.title_h, rail_w, size);
         let areas: Vec<Rect> = areas.into_iter().flatten().collect();
         self.view.glass.end(p, keys.as_ref(), &areas);
         if crate::transition::logging() {
@@ -3325,136 +3612,65 @@ fn over_desktop(pixels: &mut [u8], width: usize, keys: &crate::glass::Keys) {
     }
 }
 
-// ---- UI-FULLFROST: the backdrop's cover and strength ------------------------------------------
+// ---- UI-FULLFROST: the backdrop's keys ---------------------------------------------------------
 
 impl PurgeApp {
-    /// The keys of the look in force (`glass::Keys`), made again when the palette or the
-    /// setting changed.
+    /// The keys of the look in force (`glass::Keys`, at 1.0's fixed cover and strength), made
+    /// again when the palette or the theme's wash changed.
     fn glass_keys(&mut self) -> crate::glass::Keys {
-        let want = (self.pal, self.model.prefs.glass, self.model.prefs.design);
+        let wash = self.model.prefs.theme.bold() && !self.hc;
+        let want = (self.pal, wash);
         match self.glass_keys {
-            Some((pal, g, d, keys)) if (pal, g, d) == want => keys,
+            Some((pal, w, keys)) if (pal, w) == want => keys,
             _ => {
-                let keys = crate::glass::Keys::new(&want.0, want.1.covers, want.2, want.1.strength);
-                self.glass_keys = Some((want.0, want.1, want.2, keys));
+                let (covers, strength) = crate::glass::FIXED;
+                let keys = crate::glass::Keys::new(&want.0, covers, want.1, strength);
+                self.glass_keys = Some((want.0, want.1, keys));
                 keys
             }
         }
     }
+}
 
-    pub fn set_covers(&mut self, cx: &mut Cx<'_, ()>, covers: crate::look::Covers) {
-        let mut p = self.model.prefs;
-        p.glass.covers = covers;
-        self.set_prefs(cx, p);
-    }
-
-    pub fn set_strength(&mut self, cx: &mut Cx<'_, ()>, strength: u8) {
-        let mut p = self.model.prefs;
-        p.glass.strength = strength.min(100);
-        self.set_prefs(cx, p);
-    }
-
-    /// The strength slider as the last frame declared it, if it can be used.
-    fn strength_ctl(&self, id: Id) -> Option<Ctl> {
-        self.ctl(id)
-            .filter(|c| matches!(c.role, Role::Slider(_) | Role::Spin(_)) && !c.disabled)
-            .cloned()
-    }
-
-    fn strength_slider(&self) -> mdshared_ui::slider::Slider {
-        let v = f32::from(self.model.prefs.glass.strength);
-        mdshared_ui::slider::Slider::new(0.0, 100.0, v).step(crate::glass::STEP)
-    }
-
-    /// With the slider's thumb in hand (pressed, or the press itself): the value under the
-    /// pointer. False when no slider is held.
-    fn slider_drag(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) -> bool {
-        let Some(c) = self
-            .pressed
-            .and_then(|id| self.strength_ctl(id))
-            .filter(|c| matches!(c.role, Role::Slider(_)))
-        else {
-            return false;
-        };
-        let v = self.strength_slider().value_at(c.rect, x, y);
-        self.set_strength(cx, v.round() as u8);
-        cx.request_redraw_all();
-        true
-    }
-
-    /// The keys on the slider: the arrows a step of 5 %, Page Up and Down five steps, Home and
-    /// End the ends.
-    fn slider_key(&mut self, cx: &mut Cx<'_, ()>, id: Id, name: &KeyName) {
-        use mdshared_ui::slider::Step;
-        if self.strength_ctl(id).is_none() {
-            return;
-        }
-        let step = match name {
-            KeyName::Left | KeyName::Down => Step::Less,
-            KeyName::Right | KeyName::Up => Step::More,
-            KeyName::PageDown => Step::PageLess,
-            KeyName::PageUp => Step::PageMore,
-            KeyName::Home => Step::Min,
-            KeyName::End => Step::Max,
-            _ => return,
-        };
-        let mut s = self.strength_slider();
-        if s.step_by(step) {
-            self.set_strength(cx, s.value().round() as u8);
-        }
-    }
-
-    /// What a reader asks of the slider: a value, or a step either way.
-    fn slider_request(&mut self, cx: &mut Cx<'_, ()>, req: a11y::Request) {
-        let (node, to) = match req {
-            a11y::Request::SetNumber(node, v) => (node, Some(v)),
-            a11y::Request::Other(r) => match r.action {
-                accesskit::Action::Increment | accesskit::Action::Decrement => {
-                    let mut s = self.strength_slider();
-                    let up = r.action == accesskit::Action::Increment;
-                    s.step_by(if up {
-                        mdshared_ui::slider::Step::More
-                    } else {
-                        mdshared_ui::slider::Step::Less
-                    });
-                    (r.target_node, Some(f64::from(s.value())))
-                }
-                _ => return,
-            },
-            _ => return,
-        };
-        let usable = self
-            .ctls
-            .iter()
-            .find(|c| a11y::id(&c.id.author()) == node)
-            .and_then(|c| self.strength_ctl(c.id))
-            .is_some();
-        if let Some(v) = to.filter(|v| usable && v.is_finite()) {
-            self.set_strength(cx, v.round().clamp(0.0, 100.0) as u8);
-        }
+/// The offset a pane's scrollbar moves (`bars::Pane`).
+fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScroll {
+    use crate::bars::Pane;
+    match pane {
+        Pane::Programs => &mut v.list.scroll,
+        Pane::Left => &mut v.left_scroll,
+        Pane::Page => &mut v.page_scroll,
+        Pane::Confirm => &mut v.confirm_scroll,
+        Pane::AssistCards => &mut v.assist.cards,
+        Pane::AssistModal => &mut v.assist.modal,
     }
 }
 
-/// The slider's node: UIA RangeValue from 0 to 100 in steps of 5, settable, with Increment and
-/// Decrement.
-fn slider_node(label: &str, author: &str, r: Rect, value: f32, disabled: bool) -> accesskit::Node {
-    let mut n = accesskit::Node::new(accesskit::Role::Slider);
-    n.set_label(label);
-    n.set_author_id(author);
-    n.set_bounds(a11y::bounds(r));
-    n.set_min_numeric_value(0.0);
-    n.set_max_numeric_value(100.0);
-    n.set_numeric_value_step(f64::from(crate::glass::STEP));
-    n.set_numeric_value_jump(f64::from(crate::glass::STEP) * 5.0);
-    n.set_numeric_value(f64::from(value));
-    n.set_value(format!("{value:.0}%"));
-    if disabled {
-        n.set_disabled();
-    } else {
-        n.add_action(accesskit::Action::SetValue);
-        n.add_action(accesskit::Action::Increment);
-        n.add_action(accesskit::Action::Decrement);
-        n.add_action(accesskit::Action::Focus);
+/// The command palette's name and AutomationId in the accessibility tree (TK-5).
+const PALETTE_LABEL: &str = "Commands";
+const PALETTE_AUTHOR: &str = "CommandPalette";
+/// What a text field's edit menu is called to a reader.
+const EDIT_MENU_LABEL: &str = "Edit";
+
+/// The AutomationId of a drop-down's open list: its field's, with "List".
+fn dd_list_author(dd: Id) -> String {
+    format!("{}List", dd.author())
+}
+
+/// A text field with an edit menu (`textfield::FieldInput`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditMenu {
+    Search,
+    Force,
+    Assist(usize),
+}
+
+impl EditMenu {
+    /// The menu's AutomationId.
+    fn author(self) -> String {
+        match self {
+            EditMenu::Search => "SearchEditMenu".to_string(),
+            EditMenu::Force => "ForcePathEditMenu".to_string(),
+            EditMenu::Assist(i) => format!("AssistEditMenu{i}"),
+        }
     }
-    n
 }

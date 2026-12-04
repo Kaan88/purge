@@ -5,7 +5,6 @@
 
 use std::time::{Duration, Instant};
 
-use mdshared_ui::controls::number::NumberField;
 use mdshared_ui::dropdown::Dropdown;
 use mdshared_ui::gfx::{Gfx, Rect};
 use mdshared_ui::palette::Palette as CommandPalette;
@@ -14,9 +13,7 @@ use mdshared_ui::scroll::SmoothScroll;
 use mdshared_ui::table::{self, Align, Column, Table};
 use mdshared_ui::textfield::{EditLabels, FieldArea, FieldInput, TextField};
 
-use mdshared_app::backdrop::Backdrop;
-
-use crate::look::{Choice, Covers, Design, Preset, Transition};
+use crate::look::ThemeChoice;
 use crate::model::{Model, Page, SortKey};
 use crate::transition::PageSwitch;
 use crate::ui::{Ctl, Id};
@@ -30,13 +27,12 @@ pub struct ListView {
     pub count: usize,
     /// The offset the last frame drew at.
     pub offset: f32,
-    /// The scrollbar's track and thumb, as last drawn.
+    /// The scrollbar's track and thumb, as last drawn (its pointer: `bars::Pane::Programs`).
     pub bar: Option<(Rect, Rect)>,
-    /// The thumb is held: how far below its top.
-    pub drag: Option<f32>,
+    /// The scrollbar is held (its thumb dragged or its track paging): no row is hot meanwhile.
+    pub bar_held: bool,
     /// The row under the pointer.
     pub hot: Option<usize>,
-    pub bar_hot: bool,
 }
 
 impl ListView {
@@ -48,9 +44,8 @@ impl ListView {
             count: 0,
             offset: 0.0,
             bar: None,
-            drag: None,
+            bar_held: false,
             hot: None,
-            bar_hot: false,
         }
     }
 
@@ -101,11 +96,6 @@ impl ListView {
 /// The drop-downs. Each holds indices; the model holds what they mean.
 pub struct Dropdowns {
     pub sort: Dropdown<usize>,
-    pub transition: Dropdown<usize>,
-    pub preset: Dropdown<usize>,
-    pub backdrop: Dropdown<usize>,
-    /// UI-FULLFROST: what the backdrop covers.
-    pub covers: Dropdown<usize>,
     pub restore: Dropdown<usize>,
     /// M4-SETTINGS: where the restore-point box starts, and scan or ask.
     pub pref_restore: Dropdown<usize>,
@@ -116,35 +106,15 @@ pub struct Dropdowns {
 pub const CHECK_COLUMN: u32 = 5;
 
 pub const DD_SORT: Id = Id("SortButton", 0);
-/// The segmented rows of Theme and Look: each option is `Id(name, n)`, n from 1 in
+/// The segmented row of Theme: each option is `Id(name, n)`, n from 1 in
 /// [`crate::look::Choice::ALL`] order, in a radio group named by `name` (the AutomationId the
-/// drop-downs had).
+/// drop-down had).
 pub const THEME_CHOICE: &str = "ThemeChoice";
-pub const LOOK_CHOICE: &str = "LookChoice";
-pub const DD_TRANSITION: Id = Id("TransitionChoice", 0);
-pub const DD_PRESET: Id = Id("ColourChoice", 0);
-pub const DD_BACKDROP: Id = Id("BackdropChoice", 0);
-// UI-FULLFROST.
-pub const DD_COVERS: Id = Id("BackdropCoversChoice", 0);
 pub const DD_RESTORE: Id = Id("RestorePointBox", 0);
 // M4-SETTINGS.
 pub const DD_PREF_RESTORE: Id = Id("PrefRestorePoint", 0);
 pub const DD_AFTER: Id = Id("PrefAfterUninstall", 0);
-pub const DD_ALL: [Id; 8] = [
-    DD_PREF_RESTORE,
-    DD_AFTER,
-    DD_SORT,
-    DD_TRANSITION,
-    DD_PRESET,
-    DD_BACKDROP,
-    DD_COVERS,
-    DD_RESTORE,
-];
-
-/// The titles of a choice, for its drop-down.
-fn titles<C: Choice>() -> Vec<String> {
-    C::ALL.iter().map(|c| c.title().to_string()).collect()
-}
+pub const DD_ALL: [Id; 4] = [DD_PREF_RESTORE, DD_AFTER, DD_SORT, DD_RESTORE];
 
 pub const RESTORE_MODES: [&str; 3] = ["Off", "High-risk changes only (default)", "Always"];
 
@@ -156,10 +126,6 @@ impl Dropdowns {
                 .iter()
                 .map(|s| format!("Sort: {}", s.title()))
                 .collect()),
-            transition: of(titles::<Transition>()),
-            preset: of(titles::<Preset>()),
-            backdrop: of(titles::<Backdrop>()),
-            covers: of(titles::<Covers>()),
             restore: of(RESTORE_MODES.iter().map(|s| s.to_string()).collect()),
             pref_restore: of(RESTORE_MODES.iter().map(|s| s.to_string()).collect()),
             after: of(crate::screens::AFTER_TITLES
@@ -172,13 +138,20 @@ impl Dropdowns {
     pub fn get(&mut self, id: Id) -> Option<&mut Dropdown<usize>> {
         match id {
             DD_SORT => Some(&mut self.sort),
-            DD_TRANSITION => Some(&mut self.transition),
-            DD_PRESET => Some(&mut self.preset),
-            DD_BACKDROP => Some(&mut self.backdrop),
-            DD_COVERS => Some(&mut self.covers),
             DD_RESTORE => Some(&mut self.restore),
             DD_PREF_RESTORE => Some(&mut self.pref_restore),
             DD_AFTER => Some(&mut self.after),
+            _ => None,
+        }
+    }
+
+    /// The drop-down `id`, to read.
+    pub fn get_ref(&self, id: Id) -> Option<&Dropdown<usize>> {
+        match id {
+            DD_SORT => Some(&self.sort),
+            DD_RESTORE => Some(&self.restore),
+            DD_PREF_RESTORE => Some(&self.pref_restore),
+            DD_AFTER => Some(&self.after),
             _ => None,
         }
     }
@@ -187,10 +160,6 @@ impl Dropdowns {
     pub fn open(&self) -> Option<Id> {
         [
             (DD_SORT, &self.sort),
-            (DD_TRANSITION, &self.transition),
-            (DD_PRESET, &self.preset),
-            (DD_BACKDROP, &self.backdrop),
-            (DD_COVERS, &self.covers),
             (DD_RESTORE, &self.restore),
             (DD_PREF_RESTORE, &self.pref_restore),
             (DD_AFTER, &self.after),
@@ -208,10 +177,6 @@ impl Dropdowns {
             }
         };
         set(&mut self.sort, m.programs.sort.index());
-        set(&mut self.transition, m.prefs.transition.index());
-        set(&mut self.preset, m.prefs.preset.index());
-        set(&mut self.backdrop, Choice::index(m.prefs.backdrop));
-        set(&mut self.covers, m.prefs.glass.covers.index());
         set(&mut self.restore, m.flow_restore_index());
         set(
             &mut self.pref_restore,
@@ -231,9 +196,15 @@ pub const SEARCH_TIMER: &str = "purge.search-field";
 pub const EDIT_LABELS: EditLabels = EditLabels::ENGLISH;
 /// The timer of the folder field of a forced removal (M4 F2), as [`SEARCH_TIMER`] is the search
 /// field's.
-/// The timer of the backdrop strength's number field, as [`SEARCH_TIMER`] is the search field's.
-pub const STRENGTH_TIMER: &str = "purge.strength-field";
 pub const FORCE_PATH_TIMER: &str = "purge.force-path-field";
+
+/// What the last frame drew of the shell (`View::shell`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shell {
+    pub rail: Option<crate::rail::Background>,
+    pub band: bool,
+    pub field_open: bool,
+}
 
 /// A short message at the bottom of the page that goes away by itself.
 pub struct Toast {
@@ -257,14 +228,6 @@ pub struct View {
     pub force_path: TextField,
     pub force_input: FieldInput,
     pub force_field: Option<FieldArea>,
-    /// The backdrop strength's number beside its slider (toolkit `NumberField`), its text
-    /// field's input (AGENTS.md rule 2), and its box with the field's area as last drawn while
-    /// it can be used (`None` otherwise).
-    pub strength_num: NumberField,
-    pub strength_input: FieldInput,
-    pub strength_field: Option<(Rect, FieldArea)>,
-    /// What of the number box the pointer is over.
-    pub strength_hover: mdshared_ui::controls::number::Hit,
     /// The fonts and glyph caches the pointer's hits on text are measured with outside a draw
     /// (the search field's and the palette's query box). Made on first use; shaping uses the
     /// thread's one font collection, the one the window draws with.
@@ -283,8 +246,45 @@ pub struct View {
     pub page_scroll: SmoothScroll,
     pub page_area: Rect,
     pub page_content: f32,
-    /// The page and design the last frame drew, to start a transition when they change.
-    pub shown: Option<(Page, Design)>,
+    /// The page and theme the last frame drew, to start the entrance when the page changes.
+    pub shown: Option<(Page, ThemeChoice)>,
+    /// The sidebar's width the last frame drew: while it moves, a page switch ends.
+    pub shown_rail: Option<f32>,
+    /// The sidebar's model: the toolkit's navigation rail (TK-2, `crate::rail`), given the
+    /// model's page, counts and collapsed state each frame.
+    pub rail: mdshared_ui::rail::Rail,
+    /// Where the last frame laid the rail out (`rail::rows_area`), for its accessible tab list.
+    pub rail_rows: Rect,
+    /// What the last frame drew of the shell, for the walk's checks: the sidebar's background,
+    /// whether Bold's band was laid behind the page's title, and whether the search field was
+    /// drawn open.
+    pub shell: Shell,
+    /// How long a page's entrance takes: `transition::ENTRANCE_TIME`; the walk slows it down to
+    /// act in the middle of one.
+    pub entrance: Duration,
+    /// The collapsed sidebar row whose label Esc dismissed, until neither the pointer (on the
+    /// row or its label) nor the keyboard's ring is on it.
+    pub rail_tip_hidden: Option<Id>,
+    /// The collapsed sidebar row whose label the last frame showed: Esc dismisses it, and the
+    /// pointer on the label keeps it.
+    pub rail_tip_shown: Option<Id>,
+    /// Settings: the accent swatch whose name tooltip this frame shows, where the swatch is, the
+    /// name, and whether the pointer (not the ring) shows it; drawn over the page after it
+    /// (`screens::swatch_tip`). Not kept across frames the page is not drawn in.
+    pub swatch_tip: Option<(Id, Rect, &'static str, bool)>,
+    /// The pointer moved since the last key: of the collapse row's tooltip under the pointer and
+    /// a ringed row's label, the later one shows (`screens::rail_tips`).
+    pub pointer_newer: bool,
+    /// The swatch whose tooltip the last frame showed: Esc dismisses it, and the pointer on it
+    /// keeps it.
+    pub swatch_tip_shown: Option<Id>,
+    /// The swatch whose tooltip Esc dismissed, until neither the pointer nor the ring is on it.
+    pub swatch_tip_hidden: Option<Id>,
+    /// Settings: the section its index asked for, scrolled into view by the next frame; and the
+    /// one it last chose with where that left the scroll (it stays current while the view is
+    /// there).
+    pub settings_section: Option<usize>,
+    pub settings_pick: Option<(usize, f32)>,
     pub page_tx: PageSwitch,
     /// While a page comes in (`page_tx`), the page is drawn once and laid over the old one
     /// from then on: what it shows changed since (an event, the engine), so the next frame
@@ -296,10 +296,6 @@ pub struct View {
     /// D2: the stage of the flow the last frame drew, and the push from one stage to the next.
     pub flow_shown: Option<usize>,
     pub flow_tx: PageSwitch,
-    /// Settings: the transition's preview tile, which of its two pages it shows, and its switch.
-    pub preview_b: bool,
-    pub preview_shown: Option<bool>,
-    pub preview_tx: PageSwitch,
     /// UI-FULLFROST: the frame as drawn while the window shows it keyed (`glass`).
     pub glass: crate::glass::Glass,
     /// A development run (a debug build, or `--script`): the launch markers' expander shows.
@@ -341,18 +337,6 @@ impl View {
                 .labels(EDIT_LABELS)
                 .timer_name(FORCE_PATH_TIMER),
             force_field: None,
-            strength_num: NumberField::new(
-                0.0,
-                100.0,
-                f64::from(crate::glass::STEP),
-                f64::from(crate::glass::STRENGTH_DEFAULT),
-            )
-            .page_steps(5),
-            strength_input: FieldInput::new()
-                .labels(EDIT_LABELS)
-                .timer_name(STRENGTH_TIMER),
-            strength_field: None,
-            strength_hover: Default::default(),
             search_area: Rect::default(),
             hit_gfx: None,
             blink: None,
@@ -367,15 +351,25 @@ impl View {
             page_area: Rect::default(),
             page_content: 0.0,
             shown: None,
+            shown_rail: None,
+            rail: crate::rail::new(),
+            rail_rows: Rect::default(),
+            shell: Shell::default(),
+            entrance: crate::transition::ENTRANCE_TIME,
+            rail_tip_hidden: None,
+            rail_tip_shown: None,
+            swatch_tip: None,
+            pointer_newer: false,
+            swatch_tip_shown: None,
+            swatch_tip_hidden: None,
+            settings_section: None,
+            settings_pick: None,
             page_tx: PageSwitch::new("page"),
             page_dirty: false,
             page_drawn: true,
             page_ctls: Vec::new(),
             flow_shown: None,
             flow_tx: PageSwitch::new("flow"),
-            preview_b: false,
-            preview_shown: None,
-            preview_tx: PageSwitch::new("preview"),
             glass: crate::glass::Glass::default(),
             dev: cfg!(debug_assertions),
             toast: None,

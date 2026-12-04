@@ -58,7 +58,7 @@ The values shown are for `Preset::Violet` (`look.rs`), the default: accent `#6B4
 | Success | #0F7B0F on #EFFAEF, edge #8AC18A | #6CCB5F on #1D2B1D, edge #41733B | as Dark | toolkit `infobar.rs` `severity_colors_in`; edge `mix(fill, ink, 0.45)` |
 | Attention | #9D5D00 on #FFF7E6, edge #D3B27E; row fill #FFF4CE | #FCB54A on #332A1C, edge #8D6931; row fill #3A3020 | as Dark | same; row fill is `warn_bg` |
 | Danger | #C42B1C on #FDF1F0, edge #E39891 | #FF99A4 on #34201E, edge #8F565A | as Dark | same (`DARK_ERROR_INK`) |
-| Information | accent on #EEF5FC, edge #B3A9F2 | accent on #1B2A33, edge #62608F | as Dark | same |
+| Information | accent on #EEF5FC, edge #B3A9F2 | accent on #1B2A33, edge #62608F | as Dark | same up to toolkit `f70174e`; at `56dbab1` the toolkit tints the fill toward the accent (Violet: #F9F3FF / #262533), an interim departure until TOOLKIT_REQUESTS TK-25 (DECISIONS 2026-12-04, pin move fix round 1) |
 | Neutral chip | #5C5C5C on #DCDBE2 | #A3A3A3 on #403F43 | as Dark | `Tone::Neutral`: `hover`, `line`, `muted` |
 | Program tile | ten fixed colours picked by a hash of the publisher, white initial, radius 23% | same | same | `ui.rs` `TILES`, `tile_colour`, `tile` |
 
@@ -222,14 +222,14 @@ The design asks for the following from `markdown-shared-rs` beyond what the pinn
 | [TK-12](TOOLKIT_REQUESTS.md) (new) | Dashed outline | Drop overlay | A dashed rounded-rectangle stroke. |
 | [TK-14](TOOLKIT_REQUESTS.md) (partly there) | In-window sheet with scrim | Dropped target review, close-lockers choice | A popup-surface panel centred over a dimmed page with a focus scope; today the choices are a full dialog or a page. |
 | [TK-15](TOOLKIT_REQUESTS.md) (exists, no toolkit work) | Menu rows with glyphs | ⋯ menus on Programs and its detail pane, service rows, filter menu with checked state | `menu` rows need a leading glyph column and check marks in one menu. |
-| [TK-2](TOOLKIT_REQUESTS.md) (new) | Collapsible navigation rail | Shell | Labelled ↔ icons-only with a remembered state, a badge (count or filled) per row, focus/hover labels when collapsed and an animated width. |
+| [TK-2](TOOLKIT_REQUESTS.md) (closed at `56dbab1`) | Collapsible navigation rail | Shell | Labelled ↔ icons-only with a remembered state, a badge (count or filled) per row, focus/hover labels when collapsed and an animated width. |
 | [TK-17](TOOLKIT_REQUESTS.md) (exists, no toolkit work) | Inline statistics in a page header | Programs header | A run of glyph, figure and caption items with dividers that drops trailing items when space runs out; one item is a link. |
 | [TK-10](TOOLKIT_REQUESTS.md) (new) | Segmented control with counts | Programs tabs | `segments` needs a secondary count per segment. |
 | [TK-18](TOOLKIT_REQUESTS.md) (exists, no toolkit work) | Expander | Commands and registry key, View exact request | `expander` exists; it needs to sit inside a scrolling pane and keep copyable, wrapping mono text. |
-| [TK-4](TOOLKIT_REQUESTS.md) (new) | Thin scrollbars inside cards | Programs list, leftover groups, panes | `scrollarea` with a thumb that appears inside a rounded card without clipping its corners, in the row inset. |
+| [TK-4](TOOLKIT_REQUESTS.md) (closed at `56dbab1`) | Thin scrollbars inside cards | Programs list, leftover groups, panes | `scrollarea` with a thumb that appears inside a rounded card without clipping its corners, in the row inset. |
 | [TK-19](TOOLKIT_REQUESTS.md) (partly there) | Application icon cell with fallback | All program rows and headers | Drawing an atlas icon at 22, 28 and 40 DIP with the initial tile as fallback is the app's (`Ui::tile`, `icons.rs`); a toolkit picture cell would serve every list. |
 | [TK-23](TOOLKIT_REQUESTS.md) (new) | Search field with grouped results | Shell title bar | `palette` is a modal command list. Needed: a text field that lives in the title row (`textfield::FieldInput`, whole-field wiring) with an anchored, non-modal results popup: group labels, rows with icon, two lines, match highlight and several action buttons each, an active row driven from the field (active descendant for UIA), Tab into a row's actions, a fixed footer, and a title row that still drags the window around the field. |
-| [TK-3](TOOLKIT_REQUESTS.md) (new) | New glyphs on the 16 grid | Assistant (spark), pause, clock, treemap, drive, registry key, window, partly put back, Likely (diamond), file | These do not exist in `glyph.rs`; the mockup draws them in the same grid and stroke. |
+| [TK-3](TOOLKIT_REQUESTS.md) (closed at `56dbab1`) | New glyphs on the 16 grid | Assistant (spark), pause, clock, treemap, drive, registry key, window, partly put back, Likely (diamond), file | In `glyph.rs` since the toolkit's `d9b4e7c` (pin `56dbab1`), with Purge's five; the mockup draws them in the same grid and stroke. |
 
 Each row is a request in [`docs/TOOLKIT_REQUESTS.md`](TOOLKIT_REQUESTS.md), checked against the toolkit's source at the pin and at its main. That file also holds three requests that come from the audit, not from this table: scrollbar dragging and track paging (TK-4, with the thin scrollbars above), UI Automation for open menus, drop-downs and result lists (TK-5), and keyboard reach of offscreen rows (TK-6, which the toolkit already covers).
 

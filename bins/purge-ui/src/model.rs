@@ -66,16 +66,24 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Programs => "Programs",
-            Page::Pipeline => "Uninstall pipeline",
+            Page::Pipeline => "Uninstall",
             Page::Leftovers => "Leftovers",
-            Page::History => "History & undo",
+            Page::History => "History",
             Page::Quarantine => "Quarantine",
             Page::Settings => "Settings",
         }
     }
 
-    pub fn index(self) -> usize {
-        Page::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    /// The sidebar's destination this page is shown under: the Uninstall page holds the run and
+    /// the leftovers review; History holds the quarantine's storage (docs/DESIGN_1_0.md, "Where
+    /// everything lives").
+    pub fn dest(self) -> Dest {
+        match self {
+            Page::Programs => Dest::Programs,
+            Page::Pipeline | Page::Leftovers => Dest::Uninstall,
+            Page::History | Page::Quarantine => Dest::History,
+            Page::Settings => Dest::Settings,
+        }
     }
 
     /// The WinUI app's key for the page (`--page`, the rail's tags).
@@ -90,10 +98,63 @@ impl Page {
         }
     }
 
-    /// The page with this key (any case).
+    /// The page with this key (any case): the WinUI app's keys, and `uninstall` for the
+    /// Uninstall page (whose old key is `queue`). The old Leftovers page opens Uninstall's review
+    /// (`app::PurgeApp::go`); `vault` is History's quarantine.
     pub fn parse_key(s: &str) -> Option<Page> {
         let s = s.trim().to_ascii_lowercase();
+        if s == "uninstall" {
+            return Some(Page::Pipeline);
+        }
         Page::ALL.into_iter().find(|p| p.key() == s)
+    }
+}
+
+/// The four places of the sidebar (docs/DESIGN_1_0.md, "Shell and navigation"), Ctrl+1 to
+/// Ctrl+4 in this order. Each opens a [`Page`]; a page keeps the routing (the links that load and
+/// close the History and Quarantine models, the flow's hand-offs) that the destinations share.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Dest {
+    Programs,
+    Uninstall,
+    History,
+    Settings,
+}
+
+impl Dest {
+    pub const ALL: [Dest; 4] = [
+        Dest::Programs,
+        Dest::Uninstall,
+        Dest::History,
+        Dest::Settings,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Dest::Programs => "Programs",
+            Dest::Uninstall => "Uninstall",
+            Dest::History => "History",
+            Dest::Settings => "Settings",
+        }
+    }
+
+    /// The page it opens.
+    pub fn page(self) -> Page {
+        match self {
+            Dest::Programs => Page::Programs,
+            Dest::Uninstall => Page::Pipeline,
+            Dest::History => Page::History,
+            Dest::Settings => Page::Settings,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Dest::ALL.iter().position(|d| *d == self).unwrap_or(0)
+    }
+
+    /// Its shortcut: "Ctrl+1" to "Ctrl+4".
+    pub fn shortcut(self) -> String {
+        format!("Ctrl+{}", self.index() + 1)
     }
 }
 
@@ -451,6 +512,23 @@ impl Programs {
         self.sort = SortKey::of(v.sort.key);
         self.descending = v.sort.descending;
         self.only_junk = v.filters.only_leftovers;
+        // The sample's pretend uninstalls are off the list, so the list's label and the status
+        // strip count what is listed, as the tab and the sidebar do (`Programs::count`).
+        if !self.gone.is_empty() {
+            use purge_ui_model::programs::{rules, strings};
+            let tab = self.tab.model();
+            let size: i64 = self
+                .view
+                .shown
+                .iter()
+                .filter(|id| !self.gone.contains(*id))
+                .filter_map(|id| self.page.row(id))
+                .map(|r| r.size_bytes().unwrap_or(0))
+                .sum();
+            self.view.all_label = strings::all_label(tab, self.rows.len());
+            self.view.status_left =
+                strings::status_left(self.rows.len(), tab, &rules::format_size(size));
+        }
     }
 
     fn cursor_id(&self) -> Option<ProgramId> {
@@ -911,9 +989,6 @@ pub const SELECT_FIRST: &str = "Select a program first.";
 /// What Uninstall says while the Uninstall page runs a step (it takes no new programs then).
 pub const STILL_RUNNING: &str = "An uninstall is still running. Try again when it has finished.";
 
-/// The fixed bar of the flow pages under `--sample`.
-pub const SAMPLE_BAR: &str = "Sample data, nothing on this PC changes";
-
 impl Model {
     pub fn new(prefs: Prefs, programs: Programs, sample: bool) -> Model {
         let mut flow = crate::flow::Flow::new();
@@ -1010,33 +1085,28 @@ impl Model {
         purge_ui_model::pipeline::PageEnv {
             check_running: self.programs.page.check_running(),
             leftovers_changing: self.flow.leftovers.is_changing(),
-            leftovers_on_screen: self.page == Page::Leftovers
-                || (self.page == Page::Pipeline && crate::ui::Look::of(self.prefs.design).flow),
+            // The review is the Uninstall page's last step (`ui::Look::flow`).
+            leftovers_on_screen: matches!(self.page, Page::Leftovers | Page::Pipeline),
         }
     }
 
     // ---- the rail ------------------------------------------------------------------------------
 
-    /// The numbers the rail shows beside each page: (text, is a badge).
-    pub fn badge(&self, page: Page) -> Option<(String, bool)> {
-        match page {
-            Page::Programs => Some((self.programs.count(Tab::Apps).to_string(), false)),
-            Page::Pipeline => {
+    /// The number the sidebar shows beside a destination: (the count, is a filled badge). Programs
+    /// carries its count; Uninstall a filled badge with the queue's length while a run is live.
+    pub fn badge(&self, dest: Dest) -> Option<(u64, bool)> {
+        match dest {
+            Dest::Programs => Some((self.programs.count(Tab::Apps) as u64, false)),
+            Dest::Uninstall => {
                 let q = self.flow.page.queue();
                 let n = if q.next().is_some() {
                     q.count().saturating_sub(q.position())
                 } else {
                     usize::from(self.flow.page.is_busy())
                 };
-                (n > 0).then(|| (n.to_string(), true))
+                (n > 0).then_some((n as u64, true))
             }
-            Page::Leftovers => {
-                let l = &self.flow.leftovers;
-                let n = l.selectable_count();
-                (l.phase() == purge_ui_model::leftovers::LeftoversPhase::Review && n > 0)
-                    .then(|| (n.to_string(), true))
-            }
-            _ => None,
+            Dest::History | Dest::Settings => None,
         }
     }
 }

@@ -17,6 +17,9 @@ use crate::ui::{BUTTON_H, Id, Key, Look, Role, Style, Tone, Ui, id, ok_ink};
 use crate::view::{DD_RESTORE, View};
 
 const STEP_H: f32 = 58.0;
+
+/// What the idle page says an uninstall does (DESIGN_1_0, "Where everything lives", Uninstall).
+pub const IDLE_TEXT: &str = "Purge records the program, runs its own uninstaller, checks that it is gone, then scans for what it left.";
 /// How many buttons a bar may have: its buttons' ids are `BarButton_{bar * BAR_BUTTONS + k + 1}`.
 pub const BAR_BUTTONS: u32 = 8;
 
@@ -191,12 +194,12 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
     let w = right - left;
 
-    let y = content.y + 38.0;
-    heading(ui, m, &pv, left, right, y);
+    let y = content.y + super::HEAD_CY;
+    heading(ui, m, &pv, left, right, y, true);
 
     let fy = footer(ui, content, pv.footer);
-    let mut y = content.y + 76.0 + (lk.margin - 28.0);
-    y = super::sample_bar(ui, m, left, y, w);
+    // The sample data's notice is the status strip's (`screens::status_strip`).
+    let mut y = content.y + super::BODY_TOP;
     y = bars(ui, &m.flow_bars(), left, y, w);
     if pv.empty {
         nothing_card(ui, left, y, w, pv.footer);
@@ -374,7 +377,30 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 }
 
 /// The title, and at its right the route chip.
-fn heading(ui: &mut Ui, m: &Model, pv: &UninstallPageView, left: f32, edge: f32, y: f32) {
+/// The page's title and summary, and the route chip at `edge` (left out with `chip` false: the
+/// idle page's header is the title and "Nothing is running" only).
+#[allow(clippy::too_many_arguments)] // a place and what to show
+fn heading(
+    ui: &mut Ui,
+    m: &Model,
+    pv: &UninstallPageView,
+    left: f32,
+    edge: f32,
+    y: f32,
+    chip: bool,
+) {
+    if !chip {
+        ui.heading(
+            left,
+            y,
+            m.page.title(),
+            id("SubtitleText"),
+            &pv.subtitle,
+            edge - left,
+        );
+        ui.say_whole(&pv.subtitle);
+        return;
+    }
     let route = if pv.route_chip {
         pv.route_text
     } else {
@@ -630,6 +656,68 @@ fn nothing_card(ui: &mut Ui, left: f32, y: f32, w: f32, text: &str) {
     );
 }
 
+/// 1.0's idle Uninstall page (mockup `centre`): a card up to 620 wide, centred, padding 28 and
+/// 10 between its parts: the bin on a 52 tile of the `on` colour, "No uninstall in progress",
+/// what an uninstall does, and the primary "Go to Programs".
+fn idle_card(ui: &mut Ui, left: f32, right: f32, y: f32, text: &str) {
+    const TITLE: &str = "No uninstall in progress";
+    const GO: &str = "Go to Programs";
+    let pal = ui.pal;
+    let cw = (right - left).min(620.0);
+    let tw = cw - 56.0;
+    let lines = ui.p.paragraph_lines(Face::Ui, 13.0, tw, text, pal.muted);
+    let line_h = lines.last().map_or(0.0, |l| l.y + l.height);
+    let card = Rect::new(
+        (left + (right - left - cw) / 2.0).round(),
+        y,
+        cw,
+        28.0 + 52.0 + 10.0 + 22.0 + 10.0 + line_h + 10.0 + BUTTON_H + 28.0,
+    );
+    ui.card(card);
+    ui.reg(id("EmptyCard"), card, Role::Text, TITLE, false);
+    let cx = card.cx();
+    let tile = Rect::new((cx - 26.0).round(), card.y + 28.0, 52.0, 52.0);
+    let (on, _) = mdshared_ui::tokens::selected(&pal, ui.hc);
+    ui.p.rbox(tile, 14.0, on);
+    let ink = if ui.hc { pal.text } else { pal.accent };
+    ui.p.icon(glyph::DELETE, 24.0, tile.cx(), tile.cy(), ink);
+    let ty = tile.bottom() + 10.0;
+    ui.p.text_center(
+        Face::Semibold,
+        16.0,
+        Rect::new(card.x, ty, cw, 22.0),
+        TITLE,
+        pal.text,
+    );
+    let py = ty + 22.0 + 10.0;
+    for l in &lines {
+        let piece = text.get(l.range.clone()).unwrap_or("").trim_end();
+        ui.p.text_center(
+            Face::Ui,
+            13.0,
+            Rect::new(card.x + 28.0, py + l.y, tw, l.height),
+            piece,
+            pal.muted,
+        );
+    }
+    ui.reg(
+        id("EmptyText"),
+        Rect::new(card.x + 28.0, py, tw, line_h),
+        Role::Text,
+        text,
+        false,
+    );
+    let bw = ui.button_w(GO, Some(glyph::OUTLINE));
+    ui.button(
+        id("GoPrograms"),
+        Rect::new((cx - bw / 2.0).round(), py + line_h + 10.0, bw, BUTTON_H),
+        GO,
+        Style::Accent,
+        Some(glyph::OUTLINE),
+        true,
+    );
+}
+
 /// The card of the next queued program. Returns its height, when there is one.
 fn next_card(ui: &mut Ui, pv: &UninstallPageView, left: f32, y: f32, w: f32) -> Option<f32> {
     let pal = ui.pal;
@@ -862,8 +950,8 @@ pub fn flow_stage(m: &Model, lk: &Look) -> Option<usize> {
 }
 
 /// The part of D2's pipeline page that changes with the stage: all of it under the strip.
-pub fn flow_body(lk: &Look, content: Rect) -> Rect {
-    let top = content.y + 76.0 + (lk.margin - 28.0) + STRIP_H;
+pub fn flow_body(content: Rect) -> Rect {
+    let top = content.y + super::BODY_TOP + STRIP_H;
     Rect::new(
         content.x + 1.0,
         top,
@@ -890,15 +978,24 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         .chain(USER_STAGES)
         .collect();
 
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let mut edge = right;
     if st == at_review && m.flow.leftovers.phase() == LeftoversPhase::Review {
         edge = super::leftovers::review_buttons(ui, m, right, y) - 12.0;
     }
-    heading(ui, m, &pv, left, edge, y);
+    // Nothing started: the header, any bar, and the idle card (DESIGN_1_0, "Where everything
+    // lives", Uninstall; mockup scene Empty): no stages and no footer line.
+    let idle = st == 0;
+    heading(ui, m, &pv, left, edge, y, !idle);
+    if idle {
+        let y = bars(ui, &m.flow_bars(), left, content.y + super::BODY_TOP, w);
+        let y = y + (0.06 * ui.size.1).round();
+        idle_card(ui, left, right, y, IDLE_TEXT);
+        return;
+    }
 
     // The strip: every stage, and how far the flow has come.
-    let top = content.y + 76.0 + (lk.margin - 28.0);
+    let top = content.y + super::BODY_TOP;
     let cell = w / stages.len() as f32;
     let cy = top + 14.0;
     let done_ink = ok_ink(&pal);
@@ -975,12 +1072,7 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         return;
     }
     let fy = footer(ui, content, pv.footer);
-    let y = super::sample_bar(ui, m, left, area.y, w);
-    let mut y = bars(ui, &m.flow_bars(), left, y, w);
-    if st == 0 {
-        nothing_card(ui, left, y, w, pv.footer);
-        return;
-    }
+    let mut y = bars(ui, &m.flow_bars(), left, area.y, w);
     if let Some(h) = next_card(ui, &pv, left, y, w) {
         y += h + 12.0;
     }

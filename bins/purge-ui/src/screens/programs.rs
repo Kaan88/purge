@@ -1,5 +1,6 @@
 //! The Programs page: the tabs and tools, the list and the details pane.
 
+use crate::bars::Pane;
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
@@ -9,7 +10,6 @@ use mdshared_ui::glyph;
 use mdshared_ui::link::LINK_H;
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::rows::Rows;
-use mdshared_ui::scroll::draw_scrollbar_animated;
 use mdshared_ui::segments::{self, SEGMENT_H, draw_selector_animated};
 use mdshared_ui::table::{self, Align, HeaderHit, Sort};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
@@ -21,9 +21,7 @@ use purge_ui_model::programs::ForecastLineKind;
 use purge_ui_model::programs::page::RemovedGroupView;
 
 use crate::model::{Expect, Model, Program, SortKey, Tab, size_text};
-use crate::ui::{
-    BUTTON_H, FILTER, Id, Key, Role, Style, Tone, Ui, bad_ink, id, ok_ink, tile_colour,
-};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, ok_ink, tile_colour};
 use crate::view::{DD_SORT, View, column_of};
 
 pub const TAB_IDS: [&str; 4] = ["TabApps", "TabComponents", "TabUnnamed", "TabRecent"];
@@ -47,7 +45,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
 
     // The title, and the page's commands at the right.
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let label = pr.view.commands.uninstall_label.clone();
     let more = Rect::new(right - 32.0, y - 16.0, 32.0, BUTTON_H);
     let uw = ui.button_w(&label, Some(glyph::DELETE));
@@ -97,7 +95,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     );
 
     // Tabs, then the tools at the right.
-    let y = content.y + 76.0 + (lk.margin - 28.0);
+    let y = content.y + super::BODY_TOP;
     let labels: Vec<String> = Tab::ALL
         .iter()
         .map(|t| format!("{} {}", t.title(), pr.count(*t)))
@@ -123,7 +121,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // Laid out from the right, declared from the left (the Tab order).
     let sort = Rect::new(right - 190.0, y, 190.0, DROPDOWN_H);
     let filter_label = pr.view.filter_text.as_str();
-    let fw = ui.button_w(filter_label, Some(FILTER)).max(78.0);
+    let fw = ui.button_w(filter_label, Some(glyph::FILTER)).max(78.0);
     let filter = Rect::new(sort.x - 8.0 - fw, y, fw, DROPDOWN_H);
     let selected = pr.view.selected_count.clone();
     let sw = ui.p.measure(Face::Ui, 12.5, &selected);
@@ -163,12 +161,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         filter,
         filter_label,
         style,
-        Some(FILTER),
+        Some(glyph::FILTER),
         true,
     );
     ui.dropdown(DD_SORT, sort, &v.dds.sort, "Sort");
 
-    let status_h = 30.0;
     let mut top = y + SEGMENT_H + 12.0;
     // The bar (why the engine could not be used, a folder that is gone, a hint) and the
     // "removed outside Purge" group stand over the list and the details pane.
@@ -243,39 +240,14 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     if let Some(group) = &pr.view.removed {
         top = removed_group(ui, group, left, top, right - left) + 8.0;
     }
-    let bottom = content.bottom() - status_h - 12.0;
+    let bottom = content.bottom() - 12.0;
     let details_w = if lk.soft { 348.0 } else { 330.0 };
     let details = Rect::new(right - details_w, top, details_w, bottom - top);
     let list = Rect::new(left, top, details.x - 16.0 - left, bottom - top);
     program_list(ui, m, v, list);
     program_details(ui, m, v, details);
 
-    let sy = content.bottom() - status_h;
-    ui.divider(content.x + 1.0, sy, content.w);
-    let cy = sy + status_h / 2.0;
-    let status = pr.view.status_left.clone();
-    ui.text(
-        id("StatusLeft"),
-        Face::Ui,
-        12.0,
-        left,
-        cy,
-        &status,
-        pal.muted,
-        300.0,
-    );
-    let engine = pr.view.status_right.as_str();
-    let ew = ui.p.measure(Face::Ui, 12.0, engine);
-    ui.text(
-        id("StatusRight"),
-        Face::Ui,
-        12.0,
-        right - ew,
-        cy,
-        engine,
-        pal.muted,
-        ew + 2.0,
-    );
+    // The status line is the shell's strip under the page now (`screens::status_strip`).
 }
 
 /// The search field in its box, with a search icon.
@@ -286,7 +258,9 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
         SEARCH,
         r,
         Role::Edit(v.search.text().to_string()),
-        "Search programs",
+        // The page's own filter (DESIGN_1_0 "Search"): no shortcut; the title row's search is
+        // Ctrl+F's and Ctrl+K's.
+        "Filter this list",
         true,
     );
     let edge = if focused { pal.accent } else { pal.popup_line };
@@ -319,7 +293,7 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
         Face::Ui,
         13.0,
         &colors,
-        "Search programs (Ctrl+F)",
+        "Filter this list",
         focused,
     );
     ui.ring(SEARCH, r, 5.0);
@@ -457,24 +431,16 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     }
     ui.p.restore(old);
 
-    v.list.bar = rows.thumb(Rect::new(
-        view.x,
-        view.y + 2.0,
-        r.right() - 3.0 - view.x,
-        view.h - 4.0,
-    ));
-    if let Some((track, thumb)) = v.list.bar {
-        let active = v.list.bar_hot || v.list.drag.is_some();
-        draw_scrollbar_animated(
-            ui.p,
-            &pal,
-            ui.cx.anim(),
-            "programs-bar",
-            track,
-            thumb,
-            active,
-        );
-    }
+    // The list's scrollbar: its thumb drags and its track pages (TK-4, `bars`).
+    v.list.bar = ui.scrollbar(
+        Pane::Programs,
+        "programs-bar",
+        Rect::new(view.x, view.y + 2.0, r.right() - 3.0 - view.x, view.h - 4.0),
+        rows.content(),
+        rows.view,
+        rows.clamp_scroll(rows.scroll),
+        false,
+    );
 }
 
 /// What a program is expected to leave, as a chip's words and tone.
@@ -526,7 +492,7 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
     };
     let selected = pr.sel.contains(i);
     let body = Rect::new(row.x, row.y + 1.0, row.w - 6.0, row.h - 2.0);
-    let hot = v.list.hot == Some(i) && v.list.drag.is_none();
+    let hot = v.list.hot == Some(i) && !v.list.bar_held;
     draw_row_fill(ui.p, &pal, body, hot, false, selected);
     let cell = |k: usize| v.table.cell(row, k);
 
