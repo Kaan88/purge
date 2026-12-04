@@ -310,8 +310,11 @@ pub fn wash_muted(pal: &Palette) -> Rgb {
 /// draw the wash itself, TOOLKIT_REQUESTS TK-2d): [`wash_muted`], lifted until it reads on both
 /// ends. What the glass's clamp counts as drawn there (`glass::grounds`).
 pub fn rail_muted(pal: &Palette, top: Rgb, bottom: Rgb) -> Rgb {
-    let m = legible_muted(pal, wash_muted(pal), top);
-    legible_muted(pal, m, bottom)
+    // Each end bare and with a hovered or pressed row on it (the text at 10 %, which covers 6 %).
+    [top, bottom]
+        .into_iter()
+        .flat_map(|end| [end, mix(end, pal.text, 0.10)])
+        .fold(wash_muted(pal), |m, ground| legible_muted(pal, m, ground))
 }
 
 /// Secondary text's least contrast: WCAG AA for text of its size (docs/DESIGN_1_0.md, "Tokens":
@@ -629,6 +632,28 @@ mod tests {
                     text >= 4.5 && muted >= 4.5,
                     "{p:?} {accent:?} band: text {text:.2}, muted {muted:.2}"
                 );
+            }
+        }
+    }
+
+    /// Over the backdrop (`glass::RAIL_TINT`) the rail is given `glass::rail_muted`: a count
+    /// reads at 4.5 : 1 on the tint from its top to its foot, plain, hovered and pressed.
+    #[test]
+    fn the_frosted_sidebars_counts_read_on_every_unselected_row_state() {
+        use mdshared_ui::cover::contrast;
+        for p in Preset::ALL {
+            for accent in [None, Some(rgb(0xE81123)), Some(rgb(0x0078D4))] {
+                let pal = p.palette(true, accent);
+                let muted = crate::glass::rail_muted(&pal);
+                let (top, bottom) = crate::glass::RAIL_TINT;
+                for i in 0..=20 {
+                    let t = top + (bottom - top) * i as f32 / 20.0;
+                    let ground = mix(pal.title, pal.accent, t);
+                    for row in &rows(&pal, ground)[..3] {
+                        let r = contrast(muted, *row);
+                        assert!(r >= 4.5, "{p:?} {accent:?} tint at {t:.2}: {r:.2}");
+                    }
+                }
             }
         }
     }

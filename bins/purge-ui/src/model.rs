@@ -1194,6 +1194,23 @@ pub mod tests {
     use purge_ui_model::programs::ProgramEntry;
     use purge_ui_model::programs::date::{CivilDate, LocalOffset};
 
+    /// An icon is kept as the engine sent it, BGRA: the one turn to RGBA is the picture's.
+    #[test]
+    fn set_icon_keeps_the_bytes_unchanged() {
+        let mut p = sample_programs();
+        let id = p.all[0].id.clone();
+        let bytes = vec![0x10, 0x20, 0x30, 0x40];
+        p.set_icon(
+            0,
+            ProgramIcon {
+                program_id: id.clone(),
+                px: 1,
+                bgra: Some(bytes.clone()),
+            },
+        );
+        assert_eq!(p.icons[&id].bgra, bytes);
+    }
+
     /// The fixed clock of the tests: 25 Nov 2026, UTC.
     pub fn clock() -> Clock {
         Clock {
