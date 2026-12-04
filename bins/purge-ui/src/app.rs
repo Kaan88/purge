@@ -1097,6 +1097,8 @@ impl PurgeApp {
             self.let_go();
             self.view.page_scroll = scroll::SmoothScroll::new();
             self.view.settings_anchor = None;
+            // A question of the page left is not answered on the next one.
+            self.view.ask = None;
             // UI-PAGES2: History's and Quarantine's lists scroll with it too.
             self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.assist.edit(screens::assist::KEY).field.clear();
@@ -1262,7 +1264,7 @@ impl PurgeApp {
                 Some(crate::view::Ask::SkipReview) => {
                     self.model.flow.leftovers.skip_review();
                 }
-                Some(crate::view::Ask::KeepItem) => self.keep_always(cx),
+                Some(crate::view::Ask::KeepItem(row, _)) => self.keep_always(cx, &row),
                 None => {}
             },
             "BackToReview" => {
@@ -1378,7 +1380,16 @@ impl PurgeApp {
                 }
             }
             // M4 F6: "Always keep this" in the detail pane.
-            "KeepAlwaysButton" => self.view.ask = Some(crate::view::Ask::KeepItem),
+            "KeepAlwaysButton" => {
+                let l = &self.model.flow.leftovers;
+                if let Some(row) = l.selected().cloned() {
+                    let name = l
+                        .item(&row)
+                        .map(|i| i.display_name.clone())
+                        .unwrap_or_default();
+                    self.view.ask = Some(crate::view::Ask::KeepItem(row, name));
+                }
+            }
             // M4 F4: a report-only row's "Open Settings".
             "DHintSettingsLink" => {
                 if let Some(uri) = self.model.flow.leftovers.detail().and_then(|d| d.hint_uri) {
@@ -1427,8 +1438,22 @@ impl PurgeApp {
                 self.model.flow.ltake(r);
             }
             "DoneButton" => {
-                let to = self.model.flow_done_page();
-                self.go(to);
+                // With another program waiting, Done goes on with the queue (the user's click,
+                // as "Uninstall next"); otherwise back to Programs.
+                let env = self.model.flow_env();
+                let next_ready = self
+                    .model
+                    .flow
+                    .page
+                    .view(env)
+                    .next
+                    .is_some_and(|n| n.enabled);
+                if next_ready {
+                    self.model.flow_next();
+                } else {
+                    let to = self.model.flow_done_page();
+                    self.go(to);
+                }
             }
             "OpenHistory" => self.go(Page::History),
             "OpenVault" | "OpenStorage" => self.go(Page::Quarantine),
@@ -2526,6 +2551,7 @@ impl PurgeApp {
         };
         let had_assist_dialog = self.model.assist.dialog.is_some();
         if link.pump(&mut self.model) {
+            screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
             cx.request_redraw_all();
         }
@@ -3445,9 +3471,9 @@ impl PurgeApp {
     /// "Always keep this" (M4 F6): a rule for the row in the Leftovers detail pane, saved in
     /// `keep.json` and applied by the page at once. A file that could not be read is never
     /// written over, so no rule is made then.
-    fn keep_always(&mut self, cx: &mut Cx<'_, ()>) {
+    fn keep_always(&mut self, cx: &mut Cx<'_, ()>, row: &purge_rpc::methods::CandidateRef) {
         let l = &self.model.flow.leftovers;
-        let Some(rule) = l.keep_rule_for_selected() else {
+        let Some(rule) = l.keep_rule_for(row) else {
             return;
         };
         let mut list = l.keep_rules().clone();

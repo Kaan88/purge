@@ -213,6 +213,10 @@ pub fn group_tick_tip(kind: super::GroupKind) -> &'static str {
     }
 }
 
+/// Why a group's box is disabled when its rows each keep their own tick (user data, or
+/// suggestions Purge never preselects; DESIGN_1_0 step 6).
+pub const GROUP_TICK_OWN: &str = "Tick these items one by one: each keeps its own check";
+
 /// A group of items without measured bytes: "1 entry", "4 entries" (mockup rev 4).
 pub fn entries(n: usize) -> String {
     if n == 1 {
@@ -319,6 +323,13 @@ pub const SKIP_OK: &str = "Skip review";
 pub const KEEP_ASK_TITLE: &str = "Always keep this item?";
 pub const KEEP_ASK_BODY: &str =
     "It will be left out of future selections. Manage keep rules in Settings.";
+/// The question's body naming the item: "{name} will be left out of future selections. …".
+pub fn keep_ask_body(name: &str) -> String {
+    if name.is_empty() {
+        return KEEP_ASK_BODY.to_owned();
+    }
+    format!("{name} will be left out of future selections. Manage keep rules in Settings.")
+}
 pub const KEEP_ASK_OK: &str = "Keep this item";
 /// The receipt after Skip (mockup rev 4).
 /// After the receipt's counts when files moved and none was deleted (mockup rev 4 receipt).
@@ -338,18 +349,28 @@ pub fn held_line(name: &str, lockers: &str) -> String {
     format!("{name} — held by {lockers}")
 }
 
-/// Whether a held item is one Purge never moves at the next restart: a shortcut under the Start
-/// Menu or the Public Desktop, whose folder other accounts can change (DECISIONS 2026-12-04 F2).
+/// Whether a held item may be one Purge does not move at the next restart: a shortcut in the
+/// all-users Start Menu (`ProgramData\Microsoft\Windows\Start Menu`) or on the Public Desktop,
+/// whose folder a program running as the user can change or replace before the restart
+/// (DECISIONS 2026-12-04 F2). The result does not say why an item was held, so the line words
+/// this as possible, never certain; the per-user Start Menu is left out.
 pub fn boot_move_refused(path: &str) -> bool {
     let p = path.to_ascii_lowercase().replace('/', "\\");
-    p.contains(r"\microsoft\windows\start menu\") || p.contains(r"\users\public\desktop\")
+    p.contains(r"\programdata\microsoft\windows\start menu\")
+        || p.contains(r"\users\public\desktop\")
 }
 
-/// A held item under the Start Menu or the Public Desktop: why it stays, and that closing its
-/// holder and retrying works (DECISIONS 2026-12-04 F2).
-pub fn held_shared_line(name: &str, lockers: &str) -> String {
+/// A held item in the all-users Start Menu or on the Public Desktop: why it may stay, and that
+/// closing its holder and retrying works (DECISIONS 2026-12-04 F2). `holders` are the holders'
+/// names, no process ids; with none named the line says "the program using it".
+pub fn held_shared_line(name: &str, holders: &[String]) -> String {
+    let close = if holders.is_empty() {
+        "Close the program using it".to_owned()
+    } else {
+        format!("Close {}", holders.join(", "))
+    };
     format!(
-        "{name} stays where it is: it is in use, and Purge cannot move it at the next restart because other accounts can change its folder. Close {lockers}, then choose Try the held items again."
+        "{name} stays where it is: it is in use, and Purge may not move it at the next restart, because a program running as you could change or replace its folder before then. {close}, then choose Try the held items again."
     )
 }
 
@@ -694,6 +715,12 @@ pub const HINT_INSTALLER: &str =
 pub const HINT_LINK: &str = "A link named like the program's. Purge does not remove links yet; delete it yourself if it no longer works.";
 /// What a screen reader says of a kept row's state.
 pub const A11Y_KEPT: &str = "kept by your rule, cannot be ticked";
+/// Why a Protected row's box is disabled.
+pub const UNTICKABLE_PROTECTED: &str = "Protected items cannot be selected";
+/// Why another user's row's box is disabled.
+pub const UNTICKABLE_OTHER_USER: &str = "Another user's leftover: Purge does not move it";
+/// Why a report-only row's box is disabled.
+pub const UNTICKABLE_REPORT_ONLY: &str = "Shown for your information: Purge does not move it";
 /// The chip of a kept row.
 pub const CHIP_KEPT: &str = "Kept";
 /// M5-UI: the detail pane's "Found by" of an item the watch of the uninstaller found.

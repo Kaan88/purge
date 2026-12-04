@@ -546,8 +546,9 @@ fn group_box_ticks_every_eligible_row_and_never_a_protected_one() {
     assert!(!checked(&model, 4));
     assert!(!model.item(&id(4)).expect("blocked").selectable());
 
-    // Start over with one tick (mixed): the group box ticks every eligible row, Likely and user
-    // data included (DESIGN_1_0 "Group header", reversing design 9.4), never the Protected one.
+    // Start over with one tick (mixed): the group box ticks every eligible row, Likely included
+    // (DESIGN_1_0 "Group header", reversing design 9.4), never the Protected one, and never
+    // user data, which keeps its own tick (review F4a).
     model.set_checked(&id(2), false);
     model.set_checked(&id(3), false);
     let group = model
@@ -559,8 +560,14 @@ fn group_box_ticks_every_eligible_row_and_never_a_protected_one() {
     assert_eq!(model.toggle_group(group), GroupTick::Ticked);
     assert!(checked(&model, 1));
     assert!(checked(&model, 2));
-    assert!(checked(&model, 3));
+    assert!(!checked(&model, 3), "user data keeps its own tick");
     assert!(!checked(&model, 4));
+    assert_eq!(
+        model.group_header(group, 0).expect("header").checked,
+        None,
+        "mixed while the user-data row stays unticked"
+    );
+    model.set_checked(&id(3), true);
     assert_eq!(
         model.group_header(group, 0).expect("header").checked,
         Some(true)
@@ -570,12 +577,13 @@ fn group_box_ticks_every_eligible_row_and_never_a_protected_one() {
     assert_eq!(model.toggle_group(group), GroupTick::Cleared);
     assert!(!checked(&model, 1));
     assert!(!checked(&model, 2));
-    assert!(!checked(&model, 3));
+    assert!(checked(&model, 3), "the box clears only what it ticks");
+    model.set_checked(&id(3), false);
 
     // Empty: a click ticks them all again; it works with the group collapsed too.
     model.toggle_expanded(group);
     assert_eq!(model.toggle_group(group), GroupTick::Ticked);
-    assert!(checked(&model, 1) && checked(&model, 2) && checked(&model, 3));
+    assert!(checked(&model, 1) && checked(&model, 2) && !checked(&model, 3));
 }
 
 #[test]
@@ -612,7 +620,10 @@ fn a_group_box_shows_hidden_weak_matches_first_and_ticks_nothing() {
     assert!(!model.show_weak());
     // The first click shows the hidden weak match, opens the group and adds nothing.
     assert_eq!(model.toggle_group(g), GroupTick::Revealed(1));
-    assert!(model.show_weak());
+    assert!(
+        model.weak_shown(g) && !model.show_weak(),
+        "this group's only"
+    );
     assert!(model.groups()[g].expanded);
     assert!(!checked(&model, 1) && !checked(&model, 2));
     assert_eq!(
@@ -768,6 +779,8 @@ fn waiting_state_shows_the_code_when_the_broker_dialog_is_up() {
     assert!(model.prompt_up());
     assert_eq!(model.waiting_code_text(), "A1B2-C3D4");
     assert!(model.waiting_detail().contains("Nothing has been moved"));
+    // The move's own wait names its selection.
+    assert_eq!(model.waiting_facts()[0].0, text::FACT_SELECTION);
     assert!(
         model
             .waiting_title()
@@ -1410,6 +1423,8 @@ fn partial_result_shows_held_lockers_and_failures() {
     // The retry goes out for the result's session through the broker's prompt.
     let calls = model.retry_held();
     assert_eq!(model.waiting_title(), text::CONFIRM_RETRY);
+    // The retry's wait shows none of the last move's facts (its selection, its holder choice).
+    assert!(model.waiting_facts().is_empty());
     broker.run(&mut model, calls);
     assert_eq!(model.phase(), LeftoversPhase::Result);
     assert_eq!(model.info(), Some(text::RETRY_MOVED));
@@ -2718,9 +2733,107 @@ fn a_held_start_menu_shortcut_says_why_and_that_closing_and_retrying_works() {
     assert!(!text::boot_move_refused(
         r"C:\Program Files\Mozilla\firefox.exe"
     ));
-    let line = text::held_shared_line(r"C:\Users\Public\Desktop\Firefox.lnk", "firefox.exe (4242)");
-    assert!(line.contains(
-        "cannot move it at the next restart because other accounts can change its folder"
+    // The per-user Start Menu is not one of them.
+    assert!(!text::boot_move_refused(
+        r"C:\Users\Ann\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Firefox.lnk"
     ));
-    assert!(line.contains("Close firefox.exe (4242), then choose Try the held items again."));
+    let line = text::held_shared_line(
+        r"C:\Users\Public\Desktop\Firefox.lnk",
+        &["firefox.exe".to_owned()],
+    );
+    assert!(line.contains(
+        "may not move it at the next restart, because a program running as you could change or replace its folder"
+    ));
+    assert!(line.contains("Close firefox.exe, then choose Try the held items again."));
+    assert!(!line.contains("4242") && !line.contains("other accounts"));
+    // With no holder named it never reads "Close still in use".
+    let line = text::held_shared_line(r"C:\Users\Public\Desktop\Firefox.lnk", &[]);
+    assert!(line.contains("Close the program using it, then choose"));
+}
+
+fn group_at(model: &LeftoversModel, n: u64) -> usize {
+    let at = model
+        .items()
+        .iter()
+        .position(|i| i.candidate_id == id(n))
+        .expect("the item");
+    model
+        .groups()
+        .iter()
+        .position(|g| g.items.contains(&at))
+        .expect("its group")
+}
+
+/// Review F4a: a group box never ticks user data or a suggestion Purge never preselects (a
+/// new scanner's, a pack's); they keep their own tick, and the box shows mixed while they stay
+/// unticked beside ticked rows.
+#[test]
+fn a_group_box_leaves_user_data_and_suggestions_to_their_own_tick() {
+    use purge_rpc::methods::row_mark;
+    let mut broker = Broker::with_rows(vec![
+        safe(1, false),
+        row(2, Band::Likely, Category::UserData, ItemKind::File, false),
+        marked(safe(3, false), row_mark::NEW_SCANNER, "Not ticked: new"),
+        marked(safe(4, false), row_mark::KB_PACK, "From a knowledge pack"),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let g = group_at(&model, 1);
+    for n in 2..=4 {
+        assert_eq!(group_at(&model, n), g, "one group");
+    }
+    assert_eq!(model.toggle_group(g), GroupTick::Ticked);
+    assert!(checked(&model, 1));
+    for n in 2..=4 {
+        assert!(!checked(&model, n), "row {n} keeps its own tick");
+    }
+    let head = model.group_header(g, 0).expect("a header");
+    assert_eq!(head.checked, None, "mixed: rows of their own stay unticked");
+    // Each can still be ticked by itself.
+    model.set_checked(&id(2), true);
+    assert!(checked(&model, 2));
+    // The box clears only what it ticks.
+    assert_eq!(model.toggle_group(g), GroupTick::Cleared);
+    assert!(!checked(&model, 1) && checked(&model, 2));
+}
+
+/// Review F4b: revealing weak matches in one group does not let another group's box tick its
+/// weak rows unseen: each group's first click reveals its own.
+#[test]
+fn weak_matches_are_revealed_group_by_group() {
+    let mut broker = Broker::with_rows(vec![
+        safe(1, false),
+        row(2, Band::Weak, Category::AppFiles, ItemKind::File, false),
+        row(
+            3,
+            Band::Safe,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+        row(
+            4,
+            Band::Weak,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let (a, b) = (group_at(&model, 1), group_at(&model, 3));
+    assert_ne!(a, b);
+    assert_eq!(model.toggle_group(a), GroupTick::Revealed(1));
+    assert!(model.weak_shown(a) && !model.weak_shown(b));
+    assert_eq!(model.hidden_count(b), 1);
+    assert_eq!(model.toggle_group(b), GroupTick::Revealed(1));
+    assert!(
+        !checked(&model, 3) && !checked(&model, 4),
+        "nothing ticked unseen"
+    );
+    assert_eq!(model.toggle_group(b), GroupTick::Ticked);
+    assert!(checked(&model, 3) && checked(&model, 4));
+    // Hiding weak matches again hides every group's and unticks them.
+    model.toggle_weak();
+    model.toggle_weak();
+    assert!(!model.weak_shown(a) && !model.weak_shown(b));
+    assert!(!checked(&model, 4));
 }

@@ -276,6 +276,9 @@ pub struct LeftoversModel {
     rescan_message: Option<String>,
     rescan_offered: bool,
     show_weak: bool,
+    /// Groups whose weak matches a group box revealed (each group's own: a reveal in one group
+    /// never lets another group's box tick weak rows unseen).
+    weak_groups: HashSet<usize>,
     delete_after: bool,
     delete_after_result: Option<String>,
 
@@ -332,6 +335,7 @@ impl LeftoversModel {
             rescan_message: None,
             rescan_offered: false,
             show_weak: false,
+            weak_groups: HashSet::new(),
             delete_after: false,
             delete_after_result: None,
             items: Vec::new(),
@@ -418,7 +422,13 @@ impl LeftoversModel {
     /// The plan's scope on the waiting panel (DESIGN_1_0 step 9; mockup "Security prompt"
     /// facts): the selection and who selected it, and the holder choice when the plan had
     /// holders. Empty with no plan.
+    ///
+    /// Only for the move's own prompt (`Execute` pending): the wait of Put back or Try the held
+    /// items again shows no facts, never the last move's selection or holder choice.
     pub fn waiting_facts(&self) -> Vec<(&'static str, String)> {
+        if !matches!(self.pending, Some(Pending::Execute { .. })) {
+            return Vec::new();
+        }
         let Some(plan) = self.plan.as_ref() else {
             return Vec::new();
         };
@@ -579,6 +589,15 @@ impl LeftoversModel {
             self.show_weak = value;
             self.list_version += 1;
         }
+        if !value && !self.weak_groups.is_empty() {
+            self.weak_groups.clear();
+            self.list_version += 1;
+        }
+    }
+
+    /// Whether `group` shows its weak matches: all are shown, or its box revealed them.
+    pub fn weak_shown(&self, group: usize) -> bool {
+        self.show_weak || self.weak_groups.contains(&group)
     }
 
     /// The view's weak-match button: shows or hides them, and unticks them when it hides them.
@@ -744,14 +763,14 @@ impl LeftoversModel {
             g.items
                 .iter()
                 .copied()
-                .filter(|&i| self.show_weak || !self.items[i].is_weak())
+                .filter(|&i| self.weak_shown(group) || !self.items[i].is_weak())
                 .collect()
         })
     }
 
     /// The weak matches of a group that the list hides while weak matches are hidden.
     pub fn hidden_count(&self, group: usize) -> usize {
-        if self.show_weak {
+        if self.weak_shown(group) {
             return 0;
         }
         self.groups.get(group).map_or(0, |g| {
@@ -769,7 +788,9 @@ impl LeftoversModel {
     /// The rows a group box ticks: every row the user may tick but Tidy-up's (DECISIONS 330:
     /// never Protected, refused, kept, report-only, another user's or a Tidy-up row), whatever
     /// its band (DESIGN_1_0 "Group header", which reverses design 9.4's Safe only), hidden weak
-    /// matches included.
+    /// matches included. Rows that keep their own gates (DESIGN_1_0 step 6) are left to their
+    /// own tick: user data, and suggestions Purge never preselects (a new scanner's, a
+    /// knowledge pack's, the watch of the uninstaller's).
     pub fn group_eligible(&self, group: usize) -> Vec<usize> {
         self.groups.get(group).map_or_else(Vec::new, |g| {
             if g.kind == GroupKind::TidyUp {
@@ -780,7 +801,11 @@ impl LeftoversModel {
                 .copied()
                 .filter(|&i| {
                     let item = &self.items[i];
-                    item.selectable() && !item.is_tidy_up()
+                    item.selectable()
+                        && !item.is_tidy_up()
+                        && !item.is_user_data()
+                        && !item.never_preselected()
+                        && !item.is_traced()
                 })
                 .collect()
         })
@@ -862,12 +887,14 @@ impl LeftoversModel {
         if eligible.is_empty() {
             return GroupTick::Nothing;
         }
+        let shown = self.weak_shown(group);
         let hidden = eligible
             .iter()
-            .filter(|&&i| !self.show_weak && self.items[i].is_weak())
+            .filter(|&&i| !shown && self.items[i].is_weak())
             .count();
         if hidden > 0 {
-            self.show_weak = true;
+            // This group's only: another group's box reveals its own first.
+            self.weak_groups.insert(group);
             if let Some(g) = self.groups.get_mut(group) {
                 g.expanded = true;
             }
@@ -943,10 +970,16 @@ impl LeftoversModel {
     /// "Always keep this" for the item in the detail pane: the rule to save, when it may have one
     /// (in the review; not for a row that is never removed anyway, or already kept).
     pub fn keep_rule_for_selected(&self) -> Option<KeepRule> {
+        self.keep_rule_for(self.selected.as_ref()?)
+    }
+
+    /// The "Always keep" rule for the row `id` (the one the question was asked about, even
+    /// when the inspected row changed since).
+    pub fn keep_rule_for(&self, id: &CandidateRef) -> Option<KeepRule> {
         if self.phase != LeftoversPhase::Review {
             return None;
         }
-        let item = self.item(self.selected.as_ref()?)?;
+        let item = self.item(id)?;
         if !can_keep(item) {
             return None;
         }
@@ -1018,6 +1051,10 @@ impl LeftoversModel {
         self.forced = mode == ScanMode::Forced;
         self.rescan_ticks = None;
         self.rescan_ids = None;
+        // A scan shown afresh starts as a new one: weak matches hidden (the caller applies the
+        // setting), no group revealed, delete-after off.
+        self.show_weak = false;
+        self.delete_after = false;
         self.start_loading(text::READING_SCAN);
         self.scan = Some(ScanInfo { scan_id, mode });
         self.items.clear();
@@ -1073,6 +1110,8 @@ impl LeftoversModel {
 
     fn start_loading(&mut self, progress: &str) {
         self.assist_unticked.clear();
+        // The groups are made again: no group's reveal carries over.
+        self.weak_groups.clear();
         self.rescan_offered = false;
         self.rescan_message = None;
         self.error = None;
@@ -1265,6 +1304,13 @@ impl LeftoversModel {
                 }
                 Some(ticks) => ticks.contains(&item.candidate_id) && item.selectable(),
             };
+        }
+        // A row that is a weak match now (a rescan can make one) is not ticked while weak
+        // matches are hidden: nothing hidden is ever ticked.
+        if !self.show_weak {
+            for item in self.items.iter_mut().filter(|i| i.is_weak()) {
+                item.checked = false;
+            }
         }
     }
 
@@ -1645,10 +1691,20 @@ impl LeftoversModel {
                         .join(", ")
                 };
                 if text::boot_move_refused(&held.display_name) {
-                    // DECISIONS F2 (2026-12-04): a locked shortcut under the Start Menu or the
-                    // Public Desktop is held, never moved at restart; say why, and that closing
-                    // the program and retrying works.
-                    text::held_shared_line(&held.display_name, &lockers)
+                    // DECISIONS F2 (2026-12-04): a locked shortcut in the all-users Start Menu or
+                    // on the Public Desktop may be held rather than moved at restart; say why it
+                    // may, and that closing the program and retrying works. Names, no ids.
+                    let names: Vec<String> = held
+                        .lockers
+                        .iter()
+                        .map(|locker| match &locker.service {
+                            Some(service) if !service.is_empty() => {
+                                format!("{} (service {service})", locker.name)
+                            }
+                            _ => locker.name.clone(),
+                        })
+                        .collect();
+                    text::held_shared_line(&held.display_name, &names)
                 } else {
                     text::held_line(&held.display_name, &lockers)
                 }

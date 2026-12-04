@@ -1924,6 +1924,101 @@ pub fn steps() -> Vec<Step> {
             },
             settle: 800,
         },
+        // Review F3: with eight holders, some that stay open with a long reason, the choice is
+        // taller than a compact window: its facts scroll inside the card and the two choices and
+        // the link stay pinned in view.
+        Step {
+            name: "leftovers-many-holders",
+            act: |app, cx| {
+                crate::sample_broker::MANY_HOLDERS
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                let n = app
+                    .model
+                    .flow
+                    .leftovers
+                    .locker_offers()
+                    .map_or(0, <[_]>::len);
+                want(n == 8, format!("{n} holders offered"))?;
+                let (w, h) = app.view.drawn_size;
+                for b in ["CloseLockersButton", "RebootLockersButton", "BackToReview"] {
+                    let r = app.ctl(id(b)).ok_or(format!("no {b}"))?.rect;
+                    want(
+                        r.y >= 0.0 && r.bottom() <= h && r.x >= 0.0 && r.right() <= w,
+                        format!("{b} at {r:?} is out of the {w} x {h} window"),
+                    )?;
+                }
+                let v = &app.view;
+                let scrolls = v.page_content > v.page_area.h + 0.5;
+                if scrolls {
+                    let close = app
+                        .ctl(id("CloseLockersButton"))
+                        .map(|c| c.rect.y)
+                        .unwrap_or(0.0);
+                    want(
+                        v.page_area.bottom() <= close,
+                        "the scrolling facts run under the buttons",
+                    )?;
+                }
+                Ok(format!("8 holders, the facts scroll: {scrolls}"))
+            },
+            settle: 1800,
+        },
+        Step {
+            name: "leftovers-many-holders-scrolled",
+            act: |app, cx| {
+                let r = app.view.page_area;
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: r.cx(),
+                        y: r.cy(),
+                    },
+                );
+                for _ in 0..24 {
+                    app.event(
+                        cx,
+                        Event::Wheel {
+                            dx: 0.0,
+                            dy: -120.0,
+                            precise: true,
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let v = &app.view;
+                if v.page_content > v.page_area.h + 0.5 {
+                    want(v.page_scroll.target() > 0.0, "the facts did not scroll")?;
+                    let last = app.ctl(Id("LockerOfferText", 8)).map_or(0.0, |c| c.rect.h);
+                    want(last > 0.0, "the last holder came into view")?;
+                }
+                has(app, "CloseLockersButton")?;
+                Ok(format!("at {}", v.page_scroll.target()))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-many-holders-back",
+            act: |app, cx| {
+                crate::sample_broker::MANY_HOLDERS
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                reviewing(app)?;
+                let l = &app.model.flow.leftovers;
+                want(l.locker_offers().is_none(), "the choice is gone")?;
+                want(
+                    l.selected_count().to_string() == app.note,
+                    "the ticks changed",
+                )?;
+                Ok("back, the same ticks".to_string())
+            },
+            settle: 800,
+        },
         Step {
             name: "leftovers-asks-again",
             act: |app, cx| {
@@ -2979,9 +3074,19 @@ fn leftovers_m4_steps() -> Vec<Step> {
             },
             check: |app| {
                 want(
-                    app.view.ask == Some(crate::view::Ask::KeepItem),
-                    "the question is open",
+                    matches!(&app.view.ask, Some(crate::view::Ask::KeepItem(row, name))
+                        if Some(row) == app.model.flow.leftovers.selected() && !name.is_empty()),
+                    "the question is open, for the inspected row, naming it",
                 )?;
+                if let Some(crate::view::Ask::KeepItem(_, name)) = &app.view.ask {
+                    want(
+                        label_of(app, "DialogText").contains(name.as_str()),
+                        format!(
+                            "the question's body {:?} names {name:?}",
+                            label_of(app, "DialogText")
+                        ),
+                    )?;
+                }
                 want(
                     label_of(app, "DialogTitle") == ltext::KEEP_ASK_TITLE,
                     format!("the question says {:?}", label_of(app, "DialogTitle")),
@@ -9056,7 +9161,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 let g: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                 let before: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
                 let l = &app.model.flow.leftovers;
-                want(l.show_weak(), "the weak matches show")?;
+                want(l.weak_shown(g), "the group's weak matches show")?;
                 want(
                     l.groups().get(g).is_some_and(|x| x.expanded),
                     "the group is open",
@@ -9110,5 +9215,295 @@ fn uninstall_step4_steps() -> Vec<Step> {
             },
             settle: 800,
         },
+        // Review F1: a batch goes on after a Skip and after a receipt. Three programs; the
+        // first review is skipped and its card offers "Uninstall next"; the second is moved and
+        // the receipt offers it too, and Done goes on with the queue.
+        page_step("u4-next-programs", |app, cx| {
+            plain_programs(app, cx);
+        }),
+        Step {
+            name: "u4-next-pick",
+            act: |app, cx| {
+                click_row(app, cx, 4);
+                click_row_adding(app, cx, 5);
+                click_row_adding(app, cx, 6);
+            },
+            check: |app| {
+                want(
+                    app.model.programs.sel.len() == 3,
+                    format!("{} selected", app.model.programs.sel.len()),
+                )?;
+                Ok("three programs ticked".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "u4-next-start",
+            act: |app, cx| {
+                app.click(cx, id("UninstallButton"));
+            },
+            check: |app| {
+                let f = &app.model.flow;
+                want(
+                    f.confirm.is_some() || f.takeover.is_some() || f.elevation.showing().is_some(),
+                    "no confirmation",
+                )?;
+                Ok(format!("{} programs", f.page.queue().count()))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "u4-next-confirm",
+            act: |app, cx| {
+                if app.model.flow.takeover.is_some() {
+                    app.click(cx, id("TakeoverEndButton"));
+                }
+                if app.model.flow.elevation.showing().is_some() {
+                    app.click(cx, id("DialogPrimaryButton"));
+                }
+            },
+            check: |app| {
+                want(app.model.flow.confirm.is_some(), "the confirmation is open")?;
+                want(
+                    app.model.flow.page.queue().count() == 3,
+                    format!("{} queued", app.model.flow.page.queue().count()),
+                )?;
+                Ok("three queued".to_string())
+            },
+            settle: 4000,
+        },
+        Step {
+            name: "u4-next-first-runs",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_none(),
+                    "the confirmation stayed open",
+                )?;
+                Ok("1 of 3".to_string())
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "u4-next-first-review",
+            act: find_leftovers_if_asked,
+            check: |app| {
+                reviewing(app)?;
+                has(app, "NextButton")?;
+                has(app, "SkipButton")?;
+                Ok(label_of(app, "NextText"))
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-next-skip-review-asks",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "the question is open",
+                )?;
+                Ok(ltext::SKIP_TITLE.to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-next-skip-review",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.leftovers.review_skipped(),
+                    "the review was not skipped",
+                )?;
+                // The skipped card keeps the way on: the Next card, with the primary.
+                let next = app
+                    .ctl(id("NextButton"))
+                    .ok_or("no Uninstall next after Skip")?;
+                want(!next.disabled, "Uninstall next is disabled")?;
+                want(
+                    app.ctl(id("GoPrograms")).is_some(),
+                    "the skipped card lost Go to Programs",
+                )?;
+                Ok(next.label.clone())
+            },
+            settle: 800,
+        },
+        Step {
+            name: "u4-next-second-runs",
+            act: |app, cx| {
+                app.note = app.model.flow.page.queue().position().to_string();
+                app.click(cx, id("NextButton"));
+            },
+            check: |app| {
+                let q = app.model.flow.page.queue();
+                want(
+                    q.position().to_string() != app.note,
+                    format!("the queue stayed at {}", app.note),
+                )?;
+                want(
+                    app.model.flow.confirm.is_some(),
+                    "its confirmation is not open",
+                )?;
+                Ok(format!("{} of {}", q.position(), q.count()))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "u4-next-second-confirmed",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_none(),
+                    "the confirmation stayed open",
+                )?;
+                Ok(format!(
+                    "{} of {}",
+                    app.model.flow.page.queue().position(),
+                    app.model.flow.page.queue().count()
+                ))
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "u4-next-second-review",
+            act: find_leftovers_if_asked,
+            check: |app| {
+                reviewing(app)?;
+                Ok(label_of(app, "SubtitleText"))
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-next-second-moved",
+            act: |app, cx| {
+                let l = &mut app.model.flow.leftovers;
+                if l.selected_count() == 0
+                    && let Some(i) = l.group_eligible(0).first().copied()
+                {
+                    let c = l.items()[i].candidate_id;
+                    l.set_checked(&c, true);
+                }
+                app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Result,
+                    format!("moved, is {:?}", app.model.flow.leftovers.phase()),
+                )?;
+                // The receipt keeps the way on: the Next card above it, Done beside it.
+                let next = app
+                    .ctl(id("NextButton"))
+                    .ok_or("no Uninstall next on the receipt")?;
+                want(!next.disabled, "Uninstall next is disabled")?;
+                has(app, "DoneButton")?;
+                Ok(next.label.clone())
+            },
+            settle: 3000,
+        },
+        Step {
+            name: "u4-next-done-goes-on",
+            act: |app, cx| {
+                app.note = app.model.flow.page.queue().position().to_string();
+                app.click(cx, id("DoneButton"));
+            },
+            check: |app| {
+                let q = app.model.flow.page.queue();
+                want(
+                    q.position().to_string() != app.note,
+                    format!("Done left the queue at {}", app.note),
+                )?;
+                want(
+                    app.model.page == Page::Pipeline,
+                    "Done left the Uninstall page",
+                )?;
+                want(
+                    app.model.flow.confirm.is_some(),
+                    "its confirmation is not open",
+                )?;
+                Ok(format!("{} of {}", q.position(), q.count()))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "u4-next-third-confirmed",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_none(),
+                    "the confirmation stayed open",
+                )?;
+                Ok(format!(
+                    "{} of {}",
+                    app.model.flow.page.queue().position(),
+                    app.model.flow.page.queue().count()
+                ))
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "u4-next-third-review",
+            act: find_leftovers_if_asked,
+            check: |app| {
+                reviewing(app)?;
+                want(
+                    app.ctl(id("NextButton")).is_none(),
+                    "a Next card with nothing after the last program",
+                )?;
+                Ok(label_of(app, "SubtitleText"))
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-next-last-skipped-asks",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "the question is open",
+                )?;
+                Ok(ltext::SKIP_TITLE.to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-next-last-skipped",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.leftovers.review_skipped(),
+                    "the review was not skipped",
+                )?;
+                Ok("the batch is done".to_string())
+            },
+            settle: 800,
+        },
     ]
+}
+
+/// The bar's Find leftovers when "Ask before looking for leftovers" is on (the settings walk
+/// left it so): the run then ends at the bar.
+fn find_leftovers_if_asked(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    if app.model.flow.page.controller().is_asking()
+        && let Some(find) = app
+            .ctls
+            .iter()
+            .find(|c| c.id.0 == "BarButton" && c.label == "Find leftovers")
+            .map(|c| c.id)
+    {
+        app.click(cx, find);
+    }
 }

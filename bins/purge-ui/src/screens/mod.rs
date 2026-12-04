@@ -28,7 +28,7 @@ mod intake;
 mod leftovers;
 // UI-PAGES2: the bars of the History and Quarantine models.
 mod model_bars;
-mod pipeline;
+pub(crate) mod pipeline;
 mod programs;
 mod quarantine;
 mod settings;

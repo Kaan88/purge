@@ -220,14 +220,17 @@ pub fn body(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
     let y = bars(ui, m, left, area.y, w);
     let area = Rect::new(area.x, y, area.w, area.bottom() - y);
     let l = &m.flow.leftovers;
+    // With another program waiting, the Next card above has the primary ("Uninstall next");
+    // this card's own way on is a standard button then.
+    let queued = m.flow.page.queued_next().is_some();
     match l.phase() {
-        LeftoversPhase::Empty | LeftoversPhase::Interrupted => empty(ui, l, area),
+        LeftoversPhase::Empty | LeftoversPhase::Interrupted => empty(ui, l, area, queued),
         LeftoversPhase::Scanning => scanning(ui, l, area),
         LeftoversPhase::Review => review(ui, m, v, area),
-        LeftoversPhase::Waiting if l.locker_offers().is_some() => locker_choice(ui, l, area),
+        LeftoversPhase::Waiting if l.locker_offers().is_some() => locker_choice(ui, l, v, area),
         LeftoversPhase::Waiting => waiting(ui, l, area),
-        LeftoversPhase::Result => result(ui, l, v, area),
-        LeftoversPhase::Undone => undone(ui, l, area),
+        LeftoversPhase::Result => result(ui, l, v, area, queued),
+        LeftoversPhase::Undone => undone(ui, l, area, queued),
     }
 }
 
@@ -333,15 +336,21 @@ fn centred_buttons(
 /// files, what saving work means, what happens at a restart, the two choices (Close them and move
 /// first, as DECISIONS 441 makes it the default) and "Back to review", which Escape is too: the
 /// same ticks and no request to the broker.
-fn locker_choice(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
+fn locker_choice(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
     let Some(offers) = l.locker_offers() else {
         return;
     };
     let pal = ui.pal;
     let title = text::locker_title(offers);
     let facts: Vec<String> = offers.iter().map(text::locker_fact).collect();
-    let fact_w = (area.w - 2.0 * ui.look.margin).min(CENTRE_W) - 56.0;
+    let cw = (area.w - 2.0 * ui.look.margin).min(CENTRE_W);
+    let fact_w = cw - 56.0;
     let label_w = 86.0;
+    let th =
+        ui.p.paragraph_height(Face::Semibold, 20.0, fact_w, &title)
+            .max(26.0);
+    let lh =
+        ui.p.paragraph_height(Face::Ui, 13.0, fact_w, text::LOCKER_SAVE_WORK);
     let mut facts_h = 0.0;
     for f in &facts {
         facts_h +=
@@ -361,18 +370,70 @@ fn locker_choice(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
     } else {
         2.0 * BUTTON_H + 8.0
     };
-    let below = facts_h + 10.0 + buttons_h + 10.0 + 20.0;
-    let (card, mut y) = centre_card(
-        ui,
-        area,
-        glyph::LOCK,
-        id("LockerTitleText"),
-        &title,
-        id("LockerDetailText"),
-        text::LOCKER_SAVE_WORK,
-        below,
+    // The emblem, the heading, its line and the facts scroll inside the card when it is taller
+    // than the page (many holders at 1080 x 700); the buttons and the link stay pinned under
+    // them, always in view.
+    let body = 28.0 + 52.0 + 10.0 + th + 10.0 + lh + 10.0 + facts_h + 10.0;
+    let actions_h = buttons_h + 10.0 + 20.0 + 28.0;
+    let need = body + actions_h;
+    let top = area.y + (0.06 * ui.size.1).round().min((area.h - need).max(0.0));
+    let card = Rect::new(
+        (area.cx() - cw / 2.0).round(),
+        top,
+        cw,
+        need.min(area.bottom() - top - 12.0).max(actions_h + 60.0),
     );
+    ui.card(card);
+    let view = Rect::new(
+        card.x + 1.0,
+        card.y + 1.0,
+        card.w - 2.0,
+        (card.h - actions_h - 1.0).max(0.0),
+    );
+    v.page_area = view;
+    v.page_content = body;
+    let off = v.page_scroll.offset(
+        ui.cx.anim(),
+        "leftovers-locker-scroll",
+        v.page_content,
+        view.h,
+    );
+    let old = ui.clip(view);
     let x = card.x + 28.0;
+    let mut y = card.y + 28.0 - off;
+    let tile = Rect::new((card.cx() - 26.0).round(), y, 52.0, 52.0);
+    let (on, _) = mdshared_ui::tokens::selected(&pal, ui.hc);
+    ui.p.rbox(tile, 14.0, on);
+    let ink = if ui.hc { pal.text } else { pal.accent };
+    ui.p.icon(glyph::LOCK, 24.0, tile.cx(), tile.cy(), ink);
+    y += 52.0 + 10.0;
+    centred_para(ui, Face::Semibold, 20.0, x, y, fact_w, &title, pal.text);
+    ui.reg(
+        id("LockerTitleText"),
+        crate::ui::within(Rect::new(x, y, fact_w, th), view),
+        Role::Text,
+        &title,
+        false,
+    );
+    y += th + 10.0;
+    centred_para(
+        ui,
+        Face::Ui,
+        13.0,
+        x,
+        y,
+        fact_w,
+        text::LOCKER_SAVE_WORK,
+        pal.muted,
+    );
+    ui.reg(
+        id("LockerDetailText"),
+        crate::ui::within(Rect::new(x, y, fact_w, lh.max(1.0)), view),
+        Role::Text,
+        text::LOCKER_SAVE_WORK,
+        false,
+    );
+    y += lh + 10.0;
     // The facts (mockup `.fact`, left-aligned in the centred card).
     for (k, f) in facts.iter().enumerate() {
         let label = if k == 0 {
@@ -396,7 +457,10 @@ fn locker_choice(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
         );
         ui.reg(
             Id("LockerOfferText", k as u32 + 1),
-            Rect::new(x + label_w, y, fact_w - label_w, h.max(18.0)),
+            crate::ui::within(
+                Rect::new(x + label_w, y, fact_w - label_w, h.max(18.0)),
+                view,
+            ),
             Role::Text,
             f,
             false,
@@ -423,12 +487,23 @@ fn locker_choice(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
     );
     ui.reg(
         id("LockerRestartText"),
-        Rect::new(x + label_w, y, fact_w - label_w, h),
+        crate::ui::within(Rect::new(x + label_w, y, fact_w - label_w, h), view),
         Role::Text,
         text::LOCKER_RESTART_FACT,
         false,
     );
-    y += h.max(18.0) + 5.0 + 10.0;
+    ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Page,
+        "leftovers-locker-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        v.page_content,
+        view.h,
+        off,
+        false,
+    );
+    // Pinned: the two choices and the link back.
+    let mut y = view.bottom() + 1.0;
     let can_close = offers.iter().any(|offer| offer.refusal.is_none());
     if inline {
         let list = [
@@ -486,7 +561,12 @@ fn locker_choice(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
 
 /// Nothing to review (the scan found nothing, the link went, the review was skipped, or the
 /// change was interrupted): a centred card (mockup `centre`) with the way on.
-fn empty(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
+fn empty(ui: &mut Ui, l: &LeftoversModel, area: Rect, queued: bool) {
+    let primary = if queued {
+        Style::Standard
+    } else {
+        Style::Accent
+    };
     let (title, line) = l.empty_panel().unwrap_or(("", ""));
     let interrupted = l.phase() == LeftoversPhase::Interrupted;
     let glyph_ = if interrupted {
@@ -526,7 +606,7 @@ fn empty(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
         list.push((
             id("GoPrograms"),
             "Go to Programs",
-            Style::Accent,
+            primary,
             Some(glyph::OUTLINE),
             true,
         ));
@@ -742,7 +822,12 @@ fn lines_height(ui: &mut Ui, w: f32, lines: &[String]) -> f32 {
 /// line under it, what was held (and why), failed, closed and deleted, the restore point, and
 /// View in History, Put back all…, Try the held items again (when some are held) and Done. Its
 /// body scrolls when it is taller than the page.
-fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
+fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: bool) {
+    let primary = if queued {
+        Style::Standard
+    } else {
+        Style::Accent
+    };
     let pal = ui.pal;
     let lk = ui.look;
     let cw = (area.w - 2.0 * lk.margin).min(CENTRE_W);
@@ -883,13 +968,7 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
             true,
         ));
     }
-    list.push((
-        id("DoneButton"),
-        "Done",
-        Style::Accent,
-        Some(glyph::CHECK),
-        true,
-    ));
+    list.push((id("DoneButton"), "Done", primary, Some(glyph::CHECK), true));
     // The actions wrap to two rows in a narrow card.
     let mut total = 0.0;
     for b in &list {
@@ -905,7 +984,12 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
     }
 }
 
-fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
+fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect, queued: bool) {
+    let primary = if queued {
+        Style::Standard
+    } else {
+        Style::Accent
+    };
     let pal = ui.pal;
     let title = l.undo_title_text();
     let detail = l.undo_detail().unwrap_or("");
@@ -938,13 +1022,7 @@ fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
             Some(glyph::RECENT),
             true,
         ),
-        (
-            id("DoneButton"),
-            "Done",
-            Style::Accent,
-            Some(glyph::CHECK),
-            true,
-        ),
+        (id("DoneButton"), "Done", primary, Some(glyph::CHECK), true),
     ];
     centred_buttons(ui, card, y, &list);
 }
@@ -1601,6 +1679,10 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                             false,
                             &label,
                         );
+                        // Its reason is in the tree (a disabled box says why).
+                        if let Some(why) = item.untickable_reason() {
+                            ui.describe(&why);
+                        }
                     }
                 }
                 let ix = tick_x + COL + CELL_GAP;

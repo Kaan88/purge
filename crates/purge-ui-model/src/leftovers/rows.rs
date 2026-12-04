@@ -104,6 +104,27 @@ pub struct ItemRow {
     pub other_user: bool,
 }
 
+impl ItemRow {
+    /// Why its box is disabled (UIA description of the disabled box), or `None` when it has a
+    /// box the user can tick.
+    pub fn untickable_reason(&self) -> Option<String> {
+        if self.check_visible {
+            return None;
+        }
+        Some(if self.kept {
+            text::A11Y_KEPT.to_owned()
+        } else if self.protected {
+            text::UNTICKABLE_PROTECTED.to_owned()
+        } else if self.other_user {
+            text::UNTICKABLE_OTHER_USER.to_owned()
+        } else if self.refused && !self.refusal_text.is_empty() {
+            self.refusal_text.clone()
+        } else {
+            text::UNTICKABLE_REPORT_ONLY.to_owned()
+        })
+    }
+}
+
 /// The glyph of an evidence line: ● explicit, ○ note, ⚠ warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceGlyph {
@@ -347,10 +368,13 @@ impl LeftoversModel {
         let eligible = self.group_eligible(group);
         // The box's state counts the rows the list shows: a hidden weak match neither empties nor
         // fills it (its first click shows them, `toggle_group`).
-        let selectable: Vec<&LeftoverItem> = eligible
+        // Mixed when rows the box does not tick (user data, suggestions with their own gates)
+        // stay unticked beside ticked ones: they count toward the state, not toward the click.
+        let selectable: Vec<&LeftoverItem> = members
             .iter()
-            .map(|&i| &self.items[i])
-            .filter(|i| self.show_weak || !i.is_weak())
+            .copied()
+            .filter(|i| i.selectable() && !i.is_tidy_up())
+            .filter(|i| self.weak_shown(group) || !i.is_weak())
             .collect();
         let checked = if !can_tick || selectable.is_empty() {
             Some(false)
@@ -389,7 +413,11 @@ impl LeftoversModel {
             // eligible keeps it, disabled, with the reason.
             tick_visible: g.kind != GroupKind::TidyUp,
             tick_enabled: can_tick,
-            tick_tip: (!can_tick).then_some(text::group_tick_tip(g.kind)),
+            tick_tip: (!can_tick).then_some(if selectable.is_empty() {
+                text::group_tick_tip(g.kind)
+            } else {
+                text::GROUP_TICK_OWN
+            }),
             is_section: g.is_section,
             kind: g.kind,
         })

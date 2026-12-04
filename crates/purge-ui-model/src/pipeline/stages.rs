@@ -104,8 +104,11 @@ pub enum ReviewStage {
     Reviewing,
     /// The review ended with a move (or its result).
     Done,
-    /// The review ended without one: skipped, nothing found, or interrupted.
+    /// The review ended without one: skipped or nothing found.
     Skipped,
+    /// The move was interrupted (the administrator part ended): what moved is unknown, so
+    /// neither "moved" nor "nothing moved".
+    Interrupted,
 }
 
 /// The six labels of an uninstall's stepper (mockup rev 4).
@@ -132,6 +135,8 @@ pub const RUN_LABEL_PROMPT: &str = "Uninstaller";
 /// The run stage's line while the security prompt is up (the command card says the code).
 pub const RUN_DETAIL_PROMPT: &str = "Waiting for your OK";
 
+/// The review stage's line after an interrupted move: the result is not known.
+pub const REVIEW_INTERRUPTED: &str = "Interrupted · result unknown";
 /// The review stage's line while it is the user's turn.
 pub const REVIEW_DETAIL: &str = "Choose items";
 /// The review stage's line once a move is done.
@@ -150,6 +155,7 @@ fn review(state: ReviewStage, ready: bool) -> (StageState, Option<String>) {
         ReviewStage::Reviewing => (StageState::Current, Some(REVIEW_DETAIL.to_owned())),
         ReviewStage::Done => (StageState::Done, Some(REVIEW_MOVED.to_owned())),
         ReviewStage::Skipped => (StageState::Skipped, Some(REVIEW_SKIPPED.to_owned())),
+        ReviewStage::Interrupted => (StageState::Warning, Some(REVIEW_INTERRUPTED.to_owned())),
     }
 }
 
@@ -338,6 +344,10 @@ mod tests {
         assert_eq!(s[5].state, StageState::Done);
         let s = stages(&v, false, false, false, ReviewStage::Skipped);
         assert_eq!(s[5].state, StageState::Skipped);
+        // An interrupted move is neither moved nor skipped: its result is unknown.
+        let s = stages(&v, false, false, false, ReviewStage::Interrupted);
+        assert_eq!(s[5].state, StageState::Warning);
+        assert_eq!(s[5].detail.as_deref(), Some(REVIEW_INTERRUPTED));
         // The scan in and the leftovers page not yet shown: still the user's turn.
         let s = stages(&v, false, false, false, ReviewStage::NotYet);
         assert_eq!(s[5].state, StageState::Current);

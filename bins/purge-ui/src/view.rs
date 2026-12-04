@@ -188,8 +188,8 @@ pub enum Ask {
     CancelRemaining(Vec<String>),
     /// "Skip this review?"
     SkipReview,
-    /// "Always keep this item?"
-    KeepItem,
+    /// "Always keep this item?", for the row it was asked about (its id and its name).
+    KeepItem(purge_rpc::methods::CandidateRef, String),
 }
 
 impl Ask {
@@ -210,9 +210,9 @@ impl Ask {
                 "Cancel",
                 lt::SKIP_OK,
             ),
-            Ask::KeepItem => (
+            Ask::KeepItem(_, name) => (
                 lt::KEEP_ASK_TITLE.to_owned(),
-                lt::KEEP_ASK_BODY.to_owned(),
+                lt::keep_ask_body(name),
                 "Cancel",
                 lt::KEEP_ASK_OK,
             ),

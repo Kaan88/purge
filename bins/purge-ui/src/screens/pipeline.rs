@@ -133,7 +133,7 @@ fn review_stage(m: &Model) -> ReviewStage {
             ReviewStage::Reviewing
         }
         LeftoversPhase::Result | LeftoversPhase::Undone => ReviewStage::Done,
-        LeftoversPhase::Interrupted => ReviewStage::Skipped,
+        LeftoversPhase::Interrupted => ReviewStage::Interrupted,
         LeftoversPhase::Empty if l.review_skipped() => ReviewStage::Skipped,
         LeftoversPhase::Empty => ReviewStage::NotYet,
     }
@@ -148,7 +148,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
     let w = right - left;
     let st = stage(m);
-    stamp(ui, m, v, &pv);
+    stamp(m, v, &pv, ui.cx.now());
     let y = content.y + super::HEAD_CY;
 
     // Nothing started: the header, any bar, and the idle card (DESIGN_1_0, "Where everything
@@ -167,7 +167,12 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // the holder choice, the security prompt, the receipt); while the scan is read the run's
     // page stays, with the stepper.
     if (st == at_review(n) && phase != LeftoversPhase::Scanning) || st >= at_result(n) {
-        let top = super::leftovers::header(ui, m, v, &pv, left, right, y);
+        let mut top = super::leftovers::header(ui, m, v, &pv, left, right, y);
+        // A batch goes on from here: while another program waits, its Next card ("Uninstall
+        // next", Skip) stands above the review, the receipt and the skipped card.
+        if let Some(h) = next_card(ui, &pv, left, top, w) {
+            top += h + 12.0;
+        }
         let area = Rect::new(content.x, top, content.w, content.bottom() - top);
         super::leftovers::body(ui, m, v, area);
         return;
@@ -193,8 +198,17 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     );
 }
 
-/// What the page stamps from the model each frame (the model has no clock).
-fn stamp(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView) {
+/// The page's times, stamped when the model changes: the app calls it as each broker message
+/// is taken in (`PurgeApp::pump`), whatever page is on screen, so a log line's time, the
+/// uninstall's time, the scan's length and the restore point's time are when the event came,
+/// not when the page was next drawn (the model has no clock). The draw calls it too, as a no-op
+/// once stamped.
+pub fn stamp_now(m: &Model, v: &mut View) {
+    let pv = m.flow.page.view(m.flow_env());
+    stamp(m, v, &pv, std::time::Instant::now());
+}
+
+fn stamp(m: &Model, v: &mut View, pv: &UninstallPageView, now: std::time::Instant) {
     let s = &mut v.run;
     let c = m.flow.page.controller();
     let log = c.log();
@@ -215,7 +229,6 @@ fn stamp(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView) {
             .map(|r| r.state)
             .unwrap_or(StepState::Pending)
     };
-    let now = ui.cx.now();
     // The elapsed time counts from the uninstaller's start, not from the security prompt.
     let running = state(UninstallStep::Run) == StepState::Active && !pv.awaiting_prompt;
     match (running, s.run_since) {
@@ -567,7 +580,16 @@ fn stepper_card(
             &name,
             false,
         );
-        ui.describe(&lines[k]);
+        // The ticking elapsed time stays out of the tree (it would change the description, and
+        // rebuild the tree, every second): the busy uninstaller is described by its state word.
+        let ticking = s.state == StageState::Busy
+            && s.kind == stages::StageKind::Step(UninstallStep::Run)
+            && v.run.run_since.is_some();
+        if ticking {
+            ui.describe(&words.sub_line(state_of(s.state)));
+        } else {
+            ui.describe(&lines[k]);
+        }
     }
     if let Some(status) = stepper::status_text(&steps, &words) {
         ui.reg(
@@ -907,7 +929,12 @@ fn log_card(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rec
     for (i, e) in log.iter().enumerate() {
         let lr = v.run.feed.rect(inner, i);
         let time = v.run.log.get(i).cloned().unwrap_or_default();
-        let said = format!("{time}, {}: {}", e.source.word(), e.text);
+        // A gap line (the watch off, events missed) says so by name.
+        let said = if e.gap {
+            format!("{time}, {}, gap: {}", e.source.word(), e.text)
+        } else {
+            format!("{time}, {}: {}", e.source.word(), e.text)
+        };
         if !shown.contains(&i) {
             // Out of view: in the tree, at the list's edge, with nothing drawn.
             ui.reg(
