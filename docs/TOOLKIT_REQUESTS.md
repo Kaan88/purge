@@ -75,6 +75,22 @@ over and track (Purge opens no pull request against the toolkit).
 | `feed` | A scrollbar pointer for a `feed::Feed` (thumb drag, track paging): `bars::Pointers` drive `SmoothScroll`s; the run's log takes the wheel but its bar takes no pointer | UI_TODO 0.2.1 #4 for the log |
 | Rule 5 | The sibling revision row for Purge at `26d957a` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request |
 
+### Follow-ups at `8c864dc` (step 5, History on TK-22 and TK-21)
+
+What building History on `timeline::Timeline` and `controls::stackbar` left open on the toolkit's side, for the
+coordinator to hand over and track (Purge opens no pull request against the toolkit). None blocks the page; each
+is a mockup or a UI_TODO point Purge shows as the toolkit draws it today.
+
+| For | What | Why |
+|---|---|---|
+| TK-22 | **Whole columns.** `column_w` is `max(118, strip / n)`, so a strip of more points than fit shows a column cut at one end (the left one after the first layout, which scrolls to the newest). A `Look`/layout opt-in that makes the columns divide the strip (`strip / floor(strip / 118)`) leaves every column whole at every offset; Earlier and Later then page whole columns without a cut one in view | UI_TODO step 5 item 4 and the 2026-12-04 finding "starts mid-label". Purge cannot do it from outside: `layout` owns the column width |
+| TK-22 | **The selected column's fill.** The strip fills the selected column with `pal.on`; mockup rev 4's `.pt.on` is `--rowsel` (the accent 10 % over the card, 15 % in a dark palette), which Purge's Programs rows and History's list rows use. A `Look::selected_fill: Option<Rgb>` | The strip's selected column is the sidebar's tint, the list's selected row the accent's |
+| TK-22 | **Focus between the buttons and the strip.** The strip is one focus stop for Purge (Left, Right, Home, End, Page Up and Page Down move the point); Earlier and Later take the pointer and UI Automation's Invoke only. A keyboard user pages by the strip's keys, which also choose a point | The toolkit lists it under "Not here" |
+| TK-22 | **Tooltips for the buttons and a cut title.** Purge shows "Earlier", "Later" and the whole name of a title the column cut with its own page tip (`screens::choose_tip`), because `IconButton::over` is the toolkit's delayed tooltip and a title is drawn by `draw_timeline`, which says nothing of being cut. A `Layout`/`Parts` answer for "this title was cut" (`Parts::title_cut`) would let a caller show its tip without measuring again | The mockup's `title="Earlier"`; UI_TODO step 5 item 4 (whole text on hover) |
+| TK-22 | **The tile and the chip in the caller's closure.** `draw_timeline`'s closure gets the painter alone, so Purge, whose tile drawing needs its `Ui` (palette, icon cache), collects `(index, Parts)` and draws the tiles and chips after the call, inside the same clip. A closure that is given the painter and the strip's clip rectangle, or `draw_timeline` returning the `Parts` it visited, would do | A convenience; no visible difference |
+| TK-21 | **A caption-less compact bar for a drive.** The storage card's bar is 8 DIP high (`controls::stackbar`); the mockup's `.gbar` is 4 DIP in a 110 DIP column. `StackLook::height` | A mockup detail |
+| TK-22 / TK-9 | **A chip with a leading glyph in the toolkit.** Purge draws the timeline's state chip with `Ui::chip_glyph` (its own, as `Ui::chip` was before TK-9's `StatusBadge`); `StatusBadge` takes no leading glyph | Same as the TK-9 row of "Follow-ups at `26d957a`" |
+
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
 ## TK-1: draw with a fixed list of font files (review B1 of BROKER-CONSENT-UI)

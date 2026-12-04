@@ -62,6 +62,8 @@ pub struct HistorySession {
     file_until: String,
     /// `backup_expiry` as `d MMM yyyy` (local).
     backup_until: String,
+    /// `file_expiry` as `d MMM` (local).
+    file_day: String,
 }
 
 impl HistorySession {
@@ -126,6 +128,7 @@ impl HistorySession {
             has_alert: false,
             file_until: clock.local(file_expiry).d_mmm_yyyy(),
             backup_until: clock.local(backup_expiry).d_mmm_yyyy(),
+            file_day: clock.local(file_expiry).d_mmm(),
         }
     }
 
@@ -155,6 +158,7 @@ impl HistorySession {
             has_alert: false,
             file_until: never.clone(),
             backup_until: never,
+            file_day: clock.local(FileTime(0)).d_mmm(),
         }
     }
 
@@ -177,6 +181,21 @@ impl HistorySession {
         } else {
             format!("Files expired · registry {} d", self.backup_days)
         }
+    }
+
+    /// The day the quarantined files become eligible for deletion, `d MMM yyyy` (local).
+    pub fn file_until(&self) -> &str {
+        &self.file_until
+    }
+
+    /// The day the quarantined files become eligible for deletion, `d MMM` (local).
+    pub fn file_day(&self) -> &str {
+        &self.file_day
+    }
+
+    /// The day the registry and task backups become eligible for deletion, `d MMM yyyy` (local).
+    pub fn backup_until(&self) -> &str {
+        &self.backup_until
     }
 
     /// The detail pane's expiry line.

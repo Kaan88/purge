@@ -520,17 +520,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let items = if listed { page.items() } else { &[] };
     let detail_h = ui.p.paragraph_height(Face::Ui, 12.5, w, &row.detail);
     let flyout_h = match (flyout, &choice) {
-        (Some(_), Some(c)) => {
-            let intro = ui.p.paragraph_height(Face::Ui, 12.5, w - 28.0, c.intro);
-            let also = if c.offers_backups {
-                ui.p.paragraph_height(Face::Ui, 12.5, w - 60.0, text::ALSO_BACKUPS_TEXT)
-                    .max(20.0)
-                    + 12.0
-            } else {
-                0.0
-            };
-            28.0 + intro + 12.0 + also + BUTTON_H + 14.0
-        }
+        (Some(_), Some(c)) => delete_choice_h(ui, w, c) + 14.0,
         _ => 0.0,
     };
     let items_h = if listed {
@@ -713,9 +703,26 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     );
 }
 
+/// The height of the "Delete now" choice drawn `w` wide.
+pub(super) fn delete_choice_h(
+    ui: &mut Ui,
+    w: f32,
+    c: &purge_ui_model::vault::DeleteNowChoice,
+) -> f32 {
+    let intro = ui.p.paragraph_height(Face::Ui, 12.5, w - 28.0, c.intro);
+    let also = if c.offers_backups {
+        ui.p.paragraph_height(Face::Ui, 12.5, w - 60.0, text::ALSO_BACKUPS_TEXT)
+            .max(20.0)
+            + 12.0
+    } else {
+        0.0
+    };
+    28.0 + intro + 12.0 + also + BUTTON_H
+}
+
 /// The "Delete now" choice (the WinUI flyout), under the cleanup's buttons: what it deletes, the
 /// opt-in for the registry backups, and "Continue to the security prompt…". Returns its bottom.
-fn delete_choice(
+pub(super) fn delete_choice(
     ui: &mut Ui,
     r: Rect,
     also: bool,

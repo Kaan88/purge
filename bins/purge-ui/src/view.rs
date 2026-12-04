@@ -417,6 +417,8 @@ pub struct View {
     pub page_scroll: SmoothScroll,
     pub page_area: Rect,
     pub page_content: f32,
+    /// The History page's timeline and view (plan step 5).
+    pub hist: crate::screens::history::HistState,
     /// The cleanup whose quarantined items the Quarantine side pane has brought into view: the
     /// list opens below the pane's actions, at 1080 x 700 below its bottom, and is scrolled to
     /// once, on the first frame that shows it (DESIGN_1_0: reveal before focusing or invoking).
@@ -575,6 +577,7 @@ impl View {
             ev_content: 0.0,
             page_area: Rect::default(),
             page_content: 0.0,
+            hist: crate::screens::history::HistState::new(),
             shown: None,
             shown_rail: None,
             drawn_size: crate::winplace::FIXED,

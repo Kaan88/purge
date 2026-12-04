@@ -76,6 +76,13 @@ impl Link {
                 Some(Page::History) if !model.history.page.busy() => {
                     let r = model.history.page.close();
                     model.history.take(r);
+                    // The storage card's own requests (Review, Empty, Delete now) ran in the
+                    // quarantine model: its idle broker goes back too.
+                    if !model.quarantine.page.busy() {
+                        model.quarantine.flyout = None;
+                        let r = model.quarantine.page.close();
+                        model.quarantine.take(r);
+                    }
                 }
                 Some(Page::Quarantine) if !model.quarantine.page.busy() => {
                     model.quarantine.flyout = None;
@@ -88,6 +95,12 @@ impl Link {
                 Page::History => {
                     let r = model.history.page.load();
                     model.history.take(r);
+                    // The storage card and the pane's "Delete now" read the quarantine's index
+                    // (an engine read, no prompt).
+                    if !model.quarantine.page.busy() {
+                        let r = model.quarantine.page.load();
+                        model.quarantine.take(r);
+                    }
                 }
                 // Programs step 3: the header's quarantine figures and "Needs attention"'s
                 // cleanups past retention come from the same index (an engine read, no prompt).
