@@ -810,14 +810,17 @@ impl Ui<'_, '_, '_> {
         }
     }
 
-    /// A sunken box inside a card, for a group of facts.
+    /// A sunken box inside a card, for a group of facts: the mockup's `.well`, radius 8 with a
+    /// 1 DIP `line` edge in every theme, the page's colour in Light and the field's in Dark and
+    /// Bold (`.window.dark .well`).
     pub fn well(&mut self, r: Rect) {
         let pal = self.pal;
-        if !self.look.outlined && !self.hc {
-            self.p.rbox(r, 8.0, pal.page);
+        let fill = if pal.dark && !self.hc {
+            pal.field
         } else {
-            crate::paint::frame(self.p, r, 6.0, pal.page, pal.line);
-        }
+            pal.page
+        };
+        crate::paint::frame(self.p, r, 8.0, fill, pal.line);
     }
 
     pub fn divider(&mut self, x: f32, y: f32, w: f32) {

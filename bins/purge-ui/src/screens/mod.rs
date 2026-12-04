@@ -313,6 +313,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         crate::glass::raise(ui.p, content);
     }
     rail_tips(ui, m, v);
+    swatch_tip(ui, v);
     watch_count_tip(ui, m);
 
     if m.flow.confirm.is_some() {
@@ -580,9 +581,12 @@ pub const NAV_TIP: Id = Id("NavTip", 0);
 /// A collapsed sidebar shows icons only, so a row says what it is in a card beside it on hover
 /// and on keyboard focus: the page, what it holds, and its shortcut (TK-2's label). One card at
 /// a time: the row under the pointer's, else the ringed row's. The pointer may move onto the
-/// card (it and the gap to the row hold it); Esc dismisses it, until neither the pointer nor the
-/// ring is on that row (`View::rail_tip_hidden`). The collapse control's tooltip says what a
-/// press does, in either state, on hover and on keyboard focus.
+/// card (it and, while the pointer shows it, the gap to the row hold it); Esc dismisses it, until
+/// neither the pointer nor the ring is on that row (`View::rail_tip_hidden`). The collapse
+/// control's tooltip says what a press does, in either state, on hover and on keyboard focus; it
+/// is one of the same one-at-a-time tips: the pointer on the collapse row wins over a ringed
+/// row's card when it moved there after the last key, and a shown card hides it otherwise
+/// (DECISIONS (c)).
 fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     let pal = ui.pal;
     let lk = ui.look;
@@ -591,6 +595,10 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     let rows = r.layout(area, &RailLook::default());
     let within = Rect::new(0.0, lk.title_h, ui.size.0, area.h);
     let on_card = ui.hot(NAV_TIP);
+    // The pointer on the collapse row or its tooltip: that tooltip is shown, over a ringed row's
+    // label too when the pointer moved after the last key.
+    let on_fold = ui.hot(NAV_COLLAPSE) || ui.hot(FOLD_TIP);
+    let fold_first = on_fold && v.pointer_newer;
     if let Some(d) = v.rail_tip_hidden
         && !(ui.hot(d) || ui.ringed(d) || on_card || ui.hot(FOLD_TIP))
     {
@@ -598,11 +606,15 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     }
     let open = |n: Id| v.rail_tip_hidden != Some(n);
     let navs = || NAV.iter().map(|(_, name)| id(name));
-    let pick = navs()
+    let pointed = navs()
         .find(|n| ui.hot(*n) && !ui.down(*n) && open(*n))
         .or(v.rail_tip_shown.filter(|n| on_card && open(*n)))
-        .or_else(|| navs().find(|n| ui.ringed(*n) && open(*n)))
         .filter(|_| lk.rail_icons);
+    let pick = pointed.or_else(|| {
+        navs()
+            .find(|n| ui.ringed(*n) && open(*n) && !fold_first)
+            .filter(|_| lk.rail_icons)
+    });
     v.rail_tip_shown = None;
     for (_, name) in NAV {
         let nid = id(name);
@@ -623,17 +635,8 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
             ui.p.fade(&under, t);
         }
         if shown {
-            // The card and the gap between it and its row: the pointer crossing to it stays
-            // over the label.
-            let top = card.y.min(tip.anchor.y);
-            let bottom = card.bottom().max(tip.anchor.bottom());
-            let hold = Rect::new(
-                tip.anchor.right(),
-                top,
-                card.right() - tip.anchor.right(),
-                bottom - top,
-            );
-            ui.reg(NAV_TIP, hold, Role::Text, &tip.said(), false);
+            let said = tip.said();
+            hold_tip(ui, NAV_TIP, card, tip.anchor, &said, pointed.is_some());
             v.rail_tip_shown = Some(nid);
         }
     }
@@ -641,8 +644,9 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     // and dismissed as the cards are.
     let fold = r.collapse().map(|c| c.id);
     if let Some((_, row)) = rows.iter().find(|(n, _)| Some(*n) == fold) {
-        let held = ui.hot(FOLD_TIP) && v.rail_tip_shown.is_none();
-        let shown = (ui.hot(NAV_COLLAPSE) || ui.ringed(NAV_COLLAPSE) || held)
+        let by_pointer = on_fold && !ui.down(NAV_COLLAPSE);
+        let shown = (by_pointer || ui.ringed(NAV_COLLAPSE))
+            && v.rail_tip_shown.is_none()
             && !ui.down(NAV_COLLAPSE)
             && v.rail_tip_hidden != Some(NAV_COLLAPSE);
         let t = ui
@@ -652,25 +656,57 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
         if t > 0.01 {
             let tip = crate::rail::fold_tip(ui.p, &pal, *row, within, lk.rail_icons, t);
             if shown {
-                let hold = Rect::new(
-                    row.right(),
-                    tip.y.min(row.y),
-                    tip.right() - row.right(),
-                    tip.bottom().max(row.bottom()) - tip.y.min(row.y),
-                );
-                ui.reg(
+                hold_tip(
+                    ui,
                     FOLD_TIP,
-                    hold,
-                    Role::Text,
+                    tip,
+                    *row,
                     Collapse::tip(lk.rail_icons),
-                    false,
+                    by_pointer,
                 );
-                if v.rail_tip_shown.is_none() {
-                    v.rail_tip_shown = Some(NAV_COLLAPSE);
-                }
+                v.rail_tip_shown = Some(NAV_COLLAPSE);
             }
         }
     }
+}
+
+/// Declares a sidebar tip `tid` shown at `card` beside its `row`: the card itself, which a reader
+/// finds and the pointer may rest on; and, while the pointer shows it (`by_pointer`), the gap
+/// between row and card too, so the pointer crossing to the card keeps it. The tree takes a
+/// control's first declaration and the pointer its last (`PurgeApp::build_tree`, `hit`), so the
+/// tip's bounds in the tree stay the card's. Shown by the keyboard alone, it holds nothing
+/// beside the card.
+fn hold_tip(ui: &mut Ui, tid: Id, card: Rect, row: Rect, said: &str, by_pointer: bool) {
+    ui.reg(tid, card, Role::Text, said, false);
+    if by_pointer {
+        let hold = if card.x >= row.right() {
+            // Beside the row.
+            let top = card.y.min(row.y);
+            let bottom = card.bottom().max(row.bottom());
+            Rect::new(row.right(), top, card.right() - row.right(), bottom - top)
+        } else {
+            // Below it.
+            Rect::new(card.x, row.bottom(), card.w, card.bottom() - row.bottom())
+        };
+        ui.reg(tid, hold, Role::Text, said, false);
+    }
+}
+
+/// The accent swatch's name tooltip (Settings → Appearance), as the page chose it
+/// (`View::swatch_tip`): over the page, held under the pointer and dismissed by Esc as the
+/// sidebar's tips are.
+pub const SWATCH_TIP: Id = Id("AccentTip", 0);
+
+fn swatch_tip(ui: &mut Ui, v: &mut View) {
+    v.swatch_tip_shown = None;
+    let Some((sid, anchor, text, by_pointer)) = v.swatch_tip.take() else {
+        return;
+    };
+    let window = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
+    let t = Bubble::tip_beside(ui.p, text, anchor, window, 240.0, Side::Below, 8.0);
+    t.draw_presence(ui.p, &ui.pal, 1.0);
+    hold_tip(ui, SWATCH_TIP, t.rect(), anchor, text, by_pointer);
+    v.swatch_tip_shown = Some(sid);
 }
 
 /// The collapse control's tooltip: held under the pointer like [`NAV_TIP`].
@@ -679,7 +715,7 @@ pub const FOLD_TIP: Id = Id("NavCollapseTip", 0);
 /// The tooltips that take the pointer (they hold themselves under it and cover the page), though
 /// they are text.
 pub fn holds_pointer(id: Id) -> bool {
-    id == NAV_TIP || id == FOLD_TIP
+    id == NAV_TIP || id == FOLD_TIP || id == SWATCH_TIP
 }
 
 fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
@@ -728,7 +764,9 @@ fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
 
     for (i, (b, name, label)) in CAPTIONS.into_iter().enumerate() {
         let x = w - WIN_BTN_W * (3 - i) as f32;
-        let r = Rect::new(x, 0.0, WIN_BTN_W, 32.0);
+        // The full title row high, the glyph at its middle (mockup `.caption span`: 46 wide,
+        // `height:100%`).
+        let r = Rect::new(x, 0.0, WIN_BTN_W, lk.title_h);
         let bid = id(name);
         ui.reg(bid, r, Role::Button, label, false);
         let maximized = ui.cx.maximized();

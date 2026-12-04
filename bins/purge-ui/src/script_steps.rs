@@ -2891,9 +2891,35 @@ fn appearance_steps() -> Vec<Step> {
                     s.rail == Some(crate::rail::Background::Flat(app.pal.title)) && !s.band,
                     "Dark is flat too",
                 )?;
+                let tip = app
+                    .ctl(crate::screens::SWATCH_TIP)
+                    .ok_or("no name beside the ringed swatch")?;
+                want(
+                    tip.label == "Rose",
+                    format!("the name says {:?}", tip.label),
+                )?;
                 Ok("Rose, dark".to_string())
             },
             settle: 800,
+        },
+        // WCAG 1.4.13: Esc dismisses the swatch's name with the keyboard still on it.
+        Step {
+            name: "preset-tip-esc",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    app.ctl(crate::screens::SWATCH_TIP).is_none(),
+                    "Esc left the swatch's name",
+                )?;
+                want(
+                    app.focus
+                        .ring_visible(crate::screens::swatch_id(Preset::Rose.index())),
+                    "the ring stays on the swatch",
+                )?;
+                want(app.model.prefs.preset == Preset::Rose, "Esc chose nothing")?;
+                Ok("dismissed".to_string())
+            },
+            settle: 400,
         },
         Step {
             name: "theme-bold",
@@ -3391,7 +3417,45 @@ fn shell_steps() -> Vec<Step> {
                     tip.label.starts_with("History: "),
                     format!("the label says {:?}", tip.label),
                 )?;
+                // Shown by the keyboard alone it is the card, not the gap beside its row.
+                let row = app.ctl(id("NavHistory")).ok_or("no History row")?;
+                want(
+                    tip.rect.x > row.rect.right(),
+                    format!("the label is {:?} beside {:?}", tip.rect, row.rect),
+                )?;
                 Ok(tip.label.clone())
+            },
+            settle: 600,
+        },
+        // One tip at a time (DECISIONS (c)): the pointer on the collapse row wins over the
+        // ringed row's label.
+        Step {
+            name: "shell-collapsed-one-tip",
+            act: |app, cx| {
+                if let Some(r) = app.ctl(crate::screens::NAV_COLLAPSE).map(|c| c.rect) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: r.cx(),
+                            y: r.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                want(
+                    app.ctl(crate::screens::FOLD_TIP).is_some(),
+                    "no tooltip on the collapse row under the pointer",
+                )?;
+                want(
+                    app.ctl(crate::screens::NAV_TIP).is_none(),
+                    "the ringed row's label shows beside the collapse row's tooltip",
+                )?;
+                want(
+                    app.focus.focused() == Some(id("NavHistory")),
+                    "the keyboard stays on the row",
+                )?;
+                Ok("one".to_string())
             },
             settle: 600,
         },

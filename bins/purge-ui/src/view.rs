@@ -254,6 +254,18 @@ pub struct View {
     /// The collapsed sidebar row whose label the last frame showed: Esc dismisses it, and the
     /// pointer on the label keeps it.
     pub rail_tip_shown: Option<Id>,
+    /// Settings: the accent swatch whose name tooltip this frame shows, where the swatch is, the
+    /// name, and whether the pointer (not the ring) shows it; drawn over the page after it
+    /// (`screens::swatch_tip`). Not kept across frames the page is not drawn in.
+    pub swatch_tip: Option<(Id, Rect, &'static str, bool)>,
+    /// The pointer moved since the last key: of the collapse row's tooltip under the pointer and
+    /// a ringed row's label, the later one shows (`screens::rail_tips`).
+    pub pointer_newer: bool,
+    /// The swatch whose tooltip the last frame showed: Esc dismisses it, and the pointer on it
+    /// keeps it.
+    pub swatch_tip_shown: Option<Id>,
+    /// The swatch whose tooltip Esc dismissed, until neither the pointer nor the ring is on it.
+    pub swatch_tip_hidden: Option<Id>,
     /// Settings: the section its index asked for, scrolled into view by the next frame; and the
     /// one it last chose with where that left the scroll (it stays current while the view is
     /// there).
@@ -330,6 +342,10 @@ impl View {
             entrance: crate::transition::ENTRANCE_TIME,
             rail_tip_hidden: None,
             rail_tip_shown: None,
+            swatch_tip: None,
+            pointer_newer: false,
+            swatch_tip_shown: None,
+            swatch_tip_hidden: None,
             settings_section: None,
             settings_pick: None,
             page_tx: PageSwitch::new("page"),

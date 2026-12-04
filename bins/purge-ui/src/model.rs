@@ -512,6 +512,23 @@ impl Programs {
         self.sort = SortKey::of(v.sort.key);
         self.descending = v.sort.descending;
         self.only_junk = v.filters.only_leftovers;
+        // The sample's pretend uninstalls are off the list, so the list's label and the status
+        // strip count what is listed, as the tab and the sidebar do (`Programs::count`).
+        if !self.gone.is_empty() {
+            use purge_ui_model::programs::{rules, strings};
+            let tab = self.tab.model();
+            let size: i64 = self
+                .view
+                .shown
+                .iter()
+                .filter(|id| !self.gone.contains(*id))
+                .filter_map(|id| self.page.row(id))
+                .map(|r| r.size_bytes().unwrap_or(0))
+                .sum();
+            self.view.all_label = strings::all_label(tab, self.rows.len());
+            self.view.status_left =
+                strings::status_left(self.rows.len(), tab, &rules::format_size(size));
+        }
     }
 
     fn cursor_id(&self) -> Option<ProgramId> {

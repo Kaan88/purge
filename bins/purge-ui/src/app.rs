@@ -1732,6 +1732,9 @@ impl PurgeApp {
                     // A collapsed sidebar row's label, under the pointer or the ring, goes
                     // first (WCAG 1.4.13: dismissable without moving either).
                     self.view.rail_tip_hidden = Some(t);
+                } else if let Some(t) = self.view.swatch_tip_shown {
+                    // An accent swatch's name, the same.
+                    self.view.swatch_tip_hidden = Some(t);
                 } else if self.focus.is_focused(SEARCH) {
                     if self.view.search.is_empty() {
                         self.focus.focus(LIST);
@@ -2936,6 +2939,11 @@ impl App for PurgeApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, ()>, event: Event) {
+        match event {
+            Event::PointerMove { .. } => self.view.pointer_newer = true,
+            Event::Key(_) => self.view.pointer_newer = false,
+            _ => {}
+        }
         // What may change what the page shows has it drawn again while it comes in
         // (`View::page_dirty`): the pointer's moves and the timers say so themselves, the
         // modifiers alone change nothing, and the presses, releases and wheel turns on a page

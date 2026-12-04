@@ -23,7 +23,7 @@
 use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
 use mdshared_ui::gfx::{Face, Rect};
-use mdshared_ui::overlay::{Bubble, Side, draw_keycaps};
+use mdshared_ui::overlay::draw_keycaps;
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
@@ -727,13 +727,24 @@ fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
 /// 2 DIP of text. A radio group named "Accent colour", one Tab stop (the chosen swatch), the
 /// arrows choosing as in the Theme row. A click chooses one; the tooltip names it ("Violet
 /// (default)") on hover and on keyboard focus, so the colours are not told apart by hue alone.
-fn swatches(ui: &mut Ui, m: &Model, field: Rect) {
+/// One tooltip: the swatch under the pointer's, else the ringed one's; drawn over the page with
+/// the sidebar's tips (`screens::swatch_tip`), which the pointer may rest on and Esc dismisses
+/// (WCAG 1.4.13), until neither the pointer nor the ring is on that swatch.
+fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
     const ACCENT_GROUP: &str = "Accent colour";
     let pal = ui.pal;
     let accent = mdshared_ui::platform::system_accent();
     let cy = field.cy();
     let ring_ground = ui.card_fill();
-    let mut tip: Option<(Rect, &str)> = None;
+    let on_tip = ui.hot(super::SWATCH_TIP);
+    if let Some(d) = v.swatch_tip_hidden
+        && !(ui.hot(d) || ui.ringed(d) || on_tip)
+    {
+        v.swatch_tip_hidden = None;
+    }
+    let open = |n: Id| v.swatch_tip_hidden != Some(n);
+    let (mut pointed, mut ringed) = (None, None);
+    let mut kept = None;
     for (i, preset) in Preset::ALL.iter().enumerate() {
         let sid = swatch_id(i);
         let x = field.x + i as f32 * (SWATCH + SWATCH_GAP);
@@ -750,11 +761,10 @@ fn swatches(ui: &mut Ui, m: &Model, field: Rect) {
             preset.label(),
             on,
         );
+        // No hover ring: the mockup's `.swatch` has no hover style (as `.cmd`, DECISIONS (f)).
         if on {
             ui.p.ring(cx, cy, SWATCH / 2.0 + 1.0, 2.0, ring_ground, 1.0);
             ui.p.ring(cx, cy, SWATCH / 2.0 + 3.0, 2.0, pal.text, 1.0);
-        } else if ui.hot(sid) {
-            ui.p.ring(cx, cy, SWATCH / 2.0 + 3.0, 1.0, pal.muted, 1.0);
         }
         if ui.hc {
             // Under a contrast theme the presets wait: an outline each, the chosen one filled.
@@ -764,15 +774,20 @@ fn swatches(ui: &mut Ui, m: &Model, field: Rect) {
             ui.p.rbox(sr, SWATCH / 2.0, preset.swatch(pal.dark, accent));
         }
         ui.ring(sid, grow(sr, 5.0), SWATCH / 2.0 + 5.0);
-        if ui.hot(sid) || (ui.ringed(sid) && tip.is_none()) {
-            tip = Some((sr, preset.title()));
+        let at = (sid, sr, preset.title());
+        if ui.hot(sid) && open(sid) {
+            pointed = Some(at);
+        } else if on_tip && v.swatch_tip_shown == Some(sid) && open(sid) {
+            kept = Some(at);
+        }
+        if ui.ringed(sid) && open(sid) {
+            ringed = ringed.or(Some(at));
         }
     }
-    if let Some((anchor, text)) = tip {
-        let window = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
-        let t = Bubble::tip_beside(ui.p, text, anchor, window, 240.0, Side::Below, 8.0);
-        t.draw_presence(ui.p, &pal, 1.0);
-    }
+    let pointed = pointed.or(kept);
+    v.swatch_tip = pointed
+        .map(|(n, r, t)| (n, r, t, true))
+        .or(ringed.map(|(n, r, t)| (n, r, t, false)));
 }
 
 /// What the keyboard does, each with its keys as the toolkit's keycaps.
@@ -891,7 +906,7 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
         }
         Control::Swatches => {
             let field = Rect::new(cx, r.cy() - SWATCH / 2.0, control_w, SWATCH);
-            swatches(ui, m, field);
+            swatches(ui, m, v, field);
         }
         Control::Facts(_) => {}
     }

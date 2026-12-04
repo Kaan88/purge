@@ -119,6 +119,11 @@ fn switch_name(on: bool) -> &'static str {
 /// back unchanged, so going back to an older build finds them (`None`: the file had none).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Kept {
+    /// The old build's Use Windows setting, Light or Dark beside its Bold design, which applied to
+    /// Bold there: 1.0's Bold theme has no such choice. Written as an earlier `theme` line than
+    /// `theme=bold` while the theme is Bold: an older build keeps the last word it knows, this one
+    /// the last line ([`Prefs::parse`]). Never [`ThemeChoice::Bold`].
+    pub theme: Option<ThemeChoice>,
     pub transition: Option<Transition>,
     pub covers: Option<Covers>,
     pub strength: Option<u8>,
@@ -208,12 +213,17 @@ impl Prefs {
         let mut version: Option<u32> = None;
         let mut design: Option<Design> = None;
         let mut theme: Option<ThemeChoice> = None;
+        // The last theme other than Bold, for [`Kept::theme`].
+        let mut plain: Option<ThemeChoice> = None;
         for (key, value) in settings::pairs(text) {
             let v = settings::unescape(value.trim());
             match key {
                 "version" => version = v.trim().parse().ok().or(version),
                 "design" => design = Design::parse(&v),
-                "theme" => theme = ThemeChoice::parse(&v),
+                "theme" => {
+                    theme = ThemeChoice::parse(&v);
+                    plain = theme.filter(|t| *t != ThemeChoice::Bold).or(plain);
+                }
                 "colour" => p.preset = Preset::parse(&v).unwrap_or(p.preset),
                 "backdrop" => p.backdrop = crate::look::parse_backdrop(&v).unwrap_or(p.backdrop),
                 "sidebar" => match v.as_str() {
@@ -268,6 +278,11 @@ impl Prefs {
         } else {
             migrated_theme(design, theme)
         };
+        // Version 1: the theme beside a design that became Bold. Version 2: the earlier `theme`
+        // line before `theme=bold`. Either way only while the theme is Bold.
+        if p.theme == ThemeChoice::Bold {
+            p.kept.theme = plain;
+        }
         p
     }
 
@@ -284,6 +299,10 @@ impl Prefs {
         // For an older build only (version 2 reads no `design`): the design that shows this theme
         // there, so a downgrade looks the same and what it saves migrates back to this theme.
         w.line("design", compat_design(self.theme).name());
+        // The older build's own theme first, while it shows the Bold design ([`Kept::theme`]).
+        if let (ThemeChoice::Bold, Some(old)) = (self.theme, self.kept.theme) {
+            w.line("theme", old.name());
+        }
         w.line("theme", self.theme.name());
         w.line("colour", self.preset.name());
         w.line("backdrop", switch_name(self.backdrop));
@@ -747,6 +766,7 @@ records_bar=seen
                 backdrop: true,
                 sidebar_icons: None,
                 kept: Kept {
+                    theme: None,
                     transition: Some(Transition::Depth),
                     covers: Some(Covers::Window),
                     strength: Some(35),
@@ -866,6 +886,65 @@ theme={}
                 assert_eq!((back.theme, back.backdrop), (*theme, backdrop), "{saved}");
             }
         }
+    }
+
+    /// An old file with the Bold design and its own Use Windows setting, Light or Dark (which
+    /// applied to Bold there) is the Bold theme in 1.0, and after 1.0 writes it an older build
+    /// still finds that theme; what the older build saves comes back as Bold with it kept.
+    #[test]
+    fn a_downgrade_from_a_migrated_bold_file_keeps_the_old_theme() {
+        for old in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+            for design in [
+                "design=bold
+",
+                "",
+            ] {
+                let p = v1(&format!(
+                    "{design}theme={}
+",
+                    old.name()
+                ));
+                assert_eq!(p.theme, ThemeChoice::Bold, "{old:?} {design:?}");
+                assert_eq!(p.kept.theme, Some(old), "{old:?} {design:?}");
+                let text = p.text();
+                assert_eq!(
+                    Prefs::parse(&text),
+                    p,
+                    "1.0 reads its own file back: {text}"
+                );
+                let (design, old_theme, saved) = older_build_round_trip(&text);
+                assert_eq!((design, old_theme), (Design::Bold, Some(old)), "{text}");
+                let back = Prefs::parse(&saved);
+                assert_eq!(
+                    (back.theme, back.kept.theme),
+                    (ThemeChoice::Bold, Some(old))
+                );
+                // A later pick of Light or Dark in 1.0 is what both builds then show.
+                let dark = Prefs {
+                    theme: ThemeChoice::Dark,
+                    ..p
+                };
+                let (design, old_theme, _) = older_build_round_trip(&dark.text());
+                assert_eq!(
+                    (design, old_theme),
+                    (Design::Standard, Some(ThemeChoice::Dark))
+                );
+                assert_eq!(Prefs::parse(&dark.text()).kept.theme, None);
+            }
+        }
+        // The Standard design's theme is the theme itself: nothing to keep.
+        assert_eq!(
+            v1("design=standard
+theme=dark
+")
+            .kept
+            .theme,
+            None
+        );
+        // Bold picked fresh in 1.0 keeps nothing, and writes one `theme` line.
+        let fresh = Prefs::default().text();
+        assert_eq!(fresh.matches("theme=").count(), 1, "{fresh}");
+        assert_eq!(Prefs::parse(&fresh).kept.theme, None);
     }
 
     #[test]
