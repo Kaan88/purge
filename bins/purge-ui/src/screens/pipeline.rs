@@ -194,12 +194,12 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
     let w = right - left;
 
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     heading(ui, m, &pv, left, right, y, true);
 
     let fy = footer(ui, content, pv.footer);
     // The sample data's notice is the status strip's (`screens::status_strip`).
-    let mut y = content.y + 76.0 + (lk.margin - 28.0);
+    let mut y = content.y + super::BODY_TOP;
     y = bars(ui, &m.flow_bars(), left, y, w);
     if pv.empty {
         nothing_card(ui, left, y, w, pv.footer);
@@ -950,8 +950,8 @@ pub fn flow_stage(m: &Model, lk: &Look) -> Option<usize> {
 }
 
 /// The part of D2's pipeline page that changes with the stage: all of it under the strip.
-pub fn flow_body(lk: &Look, content: Rect) -> Rect {
-    let top = content.y + 76.0 + (lk.margin - 28.0) + STRIP_H;
+pub fn flow_body(content: Rect) -> Rect {
+    let top = content.y + super::BODY_TOP + STRIP_H;
     Rect::new(
         content.x + 1.0,
         top,
@@ -978,7 +978,7 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         .chain(USER_STAGES)
         .collect();
 
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let mut edge = right;
     if st == at_review && m.flow.leftovers.phase() == LeftoversPhase::Review {
         edge = super::leftovers::review_buttons(ui, m, right, y) - 12.0;
@@ -988,14 +988,14 @@ fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let idle = st == 0;
     heading(ui, m, &pv, left, edge, y, !idle);
     if idle {
-        let y = bars(ui, &m.flow_bars(), left, content.y + 64.0, w);
+        let y = bars(ui, &m.flow_bars(), left, content.y + super::BODY_TOP, w);
         let y = y + (0.06 * ui.size.1).round();
         idle_card(ui, left, right, y, IDLE_TEXT);
         return;
     }
 
     // The strip: every stage, and how far the flow has come.
-    let top = content.y + 76.0 + (lk.margin - 28.0);
+    let top = content.y + super::BODY_TOP;
     let cell = w / stages.len() as f32;
     let cy = top + 14.0;
     let done_ink = ok_ink(&pal);

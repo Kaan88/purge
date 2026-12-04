@@ -425,6 +425,14 @@ impl Ui<'_, '_, '_> {
         let pal = self.pal;
         let h1 = self.look.h1;
         let w = self.p.text(Face::Semibold, h1, x, cy, title, pal.text, max);
+        // Over Bold's band the summary is lifted to read at 4.5 : 1 on the band's strongest
+        // tint (the band only fades to the page from there).
+        let ink = if self.look.wash && !self.hc {
+            let band = mix(pal.page, pal.accent, crate::look::BAND);
+            crate::look::legible_muted(&pal, pal.muted, band)
+        } else {
+            pal.muted
+        };
         if !sub.is_empty() {
             let room = (max - w - 14.0).max(0.0);
             let s = self.p.elide(Face::Ui, 13.0, sub, room);
@@ -435,7 +443,7 @@ impl Ui<'_, '_, '_> {
                 x + w + 14.0,
                 cy + h1 * 0.2,
                 &s,
-                pal.muted,
+                ink,
                 room,
             );
         }

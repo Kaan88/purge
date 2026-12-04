@@ -69,7 +69,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
     let w = right - left;
 
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let label = "Check for interrupted cleanups";
     let bw = ui.button_w(label, None);
     // The quarantine's storage is History's (docs/DESIGN_1_0.md, "Where everything lives"); until
@@ -114,7 +114,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         true,
     );
 
-    let mut y = content.y + 76.0 + (lk.margin - 28.0);
+    let mut y = content.y + super::BODY_TOP;
     let mut shown = 0u32;
     for (k, bar) in page.bars().iter().enumerate() {
         let said = format!("{} {}", bar.title, bar.message);

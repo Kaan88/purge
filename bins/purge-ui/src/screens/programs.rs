@@ -45,7 +45,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
 
     // The title, and the page's commands at the right.
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let label = pr.view.commands.uninstall_label.clone();
     let more = Rect::new(right - 32.0, y - 16.0, 32.0, BUTTON_H);
     let uw = ui.button_w(&label, Some(glyph::DELETE));
@@ -95,7 +95,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     );
 
     // Tabs, then the tools at the right.
-    let y = content.y + 76.0 + (lk.margin - 28.0);
+    let y = content.y + super::BODY_TOP;
     let labels: Vec<String> = Tab::ALL
         .iter()
         .map(|t| format!("{} {}", t.title(), pr.count(*t)))

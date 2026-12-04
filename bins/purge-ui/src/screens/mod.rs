@@ -53,6 +53,15 @@ const COLLAPSE: Collapse = Collapse {
 /// The status strip that closes the content card (DESIGN_1_0 "Shell and navigation").
 pub const STRIP_H: f32 = 30.0;
 
+/// Where every page's header row is centred, below the top of the content card: the mockup's
+/// `main` top padding (14) plus half of `.pagehead`'s 40. The same on every page and with the
+/// sidebar either way (`.compact main` changes only the side padding).
+pub const HEAD_CY: f32 = 14.0 + 20.0;
+
+/// Where a page's body starts below the top of the content card: the header row's bottom (54)
+/// plus `main`'s 10 gap.
+pub const BODY_TOP: f32 = 14.0 + 40.0 + 10.0;
+
 /// What the strip says at its right whenever the window shows the sample data.
 pub const SAMPLE_NOTICE: &str = "Sample data \u{b7} changes stay in this demo";
 
@@ -219,7 +228,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // Windows' "Show animations" off (the switch then does nothing).
     let theme = m.prefs.theme;
     let stage = pipeline::flow_stage(m, &lk);
-    let flow_body = pipeline::flow_body(&lk, page_area);
+    let flow_body = pipeline::flow_body(page_area);
     match (v.flow_shown, stage) {
         (Some(old), Some(new)) if old != new && !moved && v.shown == Some((m.page, theme)) => {
             let push = PageEffect::Push { from: Edge::Left };
@@ -462,7 +471,7 @@ fn card(ui: &mut Ui, content: Rect, radius: f32) {
 
 /// What a page holds, in a few words: the status strip's left part and the second line of a
 /// collapsed sidebar row's label.
-fn page_status(m: &Model, dest: Dest) -> String {
+pub fn page_status(m: &Model, dest: Dest) -> String {
     match dest {
         Dest::Programs => {
             let pr = &m.programs;
@@ -564,21 +573,40 @@ fn watch_count_tip(ui: &mut Ui, m: &Model) {
     }
 }
 
+/// The label beside a collapsed sidebar row (`rail_tips`): a control of its own, so the pointer
+/// on it keeps it (WCAG 1.4.13, hoverable) and a press on it reaches nothing under it.
+pub const NAV_TIP: Id = Id("NavTip", 0);
+
 /// A collapsed sidebar shows icons only, so a row says what it is in a card beside it on hover
-/// and on keyboard focus: the page, what it holds, and its shortcut (TK-2's label). Esc or a
-/// move away dismisses it (`View::rail_tip_hidden`). The collapse control's tooltip says what a
-/// press does, in either state.
-fn rail_tips(ui: &mut Ui, m: &Model, v: &View) {
+/// and on keyboard focus: the page, what it holds, and its shortcut (TK-2's label). One card at
+/// a time: the row under the pointer's, else the ringed row's. The pointer may move onto the
+/// card (it and the gap to the row hold it); Esc dismisses it, until neither the pointer nor the
+/// ring is on that row (`View::rail_tip_hidden`). The collapse control's tooltip says what a
+/// press does, in either state, on hover and on keyboard focus.
+fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     let pal = ui.pal;
     let lk = ui.look;
     let r = rail(m, lk.rail_icons);
     let area = rail_area(ui);
     let rows = r.layout(area, &RailLook::default());
     let within = Rect::new(0.0, lk.title_h, ui.size.0, area.h);
+    let on_card = ui.hot(NAV_TIP);
+    if let Some(d) = v.rail_tip_hidden
+        && !(ui.hot(d) || ui.ringed(d) || on_card || ui.hot(FOLD_TIP))
+    {
+        v.rail_tip_hidden = None;
+    }
+    let open = |n: Id| v.rail_tip_hidden != Some(n);
+    let navs = || NAV.iter().map(|(_, name)| id(name));
+    let pick = navs()
+        .find(|n| ui.hot(*n) && !ui.down(*n) && open(*n))
+        .or(v.rail_tip_shown.filter(|n| on_card && open(*n)))
+        .or_else(|| navs().find(|n| ui.ringed(*n) && open(*n)))
+        .filter(|_| lk.rail_icons);
+    v.rail_tip_shown = None;
     for (_, name) in NAV {
         let nid = id(name);
-        let shown = (ui.hot(nid) || (ui.ringed(nid) && v.rail_tip_hidden != Some(nid)))
-            && !(ui.hot(nid) && ui.down(nid));
+        let shown = pick == Some(nid);
         // Each card fades in and out by itself, so one can leave as the next arrives.
         let t = ui.cx.anim().toggle((nid, "tip"), shown, fluent::FADE);
         if t <= 0.01 {
@@ -595,21 +623,63 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &View) {
             ui.p.fade(&under, t);
         }
         if shown {
-            ui.reg(Id("NavTip", 0), card, Role::Text, &tip.said(), false);
+            // The card and the gap between it and its row: the pointer crossing to it stays
+            // over the label.
+            let top = card.y.min(tip.anchor.y);
+            let bottom = card.bottom().max(tip.anchor.bottom());
+            let hold = Rect::new(
+                tip.anchor.right(),
+                top,
+                card.right() - tip.anchor.right(),
+                bottom - top,
+            );
+            ui.reg(NAV_TIP, hold, Role::Text, &tip.said(), false);
+            v.rail_tip_shown = Some(nid);
         }
     }
-    // The collapse control's tooltip, on hover only (its name says the same to a reader).
+    // The collapse control's tooltip (what a press does), on hover and on keyboard focus; held
+    // and dismissed as the cards are.
     let fold = r.collapse().map(|c| c.id);
     if let Some((_, row)) = rows.iter().find(|(n, _)| Some(*n) == fold) {
-        let hot = ui.hot(NAV_COLLAPSE) && !ui.down(NAV_COLLAPSE);
+        let held = ui.hot(FOLD_TIP) && v.rail_tip_shown.is_none();
+        let shown = (ui.hot(NAV_COLLAPSE) || ui.ringed(NAV_COLLAPSE) || held)
+            && !ui.down(NAV_COLLAPSE)
+            && v.rail_tip_hidden != Some(NAV_COLLAPSE);
         let t = ui
             .cx
             .anim()
-            .toggle((NAV_COLLAPSE, "tip"), hot, fluent::FADE);
+            .toggle((NAV_COLLAPSE, "tip"), shown, fluent::FADE);
         if t > 0.01 {
-            crate::rail::fold_tip(ui.p, &pal, *row, within, lk.rail_icons, t);
+            let tip = crate::rail::fold_tip(ui.p, &pal, *row, within, lk.rail_icons, t);
+            if shown {
+                let hold = Rect::new(
+                    row.right(),
+                    tip.y.min(row.y),
+                    tip.right() - row.right(),
+                    tip.bottom().max(row.bottom()) - tip.y.min(row.y),
+                );
+                ui.reg(
+                    FOLD_TIP,
+                    hold,
+                    Role::Text,
+                    Collapse::tip(lk.rail_icons),
+                    false,
+                );
+                if v.rail_tip_shown.is_none() {
+                    v.rail_tip_shown = Some(NAV_COLLAPSE);
+                }
+            }
         }
     }
+}
+
+/// The collapse control's tooltip: held under the pointer like [`NAV_TIP`].
+pub const FOLD_TIP: Id = Id("NavCollapseTip", 0);
+
+/// The tooltips that take the pointer (they hold themselves under it and cover the page), though
+/// they are text.
+pub fn holds_pointer(id: Id) -> bool {
+    id == NAV_TIP || id == FOLD_TIP
 }
 
 fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {

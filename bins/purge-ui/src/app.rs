@@ -89,6 +89,10 @@ pub struct Options {
     pub level: Option<purge_ui_model::level::LevelBar>,
 }
 
+/// The short lists of `Role::Item`s the accessibility tree gathers under a list box: the
+/// items' id name, and the list's name.
+const ITEM_LISTS: [(&str, &str); 1] = [("SettingsSection", "Settings sections")];
+
 /// One row of tabs while the accessibility tree is built: its tabs so far and the rectangle
 /// around them.
 struct TabRow {
@@ -564,12 +568,14 @@ impl PurgeApp {
     }
 
     /// The control under a point: the last declared wins, and while something is open over the
-    /// page only its own controls answer.
+    /// page only its own controls answer. Text takes no pointer, but for the sidebar's labels
+    /// and tooltip, which hold themselves under the pointer and cover the page.
     fn hit(&self, x: f32, y: f32) -> Option<&Ctl> {
         let overlay = self.overlay();
         self.ctls.iter().rev().find(|c| {
             !c.disabled
-                && !matches!(c.role, Role::Text | Role::Progress(_))
+                && (screens::holds_pointer(c.id)
+                    || !matches!(c.role, Role::Text | Role::Progress(_)))
                 && c.rect.contains(x, y)
                 && (c.modal || !overlay)
         })
@@ -1722,6 +1728,10 @@ impl PurgeApp {
                     self.model.flow_force_close();
                 } else if self.model.assist.dialog.is_some() {
                     self.assist_close_dialog(cx, false);
+                } else if let Some(t) = self.view.rail_tip_shown {
+                    // A collapsed sidebar row's label, under the pointer or the ring, goes
+                    // first (WCAG 1.4.13: dismissable without moving either).
+                    self.view.rail_tip_hidden = Some(t);
                 } else if self.focus.is_focused(SEARCH) {
                     if self.view.search.is_empty() {
                         self.focus.focus(LIST);
@@ -1729,13 +1739,6 @@ impl PurgeApp {
                         self.view.search.clear();
                         self.model.programs.set_query("");
                     }
-                } else if let Some(f) = self
-                    .focus
-                    .focused()
-                    .filter(|f| screens::nav_dest(f.0).is_some())
-                {
-                    // A collapsed sidebar row's label goes until the keyboard moves on.
-                    self.view.rail_tip_hidden = Some(f);
                 } else if self.model.page == Page::Programs && !self.model.programs.sel.is_empty() {
                     self.model.programs.sel.clear();
                 } else if self.model.page == Page::Quarantine
@@ -1747,7 +1750,17 @@ impl PurgeApp {
                 return;
             }
             KeyName::Tab if !mods.ctrl && !mods.alt => {
+                let from = self.focus.focused();
                 self.focus.tab(mods.shift);
+                // A sidebar label Esc dismissed on keyboard focus shows again once the keyboard
+                // comes back to its row (unless the pointer still rests on it).
+                if from.is_some()
+                    && self.view.rail_tip_hidden == from
+                    && self.focus.focused() != from
+                    && self.hover != from
+                {
+                    self.view.rail_tip_hidden = None;
+                }
                 return;
             }
             _ => {}
@@ -1855,7 +1868,9 @@ impl PurgeApp {
                         let to = at as i64 + step;
                         if to >= 0 && (to as usize) < same.len() {
                             let to = same[to as usize];
+                            // The keyboard moved it: the ring stays.
                             self.focus.focus(to);
+                            self.focus.key_used();
                             if to.0 == "Item" {
                                 // A leftover row: the arrows show it in the pane and tick
                                 // nothing; Space or Enter ticks it.
@@ -1882,8 +1897,16 @@ impl PurgeApp {
                     .map(|o| o.id)
                     .collect();
                 let at = same.iter().position(|o| *o == c.id);
-                if plain && let Some(to) = segments::selector_key(at, same.len(), &name) {
+                // A radio group: Up and Down move as Left and Right do.
+                let along = match name {
+                    KeyName::Up => KeyName::Left,
+                    KeyName::Down => KeyName::Right,
+                    _ => name.clone(),
+                };
+                if plain && let Some(to) = segments::selector_key(at, same.len(), &along) {
+                    // The keyboard moved it: the ring stays.
                     self.focus.focus(same[to]);
+                    self.focus.key_used();
                     self.activate(cx, same[to]);
                 } else if press {
                     self.activate(cx, c.id);
@@ -2298,8 +2321,14 @@ impl PurgeApp {
             TabRow::new("Pages", "NavView"),
             TabRow::new("Show", "ProgramTabs"),
         ];
-        // The segmented rows' radio groups (Settings: Look, Theme), in the order declared.
+        // The segmented rows' radio groups (Settings: Theme, Accent colour), in the order
+        // declared.
         let mut radios: Vec<TabRow> = Vec::new();
+        // Short lists whose items are declared one by one: a list box each, named.
+        let mut lists: Vec<TabRow> = ITEM_LISTS
+            .iter()
+            .map(|(author, label)| TabRow::new(label, author))
+            .collect();
         for c in &self.ctls {
             let nid = a11y::id(&c.id.author());
             if !seen.insert(nid) {
@@ -2355,6 +2384,12 @@ impl PurgeApp {
                 continue;
             }
             let mut node = Self::node_of(c);
+            // A sidebar tab, labelled or collapsed, says its shortcut and what its page holds
+            // (DESIGN_1_0 "Shell and navigation": what the collapsed icon's label shows).
+            if let Some(dest) = screens::nav_dest(c.id.0) {
+                node.set_keyboard_shortcut(dest.shortcut());
+                node.set_description(screens::page_status(&self.model, dest));
+            }
             if c.id == id("OutboxList") {
                 node.set_role(accesskit::Role::List);
                 node.set_children(
@@ -2403,6 +2438,21 @@ impl PurgeApp {
                 tree.add(nid, node);
                 continue;
             }
+            if matches!(c.role, Role::Item(_))
+                && !c.modal
+                && let Some(l) = lists.iter_mut().find(|l| l.author == c.id.0)
+            {
+                node.set_position_in_set(l.tabs.len());
+                if overlay {
+                    node.set_hidden();
+                }
+                if l.tabs.is_empty() {
+                    top.push(a11y::id(l.author));
+                }
+                l.add(nid, c.rect);
+                tree.add(nid, node);
+                continue;
+            }
             if matches!(c.role, Role::Tab(_)) && !c.modal {
                 let row = &mut rows[usize::from(screens::programs_tab(c.id).is_some())];
                 node.set_position_in_set(row.tabs.len());
@@ -2447,6 +2497,21 @@ impl PurgeApp {
                 n.set_hidden();
             }
             tree.add(a11y::id(row.author), n);
+        }
+        for l in lists {
+            if l.tabs.is_empty() {
+                continue;
+            }
+            let mut n = accesskit::Node::new(accesskit::Role::ListBox);
+            n.set_label(l.label);
+            n.set_author_id(l.author);
+            n.set_bounds(a11y::bounds(l.rect));
+            n.set_size_of_set(l.tabs.len());
+            n.set_children(l.tabs);
+            if overlay {
+                n.set_hidden();
+            }
+            tree.add(a11y::id(l.author), n);
         }
         for g in radios {
             let mut n = accesskit::Node::new(accesskit::Role::RadioGroup);

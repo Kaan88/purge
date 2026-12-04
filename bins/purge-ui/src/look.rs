@@ -305,6 +305,21 @@ pub fn wash_muted(pal: &Palette) -> Rgb {
     mix(pal.muted, pal.text, 0.5)
 }
 
+/// Secondary text's least contrast: WCAG AA for text of its size (docs/DESIGN_1_0.md, "Tokens":
+/// every text/background pair 4.5 : 1).
+pub const SECONDARY_CONTRAST: f32 = 4.5;
+
+/// Secondary text in `base` (`muted`, or [`wash_muted`]) that reads at [`SECONDARY_CONTRAST`]
+/// on `ground`: `base` itself when it does, else lifted toward the body text in twentieths only
+/// as far as it needs (the body text itself at most).
+pub fn legible_muted(pal: &Palette, base: Rgb, ground: Rgb) -> Rgb {
+    use mdshared_ui::cover::contrast;
+    (0..=20)
+        .map(|i| mix(base, pal.text, i as f32 / 20.0))
+        .find(|c| contrast(*c, ground) >= SECONDARY_CONTRAST)
+        .unwrap_or(pal.text)
+}
+
 /// Bold's band behind the page title: the accent's share in the page colour at its top; it
 /// fades to the page over [`BAND_H`].
 pub const BAND: f32 = 0.20;
@@ -573,8 +588,9 @@ mod tests {
     }
 
     /// Bold (always dark): the sidebar's labels read over the flat wash, its secondary text
-    /// ([`wash_muted`]) at 3 : 1 and its icons at 3 : 1, from the wash's top to its foot; the
-    /// page's title and summary read over the band.
+    /// ([`wash_muted`], lifted by [`legible_muted`]) at 4.5 : 1 on the row as it is (plain,
+    /// hovered, pressed, current), from the wash's top to its foot; the page's title and its
+    /// summary (`Ui::heading`, lifted the same way) read over the band.
     #[test]
     fn bolds_wash_and_band_read_in_every_preset() {
         for p in Preset::ALL {
@@ -584,19 +600,59 @@ mod tests {
                     let t = WASH.0 + (WASH.1 - WASH.0) * i as f32 / 20.0;
                     let ground = mix(pal.title, pal.accent, t);
                     let text = contrast(pal.text, ground);
-                    let muted = contrast(wash_muted(&pal), ground);
                     assert!(
-                        text >= 4.5 && muted >= 3.0,
-                        "{p:?} {accent:?} wash at {t:.2}: text {text:.2}, secondary {muted:.2}"
+                        text >= 4.5,
+                        "{p:?} {accent:?} wash at {t:.2}: text {text:.2}"
                     );
+                    for row in rows(&pal, ground) {
+                        let c = legible_muted(&pal, wash_muted(&pal), row);
+                        let muted = contrast(c, row);
+                        assert!(
+                            muted >= 4.5,
+                            "{p:?} {accent:?} wash at {t:.2}: secondary {muted:.2}"
+                        );
+                    }
                 }
                 let band = mix(pal.page, pal.accent, BAND);
                 let text = contrast(pal.text, band);
-                let muted = contrast(pal.muted, band);
+                let muted = contrast(legible_muted(&pal, pal.muted, band), band);
                 assert!(
-                    text >= 4.5 && muted >= 3.0,
+                    text >= 4.5 && muted >= 4.5,
                     "{p:?} {accent:?} band: text {text:.2}, muted {muted:.2}"
                 );
+            }
+        }
+    }
+
+    /// What a sidebar row's text can lie on over `ground`: the ground, hovered (the text at
+    /// 6 %), pressed (10 %), and the current row's fill.
+    fn rows(pal: &Palette, ground: Rgb) -> [Rgb; 4] {
+        [
+            ground,
+            mix(ground, pal.text, 0.06),
+            mix(ground, pal.text, 0.10),
+            mdshared_ui::tokens::selected(pal, false).0,
+        ]
+    }
+
+    /// Light and Dark (flat): the sidebar's secondary text (the Programs count, the collapse
+    /// control) reads at 4.5 : 1 on every row state, and is plain `muted` where that already
+    /// does (the mockup's colour).
+    #[test]
+    fn the_flat_sidebars_secondary_text_reads_in_every_preset() {
+        for p in Preset::ALL {
+            for dark in [false, true] {
+                for accent in [None, Some(rgb(0xE81123)), Some(rgb(0x0078D4))] {
+                    let pal = p.palette(dark, accent);
+                    for row in rows(&pal, pal.title) {
+                        let c = legible_muted(&pal, pal.muted, row);
+                        let r = contrast(c, row);
+                        assert!(r >= 4.5, "{p:?} dark={dark} {accent:?}: {r:.2}");
+                        if contrast(pal.muted, row) >= 4.5 {
+                            assert_eq!(c, pal.muted);
+                        }
+                    }
+                }
             }
         }
     }

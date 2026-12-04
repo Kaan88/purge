@@ -32,7 +32,8 @@ use crate::look::{Choice, Covers, Design, Preset, ThemeChoice, Transition};
 /// came later than version 1 and needed none: a file without it has the default).
 ///
 /// Version 2 (1.0): `theme` gained `bold` and the old `design` is folded into it, so a version-1
-/// file is migrated as it is read ([`Prefs::parse`]); `backdrop` is `on` or `off`.
+/// file is migrated as it is read ([`Prefs::parse`]); `backdrop` is `on` or `off`. `design` is
+/// still written, for an older build only, and never read from a version-2 file.
 pub const VERSION: u32 = 2;
 const SECTION: &str = "purge-ui";
 /// The key of the window's place.
@@ -280,6 +281,9 @@ impl Prefs {
     pub fn text_with(&self, window: Option<&WindowState>) -> String {
         let mut w = settings::Writer::new(SECTION);
         w.line("version", &VERSION.to_string());
+        // For an older build only (version 2 reads no `design`): the design that shows this theme
+        // there, so a downgrade looks the same and what it saves migrates back to this theme.
+        w.line("design", compat_design(self.theme).name());
         w.line("theme", self.theme.name());
         w.line("colour", self.preset.name());
         w.line("backdrop", switch_name(self.backdrop));
@@ -324,6 +328,15 @@ impl Prefs {
             w.line("records_bar", "seen");
         }
         w.finish()
+    }
+}
+
+/// The `design` a version-2 file still writes for a version-1 build: Bold for the Bold theme,
+/// Standard (which honours `theme`) for Use Windows setting, Light and Dark.
+fn compat_design(theme: ThemeChoice) -> Design {
+    match theme {
+        ThemeChoice::Bold => Design::Bold,
+        ThemeChoice::System | ThemeChoice::Light | ThemeChoice::Dark => Design::Standard,
     }
 }
 
@@ -612,7 +625,13 @@ sort_order=sideways
         );
         let text = p.text();
         assert!(!text.contains("sidebar="), "unset until toggled: {text}");
-        assert!(!text.contains("design="), "no longer written: {text}");
+        assert!(
+            text.contains(
+                "design=bold
+"
+            ),
+            "for an older build: {text}"
+        );
         assert!(text.contains("theme=bold\n"), "{text}");
         assert!(text.contains("backdrop=off\n"), "{text}");
     }
@@ -755,7 +774,13 @@ records_bar=seen
         ] {
             assert!(text.contains(line), "{line}: {text}");
         }
-        assert!(!text.contains("design="), "{text}");
+        assert!(
+            text.contains(
+                "design=standard
+"
+            ),
+            "{text}"
+        );
         // Read again it is the same: a migrated file is not migrated a second time.
         assert_eq!(Prefs::parse(&text), p);
     }
@@ -787,14 +812,60 @@ records_bar=seen
         assert_eq!(p.sidebar_icons, None);
     }
 
-    /// A version-1 build reading a version-2 file: `theme=bold` and `backdrop=on` are words it
-    /// does not know, so it falls back to its own defaults (Bold design, Acrylic); never a
-    /// refusal.
+    /// What a version-1 build (e4ce1bb) does with a file: its own reading of `design`, `theme`
+    /// and `backdrop` (a word it does not know is its default: Bold, Use Windows setting,
+    /// Acrylic), and the version-1 file it writes back on any change.
+    fn older_build_round_trip(text: &str) -> (Design, Option<ThemeChoice>, String) {
+        let (mut design, mut theme, mut backdrop) = (Design::Bold, None, "acrylic".to_string());
+        for (key, value) in settings::pairs(text) {
+            let v = value.trim();
+            match key {
+                "design" => design = Design::parse(v).unwrap_or(design),
+                "theme" => match v {
+                    "system" => theme = Some(ThemeChoice::System),
+                    "light" => theme = Some(ThemeChoice::Light),
+                    "dark" => theme = Some(ThemeChoice::Dark),
+                    _ => {}
+                },
+                "backdrop" if ["off", "mica", "acrylic"].contains(&v) => backdrop = v.to_string(),
+                _ => {}
+            }
+        }
+        let saved = format!(
+            "[purge-ui]
+version=1
+design={}
+backdrop={backdrop}
+theme={}
+",
+            design.name(),
+            theme.unwrap_or(ThemeChoice::System).name()
+        );
+        (design, theme, saved)
+    }
+
+    /// A downgrade keeps the look, and what the older build saves comes back as the same theme
+    /// and backdrop: version 2 still writes `design` for it (Standard for Use Windows setting,
+    /// Light and Dark; Bold for Bold). Never a refusal.
     #[test]
-    fn the_new_words_are_harmless_to_an_older_build() {
-        let text = Prefs::default().text();
-        assert!(text.contains("theme=bold\n"));
-        assert!(!text.contains("design="));
+    fn a_downgrade_and_back_keeps_the_theme() {
+        for theme in ThemeChoice::ALL {
+            for backdrop in [false, true] {
+                let p = Prefs {
+                    theme: *theme,
+                    backdrop,
+                    ..Prefs::default()
+                };
+                let (design, old_theme, saved) = older_build_round_trip(&p.text());
+                if *theme == ThemeChoice::Bold {
+                    assert_eq!(design, Design::Bold);
+                } else {
+                    assert_eq!((design, old_theme), (Design::Standard, Some(*theme)));
+                }
+                let back = Prefs::parse(&saved);
+                assert_eq!((back.theme, back.backdrop), (*theme, backdrop), "{saved}");
+            }
+        }
     }
 
     #[test]

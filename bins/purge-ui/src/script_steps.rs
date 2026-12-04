@@ -2835,7 +2835,7 @@ fn appearance_steps() -> Vec<Step> {
                 )?;
                 want(
                     app.ctl(crate::screens::swatch_id(Preset::Teal.index()))
-                        .is_some_and(|c| c.role == Role::Item(true)),
+                        .is_some_and(|c| matches!(c.role, Role::Segment { on: true, .. })),
                     "the Teal swatch is the chosen one",
                 )?;
                 Ok("Teal, light".to_string())
@@ -2861,11 +2861,13 @@ fn appearance_steps() -> Vec<Step> {
             name: "preset-rose-dark-keys",
             act: |app, cx| {
                 app.click(cx, Id("ThemeChoice", 3));
-                // The swatches are a short list: the arrows choose the next one.
+                // The swatches are a radio group: Right (and Down) choose the next one, and the
+                // keyboard's ring stays on it.
                 app.focus
                     .focus(crate::screens::swatch_id(Preset::Teal.index()));
-                for _ in 0..(Preset::Rose.index() - Preset::Teal.index()) {
-                    app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::Down, NONE);
+                for _ in 1..(Preset::Rose.index() - Preset::Teal.index()) {
+                    app.press_key(cx, KeyName::Right, NONE);
                 }
             },
             check: |app| {
@@ -2873,6 +2875,16 @@ fn appearance_steps() -> Vec<Step> {
                     app.model.prefs.preset == Preset::Rose,
                     format!("the arrows chose {:?}", app.model.prefs.preset),
                 )?;
+                let rose = crate::screens::swatch_id(Preset::Rose.index());
+                want(
+                    app.focus.ring_visible(rose),
+                    "the ring is on the chosen swatch",
+                )?;
+                let stops = (0..Preset::ALL.len())
+                    .filter_map(|i| app.ctl(crate::screens::swatch_id(i)))
+                    .filter(|c| c.focusable)
+                    .count();
+                want(stops == 1, format!("{stops} Tab stops among the swatches"))?;
                 want(app.pal.dark, "dark")?;
                 let s = app.view.shell;
                 want(
@@ -3000,6 +3012,10 @@ fn appearance_steps() -> Vec<Step> {
                     app.ctl(crate::screens::section_id(0))
                         .is_some_and(|c| c.role == Role::Item(true)),
                     "Up chose Appearance",
+                )?;
+                want(
+                    app.focus.ring_visible(crate::screens::section_id(0)),
+                    "the ring stays on the entry the arrow chose",
                 )?;
                 has_id(app, Id("ThemeChoice", 1))?;
                 Ok("Appearance".to_string())
@@ -3356,6 +3372,30 @@ fn shell_steps() -> Vec<Step> {
             settle: 600,
         },
         Step {
+            name: "shell-collapsed-label-after-tab-back",
+            act: |app, cx| {
+                // The keyboard leaves the row whose label Esc dismissed and comes back: the
+                // label shows again.
+                app.press_key(cx, KeyName::Tab, NONE);
+                app.press_key(cx, KeyName::Tab, SHIFT);
+            },
+            check: |app| {
+                want(
+                    app.focus.focused() == Some(id("NavHistory")),
+                    format!("the keyboard is on {:?}", app.focus.focused()),
+                )?;
+                let tip = app
+                    .ctl(crate::screens::NAV_TIP)
+                    .ok_or("no label once the keyboard came back")?;
+                want(
+                    tip.label.starts_with("History: "),
+                    format!("the label says {:?}", tip.label),
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 600,
+        },
+        Step {
             name: "shell-collapsed-label-on-hover",
             act: |app, cx| {
                 if let Some(r) = app.ctl(id("NavSettings")).map(|c| c.rect) {
@@ -3380,14 +3420,85 @@ fn shell_steps() -> Vec<Step> {
             },
             settle: 600,
         },
+        // WCAG 1.4.13: the pointer can move onto the label, a press there reaches nothing under
+        // it, and Esc dismisses it with the pointer resting and the keyboard elsewhere.
+        Step {
+            name: "shell-collapsed-label-hoverable",
+            act: |app, cx| {
+                let (row, tip) = (
+                    app.ctl(id("NavSettings")).map(|c| c.rect),
+                    app.ctl(crate::screens::NAV_TIP).map(|c| c.rect),
+                );
+                if let (Some(row), Some(tip)) = (row, tip) {
+                    // Across the gap, then onto the card, then a press and a release there.
+                    let (x, y) = (row.right() + 4.0, row.cy());
+                    app.event(cx, Event::PointerMove { x, y });
+                    let (x, y) = (tip.right() - 8.0, tip.cy());
+                    app.event(cx, Event::PointerMove { x, y });
+                    app.note = format!("{:?} {:?}", app.model.page, app.model.programs.selected());
+                    press_at(app, cx, x, y, Button::Left);
+                    release_at(app, cx, x, y);
+                }
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(crate::screens::NAV_TIP)
+                    .ok_or("the label left as the pointer moved onto it")?;
+                want(
+                    tip.label.starts_with("Settings: "),
+                    format!("the label says {:?}", tip.label),
+                )?;
+                want(
+                    app.note == format!("{:?} {:?}", app.model.page, app.model.programs.selected()),
+                    "a press on the label went to the page under it",
+                )?;
+                Ok("held".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapsed-label-esc-on-hover",
+            act: |app, cx| {
+                app.focus
+                    .focus(crate::screens::programs_tab_id(crate::model::Tab::Apps));
+                app.note = format!("{:?}", app.model.programs.selected());
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                want(
+                    app.ctl(crate::screens::NAV_TIP).is_none(),
+                    "Esc left the label under the pointer",
+                )?;
+                want(
+                    app.note == format!("{:?}", app.model.programs.selected()),
+                    "Esc took the label, not the selection",
+                )?;
+                Ok("dismissed".to_string())
+            },
+            settle: 600,
+        },
         Step {
             name: "shell-expand-by-keys",
             act: |app, cx| {
                 app.event(cx, Event::PointerMove { x: 600.0, y: 400.0 });
+                // Where the Programs tabs are with the sidebar collapsed: the same with labels
+                // (`.compact main` changes only the side padding).
+                app.note = format!(
+                    "{:?}",
+                    app.ctl(crate::screens::programs_tab_id(crate::model::Tab::Apps))
+                        .map(|c| c.rect.y)
+                );
                 app.focus.focus(crate::screens::NAV_COLLAPSE);
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
+                let y = app
+                    .ctl(crate::screens::programs_tab_id(crate::model::Tab::Apps))
+                    .map(|c| c.rect.y);
+                want(
+                    y.is_some() && app.note == format!("{y:?}"),
+                    format!("the tabs moved from {} to {y:?}", app.note),
+                )?;
                 want(
                     app.model.prefs.sidebar_icons == Some(false),
                     "labels, remembered",
@@ -3409,6 +3520,26 @@ fn shell_steps() -> Vec<Step> {
             check: |app| {
                 want(app.view.palette.is_some(), "the field opens the search")?;
                 want(app.view.shell.field_open, "the field is drawn open")?;
+                Ok("open".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "shell-search-field-keys",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.focus.focus(id("CommandField"));
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    app.ctl(id("CommandField")).is_some_and(|c| c.focusable),
+                    "the field is a Tab stop",
+                )?;
+                want(
+                    app.view.palette.is_some(),
+                    "Enter on the field opens the search",
+                )?;
                 Ok("open".to_string())
             },
             settle: 500,

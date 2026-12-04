@@ -74,7 +74,9 @@ pub fn rect(w: f32, title_h: f32, after: f32, before: f32) -> Option<Rect> {
 /// turns the accent with a ring of it, and the keycaps say Esc.
 pub fn draw(ui: &mut Ui, r: Rect, open: bool) {
     let pal = ui.pal;
-    ui.reg(FIELD, r, Role::Button, PLACEHOLDER, false);
+    // A Tab stop, first in the window as the mockup's input is: Enter or Space opens the
+    // search, as Ctrl+K does.
+    ui.reg(FIELD, r, Role::Button, PLACEHOLDER, true);
     let edge = if open { pal.accent } else { pal.line };
     if open {
         // The edge reads as 2 DIP of the accent: 1 of border and 1 of ring outside it.

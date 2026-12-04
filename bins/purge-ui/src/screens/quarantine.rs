@@ -60,7 +60,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let right = content.right() - lk.margin;
     let w = right - left;
 
-    let y = content.y + 38.0;
+    let y = content.y + super::HEAD_CY;
     let review = page.review_button();
     let can_empty = page.can_empty();
     let list = [
@@ -109,7 +109,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         bx - 16.0 - left,
     );
 
-    let mut y = content.y + 76.0 + (lk.margin - 28.0);
+    let mut y = content.y + super::BODY_TOP;
     let volumes = page.volumes();
     if !volumes.is_empty() {
         let top_h = if lk.hero { 124.0 } else { 74.0 };

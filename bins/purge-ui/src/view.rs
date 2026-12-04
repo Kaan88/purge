@@ -248,8 +248,12 @@ pub struct View {
     /// How long a page's entrance takes: `transition::ENTRANCE_TIME`; the walk slows it down to
     /// act in the middle of one.
     pub entrance: Duration,
-    /// The collapsed sidebar row whose label Esc dismissed, until the keyboard moves on.
+    /// The collapsed sidebar row whose label Esc dismissed, until neither the pointer (on the
+    /// row or its label) nor the keyboard's ring is on it.
     pub rail_tip_hidden: Option<Id>,
+    /// The collapsed sidebar row whose label the last frame showed: Esc dismisses it, and the
+    /// pointer on the label keeps it.
+    pub rail_tip_shown: Option<Id>,
     /// Settings: the section its index asked for, scrolled into view by the next frame; and the
     /// one it last chose with where that left the scroll (it stays current while the view is
     /// there).
@@ -325,6 +329,7 @@ impl View {
             shell: Shell::default(),
             entrance: crate::transition::ENTRANCE_TIME,
             rail_tip_hidden: None,
+            rail_tip_shown: None,
             settings_section: None,
             settings_pick: None,
             page_tx: PageSwitch::new("page"),

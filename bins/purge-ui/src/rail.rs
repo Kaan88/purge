@@ -324,7 +324,7 @@ impl Rail {
             if let Some(item) = self.items.iter().find(|i| i.id == *id) {
                 self.draw_item(p, pal, *r, item, s, (under, muted), look, hc);
             } else if let Some(c) = self.collapse.filter(|c| c.id == *id) {
-                self.draw_fold(p, pal, *r, c, s, (under, muted), look);
+                self.draw_fold(p, pal, *r, c, s, (under, muted), look, hc);
             }
         }
     }
@@ -354,16 +354,15 @@ impl Rail {
     ) {
         let on = self.selected == Some(item.id);
         let (on_fill, on_ink) = mdshared_ui::tokens::selected(pal, hc);
-        if on {
+        let ground = if on {
             p.rbox(r, look.radius, on_fill);
             // The 3 DIP accent rule at the leading edge, inset 9 above and below.
             let rule = Rect::new(r.x, r.y + 9.0, 3.0, (r.h - 18.0).max(0.0));
             p.rbox(rule, 1.5, if hc { on_ink } else { pal.accent });
-        } else if s.hot {
-            // The text colour at 6 % (10 % pressed) over what is behind the row.
-            let k = if s.down { 0.10 } else { 0.06 };
-            p.rbox(r, look.radius, mix(bg, pal.text, k));
-        }
+            on_fill
+        } else {
+            hover(p, pal, r, bg, s, look, hc)
+        };
         let ink = if on { on_ink } else { pal.text };
         if self.collapsed {
             p.icon(item.glyph, 16.0, r.cx(), r.cy(), ink);
@@ -385,15 +384,27 @@ impl Rail {
             );
             match &item.badge {
                 Some(Badge::Count(n)) => {
-                    let c = if on { on_ink } else { muted };
+                    // Muted on the current row too (mockup `.rail .badge`), lifted only as far
+                    // as 4.5 : 1 on what is under it; a contrast theme's selected row has one ink.
+                    let c = if on && hc {
+                        on_ink
+                    } else {
+                        crate::look::legible_muted(pal, muted, ground)
+                    };
                     p.text_right(Face::Ui, 11.5, r.right() - 12.0, r.cy(), n, c);
                 }
                 Some(Badge::Filled(n)) => {
+                    // The mockup's `.badge.live`: 11.5 px at line-height 1.4, padding 0 6.
                     let w = (p.measure(Face::Semibold, 11.5, n) + 12.0)
-                        .max(18.0)
+                        .max(BADGE_H)
                         .round();
-                    let b = Rect::new(r.right() - 12.0 - w, (r.cy() - 9.0).round(), w, 18.0);
-                    p.rbox(b, 9.0, pal.accent);
+                    let b = Rect::new(
+                        r.right() - 12.0 - w,
+                        (r.cy() - BADGE_H / 2.0).round(),
+                        w,
+                        BADGE_H,
+                    );
+                    p.rbox(b, BADGE_H / 2.0, pal.accent);
                     p.text_center(Face::Semibold, 11.5, b, n, pal.on_accent);
                 }
                 None => {}
@@ -414,11 +425,11 @@ impl Rail {
         s: RowState,
         (bg, muted): (Rgb, Rgb),
         look: &RailLook,
+        hc: bool,
     ) {
-        if s.hot {
-            let k = if s.down { 0.10 } else { 0.06 };
-            p.rbox(r, look.radius, mix(bg, pal.text, k));
-        }
+        let ground = hover(p, pal, r, bg, s, look, hc);
+        // Text: 4.5 : 1 on what is under it, like the count.
+        let muted = crate::look::legible_muted(pal, muted, ground);
         let glyph = crate::glyphs::SIDEBAR;
         if self.collapsed {
             p.icon(glyph, 15.0, r.cx(), r.cy(), muted);
@@ -454,6 +465,33 @@ impl Rail {
             anchor,
         })
     }
+}
+
+/// The filled badge's height (mockup `.rail .badge.live`: 11.5 px text at line-height 1.4).
+const BADGE_H: f32 = 16.0;
+
+/// A row's hover (or press) under the pointer, drawn over `bg`; gives what its text now lies on.
+/// The text colour at 6 % (10 % pressed); under a contrast theme, where so faint a tint would not
+/// show, an outline in the system's Highlight colour (the toolkit's menu uses Highlight too).
+fn hover(
+    p: &mut Painter,
+    pal: &Palette,
+    r: Rect,
+    bg: Rgb,
+    s: RowState,
+    look: &RailLook,
+    hc: bool,
+) -> Rgb {
+    if !s.hot {
+        return bg;
+    }
+    if hc {
+        p.frame(r, look.radius, bg, pal.accent);
+        return bg;
+    }
+    let fill = mix(bg, pal.text, if s.down { 0.10 } else { 0.06 });
+    p.rbox(r, look.radius, fill);
+    fill
 }
 
 /// What [`Rail::tip`] gives: the toolkit's rail hands these to `Bubble::tip_beside`.
@@ -492,7 +530,7 @@ impl Tip {
             r.x + 14.0,
             r.y + 37.0,
             &self.status,
-            pal.muted,
+            crate::look::legible_muted(pal, pal.muted, pal.popup),
             r.w - 28.0,
         );
         draw_keycaps(
@@ -510,7 +548,8 @@ impl Tip {
     }
 }
 
-/// The collapse row's tooltip, beside it ("Expand sidebar"), as the toolkit's tooltip.
+/// The collapse row's tooltip, beside it ("Expand sidebar"), as the toolkit's tooltip. Returns
+/// where it is.
 pub fn fold_tip(
     p: &mut Painter,
     pal: &Palette,
@@ -518,7 +557,7 @@ pub fn fold_tip(
     within: Rect,
     collapsed: bool,
     t: f32,
-) {
+) -> Rect {
     let tip = Bubble::tip_beside(
         p,
         Collapse::tip(collapsed),
@@ -529,6 +568,7 @@ pub fn fold_tip(
         8.0,
     );
     tip.draw_presence(p, pal, t);
+    tip.rect()
 }
 
 #[cfg(test)]

@@ -257,13 +257,13 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // The header: the title with its summary beside it on one row (1.0's page header).
     ui.heading(
         left,
-        content.y + 14.0 + 20.0,
+        content.y + super::HEAD_CY,
         m.page.title(),
         id("SubtitleText"),
         "Changes apply at once and are kept for next time",
         room,
     );
-    let top = content.y + 14.0 + 40.0 + 10.0;
+    let top = content.y + super::BODY_TOP;
 
     // The index beside the content, or above it when there is no room for both.
     let one_column = room < ONE_COLUMN_BELOW;
@@ -724,8 +724,11 @@ fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
 
 /// The accent presets' swatches in `field`, each in its accent for the theme in force (the
 /// Windows one in the system's accent), the chosen one ringed: 2 DIP of the card's colour, then
-/// 2 DIP of text. A click chooses one; the tooltip names it ("Violet (default)").
+/// 2 DIP of text. A radio group named "Accent colour", one Tab stop (the chosen swatch), the
+/// arrows choosing as in the Theme row. A click chooses one; the tooltip names it ("Violet
+/// (default)") on hover and on keyboard focus, so the colours are not told apart by hue alone.
 fn swatches(ui: &mut Ui, m: &Model, field: Rect) {
+    const ACCENT_GROUP: &str = "Accent colour";
     let pal = ui.pal;
     let accent = mdshared_ui::platform::system_accent();
     let cy = field.cy();
@@ -737,7 +740,16 @@ fn swatches(ui: &mut Ui, m: &Model, field: Rect) {
         let sr = Rect::new(x, cy - SWATCH / 2.0, SWATCH, SWATCH);
         let cx = sr.cx();
         let on = m.prefs.preset == *preset;
-        ui.reg(sid, grow(sr, 3.0), Role::Item(on), preset.label(), true);
+        ui.reg(
+            sid,
+            grow(sr, 3.0),
+            Role::Segment {
+                on,
+                group: ACCENT_GROUP,
+            },
+            preset.label(),
+            on,
+        );
         if on {
             ui.p.ring(cx, cy, SWATCH / 2.0 + 1.0, 2.0, ring_ground, 1.0);
             ui.p.ring(cx, cy, SWATCH / 2.0 + 3.0, 2.0, pal.text, 1.0);
@@ -752,7 +764,7 @@ fn swatches(ui: &mut Ui, m: &Model, field: Rect) {
             ui.p.rbox(sr, SWATCH / 2.0, preset.swatch(pal.dark, accent));
         }
         ui.ring(sid, grow(sr, 5.0), SWATCH / 2.0 + 5.0);
-        if ui.hot(sid) {
+        if ui.hot(sid) || (ui.ringed(sid) && tip.is_none()) {
             tip = Some((sr, preset.title()));
         }
     }
