@@ -75,6 +75,8 @@ pub struct Options {
     pub shots: Option<PathBuf>,
     /// `--shot`: the PNG of the last frame of a `--seconds` run.
     pub shot_at_end: Option<PathBuf>,
+    /// `--shot-as`: each shot drawn again off screen at these logical sizes and scales.
+    pub shot_as: Vec<ShotAs>,
     pub bench_exit: bool,
     /// `--bench-until`: the marker the bench ends at.
     pub bench_until: BenchUntil,
@@ -156,6 +158,7 @@ pub struct PurgeApp {
     /// The file the next frame is written to.
     pub shot: Option<PathBuf>,
     shot_at_end: Option<PathBuf>,
+    shot_as: Vec<ShotAs>,
     /// For the script: the modifiers a made-up click is held with, and high contrast as if the
     /// system had switched it on.
     pub fake_mods: Option<Mods>,
@@ -319,6 +322,7 @@ impl PurgeApp {
             script: o.script.then(|| Script::new(o.shots.clone())),
             shot: None,
             shot_at_end: o.shot_at_end,
+            shot_as: o.shot_as,
             fake_mods: None,
             hc_forced: None,
             note: String::new(),
@@ -3496,6 +3500,9 @@ impl App for PurgeApp {
             } else if self.model.prefs.backdrop && self.script.is_none() {
                 println!("shot: the chrome was not frosted (no keyboard, or no backdrop here)");
             }
+            if !self.shot_as.is_empty() {
+                self.shoot_as(cx, p, &path);
+            }
         }
         // UI-FULLFROST: the marked pixels keyed at the fixed strength, the frame as drawn kept
         // for the next (`glass`). After the shot: it is the frame as drawn.
@@ -3670,5 +3677,99 @@ impl EditMenu {
             EditMenu::Force => "ForcePathEditMenu".to_string(),
             EditMenu::Assist(i) => format!("AssistEditMenu{i}"),
         }
+    }
+}
+
+/// `--shot-as`: one more picture of each shot, the frame drawn again off screen at this logical
+/// size and scale (the host has no DPI switch: the audit of text at 125 and 150 % and at the
+/// compact size, user findings 2026-12-04).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotAs {
+    pub size: (f32, f32),
+    pub scale: f32,
+}
+
+impl ShotAs {
+    /// "1080x700@1.5": a logical size and a scale (1 when left out).
+    pub fn parse(s: &str) -> Option<ShotAs> {
+        let (size, scale) = s.split_once('@').unwrap_or((s, "1"));
+        let (w, h) = size.split_once('x')?;
+        let shot = ShotAs {
+            size: (w.trim().parse().ok()?, h.trim().parse().ok()?),
+            scale: scale.trim().parse().ok()?,
+        };
+        let ok = |v: f32, lo: f32, hi: f32| v.is_finite() && (lo..=hi).contains(&v);
+        (ok(shot.size.0, 320.0, 4000.0)
+            && ok(shot.size.1, 240.0, 3000.0)
+            && ok(shot.scale, 0.5, 3.0))
+        .then_some(shot)
+    }
+
+    fn tag(self) -> String {
+        format!("{}x{}@{}", self.size.0, self.size.1, self.scale)
+    }
+}
+
+#[test]
+fn shot_as_reads_a_size_and_a_scale() {
+    assert_eq!(
+        ShotAs::parse("1080x700@1.5"),
+        Some(ShotAs {
+            size: (1080.0, 700.0),
+            scale: 1.5
+        })
+    );
+    assert_eq!(ShotAs::parse("1360x860").map(|s| s.scale), Some(1.0));
+    assert_eq!(
+        ShotAs::parse("1360x860@1.25").map(ShotAs::tag).as_deref(),
+        Some("1360x860@1.25")
+    );
+    assert_eq!(ShotAs::parse("10x10"), None);
+    assert_eq!(ShotAs::parse("1360x860@9"), None);
+    assert_eq!(ShotAs::parse("wide"), None);
+}
+
+impl PurgeApp {
+    /// `--shot-as`: the frame just shot drawn again off screen at each size and scale, written
+    /// beside `path` (`01-name.1080x700@1.5.png`). The window's own frame is drawn again after,
+    /// so its controls and focus are its own.
+    fn shoot_as(&mut self, cx: &mut Cx<'_, ()>, p: &mut Painter, path: &std::path::Path) {
+        for shot in self.shot_as.clone() {
+            let (w, h) = shot.size;
+            // The toolkit names no bitmap type of its own: the window's, emptied to the size.
+            let mut bmp = p.bmp.clone();
+            bmp.width = (w * shot.scale).round() as u32;
+            bmp.height = (h * shot.scale).round() as u32;
+            bmp.pixels = vec![0; bmp.width as usize * bmp.height as usize * 4];
+            {
+                let mut q = Painter::new(&mut bmp, &mut *p.gfx, shot.scale);
+                self.focus.begin_frame();
+                let mut ui = Ui {
+                    p: &mut q,
+                    cx: &mut *cx,
+                    pal: self.pal,
+                    look: self.look_at(w),
+                    hc: self.hc,
+                    link_ink: self.link_ink,
+                    focus: &mut self.focus,
+                    ctls: Vec::with_capacity(160),
+                    hover: self.hover,
+                    pressed: self.pressed,
+                    modal: false,
+                    size: shot.size,
+                    bars: Vec::new(),
+                    bar_active: self.bar_ptrs.active(),
+                    page: self.model.page,
+                };
+                screens::draw(&mut ui, &self.model, &mut self.view);
+                self.focus.end_frame();
+            }
+            let out = path.with_extension(format!("{}.png", shot.tag()));
+            match bmp.write_png(&out) {
+                Ok(()) => println!("shot: {}", out.display()),
+                Err(e) => println!("shot failed: {}: {e}", out.display()),
+            }
+        }
+        cx.request_redraw_all();
     }
 }

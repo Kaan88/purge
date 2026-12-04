@@ -480,7 +480,9 @@ fn status_strip(ui: &mut Ui, m: &Model, content: Rect) {
     ui.p.fill(Rect::new(r.x + 1.0, r.y, r.w, r.h), pal.page);
     ui.divider(r.x + 1.0, r.y, r.w);
     let cy = r.cy();
-    let pad = 32.0;
+    // The page's own side margin: the strip's text lines up with the page title's at every
+    // width (32, or 20 at the compact width).
+    let pad = ui.look.margin;
     let mut right = r.right() - pad;
     if m.sample() {
         let tw = ui.p.measure(Face::Ui, 12.0, SAMPLE_NOTICE);

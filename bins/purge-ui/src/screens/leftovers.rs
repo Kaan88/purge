@@ -774,20 +774,30 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
         pal.text,
         220.0,
     );
-    let dw = ui.text(
-        id("FooterDetail"),
-        Face::Ui,
-        13.0,
-        left + cw,
-        cy,
-        &foot.detail,
-        pal.muted,
-        220.0,
-    );
+    // The detail takes what the delete box and the button leave it, before the hint: it is cut
+    // short only when the box itself would not fit beside it whole (user findings 2026-12-04).
     let mw = ui.button_w(&foot.move_text, None);
     let move_r = Rect::new(right - mw, cy - BUTTON_H / 2.0, mw, BUTTON_H);
     let bw = 26.0 + ui.p.measure(Face::Ui, 12.0, foot.delete_after_text);
     let hw = ui.p.measure(Face::Ui, 12.0, foot.hint);
+    // The mockup's `small` under the bold count: 12 DIP.
+    let detail_w = ui.p.measure(Face::Ui, 12.0, &foot.detail).ceil() + 2.0;
+    let room = move_r.x - 16.0 - bw - 24.0 - (left + cw);
+    let detail_max = if room >= detail_w {
+        detail_w
+    } else {
+        room.max(220.0)
+    };
+    let dw = ui.text(
+        id("FooterDetail"),
+        Face::Ui,
+        12.0,
+        left + cw,
+        cy,
+        &foot.detail,
+        pal.muted,
+        detail_max,
+    );
     let free = move_r.x - 16.0 - (left + cw + dw + 24.0);
     let bx = move_r.x
         - 16.0
@@ -972,11 +982,15 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     glyph::FOLDER
                 };
                 ui.p.icon(icon, 15.0, ix, cy, pal.muted);
+                let badge = m.assist.pane.toggle_visible(&m.assist.settings)
+                    && l.assist_badge(&item.candidate_id, m.assist.pane.marks());
+                // With the assistant's badge under it, the size goes up to the title's line, the
+                // badge on the reason's: the two never overlap (user findings 2026-12-04).
                 ui.p.text_right(
                     Face::Ui,
                     12.0,
                     rr.right() - 10.0,
-                    cy,
+                    if badge { cy - 8.0 } else { cy },
                     &item.size_text,
                     pal.muted,
                 );
@@ -1007,9 +1021,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     item.why.clone()
                 };
                 let mut why = why;
-                if m.assist.pane.toggle_visible(&m.assist.settings)
-                    && l.assist_badge(&item.candidate_id, m.assist.pane.marks())
-                {
+                if badge {
                     let suggested = m
                         .assist
                         .pane
@@ -1021,10 +1033,10 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                         purge_ui_model::assist::text::AI_BADGE
                     };
                     let bw = ui.chip_w(label);
-                    ui.chip(rr.right() - bw - 9.0, cy + 12.0, label, Tone::Outline);
+                    ui.chip(rr.right() - bw - 9.0, cy + 10.0, label, Tone::Outline);
                     ui.reg(
                         Id("AssistBadge", n),
-                        Rect::new(rr.right() - bw - 9.0, cy + 2.0, bw, 20.0),
+                        Rect::new(rr.right() - bw - 9.0, cy, bw, 20.0),
                         Role::Text,
                         label,
                         false,

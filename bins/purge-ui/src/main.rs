@@ -72,6 +72,10 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
                        print what was checked, close; starts from the default settings and
                        saves nothing
   --shots <dir>        with --script: write a PNG of the frame after each step
+  --size <w>x<h>       with --script or --seconds: the window's logical size instead of
+                       1360x860 (no smaller than 1080x700)
+  --shot-as <list>     with --shots or --shot: also draw each shot off screen at these
+                       logical sizes and scales, as 1080x700@1,1360x860@1.5
   --timeout <n>        end the process after n seconds, whatever it is doing
                        (default: 240 with --script, n + 15 with --seconds, none otherwise)
 
@@ -164,6 +168,8 @@ fn main() {
     let mut script = false;
     let mut shots: Option<PathBuf> = None;
     let mut shot_at_end: Option<PathBuf> = None;
+    let mut shot_as = Vec::new();
+    let mut fixed_size: Option<(f32, f32)> = None;
     let mut bench_exit = false;
     let mut bench_until = BenchUntil::Names;
     let mut source: Option<link::Source> = None;
@@ -231,6 +237,20 @@ fn main() {
             "--timeout" => timeout = args.next().and_then(|s| s.parse().ok()),
             "--shots" => shots = args.next().map(PathBuf::from),
             "--shot" => shot_at_end = args.next().map(PathBuf::from),
+            "--size" => {
+                fixed_size = args
+                    .next()
+                    .and_then(|s| app::ShotAs::parse(&s))
+                    .map(|s| s.size);
+            }
+            "--shot-as" => {
+                shot_as = args
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(app::ShotAs::parse)
+                    .collect();
+            }
             "--help" | "-h" | "/?" => {
                 println!("{HELP}");
                 return;
@@ -297,7 +317,11 @@ fn main() {
     let size = if remember_place {
         winplace::DEFAULT
     } else {
-        winplace::FIXED
+        // `--size`: the walk or a timed run at another size than the fixed one (an audit at
+        // the compact size); never under the smallest.
+        fixed_size
+            .map(|s| (s.0.max(winplace::MIN.0), s.1.max(winplace::MIN.1)))
+            .unwrap_or(winplace::FIXED)
     };
     let config = Config::new("Purge")
         .size(size.0, size.1)
@@ -330,6 +354,7 @@ fn main() {
         script,
         shots,
         shot_at_end,
+        shot_as,
         launched,
         args: argv,
         level,

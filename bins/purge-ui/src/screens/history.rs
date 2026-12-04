@@ -242,11 +242,20 @@ fn strip(ui: &mut Ui, m: &Model, strip: Rect) {
     let n_days = timeline.len() - n_sessions;
     let room = strip.w - 12.0 - n_days as f32 * DAY_TILE_W;
     let tile_w = (room / n_sessions.max(1) as f32).clamp(150.0, 220.0);
+    // A cleanup's tile is wide enough for its name and what is left of it, up to a cap, so the
+    // labels read whole where they can (user findings 2026-12-04; the strip is rebuilt on TK-22
+    // in plan step 5).
     let widths: Vec<f32> = timeline
         .iter()
         .map(|r| match r {
             HistoryRow::Day(_) => DAY_TILE_W,
-            HistoryRow::Session(_) => tile_w,
+            HistoryRow::Session(i) => page.sessions().get(*i).map_or(tile_w, |s| {
+                let title = format!("{}  {}", s.time, s.name);
+                let need = (ui.p.measure(Face::Ui, 13.0, &title) + 20.0)
+                    .max(ui.p.measure(Face::Ui, 11.5, &s.restorable()) + 36.0)
+                    + 6.0;
+                need.ceil().clamp(tile_w, TILE_MAX_W.max(tile_w))
+            }),
         })
         .collect();
     let total: f32 = widths.iter().sum();
@@ -261,6 +270,8 @@ fn strip(ui: &mut Ui, m: &Model, strip: Rect) {
         }
         x += widths[k];
     }
+    // The first tile shown starts at the strip's edge: none is cut through its text.
+    shift = first_edge(&widths, shift);
 
     let old = ui.clip(strip.inset(1.0));
     let mut x = strip.x + 6.0 - shift;
@@ -336,6 +347,31 @@ fn strip(ui: &mut Ui, m: &Model, strip: Rect) {
         ui.ring(sid, r, 4.0);
     }
     ui.p.restore(old);
+}
+
+/// The widest a cleanup's tile in the strip grows to fit its labels.
+const TILE_MAX_W: f32 = 280.0;
+
+/// The start of the first tile at or after `shift` along tiles `widths` wide (or `shift` past
+/// them all).
+fn first_edge(widths: &[f32], shift: f32) -> f32 {
+    let mut x = 0.0;
+    for w in widths {
+        if x >= shift - 0.5 {
+            return x;
+        }
+        x += w;
+    }
+    shift
+}
+
+#[test]
+fn the_strip_starts_at_a_tile() {
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 0.0), 0.0);
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 30.0), 100.0);
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 100.0), 100.0);
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 120.0), 150.0);
+    assert_eq!(first_edge(&[100.0, 50.0], 400.0), 400.0);
 }
 
 fn session_tile(ui: &mut Ui, m: &Model, r: Rect, s: &HistorySession) {
