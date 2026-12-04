@@ -68,6 +68,21 @@ fn an_empty_page_points_to_programs() {
 }
 
 #[test]
+fn the_route_line_says_will_run_until_the_uninstaller_has_run() {
+    // UI_TODO 2026-12-04 step 4 item 3: "as administrator", and no "ran" while nothing has run.
+    let mut rig = rig();
+    rig.broker.hold_run = true;
+    let mut p = UninstallPage::new();
+    run(&mut rig, &mut p, vec![target()], IDLE);
+    let v = p.view(IDLE);
+    assert_eq!(v.route_detail, "Its uninstaller will run as administrator.");
+    assert_eq!(
+        strings::route_detail(strings::ROUTE_USER, false),
+        "Its uninstaller will run at this user's level."
+    );
+}
+
+#[test]
 fn a_finished_scan_goes_to_the_leftovers_page_with_the_broker() {
     let mut rig = rig();
     let mut p = UninstallPage::new();
@@ -89,7 +104,7 @@ fn a_finished_scan_goes_to_the_leftovers_page_with_the_broker() {
     assert_eq!(v.subtitle, "App");
     assert!(v.route_chip);
     assert_eq!(v.route_text, "Administrator");
-    assert_eq!(v.route_detail, "Its uninstaller ran at administrator.");
+    assert_eq!(v.route_detail, "Its uninstaller ran as administrator.");
     assert_eq!(v.footer, strings::FOOTER_READY);
     assert_eq!(v.signer, "Signed by App Signer");
     assert_eq!(v.command.as_deref(), Some(QUIET));
@@ -392,14 +407,14 @@ fn the_confirm_dialog_says_what_will_run() {
     assert_eq!(d.signer, "Signed by App Signer");
     assert_eq!(
         d.still_running.as_deref(),
-        Some(
-            "Still running: app.exe. Close it yourself; Purge never closes a program for you. Check again once it is closed."
-        )
+        Some("app.exe is still open. Its uninstaller may close it. Save any open work.")
     );
     assert!(d.check_again);
     assert_eq!(d.quiet_label, "Use quiet mode");
     assert!(d.quiet_on && d.quiet_enabled);
-    assert_eq!(d.quiet_line, format!("Quiet command: {QUIET}"));
+    // The command is shown once, in the command box (audit 33): the quiet line never repeats it.
+    assert!(!d.quiet_line.contains(QUIET));
+    assert_eq!(d.quiet_line, strings::confirm::QUIET_LINE);
     assert_eq!(d.command_for(true), QUIET);
     // Fixed (coordinator's decision): the WinUI dialog kept only the selected command, so switching
     // quiet off still showed the quiet one; switched off, the dialog now shows the interactive one.
@@ -432,10 +447,10 @@ fn the_switched_off_dialog_never_shows_the_quiet_command() {
 fn the_running_card_names_each_process_once() {
     assert_eq!(
         strings::running_text(&["Code.exe".into()], 1),
-        "Code.exe is still running from the program's folder. Its files are in use."
+        "Code.exe is still running from the program's folder. Its uninstaller may close it. Save any open work."
     );
     assert_eq!(
         strings::running_text(&[], 3),
-        "A program (3 processes) is still running from the program's folder. Its files are in use."
+        "A program (3 processes) is still running from the program's folder. Its uninstaller may close it. Save any open work."
     );
 }

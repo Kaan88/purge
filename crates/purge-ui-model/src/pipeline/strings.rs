@@ -254,11 +254,17 @@ pub const ROUTE_NOT_STARTED: &str = "Not started.";
 
 /// Route detail once the route is known.
 pub fn route_detail(route: &str, ran: bool) -> String {
-    let route = route.to_lowercase();
-    if ran {
-        format!("Its uninstaller ran at {route}.")
+    // "as administrator", "at this user's level" (UI_TODO 2026-12-04 step 4 item 3: it said
+    // "ran at administrator").
+    let route = if route == ROUTE_ADMIN {
+        "as administrator".to_owned()
     } else {
-        format!("Its uninstaller will run at {route}.")
+        format!("at {}", route.to_lowercase())
+    };
+    if ran {
+        format!("Its uninstaller ran {route}.")
+    } else {
+        format!("Its uninstaller will run {route}.")
     }
 }
 
@@ -293,7 +299,10 @@ pub fn running_text(names: &[String], processes: usize) -> String {
     } else {
         format!(" ({processes} processes) is still running")
     };
-    format!("{what}{running} from the program's folder. Its files are in use.")
+    // An observation that blocks nothing: the vendor uninstaller usually closes its own program.
+    format!(
+        "{what}{running} from the program's folder. Its uninstaller may close it. Save any open work."
+    )
 }
 
 /// The footer with nothing started is [`GUIDE`]; this is the footer once the scan is in.
@@ -428,17 +437,29 @@ pub mod confirm {
     /// The secondary button, with running processes.
     pub const CHECK_AGAIN: &str = "Check again";
 
-    /// The quiet command line.
-    pub fn quiet_command(command: &str) -> String {
-        format!("Quiet command: {command}")
-    }
+    /// Below the quiet row with a quiet command. The command itself is shown once, in the
+    /// command box above, and follows the switch (DESIGN_1_0 step 2: "the exact active command
+    /// once"; audit 33: no second quiet copy).
+    pub const QUIET_LINE: &str =
+        "With quiet mode on, the command above is its quiet uninstaller's: no dialogs of its own.";
 
-    /// The running processes line.
+    /// The running processes line: an observation that blocks nothing (DESIGN_1_0 step 2). The
+    /// vendor uninstaller usually closes its own program; Purge's Uninstall step leaves that to
+    /// it.
     pub fn still_running(names: &[String]) -> String {
-        format!(
-            "Still running: {}. Close it yourself; Purge never closes a program for you. Check again once it is closed.",
-            names.join(", ")
-        )
+        match names {
+            [] => String::new(),
+            [one] => {
+                format!("{one} is still open. Its uninstaller may close it. Save any open work.")
+            }
+            more => {
+                let (last, rest) = more.split_last().expect("two or more");
+                format!(
+                    "{} and {last} are still open. Its uninstaller may close them. Save any open work.",
+                    rest.join(", ")
+                )
+            }
+        }
     }
 }
 

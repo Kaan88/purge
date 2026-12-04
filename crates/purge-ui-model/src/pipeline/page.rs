@@ -283,7 +283,7 @@ impl ConfirmDialog {
             quiet_enabled: confirmation.quiet_available,
             quiet_line: match &confirmation.quiet_command {
                 None => strings::confirm::OWN_DIALOGS.into(),
-                Some(q) => strings::confirm::quiet_command(q),
+                Some(_) => strings::confirm::QUIET_LINE.into(),
             },
             restore_point: confirmation.restore_point,
             check_again: !confirmation.running.is_empty(),
@@ -956,7 +956,15 @@ impl UninstallPage {
         let route_detail = if !has_target {
             strings::ROUTE_PICK.to_owned()
         } else if let Some(route) = c.route_text() {
-            strings::route_detail(route, c.state_of(UninstallStep::Run) != StepState::Pending)
+            // "ran" only once the uninstaller has run, not while the run waits for the security
+            // prompt (UI_TODO 2026-12-04 step 4 item 3).
+            strings::route_detail(
+                route,
+                matches!(
+                    c.state_of(UninstallStep::Run),
+                    StepState::Done | StepState::Warning | StepState::Failed
+                ),
+            )
         } else if c.launch_state() == Some(LaunchState::Cancelled) {
             strings::ROUTE_NOT_GIVEN.to_owned()
         } else if c.is_busy() {

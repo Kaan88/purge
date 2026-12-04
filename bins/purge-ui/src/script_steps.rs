@@ -124,8 +124,11 @@ fn click_row(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
 }
 
 /// A plain click on `row`, as the user makes it: the row joins the selection, or leaves it when
-/// it was in.
+/// it was in. The row is brought wholly into view first, as the user scrolls to a row before
+/// clicking it (at 1080 x 700 "Needs attention" pushes row 6 below the list's bottom). A jump,
+/// not the list's glide, so the click lands where the row is.
 fn click_row_adding(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
+    app.view.list.jump_reveal(row);
     let (x, y) = row_middle(app, row);
     app.click_at(cx, x, y);
 }
@@ -205,8 +208,11 @@ pub fn steps() -> Vec<Step> {
                         p.theme, p.preset, p.backdrop, p.sidebar_icons
                     ),
                 )?;
-                // 1360 wide, no choice saved: the sidebar has its labels.
-                want(look(app).rail_w == 200.0, "the sidebar has its labels")?;
+                // No choice saved: labels at 1360 wide, icons only at 1080 (below 1200).
+                want(
+                    look(app).rail_w == default_rail(app),
+                    format!("the sidebar is {} wide", look(app).rail_w),
+                )?;
                 on(app, Page::Programs, ThemeChoice::Bold)
             },
             settle: 300,
@@ -365,6 +371,7 @@ pub fn steps() -> Vec<Step> {
             name: "check-column-toggles",
             act: |app, cx| {
                 for row in [2, 6] {
+                    app.view.list.jump_reveal(row);
                     let l = &app.view.list;
                     let cell = app.view.table.cell(l.rows().rect(l.area, row), 0);
                     // Off the box itself, near the cell's edge: the whole cell is the target.
@@ -3149,8 +3156,35 @@ fn selected_place(app: &PurgeApp, dest: Dest) -> Result<(), String> {
 }
 
 /// The shell's measures as the walk's window has them.
+/// The shell's measures at the width the last frame drew at (1360 in the full walk, 1080 in
+/// the compact one).
 fn look(app: &PurgeApp) -> crate::ui::Look {
-    app.look_at(crate::winplace::FIXED.0)
+    app.look_at(app.view.drawn_size.0)
+}
+
+/// Whether, with no choice saved, the sidebar starts with icons only at the walk's width: below
+/// 1200 DIP (DECISIONS 467; mockup rev 4 `collapsed = innerWidth < 1200`), so in the compact
+/// walk and not in the full one.
+fn starts_collapsed(app: &PurgeApp) -> bool {
+    app.view.drawn_size.0 < crate::ui::COLLAPSE_BELOW
+}
+
+/// The sidebar's width with no choice saved, at the walk's width.
+fn default_rail(app: &PurgeApp) -> f32 {
+    if starts_collapsed(app) {
+        crate::ui::Look::RAIL_ICONS
+    } else {
+        crate::ui::Look::RAIL_LABELLED
+    }
+}
+
+/// The user opens the sidebar's labels when the walk's width started it collapsed (a click on
+/// the collapse control, a choice that is remembered), so the steps after it check collapsing
+/// from labels at every size.
+fn open_labels_if_collapsed(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    if look(app).rail_icons {
+        app.click(cx, crate::screens::NAV_COLLAPSE);
+    }
 }
 
 /// The look's choices on Settings → Appearance: the theme's four options, the accent's swatches,
@@ -3688,18 +3722,28 @@ fn shell_steps() -> Vec<Step> {
                         format!("{gone} is still there"),
                     )?;
                 }
+                // No choice saved: open with labels at 1360, collapsed at 1080 (DECISIONS
+                // 467), and the control says which.
+                let open = !starts_collapsed(app);
+                want(
+                    app.model.prefs.sidebar_icons.is_none(),
+                    "no sidebar choice is saved yet",
+                )?;
                 let c = app.ctl(crate::screens::NAV_COLLAPSE).ok_or("no collapse")?;
                 want(
-                    c.role == Role::Expander(true) && c.label == "Collapse or expand sidebar",
+                    c.role == Role::Expander(open) && c.label == "Collapse or expand sidebar",
                     format!("the collapse control says {:?} {:?}", c.label, c.role),
                 )?;
-                want(look(app).rail_w == 200.0, "the sidebar has its labels")?;
+                want(
+                    look(app).rail_w == default_rail(app),
+                    format!("the sidebar is {} wide", look(app).rail_w),
+                )?;
                 let f = app.ctl(id("CommandField")).ok_or("no search field")?;
                 want(
                     f.label == crate::search_bar::PLACEHOLDER,
                     format!("the search field is {:?}", f.label),
                 )?;
-                let w = crate::winplace::FIXED.0;
+                let w = app.view.drawn_size.0;
                 want(
                     (f.rect.cx() - w / 2.0).abs() < 1.0 && f.rect.w == 460.0 && f.rect.h == 28.0,
                     format!("the field is at {:?}", f.rect),
@@ -3808,16 +3852,38 @@ fn shell_steps() -> Vec<Step> {
             },
             settle: 600,
         },
+        // Collapsed by the width (1080, no choice saved): Right on the collapse control opens
+        // the labels first, so the steps after it fold the sidebar from labels at every size.
+        // What the user had chosen is kept in the note and put back after "shell-collapse-right".
+        Step {
+            name: "shell-labels-first",
+            act: |app, cx| {
+                app.note = format!("{:?}", app.model.prefs.sidebar_icons);
+                if look(app).rail_icons {
+                    app.focus.focus(crate::screens::NAV_COLLAPSE);
+                    app.press_key(cx, KeyName::Right, NONE);
+                }
+            },
+            check: |app| {
+                want(
+                    look(app).rail_w == crate::ui::Look::RAIL_LABELLED,
+                    "Right opened the labels",
+                )?;
+                let c = app.ctl(crate::screens::NAV_COLLAPSE).ok_or("no collapse")?;
+                want(c.role == Role::Expander(true), "the control says expanded")?;
+                Ok(format!("labels (saved before: {})", app.note))
+            },
+            settle: 600,
+        },
         Step {
             name: "shell-collapse-left",
             act: |app, cx| {
                 // The collapse control is an expander: Left folds the sidebar, Right opens it
-                // (as before TK-2); the arrows' walk along the rows does not take them. What
-                // the user had chosen is kept in the note and put back after Right.
-                let kept = app.model.prefs.sidebar_icons;
+                // (as before TK-2); the arrows' walk along the rows does not take them.
+                let kept = app.note.clone();
                 app.focus.focus(crate::screens::NAV_COLLAPSE);
                 app.press_key(cx, KeyName::Left, NONE);
-                app.note = format!("{kept:?}");
+                app.note = kept;
             },
             check: |app| {
                 want(
@@ -3854,6 +3920,7 @@ fn shell_steps() -> Vec<Step> {
             act: |app, cx| {
                 click_row(app, cx, 2);
                 app.note = format!("{:?}", app.model.programs.selected());
+                open_labels_if_collapsed(app, cx);
                 app.click(cx, crate::screens::NAV_COLLAPSE);
             },
             check: |app| {
@@ -8221,10 +8288,24 @@ fn programs_step3_steps() -> Vec<Step> {
             check: |app| has(app, "Commands.Expander").map(|()| said(app, id("DName"))),
             settle: 600,
         },
+        // The click and the wheel are two steps: the pane measures its content when it draws,
+        // so a wheel sent before a frame has drawn the open expander scrolls against the closed
+        // pane's height (at 1080 x 700 the closed pane fits, and the wheel did nothing). A user's
+        // wheel comes frames after the click.
+        Step {
+            name: "p3-last-command-line-expand",
+            act: |app, cx| {
+                app.click(cx, id("Commands.Expander"));
+            },
+            check: |app| {
+                want(app.view.commands_open, "the commands are open")?;
+                has(app, "DKey").map(|()| "Commands and registry key open".to_string())
+            },
+            settle: 600,
+        },
         Step {
             name: "p3-last-command-line",
             act: |app, cx| {
-                app.click(cx, id("Commands.Expander"));
                 let a = app.view.details_area;
                 app.event(
                     cx,

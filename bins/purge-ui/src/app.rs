@@ -3696,6 +3696,7 @@ impl App for PurgeApp {
             place.drawn(cx);
         }
         let size = cx.size();
+        self.view.drawn_size = size;
         // UI-FULLFROST: where this frame draws (`glass`).
         self.view.glass.begin(p);
         self.focus.begin_frame();

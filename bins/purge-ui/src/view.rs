@@ -117,6 +117,16 @@ impl ListView {
         self.scroll.scroll_to(to, self.content(), self.area.h);
     }
 
+    /// [`ListView::reveal`] without the glide: the row is wholly in view at once, and the place
+    /// the last frame drew at says so (a scripted click that follows aims at the row where the
+    /// next frame draws it).
+    pub fn jump_reveal(&mut self, row: usize) {
+        self.reveal(row);
+        let to = self.scroll.target();
+        self.scroll.jump_to(to, self.content(), self.area.h);
+        self.offset = self.scroll.target();
+    }
+
     pub fn jump_top(&mut self) {
         self.scroll.jump_to(0.0, self.content(), self.area.h);
     }
@@ -319,10 +329,16 @@ pub struct View {
     pub page_scroll: SmoothScroll,
     pub page_area: Rect,
     pub page_content: f32,
+    /// The cleanup whose quarantined items the Quarantine side pane has brought into view: the
+    /// list opens below the pane's actions, at 1080 x 700 below its bottom, and is scrolled to
+    /// once, on the first frame that shows it (DESIGN_1_0: reveal before focusing or invoking).
+    pub items_revealed: Option<purge_model::exec::session::SessionId>,
     /// The page and theme the last frame drew, to start the entrance when the page changes.
     pub shown: Option<(Page, ThemeChoice)>,
     /// The sidebar's width the last frame drew: while it moves, a page switch ends.
     pub shown_rail: Option<f32>,
+    /// The window's client size (DIP) the last frame drew at.
+    pub drawn_size: (f32, f32),
     /// The sidebar's model: the toolkit's navigation rail (TK-2, `crate::rail`), given the
     /// model's page, counts and collapsed state each frame.
     pub rail: mdshared_ui::rail::Rail,
@@ -455,10 +471,12 @@ impl View {
             left_area: Rect::default(),
             left_content: 0.0,
             page_scroll: SmoothScroll::new(),
+            items_revealed: None,
             page_area: Rect::default(),
             page_content: 0.0,
             shown: None,
             shown_rail: None,
+            drawn_size: crate::winplace::FIXED,
             rail: crate::rail::new(),
             rail_rows: Rect::default(),
             shell: Shell::default(),
