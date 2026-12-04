@@ -381,7 +381,7 @@ pub const PLAN_REFUSED_PREFIX: &str = "The plan was refused. ";
 /// The empty page's words: where an uninstall starts, and where a program removed without Purge is checked.
 pub const NO_SCAN_TITLE: &str = "No scan yet";
 pub const NO_SCAN_TEXT: &str = "Start an uninstall on the Programs page; Purge shows this page after the uninstaller has run. A program removed \
-     without Purge can be checked from Programs, under \"Removed outside Purge\".";
+     without Purge can be checked from Programs, under \"Needs attention\".";
 pub const LINK_GONE_TITLE: &str = "The administrator part ended";
 pub const LINK_GONE_TEXT: &str = "The scan cannot be shown because its broker link is gone. Start the uninstall again from the Uninstall pipeline page.";
 /// The empty panel after the link ended during a review or a scan (review SF2): what WinUI's page
@@ -389,10 +389,10 @@ pub const LINK_GONE_TEXT: &str = "The scan cannot be shown because its broker li
 pub fn review_ended(name: &str, stored: bool) -> String {
     let name = if name.is_empty() { "the program" } else { name };
     let again = if stored {
-        format!("Check {name} again from Programs, under \"Removed outside Purge\".")
+        format!("Check {name} again from Programs, under \"Needs attention\".")
     } else {
         "Start the uninstall again from the Uninstall pipeline page, or check the program from \
-         Programs, under \"Removed outside Purge\"."
+         Programs, under \"Needs attention\"."
             .to_owned()
     };
     format!(

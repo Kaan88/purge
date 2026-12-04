@@ -116,6 +116,26 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) {
     }
 }
 
+const WHITE: Rgb = [255, 255, 255];
+
+/// A tile label's ink (TOOLKIT_ANSWERS TK-11 Final): the mockup's white where it reaches 4.5 : 1
+/// on the fill; otherwise the dark ink, or black where even that falls short (the Light card's
+/// 78 % mix of #C4314B gives #1B1B1B only 4.3 : 1). Whichever of the three is best when none
+/// reaches it.
+pub(crate) fn label_ink(fill: Rgb) -> Rgb {
+    let inks = [WHITE, [0x1B, 0x1B, 0x1B], [0, 0, 0]];
+    inks.iter()
+        .copied()
+        .find(|&i| contrast(i, fill) >= 4.5)
+        .unwrap_or_else(|| {
+            if contrast(WHITE, fill) >= contrast([0, 0, 0], fill) {
+                WHITE
+            } else {
+                [0, 0, 0]
+            }
+        })
+}
+
 /// One tile: its fill inside a 1.5 DIP edge of the card colour, the hatched band at its foot,
 /// its name and size where they fit, and the inspected tile's 2 DIP accent outline.
 fn tile(
@@ -161,26 +181,57 @@ fn tile(
         ui.p.rbox_a(Rect::new(band.x, band.y, band.w, px), 0.0, ink, 0.53);
     }
     if let Some((name, size)) = label {
-        // White with the toolkit's 4.5 : 1 rule winning where white fails on the fill.
-        let white = [255, 255, 255];
-        let ink = if ui.hc {
-            pal.text
-        } else if contrast(white, fill) >= 4.5 {
-            white
-        } else {
-            [0x1B, 0x1B, 0x1B]
-        };
+        let ink = if ui.hc { pal.text } else { label_ink(fill) };
         let w = r.w - 18.0;
         if w > 24.0 && r.h >= 7.0 + 32.0 {
             let n = ui.p.elide(Face::Semibold, 12.0, name, w);
-            ui.p.text(Face::Semibold, 12.0, r.x + 9.0, r.y + 7.0 + 8.0, &n, ink, w);
-            ui.p.text(Face::Ui, 12.0, r.x + 9.0, r.y + 7.0 + 24.0, size, ink, w);
+            let lines = [
+                (Face::Semibold, r.y + 7.0 + 8.0, n.as_str()),
+                (Face::Ui, r.y + 7.0 + 24.0, size),
+            ];
+            if ink == WHITE && !ui.hc {
+                // The mockup's `text-shadow: 0 1px 2px #0009`, decoration only: the same words
+                // 1 DIP lower in black, faded to 60 % as one layer.
+                let under = ui.p.snapshot(r);
+                for (face, cy, t) in lines {
+                    ui.p.text(face, 12.0, r.x + 9.0, cy + 1.0, t, [0, 0, 0], w);
+                }
+                ui.p.fade(&under, 0.6);
+            }
+            for (face, cy, t) in lines {
+                ui.p.text(face, 12.0, r.x + 9.0, cy, t, ink, w);
+            }
         }
     }
     if on {
-        ui.p.frame_dashed(cell.inset(2.0), 5.0, 2.0, 1.0, 0.0, pal.accent);
+        // The mockup's `outline: 2px solid var(--acc); outline-offset: -2px`: the outer 2 DIP of
+        // the leaf's box, over its 1.5 DIP card edge.
+        ui.p.frame_dashed(cell, 5.0, 2.0, 1.0, 0.0, pal.accent);
     }
     if ringed {
         draw_ring(ui.p, &pal, r, 5.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tile_label_reaches_four_and_a_half_to_one() {
+        // The Light card (#ECEBF1) and a dark one, each mixed 78 % with every tile colour.
+        for card in [[0xEC, 0xEB, 0xF1], [0x2B, 0x2A, 0x30]] {
+            for c in crate::ui::TILES {
+                let tone = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+                let fill = mix(card, tone, 0.78);
+                let ink = label_ink(fill);
+                assert!(
+                    contrast(ink, fill) >= 4.5,
+                    "{c:06X} on {card:?}: {:?} gives {}",
+                    ink,
+                    contrast(ink, fill)
+                );
+            }
+        }
     }
 }

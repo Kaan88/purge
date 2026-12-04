@@ -51,6 +51,12 @@ pub const ENTRANCE: Effect = PageEffect::SlideFade {
 /// How long [`ENTRANCE`] takes.
 pub const ENTRANCE_TIME: Duration = Duration::from_millis(120);
 
+/// The same 120 ms ease-out as a [`Motion`], for a surface that enters over the page rather than
+/// replacing it (the dropped-target sheet's scrim and card, TOOLKIT_ANSWERS TK-14 Final): CSS's
+/// `ease-out` curve. The animator settles it at once when it does not animate.
+pub const ENTRANCE_MOTION: Motion =
+    Motion::tween(ENTRANCE_TIME, Easing::bezier(0.0, 0.0, 0.58, 1.0));
+
 /// One region's switch from an old page to a new one.
 pub struct PageSwitch {
     run: Option<Run>,

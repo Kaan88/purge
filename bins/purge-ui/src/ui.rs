@@ -240,7 +240,7 @@ pub enum Tone {
 }
 
 /// The colours of the program tiles, picked by publisher as Purge picks them.
-const TILES: [u32; 10] = [
+pub(crate) const TILES: [u32; 10] = [
     0x0F6CBD, 0x8764B8, 0xC239B3, 0xCA5010, 0x498205, 0x038387, 0x986F0B, 0x4F6BED, 0x3B3B3B,
     0xC4314B,
 ];
@@ -480,6 +480,29 @@ impl Ui<'_, '_, '_> {
         c: Rgb,
     ) -> f32 {
         y + self.p.paragraph(face, size, x, y, w, text, c)
+    }
+
+    /// A paragraph whose every line is centred in the column `x..x + w` (CSS `text-align:center`):
+    /// the lines break where [`Painter::paragraph`] would break them. Returns the y under it.
+    #[allow(clippy::too_many_arguments)] // a place, a width and a style
+    pub fn para_center(
+        &mut self,
+        face: Face,
+        size: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        text: &str,
+        c: Rgb,
+    ) -> f32 {
+        let lines = self.p.paragraph_lines(face, size, w, text, c);
+        let h = lines.last().map_or(0.0, |l| l.y + l.height);
+        for l in &lines {
+            let piece = text.get(l.range.clone()).unwrap_or("").trim_end();
+            self.p
+                .text_center(face, size, Rect::new(x, y + l.y, w, l.height), piece, c);
+        }
+        y + h
     }
 
     /// A page title with its summary beside it on one row (1.0's page header, DESIGN_1_0 "Shell

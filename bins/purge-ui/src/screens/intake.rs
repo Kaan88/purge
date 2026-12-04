@@ -60,7 +60,8 @@ pub fn veil(ui: &mut Ui, v: &View) {
         pal.text,
     );
     y += 22.0 + 8.0;
-    ui.p.paragraph(Face::Ui, 13.0, card.x + 34.0, y, iw, text, pal.muted);
+    // Centred like everything else on the card (mockup `.dropveil section{text-align:center}`).
+    ui.para_center(Face::Ui, 13.0, card.x + 34.0, y, iw, text, pal.muted);
     y += th + 8.0;
     // The dragged item, and what it resolves to.
     if !name.is_empty() {
@@ -236,10 +237,14 @@ fn selected(ui: &mut Ui, m: &Model) {
 fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
     let pal = ui.pal;
     let area = super::page_rect(content);
-    let t = ui
-        .cx
-        .anim()
-        .value_from("drop-sheet", 0.0_f32, 1.0, mdshared_ui::anim::fluent::ENTER);
+    // The scrim and the card's pop on Purge's one 120 ms ease-out (TOOLKIT_ANSWERS TK-14 Final),
+    // not the toolkit's 167 ms `fluent::ENTER`.
+    let t = ui.cx.anim().value_from(
+        "drop-sheet",
+        0.0_f32,
+        1.0,
+        crate::transition::ENTRANCE_MOTION,
+    );
     tk14::draw_scrim(ui.p, &pal, area, ui.look.radius.min(10.0), t);
     let cw = (area.w - 40.0).min(560.0);
     let iw = cw - 40.0;
