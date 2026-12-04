@@ -1018,6 +1018,7 @@ impl PurgeApp {
             // thumb held through Ctrl+2, the search field's drag or its menu (review S2).
             self.let_go();
             self.view.page_scroll = scroll::SmoothScroll::new();
+            self.view.settings_anchor = None;
             // UI-PAGES2: History's and Quarantine's lists scroll with it too.
             self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.assist.edit(screens::assist::KEY).field.clear();
@@ -1170,6 +1171,7 @@ impl PurgeApp {
                     self.model.records.take(r);
                     // The card shows the run's progress.
                     self.go(Page::Settings);
+                    self.view.settings_anchor = Some(screens::Anchor::Records);
                 }
                 self.records_bar_answered();
             }

@@ -285,6 +285,9 @@ pub struct View {
     /// there).
     pub settings_section: Option<usize>,
     pub settings_pick: Option<(usize, f32)>,
+    /// Settings: the part a link asked for (`screens::settings::Anchor`), scrolled to the top of
+    /// the view by the next frame.
+    pub settings_anchor: Option<crate::screens::Anchor>,
     pub page_tx: PageSwitch,
     /// How many page entrances have begun, for the walk: a stage of the Uninstall page plays
     /// none (`screens::enters`).
@@ -364,6 +367,7 @@ impl View {
             swatch_tip_hidden: None,
             settings_section: None,
             settings_pick: None,
+            settings_anchor: None,
             page_tx: PageSwitch::new("page"),
             entrances: 0,
             page_dirty: false,
