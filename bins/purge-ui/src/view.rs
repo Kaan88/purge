@@ -396,6 +396,9 @@ pub struct View {
     pub drag_target: Option<(String, Option<String>)>,
     /// The files dropped since the last frame took them.
     pub dropped: Vec<std::path::PathBuf>,
+    /// Escape cancelled the overlay of the drag under way: its drop is not taken. The next drag
+    /// over the window (or the drag leaving it) ends this.
+    pub drop_cancelled: bool,
     /// The Footprint's tiles as drawn, in size order, for the arrows.
     pub tiles: Vec<Rect>,
     /// The details pane's own scroll, its viewport and its content's height.
@@ -472,6 +475,7 @@ impl View {
             file_hover: mdshared_ui::dnd::FileHover::new(),
             drag_target: None,
             dropped: Vec::new(),
+            drop_cancelled: false,
             tiles: Vec::new(),
             details_scroll: SmoothScroll::new(),
             details_area: Rect::default(),

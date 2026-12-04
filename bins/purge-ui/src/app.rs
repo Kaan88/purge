@@ -1060,7 +1060,14 @@ impl PurgeApp {
     }
 
     fn ask_uninstall(&mut self, cx: &mut Cx<'_, ()>) {
-        if let Err(said) = self.model.ask_uninstall() {
+        if let Err(said) = self.model.ask_uninstall(false) {
+            self.toast(cx, &said);
+        }
+    }
+
+    /// The details pane's Uninstall: the program the pane shows, not the ticked set.
+    fn ask_uninstall_shown(&mut self, cx: &mut Cx<'_, ()>) {
+        if let Err(said) = self.model.ask_uninstall(true) {
             self.toast(cx, &said);
         }
     }
@@ -1115,7 +1122,8 @@ impl PurgeApp {
                 self.model.programs.sort_by(key);
                 self.sort_changed();
             }
-            "UninstallButton" | "DUninstallButton" => self.ask_uninstall(cx),
+            "UninstallButton" => self.ask_uninstall(cx),
+            "DUninstallButton" => self.ask_uninstall_shown(cx),
             "ForceUnderstandBox" if self.force_shown() => self.model.flow_force_toggle(),
             "ForceBrowseButton" if self.force_live() => self.browse_folder(cx),
             "DialogPrimaryButton" if self.force_shown() => self.force_confirm(cx),
@@ -1901,8 +1909,8 @@ impl PurgeApp {
                     // Programs step 3: Escape cancels the sheet or closes the dialog.
                     self.close_modal();
                 } else if self.view.file_hover.is_hovering() {
-                    // The drop overlay: Escape cancels it (the drop then lands nowhere).
-                    self.file_hover_ended(cx);
+                    // The drop overlay: Escape cancels it, and the drop then lands nowhere.
+                    self.cancel_drop(cx);
                 } else if let Some(t) = self.view.rail_tip_shown {
                     // A collapsed sidebar row's label, under the pointer or the ring, goes
                     // first (WCAG 1.4.13: dismissable without moving either).
@@ -2078,6 +2086,10 @@ impl PurgeApp {
                                     let r = self.model.flow.leftovers.select(c);
                                     self.model.flow.ltake(r);
                                 }
+                            } else if matches!(to.0, "ListItem" | "SheetChoice") {
+                                // A list to choose from (the sheet's candidates, a list of
+                                // programs to inspect): the arrows browse it; Enter or Space
+                                // commits, which picks the drop's target or closes the list.
                             } else {
                                 self.activate(cx, to);
                             }
@@ -2182,7 +2194,8 @@ impl PurgeApp {
                         all[shown[i]].name.as_str()
                     });
                 if let Some(to) = to {
-                    pr.sel.move_to(to, false);
+                    // Like the arrows: inspect the row found, change no tick.
+                    pr.inspect_row(to);
                     self.view.list.reveal(to);
                 }
             }

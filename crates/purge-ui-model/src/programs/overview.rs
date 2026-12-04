@@ -290,9 +290,10 @@ pub struct PastRetention {
 }
 
 /// The group: shown only on the Apps tab with no search and no filter (`plain_list`), and only
-/// with something to say. `removed` is the page's removed-outside-Purge group with every row
-/// ([`super::ProgramsModel::removed_rows_all`]); `dismissed` the retention rows dismissed this
-/// session.
+/// with something to say. `removed` is the page's removed-outside-Purge group as the page shows
+/// it: its first [`MAX_ATTENTION`] rows, or every row while `show_all` (the page's
+/// `show_all_removed`), with its `total` counting the rows not shown; `dismissed` the retention
+/// rows dismissed this session.
 pub fn attention(
     plain_list: bool,
     removed: Option<&RemovedGroupView>,
@@ -337,7 +338,9 @@ pub fn attention(
     if rows.is_empty() {
         return None;
     }
-    let total = rows.len();
+    // The removed rows the page holds back until "Show all" count too.
+    let held_back = removed.map_or(0, |g| g.total.saturating_sub(g.rows.len()));
+    let total = rows.len() + held_back;
     let more = if total > MAX_ATTENTION {
         Some(if show_all {
             text::SHOW_FEWER.to_owned()
@@ -386,7 +389,15 @@ mod tests {
             rows: (0..n)
                 .map(|k| removed_row(&format!("P{k}"), &format!("Program {k}"), k == 0))
                 .collect(),
+            total: n,
         }
+    }
+
+    /// The group as the page gives it before "Show all": the first five rows of `n`.
+    fn cut(n: usize) -> RemovedGroupView {
+        let mut g = group(n);
+        g.rows.truncate(MAX_ATTENTION);
+        g
     }
 
     fn itunes() -> PastRetention {
@@ -507,6 +518,15 @@ mod tests {
         // A row without a record has no button, only Dismiss.
         assert!(all.rows[1].button.is_none() && all.rows[1].can_dismiss);
         assert!(all.rows[0].button.is_some());
+        // The page holds back the removed rows past five until Show all: they count, and Show
+        // all is offered even with no retention row.
+        let held = attention(true, Some(&cut(7)), &[], &[], false).expect("the group");
+        assert_eq!(held.label, "Needs attention · 7");
+        assert_eq!(held.rows.len(), 5);
+        assert_eq!(held.more.as_deref(), Some("Show all 7"));
+        let held = attention(true, Some(&cut(7)), &[itunes()], &[], false).expect("the group");
+        assert_eq!(held.label, "Needs attention · 8");
+        assert_eq!(held.more.as_deref(), Some("Show all 8"));
         // Three rows: no paging.
         let few = attention(true, Some(&group(2)), &[itunes()], &[], false).expect("the group");
         assert_eq!((few.rows.len(), few.more), (3, None));

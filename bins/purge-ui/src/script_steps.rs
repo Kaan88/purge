@@ -7535,6 +7535,11 @@ fn programs_step3_steps() -> Vec<Step> {
                     app.view.drag_target
                 );
                 app.press_key(cx, KeyName::Escape, NONE);
+                // The drag goes on after Escape: its drop lands nowhere.
+                app.event(
+                    cx,
+                    Event::FileDropped(std::path::PathBuf::from(crate::app::SAMPLE_LINK)),
+                );
             },
             check: |app| {
                 let want_note = format!(
@@ -7549,7 +7554,10 @@ fn programs_step3_steps() -> Vec<Step> {
                     format!("the overlay named {}", app.note),
                 )?;
                 want(!app.view.file_hover.is_hovering(), "Esc cancelled it")?;
-                want(app.view.pmodal.is_none(), "nothing opened")?;
+                want(
+                    app.view.pmodal.is_none() && app.view.dropped.is_empty(),
+                    "nothing opened, the drop after Esc was not taken",
+                )?;
                 Ok("named and resolved, never run".to_string())
             },
             settle: 400,

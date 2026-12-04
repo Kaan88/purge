@@ -644,6 +644,31 @@ fn ticking_several_shows_the_count_and_uninstalls_them_in_list_order() {
 }
 
 #[test]
+fn the_panes_uninstall_acts_on_the_program_it_shows_not_the_ticked_one() {
+    let (mut m, _) = page();
+    m.on_selection_changed(&[pid("Beta")], &[]);
+    // The arrows inspect another program without ticking it.
+    m.inspect(&pid("User"));
+    assert_eq!(
+        m.view().details.map(|d| d.name),
+        Some("User Tool".to_owned())
+    );
+    assert_eq!(
+        m.run_command(ProgramCommand::UninstallShown),
+        vec![ProgramsRequest::Uninstall {
+            targets: vec![UninstallTarget::new(pid("User"), "User Tool")]
+        }]
+    );
+    // The header's Uninstall N is still the ticked set's.
+    assert_eq!(
+        m.run_command(ProgramCommand::Uninstall),
+        vec![ProgramsRequest::Uninstall {
+            targets: vec![UninstallTarget::new(pid("Beta"), "Beta")]
+        }]
+    );
+}
+
+#[test]
 fn commands_without_a_program_or_a_folder_say_so() {
     let (mut m, _) = page();
     assert!(m.run_command(ProgramCommand::OpenFolder).is_empty());
@@ -655,6 +680,11 @@ fn commands_without_a_program_or_a_folder_say_so() {
         })
     );
     assert!(m.run_command(ProgramCommand::Uninstall).is_empty());
+    assert_eq!(
+        m.view().notice.map(|n| n.message),
+        Some("Select a program to uninstall first.".into())
+    );
+    assert!(m.run_command(ProgramCommand::UninstallShown).is_empty());
     assert_eq!(
         m.view().notice.map(|n| n.message),
         Some("Select a program to uninstall first.".into())
@@ -1412,7 +1442,12 @@ fn show_all_lists_every_removed_program() {
         changes.disappeared.push(p);
     }
     m.on_changes(Some(changes));
-    assert_eq!(m.view().removed.expect("the group").rows.len(), 5);
+    let shown = m.view().removed.expect("the group");
+    assert_eq!((shown.rows.len(), shown.total), (5, 7));
+    // "Needs attention" counts the two held back and offers Show all.
+    let attn = super::overview::attention(true, Some(&shown), &[], &[], false).expect("the group");
+    assert_eq!(attn.label, "Needs attention · 7");
+    assert_eq!(attn.more.as_deref(), Some("Show all 7"));
     m.show_all_removed(true);
     assert!(m.removed_all());
     assert_eq!(m.view().removed.expect("the group").rows.len(), 7);

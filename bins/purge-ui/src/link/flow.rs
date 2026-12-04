@@ -881,7 +881,7 @@ mod tests {
     #[test]
     fn the_sample_walks_from_the_explanation_to_put_back_all() {
         let (mut link, mut model) = started("firefox");
-        assert!(model.ask_uninstall().is_ok());
+        assert!(model.ask_uninstall(false).is_ok());
         until(&mut link, &mut model, "the explanation", |m| {
             m.flow.elevation.showing() == Some(Owner::Pipeline)
         });
@@ -955,7 +955,7 @@ mod tests {
     /// `name` uninstalled on the sample up to the leftovers review, which holds the session.
     fn at_review(name: &str) -> (Link, Model) {
         let (mut link, mut model) = started(name);
-        assert!(model.ask_uninstall().is_ok());
+        assert!(model.ask_uninstall(false).is_ok());
         until(&mut link, &mut model, "the explanation", |m| {
             m.flow.elevation.showing().is_some()
         });
@@ -1054,7 +1054,7 @@ mod tests {
     #[test]
     fn an_idle_uninstall_with_a_prepared_record_is_asked_for_too() {
         let (mut link, mut model) = started("firefox");
-        assert!(model.ask_uninstall().is_ok());
+        assert!(model.ask_uninstall(false).is_ok());
         until(&mut link, &mut model, "the explanation", |m| {
             m.flow.elevation.showing().is_some()
         });
@@ -1097,7 +1097,7 @@ mod tests {
             .flow
             .page
             .set_start_values(prefs.start_values(model.sample()));
-        assert!(model.ask_uninstall().is_ok());
+        assert!(model.ask_uninstall(false).is_ok());
         until(&mut link, &mut model, "the explanation", |m| {
             m.flow.elevation.showing().is_some()
         });
@@ -1154,7 +1154,7 @@ mod tests {
         model.programs.set_query("7-zip");
         model.programs.click(0, Mods::default());
         model.page = Page::Programs;
-        assert!(model.ask_uninstall().is_ok());
+        assert!(model.ask_uninstall(false).is_ok());
         until(
             &mut link,
             &mut model,
@@ -1212,7 +1212,7 @@ mod tests {
         let mut model = Model::new(Prefs::default(), sample_programs(), false);
         assert_eq!(link.mode, Mode::Starting);
         assert_eq!(
-            model.ask_uninstall(),
+            model.ask_uninstall(false),
             Err(crate::model::STILL_STARTING.to_owned())
         );
         let r = model.flow.leftovers.rescan();
@@ -1240,7 +1240,7 @@ o\such\purge-engine.exe",
         };
         model.programs.set_query("firefox");
         model.programs.click(0, Mods::default());
-        assert_eq!(model.ask_uninstall(), Err(notice.clone()));
+        assert_eq!(model.ask_uninstall(false), Err(notice.clone()));
         assert_eq!(
             model.page,
             Page::Programs,
@@ -1254,7 +1254,7 @@ o\such\purge-engine.exe",
     #[test]
     fn not_now_on_the_explanation_starts_nothing_and_says_so() {
         let (mut link, mut model) = started("7-zip");
-        assert!(model.ask_uninstall().is_ok());
+        assert!(model.ask_uninstall(false).is_ok());
         until(&mut link, &mut model, "the explanation", |m| {
             m.flow.elevation.showing().is_some()
         });

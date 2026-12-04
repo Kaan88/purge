@@ -1223,13 +1223,10 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     ui.say_whole(&d.sub);
     y += (nh + 20.0).max(40.0) + 10.0;
 
-    // The actions: Uninstall (the width), the folder, More.
-    let targets = pr.page.uninstall_targets().len();
-    let label = if targets > 1 {
-        format!("Uninstall {targets}")
-    } else {
-        "Uninstall".to_string()
-    };
+    // The actions: Uninstall (the width), the folder, More. The pane's Uninstall acts on the
+    // program it shows (mockup `confirmOne`), whatever is ticked; "Uninstall N" in the header is
+    // the ticked set's.
+    let label = "Uninstall";
     let no_uninstaller = pr.view.commands.details_no_uninstaller;
     let can =
         (m.sample() || pr.view.commands.details_uninstall_enabled) && no_uninstaller.is_none();
@@ -1244,7 +1241,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     ui.button(
         id("DUninstallButton"),
         Rect::new(x, y, bw, BUTTON_H),
-        &label,
+        label,
         style,
         Some(glyph::DELETE),
         can,

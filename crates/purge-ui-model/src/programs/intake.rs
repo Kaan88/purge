@@ -14,6 +14,9 @@
 //!   Desktop or Downloads...) the folder to scan: the user picks the program's own folder.
 //! - Several items, a missing one, a URL, or a shortcut with no readable target are explained in
 //!   place and go nowhere.
+//! - A network location (a `\\host\share` path, or a mapped network drive) is explained in place
+//!   and never asked about: asking would open a connection to that host with the user's
+//!   credentials, and could hold the window for a network timeout. Purge scans this PC only.
 
 use purge_model::ProgramId;
 
@@ -24,6 +27,24 @@ pub trait DropFs {
     /// A shortcut's target as its file records it, or why it has none Purge can read. Never
     /// resolved through the shell (that may search the disk or start a program).
     fn shortcut_target(&self, path: &str) -> Result<String, String>;
+    /// Whether `path` is on another computer, decided without touching it: a UNC path here; the
+    /// window's file system adds a mapped network drive.
+    fn remote(&self, path: &str) -> bool {
+        unc(path)
+    }
+}
+
+/// A `\\host\share` path (`\\?\UNC\host\share` too), as opposed to a local or device path
+/// (`\\?\C:\`, `\\.\`).
+pub fn unc(path: &str) -> bool {
+    let lower = path.trim().replace('/', "\\").to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix(r"\\?\")
+        .or_else(|| lower.strip_prefix(r"\\.\"))
+    {
+        return rest.starts_with(r"unc\");
+    }
+    lower.starts_with(r"\\")
 }
 
 /// A program of the list, with what the intake matches a dropped target against.
@@ -129,7 +150,10 @@ impl DropPlan {
         if folder.is_empty() {
             return;
         }
-        if broad(folder) {
+        if unc(folder) {
+            self.folder = None;
+            self.problem = Some(text::REMOTE.to_owned());
+        } else if broad(folder) {
             self.folder = None;
             self.problem = Some(text::broad(folder));
         } else {
@@ -184,6 +208,15 @@ pub mod text {
     pub fn no_target(why: &str) -> String {
         format!("Purge could not read where this shortcut points ({why}). Nothing was opened.")
     }
+    /// A dropped item on another computer.
+    pub const REMOTE: &str =
+        "This is on a network location. Purge scans this PC only, so it did not open it.";
+    /// A shortcut that points to another computer.
+    pub fn remote_target(target: &str) -> String {
+        format!(
+            "The shortcut points to a network location ({target}). Purge scans this PC only, so it did not contact it."
+        )
+    }
     /// A shortcut's target that is gone.
     pub const TARGET_MISSING: &str =
         "The shortcut points to something that is not there any more. Nothing was scanned.";
@@ -212,9 +245,16 @@ pub fn plan(paths: &[String], fs: &dyn DropFs, programs: &[KnownProgram]) -> Opt
     let lower = dropped.to_ascii_lowercase();
     let is_url =
         lower.starts_with("http:") || lower.starts_with("https:") || lower.ends_with(".url");
-    let exists = if is_url { None } else { fs.kind(&dropped) };
+    let remote = !is_url && fs.remote(&dropped);
+    let exists = if is_url || remote {
+        None
+    } else {
+        fs.kind(&dropped)
+    };
     let kind = if is_url {
         DroppedKind::Link
+    } else if remote {
+        DroppedKind::File
     } else {
         match exists {
             None => DroppedKind::Missing,
@@ -249,6 +289,10 @@ pub fn plan(paths: &[String], fs: &dyn DropFs, programs: &[KnownProgram]) -> Opt
         p.problem = Some(text::several_dropped(paths.len()));
         return Some(p);
     }
+    if remote {
+        p.problem = Some(text::REMOTE.to_owned());
+        return Some(p);
+    }
     // What the dropped item stands for: itself, or a shortcut's target.
     let target = match kind {
         DroppedKind::Link => {
@@ -274,6 +318,11 @@ pub fn plan(paths: &[String], fs: &dyn DropFs, programs: &[KnownProgram]) -> Opt
         _ => p.dropped.clone(),
     };
     p.resolves_fact = target.clone();
+    if fs.remote(&target) {
+        // Not asked about: that would contact the host (`DropFs::remote`).
+        p.problem = Some(text::remote_target(&target));
+        return Some(p);
+    }
     p.target = Some(target.clone());
     let target_kind = fs.kind(&target);
     let Some(is_dir) = target_kind else {
@@ -610,6 +659,57 @@ mod tests {
             "2 items were dropped. Drop one program, folder or shortcut at a time."
         );
         assert!(plan(&[], &fs, &programs()).is_none());
+    }
+
+    /// A file system that fails the test when a network path is asked about.
+    struct NoNetwork(Fs);
+
+    impl DropFs for NoNetwork {
+        fn kind(&self, path: &str) -> Option<bool> {
+            assert!(!unc(path), "{path} was asked about");
+            self.0.kind(path)
+        }
+        fn shortcut_target(&self, path: &str) -> Result<String, String> {
+            self.0.shortcut_target(path)
+        }
+    }
+
+    #[test]
+    fn a_network_location_is_explained_and_never_asked_about() {
+        let fs = NoNetwork(
+            Fs::new()
+                .link(r"C:\x\share.lnk", Ok(r"\\files\tools\tool.exe"))
+                .link(r"C:\x\long.lnk", Ok(r"\\?\UNC\files\tools\tool.exe"))
+                .file(r"\\?\C:\Tools\tool.exe"),
+        );
+        let p = plan(&[r"C:\x\share.lnk".into()], &fs, &[]).expect("a plan");
+        assert_eq!(p.matched, IntakeMatch::Refused);
+        assert_eq!(p.target, None);
+        assert_eq!(
+            p.problem.as_deref(),
+            Some(
+                r"The shortcut points to a network location (\\files\tools\tool.exe). Purge scans this PC only, so it did not contact it."
+            )
+        );
+        let p = plan(&[r"C:\x\long.lnk".into()], &fs, &[]).expect("a plan");
+        assert!(p.problem.is_some_and(|e| e.contains("network location")));
+        for dropped in [r"\\files\tools\tool.exe", "//files/tools"] {
+            let p = plan(&[dropped.into()], &fs, &[]).expect("a plan");
+            assert_eq!(p.problem.as_deref(), Some(text::REMOTE), "{dropped}");
+            assert!(!p.can_continue());
+        }
+        // A long local path is local.
+        let p = plan(&[r"\\?\C:\Tools\tool.exe".into()], &fs, &[]).expect("a plan");
+        assert_eq!(p.matched, IntakeMatch::Portable);
+        // "Change..." to a share is refused in place.
+        let mut p = p;
+        p.set_folder(r"\\files\tools");
+        assert_eq!(
+            (p.folder.as_deref(), p.problem.as_deref()),
+            (None, Some(text::REMOTE))
+        );
+        assert!(unc(r"\\host\share") && unc(r"\\?\unc\host\share"));
+        assert!(!unc(r"C:\x") && !unc(r"\\?\C:\x") && !unc(r"\\.\C:"));
     }
 
     #[test]

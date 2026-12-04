@@ -1093,13 +1093,19 @@ impl Model {
         self.quarantine.past_retention()
     }
 
-    pub fn ask_uninstall(&mut self) -> Result<(), String> {
+    /// "Uninstall N" (the ticked programs, else the inspected one), or with `shown` the details
+    /// pane's "Uninstall" (the program the pane shows, whatever is ticked).
+    pub fn ask_uninstall(&mut self, shown: bool) -> Result<(), String> {
         match &self.mode {
             Mode::Sample => {
                 // The Programs model's Uninstall needs an engine that can change the PC; the
                 // sample broker (`sample_broker`) plays the administrator part, so the targets
                 // are taken here.
-                let targets = self.programs.page.uninstall_targets();
+                let targets = if shown {
+                    self.programs.page.shown_target().into_iter().collect()
+                } else {
+                    self.programs.page.uninstall_targets()
+                };
                 if targets.is_empty() {
                     Err(SELECT_FIRST.into())
                 } else if self.open_uninstall(targets) {
@@ -1114,7 +1120,11 @@ impl Model {
                 Err(self.mode.refusal().unwrap_or_default().to_owned())
             }
             Mode::Live => {
-                self.programs.command(ProgramCommand::Uninstall);
+                self.programs.command(if shown {
+                    ProgramCommand::UninstallShown
+                } else {
+                    ProgramCommand::Uninstall
+                });
                 Ok(())
             }
         }

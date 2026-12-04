@@ -72,6 +72,26 @@ impl DropFs for RealFs {
             None => Err("it does not point to a file".into()),
         }
     }
+
+    /// A UNC path, or a drive letter Windows maps to a network share (`GetDriveTypeW`, which
+    /// reads the drive's mapping and does not contact the share).
+    fn remote(&self, path: &str) -> bool {
+        if intake::unc(path) {
+            return true;
+        }
+        let b = path.trim().as_bytes();
+        if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+            return false;
+        }
+        let root: Vec<u16> = format!("{}:\\", b[0] as char)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: `root` is NUL-terminated and outlives the call.
+        let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
+        // `DRIVE_REMOTE` (as `purge_win::fs` spells its `DRIVE_FIXED`, 3).
+        kind == 4
+    }
 }
 
 /// `%VAR%` in a shortcut's raw path, from this process's environment (the link is never resolved).
@@ -132,6 +152,15 @@ impl DropFs for SampleFs {
         } else {
             RealFs.shortcut_target(path)
         }
+    }
+
+    fn remote(&self, path: &str) -> bool {
+        // The sample's own paths are local whatever this PC's drives are.
+        let p = path.trim_end_matches('\\');
+        let sample = [SAMPLE_LINK, SAMPLE_EXE, SAMPLE_DIR]
+            .iter()
+            .any(|s| p.eq_ignore_ascii_case(s));
+        !sample && RealFs.remote(path)
     }
 }
 
@@ -536,14 +565,17 @@ impl PurgeApp {
 
     /// A file came over the window: the overlay names the first, with where a shortcut points.
     pub(crate) fn file_hovered(&mut self, cx: &mut Cx<'_, ()>, path: &Path) {
+        // A new drag over the window: an Escape of an earlier one no longer holds.
+        self.view.drop_cancelled = false;
         if self.view.file_hover.hover(path) || self.view.drag_target.is_none() {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.to_string_lossy().to_string());
             let text = path.to_string_lossy().to_string();
-            let target = if text.to_ascii_lowercase().ends_with(".lnk") {
-                self.drop_fs().shortcut_target(&text).ok()
+            let fs = self.drop_fs();
+            let target = if text.to_ascii_lowercase().ends_with(".lnk") && !fs.remote(&text) {
+                fs.shortcut_target(&text).ok().filter(|t| !fs.remote(t))
             } else {
                 None
             };
@@ -552,18 +584,30 @@ impl PurgeApp {
         cx.request_redraw_all();
     }
 
-    /// The drag left the window, or Escape cancelled the overlay.
+    /// The drag left the window.
     pub(crate) fn file_hover_ended(&mut self, cx: &mut Cx<'_, ()>) {
         self.view.file_hover.end();
         self.view.drag_target = None;
+        self.view.drop_cancelled = false;
         cx.request_redraw_all();
     }
 
-    /// A file was dropped: kept until the frame takes the drop's files together.
+    /// Escape on the overlay: it goes, and the drag's drop is not taken.
+    pub(crate) fn cancel_drop(&mut self, cx: &mut Cx<'_, ()>) {
+        self.view.file_hover.end();
+        self.view.drag_target = None;
+        self.view.drop_cancelled = true;
+        cx.request_redraw_all();
+    }
+
+    /// A file was dropped: kept until the frame takes the drop's files together, unless Escape
+    /// cancelled this drag.
     pub(crate) fn file_dropped(&mut self, cx: &mut Cx<'_, ()>, path: PathBuf) {
         self.view.file_hover.end();
         self.view.drag_target = None;
-        self.view.dropped.push(path);
+        if !self.view.drop_cancelled {
+            self.view.dropped.push(path);
+        }
         cx.request_redraw_all();
     }
 

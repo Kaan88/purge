@@ -26,10 +26,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 # The launch markers (process creation time, the precise clock, DwmFlush), the local time zone
-# (the models' clock) and opening a web search (ShellExecuteW).
+# (the models' clock), opening a web search (ShellExecuteW) and a drop's network drive (GetDriveTypeW).
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",

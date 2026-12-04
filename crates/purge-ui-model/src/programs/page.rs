@@ -220,8 +220,11 @@ pub enum ProgramCommand {
     Web,
     /// "Refresh list".
     Refresh,
-    /// "Uninstall".
+    /// "Uninstall N": the ticked programs, else the details pane's ([`ProgramsModel::uninstall_targets`]).
     Uninstall,
+    /// The details pane's "Uninstall": the program the pane shows, whatever is ticked (mockup
+    /// rev 4's `confirmOne`); the header's "Uninstall N" is the one for the ticked set.
+    UninstallShown,
     /// "Force remove…" of the details pane's program (M4 F1).
     ForceRemove,
     /// "Force remove a folder…" (M4 F2).
@@ -444,8 +447,10 @@ pub struct RemovedRowView {
 pub struct RemovedGroupView {
     /// The header.
     pub header: String,
-    /// The rows.
+    /// The rows: the first [`RemovedGroup::MAX_SHOWN`], or every one under "Show all".
     pub rows: Vec<RemovedRowView>,
+    /// How many programs the group has, shown or not ("Needs attention" counts them all).
+    pub total: usize,
 }
 
 /// Everything the Programs page shows (the rows themselves: [`ProgramsModel::row`]).
@@ -1133,7 +1138,9 @@ impl ProgramsModel {
             },
             ProgramCommand::Refresh if self.engine.live => self.out.push(ProgramsRequest::List),
             ProgramCommand::Refresh => return self.info_now(strings::SAMPLE_NO_REFRESH),
-            ProgramCommand::Uninstall if self.engine.can_change_pc && self.check_running() => {
+            ProgramCommand::Uninstall | ProgramCommand::UninstallShown
+                if self.engine.can_change_pc && self.check_running() =>
+            {
                 let hint = self.command_hint();
                 return self.notice_now(hint);
             }
@@ -1145,7 +1152,15 @@ impl ProgramsModel {
                 // Several ticked: the Uninstall page runs them one after another, each with its own steps.
                 self.out.push(ProgramsRequest::Uninstall { targets });
             }
-            ProgramCommand::Uninstall => {
+            ProgramCommand::UninstallShown if self.engine.can_change_pc => {
+                let Some(target) = self.shown_target() else {
+                    return self.info_now(strings::SELECT_TO_UNINSTALL_FIRST);
+                };
+                self.out.push(ProgramsRequest::Uninstall {
+                    targets: vec![target],
+                });
+            }
+            ProgramCommand::Uninstall | ProgramCommand::UninstallShown => {
                 let hint = self.uninstall_hint();
                 return self.notice_now(hint);
             }
@@ -1370,6 +1385,12 @@ impl ProgramsModel {
             targets.push(UninstallTarget::new(row.id().clone(), row.name()));
         }
         targets
+    }
+
+    /// The details pane's program as an uninstall target: what its own Uninstall acts on.
+    pub fn shown_target(&self) -> Option<UninstallTarget> {
+        let row = self.current.as_ref().and_then(|c| self.row(c))?;
+        Some(UninstallTarget::new(row.id().clone(), row.name()))
     }
 
     // ---- the view ---------------------------------------------------------------------------------
@@ -1749,6 +1770,7 @@ impl ProgramsModel {
         Some(RemovedGroupView {
             header: group.header(self.engine.live),
             rows,
+            total: group.count(),
         })
     }
 
