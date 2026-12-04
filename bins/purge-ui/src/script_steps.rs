@@ -3385,6 +3385,78 @@ fn appearance_steps() -> Vec<Step> {
             settle: 500,
         },
         Step {
+            name: "settings-request-history-row",
+            act: |app, _| {
+                app.view.settings_anchor = Some(crate::screens::Anchor::RequestHistory);
+            },
+            check: |app| {
+                has(app, "RequestHistoryButton")?;
+                // The caption reads the part's name, not its capitals (captions in page order:
+                // Uninstalling, Records, Leftovers, Quarantine, Assistant services, Request
+                // history, Privacy, Keyboard, About).
+                let caption = app
+                    .ctl(crate::screens::caption_id(5))
+                    .map(|c| (c.role.clone(), c.label.clone()))
+                    .ok_or("no caption over the request history")?;
+                want(
+                    caption == (Role::Text, "Request history".to_string()),
+                    format!("the caption reads {caption:?}"),
+                )?;
+                let privacy = app
+                    .ctl(crate::screens::caption_id(6))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    privacy == "Privacy",
+                    format!("the next caption reads {privacy:?}"),
+                )?;
+                has(app, "SendNothing")?;
+                // The link's section stays current, though the next section's title is near.
+                want(
+                    app.ctl(crate::screens::section_id(
+                        crate::screens::ASSISTANT_SECTION,
+                    ))
+                    .is_some_and(|c| c.role == Role::Item(true)),
+                    "Assistant & privacy is the current section",
+                )?;
+                Ok(caption.1)
+            },
+            settle: 500,
+        },
+        Step {
+            name: "settings-request-history-opens",
+            act: |app, cx| {
+                app.click(cx, id("RequestHistoryButton"));
+            },
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.dialog,
+                        Some(crate::link::assist::Dialog::Outbox)
+                    ),
+                    "the row opened the request history",
+                )?;
+                has(app, "DialogCloseButton")?;
+                Ok(label_of(app, "DialogTitle"))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "settings-request-history-closed",
+            act: |app, cx| {
+                app.click(cx, id("DialogCloseButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none(),
+                    "Close closed the request history",
+                )?;
+                has(app, "RequestHistoryButton")?;
+                Ok("closed".to_string())
+            },
+            settle: 500,
+        },
+        Step {
             name: "settings-index-by-keys",
             act: |app, cx| {
                 app.focus.focus(crate::screens::section_id(1));

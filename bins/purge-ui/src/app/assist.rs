@@ -530,7 +530,8 @@ impl PurgeApp {
                     self.focus.focus(MODEL);
                 }
             }
-            "OpenOutboxButton" => {
+            // The assistant card's button, and the Request history row's under it: one list.
+            "OpenOutboxButton" | "RequestHistoryButton" => {
                 a.show_outbox();
                 self.view.assist.reset_modal();
             }

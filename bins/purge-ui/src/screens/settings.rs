@@ -4,9 +4,9 @@
 //! backdrop); the other sections hold what the WinUI app's `Views/SettingsView.xaml` had: the
 //! choices a run starts from and the rule of what Purge ticks for you, the records card, the
 //! "Always keep" rules and the knowledge packs, the quarantine's keeping times with "Open
-//! quarantine", the assistant's services, privacy, the keyboard, and About with the version, a
-//! link to the third-party notices (`THIRD-PARTY-NOTICES.txt` beside Purge.exe) and the launch
-//! markers' expander in a development build.
+//! quarantine", the assistant's services, its request history, privacy, the keyboard, and About
+//! with the version, a link to the third-party notices (`THIRD-PARTY-NOTICES.txt` beside
+//! Purge.exe) and the launch markers' expander in a development build.
 //!
 //! M4-EXT-UI adds the card `CardRecords`, "Programs Purge has recorded" (docs/M4_PLAN.md F3)
 //! ([`records_card`]). M4-SETTINGS (docs/M4_PLAN.md F7) adds the choices that work: where a run's
@@ -92,8 +92,8 @@ pub const SECTIONS: [(&str, &str); 4] = [
     ("Keyboard & about", glyph::KEYBOARD),
 ];
 
-/// "Assistant & privacy" in [`SECTIONS`]: it holds the assistant's services and its request
-/// history (the card's outbox).
+/// "Assistant & privacy" in [`SECTIONS`]: it holds the assistant's services, its request history
+/// (the outbox) and privacy.
 pub const ASSISTANT_SECTION: usize = 2;
 
 /// The index's button of section `i`.
@@ -106,10 +106,18 @@ pub fn section_id(i: usize) -> Id {
 pub enum Anchor {
     /// "Programs Purge has recorded" (the Programs page's bar about recording).
     Records,
-    /// "Always keep" and the knowledge packs.
+    /// "Always keep" and the knowledge packs (the walk's way into a part of a long section; no
+    /// link targets it).
     Leftovers,
-    /// The assistant's services and request history.
+    /// The assistant's services (the assistant's "Settings" link, `scroll_to_settings`).
     Assistant,
+    /// The request history's row (the walk's; the assistant panes' links open the list itself).
+    RequestHistory,
+}
+
+/// The id of caption `n` (from 0, in page order) over a part: read out by the part's name.
+pub fn caption_id(n: usize) -> Id {
+    Id("SettingsPartCaption", n as u32 + 1)
 }
 
 const TICKS: &[&str] = &[
@@ -145,6 +153,22 @@ fn quarantine_rows() -> Vec<Row> {
         title: "Keeping times",
         detail: "Files are kept 30 days; registry, service and task backups 180 days. When something expires, Purge offers to delete it and asks first; nothing is deleted on its own.".into(),
         control: Control::Button(id("OpenQuarantine"), "Open quarantine"),
+    }]
+}
+
+/// The request history's row: what it keeps, and the button that opens the same list as the
+/// assistant's "See what was sent".
+fn request_history_rows() -> Vec<Row> {
+    let cap = purge_assist::MAX_OUTBOX_BYTES / (1024 * 1024);
+    vec![Row {
+        title: "Request history",
+        detail: format!(
+            "Purge's local copies of every request the assistant sent, kept up to {cap} MiB, the oldest dropped first."
+        ),
+        control: Control::Button(
+            id("RequestHistoryButton"),
+            purge_ui_model::assist::text::OPEN_OUTBOX,
+        ),
     }]
 }
 
@@ -200,8 +224,8 @@ fn row_h(ui: &mut Ui, row: &Row, w: f32) -> f32 {
 
 /// One part of the page beside the index, as it is laid out top to bottom.
 enum Part {
-    /// A card of rows.
-    Rows(Vec<Row>),
+    /// A card of rows, and the link anchor it answers to.
+    Rows(Vec<Row>, Option<Anchor>),
     Records,
     /// The "Always keep" and "Knowledge packs" cards.
     Leftovers,
@@ -216,6 +240,7 @@ impl Part {
             Part::Records => Some(Anchor::Records),
             Part::Leftovers => Some(Anchor::Leftovers),
             Part::Assistant => Some(Anchor::Assistant),
+            Part::Rows(_, anchor) => *anchor,
             _ => None,
         }
     }
@@ -225,16 +250,20 @@ impl Part {
 /// caption where it helps (a section of one part has none: its title says it).
 fn groups(m: &Model) -> [Vec<(Option<&'static str>, Part)>; 4] {
     [
-        vec![(None, Part::Rows(appearance_rows(m)))],
+        vec![(None, Part::Rows(appearance_rows(m), None))],
         vec![
-            (Some("Uninstalling"), Part::Rows(uninstalling_rows(m))),
+            (Some("Uninstalling"), Part::Rows(uninstalling_rows(m), None)),
             (Some("Records"), Part::Records),
             (Some("Leftovers"), Part::Leftovers),
-            (Some("Quarantine"), Part::Rows(quarantine_rows())),
+            (Some("Quarantine"), Part::Rows(quarantine_rows(), None)),
         ],
         vec![
             (Some("Assistant services"), Part::Assistant),
-            (Some("Privacy"), Part::Rows(privacy_rows())),
+            (
+                Some("Request history"),
+                Part::Rows(request_history_rows(), Some(Anchor::RequestHistory)),
+            ),
+            (Some("Privacy"), Part::Rows(privacy_rows(), None)),
         ],
         vec![
             (Some("Keyboard"), Part::Keyboard),
@@ -404,10 +433,14 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         v.page_scroll.jump_to(at.sections[section], total, view.h);
         v.settings_pick = Some((section, v.page_scroll.target()));
     }
-    // A link asked for a part: its caption to the top of the view.
+    // A link asked for a part: its caption to the top of the view, and its section current while
+    // the view stays there (a short part near a section's end would leave the next title nearer).
     if let Some(anchor) = v.settings_anchor.take() {
         v.page_scroll.jump_to(top_of(anchor), total, view.h);
-        v.settings_pick = None;
+        v.settings_pick = parts
+            .iter()
+            .find(|(_, _, p)| p.anchor() == Some(anchor))
+            .map(|(g, _, _)| (*g, v.page_scroll.target()));
     }
     let off = v
         .page_scroll
@@ -438,12 +471,15 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             section_title(ui, g, body_x, y, body_w, SECTIONS[g].0);
         }
     }
+    let mut captions = 0;
     for (k, (_, caption, part)) in parts.iter().enumerate() {
         let (top, card_top) = at.parts[k];
         let card = Rect::new(body_x, y0 + card_top, body_w, heights[k]);
+        let n = captions;
+        captions += usize::from(caption.is_some());
         if shows(y0 + top, card.bottom()) {
             if let Some(caption) = caption {
-                section_label(ui, body_x, y0 + top, body_w, caption);
+                section_label(ui, n, body_x, y0 + top, body_w, caption);
             }
             draw_part(ui, m, v, part, card, view, &seen);
         }
@@ -464,7 +500,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 /// A part's height under its label, `w` wide.
 fn part_h(ui: &mut Ui, m: &Model, v: &View, part: &Part, w: f32) -> f32 {
     match part {
-        Part::Rows(rows) => rows.iter().map(|r| row_h(ui, r, w)).sum(),
+        Part::Rows(rows, _) => rows.iter().map(|r| row_h(ui, r, w)).sum(),
         Part::Records => records_height(ui, m, w),
         Part::Leftovers => keep_height(ui, m, w) + GAP + packs_height(ui, m, w),
         Part::Assistant => super::assist::settings_height(&m.assist),
@@ -498,7 +534,7 @@ fn draw_part(
     seen: &dyn Fn(Rect) -> bool,
 ) {
     match part {
-        Part::Rows(rows) => {
+        Part::Rows(rows, _) => {
             ui.card(card);
             let mut ry = card.y;
             for row in rows {
@@ -823,10 +859,12 @@ fn section_title(ui: &mut Ui, g: usize, x: f32, y: f32, w: f32, title: &str) {
     );
 }
 
-/// The caption over a part (an old section's name): small, semibold and in capitals, `muted`.
-fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
+/// Caption `n` over a part (an old section's name): small, semibold and in capitals, `muted`;
+/// read out as text by the part's name as written, not its capitals.
+fn section_label(ui: &mut Ui, n: usize, x: f32, y: f32, w: f32, title: &str) {
     let pal = ui.pal;
-    ui.p.text(
+    ui.text(
+        caption_id(n),
         Face::Semibold,
         11.0,
         x + 2.0,
@@ -835,6 +873,7 @@ fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
         pal.muted,
         w,
     );
+    ui.say_whole(title);
 }
 
 /// The accent presets' swatches in `field`, each in its accent for the theme in force (the

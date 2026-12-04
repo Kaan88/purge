@@ -52,8 +52,8 @@ pub use pipeline::IDLE_TEXT;
 pub use programs::FORCE_PATH;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use settings::{
-    AFTER_TITLES, ASSISTANT_SECTION, Anchor, KEEP_NONE, SECTIONS, baseline_line, section_id,
-    swatch_id,
+    AFTER_TITLES, ASSISTANT_SECTION, Anchor, KEEP_NONE, SECTIONS, baseline_line, caption_id,
+    section_id, swatch_id,
 };
 
 /// The tab of the Programs page a control is, if it is one.
