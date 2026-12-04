@@ -2674,6 +2674,10 @@ impl PurgeApp {
             if let Some(tab) = screens::programs_tab(c.id) {
                 node.set_description(self.model.programs.count(tab).to_string());
             }
+            // The header's quarantine link and reclaimable figure say what their tooltip says.
+            if let Some(tip) = screens::stat_description(&self.model, c.id) {
+                node.set_description(tip.to_string());
+            }
             // M4 F1: a program whose uninstaller cannot run says why on its disabled Uninstall.
             if c.id == id("DUninstallButton")
                 && let Some(why) = self.model.programs.view.commands.details_no_uninstaller

@@ -76,23 +76,34 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) -> Vec<super::Tip>
         let on = current.as_ref() == Some(&t.id);
         ui.reg(tid, cell, Role::Item(on), &t.accessible, true);
         ui.key(tid, Key::Program(t.id.clone()));
+        let labelled = tk11::labelled(cell, area);
+        // A tile too small for its words says them on keyboard focus too, as an icon-only
+        // control does.
         tips.push(super::Tip {
             id: tid,
             at: cell,
             text: t.tooltip.clone(),
-            on_focus: false,
+            on_focus: !labelled,
         });
         let fill = mix(card_fill, tile_colour(&t.publisher), 0.78);
-        let label = tk11::labelled(cell, area).then_some((t.name.as_str(), t.size.as_str()));
+        let label = labelled.then_some((t.name.as_str(), t.size.as_str()));
         tile(ui, cell, fill, t.hatch, label, on, ui.ringed(tid));
     }
     if let (Some(rest), Some(Some(cell))) = (&f.rest, cells.get(f.tiles.len())) {
         v.tiles.push(*cell);
         let said = format!("{}, {}", rest.label, rest.size);
         ui.reg(REST, *cell, Role::Button, &said, true);
+        let labelled = tk11::labelled(*cell, area);
+        if !labelled {
+            tips.push(super::Tip {
+                id: REST,
+                at: *cell,
+                text: said,
+                on_focus: true,
+            });
+        }
         let fill = mix(card_fill, pal.muted, 0.55);
-        let label =
-            tk11::labelled(*cell, area).then_some((rest.label.as_str(), rest.size.as_str()));
+        let label = labelled.then_some((rest.label.as_str(), rest.size.as_str()));
         tile(ui, *cell, fill, 0.0, label, false, ui.ringed(REST));
     }
     ui.p.restore(old);

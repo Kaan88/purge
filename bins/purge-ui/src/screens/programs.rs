@@ -217,6 +217,22 @@ fn page_tips(ui: &mut Ui, m: &Model, v: &mut View, fit: Fit, mut tips: Vec<super
 
 // ---- the header ------------------------------------------------------------------------------
 
+/// A header statistic's tooltip, which is also its accessible description: the quarantine
+/// link's purpose and what "reclaimable" counts, said to the keyboard and a screen reader too.
+pub fn stat_description(m: &Model, c: Id) -> Option<&'static str> {
+    let kind = if c == id("StatQuarantine") {
+        StatKind::Quarantine
+    } else if c == STAT_RECLAIMABLE {
+        StatKind::Reclaimable
+    } else {
+        return None;
+    };
+    stats(m)
+        .into_iter()
+        .find(|s| s.kind == kind)
+        .and_then(|s| s.tooltip)
+}
+
 /// The statistics of the header, from the model and the vault.
 pub fn stats(m: &Model) -> Vec<HeaderStat> {
     use purge_ui_model::programs::ProgramTab;

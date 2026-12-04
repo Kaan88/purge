@@ -7510,6 +7510,44 @@ fn programs_step3_steps() -> Vec<Step> {
             },
             settle: 600,
         },
+        // Fix round 2: a tile too small for its words says them on keyboard focus, as an
+        // icon-only control does (WCAG 1.4.13; the "N smaller programs" tile too).
+        Step {
+            name: "p3-footprint-small-tile-says-itself",
+            act: |app, cx| {
+                app.event(cx, Event::PointerMove { x: 2.0, y: 300.0 });
+                let area = app.ctl(id("Footprint")).map(|c| c.rect);
+                let small = area.and_then(|a| {
+                    app.ctls
+                        .iter()
+                        .filter(|c| {
+                            c.id.0 == crate::screens::TILE || c.id == crate::screens::TILE_REST
+                        })
+                        .find(|c| !crate::tk::tk11::labelled(c.rect, a))
+                        .map(|c| c.id)
+                });
+                app.note = format!("{small:?}");
+                if let Some(tid) = small {
+                    app.focus.focus(tid);
+                    app.focus.key_used();
+                }
+            },
+            check: |app| {
+                want(app.note != "None", "no tile too small for its words")?;
+                let on = app.focus.focused().ok_or("nothing focused")?;
+                let c = app.ctl(on).ok_or("no control")?;
+                let tip = app.ctl(crate::screens::PAGE_TIP).ok_or_else(|| {
+                    format!("no label beside the ringed small tile {:?}", c.label)
+                })?;
+                want(
+                    !tip.label.is_empty()
+                        && (on == crate::screens::TILE_REST || tip.label.contains(" \u{b7} ")),
+                    format!("the label says {:?} for {:?}", tip.label, c.label),
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 500,
+        },
         Step {
             name: "p3-footprint-to-list",
             act: |app, cx| {
@@ -7736,6 +7774,46 @@ fn programs_step3_steps() -> Vec<Step> {
                     "the ring stays on More; nothing opened",
                 )?;
                 Ok("dismissed".to_string())
+            },
+            settle: 400,
+        },
+        // Fix round 2: the header's quarantine link and reclaimable figure say their tooltip
+        // as their accessible description too (the keyboard and a screen reader get it).
+        Step {
+            name: "p3-stat-descriptions",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let u = tree.end(focus);
+                let said = |c: crate::ui::Id| {
+                    let n = a11y::id(&c.author());
+                    u.nodes
+                        .iter()
+                        .find(|(i, _)| *i == n)
+                        .map(|(_, x)| x.description().unwrap_or_default().to_string())
+                };
+                let q = said(id("StatQuarantine"));
+                let r = said(crate::screens::STAT_RECLAIMABLE);
+                app.note = format!("{q:?}|{r:?}");
+            },
+            check: |app| {
+                let (q, r) = app.note.split_once('|').unwrap_or_default();
+                want(
+                    q == format!("{:?}", Some("Open quarantine storage in History")),
+                    format!("the quarantine link's description: {q}"),
+                )?;
+                let tip =
+                    crate::screens::stat_description(&app.model, crate::screens::STAT_RECLAIMABLE)
+                        .map(str::to_string);
+                // The reclaimable figure is left out at 900 or narrower; shown, it says its tip.
+                let shown = app.ctl(crate::screens::STAT_RECLAIMABLE).is_some();
+                want(
+                    !shown || (tip.is_some() && r == format!("{tip:?}")),
+                    format!("the reclaimable figure's description: {r} (its tip {tip:?})"),
+                )?;
+                Ok(app.note.clone())
             },
             settle: 400,
         },

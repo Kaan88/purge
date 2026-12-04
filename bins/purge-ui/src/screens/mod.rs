@@ -56,6 +56,7 @@ pub use pipeline::IDLE_TEXT;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use programs::{DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE};
 pub use programs::{SORT_IDS as SORT_NAMES, SORT_KEYS as SORT_COLUMN_KEYS};
+pub use programs::{STAT_RECLAIMABLE, stat_description};
 pub use settings::{AFTER_TITLES, KEEP_NONE, SECTIONS, baseline_line, section_id, swatch_id};
 
 /// The tab of the Programs page a control is, if it is one.
