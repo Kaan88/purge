@@ -216,11 +216,13 @@ fn stamp(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView) {
             .unwrap_or(StepState::Pending)
     };
     let now = ui.cx.now();
-    match (state(UninstallStep::Run), s.run_since) {
-        (StepState::Active, None) => s.run_since = Some(now),
-        (StepState::Active, Some(_)) => {}
-        (_, Some(_)) => s.run_since = None,
-        _ => {}
+    // The elapsed time counts from the uninstaller's start, not from the security prompt.
+    let running = state(UninstallStep::Run) == StepState::Active && !pv.awaiting_prompt;
+    match (running, s.run_since) {
+        (true, None) => s.run_since = Some(now),
+        (true, Some(_)) => {}
+        (false, Some(_)) => s.run_since = None,
+        (false, None) => {}
     }
     if s.gone_at.is_none() && state(UninstallStep::CheckGone) == StepState::Done {
         s.gone_at = Some(now_m.clone());
@@ -653,12 +655,36 @@ fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 
     let c = m.flow.page.controller();
     let run_row = pv.steps.iter().find(|s| s.step == UninstallStep::Run);
     let run = run_row.map_or(StepState::Pending, |s| s.state);
+    // While the security prompt is up nothing runs: no "is running", no moving bar.
+    let running = run == StepState::Active && !pv.awaiting_prompt;
     let x = r.x + PAD_X;
     let w = r.w - 2.0 * PAD_X;
     let title = match run {
-        StepState::Active => "Command Purge is running",
-        StepState::Pending => "Command Purge will run",
+        StepState::Active if running => "Command Purge is running",
+        StepState::Active | StepState::Pending => "Command Purge will run",
         _ => "Command Purge ran",
+    };
+    // The line under the bar: the route at the left, the Run step's own line at the right, both
+    // whole. When they do not fit side by side the step's line goes under the route, wrapped
+    // (it names the security prompt's code and what to do).
+    let mode = match (&pv.command, c.quiet()) {
+        (None, _) => "",
+        (Some(_), true) => " \u{b7} quiet uninstall",
+        (Some(_), false) => " \u{b7} interactive uninstall",
+    };
+    let route = if mode.is_empty() {
+        pv.route_detail.clone()
+    } else {
+        format!("{}{mode}", pv.route_detail.trim_end_matches('.'))
+    };
+    let detail = run_row.and_then(|s| s.detail.clone()).unwrap_or_default();
+    let route_w = ui.p.measure(Face::Ui, 12.0, &route);
+    let detail_w = ui.p.measure(Face::Ui, 12.0, &detail);
+    let side_by_side = detail.is_empty() || route_w + 16.0 + detail_w <= w;
+    let under_h = if side_by_side {
+        0.0
+    } else {
+        4.0 + ui.p.paragraph_height(Face::Ui, 12.0, w, &detail)
     };
     // The height first: the title row, the well, the bar, the line under it.
     let well_w = w - 24.0;
@@ -673,7 +699,7 @@ fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 
         }
     };
     let well_h = command_h + 16.0;
-    let h = PAD_Y + 22.0 + 10.0 + well_h + 10.0 + 3.0 + 10.0 + 18.0 + PAD_Y;
+    let h = PAD_Y + 22.0 + 10.0 + well_h + 10.0 + 3.0 + 10.0 + 18.0 + under_h + PAD_Y;
     let card = Rect::new(r.x, r.y, r.w, h);
     ui.card(card);
     let mut y = card.y + PAD_Y;
@@ -751,26 +777,20 @@ fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 
     y += well_h + 10.0;
     // The mockup's `.prog`: 3 high, the accent moving over the track while the uninstaller runs.
     let bar = Rect::new(x, y, w, 3.0);
-    if run == StepState::Active {
+    if running {
         ui.progress(id("StepProgress"), bar, None, title);
     } else {
         ui.p.rbox(bar, 1.5, pal.hover);
     }
     y += 3.0 + 10.0;
-    // The route at the left (`RouteDetailText`), the Run step's own line at the right.
-    let mode = match (&pv.command, c.quiet()) {
-        (None, _) => "",
-        (Some(_), true) => " \u{b7} quiet uninstall",
-        (Some(_), false) => " \u{b7} interactive uninstall",
-    };
-    let route = if mode.is_empty() {
-        pv.route_detail.clone()
+    // The route at the left (`RouteDetailText`), the Run step's own line (`RunStateText`) at the
+    // right, or under it when the two do not fit on one line.
+    let dw = if side_by_side { detail_w } else { 0.0 };
+    let rw = if side_by_side && !detail.is_empty() {
+        (w - dw - 16.0).max(40.0)
     } else {
-        format!("{}{mode}", pv.route_detail.trim_end_matches('.'))
+        w
     };
-    let detail = run_row.and_then(|s| s.detail.clone()).unwrap_or_default();
-    let dw = ui.p.measure(Face::Ui, 12.0, &detail).min(w * 0.5);
-    let rw = (w - dw - 16.0).max(40.0);
     let shown = ui.p.elide(Face::Ui, 12.0, &route, rw);
     ui.text(
         id("RouteDetailText"),
@@ -790,19 +810,27 @@ fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 
         pv.route_text,
         false,
     );
-    if !detail.is_empty() {
-        let d = ui.p.elide(Face::Ui, 12.0, &detail, dw);
+    if !detail.is_empty() && side_by_side {
         ui.text(
             id("RunStateText"),
             Face::Ui,
             12.0,
             x + w - dw,
             y + 9.0,
-            &d,
+            &detail,
             pal.muted,
             dw + 2.0,
         );
-        ui.say_whole(&detail);
+    } else if !detail.is_empty() {
+        let dy = y + 18.0 + 4.0;
+        let dh = ui.p.paragraph(Face::Ui, 12.0, x, dy, w, &detail, pal.muted);
+        ui.reg(
+            id("RunStateText"),
+            Rect::new(x, dy, w, dh),
+            Role::Text,
+            &detail,
+            false,
+        );
     }
     h
 }
@@ -854,7 +882,15 @@ fn log_card(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rec
     }
     s.log_area = inner;
     let old = ui.clip(inner);
-    ui.reg(id("RunLog"), inner, Role::List, "What it is doing", false);
+    // The keyboard reaches the log (arrows, Page Up and Down, Home and End scroll it: `log_key`
+    // in app.rs), and every line is in the tree, in view or not, so the whole log can be read.
+    ui.reg(
+        id("RunLog"),
+        inner,
+        Role::List,
+        "What it is doing",
+        !log.is_empty(),
+    );
     if log.is_empty() {
         ui.p.text(
             Face::Ui,
@@ -867,10 +903,22 @@ fn log_card(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rec
         );
     }
     let time_ink = if ui.hc { pal.text } else { pal.accent };
-    for i in v.run.feed.visible() {
-        let Some(e) = log.get(i) else { continue };
+    let shown = v.run.feed.visible();
+    for (i, e) in log.iter().enumerate() {
         let lr = v.run.feed.rect(inner, i);
         let time = v.run.log.get(i).cloned().unwrap_or_default();
+        let said = format!("{time}, {}: {}", e.source.word(), e.text);
+        if !shown.contains(&i) {
+            // Out of view: in the tree, at the list's edge, with nothing drawn.
+            ui.reg(
+                Id("RunLogLine", i as u32 + 1),
+                crate::ui::within(lr, inner),
+                Role::Entry("RunLog"),
+                &said,
+                false,
+            );
+            continue;
+        }
         ui.p.text(
             Face::Mono,
             12.0,
@@ -892,7 +940,6 @@ fn log_card(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rec
             ink,
             Wrap::Anywhere,
         );
-        let said = format!("{time}, {}: {}", e.source.word(), e.text);
         ui.reg(
             Id("RunLogLine", i as u32 + 1),
             crate::ui::within(lr, inner),
@@ -902,6 +949,7 @@ fn log_card(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rec
         );
     }
     ui.p.restore(old);
+    ui.ring(id("RunLog"), well, 8.0);
     let (content, view, off) = (
         v.run.feed.content() as f32,
         inner.h,

@@ -1915,6 +1915,11 @@ pub fn steps() -> Vec<Step> {
                         l.selected_count()
                     ),
                 )?;
+                // Escape leaves the keyboard where the "Back to review" link does: on Move.
+                want(
+                    app.focus.focused() == Some(id("MoveButton")),
+                    format!("the keyboard is on {:?}", app.focus.focused()),
+                )?;
                 Ok("back to the review, the same ticks".to_string())
             },
             settle: 800,
@@ -3172,11 +3177,18 @@ fn flow_steps() -> Vec<Step> {
                 for k in 1..=6 {
                     has_id(app, Id("Step", k))?;
                 }
-                // The six stages in the mockup's words, the uninstaller's busy.
+                // The six stages in the mockup's words, the uninstaller's busy; while the
+                // security prompt is up nothing runs yet, and the stage says it is the user's
+                // turn, never "running".
                 let step3 = label_of_id(app, Id("Step", 3));
+                let prompt = app.model.flow.page.controller().awaiting_prompt();
                 want(
-                    step3.starts_with("Uninstaller running, "),
-                    format!("step 3 reads {step3:?}"),
+                    if prompt {
+                        step3.starts_with("Uninstaller, your turn") && !step3.contains("running")
+                    } else {
+                        step3.starts_with("Uninstaller running, ")
+                    },
+                    format!("step 3 reads {step3:?} (prompt up: {prompt})"),
                 )?;
                 // The guarantees are in place, never done (TOOLKIT_ANSWERS TK-16 Final).
                 let net: Vec<String> = (1..=3)
@@ -8547,6 +8559,54 @@ fn overlapping(app: &PurgeApp, ids: &[Id]) -> Option<(Id, Id)> {
     None
 }
 
+/// The command card's line under the bar: the route and the Run step's own line, both whole
+/// (the step's line names the security prompt's code and what to do), inside the card and not
+/// on each other; and while the prompt is up nothing says it runs (no "is running", no moving
+/// bar).
+fn command_line_whole(app: &PurgeApp) -> Result<(), String> {
+    use purge_ui_model::pipeline::{StepState, UninstallStep};
+    let c = app.model.flow.page.controller();
+    let rect = |n| app.ctl(id(n)).map(|c| c.rect);
+    let (Some(well), Some(route)) = (rect("CommandText"), rect("RouteDetailText")) else {
+        return Err("no command or route line".into());
+    };
+    let (left, right) = (well.x - 12.5, well.right() + 12.5);
+    want(
+        route.x >= left && route.right() <= right,
+        format!("the route line {route:?} runs past the card ({left}..{right})"),
+    )?;
+    if let Some(detail) = c.detail_of(UninstallStep::Run).filter(|d| !d.is_empty()) {
+        let Some(line) = app.ctl(id("RunStateText")) else {
+            return Err(format!("the Run step's line {detail:?} is not shown"));
+        };
+        want(
+            line.label == detail && !line.label.contains('…'),
+            format!("the Run step's line reads {:?}, not {detail:?}", line.label),
+        )?;
+        want(
+            line.rect.x >= left && line.rect.right() <= right,
+            format!("the Run step's line {:?} runs past the card", line.rect),
+        )?;
+        if let Some((a, b)) = overlapping(app, &[id("RouteDetailText"), id("RunStateText")]) {
+            return Err(format!("{} overlaps {}", a.author(), b.author()));
+        }
+    }
+    if c.awaiting_prompt() {
+        let title = label_of(app, "CommandTitle");
+        want(
+            title == "Command Purge will run",
+            format!("the prompt is up, yet the card says {title:?}"),
+        )?;
+        want(
+            app.ctl(id("StepProgress")).is_none(),
+            "the prompt is up, yet the bar moves",
+        )?;
+    } else if c.state_of(UninstallStep::Run) == StepState::Active {
+        has(app, "StepProgress")?;
+    }
+    Ok(())
+}
+
 /// The footer's pieces: none overlaps another, and all are inside the window.
 fn footer_whole(app: &PurgeApp) -> Result<String, String> {
     let ids = [
@@ -8719,9 +8779,60 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 if let Some((a, b)) = overlapping(app, &head) {
                     return Err(format!("{} overlaps {}", a.author(), b.author()));
                 }
+                command_line_whole(app)?;
                 Ok(rows.join(" | "))
             },
             settle: 1500,
+        },
+        // The run's log by keyboard: a click puts the keyboard on it, End goes to its last line,
+        // and every line is in the tree, in view or not.
+        Step {
+            name: "u4-log-end",
+            act: |app, cx| {
+                app.click(cx, id("RunLog"));
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                want(
+                    app.focus.focused() == Some(id("RunLog")),
+                    "the keyboard is on the log",
+                )?;
+                let n = app.model.flow.page.controller().log().len();
+                let lines = app.ctls.iter().filter(|c| c.id.0 == "RunLogLine").count();
+                want(
+                    n > 0 && lines == n,
+                    format!("{lines} of the log's {n} lines are in the tree"),
+                )?;
+                let feed = &app.view.run.feed;
+                want(feed.is_stuck(), "End goes to the last line")?;
+                let last = app
+                    .ctl(Id("RunLogLine", n as u32))
+                    .map_or(0.0, |c| c.rect.h);
+                want(last > 0.0, "the last line is in view")?;
+                let overflows = feed.content() > f64::from(feed.view()) + 0.5;
+                Ok(format!("{n} lines, taller than the well: {overflows}"))
+            },
+            settle: 300,
+        },
+        Step {
+            name: "u4-log-home",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Home, NONE);
+            },
+            check: |app| {
+                want(
+                    app.focus.focused() == Some(id("RunLog")),
+                    "the keyboard is on the log",
+                )?;
+                want(
+                    app.view.run.feed.scroll() == 0.0,
+                    format!("Home leaves the log at {}", app.view.run.feed.scroll()),
+                )?;
+                let first = app.ctl(Id("RunLogLine", 1)).map_or(0.0, |c| c.rect.h);
+                want(first > 0.0, "Home brings the first line into view")?;
+                Ok(label_of_id(app, Id("RunLogLine", 1)))
+            },
+            settle: 300,
         },
         Step {
             name: "u4-batch-pause",

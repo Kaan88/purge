@@ -127,6 +127,11 @@ const GLYPHS: [StageGlyph; 6] = [
     StageGlyph::Shield,
 ];
 
+/// The run stage's label while the security prompt is up: nothing runs yet, so not "running".
+pub const RUN_LABEL_PROMPT: &str = "Uninstaller";
+/// The run stage's line while the security prompt is up (the command card says the code).
+pub const RUN_DETAIL_PROMPT: &str = "Waiting for your OK";
+
 /// The review stage's line while it is the user's turn.
 pub const REVIEW_DETAIL: &str = "Choose items";
 /// The review stage's line once a move is done.
@@ -223,7 +228,18 @@ pub fn stages(
             state: data_state,
             detail: data_detail,
         },
-        plain(2, UninstallStep::Run),
+        if view.awaiting_prompt && state(UninstallStep::Run) == StepState::Active {
+            // The broker's prompt is up and nothing has started: the user's turn, not a run.
+            Stage {
+                kind: StageKind::Step(UninstallStep::Run),
+                label: RUN_LABEL_PROMPT,
+                glyph: GLYPHS[2],
+                state: StageState::Current,
+                detail: Some(RUN_DETAIL_PROMPT.to_owned()),
+            }
+        } else {
+            plain(2, UninstallStep::Run)
+        },
         plain(3, UninstallStep::CheckGone),
         plain(4, UninstallStep::FindLeftovers),
         Stage {
@@ -289,6 +305,22 @@ mod tests {
         );
         assert_eq!(s[1].detail.as_deref(), Some("Quiet uninstaller · signed"));
         assert_eq!(s[3].detail, None, "a pending stage shows its state word");
+    }
+
+    #[test]
+    fn the_security_prompt_is_the_users_turn_not_a_run() {
+        use StepState::*;
+        let mut v = view([Done, Active, Pending, Pending, Pending]);
+        v.awaiting_prompt = true;
+        let s = stages(&v, false, true, true, ReviewStage::NotYet);
+        assert_eq!(s[2].state, StageState::Current);
+        assert_eq!(s[2].label, RUN_LABEL_PROMPT);
+        assert!(!s[2].label.contains("running"));
+        assert_eq!(s[2].detail.as_deref(), Some(RUN_DETAIL_PROMPT));
+        // Once the uninstaller reports, it runs.
+        v.awaiting_prompt = false;
+        let s = stages(&v, false, true, true, ReviewStage::NotYet);
+        assert_eq!((s[2].state, s[2].label), (StageState::Busy, LABELS[2]));
     }
 
     #[test]

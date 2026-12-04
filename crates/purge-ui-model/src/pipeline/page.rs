@@ -195,6 +195,9 @@ pub struct UninstallPageView {
     pub signer: String,
     /// The stepper.
     pub steps: Vec<StepRow>,
+    /// The run waits for the Purge security prompt: nothing has started, so the run is the
+    /// user's turn (no "running", no elapsed time, no moving bar).
+    pub awaiting_prompt: bool,
     /// M5: the watch line of the Run step (AutomationId `TraceStatusText`); `None` hides it.
     pub trace_text: Option<String>,
     /// The running card.
@@ -1069,6 +1072,7 @@ impl UninstallPage {
             command: c.selected_command().map(str::to_owned),
             signer: strings::signer_text(c.signer()),
             steps: self.steps(),
+            awaiting_prompt: c.awaiting_prompt(),
             trace_text: c.watch().text(),
             running: self.running_card(env),
             quiet_row: c.quiet_available(),
@@ -1189,6 +1193,7 @@ impl UninstallPage {
             command: None,
             signer: String::new(),
             steps,
+            awaiting_prompt: false,
             // A forced removal runs no uninstaller: nothing is watched.
             trace_text: None,
             running: None,

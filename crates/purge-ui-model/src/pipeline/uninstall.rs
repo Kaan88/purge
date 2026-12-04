@@ -506,6 +506,9 @@ pub struct UninstallController {
     has_broker: bool,
     detached: bool,
     waiting: Option<Waiting>,
+    /// The broker's `uninstall.run` was asked and nothing of it has reported yet: its security
+    /// prompt is up (or about to be) and the uninstaller has not started.
+    prompt_open: bool,
     /// M5: the watch of the run on screen.
     watch: WatchStatus,
     /// The run's log, oldest first ([`UninstallController::log`]).
@@ -550,6 +553,7 @@ impl UninstallController {
             has_broker: false,
             detached: false,
             waiting: None,
+            prompt_open: false,
             watch: WatchStatus::Unknown,
             log: Vec::new(),
         }
@@ -684,6 +688,13 @@ impl UninstallController {
     /// True while a step runs (from an action until its last answer is in).
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    /// True while the run waits for the Purge security prompt: `uninstall.run` was asked and
+    /// nothing of the uninstaller has started (no progress yet). The page shows the run as the
+    /// user's turn, with no elapsed time and no moving bar.
+    pub fn awaiting_prompt(&self) -> bool {
+        self.prompt_open && self.waiting == Some(Waiting::Run)
     }
 
     /// True while the confirm dialog is open.
@@ -1021,6 +1032,8 @@ impl UninstallController {
                 return;
             }
             Some(Waiting::Run | Waiting::Watch | Waiting::RunUser { .. }) => {
+                // The broker reports only once the prompt was approved: the uninstaller starts.
+                self.prompt_open = false;
                 if progress.phase == Progress::PHASE_WATCHING {
                     // M5: the broker's word that it watches; the watch line says it, the step's
                     // own line stays.
@@ -1548,6 +1561,7 @@ impl UninstallController {
                 Some(strings::WAITING_FOR_PROMPT.into()),
             );
             self.waiting = Some(Waiting::Run);
+            self.prompt_open = true;
             out.push(PipelineRequest::Run {
                 session_id,
                 quiet: self.quiet,

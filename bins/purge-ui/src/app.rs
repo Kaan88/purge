@@ -1794,6 +1794,12 @@ impl PurgeApp {
         };
         if c.focusable {
             self.focus.focus(c.id);
+        } else if let Role::Entry(list) = c.role
+            && self.ctls.iter().any(|l| l.id == id(list) && l.focusable)
+        {
+            // A press on a line of a read-only list the keyboard reaches (the run's log) puts
+            // the keyboard on the list.
+            self.focus.focus(id(list));
         }
         self.pressed = Some(c.id);
         match c.role {
@@ -2145,6 +2151,12 @@ impl PurgeApp {
                 }
             }
             Role::Edit(_) => {}
+            // The run's log: the keys scroll it (every line is in the tree either way).
+            Role::List if c.id == id("RunLog") => {
+                if plain {
+                    self.log_key(&name);
+                }
+            }
             Role::List => self.list_key(cx, &name, mods, k.text.as_deref()),
             Role::Tab(_) if screens::programs_tab(c.id).is_some() => {
                 let at = screens::programs_tab(c.id).map(Tab::index);
@@ -2278,6 +2290,25 @@ impl PurgeApp {
             // UI-FULLFROST.
             _ => {}
         }
+    }
+
+    /// The run's log ("What it is doing") has the keyboard: Up and Down scroll it by a line,
+    /// Page Up and Page Down by a view, Home and End to its first and last line. Scrolled to its
+    /// end it follows the end again (`Feed`).
+    fn log_key(&mut self, name: &KeyName) {
+        const LINE: f64 = 21.0;
+        let feed = &mut self.view.run.feed;
+        let page = (f64::from(feed.view()) - LINE).max(LINE);
+        let dy = match name {
+            KeyName::Up => -LINE,
+            KeyName::Down => LINE,
+            KeyName::PageUp => -page,
+            KeyName::PageDown => page,
+            KeyName::Home => f64::NEG_INFINITY,
+            KeyName::End => f64::INFINITY,
+            _ => return,
+        };
+        feed.scroll_by(dy);
     }
 
     fn list_key(&mut self, cx: &mut Cx<'_, ()>, name: &KeyName, mods: Mods, typed: Option<&str>) {
@@ -2977,6 +3008,14 @@ impl PurgeApp {
             let mut n = accesskit::Node::new(accesskit::Role::List);
             n.set_label(l.label);
             n.set_author_id(l.author);
+            // A list the keyboard reaches (the run's log) says so.
+            if self
+                .ctls
+                .iter()
+                .any(|c| c.id.0 == l.author && c.role == Role::List && c.focusable)
+            {
+                n.add_action(accesskit::Action::Focus);
+            }
             n.set_bounds(a11y::bounds(l.rect));
             n.set_size_of_set(l.tabs.len());
             n.set_children(l.tabs);

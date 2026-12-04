@@ -2,7 +2,7 @@
 //! launcher) and the model part of `UninstallClientTests.cs` (the record step's phase lines).
 
 use purge_model::{RunOutcome, ScanMode};
-use purge_rpc::methods::{PrepareResult, RestorePoint, Route, RunResult, ScanResult};
+use purge_rpc::methods::{PrepareResult, Progress, RestorePoint, Route, RunResult, ScanResult};
 use serde_json::json;
 
 use super::*;
@@ -296,12 +296,24 @@ fn while_the_brokers_dialog_is_open_the_run_step_waits_and_says_nothing_has_run(
     assert!(detail.contains("Waiting for the Purge security prompt"));
     assert!(detail.contains("Nothing has run yet"));
     assert_eq!(rig.broker.run_restore_point, Some(RestorePoint::Always));
+    assert!(c.awaiting_prompt());
 
     c.on_consent_shown("A1B2-C3D4");
     let detail = c.detail_of(UninstallStep::Run).unwrap_or_default();
     assert!(detail.contains("A1B2-C3D4"));
     assert!(detail.contains("Nothing has run yet"));
     assert!(c.completed_outcome().is_none());
+    assert!(c.awaiting_prompt(), "the prompt is up: nothing runs yet");
+
+    // The broker's first report means the prompt was approved and the uninstaller started.
+    c.on_progress(&Progress {
+        request: purge_rpc::frame::RequestId(1),
+        program_id: None,
+        phase: "Running its uninstaller".into(),
+        done: 0,
+        total: None,
+    });
+    assert!(!c.awaiting_prompt(), "the uninstaller runs once it reports");
 
     rig.release_run(&mut c);
     assert_eq!(c.state_of(UninstallStep::Run), StepState::Done);
