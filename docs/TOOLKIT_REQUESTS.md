@@ -14,24 +14,24 @@ own and the section here gets the revision that closed it.
 | TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | **Closed at `56dbab1`** (toolkit PR #220) as `scroll::BarPointer`; every scrollbar Purge draws takes the mouse through it (`bins/purge-ui/src/bars.rs`) |
 | TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | **Closed at `56dbab1`** (toolkit PR #222); Purge's drop-down lists, text fields' edit menus and the command palette are in the tree and take UIA's requests |
 | TK-6 | Keyboard and automation reach of rows that are scrolled out of view | Leftovers, History, Settings, assistant cards (plan step 8; UI audit P1 20, table row 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
-| TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | Open for the header tick. The styled header **exists at `f43818d`, needs only the pin move** |
-| TK-8 | A proportional bar for a table cell (cell meter) | Programs (Size), leftover group headers, History drives (plan steps 3 to 5) | Open. A fixed-look progress bar exists at the pin |
-| TK-9 | A status chip with a tone and a leading glyph | Expected leftovers, evidence bands and states on every page (plan steps 3 to 7) | Open. A neutral badge and an interactive chip exist at the pin |
-| TK-10 | A count on each option of a selector bar | Programs tabs Apps / Components / Unnamed / Recent (plan step 3) | Open. Missing at both revisions |
-| TK-11 | Treemap | Programs, Footprint view (plan step 3) | Open. New at both revisions |
-| TK-12 | Hatch fill and dashed stroke in the painter | Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5) | Open. Missing at both revisions |
+| TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | **Closed at `d94c7f2`** (toolkit PR #225, merged at `9bc986b`): the Programs header's tick is `table::draw_header_check` over `checkbox::State` (`State::toggled` for TickAll), the sort buttons say their direction with `a11y::set_sort`. Purge draws its own header row (no `draw_header_styled`, so no `header_check_hit` or `skip_untitled_edges`) |
+| TK-8 | A proportional bar for a table cell (cell meter) | Programs (Size), leftover group headers, History drives (plan steps 3 to 5) | **Closed at `dc4e428`** (toolkit PR #227, merged at `dc4e428`): `slider::draw_progress_with` and `ProgressLook` draw the Programs Size bar |
+| TK-9 | A status chip with a tone and a leading glyph | Expected leftovers, evidence bands and states on every page (plan steps 3 to 7) | **Closed at `d94c7f2`** (toolkit PR #228, merged at `2a880d7`): `controls::display::StatusBadge`, `StatusTone`, `status_badge_width`, `draw_status_badge` and `status_colors` draw Programs' chips and the sheet's notice |
+| TK-10 | A count on each option of a selector bar | Programs tabs Apps / Components / Unnamed / Recent (plan step 3) | Open: toolkit PR #230, not merged at `d94c7f2`; Programs draws the tabs through the seam `bins/purge-ui/src/tk/tk10.rs` |
+| TK-11 | Treemap | Programs, Footprint view (plan step 3) | **Closed at `d94c7f2`** (toolkit PR #236, merged at `3640a33`): the Footprint is `treemap::layout` (`Layout::Balanced { flip: 1.7 }`, the Rest tile from `group_below`), `draw_tile` and `nav`. Purge keeps its own list nodes (not `a11y::tile_list`) and the mockup's accent outline; draw follow-ups below |
+| TK-12 | Hatch fill and dashed stroke in the painter | Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5) | **Closed at `dc4e428`** (toolkit PR #224, merged at `b741437`): `gfx::Hatch`, `Painter::hatch`, `frame_dashed` (the legend's key, the drop overlay's frame, the inspected tile's outline) |
 | TK-13 | Files dragged onto the window from Explorer | Programs scan intake, the whole window (plan step 3) | **Exists at `f70174e`**: no toolkit work beyond TK-12's dashed frame |
-| TK-14 | A sheet over a dimmed page | Dropped target review, close-lockers choice (plan steps 3 and 4) | Open for the scrim and the fixed footer at the pin; the footer **exists at `f43818d`** |
+| TK-14 | A sheet over a dimmed page | Dropped target review, close-lockers choice (plan steps 3 and 4) | **Closed at `d94c7f2`** (toolkit PR #232, merged at `80f8e92`): the dropped-target sheet is `overlay::draw_scrim` and an `overlay::Sheet` (scope, place, press, release, key, cancel; a press on the scrim ignored), its card `flyout::draw_card` without a footer band |
 | TK-15 | Menu rows with a leading glyph and check marks | The More menus on Programs and its details pane, service rows, the filter menu (plan steps 3 and 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
-| TK-16 | Checklist rows: a glyph, wrapping text and a figure at the right | Programs details (What Purge expects), Safety net (plan steps 3 and 4) | Row parts **exist at `f43818d`, need the pin move**; open for the glyph's tone |
+| TK-16 | Checklist rows: a glyph, wrapping text and a figure at the right | Programs details (What Purge expects), Safety net (plan steps 3 and 4) | Row parts **exist at `f43818d`, need the pin move**; open for the glyph's tone: toolkit PR #242, not merged at `d94c7f2` |
 | TK-17 | Inline statistics in a page header | Programs header (plan step 3) | **Exists at `f70174e`** as parts: no toolkit work |
 | TK-18 | Expander inside a scrolling pane | Commands and registry key, View exact request (plan steps 3 and 7) | **Exists at `f70174e`**: no toolkit work |
-| TK-19 | A rounded-square picture cell with an initial as fallback | Program icons in every list and header (plan steps 3 to 6) | Open for the shape. Pictures and a round avatar exist at the pin |
-| TK-20 | Stepper | Uninstall, the run (plan step 4) | Open. New at both revisions |
-| TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open. New at both revisions |
+| TK-19 | A rounded-square picture cell with an initial as fallback | Program icons in every list and header (plan steps 3 to 6) | Open for the shape: toolkit PR #233, not merged at `d94c7f2`; Programs draws the icons through the seam `bins/purge-ui/src/tk/tk19.rs` |
+| TK-20 | Stepper | Uninstall, the run (plan step 4) | **Merged at `d94c7f2`** (toolkit PR #237): `stepper` and `a11y::live_text` are at the pin; plan step 4 wires them |
+| TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open: toolkit PR #244, not merged at `d94c7f2` |
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
-| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
+| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open: toolkit PR #240, not merged at `d94c7f2`. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
 
 ### Follow-ups at `56dbab1`
 
@@ -41,12 +41,24 @@ hand over and track.
 
 | For | What | Why |
 |---|---|---|
-| TK-2 | `rail::Look` opt-ins for the five points under TK-2 "Closed at `56dbab1`" (a leading icon inset, a top pad, a translucent hover with a contrast outline, a contrast floor for muted text, the rule's and pill's measures), so Purge can call `Rail::draw` | Purge draws the rows itself until then |
+| TK-2 | (Toolkit PR #241, not merged at `d94c7f2`.) `rail::Look` opt-ins for the five points under TK-2 "Closed at `56dbab1`" (a leading icon inset, a top pad, a translucent hover with a contrast outline, a contrast floor for muted text, the rule's and pill's measures), so Purge can call `Rail::draw` | Purge draws the rows itself until then |
 | TK-2 | A tooltip on a labelled row: the mockup's `title` "Programs (Ctrl+1)" (mockup rev 4 line 677). `Rail::tip` answers only while collapsed (toolkit `rail.rs:636`), so Purge's labelled rows have none; step 2 fix round 1 (j) left this to TK-2 | Still open: a mockup detail not drawn |
 | TK-5 | The palette's query box's edit menu as nodes (`a11y::palette` does not expose it) and a `docs/ROADMAP.md` row for it | Its rows cannot be read or invoked by UIA |
 | TK-5 | A UI Automation client run over Purge (like the toolkit's `tests/uia/popup_access.ps1`, on the rig): invoke `NavHistory` behind an open edit menu and behind the palette | The walk skips `Cx::accessibility_accepts` (its tree is the first frame's), so the host's refusal of hidden nodes is not exercised by any Purge test |
 | TK-25 | The request below | — |
-| Rule 5 | The sibling revision row for Purge at `56dbab1` in the toolkit's `docs/CATALOGUE.md` | Not sent: the task that moved the pin forbade pull requests to the toolkit |
+| Rule 5 | The sibling revision row for Purge at `56dbab1` in the toolkit's `docs/CATALOGUE.md` | Done: toolkit PR #234 (the coordinator's), merged at `43185c3` |
+
+### Follow-ups at `d94c7f2`
+
+What the pin move to `d94c7f2` and the swap of TK-7, TK-9, TK-11 and TK-14 left open on the toolkit's side, for the
+coordinator to hand over and track (Purge opens no pull request against the toolkit).
+
+| For | What | Why |
+|---|---|---|
+| TK-11 | `treemap::draw_tile` draws the band's one-pixel top line (`#fff8`, `LINE_ALPHA` 0.53) on the band's first row even when the band fills the tile (`hatch(1.0)`, `band == r.h`), so every fully hatched tile has a hard light edge along its top (owner's preview finding 2026-12-04, UI_TODO "User findings 2026-12-04" 9 on `ui/fixes`; Docker Desktop, Spotify and Discord in the sample's Footprint, both themes, every scale). Ask: draw the line only where the band starts below the tile's top (`r.bottom() - band > r.y`), so it marks where the estimate starts and never stands in for the tile's edge. Chrome's rendering of mockup rev 4 shows the line on full tiles too (its `border-top` is not clipped away); the owner's finding overrules that | Purge cannot keep the toolkit's band without its line short of drawing the tile itself, which rule 1 asks it not to |
+| TK-11 | A `TileLook` option for the mockup's inspected outline: the accent, 2 DIP, over the leaf's whole box including its 1.5 DIP card edge (`outline-offset:-2px`). `selected` draws a ring in the label's ink inside the tile, so Purge draws the outline itself after `draw_tile` (`frame_dashed` with no gap) | Optional; today's split works |
+| TK-11 | No text shadow under the labels (the mockup's `0 1px 2px #0009`): the toolkit's notes give it as deliberate; Purge records it as a departure from the mockup (DECISIONS 2026-12-04) | For the owner's eye only |
+| Rule 5 | The sibling revision rows for Purge at `dc4e428` and `d94c7f2` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request |
 
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
@@ -553,7 +565,7 @@ In Purge, not the toolkit: Down from the last visible row reveals and focuses th
 
 ## TK-7: Table: a tri-state tick in the header; the styled header
 
-For: Programs list (plan step 3). State: Open for the header tick. The styled header **exists at `f43818d`, needs only the pin move**.
+For: Programs list (plan step 3). State: **Closed at `d94c7f2`** (toolkit PR #225).
 
 ### Why
 
@@ -573,9 +585,20 @@ The Programs list is a table with a tick column, a sortable header that shows th
 3. A sorted column's header exposes ascending or descending to UIA.
 4. A table header drawn over a `Sections` list keeps its columns aligned with the rows while groups collapse and the list scrolls.
 
+### Closed at `d94c7f2`
+
+Toolkit PR #225, merged at `9bc986b`. Taken: `table::draw_header_check` draws the Programs header's box from a
+`checkbox::State` (the mixed bar snapped to device pixels; `screens::tick_state` says none, all or some of the shown
+rows), TickAll runs `State::toggled` (mixed and off select every shown row, on clears) and the four sort buttons call
+`a11y::set_sort` (`Some(true)` descending, the sense of Purge's `descending`), keeping the direction in their names
+(TOOLKIT_ANSWERS TK-7 Final). Not taken: `header_check_hit` and `HeaderStyle::skip_untitled_edges`, because Purge's
+header row is its own buttons over `Table::cell`, with no resizable edges and no `draw_header_styled`; the one layout
+at `area.w - 12` the recipe asks for was already Purge's (`GUTTER`). The labelled `CheckBox` keeps its 0.48 bar (the
+owner's call in the toolkit's notes); Purge draws none.
+
 ## TK-8: A proportional bar for a table cell (cell meter)
 
-For: Programs (Size), leftover group headers, History drives (plan steps 3 to 5). State: Open. A fixed-look progress bar exists at the pin.
+For: Programs (Size), leftover group headers, History drives (plan steps 3 to 5). State: **Closed at `dc4e428`** (toolkit PR #227).
 
 ### Why
 
@@ -591,9 +614,14 @@ Programs shows each size with a 2 DIP bar beneath it (share of the largest progr
 2. At a height of 2 DIP the bar is crisp at 100 %, 125 % and 150 % scale (whole device pixels).
 3. A fraction of 0.0001 draws the minimum fill; 0 draws only the track.
 
+### Closed at `dc4e428`
+
+Toolkit PR #227, merged at `dc4e428`: `slider::draw_progress_with` with `ProgressLook` draws the Programs Size bar
+(2 DIP, track `hover`, fill `mix(hover, accent, 0.75)`; DECISIONS 2026-12-04 step 3 (b)).
+
 ## TK-9: A status chip with a tone and a leading glyph
 
-For: Expected leftovers, evidence bands and states on every page (plan steps 3 to 7). State: Open. A neutral badge and an interactive chip exist at the pin.
+For: Expected leftovers, evidence bands and states on every page (plan steps 3 to 7). State: **Closed at `d94c7f2`** (toolkit PR #228).
 
 ### Why
 
@@ -608,6 +636,13 @@ In `controls::display`, additive: `Badge::Status { label, glyph: Option<&str>, t
 1. Existing `Badge::Label` and `Count` draw as before.
 2. Each tone's ink on its fill is at least 4.5:1 in the light and dark palettes and for every accent Purge's presets produce.
 3. A label that does not fit is ellipsized and `badge_width` reports the full width, so a caller can give the full text to UIA and a tooltip.
+
+### Closed at `d94c7f2`
+
+Toolkit PR #228, merged at `2a880d7`. Taken whole: the Expected leftovers chips of the list, the drop overlay's item
+chip, the selected list's "hidden by a filter" chips and the sheet's notice colours (`status_colors`). The toolkit
+lifts each tone's ink to 4.5:1 on its fill (`tokens::legible`), which the seam did not; on Purge's presets this moves
+dark Neutral's ink only.
 
 ## TK-10: A count on each option of a selector bar
 
@@ -629,7 +664,7 @@ The Programs tabs carry counts ("Apps 27"). `segments::draw_selector` and `selec
 
 ## TK-11: Treemap
 
-For: Programs, Footprint view (plan step 3). State: Open. New at both revisions.
+For: Programs, Footprint view (plan step 3). State: **Closed at `d94c7f2`** (toolkit PR #236).
 
 ### Why
 
@@ -651,9 +686,22 @@ A module `treemap`, model plus drawing helpers:
 3. Every tile is reachable by keyboard and by UIA; `Rest` opens to its members through the caller.
 4. 500 items lay out in under 1 ms on the development PC.
 
+### Closed at `d94c7f2`
+
+Toolkit PR #236, merged at `3640a33`. Taken: `treemap::layout` with `Options::new().layout(Layout::Balanced { flip:
+1.7 }).gap(3).group_below(..).snap(1 / scale)` over the map inset by 1.5, `draw_tile` (fill, band, label and value with
+`min_label_share(0.09)`, ink, high contrast) and `nav` for the arrows. The Rest tile is the toolkit's; the model
+decides its members with the toolkit's own arithmetic (`purge_ui_model::programs::footprint::grouping`: `MIN_SHARE`,
+or a higher share when more than `MAX_TILES` would be left), and a test lays out 300 seeded size lists to check the
+two agree. Not taken: `TileLook::selected` (the toolkit's ring is in the label's ink and inside the tile; Purge keeps
+the mockup's 2 DIP accent outline over the leaf box), `hover` (the mockup has no hover look), `tile_fill` (Purge
+mixes with its card's fill, which depends on the look, not `pal.pane`) and `a11y::tile_list` (Purge's tiles are its
+own controls, list items `Tile_k` and the `TileRest` button, whose ids, focus and Invoke routes the walk and UIA
+already use). The toolkit draws no text shadow (TK-11 Final: decoration only). See "Follow-ups at `d94c7f2`".
+
 ## TK-12: Hatch fill and dashed stroke in the painter
 
-For: Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5). State: Open. Missing at both revisions.
+For: Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5). State: **Closed at `dc4e428`** (toolkit PR #224).
 
 ### Why
 
@@ -669,6 +717,11 @@ Three places show a part that is an estimate or weak evidence with a diagonal ha
 1. Hatch and dashes are the same at 100 %, 125 % and 150 % scale apart from resolution, and do not shimmer while the window is resized.
 2. Two hatched rectangles side by side show one continuous pattern.
 3. Under a contrast palette the hatch is drawn in the text colour at full alpha.
+
+### Closed at `dc4e428`
+
+Toolkit PR #224, merged at `b741437`: `gfx::Hatch` and `Painter::hatch` (the Footprint legend's key; the tiles' band
+through TK-11), `Painter::frame_dashed` (the drop overlay's frame and the inspected tile's solid outline).
 
 ## TK-13: Files dragged onto the window from Explorer
 
@@ -688,7 +741,7 @@ In Purge: dragging a folder over any part of the window shows the overlay, leavi
 
 ## TK-14: A sheet over a dimmed page
 
-For: Dropped target review, close-lockers choice (plan steps 3 and 4). State: Open for the scrim and the fixed footer at the pin; the footer **exists at `f43818d`**.
+For: Dropped target review, close-lockers choice (plan steps 3 and 4). State: **Closed at `d94c7f2`** (toolkit PR #232).
 
 ### Why
 
@@ -705,6 +758,16 @@ Two decisions are taken in a panel over the page that stays visible but dimmed. 
 1. With a sheet open, no pointer or key event reaches the page; Tab cycles inside the sheet; Escape and the cancel button return the focus to where it was.
 2. The scrim covers the area given, including a rounded content card's corner, and fades in and out on the animator.
 3. A body taller than the sheet scrolls while the footer stays.
+
+### Closed at `d94c7f2`
+
+Toolkit PR #232, merged at `80f8e92`. Taken: `overlay::draw_scrim` over the page body (Purge's 120 ms ease-out as the
+presence), and `overlay::Sheet<Id>` as the dropped-target sheet's model: `Sheet::open` opens the dialog's focus scope
+on Cancel (`flyout::open_scope`) and `close` gives the keyboard back (`flyout::close_scope`), `place` each frame gives
+the card (`sheet_card`), `press` / `release` / `key` route the input (a press on the scrim is ignored, TOOLKIT_ANSWERS
+TK-14: only Escape and Cancel close a sheet that holds a decision; a release acts only after a press on the card;
+Escape is `Close`), and `cancel` drops a lost press with the rest (`PurgeApp::let_go`). The card is `flyout::draw_card`
+with Purge's own action row (no footer band, TK-14 Final). The whole-window frost stops while the sheet is open.
 
 ## TK-15: Menu rows with a leading glyph and check marks
 
