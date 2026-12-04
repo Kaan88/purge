@@ -1922,29 +1922,28 @@ impl PurgeApp {
                 }
             }
             // The sidebar (TK-2): Up, Down, Home and End move along its rows, the collapse row
-            // last, without wrapping and without choosing (`Rail::key`); Enter or Space opens the
-            // page, or collapses, as a click does.
-            Role::Tab(_) | Role::Expander(_) if crate::rail::row_of(c.id).is_some() => {
-                if matches!(
-                    name,
-                    KeyName::Up | KeyName::Down | KeyName::Home | KeyName::End
-                ) && plain
-                {
-                    let rail = &mut self.view.rail;
-                    rail.focus(crate::rail::row_of(c.id));
-                    let to = (rail.key(&name) == RailOutcome::Moved)
-                        .then(|| rail.focused())
-                        .flatten()
-                        .and_then(crate::rail::ctl_of);
-                    rail.focus(None);
-                    if let Some(to) = to.filter(|to| *to != c.id) {
-                        // The keyboard moved it: the ring (and a collapsed row's label) shows.
-                        self.focus.focus(to);
-                        self.focus.key_used();
-                        self.view.rail_tip_hidden = None;
-                    }
-                } else if press {
-                    self.activate(cx, c.id);
+            // last, without wrapping and without choosing (`Rail::key`). Enter or Space opens the
+            // page (the tabs below) or collapses, and Left and Right fold the collapse control
+            // (the expander below), as before.
+            Role::Tab(_) | Role::Expander(_)
+                if crate::rail::row_of(c.id).is_some()
+                    && matches!(
+                        name,
+                        KeyName::Up | KeyName::Down | KeyName::Home | KeyName::End
+                    ) =>
+            {
+                let rail = &mut self.view.rail;
+                rail.focus(crate::rail::row_of(c.id));
+                let to = (rail.key(&name) == RailOutcome::Moved)
+                    .then(|| rail.focused())
+                    .flatten()
+                    .and_then(crate::rail::ctl_of);
+                rail.focus(None);
+                if let Some(to) = to.filter(|to| *to != c.id) {
+                    // The keyboard moved it: the ring (and a collapsed row's label) shows.
+                    self.focus.focus(to);
+                    self.focus.key_used();
+                    self.view.rail_tip_hidden = None;
                 }
             }
             Role::Tab(_) => {

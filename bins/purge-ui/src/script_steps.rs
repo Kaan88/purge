@@ -3650,6 +3650,29 @@ fn shell_steps() -> Vec<Step> {
             settle: 600,
         },
         Step {
+            name: "shell-collapse-left-right",
+            act: |app, cx| {
+                // The collapse control is an expander: Left folds the sidebar, Right opens it
+                // (as before TK-2); the arrows' walk along the rows does not take them.
+                let kept = app.model.prefs.sidebar_icons;
+                app.focus.focus(crate::screens::NAV_COLLAPSE);
+                app.press_key(cx, KeyName::Left, NONE);
+                let folded = app.model.prefs.sidebar_icons;
+                app.press_key(cx, KeyName::Right, NONE);
+                let opened = app.model.prefs.sidebar_icons;
+                app.model.prefs.sidebar_icons = kept;
+                app.note = format!("{folded:?} {opened:?}");
+            },
+            check: |app| {
+                want(
+                    app.note == "Some(true) Some(false)",
+                    format!("Left, Right: {}", app.note),
+                )?;
+                Ok("Left folds, Right opens".to_string())
+            },
+            settle: 600,
+        },
+        Step {
             name: "shell-collapse",
             act: |app, cx| {
                 click_row(app, cx, 2);
