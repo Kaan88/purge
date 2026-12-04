@@ -58,7 +58,7 @@ The values shown are for `Preset::Violet` (`look.rs`), the default: accent `#6B4
 | Success | #0F7B0F on #EFFAEF, edge #8AC18A | #6CCB5F on #1D2B1D, edge #41733B | as Dark | toolkit `infobar.rs` `severity_colors_in`; edge `mix(fill, ink, 0.45)` |
 | Attention | #9D5D00 on #FFF7E6, edge #D3B27E; row fill #FFF4CE | #FCB54A on #332A1C, edge #8D6931; row fill #3A3020 | as Dark | same; row fill is `warn_bg` |
 | Danger | #C42B1C on #FDF1F0, edge #E39891 | #FF99A4 on #34201E, edge #8F565A | as Dark | same (`DARK_ERROR_INK`) |
-| Information | accent on #EEF5FC, edge #B3A9F2 | accent on #1B2A33, edge #62608F | as Dark | same |
+| Information | accent on #EEF5FC, edge #B3A9F2 | accent on #1B2A33, edge #62608F | as Dark | same up to toolkit `f70174e`; at `56dbab1` the toolkit tints the fill toward the accent (Violet: #F9F3FF / #262533), an interim departure until TOOLKIT_REQUESTS TK-24 (DECISIONS 2026-12-04, pin move fix round 1) |
 | Neutral chip | #5C5C5C on #DCDBE2 | #A3A3A3 on #403F43 | as Dark | `Tone::Neutral`: `hover`, `line`, `muted` |
 | Program tile | ten fixed colours picked by a hash of the publisher, white initial, radius 23% | same | same | `ui.rs` `TILES`, `tile_colour`, `tile` |
 

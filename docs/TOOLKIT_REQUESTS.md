@@ -31,6 +31,22 @@ own and the section here gets the revision that closed it.
 | TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open. New at both revisions |
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
+| TK-24 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
+
+### Follow-ups at `56dbab1`
+
+What the pin move to `56dbab1` left open on the toolkit's side. Purge does not change the toolkit's repository
+(rules 5 and 6 of `AGENTS.md` ask for a pull request and roadmap rows there): each line is for the coordinator to
+hand over and track.
+
+| For | What | Why |
+|---|---|---|
+| TK-2 | `rail::Look` opt-ins for the five points under TK-2 "Closed at `56dbab1`" (a leading icon inset, a top pad, a translucent hover with a contrast outline, a contrast floor for muted text, the rule's and pill's measures), so Purge can call `Rail::draw` | Purge draws the rows itself until then |
+| TK-2 | A tooltip on a labelled row: the mockup's `title` "Programs (Ctrl+1)" (mockup rev 4 line 677). `Rail::tip` answers only while collapsed (toolkit `rail.rs:636`), so Purge's labelled rows have none; step 2 fix round 1 (j) left this to TK-2 | Still open: a mockup detail not drawn |
+| TK-5 | The palette's query box's edit menu as nodes (`a11y::palette` does not expose it) and a `docs/ROADMAP.md` row for it | Its rows cannot be read or invoked by UIA |
+| TK-5 | A UI Automation client run over Purge (like the toolkit's `tests/uia/popup_access.ps1`, on the rig): invoke `NavHistory` behind an open edit menu and behind the palette | The walk skips `Cx::accessibility_accepts` (its tree is the first frame's), so the host's refusal of hidden nodes is not exercised by any Purge test |
+| TK-24 | The request below | — |
+| Rule 5 | The sibling revision row for Purge at `56dbab1` in the toolkit's `docs/CATALOGUE.md` | Not sent: the task that moved the pin forbade pull requests to the toolkit |
 
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
@@ -334,7 +350,11 @@ How Purge uses it (`bins/purge-ui/src/rail.rs`, `screens::chrome`, `screens::rai
   state and Expand, Collapse and Click. UI Automation's requests come back through `Rail::a11y_row`.
 - The rows stay the window's declared controls, so the pointer, the Tab order and the one-at-a-time labels of step 2
   (DECISIONS, step 2 fix rounds 1 to 3) are unchanged; the rail's `press`, `release`, `hover` and `tip_shown` are not
-  used.
+  used. Nor is `enter`: the toolkit's model is one Tab stop for the tab list, while step 2 (and this request's
+  acceptance 2) reach every row by Tab as well as by the arrows; changing that is a decision for the user, not for the
+  pin move.
+- UI Automation's Expand and Collapse on `NavCollapse` ask for a state: an Expand of a sidebar already expanded (or a
+  Collapse of one collapsed) does nothing, as for every expander and drop-down field of Purge's.
 
 Not taken: `Rail::draw`. At `56dbab1` it differs from mockup rev 4 and from step 2's review decisions, and none of these
 has a `Look` field yet, so Purge draws the rows itself over the rail's state, as approved:
@@ -392,8 +412,10 @@ And take `SHIELD`, `LOCK`, `FILTER`, `BOX`, `GEAR` from Purge's `ui.rs` as they 
 The toolkit's PR #217 (merged at `d9b4e7c`, in the pin `56dbab1`; notes in its `docs/features/tk3-glyphs.md`) adds the
 fourteen names to `glyph.rs` and `glyph::ALL`, with one more of its own (`MAIL`). Purge's five (`SHIELD`, `LOCK`,
 `FILTER`, `BOX`, `GEAR`) and eight of the nine are the paths above, character for character. `WINDOW` was redrawn
-on half units so its edges are whole pixels at 16 px (`M2.5 3.5h11v9h-11zM2.5 6.5h11` for the mockup's
-`M2 3h12v10H2zM2 5.8h12`): Purge does not draw it yet (plan step 4); when it does, the toolkit's is the one.
+on half units so its edges are whole pixels at 16 px (`M2.5 3.5h11v9h-11zM2.5 6.5h11`, an 11 by 9 box with the bar
+at 6.5, for the mockup's `M2 3h12v10H2zM2 5.8h12`, 12 by 10 with the bar at 5.8): Purge does not draw it yet. Which of
+the two it draws departs from mockup rev 4 either way and is a look decision for the user or the coordinator at plan
+step 4, not taken here.
 
 After the move Purge's `bins/purge-ui/src/glyphs.rs` (the seam that held the nine and the five, which had left
 `ui.rs` earlier) is deleted and every screen names `mdshared_ui::glyph` again.
@@ -509,9 +531,9 @@ How Purge uses it (`PurgeApp::popup_tree`, `popup_request`, `request`):
   field's edit menu refused until Esc closes it (review S2's step, changed: before TK-5 that request went through and
   closed the menu).
 
-Not wired: the palette's own query box's edit menu (the toolkit does not expose it); the toolkit's `menu` for a menu
-of Purge's own (Purge has none yet: the More menus come with plan step 3). Not tried with Narrator or a UIA client
-(the walk drives the requests in process).
+Not wired: the palette's own query box's edit menu (the toolkit does not expose it; a follow-up above); the toolkit's
+`menu` for a menu of Purge's own (Purge has none yet: the More menus come with plan step 3). Not tried with Narrator or
+a UIA client (the walk drives the requests in process); a rig check is a follow-up above.
 
 ## TK-6: Keyboard and automation reach of rows that are scrolled out of view
 
@@ -852,3 +874,33 @@ A module `search` (or an anchored mode of `palette`), additive:
 3. With 200 results the list scrolls with the keyboard and the wheel, the footer stays, and only visible rows are laid out.
 4. A press on the window's title row beside the field still drags the window; a press in the field does not.
 5. Narrator reads group, title, detail and the number of actions of the current row as it changes.
+
+## TK-24: A fixed Information fill (an opt-out of the accent's tint)
+
+For: Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens", Information). State: Open.
+
+### Why
+
+Mockup rev 4 and DESIGN_1_0 give Information a fixed fill with the accent's ink: `--infobg` #EEF5FC light and #1B2A33
+dark, the edge `--infoline` #B3A9F2 / #62608F (the fill mixed 0.45 toward Violet's accent). Up to `f70174e`
+`infobar::severity_colors_in` gave exactly that. The toolkit's InfoBar F (`f9b2c5d`, for another application's report)
+moves the fill 0.10 light and 0.12 dark of the way the accent is from the toolkit's own accent
+(`infobar.rs` `info_fill` at `56dbab1`; the toolkit's accents are #005FB8 light, #60CDFF dark), and the edge with it.
+With Purge's default Violet that is #F9F3FF light and #262533 dark, edges #B9A8F4 and #685D8F, so every Information
+chip and Info bar of Purge's leaves the mockup, in every preset but Blue in Dark (Purge's Blue in Light is #0F6CBD). Purge draws its chips from `severity_colors_in` and could keep the old values there, but the bars are drawn by
+`draw_infobar_with`, which takes no colours: the chips and bars would then disagree, which the mockup never does.
+
+### What exactly
+
+Additive, either of:
+
+- a field of `infobar::Look` (and an argument of a `severity_colors_*` variant) choosing the Info fill: the accent's
+  tint (today's default) or the fixed blue tint (`f70174e`'s), or
+- `draw_infobar_with` taking the `SeverityColors` the caller computed.
+
+### Acceptance
+
+1. With the opt-in, Info's fill is #EEF5FC light and #1B2A33 dark whatever the accent, and its edge is
+   `mix(fill, accent, 0.45)` (Violet: #B3A9F2 / #62608F), for a bar and for `severity_colors_in`.
+2. Without it nothing changes from `56dbab1`.
+3. Contrast themes unchanged (the page as fill, the ink as edge).
