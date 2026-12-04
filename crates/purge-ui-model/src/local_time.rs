@@ -119,6 +119,11 @@ impl LocalTime {
         MONTHS[(self.month.clamp(1, 12) - 1) as usize]
     }
 
+    /// `d MMM` (`15 Nov`).
+    pub fn d_mmm(&self) -> String {
+        format!("{} {}", self.day, self.short_month())
+    }
+
     /// `d MMM yyyy` (`15 Nov 2025`).
     pub fn d_mmm_yyyy(&self) -> String {
         format!("{} {} {}", self.day, self.short_month(), self.year)

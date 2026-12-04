@@ -3,8 +3,10 @@
 use std::collections::HashSet;
 
 use mdshared_ui::a11y::{self, accesskit};
+use mdshared_ui::gfx::{Face, Painter, Rgb};
 use mdshared_ui::host::{App, Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
+use mdshared_ui::timeline;
 
 use std::time::Duration;
 
@@ -189,12 +191,143 @@ fn focusable(app: &PurgeApp, modal: bool) -> HashSet<Id> {
         .collect()
 }
 
+/// The cleanup named `name` as the History strip's point.
+fn session_point(app: &PurgeApp, name: &str) -> Option<usize> {
+    app.view
+        .hist
+        .tl
+        .points()
+        .iter()
+        .position(|p| p.title == name)
+}
+
+/// The middle of the visible part of point `i`'s column, as the last frame drew it.
+fn point_middle(app: &PurgeApp, i: usize) -> Option<(f32, f32)> {
+    let l = app.view.hist.layout?;
+    let r = a11y::clip(l.parts(i).column, l.strip)?;
+    let r = a11y::clip(r, app.view.page_area)?;
+    (r.w > 8.0).then(|| (r.cx(), r.cy()))
+}
+
+fn history_whole_columns(app: &PurgeApp) -> Result<(), String> {
+    let l = app.view.hist.layout.ok_or("no strip")?;
+    for (name, width) in [
+        ("offset", l.offset),
+        ("drawn offset", l.shown),
+        ("strip", l.strip.w),
+    ] {
+        let columns = width / l.column_w;
+        want(
+            (columns - columns.round()).abs() < 0.001,
+            format!("{name} is {width} DIP ({columns} columns)"),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, String> {
+    let l = app.view.hist.layout.ok_or("no strip")?;
+    let i = app.view.hist.tl.selected().ok_or("no selected point")?;
+    let point = l.parts(i);
+    let bar = app.ctl(Id("StorageBar", 1)).ok_or("no storage bar")?.rect;
+    let viewport = app.view.page_area;
+    let chip_w = p.measure(Face::Ui, 11.5, "Available") + 32.0;
+    let pixel = |x: f32, y: f32| -> Option<Rgb> {
+        if !viewport.contains(x, y) {
+            return None;
+        }
+        let (x, y) = (
+            (x * p.scale).floor() as usize,
+            (y * p.scale).floor() as usize,
+        );
+        let stride = p.bmp.width as usize;
+        if x >= stride || y >= p.bmp.height as usize {
+            return None;
+        }
+        let at = (y * stride + x) * 4;
+        Some([p.bmp.pixels[at + 2], p.bmp.pixels[at + 1], p.bmp.pixels[at]])
+    };
+    // Sample inside the solid part of each outline, away from the rounded corners.
+    let top_pixel = |y: f32| ((y * p.scale).round() + 0.5) / p.scale;
+    let pal = app.pal;
+    want(
+        pixel(point.column.cx(), point.column.y + 1.0) == Some(pal.accent),
+        "the selected column has an accent outline",
+    )?;
+    want(
+        pixel(bar.cx(), top_pixel(bar.y)) == Some(pal.text)
+            && pixel(bar.cx(), bar.cy()) == Some(pal.page),
+        "the stackbar outlines the bare track in the text colour",
+    )?;
+    want(
+        pixel(point.chip.cx(), top_pixel(point.chip.y)) == Some(pal.text),
+        "the status chip has a text-colour outline",
+    )?;
+    let glyph_x = point.chip.cx() - chip_w / 2.0 + 14.0;
+    // The selected sample's undo glyph sits in the chip before its text.
+    let has_glyph = (-4..=4).any(|dy| {
+        (-4..=4).any(|dx| {
+            pixel(glyph_x + dx as f32, point.chip.cy() + dy as f32)
+                .is_some_and(|ink| ink != pal.page)
+        })
+    });
+    want(has_glyph, "the Available chip keeps its undo glyph")?;
+    Ok("outlined status chip with glyph, outlined storage bar and selected column".into())
+}
+
+/// The History page scrolled to its top, or to its end, as a user scrolls to what the next
+/// step clicks: a control in the pane under the fold is not under the pointer until then.
+fn history_scroll(app: &mut PurgeApp, end: bool) {
+    let v = &mut app.view;
+    let to = if end {
+        (v.page_content - v.page_area.h).max(0.0)
+    } else {
+        0.0
+    };
+    v.page_scroll.jump_to(to, v.page_content, v.page_area.h);
+}
+
+fn history_top(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
+    history_scroll(app, false);
+}
+
+fn history_end(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
+    history_scroll(app, true);
+}
+
+/// The header button's centre hits the raw timeline layout, where the page clips it away.
+fn history_header_overlap(app: &PurgeApp) -> Result<(f32, f32), String> {
+    let button = app.ctl(id("CheckInterrupted")).ok_or("no header button")?;
+    let l = app.view.hist.layout.ok_or("no strip")?;
+    let (x, y) = (button.rect.cx(), button.rect.cy());
+    want(
+        !app.view.page_area.contains(x, y) && l.hit(x, y) != timeline::Hit::Nothing,
+        format!(
+            "the header centre ({x}, {y}) must hit the clipped strip {:?}",
+            l.strip
+        ),
+    )?;
+    Ok((x, y))
+}
+
+/// A step that only scrolls: a frame later the controls are where the next step clicks.
+fn scroll_step(name: &'static str, act: fn(&mut PurgeApp, &mut Cx<'_, ()>)) -> Step {
+    Step {
+        name,
+        act,
+        check: ok,
+        settle: 200,
+        early: false,
+    }
+}
+
 fn page_step(name: &'static str, act: fn(&mut PurgeApp, &mut Cx<'_, ()>)) -> Step {
     Step {
         name,
         act,
         check: ok,
         settle: 700,
+        early: false,
     }
 }
 
@@ -221,6 +354,7 @@ pub fn steps() -> Vec<Step> {
                 on(app, Page::Programs, ThemeChoice::Bold)
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "programs",
@@ -270,6 +404,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} controls declared", app.ctls.len()))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "tab-reaches-everything",
@@ -291,6 +426,7 @@ pub fn steps() -> Vec<Step> {
                 ))
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "click-selects-details-follow",
@@ -317,6 +453,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("details pane shows {shown}"))
             },
             settle: 300,
+            early: false,
         },
         Step {
             // The user's choice (2026-12-02): plain clicks pick several programs one after
@@ -341,6 +478,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} then {got:?}", app.note))
             },
             settle: 300,
+            early: false,
         },
         Step {
             // Shift+click adds the run from the last click and keeps the rest; Ctrl+click is
@@ -369,6 +507,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("selection {got:?}"))
             },
             settle: 300,
+            early: false,
         },
         Step {
             // The toolkit's check column: a press anywhere in the box's cell adds or removes
@@ -392,6 +531,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("selection {got:?}"))
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "arrows-space-ctrl-a",
@@ -439,6 +579,7 @@ pub fn steps() -> Vec<Step> {
                 ))
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "end-key-scrolls",
@@ -464,6 +605,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("offset {:.0}", app.view.list.offset))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "wheel-scrolls",
@@ -492,6 +634,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("offset {before:.0} to {now:.0}"))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "sort-by-size",
@@ -517,6 +660,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("largest {} MB; header says {label:?}", sizes[0]))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "search-filter-field",
@@ -543,6 +687,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} row(s) for 'fire'", pr.rows.len()))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "search-no-match",
@@ -553,6 +698,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the empty state is shown".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "search-drag-selects",
@@ -588,6 +734,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the drag selected the whole query".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "search-drag-ends-with-the-focus",
@@ -618,6 +765,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the drag ended with the focus".to_string())
             },
             settle: 300,
+            early: false,
         },
         // The search field's whole input (`textfield::FieldInput`).
         Step {
@@ -639,6 +787,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("a double click selected a word".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "search-triple-click-all",
@@ -660,6 +809,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("a triple click selected everything".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "search-right-click-menu",
@@ -680,6 +830,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the edit menu is open".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "search-menu-takes-escape",
@@ -694,6 +845,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("Escape closed the menu and nothing else".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "search-shift-f10-menu",
@@ -706,6 +858,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("Shift+F10 opened the edit menu".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "search-menu-closes-on-focus-loss",
@@ -715,6 +868,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the menu closed with the focus".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "search-menu-closes-on-an-action",
@@ -764,6 +918,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("refused behind the menu, then went to History".to_string())
             },
             settle: 700,
+            early: false,
         },
         // TK-5: the palette's rows and a drop-down's options are nodes a client chooses from.
         Step {
@@ -774,6 +929,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the palette is open over History".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "palette-row-by-automation",
@@ -810,6 +966,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the tab behind refused; the row ran".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "sort-option-by-automation",
@@ -849,6 +1006,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the menu row chose the sort".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "popup-nodes-in-the-tree",
@@ -913,6 +1071,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the popups are in the tree".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "search-long-query",
@@ -923,6 +1082,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} chars typed", t.chars().count()))
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "search-edge-scroll",
@@ -956,6 +1116,7 @@ pub fn steps() -> Vec<Step> {
                 ))
             },
             settle: 1500,
+            early: false,
         },
         Step {
             name: "search-press-lost",
@@ -986,6 +1147,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("PressLost ended the drag".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "esc-clears-search",
@@ -999,6 +1161,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} rows", pr.rows.len()))
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "list-thumb-press-lost",
@@ -1055,6 +1218,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the thumb let go".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "list-thumb-held-across-ctrl-2",
@@ -1133,6 +1297,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the thumb let go with the page; Uninstall is idle".to_string())
             },
             settle: 700,
+            early: false,
         },
         page_step("programs-again", |app, cx| {
             app.press_key(cx, KeyName::Char('1'), CTRL)
@@ -1153,6 +1318,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("Components: {}", pr.rows.len()))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "tabs-by-arrow-keys",
@@ -1174,6 +1340,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("Right then Home".to_string())
             },
             settle: 500,
+            early: false,
         },
         // Its own step: a click goes by the controls of the last frame, and Uninstall is drawn
         // enabled only in the frame after the selection.
@@ -1203,6 +1370,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("Firefox selected from the search field".to_string())
             },
             settle: 500,
+            early: false,
         },
         // The first launch of the broker in a run is explained first (`ElevationPrompts.cs`); with
         // sample data the broker is the made-up one, which answers from the protocol fixtures.
@@ -1232,6 +1400,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("Continue / Not now, keyboard on Continue".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "explain-not-now",
@@ -1249,6 +1418,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("bar: {said}"))
             },
             settle: 700,
+            early: false,
         },
         page_step("explain-back-to-programs", |app, cx| {
             app.press_key(cx, KeyName::Char('1'), CTRL);
@@ -1266,6 +1436,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("open again".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "confirm-opens",
@@ -1310,6 +1481,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("'{}', keyboard on Not now", c.dialog.title))
             },
             settle: 1800,
+            early: false,
         },
         Step {
             name: "tab-stays-in-dialog",
@@ -1326,6 +1498,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} stops, all in the dialog", seen.len()))
             },
             settle: 300,
+            early: false,
         },
         // The WinUI bug: the dialog kept showing the quiet command with quiet mode off.
         Step {
@@ -1348,6 +1521,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("quiet {}: {now}", c.quiet_on))
             },
             settle: 400,
+            early: false,
         },
         // B1: a long command is drawn whole, wrapped, and follows the switch.
         Step {
@@ -1375,6 +1549,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{h:.0} px: {said}"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "long-command-quiet-off",
@@ -1392,6 +1567,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{h:.0} px: {said}"))
             },
             settle: 500,
+            early: false,
         },
         // B1: a command taller than the window scrolls the dialog; the buttons stay.
         Step {
@@ -1432,6 +1608,7 @@ pub fn steps() -> Vec<Step> {
                 ))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "confirm-wheel-scrolls",
@@ -1466,6 +1643,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("scrolled {t:.0} px"))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "check-again-rereads",
@@ -1490,6 +1668,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("read again: nothing running".to_string())
             },
             settle: 1800,
+            early: false,
         },
         Step {
             name: "esc-closes",
@@ -1504,6 +1683,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("closed by Esc; nothing ran".to_string())
             },
             settle: 600,
+            early: false,
         },
         page_step("confirm-back-to-programs", |app, cx| {
             app.press_key(cx, KeyName::Char('1'), CTRL);
@@ -1522,6 +1702,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("straight to the confirmation".to_string())
             },
             settle: 1800,
+            early: false,
         },
         Step {
             name: "uninstall-runs",
@@ -1540,6 +1721,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("running".to_string())
             },
             settle: 1200,
+            early: false,
         },
         Step {
             name: "pipeline-midway",
@@ -1558,6 +1740,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(said)
             },
             settle: 3000,
+            early: true,
         },
         Step {
             name: "pipeline-reaches-review",
@@ -1614,6 +1797,7 @@ pub fn steps() -> Vec<Step> {
                 ))
             },
             settle: 8000,
+            early: true,
         },
         Step {
             name: "leftovers-review",
@@ -1670,6 +1854,7 @@ pub fn steps() -> Vec<Step> {
                 ))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "leftovers-tick-and-evidence",
@@ -1707,6 +1892,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("unticked {}", item.display_name))
             },
             settle: 1400,
+            early: false,
         },
         Step {
             name: "leftovers-group-box",
@@ -1724,6 +1910,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{}: {:?}", h.name, h.checked))
             },
             settle: 600,
+            early: false,
         },
     ];
     s.extend(leftovers_m4_steps());
@@ -1757,12 +1944,14 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("first group expanded: {}", g.expanded))
             },
             settle: 600,
+            early: false,
         },
         // S1: another page's launch asks before it ends the review the session holds, and
         // "Not now" leaves it, the asking page saying why.
         page_step("takeover-to-history", |app, cx| {
             app.click(cx, id("NavHistory"));
         }),
+        scroll_step("takeover-pane-into-view", history_end),
         Step {
             name: "takeover-asks",
             act: |app, cx| {
@@ -1792,6 +1981,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{title} ({:?} for {:?})", t.holder, t.asking))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "takeover-not-now",
@@ -1820,8 +2010,10 @@ pub fn steps() -> Vec<Step> {
                 Ok(bar)
             },
             settle: 700,
+            early: false,
         },
         // S3: History's bar closes on History, not on the Uninstall page.
+        scroll_step("history-bar-into-view", history_top),
         Step {
             name: "history-bar-closes",
             act: |app, cx| {
@@ -1845,6 +2037,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("closed on History".to_string())
             },
             settle: 500,
+            early: false,
         },
         page_step("takeover-back-to-leftovers", |app, cx| {
             app.press_key(cx, KeyName::Char('2'), CTRL);
@@ -1877,6 +2070,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(holder.label.clone())
             },
             settle: 1800,
+            early: false,
         },
         // Step 4: the subtitle of the holder choice, then Escape back to the same ticks with no
         // broker request (DESIGN_1_0 step 8; audit 23), and the choice again.
@@ -1895,6 +2089,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(sub)
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "leftovers-holder-escape",
@@ -1923,6 +2118,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("back to the review, the same ticks".to_string())
             },
             settle: 800,
+            early: false,
         },
         // Review F3: with eight holders, some that stay open with a long reason, the choice is
         // taller than a compact window: its facts scroll inside the card and the two choices and
@@ -1965,6 +2161,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("8 holders, the facts scroll: {scrolls}"))
             },
             settle: 1800,
+            early: false,
         },
         Step {
             name: "leftovers-many-holders-scrolled",
@@ -1999,6 +2196,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("at {}", v.page_scroll.target()))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "leftovers-many-holders-back",
@@ -2018,6 +2216,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("back, the same ticks".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "leftovers-asks-again",
@@ -2030,6 +2229,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(label_of(app, "LockerTitleText"))
             },
             settle: 1800,
+            early: false,
         },
         Step {
             name: "leftovers-move-waits",
@@ -2071,6 +2271,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{t} | {sel} | {lock}"))
             },
             settle: 1800,
+            early: false,
         },
         Step {
             name: "leftovers-moved",
@@ -2099,6 +2300,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(app.model.flow.leftovers.result_title_text().to_string())
             },
             settle: 3500,
+            early: true,
         },
         Step {
             name: "leftovers-undone",
@@ -2115,9 +2317,11 @@ pub fn steps() -> Vec<Step> {
                 Ok(app.model.flow.leftovers.undo_title_text().to_string())
             },
             settle: 5000,
+            early: true,
         },
-        // UI-PAGES2: History and Quarantine on the sample's cleanups. Reads are answered from the
-        // sample; every change is refused with "Sample data".
+        // Plan step 5: History on the toolkit's timeline (TK-22), the storage card, the list and
+        // the pane "Restore from this point". Reads are answered from the sample; every change
+        // is refused with "Sample data".
         Step {
             name: "history",
             act: |app, cx| {
@@ -2127,47 +2331,216 @@ pub fn steps() -> Vec<Step> {
                 want(app.model.page == Page::History, "on History")?;
                 for name in [
                     "CheckInterrupted",
-                    "StripCard",
-                    "Ops",
-                    "RestoreSelected",
-                    "RestoreAll",
+                    "StorageCard",
+                    "HTimeline",
                     "DTitle",
-                    "DSummary",
+                    "DNote",
+                    "DFactCleanup",
+                    "DFactFiles",
+                    "DFactBackups",
+                    "RestoreAll",
                     "ShowItems",
-                    "DExpiry",
+                    "HDeleteNow",
+                    "ReviewButton",
+                    "EmptyQuarantineButton",
+                    "OpenStorage",
                 ] {
                     has(app, name)?;
                 }
+                has_id(app, Id(crate::screens::history::VIEW, 1))?;
+                has_id(app, Id(crate::screens::history::VIEW, 2))?;
                 let h = &app.model.history.page;
                 want(h.sessions().len() == 8, "the sample's eight cleanups")?;
                 want(
                     h.selected().is_some_and(|s| s.name == "Zoom Workplace"),
                     "the newest is selected",
                 )?;
+                let tl = &app.view.hist.tl;
                 want(
-                    app.ctls.iter().any(|c| c.id.0 == "StripItem"),
-                    "the strip's markers",
+                    app.view.hist.layout.is_some_and(|l| l.count == 8),
+                    "the strip has eight points",
+                )?;
+                let titles: Vec<&str> = tl.points().iter().map(|p| p.title.as_str()).collect();
+                want(
+                    titles.first() == Some(&"Adobe Reader XI")
+                        && titles.last() == Some(&"Zoom Workplace"),
+                    format!("oldest left, newest right: {titles:?}"),
+                )?;
+                want(
+                    tl.selected_key() == h.selected().map(|s| &s.id),
+                    "the strip's point is the page's cleanup",
                 )?;
                 Ok(format!("{} cleanups", h.sessions().len()))
             },
             settle: 700,
+            early: false,
         },
         Step {
-            name: "history-items",
+            name: "history-storage",
+            act: nothing,
+            check: |app| {
+                let said = label_of(app, "StorageCard");
+                want(
+                    said.starts_with("Quarantine storage: 71.9 MB held \u{b7} 6 cleanups"),
+                    format!("the card says {said:?}"),
+                )?;
+                want(
+                    said.contains("1.2 MB eligible for deletion"),
+                    format!("what is eligible: {said:?}"),
+                )?;
+                let bar = label_of_id(app, Id("StorageBar", 1));
+                want(
+                    bar.starts_with("C:") && bar.contains("10.0 GB"),
+                    format!("the first volume's bar: {bar:?}"),
+                )?;
+                // Retention reads as eligibility, never as a deadline for putting back.
+                let bars = bar_texts(app);
+                want(
+                    bars.iter().any(|b| {
+                        b.contains("eligible for deletion") && b.contains("can still be put back")
+                    }),
+                    format!("the retention notice: {bars:?}"),
+                )?;
+                want(
+                    app.ctl(id("ReviewButton")).is_some_and(|c| !c.disabled),
+                    "something can be reviewed for deletion",
+                )?;
+                Ok(said)
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-labels",
+            act: nothing,
+            check: |app| {
+                // No label is cut for good: each point's accessible name has its date, time,
+                // whole name and state, and the pane's facts say whole dates.
+                let tl = &app.view.hist.tl;
+                for p in tl.points() {
+                    let said = p.spoken_name();
+                    want(
+                        said.contains(&p.title) && !said.contains('\u{2026}'),
+                        format!("{said:?} lacks {:?}", p.title),
+                    )?;
+                }
+                let long = tl
+                    .points()
+                    .iter()
+                    .find(|p| p.title == "Microsoft Visual Studio Code")
+                    .ok_or("the long name is in the sample")?;
+                want(
+                    long.spoken_name().ends_with("Interrupted"),
+                    format!("the long one says its state: {}", long.spoken_name()),
+                )?;
+                let h = &app.model.history.page;
+                let s = h.selected().ok_or("none selected")?;
+                let files = label_of(app, "DFactFiles");
+                want(
+                    files == s.file_until() && !files.contains('\u{2026}'),
+                    format!("Files until says {files:?}"),
+                )?;
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                want(
+                    l.column_w >= timeline::MIN_COLUMN,
+                    format!("a column is {} wide", l.column_w),
+                )?;
+                history_whole_columns(app)?;
+                Ok(long.spoken_name())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-long-title-tip",
             act: |app, cx| {
-                app.click(cx, Id("Op", 3));
-                app.click(cx, id("ShowItems"));
+                if let Some(at) = session_point(app, "Microsoft Visual Studio Code")
+                    && let Some((x, y)) = point_middle(app, at)
+                {
+                    app.event(cx, Event::PointerMove { x, y });
+                }
+            },
+            check: |app| {
+                let at = session_point(app, "Microsoft Visual Studio Code").ok_or("no point")?;
+                want(
+                    app.view.hist.tl.hovered() == timeline::Hit::Point(at),
+                    format!("hovering {:?}", app.view.hist.tl.hovered()),
+                )?;
+                want(
+                    app.view.page_tip_shown == Some(Id("HPointTip", at as u32 + 1)),
+                    format!("the whole name is the tip: {:?}", app.view.page_tip_shown),
+                )?;
+                Ok("the cut name is whole under the pointer".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-short-title-no-tip",
+            act: |app, cx| {
+                if let Some(at) = session_point(app, "Zoom Workplace")
+                    && let Some((x, y)) = point_middle(app, at)
+                {
+                    app.event(cx, Event::PointerMove { x, y });
+                }
+            },
+            check: |app| {
+                let at = session_point(app, "Zoom Workplace").ok_or("no point")?;
+                want(
+                    app.view.hist.tl.hovered() == timeline::Hit::Point(at),
+                    format!("hovering {:?}", app.view.hist.tl.hovered()),
+                )?;
+                want(
+                    app.view.page_tip_shown.is_none(),
+                    "a name that fits has no tip",
+                )?;
+                Ok("no tip for a whole name".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-click-point",
+            act: |app, cx| {
+                if let Some(at) = session_point(app, "CCleaner")
+                    && let Some((x, y)) = point_middle(app, at)
+                {
+                    app.click_at(cx, x, y);
+                }
             },
             check: |app| {
                 let h = &app.model.history.page;
                 want(
                     h.selected().is_some_and(|s| s.name == "CCleaner"),
-                    "CCleaner selected",
+                    "CCleaner selected by the click",
                 )?;
+                want(
+                    app.view.hist.tl.selected_key() == h.selected().map(|s| &s.id),
+                    "the strip follows",
+                )?;
+                want(
+                    app.focus.focused() == Some(crate::screens::history::TIMELINE),
+                    "the keyboard is on the strip",
+                )?;
+                Ok("CCleaner".to_string())
+            },
+            settle: 500,
+            early: false,
+        },
+        scroll_step("history-pane-into-view", history_end),
+        Step {
+            name: "history-items",
+            act: |app, cx| {
+                app.click(cx, id("ShowItems"));
+            },
+            check: |app| {
+                let h = &app.model.history.page;
                 want(h.items().is_some_and(|i| i.len() == 4), "its four items")?;
+                has(app, "DItems")?;
                 Ok("four items".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "history-item-ticked",
@@ -2177,19 +2550,16 @@ pub fn steps() -> Vec<Step> {
             check: |app| {
                 let h = &app.model.history.page;
                 want(h.checked_count() == 1, "one ticked")?;
-                has(app, "DItems")?;
                 has_id(app, Id("DItemTick", 4))?;
-                let label = app
-                    .ctl(id("RestoreSelected"))
-                    .map(|c| c.label.clone())
-                    .unwrap_or_default();
+                let label = label_of(app, "RestoreSelected");
                 want(
-                    label == "Put back 1 selected",
+                    label == "Put back 1 selected\u{2026}",
                     format!("the button says {label:?}"),
                 )?;
                 Ok(label)
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "history-restore-refused",
@@ -2204,10 +2574,7 @@ pub fn steps() -> Vec<Step> {
                     format!("the error says {error:?}"),
                 )?;
                 want(!h.busy(), "nothing waits")?;
-                let bar = app
-                    .ctl(id("InfoBarHost"))
-                    .map(|c| c.label.clone())
-                    .unwrap_or_default();
+                let bar = bar_texts(app).first().cloned().unwrap_or_default();
                 want(
                     bar.starts_with("Couldn't finish that."),
                     format!("the bar says {bar:?}"),
@@ -2215,11 +2582,17 @@ pub fn steps() -> Vec<Step> {
                 Ok(bar)
             },
             settle: 700,
+            early: false,
         },
+        scroll_step("history-top", history_top),
         Step {
             name: "history-interrupted",
             act: |app, cx| {
-                app.click(cx, Id("Op", 4));
+                if let Some(at) = session_point(app, "Microsoft Visual Studio Code")
+                    && let Some((x, y)) = point_middle(app, at)
+                {
+                    app.click_at(cx, x, y);
+                }
             },
             check: |app| {
                 let h = &app.model.history.page;
@@ -2229,13 +2602,607 @@ pub fn steps() -> Vec<Step> {
                 )?;
                 has(app, "RecoverResume")?;
                 has(app, "RecoverRollBack")?;
-                Ok("Resume and Roll back offered".to_string())
+                let bars = bar_texts(app);
+                want(
+                    !bars
+                        .iter()
+                        .any(|b| b.starts_with("An earlier cleanup was interrupted")),
+                    format!("no notice of what is selected: {bars:?}"),
+                )?;
+                Ok("Resume and Roll back offered in its pane".to_string())
             },
             settle: 700,
+            early: false,
+        },
+        Step {
+            name: "history-list-view",
+            act: |app, cx| {
+                app.click(cx, Id(crate::screens::history::VIEW, 2));
+            },
+            check: |app| {
+                want(app.view.hist.list, "the list is chosen")?;
+                want(
+                    app.ctl(crate::screens::history::TIMELINE).is_none(),
+                    "no strip under the list",
+                )?;
+                for k in 1..=8u32 {
+                    has_id(app, Id("Op", k))?;
+                }
+                want(
+                    app.model
+                        .history
+                        .page
+                        .selected()
+                        .is_some_and(|s| s.interrupted),
+                    "the point persists",
+                )?;
+                Ok("eight rows".to_string())
+            },
+            settle: 600,
+            early: false,
+        },
+        scroll_step("history-list-into-view", history_end),
+        Step {
+            name: "history-list-select",
+            act: |app, cx| {
+                // The newest, as the list's first row of the page's order (`Op` 1).
+                app.click(cx, Id("Op", 1));
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                want(
+                    h.selected().is_some_and(|s| s.name == "Zoom Workplace"),
+                    "Zoom Workplace selected from the list",
+                )?;
+                Ok("Zoom Workplace".to_string())
+            },
+            settle: 500,
+            early: false,
+        },
+        scroll_step("history-toolbar-into-view", history_top),
+        Step {
+            name: "history-timeline-view",
+            act: |app, cx| {
+                app.click(cx, Id(crate::screens::history::VIEW, 1));
+            },
+            check: |app| {
+                want(!app.view.hist.list, "the timeline is chosen")?;
+                let h = &app.model.history.page;
+                want(
+                    app.view.hist.tl.selected_key() == h.selected().map(|s| &s.id),
+                    "the focused point persists across the views",
+                )?;
+                want(
+                    h.selected().is_some_and(|s| s.name == "Zoom Workplace"),
+                    "still Zoom Workplace",
+                )?;
+                Ok("Zoom Workplace".to_string())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "history-keys",
+            act: |app, cx| {
+                app.focus.focus(crate::screens::history::TIMELINE);
+                app.press_key(cx, KeyName::Left, NONE);
+                app.press_key(cx, KeyName::Left, NONE);
+                app.press_key(cx, KeyName::Home, NONE);
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                want(
+                    h.selected().is_some_and(|s| s.name == "Adobe Reader XI"),
+                    format!(
+                        "Home chose the oldest, got {:?}",
+                        h.selected().map(|s| &s.name)
+                    ),
+                )?;
+                history_whole_columns(app)?;
+                Ok("Left, Left, Home".to_string())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-keys-end",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Right, NONE);
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                want(
+                    h.selected().is_some_and(|s| s.name == "Zoom Workplace"),
+                    format!(
+                        "End chose the newest, got {:?}",
+                        h.selected().map(|s| &s.name)
+                    ),
+                )?;
+                history_whole_columns(app)?;
+                Ok("Right, End".to_string())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-drag-pans",
+            act: |app, cx| {
+                let l = app.view.hist.layout;
+                app.note = format!(
+                    "{}|{}",
+                    app.model
+                        .history
+                        .page
+                        .selected()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default(),
+                    app.view.hist.tl.scroll_area().offset().0.round()
+                );
+                if let Some(at) = session_point(app, "CCleaner")
+                    && let Some((x, y)) = point_middle(app, at)
+                    && l.is_some()
+                {
+                    app.event(cx, Event::PointerMove { x, y });
+                    app.event(
+                        cx,
+                        Event::Press {
+                            x,
+                            y,
+                            button: Button::Left,
+                            clicks: 1,
+                        },
+                    );
+                    // Towards the oldest when the strip is scrolled to the newest end, else the other
+                    // way: the pan has somewhere to go.
+                    let dx = if l.is_some_and(|l| l.offset > 1.0) {
+                        90.0
+                    } else {
+                        -90.0
+                    };
+                    app.event(cx, Event::PointerMove { x: x + dx * 0.6, y });
+                    app.event(cx, Event::PointerMove { x: x + dx, y });
+                    app.event(
+                        cx,
+                        Event::Release {
+                            x: x + dx,
+                            y,
+                            button: Button::Left,
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let (name, off) = app.note.split_once('|').unwrap_or_default();
+                let h = &app.model.history.page;
+                want(
+                    h.selected().is_some_and(|s| s.name == name),
+                    "a drag selects nothing",
+                )?;
+                let now = app.view.hist.tl.scroll_area().offset().0.round();
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                // With every point in view there is nothing to pan; with more, the strip moved.
+                if l.max_offset > 1.0 {
+                    want(
+                        format!("{now}") != off,
+                        format!("the strip stayed at {off} of {}", l.max_offset),
+                    )?;
+                } else {
+                    want(format!("{now}") == off, "nothing to pan")?;
+                }
+                want(
+                    app.view.hist.tl.pressed() == timeline::Hit::Nothing,
+                    "the press ended",
+                )?;
+                Ok(format!("offset {off} to {now}"))
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-press-lost",
+            act: |app, cx| {
+                app.note = app
+                    .model
+                    .history
+                    .page
+                    .selected()
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                if let Some(at) = session_point(app, "Skype")
+                    && let Some((x, y)) = point_middle(app, at)
+                {
+                    app.event(cx, Event::PointerMove { x, y });
+                    app.event(
+                        cx,
+                        Event::Press {
+                            x,
+                            y,
+                            button: Button::Left,
+                            clicks: 1,
+                        },
+                    );
+                    // The window loses the mouse here: no release comes, the host says so.
+                    app.event(
+                        cx,
+                        Event::PressLost {
+                            button: Button::Left,
+                        },
+                    );
+                    app.event(
+                        cx,
+                        Event::Release {
+                            x,
+                            y,
+                            button: Button::Left,
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                want(
+                    app.view.hist.tl.pressed() == timeline::Hit::Nothing,
+                    "the press was let go",
+                )?;
+                let h = &app.model.history.page;
+                want(
+                    h.selected().is_some_and(|s| s.name == app.note),
+                    "a lost press selects nothing",
+                )?;
+                Ok("PressLost cancelled it".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-earlier-later",
+            act: |app, cx| {
+                let Some(l) = app.view.hist.layout else {
+                    return;
+                };
+                app.note = format!(
+                    "{}|{}|{}",
+                    l.can_earlier,
+                    l.can_later,
+                    app.view.hist.tl.scroll_area().offset().0.round()
+                );
+                // Earlier when the strip can go that way, else Later: a disabled one is pressed
+                // as well and does nothing.
+                let r = if l.can_earlier { l.earlier } else { l.later };
+                app.click_at(cx, r.cx(), r.cy());
+            },
+            check: |app| {
+                let mut it = app.note.split('|');
+                let (earlier, later, off) = (
+                    it.next() == Some("true"),
+                    it.next() == Some("true"),
+                    it.next().unwrap_or_default().to_string(),
+                );
+                let now = app.view.hist.tl.scroll_area().offset().0.round();
+                if earlier {
+                    want(
+                        format!("{now}") != off,
+                        format!("Earlier left the strip at {off}"),
+                    )?;
+                } else if !later {
+                    want(
+                        format!("{now}") == off,
+                        "nothing to page: both are disabled",
+                    )?;
+                }
+                history_whole_columns(app)?;
+                Ok(format!("earlier {earlier}, later {later}: {off} to {now}"))
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "history-wheel",
+            act: |app, cx| {
+                let Some(l) = app.view.hist.layout else {
+                    return;
+                };
+                app.note = format!(
+                    "{}|{}",
+                    l.max_offset > 1.0,
+                    app.view.hist.tl.scroll_area().offset().0.round()
+                );
+                let (x, y) = (l.strip.cx(), l.strip.cy());
+                app.event(cx, Event::PointerMove { x, y });
+                app.event(
+                    cx,
+                    Event::Wheel {
+                        dx: 0.0,
+                        dy: 120.0,
+                        precise: false,
+                    },
+                );
+            },
+            check: |app| {
+                let (can, off) = app.note.split_once('|').unwrap_or_default();
+                let now = app.view.hist.tl.scroll_area().offset().0.round();
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                // A notch away from the user scrolls towards the oldest; with room to go it moves.
+                if can == "true" && l.offset > 1.0 {
+                    want(format!("{now}") != off, "the wheel did not move the strip")?;
+                }
+                Ok(format!("{off} to {now}"))
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-wheel-at-end",
+            act: |app, cx| {
+                history_top(app, cx);
+                app.focus.focus(crate::screens::history::TIMELINE);
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                want(!l.can_later, "the strip is at its newest edge")?;
+                history_whole_columns(app)?;
+                Ok("the strip is at its newest edge".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-wheel-falls-through",
+            act: |app, cx| {
+                if let Some(l) = app.view.hist.layout {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: l.strip.cx(),
+                            y: l.strip.cy(),
+                        },
+                    );
+                    app.event(
+                        cx,
+                        Event::Wheel {
+                            dx: 0.0,
+                            dy: -120.0,
+                            precise: false,
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let v = &app.view;
+                let l = v.hist.layout.ok_or("no strip")?;
+                want(!l.can_later, "the strip stayed at its newest edge")?;
+                let room = (v.page_content - v.page_area.h).max(0.0);
+                if starts_collapsed(app) {
+                    want(room > 0.0, "the compact page must have room to scroll")?;
+                }
+                let moved = v.page_scroll.target();
+                want(
+                    (moved - room.min(120.0)).abs() < 0.5,
+                    format!("the page moved {moved} DIP with {room} DIP of room"),
+                )?;
+                Ok(format!("the page moved {moved} DIP"))
+            },
+            settle: 500,
+            early: false,
+        },
+        scroll_step("history-tree-into-view", history_top),
+        Step {
+            name: "history-tree",
+            act: |app, _| {
+                app.focus.focus(crate::screens::history::TIMELINE);
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let u = tree.end(focus);
+                let node = |n: accesskit::NodeId| {
+                    u.nodes
+                        .iter()
+                        .find(|(i, _)| *i == n)
+                        .map(|(_, x)| x.clone())
+                };
+                let list = node(a11y::id("HistoryList"));
+                let options = list.as_ref().map_or(0, |l| l.children().len());
+                let named = list.as_ref().is_some_and(|l| {
+                    l.children().iter().any(|c| {
+                        node(*c).is_some_and(|n| {
+                            n.label().is_some_and(|s| {
+                                s.contains("Microsoft Visual Studio Code")
+                                    && s.ends_with("Interrupted")
+                            })
+                        })
+                    })
+                });
+                let buttons = ["HistoryEarlier", "HistoryLater"].iter().all(|b| {
+                    node(a11y::id(b)).is_some_and(|n| n.role() == accesskit::Role::Button)
+                });
+                let selected = list.as_ref().is_some_and(|l| {
+                    l.children()
+                        .iter()
+                        .filter(|c| node(**c).is_some_and(|n| n.is_selected() == Some(true)))
+                        .count()
+                        == 1
+                });
+                let listbox = list.is_some_and(|l| {
+                    l.role() == accesskit::Role::ListBox && l.label() == Some("Cleanup points")
+                });
+                let point_focus = node(focus).is_some_and(|n| {
+                    n.role() == accesskit::Role::ListBoxOption && n.is_selected() == Some(true)
+                });
+                app.note =
+                    format!("{listbox} {options} {named} {buttons} {selected} {point_focus}");
+            },
+            check: |app| {
+                want(
+                    app.note == "true 8 true true true true",
+                    format!(
+                        "list, points, whole name, buttons, one selected, focus on selection: {}",
+                        app.note
+                    ),
+                )?;
+                Ok(app.note.clone())
+            },
+            settle: 300,
+            early: false,
+        },
+        scroll_step("history-delete-into-view", history_end),
+        Step {
+            name: "history-delete-items-read",
+            act: |app, cx| {
+                app.click(cx, id("ShowItems"));
+            },
+            check: |app| {
+                has(app, "HTraceText")?;
+                Ok("the selected cleanup's items and watch summary are shown".into())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "history-delete-item-ticked",
+            act: |app, cx| {
+                app.click(cx, Id("DItemTick", 1));
+            },
+            check: |app| {
+                // The watch summary and the wrapped restore actions give the wider window
+                // enough content below the strip to scroll it behind the header button.
+                want(
+                    app.model.history.page.checked_count() == 1,
+                    "one item ticked",
+                )?;
+                has(app, "RestoreSelected")?;
+                Ok("Put back selected and Put back all are offered".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        scroll_step("history-delete-actions-into-view", history_end),
+        Step {
+            name: "history-delete-choice",
+            act: |app, cx| {
+                app.click(cx, id("HDeleteNow"));
+            },
+            check: |app| {
+                want(
+                    app.model.quarantine.flyout.is_some(),
+                    "the choice is open under the cleanup's actions",
+                )?;
+                has(app, "FlyoutContinue")?;
+                has(app, "FlyoutCancel")?;
+                Ok("Delete now: the choice".to_string())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-escape",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                want(
+                    app.model.quarantine.flyout.is_none(),
+                    "Escape closed the choice",
+                )?;
+                want(
+                    app.focus.focused() == Some(id("HDeleteNow")),
+                    "the keyboard is back on Delete now",
+                )?;
+                Ok("closed".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-reopen",
+            act: |app, cx| {
+                app.click(cx, id("HDeleteNow"));
+            },
+            check: |app| {
+                want(app.model.quarantine.flyout.is_some(), "Delete now is open")?;
+                Ok("Delete now is open".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-end-with-delete-choice",
+            act: history_end,
+            check: |app| {
+                let choice = app
+                    .ctl(id("DeleteNowFlyout"))
+                    .ok_or("no delete choice")?
+                    .rect;
+                let cancel = app.ctl(id("FlyoutCancel")).ok_or("no Cancel button")?.rect;
+                want(
+                    cancel.w > 0.0
+                        && cancel.h == crate::ui::BUTTON_H
+                        && a11y::clip(cancel, choice) == Some(cancel),
+                    format!("Cancel {cancel:?} must be fully inside the choice {choice:?}"),
+                )?;
+                Ok("Cancel fits inside the delete choice".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-strip-behind-header",
+            act: |app, _| {
+                if let Some(button) = app.ctl(id("CheckInterrupted")).map(|c| c.rect)
+                    && let Some(l) = app.view.hist.layout
+                {
+                    let v = &mut app.view;
+                    let to = v.page_scroll.target() + l.strip.cy() - button.cy();
+                    v.page_scroll.jump_to(to, v.page_content, v.page_area.h);
+                }
+            },
+            check: |app| {
+                let (x, y) = history_header_overlap(app)?;
+                Ok(format!(
+                    "the raw strip overlaps the button centre at ({x}, {y})"
+                ))
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-check-interrupted-over-strip",
+            act: |app, cx| {
+                if app.model.quarantine.flyout.is_some()
+                    && let Ok((x, y)) = history_header_overlap(app)
+                {
+                    app.click_at(cx, x, y);
+                }
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                want(
+                    h.action_info() == Some(purge_ui_model::history::text::NOTHING_INTERRUPTED),
+                    format!(
+                        "Check for interrupted cleanups answered: {:?}",
+                        h.action_info()
+                    ),
+                )?;
+                Ok("the header received the click with Delete now open".into())
+            },
+            settle: 700,
+            early: false,
         },
         Step {
             name: "quarantine",
             act: |app, _| {
+                // Leave Zoom's read items behind so the later watch check reads them afresh.
+                if let Some(key) = app
+                    .model
+                    .history
+                    .page
+                    .sessions()
+                    .iter()
+                    .find(|s| s.name == "CCleaner")
+                    .map(|s| s.id.clone())
+                {
+                    app.history_select(&key);
+                }
                 // The quarantine's storage is History's (docs/DESIGN_1_0.md).
                 app.go(Page::Quarantine);
             },
@@ -2259,6 +3226,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(q.totals().to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "quarantine-items",
@@ -2273,6 +3241,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} items", q.items().len()))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "quarantine-delete-choice",
@@ -2285,6 +3254,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("Delete now: the choice".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "quarantine-delete-also-backups",
@@ -2304,6 +3274,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("Delete now: also its registry backups".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "quarantine-delete-refused",
@@ -2322,6 +3293,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(error.to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "settings",
@@ -2362,6 +3334,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(about)
             },
             settle: 700,
+            early: false,
         },
         // TK-4: the Settings pane's scrollbar takes the mouse (docs/UI_TODO.md user finding 4).
         Step {
@@ -2416,6 +3389,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("{} px of the page for 60 of thumb", n(3) - n(2)))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "bars-settings-top",
@@ -2427,6 +3401,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("at the top".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "bars-settings-track-page",
@@ -2475,6 +3450,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("paged {} of a {} view", n(0), n(1)))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "bars-settings-back-to-top",
@@ -2483,6 +3459,7 @@ pub fn steps() -> Vec<Step> {
             },
             check: ok,
             settle: 300,
+            early: false,
         },
         Step {
             // UI-FULLFROST: the backdrop's two rows took the room the tick rules had at the
@@ -2498,6 +3475,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the tick rules".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "settings-scrolled-down",
@@ -2547,6 +3525,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("the foot of the page".to_string())
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "settings-markers-expander",
@@ -2559,6 +3538,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("launch markers shown".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "settings-back-to-top",
@@ -2567,6 +3547,7 @@ pub fn steps() -> Vec<Step> {
             },
             check: |_| Ok("back at the top".to_string()),
             settle: 300,
+            early: false,
         },
         Step {
             name: "settings-theme-by-keys",
@@ -2610,6 +3591,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("segments by keys; dark".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "settings-segments-by-mouse",
@@ -2633,6 +3615,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("segments by mouse".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "dark-programs",
@@ -2658,6 +3641,7 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("Programs in dark, {} rows", pr.rows.len()))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "high-contrast",
@@ -2670,10 +3654,41 @@ pub fn steps() -> Vec<Step> {
                 Ok("Event::Contrast(true) remade the palette".to_string())
             },
             settle: 700,
+            early: false,
         },
         page_step("high-contrast-leftovers", |app, cx| {
             app.press_key(cx, KeyName::Char('2'), CTRL);
         }),
+        Step {
+            name: "high-contrast-history",
+            act: |app, cx| {
+                app.go(Page::History);
+                history_top(app, cx);
+                if let Some(key) = app
+                    .model
+                    .history
+                    .page
+                    .sessions()
+                    .iter()
+                    .find(|s| s.name == "Zoom Workplace")
+                    .map(|s| s.id.clone())
+                {
+                    app.history_select(&key);
+                }
+                app.history_contrast_check = None;
+            },
+            check: |app| {
+                want(
+                    app.hc && app.model.page == Page::History,
+                    "History in high contrast",
+                )?;
+                app.history_contrast_check
+                    .clone()
+                    .ok_or("no high-contrast History frame")?
+            },
+            settle: 700,
+            early: false,
+        },
         page_step("high-contrast-settings", |app, cx| {
             app.press_key(cx, KeyName::Char('4'), CTRL);
         }),
@@ -2690,6 +3705,7 @@ pub fn steps() -> Vec<Step> {
                 Ok("light".to_string())
             },
             settle: 600,
+            early: false,
         },
     ]);
     s.extend(programs_step3_steps());
@@ -2851,6 +3867,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(format!("{a} and {b}, then {got:?}"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             // Space ticks the row with the keyboard; the arrows move to the next row and show
@@ -2889,6 +3906,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(format!("Space ticked {n}; ticked {after_space}"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "leftovers-new-kinds",
@@ -2940,6 +3958,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(kinds.join(", "))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "leftovers-click-report-only",
@@ -2972,6 +3991,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(hint)
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "leftovers-hint-not-opened",
@@ -2986,6 +4006,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok("Windows Security's page, not opened by the walk".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "leftovers-click-other-user",
@@ -3009,6 +4030,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(notes.join(" | "))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "leftovers-pack-notes",
@@ -3034,6 +4056,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(format!("{} notes", notes.len()))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "leftovers-keep-offered",
@@ -3064,6 +4087,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(leftover(app, n)?.display_name.clone())
             },
             settle: 600,
+            early: false,
         },
         // Step 4: "Always keep" asks first (mockup rev 4: "Always keep this item?"), with the
         // keyboard on Cancel.
@@ -3100,6 +4124,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(ltext::KEEP_ASK_TITLE.to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "leftovers-always-keep",
@@ -3126,6 +4151,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(l.keep_rules().rules()[0].text())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "leftovers-click-kept",
@@ -3149,6 +4175,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(chip)
             },
             settle: 500,
+            early: false,
         },
         page_step("keep-to-settings", |app, cx| {
             app.press_key(cx, KeyName::Char('4'), CTRL);
@@ -3194,6 +4221,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(format!("{rules}; {packs}"))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "settings-keep-removed",
@@ -3215,6 +4243,7 @@ fn leftovers_m4_steps() -> Vec<Step> {
                 Ok(rules)
             },
             settle: 600,
+            early: false,
         },
         page_step("keep-back-to-leftovers", |app, cx| {
             app.press_key(cx, KeyName::Char('2'), CTRL);
@@ -3242,6 +4271,7 @@ fn flow_steps() -> Vec<Step> {
                 Ok("one program selected".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "flow-confirm",
@@ -3259,6 +4289,7 @@ fn flow_steps() -> Vec<Step> {
                 Ok("open".to_string())
             },
             settle: 1800,
+            early: false,
         },
         Step {
             name: "flow-runs",
@@ -3312,6 +4343,7 @@ fn flow_steps() -> Vec<Step> {
                 Ok("running".to_string())
             },
             settle: 1500,
+            early: false,
         },
         Step {
             name: "flow-arrives-at-review",
@@ -3350,6 +4382,7 @@ fn flow_steps() -> Vec<Step> {
                 ))
             },
             settle: 9000,
+            early: true,
         },
         Step {
             name: "flow-moved",
@@ -3391,6 +4424,7 @@ fn flow_steps() -> Vec<Step> {
                 Ok(app.model.flow.leftovers.result_title_text().to_string())
             },
             settle: 5000,
+            early: true,
         },
         Step {
             name: "flow-done",
@@ -3406,6 +4440,7 @@ fn flow_steps() -> Vec<Step> {
                 Ok("back on Programs".to_string())
             },
             settle: 800,
+            early: false,
         },
     ]
 }
@@ -3522,6 +4557,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("Theme, Accent colour, Use window backdrop".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "preset-teal-light",
@@ -3550,6 +4586,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("Teal, light".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "light-is-flat",
@@ -3565,6 +4602,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("flat".to_string())
             },
             settle: 100,
+            early: false,
         },
         Step {
             name: "preset-rose-dark-keys",
@@ -3610,6 +4648,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("Rose, dark".to_string())
             },
             settle: 800,
+            early: false,
         },
         // WCAG 1.4.13: Esc dismisses the swatch's name with the keyboard still on it.
         Step {
@@ -3629,6 +4668,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("dismissed".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "theme-bold",
@@ -3653,6 +4693,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("Bold: the wash, the band, outlined cards".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "theme-by-keys",
@@ -3674,6 +4715,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("System, then Bold".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "backdrop-switch",
@@ -3691,6 +4733,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("on".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "backdrop-switch-off",
@@ -3703,6 +4746,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("off".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "settings-index-about",
@@ -3720,6 +4764,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("Keyboard & about".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "settings-index-request-history",
@@ -3742,6 +4787,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("the assistant's card".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "settings-request-history-row",
@@ -3781,6 +4827,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok(caption.1)
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "settings-request-history-opens",
@@ -3799,6 +4846,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok(label_of(app, "DialogTitle"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "settings-request-history-closed",
@@ -3814,6 +4862,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("closed".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "settings-index-by-keys",
@@ -3835,6 +4884,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("Appearance".to_string())
             },
             settle: 500,
+            early: false,
         },
         // 1.0's one page entrance, slowed down so the walk can act in the middle of it.
         Step {
@@ -3848,6 +4898,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("midway".to_string())
             },
             settle: 120,
+            early: false,
         },
         Step {
             name: "entrance-rapid-navigation",
@@ -3860,6 +4911,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("the old entrance gave way".to_string())
             },
             settle: 120,
+            early: false,
         },
         Step {
             name: "paint-matches-the-toolkit",
@@ -3870,6 +4922,7 @@ fn appearance_steps() -> Vec<Step> {
                 None => Err("not checked".to_string()),
             },
             settle: 10,
+            early: false,
         },
         Step {
             name: "entrance-lays-the-held-page",
@@ -3885,6 +4938,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("laid, not drawn".to_string())
             },
             settle: 120,
+            early: false,
         },
         Step {
             name: "entrance-passes-over-a-click",
@@ -3907,6 +4961,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("passed over".to_string())
             },
             settle: 20,
+            early: false,
         },
         Step {
             name: "entrance-in-place-takes-clicks",
@@ -3929,6 +4984,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok(format!("{:?}", app.model.programs.tab))
             },
             settle: 100,
+            early: false,
         },
         Step {
             name: "entrance-tab-back",
@@ -3949,6 +5005,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok(app.note.clone())
             },
             settle: 100,
+            early: false,
         },
         Step {
             name: "entrance-is-120-ms",
@@ -3962,6 +5019,7 @@ fn appearance_steps() -> Vec<Step> {
                 Ok("settled".to_string())
             },
             settle: 400,
+            early: false,
         },
     ]
 }
@@ -4030,6 +5088,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Programs, Uninstall, History, Settings".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-status-strip",
@@ -4052,6 +5111,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(left)
             },
             settle: 100,
+            early: false,
         },
         Step {
             name: "shell-ctrl-2",
@@ -4066,6 +5126,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(label_of(app, "StatusLeft"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "shell-ctrl-3",
@@ -4077,6 +5138,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(label_of(app, "StatusLeft"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "shell-history-storage",
@@ -4089,6 +5151,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Quarantine storage, under History".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-ctrl-4-and-5",
@@ -4104,6 +5167,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(label_of(app, "StatusLeft"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "shell-arrows",
@@ -4129,6 +5193,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Down, End, Home, Enter".to_string())
             },
             settle: 600,
+            early: false,
         },
         // Collapsed by the width (1080, no choice saved): Right on the collapse control opens
         // the labels first, so the steps after it fold the sidebar from labels at every size.
@@ -4152,6 +5217,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(format!("labels (saved before: {})", app.note))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-collapse-left",
@@ -4171,6 +5237,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Left folds".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-collapse-right",
@@ -4192,6 +5259,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Right opens".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-collapse",
@@ -4228,6 +5296,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("icons only".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "shell-collapsed-label-on-focus",
@@ -4246,6 +5315,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(tip.label.clone())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-collapsed-label-esc",
@@ -4259,6 +5329,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("dismissed".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-collapsed-label-after-tab-back",
@@ -4289,6 +5360,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(tip.label.clone())
             },
             settle: 600,
+            early: false,
         },
         // One tip at a time (DECISIONS (c)): the pointer on the collapse row wins over the
         // ringed row's label.
@@ -4321,6 +5393,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("one".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-collapsed-label-on-hover",
@@ -4346,6 +5419,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok(tip.label.clone())
             },
             settle: 600,
+            early: false,
         },
         // WCAG 1.4.13: the pointer can move onto the label, a press there reaches nothing under
         // it, and Esc dismisses it with the pointer resting and the keyboard elsewhere.
@@ -4382,6 +5456,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("held".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-collapsed-label-esc-on-hover",
@@ -4403,6 +5478,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("dismissed".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-expand-by-keys",
@@ -4438,6 +5514,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("labels".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "shell-search-field-click",
@@ -4450,6 +5527,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("open".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "shell-search-field-keys",
@@ -4470,6 +5548,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("open".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "shell-search-ctrl-f",
@@ -4488,6 +5567,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Ctrl+F".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "palette-finds-an-alias",
@@ -4505,6 +5585,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Quarantine found".to_string())
             },
             settle: 600,
+            early: false,
         },
         // The palette's query box on the toolkit's pointer route (its whole field input).
         Step {
@@ -4521,6 +5602,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("the query box's edit menu is open".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "palette-menu-takes-escape",
@@ -4536,6 +5618,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Escape closed the menu only".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "palette-press-lost",
@@ -4568,6 +5651,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("nothing chosen".to_string())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "palette-alias-runs",
@@ -4586,6 +5670,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Quarantine, under History".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "palette-leftovers-alias",
@@ -4604,6 +5689,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Uninstall".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "bold-programs",
@@ -4614,6 +5700,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Programs".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "bold-keeps-state",
@@ -4633,6 +5720,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Bold, violet, same selection".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "bold-backdrop-on",
@@ -4643,6 +5731,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Bold over Mica".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "bold-high-contrast",
@@ -4663,6 +5752,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Bold under high contrast: the system's colours".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "back-to-system",
@@ -4679,6 +5769,7 @@ fn shell_steps() -> Vec<Step> {
                 Ok("the walk's own look again".to_string())
             },
             settle: 700,
+            early: false,
         },
     ]
 }
@@ -4818,6 +5909,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(shown)
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "force-no-uninstaller-runs-nothing",
@@ -4847,6 +5939,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(bars.join(" | "))
             },
             settle: 2500,
+            early: true,
         },
         Step {
             name: "force-from-the-bar",
@@ -4870,6 +5963,7 @@ fn force_steps() -> Vec<Step> {
                 force_open(app, &t, "DialogCloseButton")
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "force-no-uninstaller-programs",
@@ -4898,6 +5992,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(why)
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "force-dialog-opens",
@@ -4910,6 +6005,7 @@ fn force_steps() -> Vec<Step> {
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
             settle: 900,
+            early: false,
         },
         Step {
             name: "force-primary-waits-for-the-box",
@@ -4923,6 +6019,7 @@ fn force_steps() -> Vec<Step> {
                 Ok("unticked: Force remove does nothing".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "force-tab-stays-in-dialog",
@@ -4944,6 +6041,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(format!("{} stops, all in the dialog", seen.len()))
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "force-esc-closes",
@@ -4961,6 +6059,7 @@ fn force_steps() -> Vec<Step> {
                 Ok("closed by Esc; keyboard back".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "force-dialog-by-key",
@@ -4972,6 +6071,7 @@ fn force_steps() -> Vec<Step> {
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
             settle: 700,
+            early: false,
         },
         Step {
             name: "force-not-now-closes",
@@ -4991,6 +6091,7 @@ fn force_steps() -> Vec<Step> {
                 Ok("closed by Not now; keyboard back".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "force-dialog-third",
@@ -5002,6 +6103,7 @@ fn force_steps() -> Vec<Step> {
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
             settle: 700,
+            early: false,
         },
         Step {
             name: "force-box-ticked",
@@ -5023,6 +6125,7 @@ fn force_steps() -> Vec<Step> {
                 Ok("ticked and armed".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "force-confirm-runs",
@@ -5049,6 +6152,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(step2)
             },
             settle: 1500,
+            early: false,
         },
         Step {
             name: "force-reaches-leftovers",
@@ -5082,6 +6186,7 @@ fn force_steps() -> Vec<Step> {
                 ))
             },
             settle: 6000,
+            early: true,
         },
         // F2: a folder.
         page_step("force-back-to-programs", |app, cx| {
@@ -5104,6 +6209,7 @@ fn force_steps() -> Vec<Step> {
                 force_open(app, "Force remove a folder", "ForcePathField")
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "force-folder-dark",
@@ -5114,6 +6220,7 @@ fn force_steps() -> Vec<Step> {
                 Ok("the folder dialog in dark".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "force-folder-high-contrast",
@@ -5127,6 +6234,7 @@ fn force_steps() -> Vec<Step> {
                 Ok("the folder dialog in high contrast".to_string())
             },
             settle: 600,
+            early: false,
         },
         // The button acts as the last frame drew it: each tick gets a frame before Enter.
         Step {
@@ -5148,6 +6256,7 @@ fn force_steps() -> Vec<Step> {
                 Ok("typed and ticked".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "force-folder-first-check",
@@ -5169,6 +6278,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(e)
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "force-folder-sent",
@@ -5191,6 +6301,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(format!("{:?} asks {:?}", t.asking, t.holder))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "force-folder-refused",
@@ -5220,6 +6331,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(e)
             },
             settle: 2500,
+            early: true,
         },
         Step {
             name: "force-folder-retyped",
@@ -5235,6 +6347,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(app.view.force_path.text().to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "force-folder-accepted",
@@ -5261,6 +6374,7 @@ fn force_steps() -> Vec<Step> {
                 Ok(titles.join(", "))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "force-folder-leftovers",
@@ -5287,6 +6401,7 @@ fn force_steps() -> Vec<Step> {
                 ))
             },
             settle: 5000,
+            early: true,
         },
     ]
 }
@@ -5346,6 +6461,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(bar_texts(app).join(" | "))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "records-removed-rows",
@@ -5389,6 +6505,7 @@ fn records_steps() -> Vec<Step> {
                 ))
             },
             settle: 300,
+            early: false,
         },
         // The card before any run: the probe's count, Record now, no switch for what is not built.
         Step {
@@ -5403,6 +6520,7 @@ fn records_steps() -> Vec<Step> {
                 Ok("the records card".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "records-card-before-a-run",
@@ -5437,6 +6555,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(state)
             },
             settle: 700,
+            early: false,
         },
         // "Record now" on the bar: the bar is answered, the card shows the run. The forced
         // folder review holds the administrator part, so the question before it ends comes first.
@@ -5452,6 +6571,7 @@ fn records_steps() -> Vec<Step> {
                 Ok("the bar waits".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "records-record-now-from-the-bar",
@@ -5476,6 +6596,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(asked)
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "records-takeover-or-start",
@@ -5500,6 +6621,7 @@ fn records_steps() -> Vec<Step> {
                 Ok("recording".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "records-progress",
@@ -5520,6 +6642,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(p)
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "records-cancel",
@@ -5548,6 +6671,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(state)
             },
             settle: 1800,
+            early: false,
         },
         // A whole run: the rest is recorded, the unnamed entry cannot be and is listed.
         Step {
@@ -5594,6 +6718,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(format!("{state}; {failed}; {note}"))
             },
             settle: 9000,
+            early: true,
         },
         Step {
             name: "records-bar-closes",
@@ -5607,6 +6732,7 @@ fn records_steps() -> Vec<Step> {
                 Ok("closed; the failed program stays listed".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "records-bar-never-again",
@@ -5620,6 +6746,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(bar_texts(app).join(" | "))
             },
             settle: 700,
+            early: false,
         },
         // A removed program with a record: its scan comes from the record, mode External, with
         // the bar that says so. The sample engine changes nothing, so the row's button is drawn
@@ -5659,6 +6786,7 @@ fn records_steps() -> Vec<Step> {
                 Ok(format!("{}: {sub}", l.program_name()))
             },
             settle: 4500,
+            early: true,
         },
     ]
 }
@@ -5718,6 +6846,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("Settings from the top".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "prefs-rows",
@@ -5748,6 +6877,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("the rows, at their defaults".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "prefs-quiet-off",
@@ -5759,6 +6889,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("PrefQuietSwitch off".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "prefs-restore-always",
@@ -5769,6 +6900,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("PrefRestorePoint: Always".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "prefs-after-ask",
@@ -5779,6 +6911,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("PrefAfterUninstall: Ask".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "prefs-weak-on",
@@ -5790,6 +6923,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("PrefWeakSwitch on".to_string())
             },
             settle: 600,
+            early: false,
         },
         // An uninstall under these settings: the first listed program with a quiet command.
         Step {
@@ -5807,6 +6941,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(format!("{} rows", app.model.programs.rows.len()))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "prefs-uninstall",
@@ -5828,6 +6963,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("started".to_string())
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "prefs-confirm-starts-from-them",
@@ -5843,6 +6979,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(c.dialog.title.clone())
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "prefs-ask-waits",
@@ -5860,6 +6997,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(bar_texts(app).join(" | "))
             },
             settle: 5000,
+            early: false,
         },
         Step {
             name: "prefs-find-leftovers",
@@ -5882,6 +7020,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(l.program_name().to_string())
             },
             settle: 4500,
+            early: true,
         },
         Step {
             name: "prefs-weak-changed-on-the-page",
@@ -5892,6 +7031,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("the page's own button wins for this scan".to_string())
             },
             settle: 400,
+            early: false,
         },
         // The About card's baseline line.
         Step {
@@ -5911,6 +7051,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(line)
             },
             settle: 900,
+            early: false,
         },
         // "Empty quarantine…": the sample broker lists, and refuses the purge.
         Step {
@@ -5928,6 +7069,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(label_of(app, "EmptyQuarantineButton"))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "prefs-empty-quarantine-asks",
@@ -5942,6 +7084,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok("asked".to_string())
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "prefs-empty-quarantine-refused",
@@ -5964,6 +7107,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(error.to_string())
             },
             settle: 1500,
+            early: false,
         },
     ]
 }
@@ -5980,6 +7124,7 @@ fn to_programs(name: &'static str) -> Step {
             Ok("Programs".to_string())
         },
         settle: 700,
+        early: false,
     }
 }
 
@@ -6121,6 +7266,7 @@ fn level_steps() -> Vec<Step> {
             },
             check: |app| level_bar_shown(app, text::ELEVATED, true),
             settle: 900,
+            early: false,
         },
         Step {
             name: "level-restart-not-taken",
@@ -6140,6 +7286,7 @@ fn level_steps() -> Vec<Step> {
                 level_bar_shown(app, text::RESTART_FAILED, true)
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "level-restart-taken",
@@ -6156,6 +7303,7 @@ fn level_steps() -> Vec<Step> {
                 Ok("the shell took it (the walk closes nothing)".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "level-dismiss",
@@ -6172,12 +7320,14 @@ fn level_steps() -> Vec<Step> {
                 Ok(bar_texts(app).join(" | "))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "level-other-user",
             act: |app, _| app.model.level = Some(LevelBar::OtherUser),
             check: |app| level_bar_shown(app, text::OTHER_USER, false),
             settle: 700,
+            early: false,
         },
         Step {
             name: "level-other-user-dismiss",
@@ -6189,6 +7339,7 @@ fn level_steps() -> Vec<Step> {
                 Ok("dismissed".to_string())
             },
             settle: 600,
+            early: false,
         },
         // The engine's level rule refuses the medium-route sample: the Uninstall page's bar.
         Step {
@@ -6199,6 +7350,7 @@ fn level_steps() -> Vec<Step> {
             },
             check: |app| selected_alone(app, "Obsidian"),
             settle: 700,
+            early: false,
         },
         Step {
             name: "level-refusal-uninstall",
@@ -6207,12 +7359,14 @@ fn level_steps() -> Vec<Step> {
             },
             check: uninstall_asked,
             settle: 2500,
+            early: false,
         },
         Step {
             name: "level-refusal-confirm",
             act: end_the_other_session,
             check: |app| confirming(app, "Obsidian"),
             settle: 2500,
+            early: false,
         },
         Step {
             name: "level-refusal-bar",
@@ -6242,6 +7396,7 @@ fn level_steps() -> Vec<Step> {
                 Ok(said)
             },
             settle: 6000,
+            early: true,
         },
         Step {
             name: "level-refusal-restart",
@@ -6260,6 +7415,7 @@ fn level_steps() -> Vec<Step> {
                 Ok("Restart normally from the Uninstall page".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "level-refusal-off",
@@ -6278,6 +7434,7 @@ fn level_steps() -> Vec<Step> {
                 Ok("the sample runs again".to_string())
             },
             settle: 700,
+            early: false,
         },
     ]
 }
@@ -6299,6 +7456,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok("Settings".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-switch-default-on",
@@ -6310,6 +7468,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok("PrefWatchSwitch on by default".to_string())
             },
             settle: 700,
+            early: false,
         },
         // The medium route's sample: `uninstall.watch` before `uninstall.run_user`, watched in full.
         to_programs("watch-medium-programs"),
@@ -6318,6 +7477,7 @@ fn watch_steps() -> Vec<Step> {
             act: |app, cx| select_found(app, cx, "obsidian"),
             check: |app| selected_alone(app, "Obsidian"),
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-medium-uninstall",
@@ -6326,6 +7486,7 @@ fn watch_steps() -> Vec<Step> {
             },
             check: uninstall_asked,
             settle: 2500,
+            early: false,
         },
         Step {
             name: "watch-medium-confirm",
@@ -6340,6 +7501,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok(said)
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "watch-medium-watched",
@@ -6358,6 +7520,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok(said)
             },
             settle: 6000,
+            early: true,
         },
         Step {
             name: "watch-count-hint",
@@ -6383,6 +7546,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok(tip.label.clone())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "watch-medium-review",
@@ -6414,6 +7578,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok(format!("{} leftovers, 2 from the watch", l.items().len()))
             },
             settle: 4500,
+            early: true,
         },
         Step {
             name: "watch-medium-evidence",
@@ -6437,6 +7602,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok(evidence)
             },
             settle: 2000,
+            early: true,
         },
         // A machine-wide NSIS sample whose watch had gaps: the watch line while it runs, the
         // losses after, and the Leftovers page's bar.
@@ -6446,6 +7612,7 @@ fn watch_steps() -> Vec<Step> {
             act: |app, cx| select_found(app, cx, "vlc"),
             check: |app| selected_alone(app, "VLC media player"),
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-gaps-uninstall",
@@ -6454,12 +7621,14 @@ fn watch_steps() -> Vec<Step> {
             },
             check: uninstall_asked,
             settle: 2500,
+            early: false,
         },
         Step {
             name: "watch-gaps-confirm",
             act: end_the_other_session,
             check: |app| confirming(app, "VLC"),
             settle: 2500,
+            early: false,
         },
         Step {
             name: "watch-gaps-watching",
@@ -6473,12 +7642,14 @@ fn watch_steps() -> Vec<Step> {
                 Ok(said)
             },
             settle: 1500,
+            early: false,
         },
         Step {
             name: "watch-gaps-reported",
             act: nothing,
             check: |app| watched_as(app, "Watched with gaps: Windows dropped 37 events"),
             settle: 6000,
+            early: true,
         },
         Step {
             name: "watch-gaps-review",
@@ -6496,6 +7667,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok(bar_texts(app).join(" | "))
             },
             settle: 4500,
+            early: true,
         },
         // The switch off: nothing is watched and the line says why.
         Step {
@@ -6510,12 +7682,14 @@ fn watch_steps() -> Vec<Step> {
                 Ok("Settings".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-switch-in-view",
             act: |app, _| uninstalling_into_view(app),
             check: |app| has(app, "PrefWatchSwitch").map(|()| "in view".to_string()),
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-switch-off",
@@ -6527,6 +7701,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok("PrefWatchSwitch off".to_string())
             },
             settle: 600,
+            early: false,
         },
         to_programs("watch-off-programs"),
         Step {
@@ -6534,6 +7709,7 @@ fn watch_steps() -> Vec<Step> {
             act: |app, cx| select_found(app, cx, "notepad++"),
             check: |app| selected_alone(app, "Notepad++"),
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-off-uninstall",
@@ -6542,12 +7718,14 @@ fn watch_steps() -> Vec<Step> {
             },
             check: uninstall_asked,
             settle: 2500,
+            early: false,
         },
         Step {
             name: "watch-off-confirm",
             act: end_the_other_session,
             check: |app| confirming(app, "Notepad++"),
             settle: 2500,
+            early: false,
         },
         Step {
             name: "watch-off-not-watched",
@@ -6556,6 +7734,7 @@ fn watch_steps() -> Vec<Step> {
             },
             check: |app| watched_as(app, "Not watched: watching is off in Settings"),
             settle: 7000,
+            early: true,
         },
         Step {
             name: "watch-off-review",
@@ -6577,6 +7756,7 @@ fn watch_steps() -> Vec<Step> {
                 ))
             },
             settle: 4500,
+            early: true,
         },
         // History: the watch line of a cleanup, once its items are read.
         Step {
@@ -6589,20 +7769,31 @@ fn watch_steps() -> Vec<Step> {
                 Ok("History".to_string())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-history-newest",
             act: |app, cx| {
-                app.click(cx, Id("Op", 1));
+                if let Some(at) = session_point(app, "Zoom Workplace")
+                    && let Some((x, y)) = point_middle(app, at)
+                {
+                    app.click_at(cx, x, y);
+                }
             },
             check: |app| {
                 let h = &app.model.history.page;
                 let name = h.selected().map(|s| s.name.clone()).unwrap_or_default();
                 want(name == "Zoom Workplace", format!("{name:?} selected"))?;
+                want(
+                    h.items().is_none(),
+                    "the watch check starts with unread items",
+                )?;
                 Ok(name)
             },
             settle: 700,
+            early: false,
         },
+        scroll_step("watch-history-pane-into-view", history_end),
         Step {
             name: "watch-history-show-items",
             act: |app, cx| {
@@ -6622,6 +7813,7 @@ fn watch_steps() -> Vec<Step> {
                 .to_string())
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "watch-history-items",
@@ -6643,6 +7835,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok(said)
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "watch-settings-last",
@@ -6656,6 +7849,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok("Settings".into())
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "watch-switch-restored",
@@ -6666,6 +7860,7 @@ fn watch_steps() -> Vec<Step> {
                 Ok("PrefWatchSwitch off".into())
             },
             settle: 700,
+            early: false,
         },
     ]
 }
@@ -6753,6 +7948,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Off".into())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "assist-enable-local",
@@ -6766,6 +7962,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Local model".into())
             },
             settle: 450,
+            early: false,
         },
         Step {
             name: "assist-enter-model",
@@ -6788,6 +7985,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("local fake-model saved".into())
             },
             settle: 450,
+            early: false,
         },
         to_programs("assist-programs"),
         Step {
@@ -6797,6 +7995,7 @@ fn assist_steps() -> Vec<Step> {
             },
             check: |app| selected_alone(app, "7-Zip"),
             settle: 700,
+            early: false,
         },
         Step {
             name: "assist-scan-uninstall",
@@ -6805,12 +8004,14 @@ fn assist_steps() -> Vec<Step> {
             },
             check: uninstall_asked,
             settle: 2500,
+            early: false,
         },
         Step {
             name: "assist-scan-confirm",
             act: end_the_other_session,
             check: |app| confirming(app, "7-Zip"),
             settle: 2500,
+            early: false,
         },
         Step {
             name: "assist-scan-run",
@@ -6825,6 +8026,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("sample uninstall finished".into())
             },
             settle: 7000,
+            early: true,
         },
         Step {
             name: "assist-scan-ready",
@@ -6846,6 +8048,7 @@ fn assist_steps() -> Vec<Step> {
                 ))
             },
             settle: 4600,
+            early: true,
         },
         Step {
             name: "assist-pane",
@@ -6859,12 +8062,14 @@ fn assist_steps() -> Vec<Step> {
                 Ok("local assistant pane".into())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "assist-review-preview",
             act: assist_click::<3>,
             check: preview,
             settle: 1550,
+            early: false,
         },
         Step {
             name: "assist-review-send",
@@ -6911,6 +8116,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("review settled; exact request saved; one warning unticked".into())
             },
             settle: 3200,
+            early: false,
         },
         Step {
             name: "assist-tick-again",
@@ -6944,12 +8150,14 @@ fn assist_steps() -> Vec<Step> {
                 Ok("original tick restored".into())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "assist-look-preview",
             act: assist_click::<5>,
             check: preview,
             settle: 1550,
+            early: false,
         },
         Step {
             name: "assist-look-send",
@@ -6981,6 +8189,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("one Likely and unticked; one refused".into())
             },
             settle: 3300,
+            early: true,
         },
         Step {
             name: "assist-question",
@@ -6997,6 +8206,7 @@ fn assist_steps() -> Vec<Step> {
                 preview(app)
             },
             settle: 1550,
+            early: false,
         },
         Step {
             name: "assist-dont-send",
@@ -7013,6 +8223,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("question kept; outbox still has two requests".into())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "assist-preview-not-armed",
@@ -7033,12 +8244,14 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Send is disabled and the outbox is unchanged".into())
             },
             settle: 100,
+            early: false,
         },
         Step {
             name: "assist-offline-preview",
             act: nothing,
             check: preview,
             settle: 700,
+            early: false,
         },
         Step {
             name: "assist-offline",
@@ -7063,6 +8276,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok(a.pane.state_text(&a.settings))
             },
             settle: 850,
+            early: false,
         },
         Step {
             name: "assist-outbox",
@@ -7076,6 +8290,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("three entries".into())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "assist-outbox-entry",
@@ -7093,6 +8308,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok(format!("{} matching bytes", shown.label.len()))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "assist-online-settings",
@@ -7108,6 +8324,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Settings".into())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "assist-off-before-consent",
@@ -7117,6 +8334,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("mode controls".into())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "assist-disable",
@@ -7129,6 +8347,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Off".into())
             },
             settle: 350,
+            early: false,
         },
         Step {
             name: "assist-online-consent",
@@ -7149,6 +8368,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok(title)
             },
             settle: 100,
+            early: false,
         },
         Step {
             name: "assist-no-consent",
@@ -7161,6 +8381,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Off; no new sends".into())
             },
             settle: 450,
+            early: false,
         },
         Step {
             name: "assist-consent-again",
@@ -7170,6 +8391,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("asks again".into())
             },
             settle: 450,
+            early: false,
         },
         Step {
             name: "assist-consent-allow",
@@ -7186,6 +8408,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("online address allowed; no new sends".into())
             },
             settle: 450,
+            early: false,
         },
         Step {
             name: "assist-long-destination",
@@ -7220,6 +8443,7 @@ fn assist_steps() -> Vec<Step> {
                 ))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "assist-long-destination-allow",
@@ -7232,6 +8456,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("the online endpoint is ready".into())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "assist-test-not-armed",
@@ -7261,6 +8486,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("whole address shown; no early send".into())
             },
             settle: 100,
+            early: false,
         },
         Step {
             name: "assist-test-armed",
@@ -7275,6 +8501,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Send is armed; the outbox is unchanged".into())
             },
             settle: 450,
+            early: false,
         },
         Step {
             name: "assist-test-declined",
@@ -7287,6 +8514,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("no model-list request sent".into())
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "assist-outside-consent",
@@ -7301,6 +8529,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("asked before enabling outside client mode".into())
             },
             settle: 450,
+            early: false,
         },
         Step {
             name: "assist-outside-declined",
@@ -7314,6 +8543,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("outside client declined".into())
             },
             settle: 200,
+            early: false,
         },
         Step {
             name: "assist-outside-allow",
@@ -7323,6 +8553,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("asked again after declining".into())
             },
             settle: 450,
+            early: false,
         },
         Step {
             name: "assist-outside-settings",
@@ -7345,6 +8576,7 @@ fn assist_steps() -> Vec<Step> {
                 Ok("copy control and disconnected status".into())
             },
             settle: 300,
+            early: false,
         },
     ]
 }
@@ -7408,6 +8640,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(summary)
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "p3-tab-counts-are-the-lists",
@@ -7443,6 +8676,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(app.note.clone())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-needs-attention",
@@ -7477,6 +8711,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{label}; {}", names.join(", ")))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "p3-needs-attention-plain-list-only",
@@ -7501,6 +8736,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(all)
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-hidden-by-filter",
@@ -7533,6 +8769,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(link)
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "p3-selected-programs",
@@ -7570,6 +8807,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{ticks} named, {hidden} hidden by filter"))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "p3-selected-untick-recounts",
@@ -7601,6 +8839,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(link)
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-filter-menu",
@@ -7644,6 +8883,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{} rows; Clear all {again}", pr.rows.len()))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-filter-clear-all",
@@ -7656,6 +8896,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("cleared".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-empty-state",
@@ -7671,6 +8912,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(said(app, id("NoMatchHint")))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-clear-filters",
@@ -7688,6 +8930,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{} rows", pr.rows.len()))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-rows",
@@ -7731,6 +8974,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{} rows; chip {:?}", pr.rows.len(), fox.chip.text))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-tick-all",
@@ -7754,6 +8998,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{} ticked then none", app.note))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-row-tick-by-automation",
@@ -7784,6 +9029,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(app.note.clone())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "p3-details",
@@ -7836,6 +9082,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(first)
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "p3-detail-more-menu",
@@ -7873,6 +9120,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("three glyph rows".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "p3-footprint",
@@ -7906,6 +9154,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{} tiles; first {:?}", tiles.len(), tiles[0]))
             },
             settle: 900,
+            early: false,
         },
         // The owner's preview findings (UI_TODO "User findings 2026-12-04" 9 to 11) are seen on
         // the dark Footprint: the hatched tiles' top edge and corners, and the legend under the
@@ -7935,12 +9184,14 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("legend {legend:?}"))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "p3-footprint-light-again",
             act: |app, cx| app.set_theme(cx, ThemeChoice::Light),
             check: |app| want(!app.pal.dark, "Light again").map(|_| "Light".to_string()),
             settle: 400,
+            early: false,
         },
         Step {
             name: "p3-footprint-tile-inspects",
@@ -7966,6 +9217,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(said(app, id("DName")))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-footprint-arrows",
@@ -7989,6 +9241,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(app.note.clone())
             },
             settle: 600,
+            early: false,
         },
         // Fix round 2: a tile too small for its words says them on keyboard focus, as an
         // icon-only control does (WCAG 1.4.13; the "N smaller programs" tile too).
@@ -8025,6 +9278,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(tip.label.clone())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-footprint-to-list",
@@ -8036,6 +9290,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 has(app, "AllAppsLabel").map(|()| "the list".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-drop-overlay",
@@ -8073,6 +9328,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("the overlay names the shortcut and its target".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "p3-drop-overlay-esc",
@@ -8093,6 +9349,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("named and resolved, never run".to_string())
             },
             settle: 400,
+            early: false,
         },
         Step {
             name: "p3-drop-sheet",
@@ -8136,6 +9393,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(said(app, Id("SheetFact", 3)))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "p3-drop-review-target",
@@ -8156,6 +9414,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("the forced review waits for its box".to_string())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "p3-drop-a-link",
@@ -8176,6 +9435,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(why)
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-drop-two-items",
@@ -8194,6 +9454,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(why)
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-drop-esc",
@@ -8206,6 +9467,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("cancelled".to_string())
             },
             settle: 400,
+            early: false,
         },
         // Fix round 1: the mockup's hover labels (`title`), on hover; an icon-only control's on
         // keyboard focus too; Esc dismisses it (WCAG 1.4.13).
@@ -8234,6 +9496,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(tip.label.clone())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-tip-on-focus",
@@ -8254,6 +9517,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(tip.label.clone())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-tip-esc",
@@ -8270,6 +9534,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("dismissed".to_string())
             },
             settle: 400,
+            early: false,
         },
         // Fix round 2: the header's quarantine link and reclaimable figure say their tooltip
         // as their accessible description too (the keyboard and a screen reader get it).
@@ -8310,6 +9575,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(app.note.clone())
             },
             settle: 400,
+            early: false,
         },
         // Type-ahead inspects the row it finds and leaves the ticks alone, as the arrows do.
         Step {
@@ -8346,6 +9612,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(shown)
             },
             settle: 600,
+            early: false,
         },
         // The details pane's Uninstall acts on the program it shows; Uninstall N on the ticks.
         Step {
@@ -8386,6 +9653,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("pane {second}, header {first}"))
             },
             settle: 600,
+            early: false,
         },
         // A reader hears a row's size, expected leftovers and install date.
         Step {
@@ -8414,6 +9682,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(g.accessible.clone())
             },
             settle: 300,
+            early: false,
         },
         // "Selected programs" with every row ticked scrolls: each row is declared, End reaches
         // the last and brings it into view.
@@ -8430,6 +9699,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 has(app, "SelectionLink").map(|()| format!("{n} ticked"))
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "p3-selected-scrolls-open",
@@ -8444,6 +9714,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("open".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-selected-scrolls",
@@ -8470,6 +9741,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{n} rows; the last in view"))
             },
             settle: 900,
+            early: false,
         },
         Step {
             name: "p3-selected-scrolls-close",
@@ -8482,6 +9754,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("closed".to_string())
             },
             settle: 400,
+            early: false,
         },
         // A list of programs to inspect: the arrows move the keyboard and choose nothing; Enter
         // inspects and closes.
@@ -8506,6 +9779,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{rows} rows"))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-list-dialog-arrows",
@@ -8530,6 +9804,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(format!("{on:?}"))
             },
             settle: 700,
+            early: false,
         },
         Step {
             name: "p3-list-dialog-enter",
@@ -8551,6 +9826,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(shown)
             },
             settle: 600,
+            early: false,
         },
         // UI_TODO 14 at every size (the compact walk runs it at 1080 x 700): the pane's body
         // scrolls to its end, where the last command line shows whole.
@@ -8565,6 +9841,7 @@ fn programs_step3_steps() -> Vec<Step> {
             },
             check: |app| has(app, "Commands.Expander").map(|()| said(app, id("DName"))),
             settle: 600,
+            early: false,
         },
         // The click and the wheel are two steps: the pane measures its content when it draws,
         // so a wheel sent before a frame has drawn the open expander scrolls against the closed
@@ -8580,6 +9857,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 has(app, "DKey").map(|()| "Commands and registry key open".to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "p3-last-command-line",
@@ -8614,6 +9892,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok(said(app, id("DKey")))
             },
             settle: 900,
+            early: false,
         },
         // Back to the plain list for the steps after these.
         Step {
@@ -8631,6 +9910,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("plain".to_string())
             },
             settle: 400,
+            early: false,
         },
     ]
 }
@@ -8782,6 +10062,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok("three programs ticked".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "u4-batch-open",
@@ -8801,6 +10082,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(format!("{} programs", f.page.queue().count()))
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "u4-batch-confirm",
@@ -8823,6 +10105,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok("three queued".to_string())
             },
             settle: 4000,
+            early: false,
         },
         Step {
             name: "u4-batch-runs",
@@ -8888,6 +10171,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(rows.join(" | "))
             },
             settle: 1500,
+            early: false,
         },
         // The run's log by keyboard: a click puts the keyboard on it, End goes to its last line,
         // and every line is in the tree, in view or not.
@@ -8918,6 +10202,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(format!("{n} lines, taller than the well: {overflows}"))
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "u4-log-home",
@@ -8938,6 +10223,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(label_of_id(app, Id("RunLogLine", 1)))
             },
             settle: 300,
+            early: false,
         },
         Step {
             name: "u4-batch-pause",
@@ -8958,6 +10244,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(row)
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "u4-batch-cancel-asks",
@@ -8982,6 +10269,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(body)
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-batch-cancelled",
@@ -9008,20 +10296,27 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(sub)
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-run-ends",
             act: nothing,
             check: |app| {
                 let page = &app.model.flow.page;
+                let controller = page.controller();
                 want(!page.is_busy(), "the run is still busy")?;
-                Ok(if page.controller().is_asking() {
+                want(
+                    controller.is_asking() || controller.completed_outcome().is_some(),
+                    "the run has yet to ask for leftovers or complete",
+                )?;
+                Ok(if controller.is_asking() {
                     "waits for Find leftovers".to_string()
                 } else {
                     "scanned".to_string()
                 })
             },
             settle: 6000,
+            early: true,
         },
         Step {
             name: "u4-review-arrives",
@@ -9048,6 +10343,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 footer_whole(app)
             },
             settle: 9000,
+            early: true,
         },
         Step {
             name: "u4-footer-two-prompts",
@@ -9069,6 +10365,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 footer_whole(app)
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "u4-tick-all-every-band",
@@ -9108,6 +10405,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(format!("{} ticked, Likely included", eligible.len()))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-weak-group-in-view",
@@ -9147,6 +10445,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(format!("group {}", g + 1))
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-weak-revealed-first",
@@ -9180,6 +10479,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(toast.unwrap_or_default())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-skip-asks",
@@ -9198,6 +10498,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(ltext::SKIP_TITLE.to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-skipped",
@@ -9214,6 +10515,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(ltext::SKIPPED_TEXT.to_string())
             },
             settle: 800,
+            early: false,
         },
         // Review F1: a batch goes on after a Skip and after a receipt. Three programs; the
         // first review is skipped and its card offers "Uninstall next"; the second is moved and
@@ -9236,6 +10538,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok("three programs ticked".to_string())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "u4-next-start",
@@ -9251,6 +10554,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(format!("{} programs", f.page.queue().count()))
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "u4-next-confirm",
@@ -9271,6 +10575,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok("three queued".to_string())
             },
             settle: 4000,
+            early: false,
         },
         Step {
             name: "u4-next-first-runs",
@@ -9285,6 +10590,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok("1 of 3".to_string())
             },
             settle: 6000,
+            early: false,
         },
         Step {
             name: "u4-next-first-review",
@@ -9304,6 +10610,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(label_of(app, "NextDetail"))
             },
             settle: 9000,
+            early: true,
         },
         Step {
             name: "u4-next-skip-review-asks",
@@ -9318,6 +10625,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(ltext::SKIP_TITLE.to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-next-skip-review",
@@ -9341,6 +10649,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(next.label.clone())
             },
             settle: 800,
+            early: false,
         },
         Step {
             name: "u4-next-second-runs",
@@ -9361,6 +10670,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(format!("{} of {}", q.position(), q.count()))
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "u4-next-second-confirmed",
@@ -9379,6 +10689,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 ))
             },
             settle: 1500,
+            early: false,
         },
         Step {
             name: "u4-next-second-pause",
@@ -9393,6 +10704,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok("paused during the run".to_string())
             },
             settle: 4500,
+            early: false,
         },
         Step {
             name: "u4-next-second-review",
@@ -9402,6 +10714,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(label_of(app, "SubtitleText"))
             },
             settle: 9000,
+            early: true,
         },
         Step {
             name: "u4-next-second-moved",
@@ -9431,6 +10744,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(next.label.clone())
             },
             settle: 9000,
+            early: true,
         },
         Step {
             name: "u4-next-resume-from-receipt",
@@ -9451,6 +10765,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(next.label.clone())
             },
             settle: 500,
+            early: false,
         },
         Step {
             name: "u4-next-done-goes-on",
@@ -9475,6 +10790,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(format!("{} of {}", q.position(), q.count()))
             },
             settle: 2500,
+            early: false,
         },
         Step {
             name: "u4-next-third-confirmed",
@@ -9493,6 +10809,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 ))
             },
             settle: 6000,
+            early: false,
         },
         Step {
             name: "u4-next-third-review",
@@ -9506,6 +10823,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(label_of(app, "SubtitleText"))
             },
             settle: 9000,
+            early: true,
         },
         Step {
             name: "u4-next-last-skipped-asks",
@@ -9520,6 +10838,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok(ltext::SKIP_TITLE.to_string())
             },
             settle: 600,
+            early: false,
         },
         Step {
             name: "u4-next-last-skipped",
@@ -9534,6 +10853,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 Ok("the batch is done".to_string())
             },
             settle: 800,
+            early: false,
         },
     ]
 }

@@ -58,6 +58,26 @@ step 4: the run log's scrollbar takes the wheel but not the pointer yet (a `feed
    interim starts it at a tile's edge and widens the cleanups shown to end flush right).
 6. "Files 13 d · registry 147 d": spell the days out where there is room.
 
+**Done in step 5 (`ui/history-1.0`).** Items 4 to 6, by construction: the strip is the toolkit's TK-22 timeline
+(a column is at least 118 DIP and the overflowing strip is sized to whole columns; a long program name is
+elided in its column, with the whole name as the point's accessible name, `spoken`, and as a tip under
+the pointer), so the 150 DIP tiles with "Files 13 d · registry 147 d" are gone: the days are the pane's facts,
+"Files until" and "Backups until", in whole dates, and the list says "Eligible for deletion on 7 Dec" (never a
+deadline for putting back). The strip scrolls by the wheel, by a drag (which pans and never selects), by Earlier and
+Later (disabled when their end is in view) and by Left, Right, Home, End, Page Up and Page Down (which also choose a
+point). Walk steps `history-labels`, `history-long-title-tip`, `history-drag-pans`, `history-earlier-later`,
+`history-wheel`, `history-keys` and `history-tree` at 1360 x 860 and 1080 x 700. The whole-label
+requirement holds at rest after initial layout, Earlier and Later paging, and keyboard reveals.
+It will hold after a wheel or drag gesture once the toolkit supports settling on a column edge.
+
+Open items for History
+
+- Snap to whole columns after a drag or wheel gesture (TOOLKIT_REQUESTS “Follow-ups at `8c864dc`”).
+- Distinguish registry-only cleanups in the retention wording. The History index needs model data
+  that distinguishes held files from held registry backups and identifies the applicable expiry.
+- Export log… needs an engine call to write the JSONL.
+- Delete now… for one item is available through “Quarantined items…” in the storage card.
+
 **Acceptance for step 7 (Assistant).**
 
 7. The pane's checked places (`C:\Program Files\7Zip`, `HKLM\SOFTWARE\Classes\7Zip.Document`)

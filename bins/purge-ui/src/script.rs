@@ -22,9 +22,19 @@ pub struct Step {
     pub name: &'static str,
     pub act: Act,
     pub check: Check,
-    /// How long the frames get to settle before the check, in ms.
+    /// How long the frames get to settle before the check, in ms. For a step with `early` it is
+    /// the longest the check's condition is waited for.
     pub settle: u64,
+    /// The check is its own condition: it is run from `EARLY_FROM` on, again every `EARLY_POLL`
+    /// ms, and the step ends the first time it holds (or at `settle`, when it is judged as it
+    /// always was). Only for a step whose next action does not rely on the full wait.
+    pub early: bool,
 }
+
+/// The least a step that may end early waits, so the frames after its act have been drawn.
+const EARLY_FROM: u64 = 300;
+/// How often such a step looks again.
+const EARLY_POLL: u64 = 50;
 
 enum Phase {
     Act,
@@ -39,6 +49,9 @@ pub struct Script {
     due: Option<Instant>,
     shots: Option<PathBuf>,
     failed: Vec<&'static str>,
+    /// When the step's act ran, and the last moment its check may wait for its condition.
+    acted: Instant,
+    deadline: Instant,
 }
 
 pub const CTRL: Mods = Mods {
@@ -70,6 +83,8 @@ impl Script {
             due: Some(Instant::now() + Duration::from_millis(700)),
             shots,
             failed: Vec::new(),
+            acted: Instant::now(),
+            deadline: Instant::now(),
         }
     }
 
@@ -87,15 +102,33 @@ impl Script {
                 (step.act)(app, cx);
                 cx.request_redraw_all();
                 self.phase = Phase::Check;
-                self.due = Some(now + Duration::from_millis(step.settle));
+                self.acted = now;
+                self.deadline = now + Duration::from_millis(step.settle);
+                // A step that may end early looks at its check from `EARLY_FROM` on and goes on
+                // the moment it holds; every other step waits its whole settle.
+                let first = if step.early {
+                    EARLY_FROM.min(step.settle)
+                } else {
+                    step.settle
+                };
+                self.due = Some(now + Duration::from_millis(first));
                 true
             }
             Phase::Check => {
                 let step = &self.steps[self.at];
-                match (step.check)(app) {
-                    Ok(what) => println!("ok   {:02} {}: {what}", self.at + 1, step.name),
+                let result = (step.check)(app);
+                if step.early && result.is_err() && now < self.deadline {
+                    // Not yet: look again soon, and at the latest at the old settle's end.
+                    self.due = Some((now + Duration::from_millis(EARLY_POLL)).min(self.deadline));
+                    return true;
+                }
+                let took = now.saturating_duration_since(self.acted).as_millis();
+                match result {
+                    Ok(what) => {
+                        println!("ok   {:02} {}: {what} [{took} ms]", self.at + 1, step.name)
+                    }
                     Err(what) => {
-                        println!("FAIL {:02} {}: {what}", self.at + 1, step.name);
+                        println!("FAIL {:02} {}: {what} [{took} ms]", self.at + 1, step.name);
                         self.failed.push(step.name);
                     }
                 }
@@ -109,7 +142,7 @@ impl Script {
                 } else {
                     Phase::Done
                 };
-                self.due = Some(now + Duration::from_millis(150));
+                self.due = Some(now + Duration::from_millis(80));
                 true
             }
             Phase::Done => self.finish(),

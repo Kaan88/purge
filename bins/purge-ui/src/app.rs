@@ -225,6 +225,7 @@ pub struct PurgeApp {
     /// For the walk: whether `paint`'s boxes and gradients came out as the toolkit's, checked
     /// on the first frame.
     pub paint_check: Option<Result<usize, String>>,
+    pub history_contrast_check: Option<Result<String, String>>,
     /// UI-FULLFROST: the keys of the look in force and what they were made for (the palette,
     /// Bold's wash).
     glass_keys: Option<(Palette, bool, crate::glass::Keys)>,
@@ -369,6 +370,7 @@ impl PurgeApp {
             accent: None,
             idle_draws: Vec::new(),
             paint_check: None,
+            history_contrast_check: None,
             // UI-FULLFROST.
             glass_keys: None,
             picked_folder: Default::default(),
@@ -732,6 +734,8 @@ impl PurgeApp {
         let dragging = self.view.force_input.is_dragging();
         ended |= self.view.force_input.cancel() || dragging;
         ended |= self.view.assist.cancel();
+        // Plan step 5: the History timeline's press or pan.
+        ended |= screens::history::cancel(&mut self.view);
         // TK-14: the sheet drops a press under way.
         ended |= self.view.sheet.as_mut().is_some_and(Sheet::cancel);
         // Programs step 3: an open menu closes with the press it might have held.
@@ -2001,7 +2005,12 @@ impl PurgeApp {
             return;
         }
         let v = &mut self.view;
-        let moved = if self.model.page == Page::Programs && v.list.area.contains(x, y) {
+        let on_strip = self.model.page == Page::History
+            && v.page_area.contains(x, y)
+            && v.hist.layout.is_some_and(|l| l.strip.contains(x, y));
+        let moved = if on_strip && v.hist.tl.wheel(0.0, f64::from(dy)) {
+            true
+        } else if self.model.page == Page::Programs && v.list.area.contains(x, y) {
             let moved = v.list.wheel(dy);
             v.list.hot = None;
             moved
@@ -2111,6 +2120,8 @@ impl PurgeApp {
                 } else if self.view.file_hover.is_hovering() {
                     // The drop overlay: Escape cancels it, and the drop then lands nowhere.
                     self.cancel_drop(cx);
+                } else if self.model.page == Page::History && self.view.hist.tl.cancel() {
+                    // The timeline's press or pan, dropped without choosing or paging.
                 } else if let Some(t) = self.view.rail_tip_shown {
                     // A collapsed sidebar row's label, under the pointer or the ring, goes
                     // first (WCAG 1.4.13: dismissable without moving either).
@@ -2127,11 +2138,18 @@ impl PurgeApp {
                     }
                 } else if self.model.page == Page::Programs && !self.model.programs.sel.is_empty() {
                     self.model.programs.sel.clear();
-                } else if self.model.page == Page::Quarantine
+                } else if matches!(self.model.page, Page::History | Page::Quarantine)
+                    && self
+                        .ctl(id("DeleteNowFlyout"))
+                        .is_some_and(|c| a11y::clip(c.rect, self.view.page_area).is_some())
                     && self.model.quarantine.flyout.take().is_some()
                 {
-                    // UI-PAGES2: Esc closes the "Delete now" choice, as it closed the flyout.
-                    self.focus.focus(id("VDeleteNow"));
+                    let owner = if self.model.page == Page::History {
+                        "HDeleteNow"
+                    } else {
+                        "VDeleteNow"
+                    };
+                    self.focus.focus(id(owner));
                 }
                 return;
             }
@@ -2205,6 +2223,17 @@ impl PurgeApp {
             }
             Role::Edit(_) => {}
             // The run's log: the keys scroll it (every line is in the tree either way).
+            // The History timeline: Left, Right, Home, End, Page Up and Page Down choose a point.
+            Role::List if c.id == screens::history::TIMELINE => {
+                if let Some(layout) = self.view.hist.layout {
+                    let o = self.view.hist.tl.key(&layout, name.clone(), mods);
+                    if o == mdshared_ui::timeline::Outcome::Selected
+                        && let Some(key) = self.view.hist.tl.selected_key().cloned()
+                    {
+                        self.history_select(&key);
+                    }
+                }
+            }
             Role::List if c.id == id("RunLog") => {
                 if plain {
                     self.log_key(&name);
@@ -2689,6 +2718,18 @@ impl PurgeApp {
         }
         pr.sel.cursor().hash(&mut h);
         self.view.list.offset.to_bits().hash(&mut h);
+        if self.model.page == Page::History
+            && let Some(layout) = self.view.hist.layout
+        {
+            layout.shown.to_bits().hash(&mut h);
+            layout.column_w.to_bits().hash(&mut h);
+            (layout.can_earlier, layout.can_later).hash(&mut h);
+            let tl = &self.view.hist.tl;
+            tl.selected().hash(&mut h);
+            for point in tl.points() {
+                (&point.key, &point.date, &point.title, &point.spoken).hash(&mut h);
+            }
+        }
         self.focus.focused().hash(&mut h);
         // An open popup's rows, their highlight and the palette's query change no control:
         // while one is open the tree is built every frame (the update holds what changed only).
@@ -2798,6 +2839,23 @@ impl PurgeApp {
         for c in &self.ctls {
             let nid = a11y::id(&c.id.author());
             if !seen.insert(nid) {
+                continue;
+            }
+            if c.id == screens::history::TIMELINE {
+                // The History timeline (TK-22): its group of Earlier, the points and Later,
+                // where the strip was declared. The selected point has accessible focus.
+                if !overlay && let Some(layout) = self.view.hist.layout {
+                    let (group, active) = screens::history::timeline_tree(
+                        tree,
+                        &self.view.hist.tl,
+                        &layout,
+                        self.view.page_area,
+                    );
+                    top.push(group);
+                    if focused == Some(c.id) {
+                        focus = active;
+                    }
+                }
                 continue;
             }
             if let Some(row) = crate::rail::row_of(c.id) {
@@ -3393,6 +3451,40 @@ impl PurgeApp {
                 .map(|at| pr.all[*at].id.clone())
         };
         cx.request_redraw_all();
+        // The History timeline's points and its two buttons (TK-22's own nodes).
+        if let (Some(layout), Page::History) = (self.view.hist.layout, self.model.page)
+            && !self.overlay()
+            && matches!(
+                req,
+                a11y::Request::Click(_)
+                    | a11y::Request::Focus(_)
+                    | a11y::Request::ScrollIntoView(_)
+            )
+            && let Some(hit) = self
+                .view
+                .hist
+                .tl
+                .a11y_target(screens::history::TL_AUTHOR, req.node())
+        {
+            use mdshared_ui::timeline::Hit;
+            match hit {
+                Hit::Point(i) => {
+                    if let Some(key) = self.view.hist.tl.points().get(i).map(|p| p.key.clone()) {
+                        self.view.hist.tl.select(i);
+                        self.history_select(&key);
+                        self.focus.focus(screens::history::TIMELINE);
+                    }
+                }
+                Hit::Earlier if matches!(req, a11y::Request::Click(_)) => {
+                    self.view.hist.tl.earlier(&layout);
+                }
+                Hit::Later if matches!(req, a11y::Request::Click(_)) => {
+                    self.view.hist.tl.later(&layout);
+                }
+                _ => {}
+            }
+            return;
+        }
         match req {
             a11y::Request::Click(node) if tick_of(self, node).is_some() => {
                 if !self.overlay()
@@ -3575,20 +3667,34 @@ impl PurgeApp {
         // The rows act on what they showed when drawn (`Ctl::key`), not on a place in a list
         // that an answer may have changed since.
         let key = self.key_of(Id(name, n as u32));
+        let idle = self.model.pages_idle();
         let h = &mut self.model.history;
         let q = &mut self.model.quarantine;
         match name {
             // History.
-            "StripItem" | "Op" => {
-                if let Some(Key::Session(id)) = key
-                    && h.page.sessions().iter().any(|s| s.id == id)
-                {
-                    h.page.select(&id);
-                    h.dismissed.clear();
-                    self.view.page_scroll = scroll::SmoothScroll::new();
+            "Op" => {
+                if let Some(Key::Session(id)) = key {
+                    self.history_select(&id);
                 }
             }
-            "ShowItems" => {
+            // Timeline | List.
+            screens::history::VIEW if n > 0 => self.view.hist.list = n == 2,
+            // "Delete now…" of the cleanup shown: the quarantine's own choice, opened under
+            // its actions (it asks again in the Purge security prompt, as it always did).
+            "HDeleteNow" if idle => {
+                if let Some(s) = h.page.selected().filter(|s| !s.interrupted)
+                    && q.page.delete_now_choice(&s.id).is_some()
+                {
+                    q.flyout = match &q.flyout {
+                        Some(f) if f.session == s.id => None,
+                        _ => Some(DeleteFlyout {
+                            session: s.id.clone(),
+                            also_backups: false,
+                        }),
+                    };
+                }
+            }
+            "ShowItems" if idle => {
                 h.dismissed.clear();
                 let r = h.page.show_items();
                 h.take(r);
@@ -3606,17 +3712,17 @@ impl PurgeApp {
                     h.page.set_checked(op, !checked);
                 }
             }
-            "RestoreSelected" | "RestoreAll" => {
+            "RestoreSelected" | "RestoreAll" if idle => {
                 h.dismissed.clear();
                 let r = h.page.restore(name == "RestoreAll");
                 h.take(r);
             }
-            "CheckInterrupted" => {
+            "CheckInterrupted" if idle => {
                 h.dismissed.clear();
                 let r = h.page.check_interrupted();
                 h.take(r);
             }
-            "RecoverResume" | "RecoverRollBack" => {
+            "RecoverResume" | "RecoverRollBack" if idle => {
                 h.dismissed.clear();
                 let r = h.page.recover(name == "RecoverRollBack");
                 h.take(r);
@@ -3654,19 +3760,19 @@ impl PurgeApp {
                     }
                 }
             }
-            "VRestore" => {
+            "VRestore" if idle => {
                 if let Some(id) = q.selected.clone() {
                     let r = q.page.restore(&id);
                     q.take(r);
                 }
             }
-            "VChooseItems" => {
+            "VChooseItems" if idle => {
                 if let Some(id) = q.selected.clone() {
                     let r = q.page.show_items(&id);
                     q.take(r);
                 }
             }
-            "VDeleteNow" => {
+            "VDeleteNow" if idle => {
                 q.flyout = match (&q.flyout, q.selected.clone()) {
                     (Some(_), _) | (_, None) => None,
                     (None, Some(session)) => Some(DeleteFlyout {
@@ -3680,7 +3786,7 @@ impl PurgeApp {
                     f.also_backups = !f.also_backups;
                 }
             }
-            "FlyoutContinue" => {
+            "FlyoutContinue" if idle => {
                 if let Some(f) = q.flyout.take() {
                     let r = q.page.delete_now(&f.session, f.also_backups);
                     q.take(r);
@@ -3688,7 +3794,7 @@ impl PurgeApp {
             }
             "FlyoutCancel" => q.flyout = None,
             "ItemsClose" => q.page.close_items(),
-            "ItemDelete" => {
+            "ItemDelete" if idle => {
                 // `delete_item_now` checks the id is still one of the items shown.
                 if let Some(Key::Expiry(id)) = key {
                     let r = q.page.delete_item_now(id);
@@ -3696,12 +3802,12 @@ impl PurgeApp {
                 }
             }
             // M4-SETTINGS: everything the quarantine holds, through the broker's purge dialogs.
-            "EmptyQuarantineButton" => {
+            "EmptyQuarantineButton" if idle => {
                 q.flyout = None;
                 let r = q.page.empty_all();
                 q.take(r);
             }
-            "ReviewButton" | "BarReview" => {
+            "ReviewButton" | "BarReview" if idle => {
                 let r = q.page.review_expired();
                 q.take(r);
             }
@@ -3710,6 +3816,123 @@ impl PurgeApp {
         }
         cx.request_redraw_all();
         true
+    }
+}
+
+impl PurgeApp {
+    /// Chooses the cleanup `id` on History (the strip, the list, the keyboard or a reader): its
+    /// items are read again for it, and the "Delete now" choice stays only on its own cleanup.
+    pub(crate) fn history_select(&mut self, id: &purge_model::exec::session::SessionId) {
+        let h = &mut self.model.history;
+        if !h.page.sessions().iter().any(|s| &s.id == id) {
+            return;
+        }
+        if h.page.selected().map(|s| &s.id) != Some(id) {
+            h.page.select(id);
+            h.dismissed.clear();
+        }
+        let q = &mut self.model.quarantine;
+        if q.flyout.as_ref().is_some_and(|f| &f.session != id) {
+            q.flyout = None;
+        }
+    }
+
+    /// The pointer on the History timeline (TK-22): a press on a point, the strip or one of its
+    /// two buttons, a move while it is held (a pan) and its release; the hover of a pointer with
+    /// no button down. True when the event was the strip's. A lost press is `let_go`'s.
+    fn history_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        use mdshared_ui::timeline::{Hit, Outcome};
+        if self.model.page != Page::History
+            || self.overlay()
+            || self.view.palette.is_some()
+            || self.view.menu.is_some()
+            || self.view.dds.open().is_some()
+        {
+            return false;
+        }
+        let Some(layout) = self.view.hist.layout else {
+            return false;
+        };
+        let viewport = self.view.page_area;
+        let tl = &mut self.view.hist.tl;
+        match *event {
+            Event::PointerMove { x, y } => {
+                if tl.pressed() != Hit::Nothing {
+                    self.pointer = (x, y);
+                    let o = tl.move_to(&layout, x, y);
+                    let left = !viewport.contains(x, y) && tl.leave();
+                    if left || matches!(o, Outcome::Redraw | Outcome::Scrolled) {
+                        self.view.page_dirty = true;
+                        cx.request_redraw_all();
+                    }
+                    return o != Outcome::Unused;
+                }
+                let changed = if viewport.contains(x, y) {
+                    tl.hover(&layout, x, y)
+                } else {
+                    tl.leave()
+                };
+                if changed {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+                false
+            }
+            Event::PointerLeave => {
+                if tl.leave() {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+                false
+            }
+            Event::Press {
+                x,
+                y,
+                button: Button::Left,
+                ..
+            } => {
+                if !viewport.contains(x, y) {
+                    return false;
+                }
+                let hit = tl.press(&layout, x, y);
+                if hit == Hit::Nothing {
+                    return false;
+                }
+                self.pointer = (x, y);
+                self.focus.focus(screens::history::TIMELINE);
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+                true
+            }
+            Event::Release {
+                x,
+                y,
+                button: Button::Left,
+            } => {
+                if !viewport.contains(x, y) {
+                    let held = tl.cancel();
+                    let left = tl.leave();
+                    if held || left {
+                        self.view.page_dirty = true;
+                        cx.request_redraw_all();
+                    }
+                    return held;
+                }
+                let o = tl.release(&layout, x, y);
+                if o == Outcome::Unused {
+                    return false;
+                }
+                if o == Outcome::Selected
+                    && let Some(key) = tl.selected_key().cloned()
+                {
+                    self.history_select(&key);
+                }
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -3817,7 +4040,8 @@ impl App for PurgeApp {
             && (self.force_event(cx, &event)
                 || self.assist_field_event(cx, &event)
                 || self.search_event(cx, &event)
-                || self.bar_event(cx, &event));
+                || self.bar_event(cx, &event)
+                || self.history_event(cx, &event));
         match event {
             _ if blocked || taken => {}
             Event::PointerMove { x, y } => self.pointer_move(cx, x, y),
@@ -3960,6 +4184,10 @@ impl App for PurgeApp {
         self.ctls = ctls;
         if self.script.is_some() && self.paint_check.is_none() {
             self.paint_check = Some(crate::paint::self_check(p));
+        }
+        if self.script.is_some() && self.hc && self.model.page == Page::History {
+            self.history_contrast_check =
+                Some(crate::script_steps::history_contrast_frame(self, p));
         }
         // The pointer was not followed over the page while it came in (`blocked`): what is
         // under it now is hot.

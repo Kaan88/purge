@@ -23,7 +23,7 @@ use crate::view::{DD_ALL, DD_RESTORE, View};
 
 pub(crate) mod assist;
 mod footprint;
-mod history;
+pub(crate) mod history;
 mod intake;
 mod leftovers;
 // UI-PAGES2: the bars of the History and Quarantine models.
