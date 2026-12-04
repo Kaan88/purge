@@ -3,11 +3,11 @@
 //! footer with Move, the wait for the Purge security prompt, the result and "Put back all". The
 //! model decides what is ticked and what may be moved; this file only shows it.
 
+use crate::bars::Pane;
 use mdshared_ui::gfx::{Face, Rect};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::pane::draw_row_fill;
-use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use purge_ui_model::info_bar::Severity as ModelSeverity;
 use purge_ui_model::leftovers::{LeftoversModel, LeftoversPhase, LeftoversRow, Look, text};
 
@@ -176,6 +176,15 @@ fn locker_choice(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
     let clip = ui.clip(view);
     card_lines(ui, x, y - off, w, "LockerOfferText", &lines);
     ui.p.restore(clip);
+    ui.scrollbar(
+        Pane::Left,
+        "leftovers-lockers-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 fn empty(ui: &mut Ui, l: &LeftoversModel, area: Rect) {
@@ -489,6 +498,15 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect) {
         y += h + 6.0;
     }
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Page,
+        "leftovers-result-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        v.page_content,
+        view.h,
+        off,
+        false,
+    );
     let mut list = vec![(
         id("UndoAllButton"),
         l.undo_text(),
@@ -1022,22 +1040,15 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     }
     ui.p.restore(old);
 
-    if let Some((track, thumb)) = scrollbar(
+    ui.scrollbar(
+        Pane::Left,
+        "leftovers-bar",
         Rect::new(view.x, view.y + 2.0, r.right() - 3.0 - view.x, view.h - 4.0),
         content,
         view.h,
         off,
-    ) {
-        draw_scrollbar_animated(
-            ui.p,
-            &pal,
-            ui.cx.anim(),
-            "leftovers-bar",
-            track,
-            thumb,
-            false,
-        );
-    }
+        false,
+    );
 }
 
 /// Why Purge thinks the selected item is a leftover, and what moving it means.

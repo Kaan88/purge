@@ -11,7 +11,6 @@ use mdshared_ui::overlay::{
     Bubble, DIALOG_FOOTER, DIALOG_PAD, DIALOG_RISE, Side, dialog_bounds, dialog_card,
     draw_backdrop_presence, draw_dialog_card,
 };
-use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
 use crate::rail::{Background, Card, RowState};
@@ -1139,14 +1138,15 @@ fn confirm(ui: &mut Ui, m: &Model, v: &mut View) {
     for c in &mut ui.ctls[first..] {
         c.rect = within(c.rect, body);
     }
-    if let Some((track, thumb)) = scrollbar(
+    ui.scrollbar(
+        crate::bars::Pane::Confirm,
+        "confirm-bar",
         Rect::new(body.right() - 6.0, body.y + 4.0, 3.0, body.h - 8.0),
         content,
         body.h,
         off,
-    ) {
-        draw_scrollbar_animated(ui.p, &pal, ui.cx.anim(), "confirm-bar", track, thumb, false);
-    }
+        false,
+    );
 
     // Ids of their own, not the WinUI template parts: the rig presses these by id and name, so
     // a "Not now" or "Uninstall" elsewhere in the window can never be taken for them.

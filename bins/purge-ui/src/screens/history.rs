@@ -9,6 +9,7 @@ use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::history::{HistoryChip, HistoryEntry, HistoryRow, HistorySession, text};
 
 use super::model_bars;
+use crate::bars::Pane;
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, within};
 use crate::view::View;
@@ -472,6 +473,20 @@ fn ops(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
         }
     }
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Left,
+        "history-bar",
+        Rect::new(
+            view.x,
+            view.y + 2.0,
+            list.right() - 3.0 - view.x,
+            view.h - 4.0,
+        ),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 fn op_row(ui: &mut Ui, m: &Model, hit: Rect, row: Rect, i: usize, s: &HistorySession, on: bool) {
@@ -745,6 +760,15 @@ fn detail(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         false,
     );
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Page,
+        "history-detail-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 /// One item "Show items" read: its tick box (only one that can be put back can be ticked), its

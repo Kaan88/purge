@@ -134,6 +134,9 @@ pub struct PurgeApp {
     pub focus: Focus<Id>,
     /// The controls the last frame declared.
     pub ctls: Vec<Ctl>,
+    /// The scrollbars the last frame drew, and the mouse on them (TK-4, `bars`).
+    pub bars_drawn: Vec<crate::bars::Drawn>,
+    pub bar_ptrs: crate::bars::Pointers,
     pub hover: Option<Id>,
     pub pressed: Option<Id>,
     /// The control the open overlay's focus scope started on (which dialog it was opened for).
@@ -299,6 +302,8 @@ impl PurgeApp {
             view,
             focus: Focus::new(),
             ctls: Vec::new(),
+            bars_drawn: Vec::new(),
+            bar_ptrs: crate::bars::Pointers::new(),
             hover: None,
             pressed: None,
             scope_start: None,
@@ -643,13 +648,13 @@ impl PurgeApp {
     }
 
     /// Lets go of every press in hand with no change where the pointer is: the button pressed,
-    /// the list's scroll thumb, the
+    /// every pane's scrollbar (its thumb or its paging track), the
     /// drop-downs, the palette (its rows, its scroll bar, its query box and the box's menu) and
     /// the search field (its drag and its menu). For a press the window lost, and a press passed
     /// over on a page coming in. True when anything was held.
     fn let_go(&mut self) -> bool {
         let mut ended = self.pressed.take().is_some();
-        ended |= self.view.list.drag.take().is_some();
+        ended |= self.bar_ptrs.cancel();
         for dd in DD_ALL {
             if let Some(d) = self.view.dds.get(dd) {
                 ended |= d.cancel();
@@ -665,6 +670,123 @@ impl PurgeApp {
         ended |= self.view.force_input.cancel() || dragging;
         ended |= self.view.assist.cancel();
         ended
+    }
+
+    /// Gives one event to the pointers of the scrollbars the last frame drew (TK-4,
+    /// `scroll::BarPointer`): a press on a thumb takes it and a drag moves the pane at once, a
+    /// press on a track pages it towards the press and, held, repeats on the bar's timer, and a
+    /// lost press, the window's focus going or a new scale let go. True when the event was a
+    /// bar's (`BarOutcome::over`): it reaches nothing under the bar, and the row under the
+    /// pointer is no longer hot. A bar is live while what it was drawn in takes the pointer: a
+    /// page's bars not while a dialog, the palette or a drop-down's menu is open over them, or
+    /// once the page it was drawn on is gone; the bars of what is open over the page while it
+    /// is (`Drawn::modal`). One that is not lets go of whatever it held.
+    fn bar_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        use crate::bars::Pane;
+        use mdshared_ui::viewport::Viewport;
+        if !matches!(
+            event,
+            Event::Press { .. }
+                | Event::Release { .. }
+                | Event::PointerMove { .. }
+                | Event::PointerLeave
+                | Event::Focus(false)
+                | Event::PressLost { .. }
+                | Event::Scale(_)
+        ) {
+            return false;
+        }
+        let popup = self.view.palette.is_some() || self.view.dds.open().is_some();
+        let overlay = self.overlay();
+        let page = self.model.page;
+        let mut taken = false;
+        for pane in Pane::ALL {
+            let drawn = self
+                .bars_drawn
+                .iter()
+                .rev()
+                .find(|d| d.pane == pane)
+                .copied();
+            let live = drawn.filter(|d| {
+                !popup
+                    && (if overlay {
+                        d.modal
+                    } else {
+                        !d.modal && d.page == page
+                    })
+            });
+            let ptr = self.bar_ptrs.get_mut(pane);
+            let Some(d) = live else {
+                if ptr.cancel() {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+                continue;
+            };
+            let scroll = pane_scroll(&mut self.view, pane);
+            let mut vp = Viewport::new((0.0, f64::from(d.content)), (0.0, f64::from(d.view)));
+            vp.offset.1 = scroll.target_f64();
+            let out = ptr.input_event(cx, &mut vp, d.bars, event);
+            if out.scrolled {
+                let to = vp.at().1;
+                if ptr.dragging().is_some() {
+                    scroll.jump_to(to, d.content, d.view);
+                } else {
+                    scroll.scroll_to(to, d.content, d.view);
+                }
+            }
+            if out.redraw() {
+                self.view.page_dirty = true;
+            }
+            taken |= out.over;
+        }
+        if taken && matches!(event, Event::PointerMove { .. }) {
+            // The pointer is on a bar (or drags one): nothing beneath it is hot.
+            if self.hover.is_some() || self.view.list.hot.is_some() {
+                self.hover = None;
+                self.view.list.hot = None;
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+            }
+            cx.set_cursor(Cursor::Default);
+        }
+        if taken && let Event::PointerMove { x, y } = event {
+            self.pointer = (*x, *y);
+        }
+        taken
+    }
+
+    /// Answers a bar's repeat timer (a held track pages again). True when `name` was one.
+    fn bar_timer(&mut self, cx: &mut Cx<'_, ()>, name: &str) -> bool {
+        use crate::bars::Pane;
+        use mdshared_ui::viewport::Viewport;
+        let Some(pane) = Pane::ALL.into_iter().find(|p| p.timer() == name) else {
+            return false;
+        };
+        let Some(d) = self
+            .bars_drawn
+            .iter()
+            .rev()
+            .find(|d| d.pane == pane)
+            .copied()
+        else {
+            self.bar_ptrs.get_mut(pane).cancel();
+            return true;
+        };
+        let scroll = pane_scroll(&mut self.view, pane);
+        let mut vp = Viewport::new((0.0, f64::from(d.content)), (0.0, f64::from(d.view)));
+        vp.offset.1 = scroll.target_f64();
+        let out = self
+            .bar_ptrs
+            .get_mut(pane)
+            .on_timer(cx, &mut vp, d.bars, name);
+        if out.scrolled {
+            scroll.scroll_to(vp.at().1, d.content, d.view);
+        }
+        if out.redraw() {
+            self.view.page_dirty = true;
+        }
+        true
     }
 
     /// Whether the force-remove dialog is the one shown (no other dialog over it).
@@ -1444,15 +1566,6 @@ impl PurgeApp {
             cx.set_cursor(p.cursor_at((x, y)).unwrap_or(Cursor::Default));
             return;
         }
-        if let Some(grip) = self.view.list.drag {
-            if let Some((track, thumb)) = self.view.list.bar {
-                let l = &mut self.view.list;
-                let to = scroll::offset_for_thumb(track, thumb.h, y - grip, l.content(), l.area.h);
-                l.scroll.jump_to(to, l.content(), l.area.h);
-                cx.request_redraw_all();
-            }
-            return;
-        }
         if let Some(open) = self.view.dds.open()
             && let Some(d) = self.view.dds.get(open)
             && d.pointer(x, y)
@@ -1482,23 +1595,12 @@ impl PurgeApp {
         } else {
             None
         };
-        let bar = over_list
-            && self
-                .view
-                .list
-                .bar
-                .is_some_and(|(track, _)| x >= track.x - 4.0);
-        if hover != self.hover || row != self.view.list.hot || bar != self.view.list.bar_hot {
-            if row != self.view.list.hot
-                || bar != self.view.list.bar_hot
-                || self.on_page(hover)
-                || self.on_page(self.hover)
-            {
+        if hover != self.hover || row != self.view.list.hot {
+            if row != self.view.list.hot || self.on_page(hover) || self.on_page(self.hover) {
                 self.view.page_dirty = true;
             }
             self.hover = hover;
-            self.view.list.hot = if bar { None } else { row };
-            self.view.list.bar_hot = bar;
+            self.view.list.hot = row;
             cx.request_redraw_all();
         }
         cx.set_cursor(match hit {
@@ -1554,20 +1656,8 @@ impl PurgeApp {
     }
 
     fn press_list(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
+        // A press on the list's scrollbar was the bar's (`bar_event`), before this.
         let l = &mut self.view.list;
-        if let Some((track, thumb)) = l.bar
-            && x >= track.x - 4.0
-        {
-            if thumb.contains(x, y) || (y >= thumb.y && y <= thumb.bottom()) {
-                l.drag = Some(y - thumb.y);
-            } else {
-                // A press on the track goes a page towards it.
-                let page = l.area.h - l.row_h;
-                let by = if y < thumb.y { -page } else { page };
-                l.scroll.scroll_by(by, l.content(), l.area.h);
-            }
-            return;
-        }
         let mods = self.fake_mods.unwrap_or(cx.mods());
         match l.row_at(x, y) {
             Some(row) => {
@@ -1592,7 +1682,6 @@ impl PurgeApp {
             let o = p.pointer_release((x, y), cx.now(), gfx);
             return self.palette_outcome(cx, o);
         }
-        self.view.list.drag = None;
         let Some(pressed) = self.pressed.take() else {
             return;
         };
@@ -2978,6 +3067,9 @@ impl App for PurgeApp {
         if name == MCP_BRIDGE_RETRY_TIMER {
             return self.pump(cx);
         }
+        if self.bar_timer(cx, name) {
+            return;
+        }
         if self.assist_timer(cx, name) {
             return;
         }
@@ -3032,10 +3124,13 @@ impl App for PurgeApp {
         };
         // The search field's input sees every event first, wherever it happened: a press
         // elsewhere is what ends its drag and closes its menu.
+        // Then the scrollbars: a press on one, and everything while one is held, is the bar's
+        // and reaches nothing under it (TK-4).
         let taken = !blocked
             && (self.force_event(cx, &event)
                 || self.assist_field_event(cx, &event)
-                || self.search_event(cx, &event));
+                || self.search_event(cx, &event)
+                || self.bar_event(cx, &event));
         match event {
             _ if blocked || taken => {}
             Event::PointerMove { x, y } => self.pointer_move(cx, x, y),
@@ -3045,7 +3140,6 @@ impl App for PurgeApp {
                 if self.hover.is_some() || self.view.list.hot.is_some() {
                     self.hover = None;
                     self.view.list.hot = None;
-                    self.view.list.bar_hot = false;
                     cx.request_redraw_all();
                 }
             }
@@ -3130,6 +3224,11 @@ impl App for PurgeApp {
         self.focus.begin_frame();
         let switching = self.view.page_tx.running();
         let look = self.look_at(size.0);
+        self.view.list.bar_held = self
+            .bar_ptrs
+            .get(crate::bars::Pane::Programs)
+            .held()
+            .is_some();
         let ctls = {
             let mut ui = Ui {
                 p: &mut *p,
@@ -3144,8 +3243,12 @@ impl App for PurgeApp {
                 pressed: self.pressed,
                 modal: false,
                 size,
+                bars: Vec::new(),
+                bar_active: self.bar_ptrs.active(),
+                page: self.model.page,
             };
             screens::draw(&mut ui, &self.model, &mut self.view);
+            self.bars_drawn = std::mem::take(&mut ui.bars);
             ui.ctls
         };
         self.focus.end_frame();
@@ -3327,5 +3430,18 @@ impl PurgeApp {
                 keys
             }
         }
+    }
+}
+
+/// The offset a pane's scrollbar moves (`bars::Pane`).
+fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScroll {
+    use crate::bars::Pane;
+    match pane {
+        Pane::Programs => &mut v.list.scroll,
+        Pane::Left => &mut v.left_scroll,
+        Pane::Page => &mut v.page_scroll,
+        Pane::Confirm => &mut v.confirm_scroll,
+        Pane::AssistCards => &mut v.assist.cards,
+        Pane::AssistModal => &mut v.assist.modal,
     }
 }

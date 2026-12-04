@@ -293,9 +293,61 @@ pub struct Ui<'a, 'p, 'c> {
     pub modal: bool,
     /// The window, logical px.
     pub size: (f32, f32),
+    /// The scrollbars this frame draws, for the pointer (`bars`).
+    pub bars: Vec<crate::bars::Drawn>,
+    /// Which panes' bars are hovered or held, by `bars::Pane::ALL`'s order.
+    pub bar_active: [bool; 6],
+    /// The page this frame draws.
+    pub page: crate::model::Page,
 }
 
 impl Ui<'_, '_, '_> {
+    /// Draws the scrollbar of `pane` for the view `area` (`scroll::scrollbar`: the track along
+    /// its right edge) of `content` scrolled to `offset`, and records it for the pointer (TK-4):
+    /// its thumb drags and its track pages. Thin at rest and wider while hovered or held, its
+    /// motion named `anim` in the animator; `wide` draws it wide always (the assistant's cards
+    /// and dialog). Nothing when everything fits.
+    #[allow(clippy::too_many_arguments)] // the pane, its look, and scroll::scrollbar's four
+    pub fn scrollbar(
+        &mut self,
+        pane: crate::bars::Pane,
+        anim: &'static str,
+        area: Rect,
+        content: f32,
+        view: f32,
+        offset: f32,
+        wide: bool,
+    ) -> Option<(Rect, Rect)> {
+        let bar = mdshared_ui::scroll::scrollbar(area, content, view, offset)?;
+        let (track, thumb) = bar;
+        let active = self.bar_active[crate::bars::Pane::ALL
+            .iter()
+            .position(|p| *p == pane)
+            .unwrap_or(0)];
+        if wide {
+            mdshared_ui::scroll::draw_scrollbar(self.p, &self.pal, track, thumb, true);
+        } else {
+            mdshared_ui::scroll::draw_scrollbar_animated(
+                self.p,
+                &self.pal,
+                self.cx.anim(),
+                anim,
+                track,
+                thumb,
+                active,
+            );
+        }
+        self.bars.push(crate::bars::Drawn {
+            pane,
+            bars: (Some(bar), None),
+            content,
+            view,
+            modal: self.modal,
+            page: self.page,
+        });
+        Some(bar)
+    }
+
     // -- declaring controls --
 
     /// Declares a control: it takes the pointer where `rect` is, and the keyboard when

@@ -20,11 +20,11 @@
 //! pretends: a row whose subject this version does not let the user change says so and stays as
 //! it is (DECISIONS 2026-11-24, "nothing on screen may pretend").
 
+use crate::bars::Pane;
 use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
 use mdshared_ui::gfx::{Face, Rect};
 use mdshared_ui::overlay::draw_keycaps;
-use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
 use crate::look::{Choice, Preset, ThemeChoice};
@@ -250,7 +250,6 @@ fn parts(m: &Model) -> Vec<Part> {
 }
 
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
-    let pal = ui.pal;
     let lk = ui.look;
     let left = content.x + lk.margin;
     let room = content.w - 2.0 * lk.margin;
@@ -352,22 +351,15 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     }
     ui.p.restore(old);
 
-    if let Some((track, thumb)) = scrollbar(
+    ui.scrollbar(
+        Pane::Page,
+        "settings-bar",
         Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
         total,
         view.h,
         off,
-    ) {
-        draw_scrollbar_animated(
-            ui.p,
-            &pal,
-            ui.cx.anim(),
-            "settings-bar",
-            track,
-            thumb,
-            false,
-        );
-    }
+        false,
+    );
 }
 
 /// A part's height under its label, `w` wide.

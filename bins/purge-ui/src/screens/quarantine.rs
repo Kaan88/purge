@@ -13,6 +13,7 @@ use purge_ui_model::leftovers::format_size;
 use purge_ui_model::vault::{VaultBarAction, VaultBatch, VaultChip, VaultItem, WARN_DAYS, text};
 
 use super::model_bars;
+use crate::bars::Pane;
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, within};
 use crate::view::View;
@@ -683,6 +684,15 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
     }
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Page,
+        "vault-side-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 /// The "Delete now" choice (the WinUI flyout), under the cleanup's buttons: what it deletes, the

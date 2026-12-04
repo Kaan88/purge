@@ -27,13 +27,12 @@ pub struct ListView {
     pub count: usize,
     /// The offset the last frame drew at.
     pub offset: f32,
-    /// The scrollbar's track and thumb, as last drawn.
+    /// The scrollbar's track and thumb, as last drawn (its pointer: `bars::Pane::Programs`).
     pub bar: Option<(Rect, Rect)>,
-    /// The thumb is held: how far below its top.
-    pub drag: Option<f32>,
+    /// The scrollbar is held (its thumb dragged or its track paging): no row is hot meanwhile.
+    pub bar_held: bool,
     /// The row under the pointer.
     pub hot: Option<usize>,
-    pub bar_hot: bool,
 }
 
 impl ListView {
@@ -45,9 +44,8 @@ impl ListView {
             count: 0,
             offset: 0.0,
             bar: None,
-            drag: None,
+            bar_held: false,
             hot: None,
-            bar_hot: false,
         }
     }
 

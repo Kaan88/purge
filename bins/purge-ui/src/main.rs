@@ -15,6 +15,7 @@ use mdshared_ui::host::{self, Config};
 use mdshared_ui::platform;
 
 mod app;
+mod bars;
 mod clock;
 mod flow;
 // UI-FULLFROST.

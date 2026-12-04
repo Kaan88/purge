@@ -11,7 +11,7 @@ own and the section here gets the revision that closed it.
 | TK-1 | A fixed list of font files instead of the system's font collection | The broker's toolkit consent dialog (M3_DESIGN 8.3, review B1) | **Closed at `aff4312`** (toolkit PR #80, 2026-11-28); used by the broker's dialog since the pin moved there. The toolkit dialog is still not the default: M3_DESIGN 8.3, "Before the toolkit dialog can be the default" |
 | TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | **Closed at `56dbab1`** (toolkit PR #218); Purge's sidebar is the toolkit's `rail::Rail` (model, layout, keys, animated width, tips' words, tab list). Its drawing is still Purge's: `Rail::draw` differs from mockup rev 4 in the points listed under "Closed at `56dbab1`" below |
 | TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | **Closed at `56dbab1`** (toolkit PR #217, merged at `d9b4e7c`); Purge's own glyph seam and its five constants are gone |
-| TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | Open. Geometry and drawing exist at the pin; the pointer model does not, at either revision |
+| TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | **Closed at `56dbab1`** (toolkit PR #220) as `scroll::BarPointer`; every scrollbar Purge draws takes the mouse through it (`bins/purge-ui/src/bars.rs`) |
 | TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | Open. Missing at `f70174e` and `f43818d` |
 | TK-6 | Keyboard and automation reach of rows that are scrolled out of view | Leftovers, History, Settings, assistant cards (plan step 8; UI audit P1 20, table row 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
 | TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | Open for the header tick. The styled header **exists at `f43818d`, needs only the pin move** |
@@ -423,6 +423,31 @@ On `ScrollArea`, additive:
 3. Alt+Tab in mid-drag ends the drag (`PressLost`); the next move does not scroll.
 4. A press on the bar never reaches the row beneath; a press beside the bar still does.
 5. Works for both axes and inside a card with a 12 DIP radius without drawing over the corner.
+
+### Closed at `56dbab1`
+
+The toolkit's PR #220 (`ed64ed7`, in the pin `56dbab1`; notes in its `docs/features/tk4-scrollbar-pointer.md`) puts the
+model beside the geometry rather than on `ScrollArea` alone, since Purge's panes are not `ScrollArea`s:
+`scroll::BarPointer` drives any pair of bars (`press`, `pointer_move`, `release`, `other_press`, `leave`, `cancel`,
+`tick`, `deadline`; with `host`, `input_event` and `on_timer`), answering `BarOutcome { over, changed, scrolled }`;
+`ScrollArea` wraps it. A track press pages by the view and, held, repeats after 200 ms every 50 ms until the thumb
+reaches the pointer; `Focus(false)`, `PressLost` and `Scale` let go.
+
+How Purge uses it (`bins/purge-ui/src/bars.rs`, `Ui::scrollbar`, `PurgeApp::bar_event`, `bar_timer`):
+
+- Every pane draws its bar through `Ui::scrollbar`, which draws it as before and records where it is. The panes: the
+  programs list, the leftover groups, Settings, the uninstall confirmation's body, the assistant's cards and its
+  dialog's body, which drew bars before; and the history list and detail, the quarantine detail, the leftovers result
+  card and the close-lockers offers, which scrolled with the wheel and keys but drew no bar, and now draw the same thin
+  bar while their content is taller than their view.
+- The window gives every pointer event to the bars' pointers (one each, with a timer each) after the text fields'
+  inputs and before anything on the page; an event a bar takes (`over`) goes no further, and the row under the
+  pointer loses its hover. A page's bars are live while nothing is open over them and their page is shown; a
+  dialog's while it is open. Others let go.
+- A thumb drag puts the pane's `SmoothScroll` at the place at once (`jump_to`); a track page glides as the wheel does
+  (`scroll_to`). `PurgeApp::let_go` cancels every bar.
+- The programs list's own drag and track paging (a press within 4 DIP of the track, a page of the view less a row)
+  are gone: its bar is the toolkit's like the rest (a page is now the whole view).
 
 ## TK-5: UI Automation nodes for open menus, drop-down lists and result lists
 

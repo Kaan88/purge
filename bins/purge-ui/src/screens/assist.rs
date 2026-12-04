@@ -1,11 +1,12 @@
 //! The Assistant card, the Leftovers pane and its private request/outbox dialogs.
 
 use mdshared_ui::gfx::{Face, Rect, Wrap};
-use mdshared_ui::scroll::{SmoothScroll, draw_scrollbar, scrollbar};
+use mdshared_ui::scroll::SmoothScroll;
 use mdshared_ui::seltext::{LongText, SelectableText};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit, FieldInput, TextField};
 use purge_ui_model::assist::{AssistMode, Card, PaneState, Preset, text};
 
+use crate::bars::Pane;
 use crate::link::assist::{AssistantUi, Dialog, test_ready};
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id};
@@ -742,7 +743,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
         cy += h + 6.0;
     }
     ui.p.restore(old);
-    bar(ui, cards, total, off);
+    bar(ui, Pane::AssistCards, cards, total, off);
     let aw = ui.button_w(text::ASK_BUTTON, None);
     field(
         ui,
@@ -773,10 +774,10 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
     ui.p.restore(clip);
 }
 
-fn bar(ui: &mut Ui, area: Rect, total: f32, off: f32) {
-    if let Some((track, thumb)) = scrollbar(area, total, area.h, off) {
-        draw_scrollbar(ui.p, &ui.pal, track, thumb, true);
-    }
+/// The assistant's cards' or dialog's scrollbar, drawn wide (TK-4: its thumb drags and its
+/// track pages).
+fn bar(ui: &mut Ui, pane: Pane, area: Rect, total: f32, off: f32) {
+    ui.scrollbar(pane, "assist-bar", area, total, area.h, off, true);
 }
 
 pub fn dialog_title(a: &AssistantUi) -> String {
@@ -945,7 +946,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                         }
                     }
                     ui.p.restore(old);
-                    bar(ui, body, v.modal_height, off);
+                    bar(ui, Pane::AssistModal, body, v.modal_height, off);
                 }
                 buttons.push((
                     id("ClearOutboxButton"),
@@ -1068,5 +1069,5 @@ fn dialog_text(
         }
     }
     ui.p.restore(old);
-    bar(ui, area, v.modal_height, offset);
+    bar(ui, Pane::AssistModal, area, v.modal_height, offset);
 }

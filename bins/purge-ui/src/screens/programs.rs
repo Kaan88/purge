@@ -1,5 +1,6 @@
 //! The Programs page: the tabs and tools, the list and the details pane.
 
+use crate::bars::Pane;
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
@@ -9,7 +10,6 @@ use mdshared_ui::glyph;
 use mdshared_ui::link::LINK_H;
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::rows::Rows;
-use mdshared_ui::scroll::draw_scrollbar_animated;
 use mdshared_ui::segments::{self, SEGMENT_H, draw_selector_animated};
 use mdshared_ui::table::{self, Align, HeaderHit, Sort};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
@@ -431,24 +431,16 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     }
     ui.p.restore(old);
 
-    v.list.bar = rows.thumb(Rect::new(
-        view.x,
-        view.y + 2.0,
-        r.right() - 3.0 - view.x,
-        view.h - 4.0,
-    ));
-    if let Some((track, thumb)) = v.list.bar {
-        let active = v.list.bar_hot || v.list.drag.is_some();
-        draw_scrollbar_animated(
-            ui.p,
-            &pal,
-            ui.cx.anim(),
-            "programs-bar",
-            track,
-            thumb,
-            active,
-        );
-    }
+    // The list's scrollbar: its thumb drags and its track pages (TK-4, `bars`).
+    v.list.bar = ui.scrollbar(
+        Pane::Programs,
+        "programs-bar",
+        Rect::new(view.x, view.y + 2.0, r.right() - 3.0 - view.x, view.h - 4.0),
+        rows.content(),
+        rows.view,
+        rows.clamp_scroll(rows.scroll),
+        false,
+    );
 }
 
 /// What a program is expected to leave, as a chip's words and tone.
@@ -500,7 +492,7 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
     };
     let selected = pr.sel.contains(i);
     let body = Rect::new(row.x, row.y + 1.0, row.w - 6.0, row.h - 2.0);
-    let hot = v.list.hot == Some(i) && v.list.drag.is_none();
+    let hot = v.list.hot == Some(i) && !v.list.bar_held;
     draw_row_fill(ui.p, &pal, body, hot, false, selected);
     let cell = |k: usize| v.table.cell(row, k);
 

@@ -53,6 +53,18 @@ fn row_middle(app: &PurgeApp, row: usize) -> (f32, f32) {
     (r.x + 220.0, r.cy())
 }
 
+/// The scrollbar `pane` the last frame drew on the page shown, its track and thumb.
+fn page_bar(
+    app: &PurgeApp,
+    pane: crate::bars::Pane,
+) -> Option<(
+    crate::bars::Drawn,
+    (mdshared_ui::gfx::Rect, mdshared_ui::gfx::Rect),
+)> {
+    let d = app.bars_drawn.iter().rev().find(|d| d.pane == pane)?;
+    Some((*d, d.bars.0?))
+}
+
 /// A press of `button` at `x, y` after a move there, as the host sends it.
 fn press_at(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, x: f32, y: f32, button: Button) {
     app.event(cx, Event::PointerMove { x, y });
@@ -775,7 +787,14 @@ pub fn steps() -> Vec<Step> {
                 };
                 press_at(app, cx, thumb.cx(), thumb.cy(), Button::Left);
                 let l = &app.view.list;
-                app.note = format!("{} {}", l.drag.is_some(), l.scroll.target());
+                app.note = format!(
+                    "{} {}",
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .dragging()
+                        .is_some(),
+                    l.scroll.target()
+                );
                 app.event(
                     cx,
                     Event::PressLost {
@@ -797,7 +816,13 @@ pub fn steps() -> Vec<Step> {
                     held == "true",
                     format!("the thumb was not held: {}", app.note),
                 )?;
-                want(l.drag.is_none(), "the thumb is still held")?;
+                want(
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .held()
+                        .is_none(),
+                    "the thumb is still held",
+                )?;
                 let after = l.scroll.target().to_string();
                 want(
                     after == before,
@@ -818,7 +843,14 @@ pub fn steps() -> Vec<Step> {
                 };
                 press_at(app, cx, thumb.cx(), thumb.cy(), Button::Left);
                 let l = &app.view.list;
-                app.note = format!("{} {}", l.drag.is_some(), l.scroll.target());
+                app.note = format!(
+                    "{} {}",
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .dragging()
+                        .is_some(),
+                    l.scroll.target()
+                );
                 app.press_key(cx, KeyName::Char('2'), CTRL);
                 app.event(
                     cx,
@@ -840,7 +872,13 @@ pub fn steps() -> Vec<Step> {
                     app.model.page == Page::Pipeline,
                     format!("Ctrl+2 went to {:?}", app.model.page),
                 )?;
-                want(l.drag.is_none(), "the thumb is still held")?;
+                want(
+                    app.bar_ptrs
+                        .get(crate::bars::Pane::Programs)
+                        .held()
+                        .is_none(),
+                    "the thumb is still held",
+                )?;
                 let after = l.scroll.target().to_string();
                 want(
                     after == before,
@@ -1901,6 +1939,127 @@ pub fn steps() -> Vec<Step> {
                 Ok(about)
             },
             settle: 700,
+        },
+        // TK-4: the Settings pane's scrollbar takes the mouse (docs/UI_TODO.md user finding 4).
+        Step {
+            name: "bars-settings-thumb-drag",
+            act: |app, cx| {
+                use crate::bars::Pane;
+                let Some((d, (track, thumb))) = page_bar(app, Pane::Page) else {
+                    app.note = "no bar".to_string();
+                    return;
+                };
+                let before = app.view.page_scroll.target();
+                press_at(app, cx, thumb.cx(), thumb.cy(), Button::Left);
+                let held = app.bar_ptrs.get(Pane::Page).dragging().is_some();
+                let pressed = app.pressed;
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: thumb.cx(),
+                        y: thumb.cy() + 60.0,
+                    },
+                );
+                let moved = app.view.page_scroll.target();
+                // Far off the bar, and off the window: the drag goes on.
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: thumb.cx() + 2000.0,
+                        y: thumb.cy() + 60.0,
+                    },
+                );
+                let outside = app.view.page_scroll.target();
+                release_at(app, cx, thumb.cx() + 2000.0, thumb.cy() + 60.0);
+                let want = 60.0 / (track.h - thumb.h) * (d.content - d.view);
+                app.note = format!(
+                    "{held} {} {before} {moved} {outside} {want} {}",
+                    pressed.is_none(),
+                    app.bar_ptrs.get(Pane::Page).held().is_none()
+                );
+            },
+            check: |app| {
+                let f: Vec<&str> = app.note.split(' ').collect();
+                want(f.len() == 7, format!("no drag: {}", app.note))?;
+                want(f[0] == "true", "the thumb was not taken")?;
+                want(f[1] == "true", "the press reached what is under the bar")?;
+                let n = |k: usize| f[k].parse::<f32>().unwrap_or(f32::NAN);
+                want(
+                    ((n(3) - n(2)) - n(5)).abs() <= 1.0,
+                    format!("60 px of thumb moved {} of {}", n(3) - n(2), n(5)),
+                )?;
+                want(n(4) == n(3), "the drag stopped off the window")?;
+                want(f[6] == "true", "the release did not let go")?;
+                Ok(format!("{} px of the page for 60 of thumb", n(3) - n(2)))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "bars-settings-top",
+            act: |app, _| {
+                app.view.page_scroll = mdshared_ui::scroll::SmoothScroll::new();
+            },
+            check: |app| {
+                want(app.view.page_scroll.target() == 0.0, "not at the top")?;
+                Ok("at the top".to_string())
+            },
+            settle: 300,
+        },
+        Step {
+            name: "bars-settings-track-page",
+            act: |app, cx| {
+                use crate::bars::Pane;
+                let Some((d, (track, thumb))) = page_bar(app, Pane::Page) else {
+                    app.note = "no bar".to_string();
+                    return;
+                };
+                let y = (thumb.bottom() + 6.0).min(track.bottom() - 2.0);
+                press_at(app, cx, track.cx(), y, Button::Left);
+                let paged = app.view.page_scroll.target();
+                let repeats = app.bar_ptrs.get(Pane::Page).deadline().is_some();
+                // Alt+Tab with the track held: the repeat ends and the move after scrolls nothing.
+                app.event(
+                    cx,
+                    Event::PressLost {
+                        button: Button::Left,
+                    },
+                );
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: track.cx(),
+                        y: y + 100.0,
+                    },
+                );
+                app.note = format!(
+                    "{paged} {} {repeats} {} {}",
+                    d.view,
+                    app.bar_ptrs.get(Pane::Page).deadline().is_none(),
+                    app.view.page_scroll.target()
+                );
+            },
+            check: |app| {
+                let f: Vec<&str> = app.note.split(' ').collect();
+                want(f.len() == 5, format!("no page: {}", app.note))?;
+                let n = |k: usize| f[k].parse::<f32>().unwrap_or(f32::NAN);
+                want(
+                    n(0) > 0.0 && n(0) <= n(1),
+                    format!("one track press paged to {} (a view is {})", n(0), n(1)),
+                )?;
+                want(f[2] == "true", "the held track set no repeat")?;
+                want(f[3] == "true", "the lost press left the repeat on")?;
+                want(n(4) == n(0), "the move after the lost press scrolled")?;
+                Ok(format!("paged {} of a {} view", n(0), n(1)))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "bars-settings-back-to-top",
+            act: |app, _| {
+                app.view.page_scroll = mdshared_ui::scroll::SmoothScroll::new();
+            },
+            check: ok,
+            settle: 300,
         },
         Step {
             // UI-FULLFROST: the backdrop's two rows took the room the tick rules had at the
