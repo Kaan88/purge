@@ -19,7 +19,7 @@ pub enum Pane {
     /// The programs list (`View::list`).
     Programs,
     /// A page's list (`View::left_scroll`): the leftover groups, the history list, the
-    /// close-lockers offers.
+    /// quarantine's cleanups, the close-lockers offers.
     Left,
     /// A page's second pane (`View::page_scroll`): Settings, a history or quarantine detail, the
     /// leftovers result card.

@@ -424,6 +424,15 @@ fn batches(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
         batch_row(ui, m, within(row, view), row, i, Some(i) == selected);
     }
     ui.p.restore(old);
+    ui.scrollbar(
+        Pane::Left,
+        "vault-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        content,
+        view.h,
+        off,
+        false,
+    );
 }
 
 fn batch_row(ui: &mut Ui, m: &Model, hit: Rect, row: Rect, i: usize, on: bool) {
