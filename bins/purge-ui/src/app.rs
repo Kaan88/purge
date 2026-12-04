@@ -696,25 +696,9 @@ impl PurgeApp {
         ) {
             return false;
         }
-        let popup = self.view.palette.is_some() || self.view.dds.open().is_some();
-        let overlay = self.overlay();
-        let page = self.model.page;
         let mut taken = false;
         for pane in Pane::ALL {
-            let drawn = self
-                .bars_drawn
-                .iter()
-                .rev()
-                .find(|d| d.pane == pane)
-                .copied();
-            let live = drawn.filter(|d| {
-                !popup
-                    && (if overlay {
-                        d.modal
-                    } else {
-                        !d.modal && d.page == page
-                    })
-            });
+            let live = self.live_bar(pane);
             let ptr = self.bar_ptrs.get_mut(pane);
             let Some(d) = live else {
                 if ptr.cancel() {
@@ -756,21 +740,42 @@ impl PurgeApp {
         taken
     }
 
-    /// Answers a bar's repeat timer (a held track pages again). True when `name` was one.
+    /// The bar of `pane` the last frame drew, while it is live (`bar_event`): not under the
+    /// palette or a drop-down's menu, a page's bar only while no dialog is over it and its page
+    /// is still the one shown, a dialog's only while a dialog is open.
+    fn live_bar(&self, pane: crate::bars::Pane) -> Option<crate::bars::Drawn> {
+        let popup = self.view.palette.is_some() || self.view.dds.open().is_some();
+        let overlay = self.overlay();
+        let page = self.model.page;
+        self.bars_drawn
+            .iter()
+            .rev()
+            .find(|d| d.pane == pane)
+            .copied()
+            .filter(|d| {
+                !popup
+                    && (if overlay {
+                        d.modal
+                    } else {
+                        !d.modal && d.page == page
+                    })
+            })
+    }
+
+    /// Answers a bar's repeat timer (a held track pages again). True when `name` was one. A
+    /// bar no longer live (`live_bar`: a popup or dialog opened, or the page changed while the
+    /// track was held) lets go instead of paging what is now there.
     fn bar_timer(&mut self, cx: &mut Cx<'_, ()>, name: &str) -> bool {
         use crate::bars::Pane;
         use mdshared_ui::viewport::Viewport;
         let Some(pane) = Pane::ALL.into_iter().find(|p| p.timer() == name) else {
             return false;
         };
-        let Some(d) = self
-            .bars_drawn
-            .iter()
-            .rev()
-            .find(|d| d.pane == pane)
-            .copied()
-        else {
-            self.bar_ptrs.get_mut(pane).cancel();
+        let Some(d) = self.live_bar(pane) else {
+            if self.bar_ptrs.get_mut(pane).cancel() {
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+            }
             return true;
         };
         let scroll = pane_scroll(&mut self.view, pane);
@@ -2947,10 +2952,13 @@ impl PurgeApp {
                 }
             }
             a11y::Request::Expand(node) | a11y::Request::Collapse(node) => {
+                // UIA's ExpandCollapse asks for a state, not a toggle: an Expand of what is
+                // already open (or a Collapse of what is shut) does nothing.
+                let expand = matches!(req, a11y::Request::Expand(_));
                 if let Some(c) = find(self, node) {
                     match c.role {
-                        Role::Expander(_) => self.activate(cx, c.id),
-                        Role::Combo { open, .. } => {
+                        Role::Expander(open) if open != expand => self.activate(cx, c.id),
+                        Role::Combo { open, .. } if open != expand => {
                             if let Some(d) = self.view.dds.get(c.id) {
                                 if open {
                                     d.close();
