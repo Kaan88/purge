@@ -2897,7 +2897,7 @@ impl PurgeApp {
         // (TK-5). The host's tree is the one an assistive technology was last given; the walk
         // sends its actions with none connected, when that tree is the first frame's, so it
         // relies on the refusals below and in `popup_request` alone.
-        if self.script.is_none() && !cx.accessibility_accepts(req.node()) {
+        if !self.scripted && !cx.accessibility_accepts(req.node()) {
             return;
         }
         if self.popup_request(cx, &req) {

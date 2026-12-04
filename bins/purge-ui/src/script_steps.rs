@@ -707,11 +707,19 @@ pub fn steps() -> Vec<Step> {
         },
         // TK-5: the palette's rows and a drop-down's options are nodes a client chooses from.
         Step {
+            name: "palette-open-for-automation",
+            act: |app, _| app.open_palette(),
+            check: |app| {
+                want(app.view.palette.is_some(), "no palette")?;
+                Ok("the palette is open over History".to_string())
+            },
+            settle: 400,
+        },
+        Step {
             name: "palette-row-by-automation",
             act: |app, cx| {
-                // The palette open over History: a rail tab behind it is refused, and its
-                // "Programs" row, invoked, runs as Enter on it does.
-                app.open_palette();
+                // The palette open (and drawn) over History: a rail tab behind it is refused,
+                // and its "Programs" row, invoked, runs as Enter on it does.
                 let settings = app.view.rail.a11y_node(crate::rail::LIST_AUTHOR, 3);
                 let row = a11y::item_id(a11y::id("CommandPaletteResults"), 0);
                 for node in [settings.unwrap_or(row), row] {
@@ -3650,25 +3658,43 @@ fn shell_steps() -> Vec<Step> {
             settle: 600,
         },
         Step {
-            name: "shell-collapse-left-right",
+            name: "shell-collapse-left",
             act: |app, cx| {
                 // The collapse control is an expander: Left folds the sidebar, Right opens it
-                // (as before TK-2); the arrows' walk along the rows does not take them.
+                // (as before TK-2); the arrows' walk along the rows does not take them. What
+                // the user had chosen is kept in the note and put back after Right.
                 let kept = app.model.prefs.sidebar_icons;
                 app.focus.focus(crate::screens::NAV_COLLAPSE);
                 app.press_key(cx, KeyName::Left, NONE);
-                let folded = app.model.prefs.sidebar_icons;
-                app.press_key(cx, KeyName::Right, NONE);
-                let opened = app.model.prefs.sidebar_icons;
-                app.model.prefs.sidebar_icons = kept;
-                app.note = format!("{folded:?} {opened:?}");
+                app.note = format!("{kept:?}");
             },
             check: |app| {
                 want(
-                    app.note == "Some(true) Some(false)",
-                    format!("Left, Right: {}", app.note),
+                    app.model.prefs.sidebar_icons == Some(true),
+                    "Left did not fold the sidebar",
                 )?;
-                Ok("Left folds, Right opens".to_string())
+                Ok("Left folds".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "shell-collapse-right",
+            act: |app, cx| {
+                let kept = match app.note.as_str() {
+                    "Some(true)" => Some(true),
+                    "Some(false)" => Some(false),
+                    _ => None,
+                };
+                app.press_key(cx, KeyName::Right, NONE);
+                app.note = format!("{:?}", app.model.prefs.sidebar_icons);
+                app.model.prefs.sidebar_icons = kept;
+            },
+            check: |app| {
+                want(
+                    app.note == "Some(false)",
+                    format!("Right left the sidebar at {}", app.note),
+                )?;
+                Ok("Right opens".to_string())
             },
             settle: 600,
         },
