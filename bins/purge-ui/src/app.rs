@@ -17,6 +17,7 @@ use mdshared_ui::host::{App, Button, Cx, Event, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::palette::{Entry, Outcome as PaletteOutcome, Palette as CommandPalette};
 use mdshared_ui::platform;
+use mdshared_ui::rail::Outcome as RailOutcome;
 use mdshared_ui::rows::Nav;
 use mdshared_ui::scroll;
 use mdshared_ui::segments;
@@ -542,8 +543,9 @@ impl PurgeApp {
         }
         let (w, h) = cx.size();
         let lk = self.look_at(w);
+        let rail_w = self.view.shown_rail.unwrap_or(lk.rail_w);
         // The page's part of the content card: the status strip under it is chrome.
-        x >= lk.rail_w && y >= lk.title_h && x < w && y < h - screens::STRIP_H
+        x >= rail_w && y >= lk.title_h && x < w && y < h - screens::STRIP_H
     }
 
     /// Whether the page the switch lays declared `id` (no switch: no page held).
@@ -1830,27 +1832,35 @@ impl PurgeApp {
                     self.activate(cx, c.id);
                 }
             }
-            Role::Tab(_) => {
-                // The sidebar (TK-2 seam): Up, Down, Home and End move along it, Enter or Space
-                // opens the page.
-                use crate::rail::Step;
-                let step = match name {
-                    KeyName::Up => Some(Step::Up),
-                    KeyName::Down => Some(Step::Down),
-                    KeyName::Home => Some(Step::Home),
-                    KeyName::End => Some(Step::End),
-                    _ => None,
-                };
-                let rail = screens::rail(&self.model, self.look_at(cx.size().0).rail_icons);
-                match step.and_then(|s| rail.step(c.id.0, s)) {
-                    Some(to) => {
+            // The sidebar (TK-2): Up, Down, Home and End move along its rows, the collapse row
+            // last, without wrapping and without choosing (`Rail::key`); Enter or Space opens the
+            // page, or collapses, as a click does.
+            Role::Tab(_) | Role::Expander(_) if crate::rail::row_of(c.id).is_some() => {
+                if matches!(
+                    name,
+                    KeyName::Up | KeyName::Down | KeyName::Home | KeyName::End
+                ) && plain
+                {
+                    let rail = &mut self.view.rail;
+                    rail.focus(crate::rail::row_of(c.id));
+                    let to = (rail.key(&name) == RailOutcome::Moved)
+                        .then(|| rail.focused())
+                        .flatten()
+                        .and_then(crate::rail::ctl_of);
+                    rail.focus(None);
+                    if let Some(to) = to.filter(|to| *to != c.id) {
                         // The keyboard moved it: the ring (and a collapsed row's label) shows.
-                        self.focus.focus(id(to));
+                        self.focus.focus(to);
                         self.focus.key_used();
                         self.view.rail_tip_hidden = None;
                     }
-                    None if press => self.activate(cx, c.id),
-                    None => {}
+                } else if press {
+                    self.activate(cx, c.id);
+                }
+            }
+            Role::Tab(_) => {
+                if press {
+                    self.activate(cx, c.id);
                 }
             }
             Role::Item(_) => {
@@ -2318,12 +2328,10 @@ impl PurgeApp {
         let mut dialog_rect: Option<Rect> = None;
         let mut focus = tree.root();
         let focused = self.focus.focused();
-        // The two rows of tabs: the rail's pages and the Programs page's filters. Each is one
-        // tab list, which is where a reader's "2 of 6" comes from.
-        let mut rows: [TabRow; 2] = [
-            TabRow::new("Pages", "NavView"),
-            TabRow::new("Show", "ProgramTabs"),
-        ];
+        // The Programs page's filters: one tab list, which is where a reader's "2 of 4" comes
+        // from. The sidebar's pages are the rail's own tab list (`Rail::a11y`).
+        let mut rows: [TabRow; 1] = [TabRow::new("Show", "ProgramTabs")];
+        let mut rail_done = false;
         // The segmented rows' radio groups (Settings: Theme, Accent colour), in the order
         // declared.
         let mut radios: Vec<TabRow> = Vec::new();
@@ -2335,6 +2343,20 @@ impl PurgeApp {
         for c in &self.ctls {
             let nid = a11y::id(&c.id.author());
             if !seen.insert(nid) {
+                continue;
+            }
+            if let Some(row) = crate::rail::row_of(c.id) {
+                // The sidebar (TK-2): the rail's tab list where its first row was declared, and
+                // its collapse button beside it.
+                if !rail_done {
+                    rail_done = true;
+                    top.extend(self.rail_tree(tree, overlay));
+                }
+                if focused == Some(c.id)
+                    && let Some(n) = self.view.rail.a11y_node(crate::rail::LIST_AUTHOR, row)
+                {
+                    focus = n;
+                }
                 continue;
             }
             if c.role == Role::List && c.id == LIST {
@@ -2387,12 +2409,6 @@ impl PurgeApp {
                 continue;
             }
             let mut node = Self::node_of(c);
-            // A sidebar tab, labelled or collapsed, says its shortcut and what its page holds
-            // (DESIGN_1_0 "Shell and navigation": what the collapsed icon's label shows).
-            if let Some(dest) = screens::nav_dest(c.id.0) {
-                node.set_keyboard_shortcut(dest.shortcut());
-                node.set_description(screens::page_status(&self.model, dest));
-            }
             if c.id == id("OutboxList") {
                 node.set_role(accesskit::Role::List);
                 node.set_children(
@@ -2457,7 +2473,7 @@ impl PurgeApp {
                 continue;
             }
             if matches!(c.role, Role::Tab(_)) && !c.modal {
-                let row = &mut rows[usize::from(screens::programs_tab(c.id).is_some())];
+                let row = &mut rows[0];
                 node.set_position_in_set(row.tabs.len());
                 if overlay {
                     node.set_hidden();
@@ -2553,13 +2569,61 @@ impl PurgeApp {
         focus
     }
 
+    /// The sidebar's nodes (TK-2): the rail's tab list, each tab with the AutomationId the rig
+    /// finds it by (`NavPrograms`, `NavQueue`, ...), its shortcut and what its page holds
+    /// (DESIGN_1_0 "Shell and navigation": what the collapsed icon's label shows); and the
+    /// collapse row's button, named as the mockup names it, with its expanded state and the
+    /// Expand and Collapse it takes. Hidden while something is open over the page. Gives the
+    /// nodes to name in the window's children.
+    fn rail_tree(&self, tree: &mut a11y::Tree, overlay: bool) -> Vec<accesskit::NodeId> {
+        use crate::rail::{LIST_AUTHOR, NAV};
+        let rail = &self.view.rail;
+        let look = crate::rail::look(self.hc);
+        let nodes = rail.a11y(tree, "Pages", LIST_AUTHOR, self.view.rail_rows, &look);
+        for (k, (dest, name)) in NAV.iter().enumerate() {
+            if let Some(n) = rail
+                .a11y_node(LIST_AUTHOR, k as u32)
+                .and_then(|nid| tree.get_mut(nid))
+            {
+                n.set_author_id(*name);
+                n.set_keyboard_shortcut(dest.shortcut());
+                n.set_description(screens::page_status(&self.model, *dest));
+            }
+        }
+        if let Some(n) = nodes.collapse.and_then(|nid| tree.get_mut(nid)) {
+            n.set_author_id(screens::NAV_COLLAPSE.0);
+            n.set_label(crate::rail::COLLAPSE_NAME);
+            n.add_action(accesskit::Action::Expand);
+            n.add_action(accesskit::Action::Collapse);
+        }
+        let mut top = vec![nodes.list];
+        top.extend(nodes.collapse);
+        if overlay {
+            for nid in &top {
+                if let Some(n) = tree.get_mut(*nid) {
+                    n.set_hidden();
+                }
+            }
+        }
+        top
+    }
+
+    /// The window's control a node stands for: by its AutomationId, or a sidebar row's node in
+    /// the rail's tab list.
+    fn ctl_of_node(&self, node: accesskit::NodeId) -> Option<Ctl> {
+        let rail = self
+            .view
+            .rail
+            .a11y_row(crate::rail::LIST_AUTHOR, node)
+            .and_then(crate::rail::ctl_of);
+        self.ctls
+            .iter()
+            .find(|c| Some(c.id) == rail || a11y::id(&c.id.author()) == node)
+            .cloned()
+    }
+
     fn request(&mut self, cx: &mut Cx<'_, ()>, req: accesskit::ActionRequest) {
-        let find = |app: &PurgeApp, node: accesskit::NodeId| {
-            app.ctls
-                .iter()
-                .find(|c| a11y::id(&c.id.author()) == node)
-                .cloned()
-        };
+        let find = |app: &PurgeApp, node: accesskit::NodeId| app.ctl_of_node(node);
         let row_of = |app: &PurgeApp, node: accesskit::NodeId| {
             let pr = &app.model.programs;
             let key = a11y::key_of(LIST.0, pr.all.len(), node)?;
@@ -3137,7 +3201,9 @@ impl App for PurgeApp {
         // for the next (`glass`). After the shot: it is the frame as drawn.
         let keys = cx.frosted().then(|| self.glass_keys());
         let lk = self.look_at(size.0);
-        let areas = crate::glass::areas(crate::glass::FIXED.0, lk.title_h, lk.rail_w, size);
+        // The sidebar as this frame drew it: its width moves while it collapses (TK-2).
+        let rail_w = self.view.shown_rail.unwrap_or(lk.rail_w);
+        let areas = crate::glass::areas(crate::glass::FIXED.0, lk.title_h, rail_w, size);
         let areas: Vec<Rect> = areas.into_iter().flatten().collect();
         self.view.glass.end(p, keys.as_ref(), &areas);
         if crate::transition::logging() {

@@ -1092,11 +1092,11 @@ impl Model {
 
     // ---- the rail ------------------------------------------------------------------------------
 
-    /// The number the sidebar shows beside a destination: (text, is a filled badge). Programs
+    /// The number the sidebar shows beside a destination: (the count, is a filled badge). Programs
     /// carries its count; Uninstall a filled badge with the queue's length while a run is live.
-    pub fn badge(&self, dest: Dest) -> Option<(String, bool)> {
+    pub fn badge(&self, dest: Dest) -> Option<(u64, bool)> {
         match dest {
-            Dest::Programs => Some((self.programs.count(Tab::Apps).to_string(), false)),
+            Dest::Programs => Some((self.programs.count(Tab::Apps) as u64, false)),
             Dest::Uninstall => {
                 let q = self.flow.page.queue();
                 let n = if q.next().is_some() {
@@ -1104,7 +1104,7 @@ impl Model {
                 } else {
                     usize::from(self.flow.page.is_busy())
                 };
-                (n > 0).then(|| (n.to_string(), true))
+                (n > 0).then_some((n as u64, true))
             }
             Dest::History | Dest::Settings => None,
         }

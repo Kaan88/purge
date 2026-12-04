@@ -9,7 +9,7 @@ own and the section here gets the revision that closed it.
 | Id | Request | For | State |
 |---|---|---|---|
 | TK-1 | A fixed list of font files instead of the system's font collection | The broker's toolkit consent dialog (M3_DESIGN 8.3, review B1) | **Closed at `aff4312`** (toolkit PR #80, 2026-11-28); used by the broker's dialog since the pin moved there. The toolkit dialog is still not the default: M3_DESIGN 8.3, "Before the toolkit dialog can be the default" |
-| TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | Open. New model and drawing; the pieces it is made of exist at the pin |
+| TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | **Closed at `56dbab1`** (toolkit PR #218); Purge's sidebar is the toolkit's `rail::Rail` (model, layout, keys, animated width, tips' words, tab list). Its drawing is still Purge's: `Rail::draw` differs from mockup rev 4 in the points listed under "Closed at `56dbab1`" below |
 | TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | **Closed at `56dbab1`** (toolkit PR #217, merged at `d9b4e7c`); Purge's own glyph seam and its five constants are gone |
 | TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | Open. Geometry and drawing exist at the pin; the pointer model does not, at either revision |
 | TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | Open. Missing at `f70174e` and `f43818d` |
@@ -305,6 +305,55 @@ A module `rail` (model plus drawing), additive:
 2. Every row is reachable by Tab and arrows in both states; a collapsed row shows its label beside it on focus and hover.
 3. A press lost in mid-click (`Event::PressLost`) leaves no row pressed.
 4. Drawn over a gradient background, text and icons keep 4.5:1 and 3:1; under a contrast palette the selected row uses `tokens::selected`.
+
+### Closed at `56dbab1`
+
+The toolkit's PR #218 (`618b865`, in the pin `56dbab1`; notes in its `docs/features/purge-tk2-rail.md`) adds
+`mdshared_ui::rail`: `Rail`, `Item` (`badge`, `at_foot`, `shortcut`), `Badge::{muted, accent}`, `collapse_row`,
+`with_id`, `set_collapsed`, `width(anim, &look)` (200 to 64 on `fluent::MOVE`, a jump under reduced motion), `layout`,
+`hit`, `press` / `release` / `cancel` / `hover` / `leave`, `key` and `enter` answering `Outcome`, `tip` and `tip_shown`
+with `Tip::place`, `draw(p, pal, area, &look)` with `Look::background` and `Look::high_contrast`, and with `a11y`
+`Rail::a11y` giving `RailNodes { list, collapse, focus }`, `a11y_node` and `a11y_row`.
+
+How Purge uses it (`bins/purge-ui/src/rail.rs`, `screens::chrome`, `screens::rail_tips`, `PurgeApp::rail_tree`):
+
+- One `Rail` in the view for the run (`with_id("purge.rail")`), given the page, the two counts and the collapsed
+  state each frame (`rail::sync`). Its width is the sidebar's: the content card follows it while it moves, and a page
+  switch under way ends while it moves (as it did when it jumped).
+- Its layout places the rows, in the sidebar raised by 4 DIP (`rail::rows_area`): the mockup pads the rail 4 above and
+  8 at the sides, the toolkit's one `pad` is 8 all round. The rows' places are then step 2's, pixel for pixel.
+- The keyboard walks the rows with `Rail::key`: Up, Down, Home and End without wrapping and without choosing, the
+  collapse row included as the last row (a change from step 2, where it was not on the arrows' path). Enter and Space
+  are the window's activation, as a click.
+- A collapsed row's card takes the shortcut and the anchor from `Rail::tip`, and its title and its second line (what
+  the page holds) from Purge; the collapse row's tooltip says the rail's own words for it ("Collapse sidebar",
+  "Expand sidebar").
+- The tree has the rail's tab list (`Rail::a11y`, author `NavView`), with each tab's AutomationId set back to the one
+  the rig finds (`NavPrograms`, `NavQueue`, `NavHistory`, `NavSettings`), its shortcut and what its page holds; the
+  collapse button is `NavCollapse`, named "Collapse or expand sidebar" (the mockup's `aria-label`) with its expanded
+  state and Expand, Collapse and Click. UI Automation's requests come back through `Rail::a11y_row`.
+- The rows stay the window's declared controls, so the pointer, the Tab order and the one-at-a-time labels of step 2
+  (DECISIONS, step 2 fix rounds 1 to 3) are unchanged; the rail's `press`, `release`, `hover` and `tip_shown` are not
+  used.
+
+Not taken: `Rail::draw`. At `56dbab1` it differs from mockup rev 4 and from step 2's review decisions, and none of these
+has a `Look` field yet, so Purge draws the rows itself over the rail's state, as approved:
+
+1. The icon stays at the collapsed centre in both states (24 DIP into the row); the mockup sets it 12 in with labels
+   (centre 20), and the label 12 after it (40, not 44).
+2. One `pad` for the top and the sides; the mockup has 4 above (Purge lays out in a raised area, above).
+3. Hover and press fill with the palette's opaque `hover` and `press`; the mockup lays the text colour at 6 % over
+   whatever is beneath (Bold's wash included), and under a contrast theme step 2 outlines the row in Highlight
+   (DECISIONS step 2 fix round 1 (g)).
+4. The muted count and the collapse row are plain `muted`; step 2 lifts them to 4.5 : 1 over what lies beneath
+   (`look::legible_muted`, fix round 1 (b)), which over Bold's wash plain `muted` does not reach.
+5. The accent rule is 16 high (the mockup's is inset 9 of 36: 18); the filled count is the toolkit's badge
+   (`BadgeSize::Normal`; the mockup's `.badge.live` is 16 high, fix round 1 (h)); the collapse glyph is `Look::icon`
+   (the mockup's is 15 at 19.5); counts of 1,000 and more get separators (the mockup writes the digits).
+
+A request to add these as opt-ins of `rail::Look` (a leading icon inset, a top pad, a translucent hover over the
+background with a contrast outline, a contrast floor for muted text, the rule's and pill's measures) is open for the
+toolkit: with them Purge would call `Rail::draw` and drop its own row painter.
 
 ## TK-3: Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five
 

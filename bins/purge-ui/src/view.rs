@@ -239,8 +239,13 @@ pub struct View {
     pub page_content: f32,
     /// The page and theme the last frame drew, to start the entrance when the page changes.
     pub shown: Option<(Page, ThemeChoice)>,
-    /// The sidebar's width the last frame drew: when it jumps, a page switch ends.
+    /// The sidebar's width the last frame drew: while it moves, a page switch ends.
     pub shown_rail: Option<f32>,
+    /// The sidebar's model: the toolkit's navigation rail (TK-2, `crate::rail`), given the
+    /// model's page, counts and collapsed state each frame.
+    pub rail: mdshared_ui::rail::Rail,
+    /// Where the last frame laid the rail out (`rail::rows_area`), for its accessible tab list.
+    pub rail_rows: Rect,
     /// What the last frame drew of the shell, for the walk's checks: the sidebar's background,
     /// whether Bold's band was laid behind the page's title, and whether the search field was
     /// drawn open.
@@ -338,6 +343,8 @@ impl View {
             page_content: 0.0,
             shown: None,
             shown_rail: None,
+            rail: crate::rail::new(),
+            rail_rows: Rect::default(),
             shell: Shell::default(),
             entrance: crate::transition::ENTRANCE_TIME,
             rail_tip_hidden: None,

@@ -3319,8 +3319,9 @@ fn shell_steps() -> Vec<Step> {
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
+                // The toolkit's rail (TK-2): End goes to the last row, the collapse control.
                 want(
-                    app.note == "Some(Id(\"NavQueue\", 0)) Some(Id(\"NavSettings\", 0))",
+                    app.note == "Some(Id(\"NavQueue\", 0)) Some(Id(\"NavCollapse\", 0))",
                     format!("Down, End went to {}", app.note),
                 )?;
                 want(

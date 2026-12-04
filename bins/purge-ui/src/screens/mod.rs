@@ -14,7 +14,7 @@ use mdshared_ui::overlay::{
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
-use crate::rail::{Background, Badge, Collapse, Item, Rail, RailLook, RowState};
+use crate::rail::{Background, Card, RowState};
 use mdshared_ui::glyph;
 use purge_ui_model::pipeline::page::ConfirmButton;
 
@@ -32,23 +32,7 @@ mod programs;
 mod quarantine;
 mod settings;
 
-/// The sidebar's four places and their automation ids. Uninstall keeps the old pipeline page's
-/// id; the old Leftovers and Quarantine pages are parts of Uninstall and History now, reached by
-/// their places' own buttons, `--page` and the palette's aliases.
-pub const NAV: [(Dest, &str); 4] = [
-    (Dest::Programs, "NavPrograms"),
-    (Dest::Uninstall, "NavQueue"),
-    (Dest::History, "NavHistory"),
-    (Dest::Settings, "NavSettings"),
-];
-
-/// The sidebar's collapse control.
-pub const NAV_COLLAPSE: Id = id("NavCollapse");
-const COLLAPSE: Collapse = Collapse {
-    id: "NavCollapse",
-    label: "Collapse",
-    name: "Collapse or expand sidebar",
-};
+pub use crate::rail::{NAV, NAV_COLLAPSE};
 
 /// The status strip that closes the content card (DESIGN_1_0 "Shell and navigation").
 pub const STRIP_H: f32 = 30.0;
@@ -89,15 +73,6 @@ pub fn nav_id(dest: Dest) -> Id {
 /// The destination whose sidebar row is `name`.
 pub fn nav_dest(name: &str) -> Option<Dest> {
     NAV.iter().find(|(_, n)| *n == name).map(|(d, _)| *d)
-}
-
-fn nav_icon(dest: Dest) -> &'static str {
-    match dest {
-        Dest::Programs => glyph::OUTLINE,
-        Dest::Uninstall => glyph::DELETE,
-        Dest::History => glyph::RECENT,
-        Dest::Settings => glyph::GEAR,
-    }
 }
 
 pub const CAPTIONS: [(WinButton, &str, &str); 3] = [
@@ -146,34 +121,10 @@ pub fn rail_area(ui: &Ui) -> Rect {
     )
 }
 
-/// The sidebar as this frame shows it: the four places with their badges and what they hold,
-/// the selected one, and the collapse row (TK-2 seam, `rail`).
-pub fn rail(m: &Model, collapsed: bool) -> Rail {
-    let items = NAV
-        .iter()
-        .map(|(dest, name)| {
-            let badge = m.badge(*dest).map(|(n, filled)| {
-                if filled {
-                    Badge::Filled(n)
-                } else {
-                    Badge::Count(n)
-                }
-            });
-            let item = Item::new(name, nav_icon(*dest), dest.title())
-                .badge(badge)
-                .shortcut(dest.shortcut())
-                .status(page_status(m, *dest));
-            if *dest == Dest::Settings {
-                item.at_foot()
-            } else {
-                item
-            }
-        })
-        .collect();
-    let mut r = Rail::new(items).with_collapse(COLLAPSE);
-    r.set_collapsed(collapsed);
-    r.set_selected(NAV[m.page.dest().index()].1);
-    r
+/// Where the sidebar's rail is laid out this frame, and its measures (`rail::rows_area`).
+pub fn rail_layout(ui: &Ui) -> (Rect, mdshared_ui::rail::Look) {
+    let look = crate::rail::look(ui.hc);
+    (crate::rail::rows_area(rail_area(ui), &look), look)
 }
 
 fn reset_covered_assistant(dialog: Option<&crate::link::assist::Dialog>) {
@@ -207,6 +158,12 @@ fn covered_outside_dialogs_rearm_on_the_next_draw() {
 
 /// Draws the whole window and declares its controls.
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
+    // The sidebar's rail takes the page, its counts and the collapsed state, and gives the width
+    // it has this frame: it moves between its two on the animator, and jumps under Windows'
+    // "Show animations" off (TK-2). The content card starts there.
+    crate::rail::sync(&mut v.rail, m, ui.look.rail_icons);
+    let rail_look = crate::rail::look(ui.hc);
+    ui.look.rail_w = v.rail.width(ui.cx.anim(), &rail_look);
     let (w, h) = ui.size;
     let pal = ui.pal;
     let lk = ui.look;
@@ -214,7 +171,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     let page_area = page_rect(content);
     v.dds.sync(m);
 
-    // The sidebar's width jumped (collapsed or expanded): the content card moved under any
+    // The sidebar's width moved (collapsed or expanded): the content card moved under any
     // switch's picture, so the switches end and the page is drawn where it is now (`rail`).
     let moved = v.shown_rail.is_some_and(|w| w != lk.rail_w);
     v.shown_rail = Some(lk.rail_w);
@@ -592,9 +549,10 @@ pub const NAV_TIP: Id = Id("NavTip", 0);
 fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     let pal = ui.pal;
     let lk = ui.look;
-    let r = rail(m, lk.rail_icons);
+    let rail = v.rail.clone();
     let area = rail_area(ui);
-    let rows = r.layout(area, &RailLook::default());
+    let (at, look) = rail_layout(ui);
+    let rows = rail.layout(at, &look);
     let within = Rect::new(0.0, lk.title_h, ui.size.0, area.h);
     let on_card = ui.hot(NAV_TIP);
     // The pointer on the collapse row or its tooltip: that tooltip is shown, over a ringed row's
@@ -622,7 +580,7 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
             .filter(|_| lk.rail_icons)
     });
     v.rail_tip_shown = None;
-    for (_, name) in NAV {
+    for (k, (dest, name)) in NAV.iter().enumerate() {
         let nid = id(name);
         let shown = pick == Some(nid);
         // Each card fades in and out by itself, so one can leave as the next arrives.
@@ -630,26 +588,28 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
         if t <= 0.01 {
             continue;
         }
-        let Some(tip) = r.tip(name, &rows) else {
+        // The rail's tip of the row (only while collapsed): its shortcut and where it stands.
+        let (Some(tip), Some(row)) = (rail.tip(at, &look, k as u32), rows.get(k)) else {
             continue;
         };
+        let card = Card::of(tip, *dest, page_status(m, *dest));
         // What the card covers, for its fade: right of the row, the card's widest and tallest.
         let under =
-            ui.p.snapshot(Rect::new(tip.anchor.right(), within.y, 480.0, within.h));
-        let card = tip.draw(ui.p, &pal, within);
+            ui.p.snapshot(Rect::new(row.right(), within.y, 480.0, within.h));
+        let drawn = card.draw(ui.p, &pal, within);
         if t < 1.0 {
             ui.p.fade(&under, t);
         }
         if shown {
-            let said = tip.said();
-            hold_tip(ui, NAV_TIP, card, tip.anchor, &said, pointed.is_some());
+            let said = card.said();
+            hold_tip(ui, NAV_TIP, drawn, *row, &said, pointed.is_some());
             v.rail_tip_shown = Some(nid);
         }
     }
     // The collapse control's tooltip (what a press does), on hover and on keyboard focus; held
     // and dismissed as the cards are.
-    let fold = r.collapse().map(|c| c.id);
-    if let Some((_, row)) = rows.iter().find(|(n, _)| Some(*n) == fold) {
+    let fold = rail.index_of(mdshared_ui::rail::COLLAPSE);
+    if let Some(row) = fold.and_then(|k| rows.get(k)) {
         let by_pointer = on_fold && !ui.down(NAV_COLLAPSE);
         let shown = (by_pointer || ui.ringed(NAV_COLLAPSE))
             && v.rail_tip_shown.is_none()
@@ -660,16 +620,10 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
             .anim()
             .toggle((NAV_COLLAPSE, "tip"), shown, fluent::FADE);
         if t > 0.01 {
-            let tip = crate::rail::fold_tip(ui.p, &pal, *row, within, lk.rail_icons, t);
+            let words = crate::rail::fold_words(lk.rail_icons);
+            let tip = crate::rail::fold_tip(ui.p, &pal, words, *row, within, t);
             if shown {
-                hold_tip(
-                    ui,
-                    FOLD_TIP,
-                    tip,
-                    *row,
-                    Collapse::tip(lk.rail_icons),
-                    by_pointer,
-                );
+                hold_tip(ui, FOLD_TIP, tip, *row, words, by_pointer);
                 v.rail_tip_shown = Some(NAV_COLLAPSE);
             }
         }
@@ -796,7 +750,7 @@ fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
     } else {
         Background::Flat(pal.title)
     };
-    Rail::draw_background(ui.p, area, bg);
+    crate::rail::draw_background(ui.p, area, bg);
     v.shell.rail = Some(bg);
     ui.cx.frost(ui.p, title);
     ui.cx.frost(ui.p, area);
@@ -835,56 +789,62 @@ fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
         }
     }
 
-    // The sidebar (TK-2 seam): each place a tab, the collapse row an expander.
-    let r = rail(m, lk.rail_icons);
-    let look = RailLook::default();
-    debug_assert_eq!(
-        r.width(&look),
-        lk.rail_w,
-        "the rail's measures are the look's"
-    );
-    let rows = r.layout(area, &look);
-    for (name, row) in &rows {
-        let nid = id(name);
-        if let Some(item) = r.items().iter().find(|i| i.id == *name) {
-            let on = r.selected() == Some(*name);
-            ui.reg(nid, *row, Role::Tab(on), &item.name(), true);
-        } else {
-            ui.reg(
+    // The sidebar: the toolkit's rail (TK-2) lays the rows out; each place is a tab and the
+    // collapse row an expander among the window's controls, so the pointer, the Tab order and
+    // the labels of a collapsed rail treat them as every other control; the rows are drawn in
+    // the approved look over the rail's state (`crate::rail`). The tree takes the rail's own
+    // tab list (`PurgeApp::build_tree`).
+    let (at, look) = rail_layout(ui);
+    v.rail_rows = at;
+    let rows = v.rail.layout(at, &look);
+    for (k, row) in rows.iter().enumerate() {
+        let Some(nid) = v.rail.id_at(k).and_then(crate::rail::ctl_of) else {
+            continue;
+        };
+        match v.rail.items().get(k) {
+            Some(item) => {
+                let on = v.rail.selected() == Some(item.id());
+                let name = match item.badge_of() {
+                    Some(b) => format!("{}, {}", item.label(), b.count),
+                    None => item.label().to_string(),
+                };
+                ui.reg(nid, *row, Role::Tab(on), &name, true);
+            }
+            None => ui.reg(
                 nid,
                 *row,
-                Role::Expander(!r.collapsed()),
-                COLLAPSE.name,
+                Role::Expander(!v.rail.collapsed()),
+                crate::rail::COLLAPSE_NAME,
                 true,
-            );
+            ),
         }
     }
-    let state = |name: &'static str| {
-        let nid = id(name);
-        RowState {
-            hot: ui.hot(nid),
-            down: ui.down(nid) && ui.hot(nid),
-            ringed: ui.ringed(nid),
-        }
-    };
-    let states: Vec<(&'static str, RowState)> =
-        rows.iter().map(|(name, _)| (*name, state(name))).collect();
-    let hc = ui.hc;
-    r.draw(
+    let states: Vec<RowState> = (0..rows.len())
+        .map(|k| {
+            let nid = v.rail.id_at(k).and_then(crate::rail::ctl_of);
+            nid.map(|nid| RowState {
+                hot: ui.hot(nid),
+                down: ui.down(nid) && ui.hot(nid),
+                ringed: ui.ringed(nid),
+            })
+            .unwrap_or_default()
+        })
+        .collect();
+    let rail = &v.rail;
+    crate::rail::draw(
         ui.p,
         &pal,
+        rail,
         area,
         &look,
         bg,
         &rows,
-        |name| {
-            states
-                .iter()
-                .find(|(n, _)| *n == name)
-                .map(|(_, s)| *s)
+        |rid| {
+            rail.index_of(rid)
+                .and_then(|k| states.get(k).copied())
                 .unwrap_or_default()
         },
-        hc,
+        ui.hc,
     );
 }
 
