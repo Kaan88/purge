@@ -8,6 +8,7 @@
 //! The body under the header scrolls as one page (`View::page_scroll`); the items card scrolls
 //! inside it when it is longer than its row.
 
+use mdshared_ui::a11y::{self, accesskit};
 use mdshared_ui::controls::stackbar;
 use mdshared_ui::gfx::{Face, Rect};
 use mdshared_ui::glyph;
@@ -80,6 +81,38 @@ impl Default for HistState {
     fn default() -> HistState {
         HistState::new()
     }
+}
+
+/// Adds the toolkit's nodes and clips their bounds to the page as well as the strip.
+/// Keep the options in the tree so a reader can still reveal them.
+pub fn timeline_tree(
+    tree: &mut a11y::Tree,
+    tl: &Timeline<SessionId>,
+    layout: &Layout,
+    viewport: Rect,
+) -> (accesskit::NodeId, accesskit::NodeId) {
+    let group = tl.a11y(tree, layout, "Cleanup points", TL_AUTHOR);
+    let list = a11y::id(&format!("{TL_AUTHOR}List"));
+    let mut nodes = vec![group];
+    let mut focus = list;
+    let clip = a11y::bounds(viewport);
+    while let Some(id) = nodes.pop() {
+        if let Some(node) = tree.get_mut(id) {
+            nodes.extend_from_slice(node.children());
+            if node.is_selected() == Some(true) {
+                focus = id;
+            }
+            if let Some(bounds) = node.bounds() {
+                let visible = bounds.intersect(clip);
+                if visible.is_empty() {
+                    node.clear_bounds();
+                } else {
+                    node.set_bounds(visible);
+                }
+            }
+        }
+    }
+    (group, focus)
 }
 
 fn chip_tone(chip: HistoryChip) -> Tone {
@@ -244,6 +277,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 
     // The body: one page that scrolls under the header. Its height is the one the last frame
     // measured, so a change of content settles on the frame after.
+    v.page_area = view;
     let first = ui.ctls.len();
     let off = v
         .page_scroll
@@ -279,7 +313,6 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         v.hist.pane_h = end;
         ui.cx.request_redraw_all();
     }
-    v.page_area = view;
     super::reveal_ringed(ui, first, view, off, &mut v.page_scroll, v.page_content);
     ui.scrollbar(
         Pane::Page,
@@ -757,12 +790,21 @@ fn timeline_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, tips: &mut Vec<s
     let pal = ui.pal;
     let card = Rect::new(r.x, r.y, r.w, timeline::HEIGHT + 2.0 * TL_PAD_Y);
     ui.card(card);
-    let area = Rect::new(
+    let mut area = Rect::new(
         card.x + TL_PAD_X,
         card.y + TL_PAD_Y,
         card.w - 2.0 * TL_PAD_X,
         timeline::HEIGHT,
     );
+    // Keep the strip on column edges when the minimum-width columns overflow.
+    let columns = v.hist.tl.points().len();
+    let whole =
+        ((area.w - Timeline::<SessionId>::width_for(0)) / timeline::MIN_COLUMN).floor() as usize;
+    if whole > 0 && whole < columns {
+        let width = Timeline::<SessionId>::width_for(whole);
+        area.x += (area.w - width) / 2.0;
+        area.w = width;
+    }
     let layout = v.hist.tl.layout(area);
     let layout = v.hist.tl.glided(layout, ui.cx.anim(), "history-strip");
     v.hist.layout = Some(layout);
@@ -822,7 +864,9 @@ fn timeline_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, tips: &mut Vec<s
         TlHit::Later => tip = Some((Id("HLaterTip", 0), layout.later, "Later".into())),
         _ => {}
     }
-    if let Some((tid, at, words)) = tip {
+    if let Some((tid, at, words)) = tip
+        && let Some(at) = a11y::clip(at, v.page_area)
+    {
         tips.push(super::Tip {
             id: tid,
             at,
@@ -898,6 +942,8 @@ fn list_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, order: &[usize]) -> 
             "Needs recovery".to_string()
         } else if !s.held {
             "Nothing held".to_string()
+        } else if s.file_expiry.0 == 0 {
+            String::new()
         } else if s.file_days <= 0 {
             format!("Eligible for deletion since {}", s.file_day())
         } else {
@@ -1212,25 +1258,33 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
         h.clock.local(s.started).d_mmm_yyyy_hh_mm(),
         s.detail
     );
-    let stored = m
-        .quarantine
+    let q = &m.quarantine;
+    let stored = q
         .page
         .batch(&s.id)
         .map(|b| b.volume.clone())
         .filter(|vol| !vol.is_empty());
-    let mut facts: Vec<(&'static str, &'static str, String)> = vec![
-        ("DFactCleanup", "Cleanup", when),
+    let mut facts = vec![("DFactCleanup", "Cleanup", when)];
+    for (fid, label, expiry, day, days) in [
         (
             "DFactFiles",
             "Files until",
-            until_text(s, s.file_until(), s.file_days),
+            s.file_expiry,
+            s.file_until(),
+            s.file_days,
         ),
         (
             "DFactBackups",
             "Backups until",
-            until_text(s, s.backup_until(), s.backup_days),
+            s.backup_expiry,
+            s.backup_until(),
+            s.backup_days,
         ),
-    ];
+    ] {
+        if expiry.0 != 0 || s.interrupted || !s.held {
+            facts.push((fid, label, until_text(s, day, days)));
+        }
+    }
     if let Some(vol) = stored {
         facts.push(("DFactStored", "Stored on", vol));
     }
@@ -1272,8 +1326,9 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
 
     // The actions, wrapping line by line (`.actions`).
     let mut buttons: Vec<(Id, String, Style, Option<&str>, bool)> = Vec::new();
+    let vault_idle = !q.page.busy();
     if s.interrupted {
-        let ok = !page.busy();
+        let ok = !page.busy() && vault_idle;
         buttons.push((
             id("RecoverResume"),
             format!("{}\u{2026}", text::RESUME),
@@ -1295,14 +1350,14 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
                 format!("{}\u{2026}", d.restore_selected_text),
                 Style::Accent,
                 Some(glyph::UNDO),
-                d.restore_selected_enabled,
+                d.restore_selected_enabled && vault_idle,
             ));
             buttons.push((
                 id("RestoreAll"),
                 "Put back all\u{2026}".to_string(),
                 Style::Standard,
                 Some(glyph::UNDO),
-                d.restore_all_enabled,
+                d.restore_all_enabled && vault_idle,
             ));
         } else {
             buttons.push((
@@ -1310,7 +1365,7 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
                 "Put back all\u{2026}".to_string(),
                 Style::Accent,
                 Some(glyph::UNDO),
-                d.restore_all_enabled,
+                d.restore_all_enabled && vault_idle,
             ));
         }
         if d.show_items_visible {
@@ -1319,11 +1374,10 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
                 "Choose items\u{2026}".to_string(),
                 Style::Standard,
                 None,
-                d.show_items_enabled,
+                d.show_items_enabled && vault_idle,
             ));
         }
-        let q = &m.quarantine;
-        let can_delete = q.page.batch(&s.id).is_some() && !q.page.busy() && !page.busy();
+        let can_delete = q.page.batch(&s.id).is_some() && vault_idle && !page.busy();
         buttons.push((
             id("HDeleteNow"),
             "Delete now\u{2026}".to_string(),
@@ -1353,11 +1407,12 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
     y = by + BUTTON_H;
 
     // "Delete now…": what it deletes, the opt-in for the registry backups, and on to the prompt.
-    let q = &m.quarantine;
-    if let (Some(f), Some(c)) = (
-        q.flyout.as_ref().filter(|f| f.session == s.id),
-        q.page.delete_now_choice(&s.id),
-    ) {
+    if !s.interrupted
+        && let (Some(f), Some(c)) = (
+            q.flyout.as_ref().filter(|f| f.session == s.id),
+            q.page.delete_now_choice(&s.id),
+        )
+    {
         y += 10.0;
         let fh = super::quarantine::delete_choice_h(ui, w, &c);
         y = super::quarantine::delete_choice(ui, Rect::new(x, y, w, fh), f.also_backups, &c);

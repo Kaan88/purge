@@ -63,6 +63,9 @@ pub struct Pages {
     pending: HashMap<CallId, Call>,
     /// The page the last pump saw, to read a page's list when it is shown.
     shown: Option<Page>,
+    /// A mutation on the other page made this index stale.
+    refresh_history: bool,
+    refresh_vault: bool,
 }
 
 impl Link {
@@ -73,9 +76,11 @@ impl Link {
         if self.engine.is_some() && self.pages.shown != Some(model.page) {
             let left = self.pages.shown.replace(model.page);
             match left {
-                Some(Page::History) if !model.history.page.busy() => {
-                    let r = model.history.page.close();
-                    model.history.take(r);
+                Some(Page::History) => {
+                    if !model.history.page.busy() {
+                        let r = model.history.page.close();
+                        model.history.take(r);
+                    }
                     // The storage card's own requests (Review, Empty, Delete now) ran in the
                     // quarantine model: its idle broker goes back too.
                     if !model.quarantine.page.busy() {
@@ -93,29 +98,35 @@ impl Link {
             }
             match model.page {
                 Page::History => {
+                    self.pages.refresh_history = false;
                     let r = model.history.page.load();
                     model.history.take(r);
                     // The storage card and the pane's "Delete now" read the quarantine's index
                     // (an engine read, no prompt).
-                    if !model.quarantine.page.busy() {
-                        let r = model.quarantine.page.load();
-                        model.quarantine.take(r);
-                    }
+                    self.pages.refresh_vault = true;
                 }
                 // Programs step 3: the header's quarantine figures and "Needs attention"'s
                 // cleanups past retention come from the same index (an engine read, no prompt).
                 Page::Quarantine => {
+                    self.pages.refresh_vault = false;
                     let r = model.quarantine.page.load();
                     model.quarantine.take(r);
                 }
-                Page::Programs if !model.quarantine.page.busy() => {
-                    let r = model.quarantine.page.load();
-                    model.quarantine.take(r);
-                }
+                Page::Programs => self.pages.refresh_vault = true,
                 // M4-EXT-UI: the card's line before a run, from the probe.
                 Page::Settings => records_count(model),
                 _ => {}
             }
+        }
+        if self.pages.refresh_history && !model.history.page.busy() {
+            self.pages.refresh_history = false;
+            let r = model.history.page.load();
+            model.history.take(r);
+        }
+        if self.pages.refresh_vault && !model.quarantine.page.busy() {
+            self.pages.refresh_vault = false;
+            let r = model.quarantine.page.load();
+            model.quarantine.take(r);
         }
         for call in std::mem::take(&mut model.records.out) {
             self.records_call(model, call);
@@ -390,6 +401,12 @@ impl Link {
     }
 
     fn pages_answer(&mut self, model: &mut Model, what: Call, result: Result<Answer, ClientError>) {
+        // Refresh the other view even when the call ended with an error after making changes.
+        match what {
+            Call::HistoryUndo | Call::HistoryRecover => self.pages.refresh_vault = true,
+            Call::VaultUndo | Call::VaultPurge => self.pages.refresh_history = true,
+            _ => {}
+        }
         let h = &mut model.history;
         let q = &mut model.quarantine;
         match (what, result) {

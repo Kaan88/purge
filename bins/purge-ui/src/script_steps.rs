@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use mdshared_ui::a11y::{self, accesskit};
+use mdshared_ui::gfx::{Face, Painter, Rgb};
 use mdshared_ui::host::{App, Button, Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::timeline;
@@ -203,8 +204,75 @@ fn session_point(app: &PurgeApp, name: &str) -> Option<usize> {
 /// The middle of the visible part of point `i`'s column, as the last frame drew it.
 fn point_middle(app: &PurgeApp, i: usize) -> Option<(f32, f32)> {
     let l = app.view.hist.layout?;
-    let r = crate::ui::within(l.parts(i).column, l.strip);
+    let r = a11y::clip(l.parts(i).column, l.strip)?;
+    let r = a11y::clip(r, app.view.page_area)?;
     (r.w > 8.0).then(|| (r.cx(), r.cy()))
+}
+
+fn history_whole_columns(app: &PurgeApp) -> Result<(), String> {
+    let l = app.view.hist.layout.ok_or("no strip")?;
+    for (name, width) in [
+        ("offset", l.offset),
+        ("drawn offset", l.shown),
+        ("strip", l.strip.w),
+    ] {
+        let columns = width / l.column_w;
+        want(
+            (columns - columns.round()).abs() < 0.001,
+            format!("{name} is {width} DIP ({columns} columns)"),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, String> {
+    let l = app.view.hist.layout.ok_or("no strip")?;
+    let i = app.view.hist.tl.selected().ok_or("no selected point")?;
+    let point = l.parts(i);
+    let bar = app.ctl(Id("StorageBar", 1)).ok_or("no storage bar")?.rect;
+    let viewport = app.view.page_area;
+    let chip_w = p.measure(Face::Ui, 11.5, "Available") + 32.0;
+    let pixel = |x: f32, y: f32| -> Option<Rgb> {
+        if !viewport.contains(x, y) {
+            return None;
+        }
+        let (x, y) = (
+            (x * p.scale).floor() as usize,
+            (y * p.scale).floor() as usize,
+        );
+        let stride = p.bmp.width as usize;
+        if x >= stride || y >= p.bmp.height as usize {
+            return None;
+        }
+        let at = (y * stride + x) * 4;
+        Some([p.bmp.pixels[at + 2], p.bmp.pixels[at + 1], p.bmp.pixels[at]])
+    };
+    // Sample inside the solid part of each outline, away from the rounded corners.
+    let top_pixel = |y: f32| ((y * p.scale).round() + 0.5) / p.scale;
+    let pal = app.pal;
+    want(
+        pixel(point.column.cx(), point.column.y + 1.0) == Some(pal.accent),
+        "the selected column has an accent outline",
+    )?;
+    want(
+        pixel(bar.cx(), top_pixel(bar.y)) == Some(pal.text)
+            && pixel(bar.cx(), bar.cy()) == Some(pal.page),
+        "the stackbar outlines the bare track in the text colour",
+    )?;
+    want(
+        pixel(point.chip.cx(), top_pixel(point.chip.y)) == Some(pal.text),
+        "the status chip has a text-colour outline",
+    )?;
+    let glyph_x = point.chip.cx() - chip_w / 2.0 + 14.0;
+    // The selected sample's undo glyph sits in the chip before its text.
+    let has_glyph = (-4..=4).any(|dy| {
+        (-4..=4).any(|dx| {
+            pixel(glyph_x + dx as f32, point.chip.cy() + dy as f32)
+                .is_some_and(|ink| ink != pal.page)
+        })
+    });
+    want(has_glyph, "the Available chip keeps its undo glyph")?;
+    Ok("outlined status chip with glyph, outlined storage bar and selected column".into())
 }
 
 /// The History page scrolled to its top, or to its end, as a user scrolls to what the next
@@ -2362,6 +2430,7 @@ pub fn steps() -> Vec<Step> {
                     l.column_w >= timeline::MIN_COLUMN,
                     format!("a column is {} wide", l.column_w),
                 )?;
+                history_whole_columns(app)?;
                 Ok(long.spoken_name())
             },
             settle: 300,
@@ -2614,6 +2683,7 @@ pub fn steps() -> Vec<Step> {
                         h.selected().map(|s| &s.name)
                     ),
                 )?;
+                history_whole_columns(app)?;
                 Ok("Left, Left, Home".to_string())
             },
             settle: 500,
@@ -2634,6 +2704,7 @@ pub fn steps() -> Vec<Step> {
                         h.selected().map(|s| &s.name)
                     ),
                 )?;
+                history_whole_columns(app)?;
                 Ok("Right, End".to_string())
             },
             settle: 500,
@@ -2804,6 +2875,7 @@ pub fn steps() -> Vec<Step> {
                         "nothing to page: both are disabled",
                     )?;
                 }
+                history_whole_columns(app)?;
                 Ok(format!("earlier {earlier}, later {later}: {off} to {now}"))
             },
             settle: 600,
@@ -2845,8 +2917,62 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "history-wheel-at-end",
+            act: |app, cx| {
+                history_top(app, cx);
+                app.focus.focus(crate::screens::history::TIMELINE);
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                want(!l.can_later, "the strip is at its newest edge")?;
+                history_whole_columns(app)?;
+                Ok("the strip is at its newest edge".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-wheel-falls-through",
+            act: |app, cx| {
+                if let Some(l) = app.view.hist.layout {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: l.strip.cx(),
+                            y: l.strip.cy(),
+                        },
+                    );
+                    app.event(
+                        cx,
+                        Event::Wheel {
+                            dx: 0.0,
+                            dy: -120.0,
+                            precise: false,
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let v = &app.view;
+                let l = v.hist.layout.ok_or("no strip")?;
+                want(!l.can_later, "the strip stayed at its newest edge")?;
+                let room = (v.page_content - v.page_area.h).max(0.0);
+                let moved = v.page_scroll.target();
+                want(
+                    (moved - room.min(120.0)).abs() < 0.5,
+                    format!("the page moved {moved} DIP with {room} DIP of room"),
+                )?;
+                Ok(format!("the page moved {moved} DIP"))
+            },
+            settle: 500,
+            early: false,
+        },
+        scroll_step("history-tree-into-view", history_top),
+        Step {
             name: "history-tree",
             act: |app, _| {
+                app.focus.focus(crate::screens::history::TIMELINE);
                 let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
                 tree.begin();
                 let focus = app.build_tree(&mut tree, "Purge", 1.0);
@@ -2882,13 +3008,17 @@ pub fn steps() -> Vec<Step> {
                 let listbox = list.is_some_and(|l| {
                     l.role() == accesskit::Role::ListBox && l.label() == Some("Cleanup points")
                 });
-                app.note = format!("{listbox} {options} {named} {buttons} {selected}");
+                let point_focus = node(focus).is_some_and(|n| {
+                    n.role() == accesskit::Role::ListBoxOption && n.is_selected() == Some(true)
+                });
+                app.note =
+                    format!("{listbox} {options} {named} {buttons} {selected} {point_focus}");
             },
             check: |app| {
                 want(
-                    app.note == "true 8 true true true",
+                    app.note == "true 8 true true true true",
                     format!(
-                        "list, points, whole name, buttons, one selected: {}",
+                        "list, points, whole name, buttons, one selected, focus on selection: {}",
                         app.note
                     ),
                 )?;
@@ -2932,6 +3062,40 @@ pub fn steps() -> Vec<Step> {
                 Ok("closed".to_string())
             },
             settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-reopen",
+            act: |app, cx| {
+                app.click(cx, id("HDeleteNow"));
+            },
+            check: |app| {
+                want(app.model.quarantine.flyout.is_some(), "Delete now is open")?;
+                Ok("Delete now is open".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        scroll_step("history-end-with-delete-choice", history_end),
+        Step {
+            name: "history-check-interrupted-at-end",
+            act: |app, cx| {
+                if app.model.quarantine.flyout.is_some() {
+                    app.click(cx, id("CheckInterrupted"));
+                }
+            },
+            check: |app| {
+                let h = &app.model.history.page;
+                want(
+                    h.action_info() == Some(purge_ui_model::history::text::NOTHING_INTERRUPTED),
+                    format!(
+                        "Check for interrupted cleanups answered: {:?}",
+                        h.action_info()
+                    ),
+                )?;
+                Ok("the header received the click with Delete now open".into())
+            },
+            settle: 700,
             early: false,
         },
         Step {
@@ -3393,6 +3557,36 @@ pub fn steps() -> Vec<Step> {
         page_step("high-contrast-leftovers", |app, cx| {
             app.press_key(cx, KeyName::Char('2'), CTRL);
         }),
+        Step {
+            name: "high-contrast-history",
+            act: |app, cx| {
+                app.go(Page::History);
+                history_top(app, cx);
+                if let Some(key) = app
+                    .model
+                    .history
+                    .page
+                    .sessions()
+                    .iter()
+                    .find(|s| s.name == "Zoom Workplace")
+                    .map(|s| s.id.clone())
+                {
+                    app.history_select(&key);
+                }
+                app.history_contrast_check = None;
+            },
+            check: |app| {
+                want(
+                    app.hc && app.model.page == Page::History,
+                    "History in high contrast",
+                )?;
+                app.history_contrast_check
+                    .clone()
+                    .ok_or("no high-contrast History frame")?
+            },
+            settle: 700,
+            early: false,
+        },
         page_step("high-contrast-settings", |app, cx| {
             app.press_key(cx, KeyName::Char('4'), CTRL);
         }),
@@ -6701,7 +6895,7 @@ fn settings_steps() -> Vec<Step> {
                 Ok(bar_texts(app).join(" | "))
             },
             settle: 5000,
-            early: true,
+            early: false,
         },
         Step {
             name: "prefs-find-leftovers",
@@ -10003,8 +10197,13 @@ fn uninstall_step4_steps() -> Vec<Step> {
             act: nothing,
             check: |app| {
                 let page = &app.model.flow.page;
+                let controller = page.controller();
                 want(!page.is_busy(), "the run is still busy")?;
-                Ok(if page.controller().is_asking() {
+                want(
+                    controller.is_asking() || controller.completed_outcome().is_some(),
+                    "the run has yet to ask for leftovers or complete",
+                )?;
+                Ok(if controller.is_asking() {
                     "waits for Find leftovers".to_string()
                 } else {
                     "scanned".to_string()
