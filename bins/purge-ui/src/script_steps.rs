@@ -7462,6 +7462,41 @@ fn programs_step3_steps() -> Vec<Step> {
             },
             settle: 900,
         },
+        // The owner's preview findings (UI_TODO "User findings 2026-12-04" 9 to 11) are seen on
+        // the dark Footprint: the hatched tiles' top edge and corners, and the legend under the
+        // map whole inside its card, above the status strip.
+        Step {
+            name: "p3-footprint-dark",
+            act: |app, cx| app.set_theme(cx, ThemeChoice::Dark),
+            check: |app| {
+                want(app.view.footprint && app.pal.dark, "the dark Footprint")?;
+                let map = app.ctl(id("Footprint")).ok_or("no map")?.rect;
+                let legend = app.ctl(id("FootprintLegend")).ok_or("no legend")?.rect;
+                let strip = app.ctl(id("StatusLeft")).map(|c| c.rect.y);
+                want(
+                    legend.y >= map.bottom() && legend.bottom() <= map.bottom() + 8.0 + 30.0,
+                    format!("the legend {legend:?} lies in its row under the map {map:?}"),
+                )?;
+                if let Some(top) = strip {
+                    want(
+                        legend.bottom() < top,
+                        format!("the legend {legend:?} ends above the strip at {top}"),
+                    )?;
+                }
+                want(
+                    app.view.tiles.iter().any(|t| t.has_room()),
+                    "the tiles are laid out",
+                )?;
+                Ok(format!("legend {legend:?}"))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "p3-footprint-light-again",
+            act: |app, cx| app.set_theme(cx, ThemeChoice::Light),
+            check: |app| want(!app.pal.dark, "Light again").map(|_| "Light".to_string()),
+            settle: 400,
+        },
         Step {
             name: "p3-footprint-tile-inspects",
             act: |app, cx| {
