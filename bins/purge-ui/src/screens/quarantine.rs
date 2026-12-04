@@ -649,6 +649,15 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     );
     y += 30.0;
 
+    if !listed {
+        v.items_revealed = None;
+    } else if v.items_revealed.as_ref() != Some(&b.id) {
+        // The list has just come: bring its title to the pane's top (as far as the content
+        // goes), so its first items are in view.
+        v.items_revealed = Some(b.id.clone());
+        v.page_scroll.scroll_to(y + off - r.y, content, view.h);
+        ui.cx.request_redraw_all();
+    }
     if listed {
         ui.divider(x, y, w);
         y += 8.0;

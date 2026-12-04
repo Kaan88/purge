@@ -61,6 +61,10 @@ type Row<'a> = (&'a str, &'a str, &'a str, &'a str, Option<u64>, bool);
 /// Whether a Firefox was said to be running already in this run.
 static FIREFOX_SEEN: AtomicBool = AtomicBool::new(false);
 
+/// The walk's switch (`script_steps`): the held file's plan names eight holders, some that stay
+/// open with a long reason, so the holder choice is taller than a compact window.
+pub static MANY_HOLDERS: AtomicBool = AtomicBool::new(false);
+
 /// The fixture of `stem`, as a JSON value (they are part of the build; a broken one is a test
 /// failure, see the tests below).
 fn fixture(stem: &str) -> Value {
@@ -562,7 +566,23 @@ impl SampleBroker {
                 state.planned_holder = selects_holder && state.program.name.contains("Firefox");
                 let mut v = fixture("plan");
                 if state.planned_holder {
-                    v["lockers"] = json!([{ "locker": sample_locker() }]);
+                    let mut lockers = vec![json!({ "locker": sample_locker() })];
+                    if MANY_HOLDERS.load(Ordering::Relaxed) {
+                        for k in 1..8u32 {
+                            let mut offer = json!({ "locker": {
+                                "pid": 5000 + k,
+                                "name": format!("Sample Helper Process Number {k} With A Long Name"),
+                                "service": null,
+                            }});
+                            if k % 2 == 0 {
+                                offer["refusal"] = json!(
+                                    "Windows needs it running, and closing it could end your session or lose unsaved work in other programs"
+                                );
+                            }
+                            lockers.push(offer);
+                        }
+                    }
+                    v["lockers"] = json!(lockers);
                 }
                 v["attention"] = json!([]);
                 v["counts"] = json!({"items": n, "preselected": n, "ticked": 0});

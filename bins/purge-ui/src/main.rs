@@ -84,8 +84,9 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
 In the window: Ctrl+1..4 opens Programs, Uninstall, History or Settings; Ctrl+K or Ctrl+F
 opens the search.";
 
-/// The hard limit of a `--script` run, in seconds: the walk itself takes about 300 (M5-UI).
-const SCRIPT_LIMIT_S: u64 = 420;
+/// The hard limit of a `--script` run, in seconds: the walk itself takes about 420 since
+/// Uninstall step 4 added its queue and review steps (300 at M5-UI).
+const SCRIPT_LIMIT_S: u64 = 600;
 
 /// Whether this run compares its level with the desktop's (UI-LEVEL): only a run of the real
 /// engine that a person uses. `--sample`, `--bench-stub`, `--script`, the launch bench, a timed

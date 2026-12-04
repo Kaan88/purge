@@ -40,6 +40,15 @@ those pages. Shots: hidden-desktop walks at 1360 × 860 (with off-screen redraws
    the run still waits for the security prompt ("Nothing has run yet"). The VM rig reads these
    lines (`vm/truth`): change the words and the rig's expectations together.
 
+**Done in step 4 (`ui/uninstall-1.0`).** Items 1 to 3: the review footer wraps line by line and
+nothing in it gives way (`screens::leftovers::footer_lines`, the walk's `u4-review-arrives` and
+`u4-footer-two-prompts` at both sizes); **Shared** never breaks inside a program's name; the route
+line says "as administrator" and "will run" until the uninstaller has run (the rig reads neither
+line). Also from the lists below: 0.2.2 #1 (a box in every group, DECISIONS step 4), 0.2.1 #1 (the
+receipt is the mockup's centred card) and #5 (a running program is an observation). Left open by
+step 4: the run log's scrollbar takes the wheel but not the pointer yet (a `feed` has no
+`bars::Pointers` slot; TOOLKIT_REQUESTS "Follow-ups at `26d957a`").
+
 **Acceptance for step 5 (History, on TK-22).**
 
 4. Every timeline label reads whole at 1360 × 860, 1080 × 700, 125 % and 150 %; a name too long
@@ -272,6 +281,12 @@ The real Claude and Codex executables each answered one short question through P
    every selectable row of the group, and a second click unticks them. It should still never tick
    Other-users, report-only, Tidy-up or kept rows (Package 16 test). This reverses 9.4, so record a
    DECISIONS row when it's done.
+2. **Traced rows need a broker row mark (RPC).** Step 4 (fix round 2): the group box should leave a
+   row found only by the watch of the uninstaller to its own tick, like a new scanner's or a knowledge
+   pack's, but `CandidateRow` carries no mark for it; the trace line is in `candidate.explain`'s
+   evidence, loaded only when the row is inspected, and eligibility must not change on inspection. Until
+   the broker adds a `row_mark` for trace-only candidates (an RPC change), the box treats such a row like
+   any other selectable one.
 
 ## From 0.2.1 (2026-12-03)
 

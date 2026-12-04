@@ -7,8 +7,47 @@ use purge_model::exec::session::{Locker, LockerAction, LockerDisposition};
 use purge_rpc::methods::LockerOffer;
 use purge_rpc::methods::{DeleteAfter, DeleteAfterOutcome};
 
-/// Heading of the Leftovers holder decision.
+/// Heading of the Leftovers holder decision (the generic form).
 pub const LOCKER_TITLE: &str = "These programs are using items you picked";
+
+/// The holder choice's heading, by how many holders there are (mockup rev 4: "Firefox is using a
+/// selected file").
+pub fn locker_title(offers: &[LockerOffer]) -> String {
+    match offers {
+        [one] => format!("{} is using a selected file", one.locker.name),
+        [] => LOCKER_TITLE.to_owned(),
+        more => format!("{} programs are using selected files", more.len()),
+    }
+}
+
+/// The page's subtitle while the holder choice is open (audit 23).
+pub const LOCKER_SUBTITLE: &str = "Choose how to handle files that are in use";
+/// The holder choice's line under its heading.
+pub const LOCKER_SAVE_WORK: &str = "Save open work before closing a program that holds a file.";
+/// Its facts' labels and the restart fact.
+pub const LOCKER_HOLDER: &str = "Holder";
+pub const LOCKER_HOLDERS: &str = "Holders";
+pub const LOCKER_AT_RESTART: &str = "At restart";
+pub const LOCKER_RESTART_FACT: &str =
+    "Free items move now. Eligible locked files are scheduled for the next Windows restart.";
+/// The link back to the review: no request is sent.
+pub const BACK_TO_REVIEW: &str = "Back to review";
+
+/// A holder as the choice's fact names it: "Firefox Update Service · service".
+pub fn locker_fact(offer: &LockerOffer) -> String {
+    let kind = if offer.locker.service.is_some() {
+        "service"
+    } else {
+        "program"
+    };
+    match &offer.refusal {
+        Some(why) => format!(
+            "{} \u{b7} {kind} \u{b7} stays open: {why}",
+            offer.locker.name
+        ),
+        None => format!("{} \u{b7} {kind}", offer.locker.name),
+    }
+}
 /// Default Leftovers choice, followed by the broker's confirmation.
 pub const CLOSE_LOCKERS: &str = "Close them and move";
 /// Leave running programs alone and use the restart fallback where possible.
@@ -76,7 +115,7 @@ pub fn locker_outcomes(actions: &[LockerAction]) -> Vec<String> {
 // ---- The move -------------------------------------------------------------------------------
 
 /// The tick box of "delete after".
-pub const DELETE_AFTER_TEXT: &str = "Delete instead of keeping in quarantine";
+pub const DELETE_AFTER_TEXT: &str = "Delete files after moving to quarantine";
 
 /// What the tick box means, for its tooltip.
 pub const DELETE_AFTER_HELP: &str = "Purge still moves the items to quarantine first, so the move is checked and recorded as always. \
@@ -84,16 +123,14 @@ pub const DELETE_AFTER_HELP: &str = "Purge still moves the items to quarantine f
      Deleted files cannot be put back. Registry changes keep their backups and can still be undone.";
 
 /// The footer line instead of its one-prompt hint while "delete after" is ticked.
-pub const TWO_PROMPTS_HINT: &str =
-    "You'll confirm twice in the Purge security prompt: the move, then the delete";
-pub const ONE_PROMPT_HINT: &str = "You'll confirm in the Purge security prompt";
+pub const TWO_PROMPTS_HINT: &str = "Two security prompts: the move, then permanent file deletion";
+pub const ONE_PROMPT_HINT: &str = "You\u{2019}ll confirm in the Purge security prompt";
 pub const SAMPLE_HINT: &str = "Sample data: nothing can be moved";
 pub const SAMPLE_MOVE_TIP: &str = "Sample data: nothing can be moved.";
 
 pub fn move_text(delete_after: bool, selected: usize) -> String {
     match (delete_after, selected) {
-        (true, 1) => "Move 1 item, then delete it…".into(),
-        (true, n) => format!("Move {n} items, then delete them…"),
+        (true, n) => format!("Move {n}, then delete files…"),
         (false, 1) => "Move 1 item to quarantine…".into(),
         (false, n) => format!("Move {n} items to quarantine…"),
     }
@@ -165,8 +202,45 @@ pub const GROUP_ORDER: [&str; 8] = [
     GROUP_PRIVACY,
 ];
 
-pub const GROUP_TICK_TIP: &str =
-    "This group has no Safe items. A group box ticks Safe items only; tick these one at a time.";
+/// Why a group's box is disabled: nothing in it can be selected (mockup rev 4: "Protected items
+/// cannot be selected").
+pub fn group_tick_tip(kind: super::GroupKind) -> &'static str {
+    match kind {
+        super::GroupKind::Protected => "Protected items cannot be selected",
+        super::GroupKind::ReportOnly => "Report-only items are shown, never removed",
+        super::GroupKind::OtherUsers => "Other users' items are shown, never removed",
+        _ => "Nothing in this group can be selected",
+    }
+}
+
+/// Why a group's box is disabled when its rows each keep their own tick (user data, or
+/// suggestions Purge never preselects; DESIGN_1_0 step 6).
+pub const GROUP_TICK_OWN: &str = "Tick these items one by one: each keeps its own check";
+
+/// A group of items without measured bytes: "1 entry", "4 entries" (mockup rev 4).
+pub fn entries(n: usize) -> String {
+    if n == 1 {
+        "1 entry".to_owned()
+    } else {
+        format!("{n} entries")
+    }
+}
+
+/// What a group box said when it showed hidden weak matches instead of ticking (mockup rev 4:
+/// "Weak match revealed").
+pub fn weak_revealed(n: usize) -> (String, String) {
+    if n == 1 {
+        (
+            "Weak match revealed".to_owned(),
+            "Review the newly visible item, then tick the group to include it.".to_owned(),
+        )
+    } else {
+        (
+            format!("{n} weak matches revealed"),
+            "Review the newly visible items, then tick the group to include them.".to_owned(),
+        )
+    }
+}
 
 pub fn group_count(shown: usize, hidden: usize) -> String {
     if hidden > 0 {
@@ -187,9 +261,11 @@ pub fn of(checked: usize, all: usize) -> String {
 pub const EXPAND_ALL: &str = "Expand all";
 pub const COLLAPSE_ALL: &str = "Collapse all";
 
+/// "Show weak matches (1)" while they are hidden, "Hide weak matches" while they show (mockup
+/// rev 4: the count says what showing would add).
 pub fn weak_button(showing: bool, weak: usize) -> String {
     if showing {
-        format!("Hide weak matches ({weak})")
+        "Hide weak matches".to_owned()
     } else {
         format!("Show weak matches ({weak})")
     }
@@ -234,7 +310,33 @@ pub fn part(n: usize, one: &str, many: &str) -> String {
 
 pub const FILE_ITEM: (&str, &str) = ("file item", "file items");
 pub const REGISTRY_ITEM: (&str, &str) = ("registry item", "registry items");
-pub const TASK_ITEM: (&str, &str) = ("task or service", "tasks and services");
+pub const TASK_ITEM: (&str, &str) = ("task", "tasks");
+
+/// The footer's primary with nothing ticked (mockup rev 4), disabled.
+pub const SELECT_TO_MOVE: &str = "Select items to move";
+/// The footer's Skip and its confirmation.
+pub const SKIP: &str = "Skip";
+pub const SKIP_TITLE: &str = "Skip this review?";
+pub const SKIP_BODY: &str = "Leave the scan without moving any selected items.";
+pub const SKIP_OK: &str = "Skip review";
+/// "Always keep"'s confirmation (mockup rev 4).
+pub const KEEP_ASK_TITLE: &str = "Always keep this item?";
+pub const KEEP_ASK_BODY: &str =
+    "It will be left out of future selections. Manage keep rules in Settings.";
+/// The question's body naming the item: "{name} will be left out of future selections. …".
+pub fn keep_ask_body(name: &str) -> String {
+    if name.is_empty() {
+        return KEEP_ASK_BODY.to_owned();
+    }
+    format!("{name} will be left out of future selections. Manage keep rules in Settings.")
+}
+pub const KEEP_ASK_OK: &str = "Keep this item";
+/// The receipt after Skip (mockup rev 4).
+/// After the receipt's counts when files moved and none was deleted (mockup rev 4 receipt).
+pub const MOVED_RECOVERY: &str =
+    ". The files are held for recovery. History shows their original locations.";
+pub const SKIPPED_TITLE: &str = "Review skipped";
+pub const SKIPPED_TEXT: &str = "No items moved during this review.";
 
 // ---- Result ---------------------------------------------------------------------------------
 
@@ -245,6 +347,31 @@ pub const MOVE_FINISHED: &str = "The move finished";
 
 pub fn held_line(name: &str, lockers: &str) -> String {
     format!("{name} — held by {lockers}")
+}
+
+/// Whether a held item may be one Purge does not move at the next restart: a shortcut in the
+/// all-users Start Menu (`ProgramData\Microsoft\Windows\Start Menu`) or on the Public Desktop,
+/// whose folder a program running as the user can change or replace before the restart
+/// (DECISIONS 2026-12-04 F2). The result does not say why an item was held, so the line words
+/// this as possible, never certain; the per-user Start Menu is left out.
+pub fn boot_move_refused(path: &str) -> bool {
+    let p = path.to_ascii_lowercase().replace('/', "\\");
+    p.contains(r"\programdata\microsoft\windows\start menu\")
+        || p.contains(r"\users\public\desktop\")
+}
+
+/// A held item in the all-users Start Menu or on the Public Desktop: why it may stay, and that
+/// closing its holder and retrying works (DECISIONS 2026-12-04 F2). `holders` are the holders'
+/// names, no process ids; with none named the line says "the program using it".
+pub fn held_shared_line(name: &str, holders: &[String]) -> String {
+    let close = if holders.is_empty() {
+        "Close the program using it".to_owned()
+    } else {
+        format!("Close {}", holders.join(", "))
+    };
+    format!(
+        "{name} stays where it is: it is in use, and Purge may not move it at the next restart, because a program running as you could change or replace its folder before then. {close}, then choose Try the held items again."
+    )
 }
 
 pub fn failed_line(n: u32) -> String {
@@ -411,7 +538,7 @@ pub fn title_of(name: &str) -> String {
 
 pub const SUB_SCANNING: &str = "Scanning…";
 pub const SUB_SCANNING_PREFIX: &str = "Scanning: ";
-pub const SUB_WAITING: &str = "Waiting for the security prompt";
+pub const SUB_WAITING: &str = "Waiting for your decision in the Purge security prompt";
 pub const SUB_RESULT: &str = "The result is in · restorable from History & undo";
 pub const SUB_UNDONE: &str = "Put back";
 pub const SUB_INTERRUPTED: &str = "Interrupted · check History & undo";
@@ -427,6 +554,38 @@ pub fn review_subtitle(mode: &str, items: usize) -> String {
 }
 
 pub const NO_CODE: &str = "—";
+
+/// The waiting panel's facts (mockup "Security prompt").
+pub const FACT_SELECTION: &str = "Selection";
+pub const FACT_LOCKER_CHOICE: &str = "Locker choice";
+
+/// "8 items from the review · 6 pre-selected by Purge, 2 ticked by you": the plan's scope and
+/// who selected it (DESIGN_1_0 step 9: name the selection origin, never "safe").
+pub fn selection_fact(c: &purge_rpc::methods::PlanCounts) -> String {
+    let n = c.items;
+    let noun = if n == 1 { "item" } else { "items" };
+    let mut origin = Vec::new();
+    if c.preselected > 0 {
+        origin.push(format!("{} pre-selected by Purge", c.preselected));
+    }
+    if c.ticked > 0 {
+        origin.push(format!("{} ticked by you", c.ticked));
+    }
+    if origin.is_empty() {
+        format!("{n} {noun} from the review")
+    } else {
+        format!("{n} {noun} from the review \u{b7} {}", origin.join(", "))
+    }
+}
+
+/// The holder choice the move was sent with.
+pub fn locker_choice(close: bool) -> &'static str {
+    if close {
+        "Close the listed holders"
+    } else {
+        "Schedule eligible locked files at restart"
+    }
+}
 
 pub fn attention_header(n: usize) -> String {
     format!("Items that need attention ({n})")
@@ -556,6 +715,12 @@ pub const HINT_INSTALLER: &str =
 pub const HINT_LINK: &str = "A link named like the program's. Purge does not remove links yet; delete it yourself if it no longer works.";
 /// What a screen reader says of a kept row's state.
 pub const A11Y_KEPT: &str = "kept by your rule, cannot be ticked";
+/// Why a Protected row's box is disabled.
+pub const UNTICKABLE_PROTECTED: &str = "Protected items cannot be selected";
+/// Why another user's row's box is disabled.
+pub const UNTICKABLE_OTHER_USER: &str = "Another user's leftover: Purge does not move it";
+/// Why a report-only row's box is disabled.
+pub const UNTICKABLE_REPORT_ONLY: &str = "Shown for your information: Purge does not move it";
 /// The chip of a kept row.
 pub const CHIP_KEPT: &str = "Kept";
 /// M5-UI: the detail pane's "Found by" of an item the watch of the uninstaller found.

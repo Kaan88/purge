@@ -3,7 +3,7 @@
 //! close button and its action buttons controls of their own.
 
 use mdshared_ui::gfx::Rect;
-use mdshared_ui::infobar::{self, Hit, InfoBar, Severity, draw_infobar_with};
+use mdshared_ui::infobar::{self, Hit, InfoBar, InfoFill, Severity, draw_infobar_with};
 use purge_ui_model::info_bar::{InfoBar as ModelBar, Severity as ModelSeverity};
 
 use crate::ui::{Id, Role, Ui};
@@ -38,6 +38,7 @@ pub fn bar<A>(
         model.title.as_str(),
         model.message.as_str(),
     )
+    .info_fill(InfoFill::Fixed)
     .closable(model.closable && close.is_some());
     for (k, (_, label)) in actions.iter().enumerate() {
         bar = bar.action(k as u32, *label);

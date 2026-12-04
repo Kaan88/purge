@@ -9,7 +9,8 @@ use mdshared_ui::focus::{Focus, draw_ring};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix, rgb};
 use mdshared_ui::host::Cx;
 use mdshared_ui::infobar::{
-    self, Hit, InfoBar, Severity, draw_infobar_with, severity_colors, severity_colors_in,
+    self, Hit, InfoBar, InfoFill, Severity, draw_infobar_with, severity_colors,
+    severity_colors_with,
 };
 use mdshared_ui::link::{self, draw_link};
 use mdshared_ui::overlay::dialog_button_w;
@@ -72,7 +73,25 @@ pub enum Role {
         on: bool,
         group: &'static str,
     },
+    /// One item of a read-only list (UIA List / ListItem, `a11y::plain_list`'s shape): the list
+    /// is named by [`PLAIN_LISTS`] and its AutomationId is `list`; the items say "3 of 6".
+    Entry(&'static str),
+    /// Text a reader announces when it changes (`a11y::live_text`): the stepper's one status
+    /// line.
+    Live,
+    /// A picture with a name (the stacked bar of the scan).
+    Image,
 }
+
+/// The read-only lists whose items are declared one by one ([`Role::Entry`]): (AutomationId,
+/// name). A `Role::List` control with the same id stands for the list itself.
+pub const PLAIN_LISTS: [(&str, &str); 5] = [
+    ("StepperHost", "Uninstall steps"),
+    ("SafetyNet", "Safety net"),
+    ("QueueList", "Queue"),
+    ("RunLog", "What it is doing"),
+    ("EvidenceList", "Evidence"),
+];
 
 /// What a row's control stands for, kept with the control when it is drawn (UI-REVIEW1 S7): a
 /// click is resolved by this, never by the row's place in a list that may have changed since the
@@ -287,6 +306,8 @@ pub struct Ui<'a, 'p, 'c> {
     pub link_ink: Option<Rgb>,
     pub focus: &'a mut Focus<Id>,
     pub ctls: Vec<Ctl>,
+    /// Descriptions (UIA FullDescription) of controls this frame declared ([`Ui::describe`]).
+    pub descs: Vec<(Id, String)>,
     pub hover: Option<Id>,
     pub pressed: Option<Id>,
     /// The controls being declared belong to what is open over the page.
@@ -296,7 +317,7 @@ pub struct Ui<'a, 'p, 'c> {
     /// The scrollbars this frame draws, for the pointer (`bars`).
     pub bars: Vec<crate::bars::Drawn>,
     /// Which panes' bars are hovered or held, by `bars::Pane::ALL`'s order.
-    pub bar_active: [bool; 8],
+    pub bar_active: [bool; 9],
     /// The page this frame draws.
     pub page: crate::model::Page,
     /// While set, the controls declared take the pointer only inside it: the viewport of a
@@ -459,6 +480,16 @@ impl Ui<'_, '_, '_> {
         w
     }
 
+    /// Gives the control declared last `text` as its description (UIA FullDescription): a
+    /// step's detail, a disabled control's reason.
+    pub fn describe(&mut self, text: &str) {
+        if let Some(c) = self.ctls.last() {
+            let id = c.id;
+            self.descs.retain(|(d, _)| *d != id);
+            self.descs.push((id, text.to_string()));
+        }
+    }
+
     /// Gives the control declared last the whole of `text` as its name, for text drawn elided:
     /// a reader says the whole name, and a test matches it exactly. The drawing is unchanged.
     pub fn say_whole(&mut self, text: &str) {
@@ -563,13 +594,13 @@ impl Ui<'_, '_, '_> {
             // `.btn:disabled`: the field fill and the faint ink; the glyph stays, faded with
             // the words (a subtle button keeps no fill).
             self.reg_disabled(id, r, Role::Button, label);
-            push_face(self.p, &pal, r, style, false, false, false);
+            push_face(self.p, &pal, r, style, false, false, false, self.hc);
             pal.faint
         } else {
             self.reg(id, r, Role::Button, label, true);
             let (hot, down) = (self.hot(id), self.down(id));
-            push_face(self.p, &pal, r, style, hot, down, true);
-            push_ink(&pal, style, hot)
+            push_face(self.p, &pal, r, style, hot, down, true, self.hc);
+            push_ink(&pal, style, hot, self.hc)
         };
         let face = if style == Style::Accent {
             Face::Semibold
@@ -606,8 +637,8 @@ impl Ui<'_, '_, '_> {
         let pal = self.pal;
         self.reg(id, r, Role::Button, label, true);
         let (hot, down) = (self.hot(id), self.down(id));
-        push_face(self.p, &pal, r, style, hot, down, true);
-        let ink = push_ink(&pal, style, hot);
+        push_face(self.p, &pal, r, style, hot, down, true, self.hc);
+        let ink = push_ink(&pal, style, hot, self.hc);
         let size = if r.w < 30.0 { 14.0 } else { 16.0 };
         self.p.icon(glyph, size, r.cx(), r.cy(), ink);
         self.ring(id, r, 4.0);
@@ -629,7 +660,7 @@ impl Ui<'_, '_, '_> {
         }
         let pal = self.pal;
         self.reg_disabled(id, r, Role::Button, label);
-        push_face(self.p, &pal, r, style, false, false, false);
+        push_face(self.p, &pal, r, style, false, false, false, self.hc);
         let size = if r.w < 30.0 { 14.0 } else { 16.0 };
         self.p.icon(glyph, size, r.cx(), r.cy(), pal.faint);
     }
@@ -931,14 +962,36 @@ impl Ui<'_, '_, '_> {
         self.p.measure(Face::Ui, 11.5, label) + 16.0
     }
 
-    /// A small labelled pill; returns its width.
-    pub fn chip(&mut self, x: f32, cy: f32, label: &str, tone: Tone) -> f32 {
+    /// The width of a chip with a leading 12 DIP glyph (the mockup's `.chip .ic`).
+    pub fn chip_glyph_w(&mut self, label: &str) -> f32 {
+        self.chip_w(label) + 16.0
+    }
+
+    /// A chip with a leading glyph in its ink (mockup rev 4 `chip(text, tone, glyph)`); returns
+    /// its width.
+    pub fn chip_glyph(&mut self, x: f32, cy: f32, label: &str, tone: Tone, glyph: &str) -> f32 {
         let pal = self.pal;
-        let w = self.chip_w(label);
+        let w = self.chip_glyph_w(label);
         let r = Rect::new(x, cy - 10.0, w, 20.0);
-        let (fill, line, ink) = match tone {
+        let (fill, line, ink) = self.chip_colours(tone);
+        if self.hc {
+            self.p.frame(r, 10.0, pal.page, pal.text);
+        } else {
+            self.p.frame(r, 10.0, fill, line);
+        }
+        let ink = if self.hc { pal.text } else { ink };
+        self.p.icon(glyph, 12.0, x + 8.0 + 6.0, cy, ink);
+        self.p
+            .text(Face::Ui, 11.5, x + 8.0 + 16.0, cy, label, ink, w - 24.0);
+        w
+    }
+
+    /// A chip's fill, edge and ink for `tone`.
+    fn chip_colours(&self, tone: Tone) -> (Rgb, Rgb, Rgb) {
+        let pal = self.pal;
+        match tone {
             Tone::Good | Tone::Caution | Tone::Accent | Tone::Bad => {
-                let c = severity_colors_in(
+                let c = severity_colors_with(
                     match tone {
                         Tone::Good => Severity::Success,
                         Tone::Caution => Severity::Warning,
@@ -947,6 +1000,33 @@ impl Ui<'_, '_, '_> {
                     },
                     &pal,
                     self.hc,
+                    InfoFill::Fixed,
+                );
+                (c.fill, c.line, c.ink)
+            }
+            Tone::Neutral => (pal.hover, pal.line, pal.muted),
+            Tone::Outline => (pal.page, pal.popup_line, pal.muted),
+        }
+    }
+
+    /// A small labelled pill; returns its width.
+    pub fn chip(&mut self, x: f32, cy: f32, label: &str, tone: Tone) -> f32 {
+        let pal = self.pal;
+        let w = self.chip_w(label);
+        let r = Rect::new(x, cy - 10.0, w, 20.0);
+        let (fill, line, ink) = match tone {
+            Tone::Good | Tone::Caution | Tone::Accent | Tone::Bad => {
+                // TK-25: Information is the mockup's fixed #EEF5FC / #1B2A33, not the accent's tint.
+                let c = severity_colors_with(
+                    match tone {
+                        Tone::Good => Severity::Success,
+                        Tone::Caution => Severity::Warning,
+                        Tone::Bad => Severity::Error,
+                        _ => Severity::Info,
+                    },
+                    &pal,
+                    self.hc,
+                    InfoFill::Fixed,
                 );
                 (c.fill, c.line, c.ink)
             }
@@ -1070,11 +1150,6 @@ impl Ui<'_, '_, '_> {
             from += sweep;
         }
     }
-
-    /// The colours of the three ratings: safe, likely, protected.
-    pub fn rating_inks(&self) -> [Rgb; 3] {
-        [ok_ink(&self.pal), self.pal.warn, self.pal.muted]
-    }
 }
 
 /// The focus scope of whatever is open over the page (the dialog, the palette, the sheet).
@@ -1099,15 +1174,29 @@ pub fn brightness(c: Rgb, k: f32) -> Rgb {
 }
 
 /// The words and glyph of an enabled push button: the primary's `on_accent`, filtered with its
-/// face while hovered; the text colour on the others.
-fn push_ink(pal: &Palette, style: Style, hot: bool) -> Rgb {
+/// face while hovered; the text colour on the others. In high contrast a primary keeps the
+/// system's pair (Highlight / HighlightText) hovered or not: a filtered colour is no system
+/// colour.
+fn push_ink(pal: &Palette, style: Style, hot: bool, hc: bool) -> Rgb {
     match style {
-        Style::Accent if hot => brightness(pal.on_accent, PRIMARY_HOVER),
+        Style::Accent if hot && !hc => brightness(pal.on_accent, PRIMARY_HOVER),
         Style::Accent => pal.on_accent,
         Style::Standard | Style::Subtle => pal.text,
     }
 }
 
+/// An enabled primary's face and, when it has one, the frame inside its edge. The mockup's
+/// `brightness(.93)` while hovered; in high contrast Highlight stays the face (a filtered colour
+/// is no system colour) and hovering or holding shows as a HighlightText frame inside it.
+fn primary_face(pal: &Palette, hot: bool, hc: bool) -> (Rgb, Option<Rgb>) {
+    match (hot, hc) {
+        (true, true) => (pal.accent, Some(pal.on_accent)),
+        (false, true) | (false, false) => (pal.accent, None),
+        (true, false) => (brightness(pal.accent, PRIMARY_HOVER), None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // the place, the style and the button's four states
 fn push_face(
     p: &mut Painter,
     pal: &Palette,
@@ -1116,6 +1205,7 @@ fn push_face(
     hot: bool,
     down: bool,
     enabled: bool,
+    hc: bool,
 ) {
     const RADIUS: f32 = 4.0;
     let press = down && hot;
@@ -1128,12 +1218,11 @@ fn push_face(
         Style::Accent if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.accent),
         Style::Standard if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.popup_line),
         Style::Accent => {
-            let fill = if hot {
-                brightness(pal.accent, PRIMARY_HOVER)
-            } else {
-                pal.accent
-            };
+            let (fill, frame) = primary_face(pal, hot || press, hc);
             p.rbox(r, RADIUS, fill);
+            if let Some(line) = frame {
+                crate::paint::frame(p, r.inset(1.0), RADIUS - 1.0, fill, line);
+            }
         }
         Style::Standard => {
             let fill = if press {
@@ -1163,11 +1252,31 @@ mod tests {
             let lum = |c: Rgb| c.iter().map(|v| u32::from(*v)).sum::<u32>();
             assert!(lum(h) < lum(pal.accent), "{:?} to {h:?}", pal.accent);
             assert_eq!(
-                push_ink(&pal, Style::Accent, true),
+                push_ink(&pal, Style::Accent, true, false),
                 brightness(pal.on_accent, 0.93)
             );
-            assert_eq!(push_ink(&pal, Style::Accent, false), pal.on_accent);
-            assert_eq!(push_ink(&pal, Style::Standard, true), pal.text);
+            assert_eq!(push_ink(&pal, Style::Accent, false, false), pal.on_accent);
+            assert_eq!(push_ink(&pal, Style::Standard, true, false), pal.text);
+        }
+    }
+
+    #[test]
+    fn in_high_contrast_a_hovered_primary_keeps_the_systems_colour_pair() {
+        // Reviewer nit (step 4 task b): no filtered, non-system colour under high contrast.
+        for pal in [LIGHT, DARK] {
+            assert_eq!(push_ink(&pal, Style::Accent, true, true), pal.on_accent);
+            assert_eq!(push_ink(&pal, Style::Accent, false, true), pal.on_accent);
+            assert_eq!(push_ink(&pal, Style::Standard, true, true), pal.text);
+            // The face: Highlight, and a HighlightText frame while hovered; never the filter.
+            assert_eq!(
+                primary_face(&pal, true, true),
+                (pal.accent, Some(pal.on_accent))
+            );
+            assert_eq!(primary_face(&pal, false, true), (pal.accent, None));
+            assert_eq!(
+                primary_face(&pal, true, false),
+                (brightness(pal.accent, PRIMARY_HOVER), None)
+            );
         }
     }
 }

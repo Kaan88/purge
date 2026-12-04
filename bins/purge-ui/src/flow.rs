@@ -387,6 +387,18 @@ impl Model {
 
     /// "Uninstall next" of the Next card.
     pub fn flow_next(&mut self) {
+        // What this program came to, for its Done row in the Queue card.
+        let l = &self.flow.leftovers;
+        let note = match l.phase() {
+            purge_ui_model::leftovers::LeftoversPhase::Result => l.result_title_text().to_owned(),
+            // The move was interrupted: never "Finished" or "Nothing moved".
+            purge_ui_model::leftovers::LeftoversPhase::Interrupted => {
+                purge_ui_model::pipeline::stages::REVIEW_INTERRUPTED.to_owned()
+            }
+            _ if l.review_skipped() => purge_ui_model::leftovers::text::SKIPPED_TITLE.to_owned(),
+            _ => purge_ui_model::pipeline::queue::DONE_DETAIL.to_owned(),
+        };
+        self.flow.page.note_outcome(note);
         let env = self.flow_env();
         let r = self.flow.page.uninstall_next(env);
         self.flow.take(r);
@@ -436,8 +448,9 @@ impl Model {
     /// The Leftovers page's bars, as it shows them now (the closed ones left out).
     pub fn flow_leftovers_bars(&self) -> Vec<purge_ui_model::info_bar::InfoBar<LeftoversAction>> {
         let held = self.flow.page.held_program();
-        let next = self.flow.page.queued_next();
-        let mut bars = self.flow.leftovers.bars(held.as_deref(), next.as_deref());
+        // The next program waiting is the Uninstall page's Next card ("Uninstall {name}", Skip),
+        // drawn above the review and the receipt on this same page: no bar sends there too.
+        let mut bars = self.flow.leftovers.bars(held.as_deref(), None);
         if let Some(shown) = self.forced_on_leftovers() {
             force_bars(&mut bars, shown);
         }
@@ -465,16 +478,6 @@ impl Model {
                     .any(|(t, m)| *t == b.title && *m == b.message))
         });
         bars
-    }
-
-    /// Where the Leftovers page's "Done" goes: back to the Uninstall page when another program
-    /// waits, else to Programs.
-    pub fn flow_done_page(&self) -> Page {
-        if self.flow.page.queued_next().is_some() {
-            Page::Pipeline
-        } else {
-            Page::Programs
-        }
     }
 
     /// The action button of the Leftovers page's bar `k`.

@@ -524,7 +524,7 @@ fn a_report_only_row_mark_lands_in_the_report_only_section() {
 }
 
 #[test]
-fn group_box_ticks_safe_only_and_each_row_needs_its_own_tick() {
+fn group_box_ticks_every_eligible_row_and_never_a_protected_one() {
     let mut broker = Broker::with_rows(vec![
         row(1, Band::Safe, Category::AppFiles, ItemKind::File, true),
         row(2, Band::Likely, Category::AppFiles, ItemKind::File, false),
@@ -546,33 +546,144 @@ fn group_box_ticks_safe_only_and_each_row_needs_its_own_tick() {
     assert!(!checked(&model, 4));
     assert!(!model.item(&id(4)).expect("blocked").selectable());
 
-    // Start over with no tick; the group box fills the Safe items and nothing else.
+    // Start over with one tick (mixed): the group box ticks every eligible row, Likely included
+    // (DESIGN_1_0 "Group header", reversing design 9.4), never the Protected one, and never
+    // user data, which keeps its own tick (review F4a).
     model.set_checked(&id(2), false);
     model.set_checked(&id(3), false);
-    model.set_checked(&id(1), false);
     let group = model
         .groups()
         .iter()
         .position(|g| g.name == "Files & folders")
         .expect("the group");
-    model.toggle_group(group);
-    assert!(checked(&model, 1));
-    assert!(!checked(&model, 2));
-    assert!(!checked(&model, 3));
-    assert!(!checked(&model, 4));
     assert_eq!(model.group_header(group, 0).expect("header").checked, None);
-
-    // With every selectable row ticked, a second group click unticks the group.
-    model.set_checked(&id(2), true);
+    assert_eq!(model.toggle_group(group), GroupTick::Ticked);
+    assert!(checked(&model, 1));
+    assert!(checked(&model, 2));
+    assert!(!checked(&model, 3), "user data keeps its own tick");
+    assert!(!checked(&model, 4));
+    assert_eq!(
+        model.group_header(group, 0).expect("header").checked,
+        None,
+        "mixed while the user-data row stays unticked"
+    );
     model.set_checked(&id(3), true);
     assert_eq!(
         model.group_header(group, 0).expect("header").checked,
         Some(true)
     );
-    model.toggle_group(group);
+
+    // Checked: a second click clears every eligible row.
+    assert_eq!(model.toggle_group(group), GroupTick::Cleared);
     assert!(!checked(&model, 1));
     assert!(!checked(&model, 2));
-    assert!(!checked(&model, 3));
+    assert!(checked(&model, 3), "the box clears only what it ticks");
+    model.set_checked(&id(3), false);
+
+    // Empty: a click ticks them all again; it works with the group collapsed too.
+    model.toggle_expanded(group);
+    assert_eq!(model.toggle_group(group), GroupTick::Ticked);
+    assert!(checked(&model, 1) && checked(&model, 2) && !checked(&model, 3));
+}
+
+#[test]
+fn a_likely_only_group_has_a_working_box_and_a_protected_one_says_why_not() {
+    let mut broker = Broker::with_rows(vec![
+        row(1, Band::Likely, Category::Privacy, ItemKind::File, false),
+        row(2, Band::Blocked, Category::AppFiles, ItemKind::File, false),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let g = model.group_named(text::GROUP_PRIVACY).expect("privacy");
+    let head = model.group_header(g, 0).expect("header");
+    assert!(head.tick_visible && head.tick_enabled && head.eligible == 1);
+    assert_eq!(model.toggle_group(g), GroupTick::Ticked);
+    assert!(checked(&model, 1));
+    let p = model.group_named(text::GROUP_PROTECTED).expect("protected");
+    let head = model.group_header(p, 0).expect("header");
+    assert!(head.tick_visible, "the box stays, disabled");
+    assert!(!head.tick_enabled);
+    assert_eq!(head.tick_tip, Some("Protected items cannot be selected"));
+    assert_eq!(model.toggle_group(p), GroupTick::Nothing);
+    assert!(!checked(&model, 2));
+}
+
+#[test]
+fn a_group_box_shows_hidden_weak_matches_first_and_ticks_nothing() {
+    let mut broker = Broker::with_rows(vec![
+        safe(1, true),
+        row(2, Band::Weak, Category::AppFiles, ItemKind::File, false),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let g = model.group_named(text::GROUP_FILES).expect("files");
+    model.set_checked(&id(1), false);
+    model.toggle_expanded(g);
+    assert!(!model.show_weak());
+    // The first click shows the hidden weak match, opens the group and adds nothing.
+    assert_eq!(model.toggle_group(g), GroupTick::Revealed(1));
+    assert!(
+        model.weak_shown(g) && !model.show_weak(),
+        "this group's only"
+    );
+    assert!(model.groups()[g].expanded);
+    assert!(!checked(&model, 1) && !checked(&model, 2));
+    assert_eq!(
+        text::weak_revealed(1).0,
+        "Weak match revealed",
+        "the mockup's words"
+    );
+    // The next one includes it.
+    assert_eq!(model.toggle_group(g), GroupTick::Ticked);
+    assert!(checked(&model, 1) && checked(&model, 2));
+}
+
+#[test]
+fn the_whole_scan_by_band_counts_hidden_weak_matches_and_unmeasured_files() {
+    let mut weak = row(2, Band::Weak, Category::AppFiles, ItemKind::File, false);
+    weak.size_bytes = Some(4096);
+    let mut unmeasured = row(3, Band::Likely, Category::AppFiles, ItemKind::Folder, false);
+    unmeasured.size_bytes = None;
+    let mut key = row(
+        4,
+        Band::Safe,
+        Category::AppFiles,
+        ItemKind::RegistryKey,
+        true,
+    );
+    key.size_bytes = None;
+    let mut broker = Broker::with_rows(vec![
+        safe(1, true),
+        weak,
+        unmeasured,
+        key,
+        row(5, Band::Blocked, Category::AppFiles, ItemKind::File, false),
+    ]);
+    let model = scanned_default(&mut broker);
+    assert!(!model.show_weak(), "the weak match is hidden");
+    let bands = model.scan_bands();
+    let counts: Vec<_> = bands.parts.iter().map(|p| (p.look, p.count)).collect();
+    assert_eq!(
+        counts,
+        [
+            (Look::Safe, 2),
+            (Look::Likely, 1),
+            (Look::Weak, 1),
+            (Look::Protected, 1)
+        ]
+    );
+    assert_eq!(bands.count, 5);
+    assert_eq!(bands.unmeasured, 1, "the registry key has no size to know");
+    assert_eq!(bands.parts[2].bytes, 4096);
+    assert!(
+        bands
+            .whole_text()
+            .starts_with("Whole scan · 5 items · at least ")
+    );
+    assert!(bands.whole_text().ends_with(" · 1 unmeasured"));
+    assert!(bands.said().starts_with("Whole scan by evidence band. "));
+    // The group's cell meter is its share of the measured bytes.
+    let g = model.group_named(text::GROUP_FILES).expect("files");
+    let head = model.group_header(g, 1).expect("header");
+    assert!(head.size_fraction > 0.0 && head.size_fraction <= 1.0);
 }
 
 #[test]
@@ -668,6 +779,8 @@ fn waiting_state_shows_the_code_when_the_broker_dialog_is_up() {
     assert!(model.prompt_up());
     assert_eq!(model.waiting_code_text(), "A1B2-C3D4");
     assert!(model.waiting_detail().contains("Nothing has been moved"));
+    // The move's own wait names its selection.
+    assert_eq!(model.waiting_facts()[0].0, text::FACT_SELECTION);
     assert!(
         model
             .waiting_title()
@@ -795,7 +908,7 @@ fn quarantine_is_the_default_and_the_move_asks_for_no_delete() {
     assert_eq!(model.move_text(), "Move 1 item to quarantine…");
     assert_eq!(
         text::DELETE_AFTER_TEXT,
-        "Delete instead of keeping in quarantine"
+        "Delete files after moving to quarantine"
     );
     moved(&mut broker, &mut model);
 
@@ -813,7 +926,7 @@ fn the_tick_asks_the_broker_for_the_delete_step_and_the_result_says_what_it_did(
 
     let version = model.list_version();
     model.set_delete_after(true);
-    assert_eq!(model.move_text(), "Move 1 item, then delete it…");
+    assert_eq!(model.move_text(), "Move 1, then delete files…");
     // The tick changes the button's words and nothing else (no list rebuild).
     assert_eq!(model.list_version(), version);
     assert_eq!(model.footer().hint, text::TWO_PROMPTS_HINT);
@@ -1243,6 +1356,12 @@ fn complete_result_names_moved_and_already_gone() {
     assert!(detail.contains("2 moved"));
     assert!(detail.contains("1 already gone"));
     assert!(
+        detail.ends_with(
+            ". The files are held for recovery. History shows their original locations."
+        ),
+        "the receipt says where the moved files are: {detail}"
+    );
+    assert!(
         model
             .restore_point_text()
             .expect("a restore point")
@@ -1304,6 +1423,8 @@ fn partial_result_shows_held_lockers_and_failures() {
     // The retry goes out for the result's session through the broker's prompt.
     let calls = model.retry_held();
     assert_eq!(model.waiting_title(), text::CONFIRM_RETRY);
+    // The retry's wait shows none of the last move's facts (its selection, its holder choice).
+    assert!(model.waiting_facts().is_empty());
     broker.run(&mut model, calls);
     assert_eq!(model.phase(), LeftoversPhase::Result);
     assert_eq!(model.info(), Some(text::RETRY_MOVED));
@@ -1534,14 +1655,15 @@ fn weak_matches_are_hidden_counted_and_unticked_when_hidden_again() {
 
     model.toggle_weak();
     assert_eq!(model.rows().len(), 3);
+    assert_eq!(model.weak_button_text(), "Hide weak matches");
     model.set_checked(&id(2), true);
     model.toggle_weak();
     assert!(!checked(&model, 2), "hiding weak matches unticks them");
 
     let footer = model.footer();
-    assert_eq!(footer.count, "1 of 2 selected");
+    assert_eq!(footer.count, "1 of 2 selected · 1.0 KB");
     assert_eq!(footer.verdict, "1 item · 1.0 KB");
-    assert_eq!(footer.detail, " · 1.0 KB, 1 file item");
+    assert_eq!(footer.detail, "1 file item");
     let bands = model.band_summary();
     assert_eq!(bands.safe_text, "Safe 1 · 1.0 KB");
     assert_eq!(bands.likely_text, "Likely 1 · 1.0 KB");
@@ -2274,8 +2396,11 @@ fn a_group_box_never_ticks_other_users_report_only_tidy_up_or_kept_rows() {
         model.toggle_group(g);
         model.toggle_group(g);
         let header = model.group_header(g, 0).expect("header");
-        if header.kind != GroupKind::List {
+        if header.kind == GroupKind::TidyUp {
             assert!(!header.tick_visible, "{} has no box", header.name);
+        }
+        if header.kind != GroupKind::List {
+            assert!(!header.tick_enabled, "{} has a working box", header.name);
             assert!(!model.group_can_tick(g));
         }
     }
@@ -2542,4 +2667,246 @@ fn a_watched_item_is_found_by_watching_the_uninstaller() {
         model.detail().expect("the pane").found_by,
         "File · the program's files"
     );
+}
+
+// ---- Uninstall step 4: back to review, Skip, the held shortcut ----------------------------------------
+
+#[test]
+fn back_to_review_from_the_holder_choice_keeps_the_ticks_and_sends_nothing() {
+    use purge_rpc::methods::LockerOffer;
+    let mut broker = Broker::with_rows(vec![safe(1, true), safe(2, false)]);
+    let mut model = scanned_default(&mut broker);
+    model.set_checked(&id(2), true);
+    let mut planned = plan("A1B2-C3D4", Vec::new());
+    planned.lockers.push(LockerOffer {
+        locker: Locker {
+            pid: 42,
+            name: "Firefox Update Service".into(),
+            service: Some("MozillaMaintenance".into()),
+        },
+        refusal: None,
+    });
+    model.move_items(RestorePoint::HighRisk);
+    assert!(model.on_plan_created(Ok(planned)).is_empty());
+    let offers = model.locker_offers().expect("the choice").to_vec();
+    assert_eq!(
+        text::locker_title(&offers),
+        "Firefox Update Service is using a selected file"
+    );
+    assert_eq!(
+        text::locker_fact(&offers[0]),
+        "Firefox Update Service · service"
+    );
+    assert!(model.back_to_review());
+    assert_eq!(model.phase(), LeftoversPhase::Review);
+    assert!(model.locker_offers().is_none());
+    assert!(model.code().is_none());
+    assert!(checked(&model, 1) && checked(&model, 2), "the same ticks");
+    assert!(!model.back_to_review(), "only from the choice");
+    // The review works again: a new Move asks for a new plan.
+    let calls = model.click_move();
+    assert!(matches!(calls.as_slice(), [LeftoversCall::CreatePlan(_)]));
+}
+
+#[test]
+fn skip_ends_the_review_with_nothing_moved() {
+    let mut broker = Broker::with_rows(vec![safe(1, true)]);
+    let mut model = scanned_default(&mut broker);
+    assert!(model.skip_review());
+    assert_eq!(model.phase(), LeftoversPhase::Empty);
+    assert!(model.review_skipped());
+    assert_eq!(
+        model.empty_panel(),
+        Some(("Review skipped", "No items moved during this review."))
+    );
+    assert!(!model.skip_review(), "once");
+}
+
+#[test]
+fn a_held_start_menu_shortcut_says_why_and_that_closing_and_retrying_works() {
+    assert!(text::boot_move_refused(
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Firefox.lnk"
+    ));
+    assert!(text::boot_move_refused(
+        r"C:\Users\Public\Desktop\Firefox.lnk"
+    ));
+    assert!(!text::boot_move_refused(
+        r"C:\Program Files\Mozilla\firefox.exe"
+    ));
+    // The per-user Start Menu is not one of them.
+    assert!(!text::boot_move_refused(
+        r"C:\Users\Ann\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Firefox.lnk"
+    ));
+    let line = text::held_shared_line(
+        r"C:\Users\Public\Desktop\Firefox.lnk",
+        &["firefox.exe".to_owned()],
+    );
+    assert!(line.contains(
+        "may not move it at the next restart, because a program running as you could change or replace its folder"
+    ));
+    assert!(line.contains("Close firefox.exe, then choose Try the held items again."));
+    assert!(!line.contains("4242") && !line.contains("other accounts"));
+    // With no holder named it never reads "Close still in use".
+    let line = text::held_shared_line(r"C:\Users\Public\Desktop\Firefox.lnk", &[]);
+    assert!(line.contains("Close the program using it, then choose"));
+}
+
+fn group_at(model: &LeftoversModel, n: u64) -> usize {
+    let at = model
+        .items()
+        .iter()
+        .position(|i| i.candidate_id == id(n))
+        .expect("the item");
+    model
+        .groups()
+        .iter()
+        .position(|g| g.items.contains(&at))
+        .expect("its group")
+}
+
+/// Review F4a: a group box never ticks user data or a suggestion Purge never preselects (a
+/// new scanner's, a pack's); they keep their own tick, and the box shows mixed while they stay
+/// unticked beside ticked rows.
+#[test]
+fn a_group_box_leaves_user_data_and_suggestions_to_their_own_tick() {
+    use purge_rpc::methods::row_mark;
+    let mut broker = Broker::with_rows(vec![
+        safe(1, false),
+        row(2, Band::Likely, Category::UserData, ItemKind::File, false),
+        marked(safe(3, false), row_mark::NEW_SCANNER, "Not ticked: new"),
+        marked(safe(4, false), row_mark::KB_PACK, "From a knowledge pack"),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let g = group_at(&model, 1);
+    for n in 2..=4 {
+        assert_eq!(group_at(&model, n), g, "one group");
+    }
+    assert_eq!(model.toggle_group(g), GroupTick::Ticked);
+    assert!(checked(&model, 1));
+    for n in 2..=4 {
+        assert!(!checked(&model, n), "row {n} keeps its own tick");
+    }
+    let head = model.group_header(g, 0).expect("a header");
+    assert_eq!(head.checked, None, "mixed: rows of their own stay unticked");
+    // Each can still be ticked by itself.
+    model.set_checked(&id(2), true);
+    assert!(checked(&model, 2));
+    // The box clears only what it ticks.
+    assert_eq!(model.toggle_group(g), GroupTick::Cleared);
+    assert!(!checked(&model, 1) && checked(&model, 2));
+}
+
+/// Review F4b: revealing weak matches in one group does not let another group's box tick its
+/// weak rows unseen: each group's first click reveals its own.
+#[test]
+fn weak_matches_are_revealed_group_by_group() {
+    let mut broker = Broker::with_rows(vec![
+        safe(1, false),
+        row(2, Band::Weak, Category::AppFiles, ItemKind::File, false),
+        row(
+            3,
+            Band::Safe,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+        row(
+            4,
+            Band::Weak,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let (a, b) = (group_at(&model, 1), group_at(&model, 3));
+    assert_ne!(a, b);
+    assert_eq!(model.toggle_group(a), GroupTick::Revealed(1));
+    assert!(model.weak_shown(a) && !model.weak_shown(b));
+    assert_eq!(model.hidden_count(b), 1);
+    assert_eq!(model.toggle_group(b), GroupTick::Revealed(1));
+    assert!(
+        !checked(&model, 3) && !checked(&model, 4),
+        "nothing ticked unseen"
+    );
+    assert_eq!(model.toggle_group(b), GroupTick::Ticked);
+    assert!(checked(&model, 3) && checked(&model, 4));
+    // Hiding weak matches again hides every group's and unticks them.
+    model.toggle_weak();
+    model.toggle_weak();
+    assert!(!model.weak_shown(a) && !model.weak_shown(b));
+    assert!(!checked(&model, 4));
+}
+
+/// Review 2 F1: a row found by the watch of the uninstaller carries no mark on its row, so the
+/// group box's eligibility never depends on evidence loaded later: inspecting it (its trace line
+/// arriving) changes nothing.
+#[test]
+fn inspecting_a_traced_row_never_changes_the_group_box() {
+    let mut broker = Broker::with_rows(vec![safe(1, false), safe(2, false)]);
+    let mut model = scanned_default(&mut broker);
+    let g = group_at(&model, 2);
+    let before = model.group_eligible(g);
+    let header = model.group_header(g, 0).expect("a header").checked;
+    let _ = model.select(id(2));
+    model.on_explain(
+        &id(2),
+        Ok(purge_rpc::methods::Explanation {
+            candidate_id: id(2),
+            evidence: vec![purge_model::TRACED_LINE.to_owned()],
+            blockers: vec![],
+        }),
+    );
+    assert_eq!(model.group_eligible(g), before);
+    assert_eq!(model.group_header(g, 0).expect("a header").checked, header);
+}
+
+/// Review 2 F3: a group's reveal of its weak matches is kept by the group's name, so a regroup
+/// (a keep rule that protects a row) never hands it to another group.
+#[test]
+fn a_weak_reveal_follows_its_group_through_a_regroup() {
+    let mut broker = Broker::with_rows(vec![
+        named(
+            row(1, Band::Safe, Category::AppFiles, ItemKind::Folder, false),
+            r"C:\Vendor",
+        ),
+        named(
+            row(2, Band::Weak, Category::AppFiles, ItemKind::File, false),
+            r"C:\Vendor\a.bin",
+        ),
+        row(
+            3,
+            Band::Safe,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+        row(
+            4,
+            Band::Weak,
+            Category::AppFiles,
+            ItemKind::RegistryKey,
+            false,
+        ),
+    ]);
+    let mut model = scanned_default(&mut broker);
+    let b = group_at(&model, 3);
+    let b_name = model.groups()[b].name.clone();
+    let a_name = model.groups()[group_at(&model, 1)].name.clone();
+    assert_ne!(a_name, b_name);
+    assert_eq!(model.toggle_group(b), GroupTick::Revealed(1));
+    assert_eq!(model.toggle_group(b), GroupTick::Ticked);
+    assert!(checked(&model, 4));
+    // Keeping the file protects its folder: the groups are made again.
+    let version = model.list_version();
+    model.set_keep_rules(keep(&[(ItemKind::File, r"C:\Vendor\a.bin")]));
+    assert!(model.item(&id(1)).expect("row").is_protected());
+    assert_ne!(model.list_version(), version);
+    let by_name = |m: &LeftoversModel, n: &str| m.groups().iter().position(|g| g.name == n);
+    let b = by_name(&model, &b_name).expect("its group");
+    assert!(model.weak_shown(b), "the reveal stays with its group");
+    assert!(checked(&model, 4));
+    if let Some(a) = by_name(&model, &a_name) {
+        assert!(!model.weak_shown(a), "and never moves to another");
+    }
 }

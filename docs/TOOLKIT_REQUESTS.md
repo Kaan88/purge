@@ -17,21 +17,21 @@ own and the section here gets the revision that closed it.
 | TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | **Closed at `d94c7f2`** (toolkit PR #225, merged at `9bc986b`): the Programs header's tick is `table::draw_header_check` over `checkbox::State` (`State::toggled` for TickAll), the sort buttons say their direction with `a11y::set_sort`. Purge draws its own header row (no `draw_header_styled`, so no `header_check_hit` or `skip_untitled_edges`) |
 | TK-8 | A proportional bar for a table cell (cell meter) | Programs (Size), leftover group headers, History drives (plan steps 3 to 5) | **Closed at `dc4e428`** (toolkit PR #227, merged at `dc4e428`): `slider::draw_progress_with` and `ProgressLook` draw the Programs Size bar |
 | TK-9 | A status chip with a tone and a leading glyph | Expected leftovers, evidence bands and states on every page (plan steps 3 to 7) | **Closed at `d94c7f2`** (toolkit PR #228, merged at `2a880d7`): `controls::display::StatusBadge`, `StatusTone`, `status_badge_width`, `draw_status_badge` and `status_colors` draw Programs' chips and the sheet's notice |
-| TK-10 | A count on each option of a selector bar | Programs tabs Apps / Components / Unnamed / Recent (plan step 3) | Open: toolkit PR #230, not merged at `d94c7f2`; Programs draws the tabs through the seam `bins/purge-ui/src/tk/tk10.rs` |
+| TK-10 | A count on each option of a selector bar | Programs tabs Apps / Components / Unnamed / Recent (plan step 3) | **Closed at `26d957a`** (toolkit PR #230, merged at `94b3943`): the Programs tabs and the List / Footprint switch are `segments::Segment::new(label).with_count(n)` with `bar_width_with` and `draw_selector_animated_with`; a tab's UIA description is `Segment::count_text`. The seam `tk10` is gone; its mockup look (pad 13, radii 5 and 4) is a follow-up below |
 | TK-11 | Treemap | Programs, Footprint view (plan step 3) | **Closed at `d94c7f2`** (toolkit PR #236, merged at `3640a33`): the Footprint is `treemap::layout` (`Layout::Balanced { flip: 1.7 }`, the Rest tile from `group_below`), `draw_tile` and `nav`. Purge keeps its own list nodes (not `a11y::tile_list`) and the mockup's accent outline; draw follow-ups below |
 | TK-12 | Hatch fill and dashed stroke in the painter | Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5) | **Closed at `dc4e428`** (toolkit PR #224, merged at `b741437`): `gfx::Hatch`, `Painter::hatch`, `frame_dashed` (the legend's key, the drop overlay's frame, the inspected tile's outline) |
 | TK-13 | Files dragged onto the window from Explorer | Programs scan intake, the whole window (plan step 3) | **Exists at `f70174e`**: no toolkit work beyond TK-12's dashed frame |
 | TK-14 | A sheet over a dimmed page | Dropped target review, close-lockers choice (plan steps 3 and 4) | **Closed at `d94c7f2`** (toolkit PR #232, merged at `80f8e92`): the dropped-target sheet is `overlay::draw_scrim` and an `overlay::Sheet` (scope, place, press, release, key, cancel; a press on the scrim ignored), its card `flyout::draw_card` without a footer band |
 | TK-15 | Menu rows with a leading glyph and check marks | The More menus on Programs and its details pane, service rows, the filter menu (plan steps 3 and 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
-| TK-16 | Checklist rows: a glyph, wrapping text and a figure at the right | Programs details (What Purge expects), Safety net (plan steps 3 and 4) | Row parts **exist at `f43818d`, need the pin move**; open for the glyph's tone: toolkit PR #242, not merged at `d94c7f2` |
+| TK-16 | Checklist rows: a glyph, wrapping text and a figure at the right | Programs details (What Purge expects), Safety net (plan steps 3 and 4) | Row parts **exist at `f43818d`**; open for the glyph's tone: toolkit PR #242, not merged at `26d957a`. The Safety net's lead tone goes through the seam `bins/purge-ui/src/tk/tk16.rs` (`Tone`, its ink); the rows are drawn app-side as Programs' checklist is |
 | TK-17 | Inline statistics in a page header | Programs header (plan step 3) | **Exists at `f70174e`** as parts: no toolkit work |
 | TK-18 | Expander inside a scrolling pane | Commands and registry key, View exact request (plan steps 3 and 7) | **Exists at `f70174e`**: no toolkit work |
 | TK-19 | A rounded-square picture cell with an initial as fallback | Program icons in every list and header (plan steps 3 to 6) | Open for the shape: toolkit PR #233, not merged at `d94c7f2`; Programs draws the icons through the seam `bins/purge-ui/src/tk/tk19.rs` |
-| TK-20 | Stepper | Uninstall, the run (plan step 4) | **Merged at `d94c7f2`** (toolkit PR #237): `stepper` and `a11y::live_text` are at the pin; plan step 4 wires them |
-| TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open: toolkit PR #244, not merged at `d94c7f2` |
+| TK-20 | Stepper | Uninstall, the run (plan step 4) | **Merged at `d94c7f2`** (toolkit PR #237), **wired at `26d957a`** by step 4: the run's six stages are `stepper::layout` / `draw_animated` with `Words::ENGLISH`, `item_label` and `status_text` (as `a11y::live_text`); Purge declares the list and its items itself (AutomationIds `StepperHost`, `Step_1`…) rather than `stepper::accessibility`, which numbers its items from 0 |
+| TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open: toolkit PR #244, not merged at `26d957a`. The review's "Whole scan by evidence band" draws through the seam `bins/purge-ui/src/tk/tk21.rs` with the PR's API (`Part`, `StackLook`, `draw_with`, `legend`, `draw_legend`, `describe`) |
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
-| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open: toolkit PR #240, not merged at `d94c7f2`. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
+| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
 
 ### Follow-ups at `56dbab1`
 
@@ -59,6 +59,23 @@ coordinator to hand over and track (Purge opens no pull request against the tool
 | TK-11 | A `TileLook` option for the mockup's inspected outline: the accent, 2 DIP, over the leaf's whole box including its 1.5 DIP card edge (`outline-offset:-2px`). `selected` draws a ring in the label's ink inside the tile, so Purge draws the outline itself after `draw_tile` (`frame_dashed` with no gap) | Optional; today's split works |
 | TK-11 | No text shadow under the labels (the mockup's `0 1px 2px #0009`): the toolkit's notes give it as deliberate; Purge records it as a departure from the mockup (DECISIONS 2026-12-04) | For the owner's eye only |
 | Rule 5 | The sibling revision rows for Purge at `dc4e428` and `d94c7f2` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request |
+
+### Follow-ups at `26d957a`
+
+What the pin move to `26d957a` and step 4 (Uninstall) left open on the toolkit's side, for the coordinator to hand
+over and track (Purge opens no pull request against the toolkit).
+
+| For | What | Why |
+|---|---|---|
+| TK-10 | A look option on the selector bar for the mockup's `.seg`: option padding 13 (the toolkit's `SEGMENT_PAD` is 14), the bar's radius 5 and an option's 4 (the toolkit draws 6 and 5). Step 3's seam drew those; the swap takes the toolkit's, so each tab is 2 DIP wider and the corners 1 DIP rounder than mockup rev 4 (DECISIONS 2026-12-04, step 4 TK-10) | A mockup detail no longer drawn |
+| TK-9, TK-25 | `controls::display::status_colors(StatusTone::Info)` has no `InfoFill` choice: an Information `StatusBadge` keeps the accent's tint. Purge's Information chips and notices draw with `infobar::severity_colors_with(.., InfoFill::Fixed)` instead; a `StatusBadge` with `StatusTone::Info` would need the option | Purge draws none today; one line each when it does |
+| TK-11b | (Toolkit PR #258, not merged at `26d957a`.) `TileLook::band_line_inside_only(true)` and `inspected(true)` replace Purge's own inspected outline and the band's top line over a fully hatched tile (Follow-ups at `d94c7f2`, TK-11 rows); Purge keeps its current drawing until the pin moves | Waiting for the merge |
+| TK-16 | (Toolkit PR #242, not merged at `26d957a`.) `propgrid::Tone::{Success, Warning, Error}`, `PropGrid::with_lead_tone` / `set_lead_tone`, `set_high_contrast` and `with_columns(lead_width(), 0.0)` after `with_lead_icon_size`: the Uninstall run's Safety net takes its lead tone from the seam `bins/purge-ui/src/tk/tk16.rs` (`Tone` and its ink) and draws its rows app-side; the pin move that takes #242 may draw the rows with `PropGrid` too | Waiting for the merge |
+| TK-21 | (Toolkit PR #244, not merged at `26d957a`.) `controls::stackbar` (`Part::new(weight, fill, label, value).hatched()`, `StackLook::default().track(..).whole(..)`, `draw_with`, `legend`): the leftovers review's "Whole scan by evidence band" draws through the seam `bins/purge-ui/src/tk/tk21.rs` with that API | Waiting for the merge |
+| TK-21 | A legend value in two inks: the mockup's legend bolds the count only ("Safe **8** · 2.7 MB"); `draw_legend` draws a part's value in one semibold string, so Purge's "8 · 2.7 MB" is semibold whole | A mockup detail |
+| Painter | A semibold monospace face: the mockup's leftover paths are `600 12px/17px` Cascadia Mono; `gfx::Face` has `Mono` at 400 only | A mockup detail, here and on Programs' command lines |
+| `feed` | A scrollbar pointer for a `feed::Feed` (thumb drag, track paging): `bars::Pointers` drive `SmoothScroll`s; the run's log takes the wheel but its bar takes no pointer | UI_TODO 0.2.1 #4 for the log |
+| Rule 5 | The sibling revision row for Purge at `26d957a` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request |
 
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
@@ -646,7 +663,7 @@ dark Neutral's ink only.
 
 ## TK-10: A count on each option of a selector bar
 
-For: Programs tabs Apps / Components / Unnamed / Recent (plan step 3). State: Open. Missing at both revisions.
+For: Programs tabs Apps / Components / Unnamed / Recent (plan step 3). State: **Closed at `26d957a`** (toolkit PR #230).
 
 ### Why
 
@@ -940,7 +957,7 @@ A module `search` (or an anchored mode of `palette`), additive:
 
 ## TK-25: A fixed Information fill (an opt-out of the accent's tint)
 
-For: Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens", Information). State: Open.
+For: Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens", Information). State: **Closed at `16a1a69`** (toolkit PR #240).
 
 ### Why
 
@@ -967,3 +984,11 @@ Additive, either of:
    `mix(fill, accent, 0.45)` (Violet: #B3A9F2 / #62608F), for a bar and for `severity_colors_in`.
 2. Without it nothing changes from `56dbab1`.
 3. Contrast themes unchanged (the page as fill, the ink as edge).
+
+### Closed at `16a1a69`
+
+Toolkit PR #240, merged at `16a1a69` and in Purge's pin from `26d957a`. Taken: the builder `InfoBar::info_fill(InfoFill::Fixed)`
+on every bar Purge builds (a builder, not a field of `Look`: the toolkit's notes give why), and
+`severity_colors_with(severity, pal, hc, InfoFill::Fixed)` for Purge's own Information chips and the scan intake's
+notice. Not taken: nothing. A toolkit `StatusBadge` with `StatusTone::Info` keeps the tint (`status_colors` has no
+choice); Purge draws none, listed under "Follow-ups at `26d957a`".

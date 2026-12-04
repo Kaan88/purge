@@ -33,15 +33,23 @@ pub struct GroupHeader {
     pub checked: Option<bool>,
     /// The share of its items that are ticked, 0 to 1 (the WinUI bar is 120 px at 1).
     pub bar_fraction: f64,
+    /// The cell meter (mockup rev 4 `.gbar`): the group's share of the whole scan's measured
+    /// bytes, 0 to 1.
+    pub size_fraction: f64,
+    /// The rows its box would tick (eligible: not Protected, refused, kept, report-only, another
+    /// user's or Tidy-up), hidden weak matches included.
+    pub eligible: usize,
     /// "n of m selected".
     pub bar_tip: String,
     /// Its bytes, or "n of m" when it has none.
     pub size_text: String,
     /// Whether its rows are shown (the chevron).
     pub expanded: bool,
-    /// Every list group with something tickable has a box, so the headers look alike.
+    /// Every group but Tidy-up has a box, so the headers look alike (DECISIONS 329: Tidy-up has
+    /// none; its rows are ticked one by one).
     pub tick_visible: bool,
-    /// The box works only where the group holds Safe items: a group box ticks Safe items only.
+    /// The box works where the group has eligible rows; with none it stays, disabled, and says
+    /// why ([`Self::tick_tip`]).
     pub tick_enabled: bool,
     /// Why a box is disabled; `None` when it is enabled.
     pub tick_tip: Option<&'static str>,
@@ -94,6 +102,27 @@ pub struct ItemRow {
     pub kept: bool,
     /// Another user's leftover (no box).
     pub other_user: bool,
+}
+
+impl ItemRow {
+    /// Why its box is disabled (UIA description of the disabled box), or `None` when it has a
+    /// box the user can tick.
+    pub fn untickable_reason(&self) -> Option<String> {
+        if self.check_visible {
+            return None;
+        }
+        Some(if self.kept {
+            text::A11Y_KEPT.to_owned()
+        } else if self.protected {
+            text::UNTICKABLE_PROTECTED.to_owned()
+        } else if self.other_user {
+            text::UNTICKABLE_OTHER_USER.to_owned()
+        } else if self.refused && !self.refusal_text.is_empty() {
+            self.refusal_text.clone()
+        } else {
+            text::UNTICKABLE_REPORT_ONLY.to_owned()
+        })
+    }
 }
 
 /// The glyph of an evidence line: ● explicit, ○ note, ⚠ warning.
@@ -165,6 +194,83 @@ pub struct DetailPane {
     pub can_keep: bool,
     /// An "Always keep" rule keeps it.
     pub kept: bool,
+}
+
+/// One evidence band of the whole scan: its items (hidden weak matches included) and their
+/// measured bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandPart {
+    /// The band.
+    pub look: Look,
+    /// Its items.
+    pub count: usize,
+    /// Their measured bytes.
+    pub bytes: u64,
+    /// Its file items whose size is not known (registry and task items have none to know).
+    pub unmeasured: usize,
+}
+
+/// The whole scan by evidence band (DESIGN_1_0 step 5; audit 2, 15, 36): Safe, Likely, Weak and
+/// Protected or blocked, every item counted, the weak matches the list hides too. The bar's
+/// denominator is the known bytes; items of unknown size are counted beside it. What is ticked
+/// is the footer's and the verdict's, never this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanBands {
+    /// Safe, Likely, Weak, Protected, in that order.
+    pub parts: [BandPart; 4],
+    /// Every item of the scan.
+    pub count: usize,
+    /// Their measured bytes.
+    pub bytes: u64,
+    /// File items of unknown size.
+    pub unmeasured: usize,
+}
+
+impl ScanBands {
+    /// The legend's first entry: "Whole scan · 14 items · 5.6 MB measured", or with unknown
+    /// sizes "Whole scan · 14 items · at least 5.6 MB · 2 unmeasured".
+    pub fn whole_text(&self) -> String {
+        let items = if self.count == 1 {
+            "1 item".to_owned()
+        } else {
+            format!("{} items", self.count)
+        };
+        if self.unmeasured > 0 {
+            format!(
+                "Whole scan \u{b7} {items} \u{b7} at least {} \u{b7} {} unmeasured",
+                format_size(self.bytes),
+                self.unmeasured
+            )
+        } else {
+            format!(
+                "Whole scan \u{b7} {items} \u{b7} {} measured",
+                format_size(self.bytes)
+            )
+        }
+    }
+
+    /// A band's legend entry: its word, its count, and its size when it has measured bytes
+    /// ("Safe", "8", Some("2.7 MB")).
+    pub fn part_text(part: &BandPart) -> (&'static str, String, Option<String>) {
+        (
+            part.look.word(),
+            part.count.to_string(),
+            (part.bytes > 0).then(|| format_size(part.bytes)),
+        )
+    }
+
+    /// The bar's name for a screen reader: what the image shows, then the legend.
+    pub fn said(&self) -> String {
+        let mut out = format!("Whole scan by evidence band. {}", self.whole_text());
+        for p in &self.parts {
+            let (word, n, size) = Self::part_text(p);
+            match size {
+                Some(size) => out.push_str(&format!(". {word} {n} \u{b7} {size}")),
+                None => out.push_str(&format!(". {word} {n}")),
+            }
+        }
+        out
+    }
 }
 
 /// The band chips and bar above the list.
@@ -259,7 +365,17 @@ impl LeftoversModel {
         let members: Vec<&LeftoverItem> = g.items.iter().map(|&i| &self.items[i]).collect();
         let checked_count = members.iter().filter(|i| i.checked).count();
         let can_tick = self.group_can_tick(group);
-        let selectable: Vec<&&LeftoverItem> = members.iter().filter(|i| i.selectable()).collect();
+        let eligible = self.group_eligible(group);
+        // The box's state counts the rows the list shows: a hidden weak match neither empties nor
+        // fills it (its first click shows them, `toggle_group`).
+        // Mixed when rows the box does not tick (user data, suggestions with their own gates)
+        // stay unticked beside ticked ones: they count toward the state, not toward the click.
+        let selectable: Vec<&LeftoverItem> = members
+            .iter()
+            .copied()
+            .filter(|i| i.selectable() && !i.is_tidy_up())
+            .filter(|i| self.weak_shown(group) || !i.is_weak())
+            .collect();
         let checked = if !can_tick || selectable.is_empty() {
             Some(false)
         } else if selectable.iter().all(|i| i.checked) {
@@ -270,6 +386,7 @@ impl LeftoversModel {
             Some(false)
         };
         let bytes = self.group_bytes(group);
+        let whole = self.scan_bands().bytes;
         Some(GroupHeader {
             name: g.name.clone(),
             count_text: text::group_count(members.len().saturating_sub(hidden), hidden),
@@ -279,18 +396,28 @@ impl LeftoversModel {
             } else {
                 checked_count as f64 / members.len() as f64
             },
+            size_fraction: if whole > 0 {
+                (bytes as f64 / whole as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            eligible: eligible.len(),
             bar_tip: text::of_selected(checked_count, members.len()),
             size_text: if bytes > 0 {
                 format_size(bytes)
             } else {
-                text::of(checked_count, members.len())
+                text::entries(members.len())
             },
             expanded: g.expanded,
-            // A list group only: Tidy-up and the sections have no box (a group box never ticks a
-            // Tidy-up, kept, report-only or other user's row).
-            tick_visible: g.kind == GroupKind::List && members.iter().any(|i| i.selectable()),
+            // Every group but Tidy-up has a box (DESIGN_1_0 "Group header"); one with nothing
+            // eligible keeps it, disabled, with the reason.
+            tick_visible: g.kind != GroupKind::TidyUp,
             tick_enabled: can_tick,
-            tick_tip: (!can_tick).then_some(text::GROUP_TICK_TIP),
+            tick_tip: (!can_tick).then_some(if selectable.is_empty() {
+                text::group_tick_tip(g.kind)
+            } else {
+                text::GROUP_TICK_OWN
+            }),
             is_section: g.is_section,
             kind: g.kind,
         })
@@ -467,6 +594,51 @@ impl LeftoversModel {
         })
     }
 
+    /// The whole scan by evidence band, hidden weak matches included (the stacked bar and its
+    /// legend). A Protected or blocked item counts as Protected whatever its band.
+    pub fn scan_bands(&self) -> ScanBands {
+        let looks = [Look::Safe, Look::Likely, Look::Weak, Look::Protected];
+        let band = |i: &LeftoverItem| {
+            if i.is_protected() {
+                Look::Protected
+            } else if i.is_weak() {
+                Look::Weak
+            } else {
+                i.look
+            }
+        };
+        let sizeless = |i: &LeftoverItem| {
+            !matches!(
+                i.kind,
+                ItemKind::File | ItemKind::Folder | ItemKind::Unknown
+            )
+        };
+        let parts = looks.map(|look| {
+            let members = self.items.iter().filter(|i| band(i) == look);
+            let mut part = BandPart {
+                look,
+                count: 0,
+                bytes: 0,
+                unmeasured: 0,
+            };
+            for i in members {
+                part.count += 1;
+                match i.size_bytes {
+                    Some(b) => part.bytes += b,
+                    None if !sizeless(i) => part.unmeasured += 1,
+                    None => {}
+                }
+            }
+            part
+        });
+        ScanBands {
+            count: parts.iter().map(|p| p.count).sum(),
+            bytes: parts.iter().map(|p| p.bytes).sum(),
+            unmeasured: parts.iter().map(|p| p.unmeasured).sum(),
+            parts,
+        }
+    }
+
     /// The band chips and bar.
     pub fn band_summary(&self) -> BandSummary {
         let sum = |looks: &[Look]| -> u64 {
@@ -529,10 +701,16 @@ impl LeftoversModel {
                 parts.push(text::part(n, one, many));
             }
         }
+        // The mockup's footer: "8 of 12 selected · 2.7 MB" in bold, then "3 file items · 4
+        // registry items · 1 task" small.
+        let kinds_text = parts[1..].join(" \u{b7} ");
         Footer {
-            count: text::of_selected(selected, self.selectable_count()),
+            count: format!(
+                "{} \u{b7} {bytes}",
+                text::of_selected(selected, self.selectable_count())
+            ),
             verdict: text::verdict(selected, &bytes),
-            detail: format!(" · {}", parts.join(", ")),
+            detail: kinds_text,
             move_enabled: self.can_move() && !self.is_sample,
             move_text: self.move_text(),
             move_tip: self.is_sample.then_some(text::SAMPLE_MOVE_TIP),

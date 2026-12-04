@@ -46,6 +46,11 @@ fn has(app: &PurgeApp, name: &'static str) -> Result<(), String> {
     want(app.ctl(id(name)).is_some(), format!("no control {name}"))
 }
 
+/// The name of the control `i` the last frame declared, or "".
+fn label_of_id(app: &PurgeApp, i: Id) -> String {
+    app.ctl(i).map(|c| c.label.clone()).unwrap_or_default()
+}
+
 /// The middle of row `row` of the programs list, as the last frame drew it.
 fn row_middle(app: &PurgeApp, row: usize) -> (f32, f32) {
     let l = &app.view.list;
@@ -124,8 +129,11 @@ fn click_row(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
 }
 
 /// A plain click on `row`, as the user makes it: the row joins the selection, or leaves it when
-/// it was in.
+/// it was in. The row is brought wholly into view first, as the user scrolls to a row before
+/// clicking it (at 1080 x 700 "Needs attention" pushes row 6 below the list's bottom). A jump,
+/// not the list's glide, so the click lands where the row is.
 fn click_row_adding(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
+    app.view.list.jump_reveal(row);
     let (x, y) = row_middle(app, row);
     app.click_at(cx, x, y);
 }
@@ -205,8 +213,11 @@ pub fn steps() -> Vec<Step> {
                         p.theme, p.preset, p.backdrop, p.sidebar_icons
                     ),
                 )?;
-                // 1360 wide, no choice saved: the sidebar has its labels.
-                want(look(app).rail_w == 200.0, "the sidebar has its labels")?;
+                // No choice saved: labels at 1360 wide, icons only at 1080 (below 1200).
+                want(
+                    look(app).rail_w == default_rail(app),
+                    format!("the sidebar is {} wide", look(app).rail_w),
+                )?;
                 on(app, Page::Programs, ThemeChoice::Bold)
             },
             settle: 300,
@@ -365,6 +376,7 @@ pub fn steps() -> Vec<Step> {
             name: "check-column-toggles",
             act: |app, cx| {
                 for row in [2, 6] {
+                    app.view.list.jump_reveal(row);
                     let l = &app.view.list;
                     let cell = app.view.table.cell(l.rows().rect(l.area, row), 0);
                     // Off the box itself, near the cell's edge: the whole cell is the target.
@@ -1559,12 +1571,34 @@ pub fn steps() -> Vec<Step> {
                         app.model.flow.leftovers.phase()
                     ),
                 )?;
-                let said: Vec<String> = (1..=5)
-                    .filter_map(|k| app.ctl(Id("Step", k)).map(|c| c.label.clone()))
+                // The run's page said the exit code in its stepper and log; the review page has
+                // neither (mockup rev 4 `review`), so the run's own step says it here.
+                let said: Vec<String> = app
+                    .model
+                    .flow
+                    .page
+                    .view(app.model.flow_env())
+                    .steps
+                    .iter()
+                    .filter_map(|s| s.detail.clone())
                     .collect();
                 want(
                     said.iter().any(|s| s.contains("exit code")),
                     format!("a step says the exit code: {said:?}"),
+                )?;
+                want(
+                    app.model
+                        .flow
+                        .page
+                        .controller()
+                        .log()
+                        .iter()
+                        .any(|l| l.text.contains("exit code")),
+                    "the run's log says the exit code",
+                )?;
+                want(
+                    app.ctl(id("StepperHost")).is_none(),
+                    "the review page has no stepper (mockup rev 4)",
                 )?;
                 let pr = &app.model.programs;
                 want(
@@ -1606,10 +1640,16 @@ pub fn steps() -> Vec<Step> {
                     "ExpandButton",
                     "WeakButton",
                     "VerdictText",
-                    "SafePill",
+                    "ScanBarImage",
                 ] {
                     has(app, name)?;
                 }
+                // The whole scan by evidence band (TK-21's seam): an image named by its legend.
+                let bar = label_of(app, "ScanBarImage");
+                want(
+                    bar.starts_with("Whole scan by evidence band. Whole scan · "),
+                    format!("the bar is named {bar:?}"),
+                )?;
                 // What the page shows must be what the model holds.
                 for c in &app.ctls {
                     if c.id.0 == "ItemTick" {
@@ -1838,6 +1878,159 @@ pub fn steps() -> Vec<Step> {
             },
             settle: 1800,
         },
+        // Step 4: the subtitle of the holder choice, then Escape back to the same ticks with no
+        // broker request (DESIGN_1_0 step 8; audit 23), and the choice again.
+        Step {
+            name: "leftovers-holder-subtitle",
+            act: |app, _| {
+                app.note = app.model.flow.leftovers.selected_count().to_string();
+            },
+            check: |app| {
+                let sub = label_of(app, "SubtitleText");
+                want(
+                    sub == ltext::LOCKER_SUBTITLE,
+                    format!("the subtitle says {sub:?}"),
+                )?;
+                has(app, "BackToReview")?;
+                Ok(sub)
+            },
+            settle: 300,
+        },
+        Step {
+            name: "leftovers-holder-escape",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                reviewing(app)?;
+                let l = &app.model.flow.leftovers;
+                want(l.locker_offers().is_none(), "the choice is gone")?;
+                want(l.code().is_none(), "the plan is dropped")?;
+                want(!l.prompt_up(), "no security prompt was asked for")?;
+                want(
+                    l.selected_count().to_string() == app.note,
+                    format!(
+                        "the ticks changed: {} then {}",
+                        app.note,
+                        l.selected_count()
+                    ),
+                )?;
+                // Escape leaves the keyboard where the "Back to review" link does: on Move.
+                want(
+                    app.focus.focused() == Some(id("MoveButton")),
+                    format!("the keyboard is on {:?}", app.focus.focused()),
+                )?;
+                Ok("back to the review, the same ticks".to_string())
+            },
+            settle: 800,
+        },
+        // Review F3: with eight holders, some that stay open with a long reason, the choice is
+        // taller than a compact window: its facts scroll inside the card and the two choices and
+        // the link stay pinned in view.
+        Step {
+            name: "leftovers-many-holders",
+            act: |app, cx| {
+                crate::sample_broker::MANY_HOLDERS
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                let n = app
+                    .model
+                    .flow
+                    .leftovers
+                    .locker_offers()
+                    .map_or(0, <[_]>::len);
+                want(n == 8, format!("{n} holders offered"))?;
+                let (w, h) = app.view.drawn_size;
+                for b in ["CloseLockersButton", "RebootLockersButton", "BackToReview"] {
+                    let r = app.ctl(id(b)).ok_or(format!("no {b}"))?.rect;
+                    want(
+                        r.y >= 0.0 && r.bottom() <= h && r.x >= 0.0 && r.right() <= w,
+                        format!("{b} at {r:?} is out of the {w} x {h} window"),
+                    )?;
+                }
+                let v = &app.view;
+                let scrolls = v.page_content > v.page_area.h + 0.5;
+                if scrolls {
+                    let close = app
+                        .ctl(id("CloseLockersButton"))
+                        .map(|c| c.rect.y)
+                        .unwrap_or(0.0);
+                    want(
+                        v.page_area.bottom() <= close,
+                        "the scrolling facts run under the buttons",
+                    )?;
+                }
+                Ok(format!("8 holders, the facts scroll: {scrolls}"))
+            },
+            settle: 1800,
+        },
+        Step {
+            name: "leftovers-many-holders-scrolled",
+            act: |app, cx| {
+                let r = app.view.page_area;
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: r.cx(),
+                        y: r.cy(),
+                    },
+                );
+                for _ in 0..24 {
+                    app.event(
+                        cx,
+                        Event::Wheel {
+                            dx: 0.0,
+                            dy: -120.0,
+                            precise: true,
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let v = &app.view;
+                if v.page_content > v.page_area.h + 0.5 {
+                    want(v.page_scroll.target() > 0.0, "the facts did not scroll")?;
+                    let last = app.ctl(Id("LockerOfferText", 8)).map_or(0.0, |c| c.rect.h);
+                    want(last > 0.0, "the last holder came into view")?;
+                }
+                has(app, "CloseLockersButton")?;
+                Ok(format!("at {}", v.page_scroll.target()))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-many-holders-back",
+            act: |app, cx| {
+                crate::sample_broker::MANY_HOLDERS
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                reviewing(app)?;
+                let l = &app.model.flow.leftovers;
+                want(l.locker_offers().is_none(), "the choice is gone")?;
+                want(
+                    l.selected_count().to_string() == app.note,
+                    "the ticks changed",
+                )?;
+                Ok("back, the same ticks".to_string())
+            },
+            settle: 800,
+        },
+        Step {
+            name: "leftovers-asks-again",
+            act: |app, cx| {
+                app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                has(app, "LockerTitleText")?;
+                has(app, "CloseLockersButton")?;
+                Ok(label_of(app, "LockerTitleText"))
+            },
+            settle: 1800,
+        },
         Step {
             name: "leftovers-move-waits",
             act: |app, cx| {
@@ -1857,7 +2050,25 @@ pub fn steps() -> Vec<Step> {
                     format!("the wait says {t}"),
                 )?;
                 has(app, "WaitingCodeText")?;
-                Ok(t)
+                // The plan's scope and who selected it, and the holder choice it was sent with
+                // (DESIGN_1_0 step 9; mockup "Security prompt" facts).
+                let fact = |k| {
+                    app.ctl(Id("WaitingFactText", k))
+                        .map(|c| c.label.clone())
+                        .unwrap_or_default()
+                };
+                let (sel, lock) = (fact(1), fact(2));
+                want(
+                    sel.starts_with("Selection: ")
+                        && sel.contains(" from the review")
+                        && sel.contains(" by "),
+                    format!("the selection fact is {sel:?}"),
+                )?;
+                want(
+                    lock == "Locker choice: Close the listed holders",
+                    format!("the holder choice fact is {lock:?}"),
+                )?;
+                Ok(format!("{t} | {sel} | {lock}"))
             },
             settle: 1800,
         },
@@ -2491,6 +2702,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(level_steps());
     s.extend(watch_steps());
     s.extend(assist_steps());
+    s.extend(uninstall_step4_steps());
     s
 }
 
@@ -2853,12 +3065,49 @@ fn leftovers_m4_steps() -> Vec<Step> {
             },
             settle: 600,
         },
+        // Step 4: "Always keep" asks first (mockup rev 4: "Always keep this item?"), with the
+        // keyboard on Cancel.
         Step {
-            name: "leftovers-always-keep",
+            name: "leftovers-always-keep-asks",
             act: |app, cx| {
                 app.click(cx, id("KeepAlwaysButton"));
             },
             check: |app| {
+                want(
+                    matches!(&app.view.ask, Some(crate::view::Ask::KeepItem(row, name))
+                        if Some(row) == app.model.flow.leftovers.selected() && !name.is_empty()),
+                    "the question is open, for the inspected row, naming it",
+                )?;
+                if let Some(crate::view::Ask::KeepItem(_, name)) = &app.view.ask {
+                    want(
+                        label_of(app, "DialogText").contains(name.as_str()),
+                        format!(
+                            "the question's body {:?} names {name:?}",
+                            label_of(app, "DialogText")
+                        ),
+                    )?;
+                }
+                want(
+                    label_of(app, "DialogTitle") == ltext::KEEP_ASK_TITLE,
+                    format!("the question says {:?}", label_of(app, "DialogTitle")),
+                )?;
+                want(
+                    app.focus.focused() == Some(id("AskCancelButton")),
+                    format!("the keyboard is on {:?}", app.focus.focused()),
+                )?;
+                let n: usize = app.note.parse().unwrap_or(0);
+                want(!leftover(app, n)?.kept, "kept before the answer")?;
+                Ok(ltext::KEEP_ASK_TITLE.to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "leftovers-always-keep",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(app.view.ask.is_none(), "the question closed")?;
                 let n: usize = app.note.parse().unwrap_or(0);
                 let item = leftover(app, n)?;
                 let l = &app.model.flow.leftovers;
@@ -3021,13 +3270,41 @@ fn flow_steps() -> Vec<Step> {
                 want(app.model.flow.page.is_busy(), "running")?;
                 for name in [
                     "StepperHost",
-                    "StepCaption",
-                    "ProgressText",
+                    "StepperStatus",
                     "ProgramNameText",
+                    "CommandTitle",
                     "CommandText",
+                    "RunLog",
+                    "SafetyNet",
                 ] {
                     has(app, name)?;
                 }
+                for k in 1..=6 {
+                    has_id(app, Id("Step", k))?;
+                }
+                // The six stages in the mockup's words, the uninstaller's busy; while the
+                // security prompt is up nothing runs yet, and the stage says it is the user's
+                // turn, never "running".
+                let step3 = label_of_id(app, Id("Step", 3));
+                let prompt = app.model.flow.page.controller().awaiting_prompt();
+                want(
+                    if prompt {
+                        step3.starts_with("Uninstaller, your turn") && !step3.contains("running")
+                    } else {
+                        step3.starts_with("Uninstaller running, ")
+                    },
+                    format!("step 3 reads {step3:?} (prompt up: {prompt})"),
+                )?;
+                // The guarantees are in place, never done (TOOLKIT_ANSWERS TK-16 Final).
+                let net: Vec<String> = (1..=3)
+                    .map(|k| label_of_id(app, Id("SafetyRow", k)))
+                    .collect();
+                want(
+                    net[1] == "In place: Leftovers go to quarantine first"
+                        && net[2].starts_with("In place: Put items back from History")
+                        && net.iter().all(|r| !r.starts_with("Done")),
+                    format!("the safety net says {net:?}"),
+                )?;
                 want(
                     app.ctl(id("MoveButton")).is_none(),
                     "no review while it runs",
@@ -3092,10 +3369,18 @@ fn flow_steps() -> Vec<Step> {
                     "ResultTitleText",
                     "UndoAllButton",
                     "DoneButton",
-                    "StepperHost",
+                    "OpenHistory",
                 ] {
                     has(app, name)?;
                 }
+                // The receipt is the mockup's centred card (UI_TODO 0.2.1 #1: not lost in a
+                // corner).
+                let t = app.ctl(id("ResultTitleText")).ok_or("no title")?.rect;
+                let page = app.view.drawn_size.0;
+                want(
+                    t.cx() > page * 0.35 && t.cx() < page * 0.75,
+                    format!("the receipt's title is at {t:?}"),
+                )?;
                 want(
                     app.view.entrances.to_string() == app.note,
                     format!(
@@ -3149,8 +3434,35 @@ fn selected_place(app: &PurgeApp, dest: Dest) -> Result<(), String> {
 }
 
 /// The shell's measures as the walk's window has them.
+/// The shell's measures at the width the last frame drew at (1360 in the full walk, 1080 in
+/// the compact one).
 fn look(app: &PurgeApp) -> crate::ui::Look {
-    app.look_at(crate::winplace::FIXED.0)
+    app.look_at(app.view.drawn_size.0)
+}
+
+/// Whether, with no choice saved, the sidebar starts with icons only at the walk's width: below
+/// 1200 DIP (DECISIONS 467; mockup rev 4 `collapsed = innerWidth < 1200`), so in the compact
+/// walk and not in the full one.
+fn starts_collapsed(app: &PurgeApp) -> bool {
+    app.view.drawn_size.0 < crate::ui::COLLAPSE_BELOW
+}
+
+/// The sidebar's width with no choice saved, at the walk's width.
+fn default_rail(app: &PurgeApp) -> f32 {
+    if starts_collapsed(app) {
+        crate::ui::Look::RAIL_ICONS
+    } else {
+        crate::ui::Look::RAIL_LABELLED
+    }
+}
+
+/// The user opens the sidebar's labels when the walk's width started it collapsed (a click on
+/// the collapse control, a choice that is remembered), so the steps after it check collapsing
+/// from labels at every size.
+fn open_labels_if_collapsed(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    if look(app).rail_icons {
+        app.click(cx, crate::screens::NAV_COLLAPSE);
+    }
 }
 
 /// The look's choices on Settings → Appearance: the theme's four options, the accent's swatches,
@@ -3688,18 +4000,28 @@ fn shell_steps() -> Vec<Step> {
                         format!("{gone} is still there"),
                     )?;
                 }
+                // No choice saved: open with labels at 1360, collapsed at 1080 (DECISIONS
+                // 467), and the control says which.
+                let open = !starts_collapsed(app);
+                want(
+                    app.model.prefs.sidebar_icons.is_none(),
+                    "no sidebar choice is saved yet",
+                )?;
                 let c = app.ctl(crate::screens::NAV_COLLAPSE).ok_or("no collapse")?;
                 want(
-                    c.role == Role::Expander(true) && c.label == "Collapse or expand sidebar",
+                    c.role == Role::Expander(open) && c.label == "Collapse or expand sidebar",
                     format!("the collapse control says {:?} {:?}", c.label, c.role),
                 )?;
-                want(look(app).rail_w == 200.0, "the sidebar has its labels")?;
+                want(
+                    look(app).rail_w == default_rail(app),
+                    format!("the sidebar is {} wide", look(app).rail_w),
+                )?;
                 let f = app.ctl(id("CommandField")).ok_or("no search field")?;
                 want(
                     f.label == crate::search_bar::PLACEHOLDER,
                     format!("the search field is {:?}", f.label),
                 )?;
-                let w = crate::winplace::FIXED.0;
+                let w = app.view.drawn_size.0;
                 want(
                     (f.rect.cx() - w / 2.0).abs() < 1.0 && f.rect.w == 460.0 && f.rect.h == 28.0,
                     format!("the field is at {:?}", f.rect),
@@ -3808,16 +4130,38 @@ fn shell_steps() -> Vec<Step> {
             },
             settle: 600,
         },
+        // Collapsed by the width (1080, no choice saved): Right on the collapse control opens
+        // the labels first, so the steps after it fold the sidebar from labels at every size.
+        // What the user had chosen is kept in the note and put back after "shell-collapse-right".
+        Step {
+            name: "shell-labels-first",
+            act: |app, cx| {
+                app.note = format!("{:?}", app.model.prefs.sidebar_icons);
+                if look(app).rail_icons {
+                    app.focus.focus(crate::screens::NAV_COLLAPSE);
+                    app.press_key(cx, KeyName::Right, NONE);
+                }
+            },
+            check: |app| {
+                want(
+                    look(app).rail_w == crate::ui::Look::RAIL_LABELLED,
+                    "Right opened the labels",
+                )?;
+                let c = app.ctl(crate::screens::NAV_COLLAPSE).ok_or("no collapse")?;
+                want(c.role == Role::Expander(true), "the control says expanded")?;
+                Ok(format!("labels (saved before: {})", app.note))
+            },
+            settle: 600,
+        },
         Step {
             name: "shell-collapse-left",
             act: |app, cx| {
                 // The collapse control is an expander: Left folds the sidebar, Right opens it
-                // (as before TK-2); the arrows' walk along the rows does not take them. What
-                // the user had chosen is kept in the note and put back after Right.
-                let kept = app.model.prefs.sidebar_icons;
+                // (as before TK-2); the arrows' walk along the rows does not take them.
+                let kept = app.note.clone();
                 app.focus.focus(crate::screens::NAV_COLLAPSE);
                 app.press_key(cx, KeyName::Left, NONE);
-                app.note = format!("{kept:?}");
+                app.note = kept;
             },
             check: |app| {
                 want(
@@ -3854,6 +4198,7 @@ fn shell_steps() -> Vec<Step> {
             act: |app, cx| {
                 click_row(app, cx, 2);
                 app.note = format!("{:?}", app.model.programs.selected());
+                open_labels_if_collapsed(app, cx);
                 app.click(cx, crate::screens::NAV_COLLAPSE);
             },
             check: |app| {
@@ -4694,7 +5039,7 @@ fn force_steps() -> Vec<Step> {
                     .map(|c| c.label.clone())
                     .unwrap_or_default();
                 want(
-                    step2.starts_with("2. Uninstaller not run (forced removal)"),
+                    step2.starts_with("Not run, skipped"),
                     format!("step 2 reads {step2:?}"),
                 )?;
                 want(
@@ -8221,10 +8566,24 @@ fn programs_step3_steps() -> Vec<Step> {
             check: |app| has(app, "Commands.Expander").map(|()| said(app, id("DName"))),
             settle: 600,
         },
+        // The click and the wheel are two steps: the pane measures its content when it draws,
+        // so a wheel sent before a frame has drawn the open expander scrolls against the closed
+        // pane's height (at 1080 x 700 the closed pane fits, and the wheel did nothing). A user's
+        // wheel comes frames after the click.
+        Step {
+            name: "p3-last-command-line-expand",
+            act: |app, cx| {
+                app.click(cx, id("Commands.Expander"));
+            },
+            check: |app| {
+                want(app.view.commands_open, "the commands are open")?;
+                has(app, "DKey").map(|()| "Commands and registry key open".to_string())
+            },
+            settle: 600,
+        },
         Step {
             name: "p3-last-command-line",
             act: |app, cx| {
-                app.click(cx, id("Commands.Expander"));
                 let a = app.view.details_area;
                 app.event(
                     cx,
@@ -8282,4 +8641,913 @@ fn menu_row_enabled_ref(app: &PurgeApp, label: &str) -> bool {
         .menu
         .as_ref()
         .is_some_and(|m| m.menu.items.iter().any(|i| i.label == label && i.enabled))
+}
+
+// ---- Uninstall step 4 (1.0 UI plan step 4): the queue, the review's new parts ----------------------
+
+/// Whether the rectangles of controls `ids` overlap one another (two pieces drawn on top of
+/// each other); the ones not declared are left out.
+fn overlapping(app: &PurgeApp, ids: &[Id]) -> Option<(Id, Id)> {
+    let rects: Vec<(Id, mdshared_ui::gfx::Rect)> = ids
+        .iter()
+        .filter_map(|i| app.ctl(*i).map(|c| (*i, c.rect)))
+        .collect();
+    for (k, (a, ra)) in rects.iter().enumerate() {
+        for (b, rb) in &rects[k + 1..] {
+            let x = ra.right().min(rb.right()) - ra.x.max(rb.x);
+            let y = ra.bottom().min(rb.bottom()) - ra.y.max(rb.y);
+            if x > 0.5 && y > 0.5 {
+                return Some((*a, *b));
+            }
+        }
+    }
+    None
+}
+
+/// The command card's line under the bar: the route and the Run step's own line, both whole
+/// (the step's line names the security prompt's code and what to do), inside the card and not
+/// on each other; and while the prompt is up nothing says it runs (no "is running", no moving
+/// bar).
+fn command_line_whole(app: &PurgeApp) -> Result<(), String> {
+    use purge_ui_model::pipeline::{StepState, UninstallStep};
+    let c = app.model.flow.page.controller();
+    let rect = |n| app.ctl(id(n)).map(|c| c.rect);
+    let (Some(well), Some(route)) = (rect("CommandText"), rect("RouteDetailText")) else {
+        return Err("no command or route line".into());
+    };
+    let (left, right) = (well.x - 12.5, well.right() + 12.5);
+    want(
+        route.x >= left && route.right() <= right,
+        format!("the route line {route:?} runs past the card ({left}..{right})"),
+    )?;
+    if let Some(detail) = c.detail_of(UninstallStep::Run).filter(|d| !d.is_empty()) {
+        let Some(line) = app.ctl(id("RunStateText")) else {
+            return Err(format!("the Run step's line {detail:?} is not shown"));
+        };
+        want(
+            line.label == detail && !line.label.contains('…'),
+            format!("the Run step's line reads {:?}, not {detail:?}", line.label),
+        )?;
+        want(
+            line.rect.x >= left && line.rect.right() <= right,
+            format!("the Run step's line {:?} runs past the card", line.rect),
+        )?;
+        if let Some((a, b)) = overlapping(app, &[id("RouteDetailText"), id("RunStateText")]) {
+            return Err(format!("{} overlaps {}", a.author(), b.author()));
+        }
+    }
+    if c.awaiting_prompt() {
+        let title = label_of(app, "CommandTitle");
+        want(
+            title == "Command Purge will run",
+            format!("the prompt is up, yet the card says {title:?}"),
+        )?;
+        want(
+            app.ctl(id("StepProgress")).is_none(),
+            "the prompt is up, yet the bar moves",
+        )?;
+    } else if c.state_of(UninstallStep::Run) == StepState::Active {
+        has(app, "StepProgress")?;
+    }
+    Ok(())
+}
+
+/// The footer's pieces: none overlaps another, and all are inside the window.
+fn footer_whole(app: &PurgeApp) -> Result<String, String> {
+    let ids = [
+        id("FooterCount"),
+        id("FooterDetail"),
+        id("FooterHint"),
+        id("SkipReviewButton"),
+        id("MoveButton"),
+    ];
+    if let Some((a, b)) = overlapping(app, &ids) {
+        return Err(format!("{} overlaps {}", a.author(), b.author()));
+    }
+    let w = app.view.drawn_size.0;
+    for i in ids {
+        if let Some(c) = app.ctl(i) {
+            want(
+                c.rect.right() <= w + 0.5 && c.rect.w > 0.0,
+                format!("{} is at {:?}", i.author(), c.rect),
+            )?;
+        }
+    }
+    // The box and its whole label (one target, audit 27) do not overlap the summary or the hint.
+    let boxes: Vec<_> = app
+        .ctls
+        .iter()
+        .filter(|c| c.id == id("DeleteAfterBox"))
+        .map(|c| c.rect)
+        .collect();
+    want(boxes.len() == 2, "the box and its label are one target")?;
+    for b in &boxes {
+        for i in [id("FooterCount"), id("FooterHint"), id("MoveButton")] {
+            if let Some(c) = app.ctl(i) {
+                let x = b.right().min(c.rect.right()) - b.x.max(c.rect.x);
+                let y = b.bottom().min(c.rect.bottom()) - b.y.max(c.rect.y);
+                want(
+                    x <= 0.5 || y <= 0.5,
+                    format!("the delete box overlaps {}", i.author()),
+                )?;
+            }
+        }
+    }
+    Ok(format!(
+        "{} | {}",
+        label_of(app, "FooterCount"),
+        label_of(app, "FooterHint")
+    ))
+}
+
+fn uninstall_step4_steps() -> Vec<Step> {
+    vec![
+        // The Programs page drawn first: the clicks after this aim at the rows it drew.
+        page_step("u4-programs", |app, cx| {
+            plain_programs(app, cx);
+            app.model.flow.leftovers.set_show_weak(false);
+        }),
+        Step {
+            name: "u4-batch-start",
+            act: |app, cx| {
+                click_row(app, cx, 4);
+                click_row_adding(app, cx, 5);
+                click_row_adding(app, cx, 6);
+            },
+            check: |app| {
+                want(
+                    app.model.programs.sel.len() == 3,
+                    format!("{} selected", app.model.programs.sel.len()),
+                )?;
+                Ok("three programs ticked".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "u4-batch-open",
+            act: |app, cx| {
+                app.click(cx, id("UninstallButton"));
+            },
+            check: |app| {
+                let f = &app.model.flow;
+                want(
+                    f.confirm.is_some() || f.takeover.is_some() || f.page.is_busy(),
+                    format!(
+                        "no record, confirmation or takeover question; {} selected, toast {:?}",
+                        app.model.programs.sel.len(),
+                        app.view.toast.as_ref().map(|t| t.text.clone())
+                    ),
+                )?;
+                Ok(format!("{} programs", f.page.queue().count()))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "u4-batch-confirm",
+            act: |app, cx| {
+                if app.model.flow.takeover.is_some() {
+                    app.click(cx, id("TakeoverEndButton"));
+                }
+                // A walk that has not seen the first elevation's explanation yet (the sample's
+                // administrator part asks nothing of Windows).
+                if app.model.flow.elevation.showing().is_some() {
+                    app.click(cx, id("DialogPrimaryButton"));
+                }
+            },
+            check: |app| {
+                want(app.model.flow.confirm.is_some(), "the confirmation is open")?;
+                want(
+                    app.model.flow.page.queue().count() == 3,
+                    format!("{} queued", app.model.flow.page.queue().count()),
+                )?;
+                Ok("three queued".to_string())
+            },
+            settle: 4000,
+        },
+        Step {
+            name: "u4-batch-runs",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(app.model.flow.page.is_busy(), "running")?;
+                for name in [
+                    "PauseQueueButton",
+                    "CancelRemainingButton",
+                    "QueueList",
+                    "SafetyNet",
+                    "StepperHost",
+                ] {
+                    has(app, name)?;
+                }
+                let sub = label_of(app, "SubtitleText");
+                want(
+                    sub.starts_with("1 of 3 in the queue"),
+                    format!("the subtitle says {sub:?}"),
+                )?;
+                let rows: Vec<String> = (1..=3)
+                    .map(|k| label_of_id(app, Id("QueueRow", k)))
+                    .collect();
+                want(
+                    rows[0].contains(", Now, ")
+                        && rows[1].contains(", Queued, ")
+                        && rows[2].contains(", Queued, "),
+                    format!("the queue says {rows:?}"),
+                )?;
+                // Six steps that never overlap, wrapped or not (TK-20 at the compact width).
+                let steps: Vec<Id> = (1..=6).map(|k| Id("Step", k)).collect();
+                if let Some((a, b)) = overlapping(app, &steps) {
+                    return Err(format!("{} overlaps {}", a.author(), b.author()));
+                }
+                // The signer's chip stays inside the command card, beside its title (a long
+                // signer is cut short in the chip, never past the card at 1080 wide).
+                let rect = |n| app.ctl(id(n)).map(|c| c.rect);
+                let (Some(chip), Some(cmd), Some(title)) = (
+                    rect("SignerText"),
+                    rect("CommandText"),
+                    rect("CommandTitle"),
+                ) else {
+                    return Err("no signer chip, command or command title".into());
+                };
+                want(
+                    chip.right() <= cmd.right() + 12.5 && chip.x >= title.x,
+                    format!("the signer chip {chip:?} runs past the command well {cmd:?}"),
+                )?;
+                // The header's subtitle and actions never overlap (the subtitle takes a line of
+                // its own under the title rather than being cut).
+                let head = [
+                    id("SubtitleText"),
+                    id("PauseQueueButton"),
+                    id("CancelRemainingButton"),
+                    id("ProgramNameText"),
+                ];
+                if let Some((a, b)) = overlapping(app, &head) {
+                    return Err(format!("{} overlaps {}", a.author(), b.author()));
+                }
+                command_line_whole(app)?;
+                Ok(rows.join(" | "))
+            },
+            settle: 1500,
+        },
+        // The run's log by keyboard: a click puts the keyboard on it, End goes to its last line,
+        // and every line is in the tree, in view or not.
+        Step {
+            name: "u4-log-end",
+            act: |app, cx| {
+                app.click(cx, id("RunLog"));
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                want(
+                    app.focus.focused() == Some(id("RunLog")),
+                    "the keyboard is on the log",
+                )?;
+                let n = app.model.flow.page.controller().log().len();
+                let lines = app.ctls.iter().filter(|c| c.id.0 == "RunLogLine").count();
+                want(
+                    n > 0 && lines == n,
+                    format!("{lines} of the log's {n} lines are in the tree"),
+                )?;
+                let feed = &app.view.run.feed;
+                want(feed.is_stuck(), "End goes to the last line")?;
+                let last = app
+                    .ctl(Id("RunLogLine", n as u32))
+                    .map_or(0.0, |c| c.rect.h);
+                want(last > 0.0, "the last line is in view")?;
+                let overflows = feed.content() > f64::from(feed.view()) + 0.5;
+                Ok(format!("{n} lines, taller than the well: {overflows}"))
+            },
+            settle: 300,
+        },
+        Step {
+            name: "u4-log-home",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Home, NONE);
+            },
+            check: |app| {
+                want(
+                    app.focus.focused() == Some(id("RunLog")),
+                    "the keyboard is on the log",
+                )?;
+                want(
+                    app.view.run.feed.scroll() == 0.0,
+                    format!("Home leaves the log at {}", app.view.run.feed.scroll()),
+                )?;
+                let first = app.ctl(Id("RunLogLine", 1)).map_or(0.0, |c| c.rect.h);
+                want(first > 0.0, "Home brings the first line into view")?;
+                Ok(label_of_id(app, Id("RunLogLine", 1)))
+            },
+            settle: 300,
+        },
+        Step {
+            name: "u4-batch-pause",
+            act: |app, cx| {
+                app.click(cx, id("PauseQueueButton"));
+            },
+            check: |app| {
+                want(app.model.flow.page.queue_paused(), "the queue is paused")?;
+                want(
+                    label_of(app, "PauseQueueButton") == "Resume queue",
+                    "the button says Resume queue",
+                )?;
+                let row = label_of_id(app, Id("QueueRow", 2));
+                want(
+                    row.contains(", Paused, "),
+                    format!("the next row says {row:?}"),
+                )?;
+                Ok(row)
+            },
+            settle: 500,
+        },
+        Step {
+            name: "u4-batch-cancel-asks",
+            act: |app, cx| {
+                app.click(cx, id("CancelRemainingButton"));
+            },
+            check: |app| {
+                let Some(crate::view::Ask::CancelRemaining(names)) = &app.view.ask else {
+                    return Err("the question is not open".to_string());
+                };
+                want(names.len() == 2, format!("it names {names:?}"))?;
+                let body = label_of(app, "DialogText");
+                want(
+                    names.iter().all(|n| body.contains(n.as_str()))
+                        && body.starts_with("The current uninstall will finish."),
+                    format!("the question says {body:?}"),
+                )?;
+                want(
+                    app.focus.focused() == Some(id("AskCancelButton")),
+                    "the keyboard starts on Cancel",
+                )?;
+                Ok(body)
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-batch-cancelled",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(app.view.ask.is_none(), "the question closed")?;
+                let q = app.model.flow.page.queue();
+                want(
+                    q.rest().is_empty(),
+                    "the queue keeps programs after this one",
+                )?;
+                want(q.current().is_some(), "the current one is dropped too")?;
+                want(
+                    app.ctl(id("CancelRemainingButton")).is_none(),
+                    "nothing left to cancel",
+                )?;
+                let sub = label_of(app, "SubtitleText");
+                want(
+                    sub.starts_with("Remaining queue cancelled"),
+                    format!("the subtitle says {sub:?}"),
+                )?;
+                Ok(sub)
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-run-ends",
+            act: nothing,
+            check: |app| {
+                let page = &app.model.flow.page;
+                want(!page.is_busy(), "the run is still busy")?;
+                Ok(if page.controller().is_asking() {
+                    "waits for Find leftovers".to_string()
+                } else {
+                    "scanned".to_string()
+                })
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "u4-review-arrives",
+            act: |app, cx| {
+                // The settings walk left "Ask before looking for leftovers" on: the run ends at
+                // the bar's Find leftovers.
+                if app.model.flow.page.controller().is_asking()
+                    && let Some(find) = app
+                        .ctls
+                        .iter()
+                        .find(|c| c.id.0 == "BarButton" && c.label == "Find leftovers")
+                        .map(|c| c.id)
+                {
+                    app.click(cx, find);
+                }
+            },
+            check: |app| {
+                reviewing(app)?;
+                has(app, "ScanBarImage")?;
+                want(
+                    app.ctl(id("StepperHost")).is_none(),
+                    "no stepper on the review (mockup rev 4)",
+                )?;
+                footer_whole(app)
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-footer-two-prompts",
+            act: |app, cx| {
+                app.click(cx, id("DeleteAfterBox"));
+                // The list at its top for the group box after this.
+                let v = &mut app.view;
+                v.left_scroll.jump_to(0.0, v.left_content, v.left_area.h);
+            },
+            check: |app| {
+                let l = &app.model.flow.leftovers;
+                if l.footer().delete_after_enabled {
+                    want(l.delete_after(), "the box ticked")?;
+                    want(
+                        label_of(app, "FooterHint") == ltext::TWO_PROMPTS_HINT,
+                        "the two-prompt warning shows",
+                    )?;
+                }
+                footer_whole(app)
+            },
+            settle: 500,
+        },
+        Step {
+            name: "u4-tick-all-every-band",
+            act: |app, cx| {
+                let l = &mut app.model.flow.leftovers;
+                l.set_delete_after(false);
+                // A mixed group: its first Safe row only.
+                let g = 0;
+                for i in l.group_eligible(g) {
+                    let c = l.items()[i].candidate_id;
+                    l.set_checked(&c, false);
+                }
+                if let Some(&i) = l.group_eligible(g).first() {
+                    let c = l.items()[i].candidate_id;
+                    l.set_checked(&c, true);
+                }
+                app.click(cx, Id("GroupTick", 1));
+            },
+            check: |app| {
+                let l = &app.model.flow.leftovers;
+                let eligible = l.group_eligible(0);
+                want(
+                    eligible.iter().all(|&i| l.items()[i].checked),
+                    "the box ticked every eligible row",
+                )?;
+                want(
+                    eligible
+                        .iter()
+                        .any(|&i| l.items()[i].look != purge_ui_model::leftovers::Look::Safe),
+                    "the group has a row that is not Safe",
+                )?;
+                let c = app.ctl(Id("GroupTick", 1)).ok_or("no group box")?;
+                want(
+                    c.label.starts_with("Tick all eligible items in "),
+                    format!("the box is named {:?}", c.label),
+                )?;
+                Ok(format!("{} ticked, Likely included", eligible.len()))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-weak-group-in-view",
+            act: |app, cx| {
+                // Weak matches hidden (Settings may show them from the start: "Hide weak
+                // matches" in the header), then the list scrolled to the group that hides one,
+                // as the user scrolls.
+                if app.model.flow.leftovers.show_weak() {
+                    app.click(cx, id("WeakButton"));
+                }
+                let l = &app.model.flow.leftovers;
+                let Some(g) = (0..l.groups().len()).find(|&g| l.hidden_count(g) > 0) else {
+                    return;
+                };
+                app.note = g.to_string();
+                let mut y = 0.0;
+                for row in l.rows() {
+                    if let purge_ui_model::leftovers::LeftoversRow::Group { group, hidden } = row {
+                        if group == g {
+                            break;
+                        }
+                        let open = l.groups().get(group).is_some_and(|x| x.expanded);
+                        y += 34.0 + if hidden > 0 && open { 32.0 } else { 0.0 };
+                    } else {
+                        y += 46.0;
+                    }
+                }
+                let v = &mut app.view;
+                v.left_scroll.jump_to(y, v.left_content, v.left_area.h);
+            },
+            check: |app| {
+                let g: u32 = app
+                    .note
+                    .parse()
+                    .map_err(|_| "no group hides a weak match")?;
+                has_id(app, Id("GroupTick", g + 1))?;
+                Ok(format!("group {}", g + 1))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-weak-revealed-first",
+            act: |app, cx| {
+                let g: u32 = app.note.parse().unwrap_or(0);
+                let l = &app.model.flow.leftovers;
+                app.note = format!("{g} {}", l.selected_count());
+                app.click(cx, Id("GroupTick", g + 1));
+            },
+            check: |app| {
+                let mut it = app.note.split(' ');
+                let g: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let before: usize = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let l = &app.model.flow.leftovers;
+                want(l.weak_shown(g), "the group's weak matches show")?;
+                want(
+                    l.groups().get(g).is_some_and(|x| x.expanded),
+                    "the group is open",
+                )?;
+                want(
+                    l.selected_count() == before,
+                    "the first click ticked something",
+                )?;
+                let toast = app.view.toast.as_ref().map(|t| t.text.clone());
+                want(
+                    toast
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("Weak match revealed")),
+                    format!("the toast says {toast:?}"),
+                )?;
+                Ok(toast.unwrap_or_default())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-skip-asks",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "the question is open",
+                )?;
+                want(
+                    label_of(app, "DialogTitle") == ltext::SKIP_TITLE,
+                    "it asks to skip",
+                )?;
+                Ok(ltext::SKIP_TITLE.to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-skipped",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                let l = &app.model.flow.leftovers;
+                want(l.review_skipped(), "the review was not skipped")?;
+                want(
+                    label_of(app, "EmptyTitle") == ltext::SKIPPED_TITLE,
+                    format!("the page says {:?}", label_of(app, "EmptyTitle")),
+                )?;
+                Ok(ltext::SKIPPED_TEXT.to_string())
+            },
+            settle: 800,
+        },
+        // Review F1: a batch goes on after a Skip and after a receipt. Three programs; the
+        // first review is skipped and its card offers "Uninstall next"; the second is moved and
+        // the receipt offers it too, and Done goes on with the queue.
+        page_step("u4-next-programs", |app, cx| {
+            plain_programs(app, cx);
+        }),
+        Step {
+            name: "u4-next-pick",
+            act: |app, cx| {
+                click_row(app, cx, 4);
+                click_row_adding(app, cx, 5);
+                click_row_adding(app, cx, 6);
+            },
+            check: |app| {
+                want(
+                    app.model.programs.sel.len() == 3,
+                    format!("{} selected", app.model.programs.sel.len()),
+                )?;
+                Ok("three programs ticked".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "u4-next-start",
+            act: |app, cx| {
+                app.click(cx, id("UninstallButton"));
+            },
+            check: |app| {
+                let f = &app.model.flow;
+                want(
+                    f.confirm.is_some() || f.takeover.is_some() || f.elevation.showing().is_some(),
+                    "no confirmation",
+                )?;
+                Ok(format!("{} programs", f.page.queue().count()))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "u4-next-confirm",
+            act: |app, cx| {
+                if app.model.flow.takeover.is_some() {
+                    app.click(cx, id("TakeoverEndButton"));
+                }
+                if app.model.flow.elevation.showing().is_some() {
+                    app.click(cx, id("DialogPrimaryButton"));
+                }
+            },
+            check: |app| {
+                want(app.model.flow.confirm.is_some(), "the confirmation is open")?;
+                want(
+                    app.model.flow.page.queue().count() == 3,
+                    format!("{} queued", app.model.flow.page.queue().count()),
+                )?;
+                Ok("three queued".to_string())
+            },
+            settle: 4000,
+        },
+        Step {
+            name: "u4-next-first-runs",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_none(),
+                    "the confirmation stayed open",
+                )?;
+                Ok("1 of 3".to_string())
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "u4-next-first-review",
+            act: find_leftovers_if_asked,
+            check: |app| {
+                reviewing(app)?;
+                // Review 2 F4: the next program waits while this review is live (starting it
+                // would orphan the review); Skip stays.
+                let next = app
+                    .ctl(id("NextButton"))
+                    .ok_or("no Next card on the review")?;
+                want(
+                    next.disabled,
+                    "Uninstall next is enabled during a live review",
+                )?;
+                has(app, "SkipButton")?;
+                Ok(label_of(app, "NextDetail"))
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-next-skip-review-asks",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "the question is open",
+                )?;
+                Ok(ltext::SKIP_TITLE.to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-next-skip-review",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.leftovers.review_skipped(),
+                    "the review was not skipped",
+                )?;
+                // The skipped card keeps the way on: the Next card, with the primary.
+                let next = app
+                    .ctl(id("NextButton"))
+                    .ok_or("no Uninstall next after Skip")?;
+                want(!next.disabled, "Uninstall next is disabled")?;
+                want(
+                    app.ctl(id("GoPrograms")).is_some(),
+                    "the skipped card lost Go to Programs",
+                )?;
+                Ok(next.label.clone())
+            },
+            settle: 800,
+        },
+        Step {
+            name: "u4-next-second-runs",
+            act: |app, cx| {
+                app.note = app.model.flow.page.queue().position().to_string();
+                app.click(cx, id("NextButton"));
+            },
+            check: |app| {
+                let q = app.model.flow.page.queue();
+                want(
+                    q.position().to_string() != app.note,
+                    format!("the queue stayed at {}", app.note),
+                )?;
+                want(
+                    app.model.flow.confirm.is_some(),
+                    "its confirmation is not open",
+                )?;
+                Ok(format!("{} of {}", q.position(), q.count()))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "u4-next-second-confirmed",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_none(),
+                    "the confirmation stayed open",
+                )?;
+                Ok(format!(
+                    "{} of {}",
+                    app.model.flow.page.queue().position(),
+                    app.model.flow.page.queue().count()
+                ))
+            },
+            settle: 1500,
+        },
+        Step {
+            name: "u4-next-second-pause",
+            act: |app, cx| {
+                app.click(cx, id("PauseQueueButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.page.queue_paused(),
+                    "the queue is not paused",
+                )?;
+                Ok("paused during the run".to_string())
+            },
+            settle: 4500,
+        },
+        Step {
+            name: "u4-next-second-review",
+            act: find_leftovers_if_asked,
+            check: |app| {
+                reviewing(app)?;
+                Ok(label_of(app, "SubtitleText"))
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-next-second-moved",
+            act: |app, cx| {
+                let l = &mut app.model.flow.leftovers;
+                if l.selected_count() == 0
+                    && let Some(i) = l.group_eligible(0).first().copied()
+                {
+                    let c = l.items()[i].candidate_id;
+                    l.set_checked(&c, true);
+                }
+                app.click(cx, id("MoveButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Result,
+                    format!("moved, is {:?}", app.model.flow.leftovers.phase()),
+                )?;
+                // The receipt keeps the way on: the Next card above it, Done beside it.
+                let next = app
+                    .ctl(id("NextButton"))
+                    .ok_or("no Uninstall next on the receipt")?;
+                // Paused: Uninstall next waits, and the card holds Resume queue.
+                want(next.disabled, "Uninstall next is enabled while paused")?;
+                has(app, "ResumeQueueButton")?;
+                has(app, "DoneButton")?;
+                Ok(next.label.clone())
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-next-resume-from-receipt",
+            act: |app, cx| {
+                app.click(cx, id("ResumeQueueButton"));
+            },
+            check: |app| {
+                want(
+                    !app.model.flow.page.queue_paused(),
+                    "the queue is still paused",
+                )?;
+                let next = app.ctl(id("NextButton")).ok_or("no Uninstall next")?;
+                want(!next.disabled, "Uninstall next is disabled after Resume")?;
+                want(
+                    app.ctl(id("ResumeQueueButton")).is_none(),
+                    "Resume queue stayed",
+                )?;
+                Ok(next.label.clone())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "u4-next-done-goes-on",
+            act: |app, cx| {
+                app.note = app.model.flow.page.queue().position().to_string();
+                app.click(cx, id("DoneButton"));
+            },
+            check: |app| {
+                let q = app.model.flow.page.queue();
+                want(
+                    q.position().to_string() != app.note,
+                    format!("Done left the queue at {}", app.note),
+                )?;
+                want(
+                    app.model.page == Page::Pipeline,
+                    "Done left the Uninstall page",
+                )?;
+                want(
+                    app.model.flow.confirm.is_some(),
+                    "its confirmation is not open",
+                )?;
+                Ok(format!("{} of {}", q.position(), q.count()))
+            },
+            settle: 2500,
+        },
+        Step {
+            name: "u4-next-third-confirmed",
+            act: |app, cx| {
+                app.click(cx, id("ConfirmUninstallButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.confirm.is_none(),
+                    "the confirmation stayed open",
+                )?;
+                Ok(format!(
+                    "{} of {}",
+                    app.model.flow.page.queue().position(),
+                    app.model.flow.page.queue().count()
+                ))
+            },
+            settle: 6000,
+        },
+        Step {
+            name: "u4-next-third-review",
+            act: find_leftovers_if_asked,
+            check: |app| {
+                reviewing(app)?;
+                want(
+                    app.ctl(id("NextButton")).is_none(),
+                    "a Next card with nothing after the last program",
+                )?;
+                Ok(label_of(app, "SubtitleText"))
+            },
+            settle: 9000,
+        },
+        Step {
+            name: "u4-next-last-skipped-asks",
+            act: |app, cx| {
+                app.click(cx, id("SkipReviewButton"));
+            },
+            check: |app| {
+                want(
+                    app.view.ask == Some(crate::view::Ask::SkipReview),
+                    "the question is open",
+                )?;
+                Ok(ltext::SKIP_TITLE.to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "u4-next-last-skipped",
+            act: |app, cx| {
+                app.click(cx, id("AskOkButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.leftovers.review_skipped(),
+                    "the review was not skipped",
+                )?;
+                Ok("the batch is done".to_string())
+            },
+            settle: 800,
+        },
+    ]
+}
+
+/// The bar's Find leftovers when "Ask before looking for leftovers" is on (the settings walk
+/// left it so): the run then ends at the bar.
+fn find_leftovers_if_asked(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    if app.model.flow.page.controller().is_asking()
+        && let Some(find) = app
+            .ctls
+            .iter()
+            .find(|c| c.id.0 == "BarButton" && c.label == "Find leftovers")
+            .map(|c| c.id)
+    {
+        app.click(cx, find);
+    }
 }

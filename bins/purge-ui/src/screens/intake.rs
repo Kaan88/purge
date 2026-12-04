@@ -19,7 +19,7 @@ use crate::view::{ProgramsModal, View};
 use mdshared_ui::controls::display::{
     StatusBadge, StatusTone, draw_status_badge, status_badge_width, status_colors,
 };
-use mdshared_ui::infobar::SeverityColors;
+use mdshared_ui::infobar::{InfoFill, Severity, SeverityColors, severity_colors_with};
 use mdshared_ui::overlay::{Sheet, draw_scrim, sheet_card};
 
 /// The drop overlay: over the whole window, title row included, while files are dragged over it
@@ -524,7 +524,12 @@ fn notice_box(ui: &mut Ui, nid: Id, x: f32, y: f32, w: f32, text: &str, warn: bo
     } else {
         StatusTone::Info
     };
-    let SeverityColors { fill, line, ink } = status_colors(&pal, tone, ui.hc);
+    // TK-25: an Information notice takes the mockup's fixed fill; `status_colors` has no choice.
+    let SeverityColors { fill, line, ink } = if warn {
+        status_colors(&pal, tone, ui.hc)
+    } else {
+        severity_colors_with(Severity::Info, &pal, ui.hc, InfoFill::Fixed)
+    };
     ui.p.frame(r, 5.0, fill, line);
     ui.p.icon(
         if warn { glyph::WARN } else { glyph::INFO },

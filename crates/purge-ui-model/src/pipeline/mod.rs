@@ -16,6 +16,8 @@ pub mod queue;
 pub mod removed;
 #[cfg(test)]
 mod rig;
+pub mod safety;
+pub mod stages;
 pub mod strings;
 pub mod uninstall;
 pub mod watch;
@@ -31,8 +33,9 @@ pub use removed::{
     StoredScanOutcome,
 };
 pub use uninstall::{
-    AfterUninstall, ForcedRemoval, PipelineRequest, StartValues, StepState, UninstallAnswer,
-    UninstallConfirmation, UninstallController, UninstallNotice, UninstallOutcome, UninstallStep,
+    AfterUninstall, ForcedRemoval, LogEntry, LogSource, PipelineRequest, StartValues, StepState,
+    UninstallAnswer, UninstallConfirmation, UninstallController, UninstallNotice, UninstallOutcome,
+    UninstallStep,
 };
 pub use watch::WatchStatus;
 

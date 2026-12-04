@@ -149,6 +149,8 @@ pub struct PurgeApp {
     pub focus: Focus<Id>,
     /// The controls the last frame declared.
     pub ctls: Vec<Ctl>,
+    /// Their descriptions (`Ui::describe`).
+    pub descs: Vec<(Id, String)>,
     /// The scrollbars the last frame drew, and the mouse on them (TK-4, `bars`).
     pub bars_drawn: Vec<crate::bars::Drawn>,
     pub bar_ptrs: crate::bars::Pointers,
@@ -321,6 +323,7 @@ impl PurgeApp {
             view,
             focus: Focus::new(),
             ctls: Vec::new(),
+            descs: Vec::new(),
             bars_drawn: Vec::new(),
             bar_ptrs: crate::bars::Pointers::new(),
             hover: None,
@@ -559,6 +562,7 @@ impl PurgeApp {
             || self.model.assist.dialog.is_some()
             || self.view.palette.is_some()
             || (self.view.pmodal.is_some() && self.model.page == Page::Programs)
+            || (self.view.ask.is_some() && self.model.page.dest() == crate::model::Dest::Uninstall)
     }
 
     /// Whether a press, a release, a wheel turn or the pointer at `x, y` is passed over: it is
@@ -633,6 +637,9 @@ impl PurgeApp {
         } else if self.model.flow.force.is_some() || self.model.assist.dialog.is_some() {
             // M4 F1: "Not now" is where the keyboard starts, as in every dialog of Purge's.
             Some(id("DialogCloseButton"))
+        } else if self.view.ask.is_some() {
+            // Step 4: the Uninstall page's questions start on Cancel.
+            Some(id("AskCancelButton"))
         } else {
             // Programs step 3: Back, Cancel or Close of what is open over the page.
             sheet = matches!(self.view.pmodal, Some(crate::view::ProgramsModal::Drop(_)));
@@ -1090,6 +1097,8 @@ impl PurgeApp {
             self.let_go();
             self.view.page_scroll = scroll::SmoothScroll::new();
             self.view.settings_anchor = None;
+            // A question of the page left is not answered on the next one.
+            self.view.ask = None;
             // UI-PAGES2: History's and Quarantine's lists scroll with it too.
             self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.assist.edit(screens::assist::KEY).field.clear();
@@ -1233,6 +1242,56 @@ impl PurgeApp {
             "NextButton" => self.model.flow_next(),
             "SkipButton" => self.model.flow_skip(),
             "RecheckButton" => self.model.flow_recheck(),
+            // Step 4: the run's header and the review's questions.
+            "PauseQueueButton" | "ResumeQueueButton" => {
+                let paused = !self.model.flow.page.queue_paused();
+                let r = self.model.flow.page.set_queue_paused(paused);
+                self.model.flow.take(r);
+            }
+            "CancelRemainingButton" => {
+                let names = self.model.flow.page.remaining_names();
+                if !names.is_empty() {
+                    self.view.ask = Some(crate::view::Ask::CancelRemaining(names));
+                }
+            }
+            "SkipReviewButton" => self.view.ask = Some(crate::view::Ask::SkipReview),
+            "AskCancelButton" => self.view.ask = None,
+            "AskOkButton" => match self.view.ask.take() {
+                Some(crate::view::Ask::CancelRemaining(_)) => {
+                    let r = self.model.flow.page.cancel_remaining();
+                    self.model.flow.take(r);
+                }
+                Some(crate::view::Ask::SkipReview) => {
+                    self.model.flow.leftovers.skip_review();
+                }
+                // Only for the row it named: a list changed under the question (a rescan, a
+                // new scan) asks nothing of another item.
+                Some(crate::view::Ask::KeepItem(row, name)) => {
+                    let same = self
+                        .model
+                        .flow
+                        .leftovers
+                        .item(&row)
+                        .is_some_and(|i| i.display_name == name);
+                    if same {
+                        self.keep_always(cx, &row);
+                    }
+                }
+                None => {}
+            },
+            "BackToReview" => {
+                self.model.flow.leftovers.back_to_review();
+                self.focus.focus(crate::ui::id("MoveButton"));
+            }
+            "OpenFolderButton" => {
+                if self.model.flow.leftovers.is_sample() {
+                    self.toast(cx, "Sample data: there is no folder to open.");
+                } else if let Some(path) = self.model.flow.leftovers.detail().map(|d| d.path) {
+                    let _ =
+                        mdshared_ui::platform::reveal_in_file_manager(std::path::Path::new(&path));
+                }
+            }
+            "WeakShowLink" => self.model.flow.leftovers.set_show_weak(true),
             // M4-EXT-UI: the Programs page's one-time bar about recording.
             "BarButton" if self.records_bar_shown() => {
                 if let Some(bar) = self.model.records.page.programs_bar()
@@ -1310,7 +1369,15 @@ impl PurgeApp {
                 };
                 match group {
                     Some(g) if id.0 == "Group" => l.toggle_expanded(g),
-                    Some(g) => l.toggle_group(g),
+                    Some(g) => {
+                        // A group with hidden weak matches shows them first and ticks nothing;
+                        // the next click includes them (DESIGN_1_0 "Group header").
+                        if let purge_ui_model::leftovers::GroupTick::Revealed(n) = l.toggle_group(g)
+                        {
+                            let (title, body) = purge_ui_model::leftovers::text::weak_revealed(n);
+                            self.toast(cx, &format!("{title}. {body}"));
+                        }
+                    }
                     None => {}
                 }
             }
@@ -1325,7 +1392,16 @@ impl PurgeApp {
                 }
             }
             // M4 F6: "Always keep this" in the detail pane.
-            "KeepAlwaysButton" => self.keep_always(cx),
+            "KeepAlwaysButton" => {
+                let l = &self.model.flow.leftovers;
+                if let Some(row) = l.selected().cloned() {
+                    let name = l
+                        .item(&row)
+                        .map(|i| i.display_name.clone())
+                        .unwrap_or_default();
+                    self.view.ask = Some(crate::view::Ask::KeepItem(row, name));
+                }
+            }
             // M4 F4: a report-only row's "Open Settings".
             "DHintSettingsLink" => {
                 if let Some(uri) = self.model.flow.leftovers.detail().and_then(|d| d.hint_uri) {
@@ -1364,6 +1440,8 @@ impl PurgeApp {
                     .leftovers
                     .choose_lockers(id.0 == "CloseLockersButton");
                 self.model.flow.ltake(calls);
+                // The holder choice's scroll is not the wait's or the receipt's.
+                self.view.page_scroll = scroll::SmoothScroll::new();
             }
             "UndoAllButton" => {
                 let r = self.model.flow.leftovers.click_undo_all();
@@ -1374,8 +1452,24 @@ impl PurgeApp {
                 self.model.flow.ltake(r);
             }
             "DoneButton" => {
-                let to = self.model.flow_done_page();
-                self.go(to);
+                // With another program waiting, Done goes on with the queue (the user's click,
+                // as "Uninstall next"); otherwise back to Programs.
+                let env = self.model.flow_env();
+                let next_ready = self
+                    .model
+                    .flow
+                    .page
+                    .view(env)
+                    .next
+                    .is_some_and(|n| n.enabled);
+                // When the next one cannot start yet (the queue paused, a step still going), its
+                // card says why and holds Resume queue; Done then goes to Programs, the queue
+                // waiting on the Uninstall page (its badge) rather than a click that stays put.
+                if next_ready {
+                    self.model.flow_next();
+                } else {
+                    self.go(Page::Programs);
+                }
             }
             "OpenHistory" => self.go(Page::History),
             "OpenVault" | "OpenStorage" => self.go(Page::Quarantine),
@@ -1741,6 +1835,12 @@ impl PurgeApp {
         };
         if c.focusable {
             self.focus.focus(c.id);
+        } else if let Role::Entry(list) = c.role
+            && self.ctls.iter().any(|l| l.id == id(list) && l.focusable)
+        {
+            // A press on a line of a read-only list the keyboard reaches (the run's log) puts
+            // the keyboard on the list.
+            self.focus.focus(id(list));
         }
         self.pressed = Some(c.id);
         match c.role {
@@ -1893,6 +1993,11 @@ impl PurgeApp {
             let moved = v.list.wheel(dy);
             v.list.hot = None;
             moved
+        } else if v.run.log_area.contains(x, y) {
+            // The run's log (a feed: toward its end follows the end again).
+            v.run.feed.scroll_by(f64::from(-dy))
+        } else if v.ev_area.contains(x, y) {
+            v.ev_scroll.scroll_by(-dy, v.ev_content, v.ev_area.h)
         } else if v.left_area.contains(x, y) {
             v.left_scroll.scroll_by(-dy, v.left_content, v.left_area.h)
         } else if v.page_area.contains(x, y) {
@@ -1981,6 +2086,16 @@ impl PurgeApp {
                 } else if self.view.pmodal.is_some() && self.model.page == Page::Programs {
                     // Programs step 3: Escape closes the dialog (the sheet's is above).
                     self.close_modal();
+                } else if self.view.ask.is_some() {
+                    // Step 4: Escape is the question's Cancel.
+                    self.view.ask = None;
+                } else if self.model.page.dest() == crate::model::Dest::Uninstall
+                    && self.model.flow.leftovers.locker_offers().is_some()
+                {
+                    // Step 4: Escape at the holder choice is "Back to review": the same ticks,
+                    // no request to the broker (DESIGN_1_0 step 8; audit 23).
+                    self.model.flow.leftovers.back_to_review();
+                    self.focus.focus(id("MoveButton"));
                 } else if self.view.file_hover.is_hovering() {
                     // The drop overlay: Escape cancels it, and the drop then lands nowhere.
                     self.cancel_drop(cx);
@@ -2077,6 +2192,12 @@ impl PurgeApp {
                 }
             }
             Role::Edit(_) => {}
+            // The run's log: the keys scroll it (every line is in the tree either way).
+            Role::List if c.id == id("RunLog") => {
+                if plain {
+                    self.log_key(&name);
+                }
+            }
             Role::List => self.list_key(cx, &name, mods, k.text.as_deref()),
             Role::Tab(_) if screens::programs_tab(c.id).is_some() => {
                 let at = screens::programs_tab(c.id).map(Tab::index);
@@ -2210,6 +2331,25 @@ impl PurgeApp {
             // UI-FULLFROST.
             _ => {}
         }
+    }
+
+    /// The run's log ("What it is doing") has the keyboard: Up and Down scroll it by a line,
+    /// Page Up and Page Down by a view, Home and End to its first and last line. Scrolled to its
+    /// end it follows the end again (`Feed`).
+    fn log_key(&mut self, name: &KeyName) {
+        const LINE: f64 = 21.0;
+        let feed = &mut self.view.run.feed;
+        let page = (f64::from(feed.view()) - LINE).max(LINE);
+        let dy = match name {
+            KeyName::Up => -LINE,
+            KeyName::Down => LINE,
+            KeyName::PageUp => -page,
+            KeyName::PageDown => page,
+            KeyName::Home => f64::NEG_INFINITY,
+            KeyName::End => f64::INFINITY,
+            _ => return,
+        };
+        feed.scroll_by(dy);
     }
 
     fn list_key(&mut self, cx: &mut Cx<'_, ()>, name: &KeyName, mods: Mods, typed: Option<&str>) {
@@ -2427,6 +2567,7 @@ impl PurgeApp {
         };
         let had_assist_dialog = self.model.assist.dialog.is_some();
         if link.pump(&mut self.model) {
+            screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
             cx.request_redraw_all();
         }
@@ -2516,6 +2657,7 @@ impl PurgeApp {
 
     fn signature(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.descs.hash(&mut h);
         for c in &self.ctls {
             c.id.hash(&mut h);
             for v in [c.rect.x, c.rect.y, c.rect.w, c.rect.h] {
@@ -2594,6 +2736,17 @@ impl PurgeApp {
                 n.set_selected(*on);
                 n
             }
+            Role::Entry(_) => {
+                let mut n = a11y::text(label, &author, r);
+                n.set_role(accesskit::Role::ListItem);
+                n
+            }
+            Role::Live => a11y::live_text(label, &author, r),
+            Role::Image => {
+                let mut n = a11y::text(label, &author, r);
+                n.set_role(accesskit::Role::Image);
+                n
+            }
         }
     }
 
@@ -2621,6 +2774,12 @@ impl PurgeApp {
         let mut radios: Vec<TabRow> = Vec::new();
         // Short lists whose items are declared one by one: a list box each, named.
         let mut lists: Vec<TabRow> = ITEM_LISTS
+            .iter()
+            .map(|(author, label)| TabRow::new(label, author))
+            .collect();
+        // Read-only lists (the stepper, the Safety net, the queue, the run's log): a UIA List
+        // each, its items ListItems that say where they are.
+        let mut plain: Vec<TabRow> = crate::ui::PLAIN_LISTS
             .iter()
             .map(|(author, label)| TabRow::new(label, author))
             .collect();
@@ -2730,9 +2889,15 @@ impl PurgeApp {
                     pr.sort == key || (key == SortKey::Name && pr.sort == SortKey::Publisher);
                 a11y::set_sort(&mut node, sorted.then_some(pr.descending));
             }
-            // The tabs' counts are their descriptions (TK-10).
+            // The tabs' counts are their descriptions, as drawn ("1,284"; TK-10).
             if let Some(tab) = screens::programs_tab(c.id) {
-                node.set_description(self.model.programs.count(tab).to_string());
+                let count = self.model.programs.count(tab) as u64;
+                if let Some(text) = mdshared_ui::segments::Segment::new("")
+                    .with_count(count)
+                    .count_text()
+                {
+                    node.set_description(text);
+                }
             }
             // The header's quarantine link and reclaimable figure say what their tooltip says.
             if let Some(tip) = screens::stat_description(&self.model, c.id) {
@@ -2779,6 +2944,27 @@ impl PurgeApp {
                     node.set_hidden();
                 }
                 g.add(nid, c.rect);
+                tree.add(nid, node);
+                continue;
+            }
+            if c.role == Role::List && plain.iter().any(|l| l.author == c.id.0) {
+                // The list itself is made from its entries below.
+                continue;
+            }
+            if let Some(d) = self.descs.iter().find(|(d, _)| *d == c.id) {
+                node.set_description(d.1.clone());
+            }
+            if let Role::Entry(list) = c.role
+                && let Some(l) = plain.iter_mut().find(|l| l.author == list)
+            {
+                node.set_position_in_set(l.tabs.len());
+                if overlay {
+                    node.set_hidden();
+                }
+                if l.tabs.is_empty() {
+                    top.push(a11y::id(l.author));
+                }
+                l.add(nid, c.rect);
                 tree.add(nid, node);
                 continue;
             }
@@ -2857,6 +3043,29 @@ impl PurgeApp {
             }
             tree.add(a11y::id(l.author), n);
         }
+        for l in plain {
+            if l.tabs.is_empty() {
+                continue;
+            }
+            let mut n = accesskit::Node::new(accesskit::Role::List);
+            n.set_label(l.label);
+            n.set_author_id(l.author);
+            // A list the keyboard reaches (the run's log) says so.
+            if self
+                .ctls
+                .iter()
+                .any(|c| c.id.0 == l.author && c.role == Role::List && c.focusable)
+            {
+                n.add_action(accesskit::Action::Focus);
+            }
+            n.set_bounds(a11y::bounds(l.rect));
+            n.set_size_of_set(l.tabs.len());
+            n.set_children(l.tabs);
+            if overlay {
+                n.set_hidden();
+            }
+            tree.add(a11y::id(l.author), n);
+        }
         for g in radios {
             let mut n = accesskit::Node::new(accesskit::Role::RadioGroup);
             n.set_label(g.label);
@@ -2886,6 +3095,8 @@ impl PurgeApp {
             } else if let Some(pm) = &self.view.pmodal {
                 // The dialog's name is its visible heading (TK-14 Final).
                 pm.title()
+            } else if let Some(a) = &self.view.ask {
+                a.words().0
             } else {
                 "Commands".to_string()
             };
@@ -3276,9 +3487,9 @@ impl PurgeApp {
     /// "Always keep this" (M4 F6): a rule for the row in the Leftovers detail pane, saved in
     /// `keep.json` and applied by the page at once. A file that could not be read is never
     /// written over, so no rule is made then.
-    fn keep_always(&mut self, cx: &mut Cx<'_, ()>) {
+    fn keep_always(&mut self, cx: &mut Cx<'_, ()>, row: &purge_rpc::methods::CandidateRef) {
         let l = &self.model.flow.leftovers;
-        let Some(rule) = l.keep_rule_for_selected() else {
+        let Some(rule) = l.keep_rule_for(row) else {
             return;
         };
         let mut list = l.keep_rules().clone();
@@ -3690,6 +3901,7 @@ impl App for PurgeApp {
             place.drawn(cx);
         }
         let size = cx.size();
+        self.view.drawn_size = size;
         // UI-FULLFROST: where this frame draws (`glass`).
         self.view.glass.begin(p);
         self.focus.begin_frame();
@@ -3710,6 +3922,7 @@ impl App for PurgeApp {
                 link_ink: self.link_ink,
                 focus: &mut self.focus,
                 ctls: Vec::with_capacity(160),
+                descs: Vec::new(),
                 hover: self.hover,
                 pressed: self.pressed,
                 modal: false,
@@ -3721,6 +3934,7 @@ impl App for PurgeApp {
             };
             screens::draw(&mut ui, &self.model, &mut self.view);
             self.bars_drawn = std::mem::take(&mut ui.bars);
+            self.descs = std::mem::take(&mut ui.descs);
             ui.ctls
         };
         self.focus.end_frame();
@@ -3920,6 +4134,7 @@ fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScro
         Pane::AssistModal => &mut v.assist.modal,
         Pane::Details => &mut v.details_scroll,
         Pane::ProgramsDialog => &mut v.pdialog_scroll,
+        Pane::Evidence => &mut v.ev_scroll,
     }
 }
 
@@ -4026,6 +4241,7 @@ impl PurgeApp {
                     link_ink: self.link_ink,
                     focus: &mut self.focus,
                     ctls: Vec::with_capacity(160),
+                    descs: Vec::new(),
                     hover: self.hover,
                     pressed: self.pressed,
                     modal: false,
