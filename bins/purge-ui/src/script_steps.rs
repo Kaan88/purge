@@ -7572,13 +7572,10 @@ fn programs_step3_steps() -> Vec<Step> {
                     app.view.file_hover.is_hovering(),
                     app.view.drag_target
                 );
-                app.press_key(cx, KeyName::Escape, NONE);
-                // The drag goes on after Escape: its drop lands nowhere.
-                app.event(
-                    cx,
-                    Event::FileDropped(std::path::PathBuf::from(crate::app::SAMPLE_LINK)),
-                );
             },
+            // The drag stays over the window until this step's screenshot: the overlay (its
+            // dashed frame, the emblem, the chip to the path and the Esc keycap) is in the shot,
+            // to compare with the mockup's `.dropveil`. The next step cancels it.
             check: |app| {
                 let want_note = format!(
                     "true {:?}",
@@ -7591,6 +7588,25 @@ fn programs_step3_steps() -> Vec<Step> {
                     app.note == want_note,
                     format!("the overlay named {}", app.note),
                 )?;
+                want(
+                    app.view.file_hover.is_hovering() && app.view.pmodal.is_none(),
+                    "the overlay is still up, nothing opened",
+                )?;
+                Ok("the overlay names the shortcut and its target".to_string())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "p3-drop-overlay-esc",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                // The drag goes on after Escape: its drop lands nowhere.
+                app.event(
+                    cx,
+                    Event::FileDropped(std::path::PathBuf::from(crate::app::SAMPLE_LINK)),
+                );
+            },
+            check: |app| {
                 want(!app.view.file_hover.is_hovering(), "Esc cancelled it")?;
                 want(
                     app.view.pmodal.is_none() && app.view.dropped.is_empty(),
