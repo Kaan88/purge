@@ -7516,16 +7516,14 @@ fn programs_step3_steps() -> Vec<Step> {
             name: "p3-footprint-small-tile-says-itself",
             act: |app, cx| {
                 app.event(cx, Event::PointerMove { x: 2.0, y: 300.0 });
-                let area = app.ctl(id("Footprint")).map(|c| c.rect);
-                let small = area.and_then(|a| {
-                    app.ctls
-                        .iter()
-                        .filter(|c| {
-                            c.id.0 == crate::screens::TILE || c.id == crate::screens::TILE_REST
-                        })
-                        .find(|c| !crate::tk::tk11::labelled(c.rect, a))
-                        .map(|c| c.id)
-                });
+                // A tile with room that showed no words (`treemap::draw_tile` said so).
+                let small = app
+                    .view
+                    .tiles
+                    .iter()
+                    .zip(&app.view.tiles_labelled)
+                    .find(|(t, labelled)| t.has_room() && !**labelled)
+                    .map(|(t, _)| crate::screens::tile_id(t));
                 app.note = format!("{small:?}");
                 if let Some(tid) = small {
                     app.focus.focus(tid);

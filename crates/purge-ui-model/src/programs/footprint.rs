@@ -14,8 +14,10 @@ use super::rules;
 /// The most tiles of their own; the rest go in the "smaller programs" tile.
 pub const MAX_TILES: usize = 40;
 /// A program whose bytes are under this share of the measured total goes in the "smaller
-/// programs" tile (the mockup left programs under 1 MB out; TK-11 Final groups them).
-pub const MIN_SHARE: f64 = 0.004;
+/// programs" tile (the mockup left programs under 1 MB out; TK-11 Final groups them). The
+/// toolkit's treemap forms that tile (`Options::group_below`); [`Footprint::group_below`] is the
+/// share Purge gives it, this one or more when [`MAX_TILES`] needs it.
+pub const MIN_SHARE: f32 = 0.004;
 
 /// One program's tile.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +48,8 @@ pub struct Tile {
 pub struct Rest {
     /// The programs in it, largest first.
     pub ids: Vec<ProgramId>,
+    /// Their measured bytes, in the same order: the treemap's weights.
+    pub each: Vec<i64>,
     /// Their bytes together.
     pub bytes: i64,
     /// "12 smaller programs".
@@ -65,6 +69,10 @@ pub struct Footprint {
     pub unknown: Vec<(ProgramId, String)>,
     /// The measured bytes of the visible programs.
     pub total: i64,
+    /// The share of the measured total under which a program is in [`Footprint::rest`]: the
+    /// treemap's `Options::group_below`, under which it forms the same tile from the same
+    /// programs (see [`footprint`]).
+    pub group_below: f32,
 }
 
 impl Footprint {
@@ -94,26 +102,28 @@ pub fn footprint(rows: &[&ProgramRow]) -> Footprint {
     // Largest first; the same size keeps the list's order.
     measured.sort_by_key(|r| std::cmp::Reverse(r.size_bytes().unwrap_or(0)));
     let total: i64 = measured.iter().map(|r| r.size_bytes().unwrap_or(0)).sum();
+    let sizes: Vec<i64> = measured
+        .iter()
+        .map(|r| r.size_bytes().unwrap_or(0))
+        .collect();
+    let (small, group_below) = grouping(&sizes);
     let mut tiles = Vec::new();
     let mut rest_rows = Vec::new();
-    for r in measured {
-        let bytes = r.size_bytes().unwrap_or(0);
-        let small = total > 0 && (bytes as f64) < total as f64 * MIN_SHARE;
-        if tiles.len() < MAX_TILES && !small {
-            tiles.push(tile(r, bytes));
-        } else {
+    for (r, small) in measured.into_iter().zip(small) {
+        if small {
             rest_rows.push(r);
+        } else {
+            tiles.push(tile(r, r.size_bytes().unwrap_or(0)));
         }
-    }
-    // One left over is a tile of its own rather than "1 smaller program".
-    if rest_rows.len() == 1 {
-        let r = rest_rows.remove(0);
-        tiles.push(tile(r, r.size_bytes().unwrap_or(0)));
     }
     let rest = (!rest_rows.is_empty()).then(|| {
         let bytes: i64 = rest_rows.iter().map(|r| r.size_bytes().unwrap_or(0)).sum();
         Rest {
             ids: rest_rows.iter().map(|r| r.id().clone()).collect(),
+            each: rest_rows
+                .iter()
+                .map(|r| r.size_bytes().unwrap_or(0))
+                .collect(),
             bytes,
             label: format!("{} smaller programs", rest_rows.len()),
             size: rules::format_size(bytes),
@@ -124,7 +134,44 @@ pub fn footprint(rows: &[&ProgramRow]) -> Footprint {
         rest,
         unknown,
         total,
+        group_below,
     }
+}
+
+/// Which of `sizes` (measured bytes, each above 0, largest first) go in the "smaller programs"
+/// tile, and the share of the total that the treemap's `Options::group_below` is given for it.
+///
+/// It is decided with the toolkit's own arithmetic (`treemap::layout`): each size over the
+/// largest, their sum in this order, and `g < share * sum` with the share widened from f32; the
+/// tile forms only for two or more. So the toolkit's Rest tile holds exactly these programs and
+/// the other tiles keep this order. A program under [`MIN_SHARE`] of the total is small; with more
+/// than [`MAX_TILES`] left, the share rises until the first program after them that is smaller
+/// than the one before it is small too. Programs of the same size stay together, as tiles: the
+/// toolkit groups by share alone.
+pub fn grouping(sizes: &[i64]) -> (Vec<bool>, f32) {
+    let max = sizes.first().map_or(1.0, |b| *b as f64);
+    let g: Vec<f64> = sizes.iter().map(|b| *b as f64 / max).collect();
+    let sum: f64 = g.iter().sum();
+    let small = |g: f64, share: f32| share > 0.0 && g < f64::from(share) * sum;
+    let mut group_below = MIN_SHARE;
+    if g.iter().filter(|v| !small(**v, group_below)).count() > MAX_TILES
+        && let Some(edge) = (MAX_TILES..g.len())
+            .find(|&k| g[k] < g[k - 1])
+            .map(|k| g[k])
+    {
+        let mut share = (edge / sum) as f32;
+        while !small(edge, share) {
+            share = share.next_up();
+        }
+        group_below = share;
+    }
+    let grouped = g.iter().filter(|v| small(**v, group_below)).count() >= 2;
+    (
+        g.iter()
+            .map(|v| grouped && small(*v, group_below))
+            .collect(),
+        group_below,
+    )
 }
 
 fn tile(r: &ProgramRow, bytes: i64) -> Tile {

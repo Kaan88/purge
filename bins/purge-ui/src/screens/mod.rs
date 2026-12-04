@@ -50,7 +50,7 @@ pub const BODY_TOP: f32 = 14.0 + 40.0 + 10.0;
 /// What the strip says at its right whenever the window shows the sample data.
 pub const SAMPLE_NOTICE: &str = "Sample data \u{b7} changes stay in this demo";
 
-pub use footprint::{REST as TILE_REST, TILE};
+pub use footprint::{REST as TILE_REST, TILE, tile_id, tile_index};
 pub use intake::DIALOG_ROW_H;
 pub use pipeline::IDLE_TEXT;
 pub use programs::TAB_IDS as TAB_NAMES;

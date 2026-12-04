@@ -151,6 +151,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         tips = super::footprint::draw(ui, m, v, list);
     } else {
         v.tiles.clear();
+        v.tiles_labelled.clear();
         program_list(ui, m, v, list, fit);
     }
     if let Some(pane) = pane {

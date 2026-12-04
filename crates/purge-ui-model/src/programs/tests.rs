@@ -1447,6 +1447,40 @@ fn many_small_programs_share_one_tile_last() {
 }
 
 #[test]
+fn at_most_forty_tiles_and_equal_sizes_stay_together() {
+    // 45 programs of falling sizes, each well over the share: the first 40 are tiles.
+    let rows: Vec<ProgramRow> = (0..45)
+        .map(|k| {
+            let e = entry(&format!("P{k}"), &format!("Program {k:02}"));
+            ProgramRow::new(e, Some(1_000_000 - k * 1000), None, TODAY)
+        })
+        .collect();
+    let refs: Vec<&ProgramRow> = rows.iter().collect();
+    let f = footprint::footprint(&refs);
+    assert_eq!(f.tiles.len(), footprint::MAX_TILES);
+    assert_eq!(f.rest.as_ref().map(|r| r.ids.len()), Some(5));
+    assert!(f.group_below > footprint::MIN_SHARE);
+    // The share separates the two exactly as the treemap's test does.
+    let max = 1_000_000.0_f64;
+    let sum: f64 = (0..45)
+        .map(|k| (1_000_000.0 - f64::from(k) * 1000.0) / max)
+        .sum();
+    let g = |k: i32| (1_000_000.0 - f64::from(k) * 1000.0) / max;
+    assert!(g(39) >= f64::from(f.group_below) * sum);
+    assert!(g(40) < f64::from(f.group_below) * sum);
+    // 45 of one size: all are tiles, none is "smaller".
+    let same: Vec<ProgramRow> = (0..45)
+        .map(|k| {
+            let e = entry(&format!("S{k}"), &format!("Same {k:02}"));
+            ProgramRow::new(e, Some(5_000_000), None, TODAY)
+        })
+        .collect();
+    let refs: Vec<&ProgramRow> = same.iter().collect();
+    let f = footprint::footprint(&refs);
+    assert_eq!((f.tiles.len(), f.rest.is_none()), (45, true));
+}
+
+#[test]
 fn show_all_lists_every_removed_program() {
     let (mut m, _) = page();
     let mut changes = changes();

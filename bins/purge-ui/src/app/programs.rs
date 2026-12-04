@@ -687,26 +687,20 @@ impl PurgeApp {
 
     /// The Footprint's arrows: to the nearest tile that way (TK-11).
     pub(crate) fn tile_key(&mut self, from: Id, name: &KeyName) -> bool {
-        let (dx, dy) = match name {
-            KeyName::Left => (-1, 0),
-            KeyName::Right => (1, 0),
-            KeyName::Up => (0, -1),
-            KeyName::Down => (0, 1),
+        use mdshared_ui::treemap::{Nav, nav};
+        let way = match name {
+            KeyName::Left => Nav::Left,
+            KeyName::Right => Nav::Right,
+            KeyName::Up => Nav::Up,
+            KeyName::Down => Nav::Down,
             _ => return false,
         };
-        let at = if from == screens::TILE_REST {
-            self.view.tiles.len().saturating_sub(1)
-        } else {
-            from.1 as usize
-        };
-        if let Some(to) = crate::tk::tk11::nav(&self.view.tiles, at, dx, dy) {
-            let tiles = self.ctls.iter().filter(|c| c.id.0 == screens::TILE).count();
-            let to_id = if to >= tiles {
-                screens::TILE_REST
-            } else {
-                Id(screens::TILE, to as u32)
-            };
-            self.focus.focus(to_id);
+        let tiles = &self.view.tiles;
+        let at = screens::tile_index(tiles, from);
+        if let Some(to) = nav(tiles, at, way).and_then(|i| tiles.get(i))
+            && to.has_room()
+        {
+            self.focus.focus(screens::tile_id(to));
             self.focus.key_used();
         }
         true

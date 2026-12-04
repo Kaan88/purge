@@ -403,8 +403,10 @@ pub struct View {
     /// arrives as `FileHoverCancelled`. This covers a key that does reach the window (the walk's
     /// synthetic events); it is harmless otherwise.
     pub drop_cancelled: bool,
-    /// The Footprint's tiles as drawn, in size order, for the arrows.
-    pub tiles: Vec<Rect>,
+    /// The Footprint's tiles as laid out (TK-11, `treemap::layout`), in size order with the
+    /// smaller programs' tile last, for the arrows; and whether each showed its words.
+    pub tiles: Vec<mdshared_ui::treemap::Tile>,
+    pub tiles_labelled: Vec<bool>,
     /// The details pane's own scroll, its viewport and its content's height.
     pub details_scroll: SmoothScroll,
     pub details_area: Rect,
@@ -489,6 +491,7 @@ impl View {
             dropped: Vec::new(),
             drop_cancelled: false,
             tiles: Vec::new(),
+            tiles_labelled: Vec::new(),
             details_scroll: SmoothScroll::new(),
             details_area: Rect::default(),
             details_content: 0.0,
