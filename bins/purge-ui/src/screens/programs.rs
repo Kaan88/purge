@@ -6,12 +6,18 @@
 //! `footprint`'s.
 
 use crate::bars::Pane;
-use crate::tk::tk19;
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::controls::checkbox::State;
 use mdshared_ui::controls::display::{
-    StatusBadge, StatusTone, draw_status_badge, status_badge_width,
+    Avatar, AvatarLook, Radius, StatusBadge, StatusTone, draw_avatar_with, draw_status_badge, initial,
+    status_badge_width,
 };
+use mdshared_ui::picture::Picture;
+use mdshared_ui::Image;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use crate::icons::AtlasIcon;
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
@@ -894,12 +900,12 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
         }
         // The gone tile: hover fill, muted letter.
         let t = Rect::new(x + 38.0 + 4.0, r.cy() - 14.0, 28.0, 28.0);
-        let look = tk19::AvatarLook::new()
-            .radius(tk19::Radius::Share(0.23))
+        let look = AvatarLook::new()
+            .radius(Radius::Share(0.23))
             .fill(pal.hover)
             .ink(pal.muted)
             .high_contrast(ui.hc);
-        tk19::draw_avatar_with(ui.p, &pal, t, tk19::Avatar::Initials(&row.initial), look);
+        draw_avatar_with(ui.p, &pal, t, Avatar::Initials(&row.initial), look);
         let (check_id, dismiss_id, key) = match &row.key {
             AttentionKey::Removed(p) => {
                 removed_k += 1;
@@ -1186,46 +1192,85 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
 /// colour, a white initial at 600; a gone program's tile is the hover fill with a muted letter.
 pub fn icon_tile(ui: &mut Ui, r: Rect, g: &Program, gone: bool) {
     let pal = ui.pal;
-    match &g.icon {
-        Some(icon) if !ui.hc && !gone => {
-            let px = u32::from(icon.px);
-            tk19::draw_avatar_with(
-                ui.p,
-                &pal,
-                r,
-                tk19::Avatar::Picture {
-                    rgba: &icon.bgra,
-                    px,
-                },
-                tk19::AvatarLook::new(),
-            );
-        }
-        _ => {
-            let initial = tk19::initial(&g.name);
-            let look = if gone {
-                tk19::AvatarLook::new().fill(pal.hover).ink(pal.muted)
-            } else {
-                tk19::AvatarLook::new()
-                    .fill(tile_colour(&g.publisher))
-                    .ink([255, 255, 255])
-            }
-            .radius(tk19::Radius::Share(0.23))
-            .high_contrast(ui.hc);
-            tk19::draw_avatar_with(ui.p, &pal, r, tk19::Avatar::Initials(&initial), look);
-        }
+    if let Some(icon) = &g.icon
+        && !ui.hc
+        && !gone
+        && draw_icon(ui, r, icon)
+    {
+        return;
     }
+    let initial = initial(&g.name);
+    let look = if gone {
+        AvatarLook::new().fill(pal.hover).ink(pal.muted)
+    } else {
+        AvatarLook::new()
+            .fill(tile_colour(&g.publisher))
+            .ink([255, 255, 255])
+    }
+    .radius(Radius::Share(0.23))
+    .high_contrast(ui.hc);
+    draw_avatar_with(ui.p, &pal, r, Avatar::Initials(&initial), look);
+}
+
+thread_local! {
+    /// The programs' icons as the toolkit draws them: one `Picture` per icon and drawn size (it
+    /// prepares one size at a time), each with the icon it was made from, so a replaced icon
+    /// (`Rc` identity, never reused while the entry holds it) makes a new picture.
+    static ICON_PICTURES: RefCell<HashMap<(usize, u32), (Rc<AtlasIcon>, Option<Picture>)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Entries kept before the cache starts over (the list shows a few hundred rows at most).
+const ICON_PICTURES_MAX: usize = 512;
+
+/// The toolkit's picture of an atlas icon: the engine's BGRA turned to RGBA, once.
+fn icon_picture(icon: &AtlasIcon) -> Option<Picture> {
+    let rgba: Vec<u8> = icon
+        .bgra
+        .chunks_exact(4)
+        .flat_map(|c| [c[2], c[1], c[0], c[3]])
+        .collect();
+    let px = u32::from(icon.px);
+    Image::new(px, px, rgba).map(Picture::new)
+}
+
+/// Draws the icon square with the toolkit's avatar; false when it has no usable picture.
+fn draw_icon(ui: &mut Ui, r: Rect, icon: &Rc<AtlasIcon>) -> bool {
+    let pal = ui.pal;
+    let key = (Rc::as_ptr(icon) as usize, r.w.min(r.h).to_bits());
+    ICON_PICTURES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= ICON_PICTURES_MAX && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        let entry = cache
+            .entry(key)
+            .or_insert_with(|| (Rc::clone(icon), icon_picture(icon)));
+        let Some(picture) = entry.1.as_mut() else {
+            return false;
+        };
+        // Square corners: the icon's own shape, as before.
+        draw_avatar_with(
+            ui.p,
+            &pal,
+            r,
+            Avatar::Picture(picture),
+            AvatarLook::new().radius(Radius::Px(0.0)),
+        );
+        true
+    })
 }
 
 /// A tile for a name and publisher with no program row (the dialogs' 22 DIP tiles).
 pub fn name_tile(ui: &mut Ui, r: Rect, name: &str, publisher: &str) {
     let pal = ui.pal;
-    let look = tk19::AvatarLook::new()
+    let look = AvatarLook::new()
         .fill(tile_colour(publisher))
         .ink([255, 255, 255])
-        .radius(tk19::Radius::Share(0.23))
+        .radius(Radius::Share(0.23))
         .high_contrast(ui.hc);
-    let initial = tk19::initial(name);
-    tk19::draw_avatar_with(ui.p, &pal, r, tk19::Avatar::Initials(&initial), look);
+    let initial = initial(name);
+    draw_avatar_with(ui.p, &pal, r, Avatar::Initials(&initial), look);
 }
 
 // ---- the details pane ------------------------------------------------------------------------

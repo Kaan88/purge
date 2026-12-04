@@ -19,7 +19,7 @@ use purge_ui_model::leftovers::{
 use purge_ui_model::pipeline::page::UninstallPageView;
 
 use crate::model::Model;
-use crate::tk::tk21;
+use mdshared_ui::controls::stackbar;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id, ok_ink, within};
 use crate::view::View;
 
@@ -1059,7 +1059,7 @@ fn ready_card(ui: &mut Ui, m: &Model, r: Rect) -> f32 {
             }
         })
         .collect();
-    let parts: Vec<tk21::Part> = bands
+    let parts: Vec<stackbar::Part> = bands
         .parts
         .iter()
         .zip(&values)
@@ -1071,7 +1071,7 @@ fn ready_card(ui: &mut Ui, m: &Model, r: Rect) -> f32 {
             } else {
                 p.count as f32
             };
-            let part = tk21::Part::new(weight, band_fill(ui, p.look), p.look.word(), value);
+            let part = stackbar::Part::new(weight, band_fill(ui, p.look), p.look.word(), value);
             if p.look == Look::Weak {
                 part.hatched()
             } else {
@@ -1087,7 +1087,7 @@ fn ready_card(ui: &mut Ui, m: &Model, r: Rect) -> f32 {
             + 4.0;
     let bar_x = x + left_w + 24.0;
     let bar_w = (r.right() - 16.0 - bar_x).max(120.0);
-    let legend = tk21::legend(
+    let legend = stackbar::legend(
         ui.p,
         Rect::new(bar_x, 0.0, bar_w, 0.0),
         Some(&caption),
@@ -1120,17 +1120,17 @@ fn ready_card(ui: &mut Ui, m: &Model, r: Rect) -> f32 {
     ui.say_whole(&foot.verdict);
     let top = card.y + (h - (8.0 + 6.0 + legend.height)) / 2.0;
     let bar = Rect::new(bar_x, top, bar_w, 8.0);
-    let look = tk21::StackLook::default()
+    let look = stackbar::StackLook::default()
         .track(pal.hover)
         .high_contrast(ui.hc);
-    tk21::draw_with(ui.p, &pal, bar, &parts, &look);
-    let placed = tk21::legend(
+    stackbar::draw_with(ui.p, &pal, bar, &parts, &look);
+    let placed = stackbar::legend(
         ui.p,
         Rect::new(bar_x, top + 8.0 + 6.0, bar_w, 0.0),
         Some(&caption),
         &parts,
     );
-    tk21::draw_legend(ui.p, &pal, &placed, Some(&caption), &parts, ui.hc);
+    stackbar::draw_legend(ui.p, &pal, &placed, Some(&caption), &parts, ui.hc);
     ui.reg(
         id("ScanBarImage"),
         Rect::new(bar_x, top, bar_w, 8.0 + 6.0 + placed.height),
