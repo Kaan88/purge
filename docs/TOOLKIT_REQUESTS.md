@@ -12,7 +12,7 @@ own and the section here gets the revision that closed it.
 | TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | **Closed at `56dbab1`** (toolkit PR #218); Purge's sidebar is the toolkit's `rail::Rail` (model, layout, keys, animated width, tips' words, tab list). Its drawing is still Purge's: `Rail::draw` differs from mockup rev 4 in the points listed under "Closed at `56dbab1`" below |
 | TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | **Closed at `56dbab1`** (toolkit PR #217, merged at `d9b4e7c`); Purge's own glyph seam and its five constants are gone |
 | TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | **Closed at `56dbab1`** (toolkit PR #220) as `scroll::BarPointer`; every scrollbar Purge draws takes the mouse through it (`bins/purge-ui/src/bars.rs`) |
-| TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | Open. Missing at `f70174e` and `f43818d` |
+| TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | **Closed at `56dbab1`** (toolkit PR #222); Purge's drop-down lists, text fields' edit menus and the command palette are in the tree and take UIA's requests |
 | TK-6 | Keyboard and automation reach of rows that are scrolled out of view | Leftovers, History, Settings, assistant cards (plan step 8; UI audit P1 20, table row 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
 | TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | Open for the header tick. The styled header **exists at `f43818d`, needs only the pin move** |
 | TK-8 | A proportional bar for a table cell (cell meter) | Programs (Size), leftover group headers, History drives (plan steps 3 to 5) | Open. A fixed-look progress bar exists at the pin |
@@ -474,6 +474,44 @@ In `a11y`, additive, each built from the model that draws:
 2. Invoke on a row acts as a click on it and closes the popup; the focus returns as it does for the mouse.
 3. With a popup open, Invoke on a control behind it does nothing.
 4. The tree update contains only changed nodes when the highlight moves.
+
+### Closed at `56dbab1`
+
+The toolkit's PR #222 (`56dbab1` itself; notes in its `docs/features/purge-tk5-popup-nodes.md`, example
+`examples/popup_access.rs`) adds to `a11y`, built from the models that draw: `menu`, `cascade`, `dropdown_list`,
+`combo_list`, `palette` (each giving `PopupNodes { popup, active, field }`), `editable_combo_box`,
+`set_active_descendant`, `set_controls`, `cascade_row`, `palette_entry` and `Request::node`; `Tree::hide_behind` and
+`Tree::accepts`, and with `host` `Cx::accessibility_accepts`; and `Cascade::highlight`, `Palette::select`. Its
+departures from the request: no separate invoke (a request lights the row and the app passes Enter, so a request does
+what a click does); drop-down rows are `SelectionItem`s (choosing the row already chosen sends nothing, which Purge's
+drop-downs never need); the shortcut is in a row's description too (`accesskit_windows` 0.35 maps no AcceleratorKey).
+
+How Purge uses it (`PurgeApp::popup_tree`, `popup_request`, `request`):
+
+- **The four drop-downs** (Sort, the confirmation's restore point, Settings' restore point and After uninstalling):
+  an open list is a list box `"{field}List"` (`SortButtonList`, ...), inside the dialog when its field is, which its
+  field controls, with the lit option as the field's active descendant; the field keeps the keyboard. A request on
+  an option lights it and gives the drop-down Enter.
+- **The text fields' edit menus** (the Programs search field, the forced removal's folder field, the assistant's five
+  fields): an open menu is a cascade (`SearchEditMenu`, `ForcePathEditMenu`, `AssistEditMenu{n}`) over everything,
+  `hide_behind` it, its lit row the focus. A request on a row lights it and sends the field's input Enter (Right for a
+  submenu) through the window's own event path.
+- **The command palette** (the title row's search until TK-23): a modal dialog `CommandPalette` with its query box
+  (`CommandPaletteQuery`, the focus, its active descendant the current row) and results (`CommandPaletteResults`, in
+  the "Go to" and "Do" groups), `hide_behind` it. A request on a row selects it and gives the palette Enter.
+- **Refusals.** Every request is first asked of `Cx::accessibility_accepts` (a node behind a popup or a dialog, or of
+  an older frame, does nothing), and while the palette or an edit menu is open nothing but its own rows is acted on.
+  The walk sends its actions with no assistive technology connected, when the host's tree is the one built before the
+  window showed, so it relies on Purge's own refusals (the palette's and edit menus', and those of a dialog) and skips
+  the host's check.
+- The walk checks it: the nodes and relations of an open drop-down and the palette (`popup-nodes-in-the-tree`), a
+  palette row and a sort option chosen by request, a tab behind the palette refused, and a rail tab behind the search
+  field's edit menu refused until Esc closes it (review S2's step, changed: before TK-5 that request went through and
+  closed the menu).
+
+Not wired: the palette's own query box's edit menu (the toolkit does not expose it); the toolkit's `menu` for a menu
+of Purge's own (Purge has none yet: the More menus come with plan step 3). Not tried with Narrator or a UIA client
+(the walk drives the requests in process).
 
 ## TK-6: Keyboard and automation reach of rows that are scrolled out of view
 

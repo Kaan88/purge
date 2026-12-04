@@ -659,36 +659,194 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "search-menu-closes-on-an-action",
             act: |app, cx| {
-                // Review S2: the edit menu open (Shift+F10), then a UIA or Narrator invoke of a
-                // rail item. No pointer or key event reaches the field: the page change alone
-                // closes the menu, and it is not painted over the page coming in.
+                // Review S2, and TK-5: the edit menu open (Shift+F10), then a UIA or Narrator
+                // invoke of a rail item. While the menu is open nothing behind it is acted on
+                // (the menu hides the rest of the tree): the invoke is refused and the menu
+                // stays. Esc closes it, and the same invoke then goes to History.
                 app.press_key(cx, KeyName::F(10), SHIFT);
-                app.note = app.view.search_input.menu_open().to_string();
-                app.event(
-                    cx,
-                    Event::Action(accesskit::ActionRequest {
-                        action: accesskit::Action::Click,
-                        target_tree: accesskit::TreeId::ROOT,
-                        target_node: a11y::id("NavHistory"),
-                        data: None,
-                    }),
-                );
-                // At once, not after the settle (its wake-ups would close it anyway).
-                let after = app.view.search_input.menu_open();
-                app.note = format!("{} {after}", app.note);
+                let opened = app.view.search_input.menu_open();
+                let history = app
+                    .view
+                    .rail
+                    .a11y_node(crate::rail::LIST_AUTHOR, 2)
+                    .unwrap_or(a11y::id("NavHistory"));
+                let invoke = |app: &mut PurgeApp, cx: &mut Cx<'_, ()>| {
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: history,
+                            data: None,
+                        }),
+                    );
+                };
+                invoke(app, cx);
+                let refused = app.model.page == Page::Programs && app.view.search_input.menu_open();
+                app.press_key(cx, KeyName::Escape, NONE);
+                let closed = !app.view.search_input.menu_open();
+                invoke(app, cx);
+                app.note = format!("{opened} {refused} {closed}");
             },
             check: |app| {
-                let (before, after) = app.note.split_once(' ').unwrap_or_default();
-                want(before == "true", "Shift+F10 opened no edit menu")?;
-                want(after == "false", "the action left the menu open")?;
+                want(
+                    app.note == "true true true",
+                    format!(
+                        "opened, refused behind the menu, closed by Esc: {}",
+                        app.note
+                    ),
+                )?;
                 want(
                     app.model.page == Page::History,
                     format!("the invoke went to {:?}", app.model.page),
                 )?;
                 want(!app.view.search_input.menu_open(), "the menu is still open")?;
-                Ok("the page change by an action closed the menu".to_string())
+                Ok("refused behind the menu, then went to History".to_string())
             },
             settle: 700,
+        },
+        // TK-5: the palette's rows and a drop-down's options are nodes a client chooses from.
+        Step {
+            name: "palette-row-by-automation",
+            act: |app, cx| {
+                // The palette open over History: a rail tab behind it is refused, and its
+                // "Programs" row, invoked, runs as Enter on it does.
+                app.open_palette();
+                let settings = app.view.rail.a11y_node(crate::rail::LIST_AUTHOR, 3);
+                let row = a11y::item_id(a11y::id("CommandPaletteResults"), 0);
+                for node in [settings.unwrap_or(row), row] {
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: node,
+                            data: None,
+                        }),
+                    );
+                    if node != row {
+                        app.note = format!("{:?}", app.model.page);
+                    }
+                }
+            },
+            check: |app| {
+                want(
+                    app.note == "History",
+                    format!("behind the palette: {}", app.note),
+                )?;
+                want(app.view.palette.is_none(), "the palette is still open")?;
+                want(
+                    app.model.page == Page::Programs,
+                    format!("the row went to {:?}", app.model.page),
+                )?;
+                Ok("the tab behind refused; the row ran".to_string())
+            },
+            settle: 700,
+        },
+        Step {
+            name: "sort-option-by-automation",
+            act: |app, cx| {
+                // The sort drop-down open: its second option, invoked, sorts by it and closes
+                // the list, as a click on it does; then the first sort is chosen back the same way.
+                use crate::view::DD_SORT;
+                let Some(field) = app.ctl(DD_SORT).map(|c| c.rect) else {
+                    app.note = "no sort drop-down".to_string();
+                    return;
+                };
+                let was = app.view.dds.get_ref(DD_SORT).and_then(|d| d.selected());
+                let pick = |app: &mut PurgeApp, cx: &mut Cx<'_, ()>, k: usize| {
+                    if let Some(d) = app.view.dds.get(DD_SORT) {
+                        d.open_menu(field);
+                    }
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: a11y::item_id(a11y::id("SortButtonList"), k),
+                            data: None,
+                        }),
+                    );
+                };
+                let other = if was == Some(1) { 2 } else { 1 };
+                pick(app, cx, other);
+                let sorted = app.model.programs.sort == SortKey::ALL[other];
+                let closed = app.view.dds.open().is_none();
+                pick(app, cx, was.unwrap_or(0));
+                app.note = format!(
+                    "{sorted} {closed} {}",
+                    app.model.programs.sort == SortKey::ALL[was.unwrap_or(0)]
+                );
+            },
+            check: |app| {
+                want(
+                    app.note == "true true true",
+                    format!("sorted, closed, sorted back: {}", app.note),
+                )?;
+                Ok("the option chose the sort".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "popup-nodes-in-the-tree",
+            act: |app, _| {
+                // TK-5: an open drop-down's list is a list box its field controls, with the
+                // current option as the field's active descendant; the open palette is a dialog
+                // with its results, and everything else is hidden behind it.
+                use crate::view::DD_SORT;
+                let build = |app: &PurgeApp| {
+                    let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                    tree.begin();
+                    let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                    tree.end(focus)
+                };
+                let field = app.ctl(DD_SORT).map(|c| c.rect).unwrap_or_default();
+                if let Some(d) = app.view.dds.get(DD_SORT) {
+                    d.open_menu(field);
+                }
+                let u = build(app);
+                let node = |u: &accesskit::TreeUpdate, n: accesskit::NodeId| {
+                    u.nodes
+                        .iter()
+                        .find(|(i, _)| *i == n)
+                        .map(|(_, x)| x.clone())
+                };
+                let list = node(&u, a11y::id("SortButtonList"));
+                let owner = node(&u, a11y::id("SortButton"));
+                let options = list.as_ref().map_or(0, |l| l.children().len());
+                let controlled = owner
+                    .as_ref()
+                    .is_some_and(|o| o.controls().contains(&a11y::id("SortButtonList")));
+                let active = owner.as_ref().and_then(|o| o.active_descendant()).is_some();
+                app.close_dropdowns();
+                app.open_palette();
+                let u = build(app);
+                let palette = node(&u, a11y::id("CommandPalette"));
+                let results = node(&u, a11y::id("CommandPaletteResults"));
+                let rail_hidden =
+                    node(&u, a11y::id(crate::rail::LIST_AUTHOR)).is_some_and(|n| n.is_hidden());
+                app.view.palette = None;
+                app.note = format!(
+                    "{} {options} {controlled} {active} {} {} {rail_hidden} {:?}",
+                    list.is_some_and(|l| l.role() == accesskit::Role::ListBox),
+                    palette.is_some_and(|p| p.role() == accesskit::Role::Dialog),
+                    results.is_some_and(|r| r.role() == accesskit::Role::ListBox),
+                    u.focus == a11y::id("CommandPaletteQuery"),
+                );
+            },
+            check: |app| {
+                let want_note =
+                    format!("true {} true true true true true true", SortKey::ALL.len());
+                want(
+                    app.note == want_note,
+                    format!(
+                        "list, options, controls, active, palette, results, hidden, focus: {}",
+                        app.note
+                    ),
+                )?;
+                Ok("the popups are in the tree".to_string())
+            },
+            settle: 400,
         },
         Step {
             name: "search-long-query",

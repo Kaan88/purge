@@ -637,7 +637,7 @@ impl PurgeApp {
         }
     }
 
-    fn close_dropdowns(&mut self) -> bool {
+    pub(crate) fn close_dropdowns(&mut self) -> bool {
         let mut any = false;
         for dd in DD_ALL {
             if let Some(d) = self.view.dds.get(dd) {
@@ -2355,6 +2355,14 @@ impl PurgeApp {
         pr.sel.cursor().hash(&mut h);
         self.view.list.offset.to_bits().hash(&mut h);
         self.focus.focused().hash(&mut h);
+        // An open popup's rows, their highlight and the palette's query change no control:
+        // while one is open the tree is built every frame (the update holds what changed only).
+        if self.view.palette.is_some()
+            || self.view.dds.open().is_some()
+            || !self.edit_menus().is_empty()
+        {
+            self.frames.hash(&mut h);
+        }
         h.finish()
     }
 
@@ -2409,7 +2417,12 @@ impl PurgeApp {
 
     /// Adds what the last frame declared to the host's tree and answers the node that has the
     /// keyboard. The host begins and ends the tree.
-    fn build_tree(&self, tree: &mut a11y::Tree, title: &str, scale: f32) -> accesskit::NodeId {
+    pub(crate) fn build_tree(
+        &self,
+        tree: &mut a11y::Tree,
+        title: &str,
+        scale: f32,
+    ) -> accesskit::NodeId {
         let overlay = self.overlay();
         let mut seen: HashSet<accesskit::NodeId> = HashSet::new();
         let mut top = Vec::new();
@@ -2634,6 +2647,8 @@ impl PurgeApp {
             }
             tree.add(a11y::id(g.author), n);
         }
+        // TK-5: what is open over the page, as nodes a reader reads and a client chooses from.
+        focus = self.popup_tree(tree, &mut top, &mut inside, focus);
         if !inside.is_empty() {
             let what = if let Some(c) = &self.model.flow.confirm {
                 c.dialog.title.clone()
@@ -2711,7 +2726,184 @@ impl PurgeApp {
             .cloned()
     }
 
+    /// The open popups' nodes (TK-5, `a11y`'s popup builders): a drop-down's open list, tied
+    /// to its field (which keeps the keyboard, the list's current row its active descendant);
+    /// a text field's edit menu, over everything, with nothing behind it reachable and its
+    /// current row the focus; and the command palette, a modal card whose query box keeps the
+    /// keyboard, with nothing behind it reachable. Gives the focus the frame ends with.
+    fn popup_tree(
+        &self,
+        tree: &mut a11y::Tree,
+        top: &mut Vec<accesskit::NodeId>,
+        inside: &mut Vec<accesskit::NodeId>,
+        mut focus: accesskit::NodeId,
+    ) -> accesskit::NodeId {
+        for dd in DD_ALL {
+            let (Some(d), Some(c)) = (self.view.dds.get_ref(dd), self.ctl(dd)) else {
+                continue;
+            };
+            let Some(n) = a11y::dropdown_list(tree, d, &c.label, &dd_list_author(dd)) else {
+                continue;
+            };
+            let owner = a11y::id(&dd.author());
+            a11y::set_controls(tree, owner, n.popup);
+            a11y::set_active_descendant(tree, owner, n.active);
+            if c.modal {
+                inside.push(n.popup);
+            } else {
+                top.push(n.popup);
+            }
+        }
+        for which in self.edit_menus() {
+            let Some(menu) = self.edit_input(which).menu() else {
+                continue;
+            };
+            let n = a11y::cascade(tree, menu, EDIT_MENU_LABEL, &which.author());
+            top.push(n.popup);
+            tree.hide_behind(n.popup);
+            focus = n.active.unwrap_or(n.popup);
+        }
+        if let Some(p) = &self.view.palette {
+            let n = a11y::palette(tree, p, PALETTE_LABEL, PALETTE_AUTHOR);
+            top.push(n.popup);
+            tree.hide_behind(n.popup);
+            if let Some(field) = n.field {
+                a11y::set_active_descendant(tree, field, n.active);
+                focus = field;
+            }
+        }
+        focus
+    }
+
+    /// The text fields whose edit menu is open.
+    fn edit_menus(&self) -> Vec<EditMenu> {
+        let mut out = Vec::new();
+        if self.view.search_input.menu().is_some() {
+            out.push(EditMenu::Search);
+        }
+        if self.view.force_input.menu().is_some() {
+            out.push(EditMenu::Force);
+        }
+        for (i, e) in self.view.assist.edits.iter().enumerate() {
+            if e.input.menu().is_some() {
+                out.push(EditMenu::Assist(i));
+            }
+        }
+        out
+    }
+
+    fn edit_input(&self, which: EditMenu) -> &mdshared_ui::textfield::FieldInput {
+        match which {
+            EditMenu::Search => &self.view.search_input,
+            EditMenu::Force => &self.view.force_input,
+            EditMenu::Assist(i) => &self.view.assist.edits[i].input,
+        }
+    }
+
+    fn edit_input_mut(&mut self, which: EditMenu) -> &mut mdshared_ui::textfield::FieldInput {
+        match which {
+            EditMenu::Search => &mut self.view.search_input,
+            EditMenu::Force => &mut self.view.force_input,
+            EditMenu::Assist(i) => &mut self.view.assist.edits[i].input,
+        }
+    }
+
+    /// A request for a row of an open popup (TK-5): the row is lit as the keys light it, and a
+    /// click is the key that chooses it, so it does exactly what a click or Enter does. True
+    /// when the node was a popup's.
+    fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
+        let node = r.node();
+        let click = matches!(r, a11y::Request::Click(_));
+        // The palette: an entry is selected, then Enter runs it. Nothing behind it is acted on
+        // while it is open (it hides the rest of the tree).
+        if let Some(p) = &mut self.view.palette {
+            let message = a11y::id(&format!("{PALETTE_AUTHOR}Message"));
+            let entry = a11y::palette_entry(PALETTE_AUTHOR, p, node);
+            if entry.is_none() && node != message {
+                return true;
+            }
+            let chosen = match entry {
+                Some(e) => p
+                    .listed_ids()
+                    .iter()
+                    .position(|i| *i == e)
+                    .is_some_and(|at| p.select(at)),
+                None => true,
+            };
+            cx.request_redraw_all();
+            if click && chosen {
+                let o = p.key(&KeyName::Enter, Mods::default(), None);
+                self.palette_outcome(cx, o);
+            }
+            return true;
+        }
+        // A drop-down's open list: the option is lit, then Enter chooses it.
+        for dd in DD_ALL {
+            let field = self.ctl(dd).map(|c| c.rect).unwrap_or_default();
+            let Some(d) = self.view.dds.get(dd) else {
+                continue;
+            };
+            if !d.is_open() {
+                continue;
+            }
+            let Some(row) = a11y::key_of(&dd_list_author(dd), d.len(), node) else {
+                continue;
+            };
+            if let Some(m) = d.menu_mut() {
+                m.highlight(row);
+            }
+            cx.request_redraw_all();
+            if click && let DdOutcome::Changed(i) = d.key(field, &KeyName::Enter, Mods::default()) {
+                self.dropdown_changed(cx, dd, i);
+            }
+            return true;
+        }
+        // A text field's edit menu: the row is lit, then Enter (or Right, for a submenu) goes
+        // to the field's input as the key would. Nothing behind it is acted on while it is open.
+        let menus = self.edit_menus();
+        for which in menus.iter().copied() {
+            let author = which.author();
+            let Some(menu) = self.edit_input_mut(which).menu_mut() else {
+                continue;
+            };
+            let Some((level, row)) = a11y::cascade_row(&author, menu, node) else {
+                continue;
+            };
+            menu.highlight(level, row);
+            cx.request_redraw_all();
+            let key = match r {
+                a11y::Request::Click(_) => Some(KeyName::Enter),
+                a11y::Request::Expand(_) => Some(KeyName::Right),
+                _ => None,
+            };
+            if let Some(name) = key {
+                self.event(
+                    cx,
+                    Event::Key(KeyPress {
+                        name: Some(name),
+                        mods: Mods::default(),
+                        text: None,
+                        repeat: false,
+                    }),
+                );
+            }
+            return true;
+        }
+        !menus.is_empty()
+    }
+
     fn request(&mut self, cx: &mut Cx<'_, ()>, req: accesskit::ActionRequest) {
+        let req = a11y::request(req);
+        // Nothing behind an open popup or dialog, and nothing of an older frame, is acted on
+        // (TK-5). The host's tree is the one an assistive technology was last given; the walk
+        // sends its actions with none connected, when that tree is the first frame's, so it
+        // relies on the refusals below and in `popup_request` alone.
+        if self.script.is_none() && !cx.accessibility_accepts(req.node()) {
+            return;
+        }
+        if self.popup_request(cx, &req) {
+            return;
+        }
         let find = |app: &PurgeApp, node: accesskit::NodeId| app.ctl_of_node(node);
         let row_of = |app: &PurgeApp, node: accesskit::NodeId| {
             let pr = &app.model.programs;
@@ -2719,7 +2911,7 @@ impl PurgeApp {
             pr.rows.iter().position(|r| *r == key)
         };
         cx.request_redraw_all();
-        match a11y::request(req) {
+        match req {
             a11y::Request::Click(node) => {
                 if let Some(c) = find(self, node) {
                     if c.disabled || (self.overlay() && !c.modal) {
@@ -3443,5 +3635,35 @@ fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScro
         Pane::Confirm => &mut v.confirm_scroll,
         Pane::AssistCards => &mut v.assist.cards,
         Pane::AssistModal => &mut v.assist.modal,
+    }
+}
+
+/// The command palette's name and AutomationId in the accessibility tree (TK-5).
+const PALETTE_LABEL: &str = "Commands";
+const PALETTE_AUTHOR: &str = "CommandPalette";
+/// What a text field's edit menu is called to a reader.
+const EDIT_MENU_LABEL: &str = "Edit";
+
+/// The AutomationId of a drop-down's open list: its field's, with "List".
+fn dd_list_author(dd: Id) -> String {
+    format!("{}List", dd.author())
+}
+
+/// A text field with an edit menu (`textfield::FieldInput`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditMenu {
+    Search,
+    Force,
+    Assist(usize),
+}
+
+impl EditMenu {
+    /// The menu's AutomationId.
+    fn author(self) -> String {
+        match self {
+            EditMenu::Search => "SearchEditMenu".to_string(),
+            EditMenu::Force => "ForcePathEditMenu".to_string(),
+            EditMenu::Assist(i) => format!("AssistEditMenu{i}"),
+        }
     }
 }

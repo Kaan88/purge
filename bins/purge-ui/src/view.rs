@@ -145,6 +145,17 @@ impl Dropdowns {
         }
     }
 
+    /// The drop-down `id`, to read.
+    pub fn get_ref(&self, id: Id) -> Option<&Dropdown<usize>> {
+        match id {
+            DD_SORT => Some(&self.sort),
+            DD_RESTORE => Some(&self.restore),
+            DD_PREF_RESTORE => Some(&self.pref_restore),
+            DD_AFTER => Some(&self.after),
+            _ => None,
+        }
+    }
+
     /// The drop-down whose menu is open, if any.
     pub fn open(&self) -> Option<Id> {
         [
