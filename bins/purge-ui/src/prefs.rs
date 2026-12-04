@@ -124,9 +124,37 @@ pub struct Kept {
     /// `theme=bold` while the theme is Bold: an older build keeps the last word it knows, this one
     /// the last line ([`Prefs::parse`]). Never [`ThemeChoice::Bold`].
     pub theme: Option<ThemeChoice>,
+    /// The old build's backdrop kind, the last `mica` or `acrylic` in the file: 1.0's backdrop is
+    /// on or off. Written as an earlier `backdrop` line than `backdrop=on` while it is on, for the
+    /// same reason as [`Self::theme`]; nothing is kept while it is off (`off` means off in both).
+    pub backdrop: Option<OldBackdrop>,
     pub transition: Option<Transition>,
     pub covers: Option<Covers>,
     pub strength: Option<u8>,
+}
+
+/// An older build's kind of backdrop ([`Kept::backdrop`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OldBackdrop {
+    Mica,
+    Acrylic,
+}
+
+impl OldBackdrop {
+    fn parse(s: &str) -> Option<OldBackdrop> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mica" => Some(OldBackdrop::Mica),
+            "acrylic" => Some(OldBackdrop::Acrylic),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            OldBackdrop::Mica => "mica",
+            OldBackdrop::Acrylic => "acrylic",
+        }
+    }
 }
 
 /// What the user chose on the Settings page.
@@ -225,7 +253,10 @@ impl Prefs {
                     plain = theme.filter(|t| *t != ThemeChoice::Bold).or(plain);
                 }
                 "colour" => p.preset = Preset::parse(&v).unwrap_or(p.preset),
-                "backdrop" => p.backdrop = crate::look::parse_backdrop(&v).unwrap_or(p.backdrop),
+                "backdrop" => {
+                    p.backdrop = crate::look::parse_backdrop(&v).unwrap_or(p.backdrop);
+                    p.kept.backdrop = OldBackdrop::parse(&v).or(p.kept.backdrop);
+                }
                 "sidebar" => match v.as_str() {
                     "icons" => p.sidebar_icons = Some(true),
                     "labels" => p.sidebar_icons = Some(false),
@@ -305,6 +336,10 @@ impl Prefs {
         }
         w.line("theme", self.theme.name());
         w.line("colour", self.preset.name());
+        // The older build's own kind first, while the backdrop is on ([`Kept::backdrop`]).
+        if let (true, Some(old)) = (self.backdrop, self.kept.backdrop) {
+            w.line("backdrop", old.name());
+        }
         w.line("backdrop", switch_name(self.backdrop));
         if let Some(icons) = self.sidebar_icons {
             w.line("sidebar", if icons { "icons" } else { "labels" });
@@ -767,6 +802,7 @@ records_bar=seen
                 sidebar_icons: None,
                 kept: Kept {
                     theme: None,
+                    backdrop: Some(OldBackdrop::Acrylic),
                     transition: Some(Transition::Depth),
                     covers: Some(Covers::Window),
                     strength: Some(35),
@@ -786,7 +822,7 @@ records_bar=seen
             "version=2\n",
             "theme=light\n",
             "colour=rose\n",
-            "backdrop=on\n",
+            "backdrop=acrylic\nbackdrop=on\n",
             "transition=depth\n",
             "backdrop_covers=window\n",
             "backdrop_strength=35\n",
@@ -945,6 +981,41 @@ theme=dark
         let fresh = Prefs::default().text();
         assert_eq!(fresh.matches("theme=").count(), 1, "{fresh}");
         assert_eq!(Prefs::parse(&fresh).kept.theme, None);
+    }
+
+    /// Review round 3: an older build's Mica or Acrylic is kept while the backdrop is on, so a
+    /// downgrade finds the kind picked there and what it saves comes back On with it kept.
+    #[test]
+    fn a_downgrade_keeps_the_old_backdrop_kind() {
+        for old in [OldBackdrop::Mica, OldBackdrop::Acrylic] {
+            let p = v1(&format!("backdrop={}\n", old.name()));
+            assert_eq!((p.backdrop, p.kept.backdrop), (true, Some(old)));
+            let text = p.text();
+            assert_eq!(
+                Prefs::parse(&text),
+                p,
+                "1.0 reads its own file back: {text}"
+            );
+            let (_, _, saved) = older_build_round_trip(&text);
+            let line = format!("backdrop={}\n", old.name());
+            assert!(saved.contains(&line), "{saved}");
+            let back = Prefs::parse(&saved);
+            assert_eq!((back.backdrop, back.kept.backdrop), (true, Some(old)));
+            // Turned off in 1.0: off in both builds, and the old kind is not written.
+            let off = Prefs {
+                backdrop: false,
+                ..p
+            };
+            assert!(!off.text().contains(&line), "{}", off.text());
+            let (_, _, saved) = older_build_round_trip(&off.text());
+            assert!(saved.contains("backdrop=off\n"), "{saved}");
+        }
+        // Turned on fresh in 1.0: nothing kept, one `backdrop` line.
+        let fresh = Prefs {
+            backdrop: true,
+            ..Prefs::default()
+        };
+        assert_eq!(fresh.text().matches("backdrop=").count(), 1);
     }
 
     #[test]

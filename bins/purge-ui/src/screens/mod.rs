@@ -584,9 +584,11 @@ pub const NAV_TIP: Id = Id("NavTip", 0);
 /// card (it and, while the pointer shows it, the gap to the row hold it); Esc dismisses it, until
 /// neither the pointer nor the ring is on that row (`View::rail_tip_hidden`). The collapse
 /// control's tooltip says what a press does, in either state, on hover and on keyboard focus; it
-/// is one of the same one-at-a-time tips: the pointer on the collapse row wins over a ringed
-/// row's card when it moved there after the last key, and a shown card hides it otherwise
-/// (DECISIONS (c)).
+/// is one of the same one-at-a-time tips, and between it and a row's card the later input wins:
+/// the pointer on the collapse row wins over a ringed row's card when it moved there after the
+/// last key, the ring on the collapse control wins over the card of the row under the pointer
+/// when a key came after the pointer's last move, and a shown card hides it otherwise
+/// (DECISIONS, step 2 fix rounds 2 (b) and 3).
 fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     let pal = ui.pal;
     let lk = ui.look;
@@ -599,6 +601,10 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     // label too when the pointer moved after the last key.
     let on_fold = ui.hot(NAV_COLLAPSE) || ui.hot(FOLD_TIP);
     let fold_first = on_fold && v.pointer_newer;
+    // The ring on the collapse control, put there after the pointer last moved: its tooltip is
+    // shown over the card of the row the pointer rests on (unless Esc dismissed it).
+    let fold_ringed =
+        ui.ringed(NAV_COLLAPSE) && !v.pointer_newer && v.rail_tip_hidden != Some(NAV_COLLAPSE);
     if let Some(d) = v.rail_tip_hidden
         && !(ui.hot(d) || ui.ringed(d) || on_card || ui.hot(FOLD_TIP))
     {
@@ -609,7 +615,7 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
     let pointed = navs()
         .find(|n| ui.hot(*n) && !ui.down(*n) && open(*n))
         .or(v.rail_tip_shown.filter(|n| on_card && open(*n)))
-        .filter(|_| lk.rail_icons);
+        .filter(|_| lk.rail_icons && !fold_ringed);
     let pick = pointed.or_else(|| {
         navs()
             .find(|n| ui.ringed(*n) && open(*n) && !fold_first)
@@ -679,16 +685,62 @@ fn rail_tips(ui: &mut Ui, m: &Model, v: &mut View) {
 fn hold_tip(ui: &mut Ui, tid: Id, card: Rect, row: Rect, said: &str, by_pointer: bool) {
     ui.reg(tid, card, Role::Text, said, false);
     if by_pointer {
-        let hold = if card.x >= row.right() {
-            // Beside the row.
-            let top = card.y.min(row.y);
-            let bottom = card.bottom().max(row.bottom());
-            Rect::new(row.right(), top, card.right() - row.right(), bottom - top)
-        } else {
-            // Below it.
-            Rect::new(card.x, row.bottom(), card.w, card.bottom() - row.bottom())
-        };
-        ui.reg(tid, hold, Role::Text, said, false);
+        ui.reg(tid, tip_gap(card, row), Role::Text, said, false);
+    }
+}
+
+/// The card and the gap between it and its `row`, on whichever side the card was placed: a tip
+/// asked for below flips above, and one asked for beside flips to the left, when there is no
+/// room (`Bubble::tip_beside`).
+fn tip_gap(card: Rect, row: Rect) -> Rect {
+    let (x0, y0, x1, y1) = if card.x >= row.right() {
+        // Right of the row.
+        (
+            row.right(),
+            card.y.min(row.y),
+            card.right(),
+            card.bottom().max(row.bottom()),
+        )
+    } else if card.right() <= row.x {
+        // Left of it.
+        (
+            card.x,
+            card.y.min(row.y),
+            row.x,
+            card.bottom().max(row.bottom()),
+        )
+    } else if card.bottom() <= row.y {
+        // Above it.
+        (card.x, card.y, card.right(), row.y)
+    } else {
+        // Below it.
+        (card.x, row.bottom(), card.right(), card.bottom())
+    };
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Review round 3: the pointer crossing from the row to its card stays on the tip on every side
+/// the card can be placed, the flipped ones too.
+#[test]
+fn a_tip_holds_the_gap_to_its_row_on_every_side() {
+    let row = Rect::new(100.0, 100.0, 40.0, 40.0);
+    for (card, between) in [
+        (Rect::new(150.0, 105.0, 80.0, 28.0), (145.0, 120.0)),
+        (Rect::new(10.0, 105.0, 80.0, 28.0), (95.0, 120.0)),
+        (Rect::new(90.0, 150.0, 80.0, 28.0), (120.0, 145.0)),
+        (Rect::new(90.0, 62.0, 80.0, 28.0), (120.0, 95.0)),
+    ] {
+        let gap = tip_gap(card, row);
+        assert!(gap.w > 0.0 && gap.h > 0.0, "{card:?}: {gap:?}");
+        assert!(gap.contains(between.0, between.1), "{card:?}: {gap:?}");
+        assert!(
+            gap.contains(card.x + 1.0, card.y + 1.0),
+            "{card:?}: {gap:?}"
+        );
+        assert!(
+            !gap.contains(row.x + 1.0, row.y + 1.0),
+            "not the row itself"
+        );
     }
 }
 
