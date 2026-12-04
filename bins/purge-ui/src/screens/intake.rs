@@ -312,7 +312,9 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
     tk14::draw_scrim(ui.p, &pal, area, ui.look.radius.min(10.0), t);
     let cw = (area.w - 40.0).min(560.0);
     let iw = cw - 40.0;
-    let label_w = 110.0;
+    // The mockup's `.fact`: an 86 label column, 10 to the value, 5 between rows; paths in 12
+    // mono (`code`).
+    let label_w = 86.0 + 10.0;
     let vw = iw - label_w;
     let facts: Vec<(&str, String, bool)> = vec![
         ("Dropped", p.dropped_fact.clone(), true),
@@ -327,8 +329,12 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
     let fh: Vec<f32> = facts
         .iter()
         .map(|(_, v, mono)| {
-            let face = if *mono { Face::Mono } else { Face::Ui };
-            ui.p.paragraph_height(face, 12.5, vw - 4.0, v).max(18.0)
+            let (face, size) = if *mono {
+                (Face::Mono, 12.0)
+            } else {
+                (Face::Ui, 12.5)
+            };
+            ui.p.paragraph_height(face, size, vw - 4.0, v).max(18.0)
         })
         .collect();
     let notice = intake::text::NOTICE;
@@ -349,7 +355,7 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
     let ch = 18.0
         + 24.0
         + 12.0
-        + fh.iter().map(|h| h + 6.0).sum::<f32>()
+        + fh.iter().map(|h| h + 5.0).sum::<f32>()
         + 12.0
         + problem_h
         + choices as f32 * 34.0
@@ -383,12 +389,16 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
     );
     y += 24.0 + 12.0;
     for (k, (label, value, mono)) in facts.iter().enumerate() {
-        ui.p.text(Face::Ui, 12.5, x, y + 9.0, label, pal.muted, label_w);
-        let face = if *mono { Face::Mono } else { Face::Ui };
+        ui.p.text(Face::Ui, 12.5, x, y + 9.0, label, pal.muted, 86.0);
+        let (face, size) = if *mono {
+            (Face::Mono, 12.0)
+        } else {
+            (Face::Ui, 12.5)
+        };
         let vx = x + label_w;
         let room = if k == 3 { vw - 70.0 } else { vw };
         let h =
-            ui.p.paragraph(face, 12.5, vx, y, room, value, pal.text)
+            ui.p.paragraph(face, size, vx, y, room, value, pal.text)
                 .max(18.0);
         let fid = Id("SheetFact", k as u32);
         ui.reg(
@@ -400,10 +410,10 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
         );
         if k == 3 {
             // Change…: pick the folder (a broad one is refused in place).
-            let lx = vx + room.min(ui.p.measure(face, 12.5, value) + 8.0);
+            let lx = vx + room.min(ui.p.measure(face, size, value) + 8.0);
             ui.link(id("SheetChange"), lx, y - 2.0, "Change\u{2026}");
         }
-        y += fh[k] + 6.0;
+        y += fh[k] + 5.0;
     }
     y += 12.0;
     if let Some(e) = &p.problem {

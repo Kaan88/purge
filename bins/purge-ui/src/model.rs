@@ -270,8 +270,6 @@ pub struct Program {
     pub publisher: String,
     /// The second line of the name cell: "Publisher · Kind".
     pub sub: String,
-    /// Installed in the last three days: "new" after the name.
-    pub new_tag: bool,
     /// The measured size in MB; 0 until measured.
     pub size_mb: f32,
     /// "312 MB"; empty until measured.
@@ -305,7 +303,6 @@ impl Program {
             name: r.name().to_string(),
             publisher: r.publisher().to_string(),
             sub: r.sub_line().to_string(),
-            new_tag: !r.new_tag().is_empty(),
             size_mb: r.size_bytes().map_or(0.0, |b| b as f32 / 1_048_576.0),
             size: r.size_text().to_string(),
             bar: (r.bar_width / BAR_MAX) as f32,

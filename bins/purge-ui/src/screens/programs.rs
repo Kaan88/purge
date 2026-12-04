@@ -793,7 +793,8 @@ fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
             &format!("Sort by {}{way}", key.title()),
             true,
         );
-        ui.p.fill(Rect::new(c.x, c.y + 7.0, px, c.h - 14.0), pal.line);
+        // The mockup's `.cols button{border-left:1px solid var(--line)}`: the header's height.
+        ui.p.fill(Rect::new(c.x, c.y, px, c.h), pal.line);
         let hot = ui.hot(sid);
         let (face, ink) = if sorted {
             (Face::Semibold, pal.text)
@@ -1085,25 +1086,9 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
     let x = c.x + 10.0;
     let max = (c.w - 20.0).max(10.0);
     let face = if ticked { Face::Semibold } else { Face::Ui };
-    let name = ui.p.elide(
-        face,
-        13.5,
-        &g.name,
-        max - if g.new_tag { 34.0 } else { 0.0 },
-    );
-    let nw =
-        ui.p.text(face, 13.5, x, row.cy() - 8.5, &name, pal.text, max);
-    if g.new_tag {
-        ui.p.text(
-            Face::Semibold,
-            11.0,
-            x + nw + 8.0,
-            row.cy() - 8.5,
-            "new",
-            ok_ink(&pal),
-            40.0,
-        );
-    }
+    // No "new" tag after the name (mockup `.prow .nm`): recency is the Recent tab's.
+    let name = ui.p.elide(face, 13.5, &g.name, max);
+    ui.p.text(face, 13.5, x, row.cy() - 8.5, &name, pal.text, max);
     let by = ui.p.elide(Face::Ui, 11.5, &g.sub, max);
     ui.p.text(Face::Ui, 11.5, x, row.cy() + 8.5, &by, pal.muted, max);
 
@@ -1366,8 +1351,9 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     y += 2.0;
     ui.divider(x, y, w);
     y += 10.0;
-    let label_w = 86.0;
-    ui.p.text(Face::Ui, 12.5, x, y + 9.0, "Location", pal.muted, label_w);
+    // The mockup's `.fact`: an 86 label column, then 10 to the value.
+    let label_w = 86.0 + 10.0;
+    ui.p.text(Face::Ui, 12.5, x, y + 9.0, "Location", pal.muted, 86.0);
     if d.location_tooltip.is_some() {
         // The folder opens in File Explorer; a long path wraps anywhere.
         let lines = wrap_path(ui, 12.0, &d.location, w - label_w);

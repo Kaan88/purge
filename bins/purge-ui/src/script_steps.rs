@@ -7980,6 +7980,72 @@ fn programs_step3_steps() -> Vec<Step> {
             },
             settle: 600,
         },
+        // UI_TODO 14 at every size (the compact walk runs it at 1080 x 700): the pane's body
+        // scrolls to its end, where the last command line shows whole.
+        Step {
+            name: "p3-last-command-line-open",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                retype_search(app, cx, "docker");
+                refocus(app, cx);
+                click_row(app, cx, 0);
+                app.view.commands_open = false;
+            },
+            check: |app| has(app, "Commands.Expander").map(|()| said(app, id("DName"))),
+            settle: 600,
+        },
+        Step {
+            name: "p3-last-command-line",
+            act: |app, cx| {
+                app.click(cx, id("Commands.Expander"));
+                let a = app.view.details_area;
+                app.event(
+                    cx,
+                    Event::PointerMove {
+                        x: a.cx(),
+                        y: a.cy(),
+                    },
+                );
+                for _ in 0..40 {
+                    app.event(
+                        cx,
+                        Event::Wheel {
+                            dx: 0.0,
+                            dy: -120.0,
+                            precise: false,
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                want(app.view.commands_open, "the commands are open")?;
+                let a = app.view.details_area;
+                let k = app.ctl(id("DKey")).ok_or("no registry key")?.rect;
+                want(
+                    k.h > 20.0 && k.y >= a.y - 0.5 && k.bottom() <= a.bottom() + 0.5,
+                    format!("the last command line {k:?} shows whole in {a:?}"),
+                )?;
+                Ok(said(app, id("DKey")))
+            },
+            settle: 900,
+        },
+        // Back to the plain list for the steps after these.
+        Step {
+            name: "p3-done",
+            act: |app, cx| {
+                // The expander's default.
+                app.view.commands_open = true;
+                plain_programs(app, cx);
+            },
+            check: |app| {
+                want(
+                    app.model.programs.query.is_empty() && app.view.pmodal.is_none(),
+                    "the plain list",
+                )?;
+                Ok("plain".to_string())
+            },
+            settle: 400,
+        },
     ]
 }
 

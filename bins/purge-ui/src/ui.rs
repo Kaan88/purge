@@ -889,8 +889,9 @@ impl Ui<'_, '_, '_> {
         value: &str,
     ) -> f32 {
         let pal = self.pal;
+        // The mockup's `.fact`: label and value both 12.5.
         self.p
-            .text(Face::Ui, 12.0, x, y + 9.0, label, pal.muted, label_w);
+            .text(Face::Ui, 12.5, x, y + 9.0, label, pal.muted, label_w);
         let h = self
             .p
             .paragraph(Face::Ui, 12.5, x + label_w, y, w - label_w, value, pal.text);

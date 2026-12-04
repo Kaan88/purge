@@ -7,10 +7,16 @@
 use mdshared_ui::anim::{Animator, AsId, Id, fluent};
 use mdshared_ui::cover::contrast;
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix};
-use mdshared_ui::segments::{SEGMENT_PAD, segment_rects};
+use mdshared_ui::segments::segment_rects;
 use mdshared_ui::theme::Palette;
 
 const SEGMENT_TEXT: f32 = 13.0;
+/// The mockup's `.seg button{padding:0 13px}` (the toolkit's `SEGMENT_PAD` is 14), its bar's
+/// radius 5 and an option's 4 (the toolkit draws 6 and 5): "Segments 5" in DESIGN_1_0 "Tokens".
+/// A look option the toolkit's TK-10 does not have yet; DECISIONS 2026-12-04 step 3 fix round 1.
+const SEGMENT_PAD: f32 = 13.0;
+const BAR_RADIUS: f32 = 5.0;
+const OPTION_RADIUS: f32 = 4.0;
 const COUNT_GAP: f32 = 6.0;
 const COUNT_FADE: f32 = 0.2;
 const COUNT_CONTRAST: f32 = 4.5;
@@ -145,12 +151,12 @@ pub fn draw_selector_animated_with(
     }
     let id = Id::new(id);
     let rects = segment_rects(r, &widths(p, segments));
-    p.frame(r, 6.0, pal.popup, pal.popup_line);
+    p.frame(r, BAR_RADIUS, pal.popup, pal.popup_line);
     for (k, seg) in rects.iter().enumerate() {
         let on = hovered == Some(k) && selected != Some(k);
         let hover = anim.toggle(id.with(("hover", k)), on, fluent::FADE);
         if hover > 0.0 {
-            p.rbox_a(seg.inset(1.0), 5.0, pal.hover, hover);
+            p.rbox_a(seg.inset(1.0), OPTION_RADIUS, pal.hover, hover);
         }
     }
     let chosen = selected.filter(|&k| k < rects.len());
@@ -170,7 +176,7 @@ pub fn draw_selector_animated_with(
     }
     .map(|rel| Rect::new(r.x + rel.x, r.y + rel.y, rel.w, rel.h));
     if let Some(fill) = fill {
-        p.rbox_a(fill, 5.0, pal.accent, there);
+        p.rbox_a(fill, OPTION_RADIUS, pal.accent, there);
     }
     for (s, seg) in segments.iter().zip(&rects) {
         let covered = fill.map_or(0.0, |f| {
