@@ -141,11 +141,25 @@ try {
     Check 'UninstallButton: an enabled Button with Invoke' ((Get-Type $ub) -eq 'Button' -and (Test-Pattern $ub 'Invoke')) (Describe $ub)
     $db = Find-E2eById $win 'DUninstallButton'
     Add-Result 'INFO' 'DUninstallButton: drawn by the D3/Bold looks only (the D1 pane shows a verdict chip); the rig presses UninstallButton' (Describe $db)
-    # M4 F1, F2 (M4-FORCE-UI): the force-remove entries. Their dialogs are walked by `--sample --script`.
-    $ff = Find-E2eById $win 'ForceFolderButton'
-    Check 'M4: ForceFolderButton "Force remove a folder..." a Button with Invoke' ((Get-Type $ff) -eq 'Button' -and (Test-Pattern $ff 'Invoke')) (Describe $ff)
-    $fr = Find-E2eById $win 'DForceRemoveButton'
-    Add-Result 'INFO' 'M4: DForceRemoveButton "Force remove..." beside DUninstallButton' (Describe $fr)
+    # M4 F1, F2 (M4-FORCE-UI): the force-remove entries. Their dialogs are walked by `--sample --script`. Since Programs
+    # step 3 (DECISIONS 2026-12-04 (e)) both are rows of More menus: the page's More ('Commands') opens the menu
+    # 'CommandsMenu', whose "Force remove a folder..." row opens the folder review; Not now closes it. A menu can only be
+    # left by choosing a row (Escape is a key the hidden desktop cannot send), so the probe chooses this one.
+    $null = Invoke-E2eElement (Find-E2eById $win 'Commands')
+    $menu = Wait-Id $win 'CommandsMenu' 5
+    $ff = $null
+    if ($menu) {
+        $mi = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $CT::MenuItem)
+        $ff = @($menu.FindAll([System.Windows.Automation.TreeScope]::Descendants, $mi) | Where-Object { (Get-E2eName $_) -like 'Force remove a folder*' }) | Select-Object -First 1
+    }
+    Check 'M4: More (Commands) opens CommandsMenu; "Force remove a folder..." is a MenuItem with Invoke' ((Get-Type $menu) -eq 'Menu' -and (Get-Type $ff) -eq 'MenuItem' -and (Test-Pattern $ff 'Invoke')) "menu=$(Describe $menu) row=$(Describe $ff)"
+    $null = Invoke-E2eElement $ff
+    $fd = (Wait-E2eElement { Find-E2eById $win 'ContentDialog' } 5).el
+    Check 'M4: the row opens the folder review (ContentDialog with DialogCloseButton)' ($fd -and [bool](Find-E2eById $fd 'DialogCloseButton')) (Describe $fd)
+    $null = Invoke-E2eElement (Find-E2eById $win 'DialogCloseButton')
+    $shut = (Wait-E2eElement { if (-not (Find-E2eById $win 'ContentDialog')) { $win } } 5).el
+    Check 'M4: Not now closes the folder review' ([bool]$shut)
+    Add-Result 'INFO' 'M4: Force remove... is a row of the details pane''s More (DMoreButton), beside DUninstallButton' (Describe (Find-E2eById $win 'DMoreButton'))
     # M4 F3 (M4-EXT-UI): the one-time bar about recording and its button. The card and its run are walked by `--sample --script`.
     $rb = Find-E2eById $win 'BarButton_1'
     Add-Result 'INFO' 'M4: BarButton_1 "Record now" on the one-time records bar (gone once answered)' (Describe $rb)
