@@ -444,11 +444,11 @@ const TOOLKIT_FEATURES: [&str; 2] = ["a11y", "host"];
 /// The toolkit's repository: where every `mdshared-*` crate comes from.
 const TOOLKIT_REPO: &str = "https://github.com/Kaan88/markdown-shared-rs";
 /// The revision the workspace's manifest names for it (`rev = "…"`).
-const TOOLKIT_REV: &str = "26d957a";
+const TOOLKIT_REV: &str = "8c864dcca05bcb284b1d5901882d13e888f5082a";
 /// The commit that revision is locked to in `Cargo.lock`, in full: the toolkit code the elevated
 /// dialog is built from. A pin bump changes the two constants and is reviewed as what it is, a
 /// change of what runs elevated (review S9: any revision passed before).
-const TOOLKIT_COMMIT: &str = "26d957a4b9a1557f6b3fea8f88bb285e3a0e4150";
+const TOOLKIT_COMMIT: &str = "8c864dcca05bcb284b1d5901882d13e888f5082a";
 
 /// The one directory of the broker's sources that may name the crates [`BROKER_FEATURE`] brings
 /// (rule 6), with its trailing `/`.
@@ -3537,7 +3537,10 @@ mod tests {
         assert_eq!(lock_violations(&clean), Vec::<String>::new());
         assert_eq!(lock_violations(""), Vec::<String>::new());
         // Another commit behind the same short revision, and a toolkit crate from a path.
-        let other = pinned.replace(TOOLKIT_COMMIT, "26d957acffffffffffffffffffffffffffffffff");
+        let other = format!(
+            "source = \"git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}#8c864dccffffffffffffffffffffffffffffffff\"
+"
+        );
         let bad = format!(
             "{}{}",
             package("mdshared-ui", &other),
@@ -3548,7 +3551,7 @@ mod tests {
             [
                 format!(
                     "Cargo.lock has mdshared-ui from git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}\
-                     #26d957acffffffffffffffffffffffffffffffff; the toolkit is locked to \
+                     #8c864dccffffffffffffffffffffffffffffffff; the toolkit is locked to \
                      git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}#{TOOLKIT_COMMIT}"
                 ),
                 format!(
