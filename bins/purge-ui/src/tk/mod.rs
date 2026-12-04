@@ -7,7 +7,6 @@
 //!
 //! | Seam | Toolkit | State at `dc4e428` |
 //! |---|---|---|
-//! | [`tk9`] | `controls::display::StatusBadge`, `draw_status_badge` | PR #228 open |
 //! | [`tk10`] | `segments::Segment::with_count`, `draw_selector_animated_with` | PR #230 open |
 //! | [`tk11`] | `treemap::Layout::Balanced { flip }`, the Rest tile | no PR yet |
 //! | [`tk14`] | `overlay::sheet::{draw_scrim, scrim_alpha, sheet_card}` | PR #232 open |
@@ -20,4 +19,3 @@ pub mod tk10;
 pub mod tk11;
 pub mod tk14;
 pub mod tk19;
-pub mod tk9;

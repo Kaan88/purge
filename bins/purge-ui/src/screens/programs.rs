@@ -6,9 +6,12 @@
 //! `footprint`'s.
 
 use crate::bars::Pane;
-use crate::tk::{tk9, tk10, tk19};
+use crate::tk::{tk10, tk19};
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::controls::checkbox::State;
+use mdshared_ui::controls::display::{
+    StatusBadge, StatusTone, draw_status_badge, status_badge_width,
+};
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
@@ -1060,15 +1063,15 @@ fn empty_state(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) {
 }
 
 /// The Expected leftovers chip of a row (TK-9): its tone from the model.
-pub fn leftover_badge(c: &LeftoverChip) -> tk9::StatusBadge<'_> {
+pub fn leftover_badge(c: &LeftoverChip) -> StatusBadge<'_> {
     let tone = match c.tone {
-        ChipTone::Ok => tk9::StatusTone::Success,
-        ChipTone::Warn => tk9::StatusTone::Warning,
-        ChipTone::Bad => tk9::StatusTone::Error,
-        ChipTone::Neutral => tk9::StatusTone::Neutral,
-        ChipTone::Outline => tk9::StatusTone::Outline,
+        ChipTone::Ok => StatusTone::Success,
+        ChipTone::Warn => StatusTone::Warning,
+        ChipTone::Bad => StatusTone::Error,
+        ChipTone::Neutral => StatusTone::Neutral,
+        ChipTone::Outline => StatusTone::Outline,
     };
-    tk9::StatusBadge::new(&c.text, tone)
+    StatusBadge::new(&c.text, tone)
 }
 
 fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
@@ -1153,12 +1156,12 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
     let lc = cell(4);
     let chip = &g.chip;
     let badge = leftover_badge(chip);
-    let cw = tk9::status_badge_width(ui.p, &badge).min(lc.w - 20.0);
-    tk9::draw_status_badge(
+    let cw = status_badge_width(ui.p, badge).min(lc.w - 20.0);
+    draw_status_badge(
         ui.p,
         &pal,
         Rect::new(lc.x + 10.0, row.cy() - 10.0, cw, 20.0),
-        &badge,
+        badge,
         ui.hc,
     );
     if !v.table_compact {

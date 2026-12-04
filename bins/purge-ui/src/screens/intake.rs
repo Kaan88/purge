@@ -14,9 +14,13 @@ use purge_ui_model::programs::intake::{self, IntakeMatch};
 use purge_ui_model::programs::overview::dialog as sel;
 
 use crate::model::Model;
-use crate::tk::{tk9, tk14};
+use crate::tk::tk14;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, id, within};
 use crate::view::{ProgramsModal, View};
+use mdshared_ui::controls::display::{
+    StatusBadge, StatusTone, draw_status_badge, status_badge_width, status_colors,
+};
+use mdshared_ui::infobar::SeverityColors;
 
 /// The drop overlay: over the whole window, title row included, while files are dragged over it
 /// and nothing modal is open.
@@ -65,13 +69,13 @@ pub fn veil(ui: &mut Ui, v: &View) {
     y += th + 8.0;
     // The dragged item, and what it resolves to.
     if !name.is_empty() {
-        let chip = tk9::StatusBadge::new(&name, tk9::StatusTone::Outline).glyph(glyph::LINK);
-        let chw = tk9::status_badge_width(ui.p, &chip).min(iw * 0.45);
+        let chip = StatusBadge::new(&name, StatusTone::Outline).glyph(glyph::LINK);
+        let chw = status_badge_width(ui.p, chip).min(iw * 0.45);
         let tgt = target.unwrap_or_default();
         let tgw = ui.p.measure(Face::Mono, 12.0, &tgt).min(iw - chw - 26.0);
         let total = chw + if tgt.is_empty() { 0.0 } else { 26.0 + tgw };
         let mut x = card.cx() - total / 2.0;
-        tk9::draw_status_badge(ui.p, &pal, Rect::new(x, y + 1.0, chw, 20.0), &chip, ui.hc);
+        draw_status_badge(ui.p, &pal, Rect::new(x, y + 1.0, chw, 20.0), chip, ui.hc);
         x += chw;
         if !tgt.is_empty() {
             ui.p.icon(glyph::FORWARD, 14.0, x + 13.0, y + 11.0, pal.text);
@@ -170,10 +174,8 @@ fn selected(ui: &mut Ui, m: &Model, v: &mut View) {
         let nx = x + TICK + 10.0 + 22.0 + 10.0;
         let chip = t
             .hidden
-            .then(|| tk9::StatusBadge::new(sel::HIDDEN, tk9::StatusTone::Warning));
-        let chw = chip
-            .as_ref()
-            .map_or(0.0, |c| tk9::status_badge_width(ui.p, c));
+            .then(|| StatusBadge::new(sel::HIDDEN, StatusTone::Warning));
+        let chw = chip.as_ref().map_or(0.0, |c| status_badge_width(ui.p, *c));
         let nw = (x + cw - nx - chw - 8.0).max(40.0);
         let shown = ry + row_h > list.y && ry < list.bottom();
         if shown {
@@ -198,11 +200,11 @@ fn selected(ui: &mut Ui, m: &Model, v: &mut View) {
         ui.say_whole(&t.name);
         if let Some(c) = &chip {
             if shown {
-                tk9::draw_status_badge(
+                draw_status_badge(
                     ui.p,
                     &pal,
                     Rect::new(x + cw - chw, cy - 10.0, chw, 20.0),
-                    c,
+                    *c,
                     ui.hc,
                 );
             }
@@ -511,11 +513,11 @@ fn notice_box(ui: &mut Ui, nid: Id, x: f32, y: f32, w: f32, text: &str, warn: bo
             + 18.0;
     let r = Rect::new(x, y, w, h);
     let tone = if warn {
-        tk9::StatusTone::Warning
+        StatusTone::Warning
     } else {
-        tk9::StatusTone::Info
+        StatusTone::Info
     };
-    let (fill, line, ink) = tk9::status_colors(&pal, tone, ui.hc);
+    let SeverityColors { fill, line, ink } = status_colors(&pal, tone, ui.hc);
     ui.p.frame(r, 5.0, fill, line);
     ui.p.icon(
         if warn { glyph::WARN } else { glyph::INFO },
