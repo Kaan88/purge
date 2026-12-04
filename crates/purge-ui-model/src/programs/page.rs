@@ -342,7 +342,7 @@ impl ExpectLine {
         let state = match kind {
             Some(ForecastLineKind::Removed) => ExpectState::Expected,
             Some(ForecastLineKind::Stays | ForecastLineKind::UserData) => ExpectState::MayStay,
-            None => ExpectState::Note,
+            Some(ForecastLineKind::Note) | None => ExpectState::Note,
         };
         let accessible = if detail.is_empty() {
             format!("{}: {text}", state.word())

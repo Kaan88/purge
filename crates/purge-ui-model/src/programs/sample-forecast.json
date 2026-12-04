@@ -201,7 +201,7 @@
     "detail": "9 keys"
    },
    {
-    "kind": "Removed",
+    "kind": "Note",
     "text": "Windows features it enabled are not Purge’s to remove",
     "detail": null
    }

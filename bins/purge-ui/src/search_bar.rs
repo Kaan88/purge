@@ -108,34 +108,47 @@ pub fn draw(ui: &mut Ui, r: Rect, open: bool) {
 /// 18 high with its border, a `popup_line` edge, the dialog button's fill, `muted` text, 8 apart,
 /// 6 from the end). Returns how wide they are together.
 fn keycaps(ui: &mut Ui, field: Rect, keys: &[&str]) -> f32 {
-    let pal = ui.pal;
-    let (h, size) = (18.0, 11.0);
+    let h = 18.0;
     let end = field.right() - 6.0;
     let mut x = end;
     let y = (field.cy() - h / 2.0).round();
-    // The toolkit's dialog button fill (`overlay::draw_dialog_button`).
-    let fill = mix(pal.popup, pal.text, 0.04);
     for (i, key) in keys.iter().rev().enumerate() {
         if i > 0 {
             x -= 8.0;
         }
-        let tw = ui.p.measure(Face::Ui, size, key);
-        let w = (tw + 12.0).max(18.0).round();
-        x -= w;
-        let cap = Rect::new(x, y, w, h);
-        crate::paint::frame(ui.p, cap, 4.0, fill, pal.popup_line);
-        // Capitals and letters: their middle sits about a pixel above the line box's.
-        ui.p.text(
-            Face::Ui,
-            size,
-            (cap.x + (w - tw) / 2.0).round(),
-            cap.cy() - 0.5,
-            key,
-            pal.muted,
-            tw + 2.0,
-        );
+        x -= keycap_w(ui, key);
+        keycap(ui, x, y, key);
     }
     end - x
+}
+
+/// A keycap's width (the mockup's `kbd`: 11 px words, padding 0 5).
+pub(crate) fn keycap_w(ui: &mut Ui, key: &str) -> f32 {
+    (ui.p.measure(Face::Ui, 11.0, key) + 12.0).max(18.0).round()
+}
+
+/// One keycap, 18 high, its left at `x` and top at `y` (the mockup's `kbd`: the `--pline` edge,
+/// radius 4, the button fill and the muted ink). Returns its width.
+pub(crate) fn keycap(ui: &mut Ui, x: f32, y: f32, key: &str) -> f32 {
+    let pal = ui.pal;
+    let size = 11.0;
+    // The toolkit's dialog button fill (`overlay::draw_dialog_button`).
+    let fill = mix(pal.popup, pal.text, 0.04);
+    let tw = ui.p.measure(Face::Ui, size, key);
+    let w = keycap_w(ui, key);
+    let cap = Rect::new(x, y, w, 18.0);
+    crate::paint::frame(ui.p, cap, 4.0, fill, pal.popup_line);
+    // Capitals and letters: their middle sits about a pixel above the line box's.
+    ui.p.text(
+        Face::Ui,
+        size,
+        (cap.x + (w - tw) / 2.0).round(),
+        cap.cy() - 0.5,
+        key,
+        pal.muted,
+        tw + 2.0,
+    );
+    w
 }
 
 #[cfg(test)]

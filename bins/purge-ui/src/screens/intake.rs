@@ -74,7 +74,7 @@ pub fn veil(ui: &mut Ui, v: &View) {
         tk9::draw_status_badge(ui.p, &pal, Rect::new(x, y + 1.0, chw, 20.0), &chip, ui.hc);
         x += chw;
         if !tgt.is_empty() {
-            ui.p.icon(glyph::FORWARD, 14.0, x + 13.0, y + 11.0, pal.muted);
+            ui.p.icon(glyph::FORWARD, 14.0, x + 13.0, y + 11.0, pal.text);
             let shown = ui.p.elide(Face::Mono, 12.0, &tgt, tgw);
             ui.p.text(
                 Face::Mono,
@@ -90,14 +90,13 @@ pub fn veil(ui: &mut Ui, v: &View) {
     y += 22.0 + 8.0;
     // "Esc cancels", with the key's cap.
     let cap = "Esc";
-    let kw = ui.p.measure(Face::Ui, 11.0, cap) + 10.0;
+    let kw = crate::search_bar::keycap_w(ui, cap);
     let rest = " cancels";
     let rw = ui.p.measure(Face::Ui, 12.0, rest);
-    let x = card.cx() - (kw + rw) / 2.0;
-    let k = Rect::new(x, y, kw, 18.0);
-    ui.p.frame(k, 3.0, pal.field, pal.line);
-    ui.p.text_center(Face::Ui, 11.0, k, cap, pal.text);
-    ui.p.text(Face::Ui, 12.0, k.right(), k.cy(), rest, pal.muted, rw + 2.0);
+    let x = (card.cx() - (kw + rw) / 2.0).round();
+    // The mockup's `kbd`, as the title bar's search field draws it.
+    crate::search_bar::keycap(ui, x, y, cap);
+    ui.p.text(Face::Ui, 12.0, x + kw, y + 9.0, rest, pal.muted, rw + 2.0);
     let _ = t;
 }
 
@@ -151,7 +150,7 @@ fn selected(ui: &mut Ui, m: &Model, v: &mut View) {
         false,
     );
     y += 24.0 + 12.0;
-    ui.p.paragraph(Face::Ui, 13.0, x, y, cw, sel::TEXT, pal.text);
+    ui.p.paragraph(Face::Ui, 13.0, x, y, cw, sel::TEXT, pal.muted);
     ui.reg(
         id("DialogText"),
         Rect::new(x, y, cw, th),
@@ -316,8 +315,22 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
     // mono (`code`).
     let label_w = 86.0 + 10.0;
     let vw = iw - label_w;
+    // A shortcut's " · shortcut" is in the UI face after its `code` path (mockup line 454).
+    let suffix = p
+        .dropped_fact
+        .strip_prefix(p.dropped.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let dropped_mono = if suffix.is_empty() {
+        p.dropped_fact.as_str()
+    } else {
+        p.dropped.as_str()
+    };
+    let one_line = ui.p.measure(Face::Mono, 12.0, dropped_mono)
+        + ui.p.measure(Face::Ui, 12.5, suffix)
+        <= vw - 4.0;
     let facts: Vec<(&str, String, bool)> = vec![
-        ("Dropped", p.dropped_fact.clone(), true),
+        ("Dropped", dropped_mono.to_string(), true),
         ("Resolves to", p.resolves_fact.clone(), p.target.is_some()),
         ("Match", p.match_fact.clone(), false),
         (
@@ -328,13 +341,19 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
     ];
     let fh: Vec<f32> = facts
         .iter()
-        .map(|(_, v, mono)| {
+        .enumerate()
+        .map(|(k, (_, v, mono))| {
             let (face, size) = if *mono {
                 (Face::Mono, 12.0)
             } else {
                 (Face::Ui, 12.5)
             };
-            ui.p.paragraph_height(face, size, vw - 4.0, v).max(18.0)
+            let h = ui.p.paragraph_height(face, size, vw - 4.0, v).max(18.0);
+            if k == 0 && !suffix.is_empty() && !one_line {
+                h + 18.0
+            } else {
+                h
+            }
         })
         .collect();
     let notice = intake::text::NOTICE;
@@ -397,15 +416,49 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
         };
         let vx = x + label_w;
         let room = if k == 3 { vw - 70.0 } else { vw };
-        let h =
+        let h = if k == 0 && !suffix.is_empty() {
+            if one_line {
+                let pw = ui.p.text(face, size, vx, y + 9.0, value, pal.text, room);
+                ui.p.text(
+                    Face::Ui,
+                    12.5,
+                    vx + pw,
+                    y + 9.0,
+                    suffix,
+                    pal.text,
+                    room - pw,
+                );
+                18.0
+            } else {
+                let h =
+                    ui.p.paragraph(face, size, vx, y, room, value, pal.text)
+                        .max(18.0);
+                ui.p.text(
+                    Face::Ui,
+                    12.5,
+                    vx,
+                    y + h + 9.0,
+                    suffix.trim_start(),
+                    pal.text,
+                    room,
+                );
+                h + 18.0
+            }
+        } else {
             ui.p.paragraph(face, size, vx, y, room, value, pal.text)
-                .max(18.0);
+                .max(18.0)
+        };
+        let said = if k == 0 {
+            p.dropped_fact.as_str()
+        } else {
+            value.as_str()
+        };
         let fid = Id("SheetFact", k as u32);
         ui.reg(
             fid,
             Rect::new(vx, y, room, h),
             Role::Text,
-            &format!("{label}: {value}"),
+            &format!("{label}: {said}"),
             false,
         );
         if k == 3 {

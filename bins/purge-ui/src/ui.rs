@@ -558,31 +558,31 @@ impl Ui<'_, '_, '_> {
         enabled: bool,
     ) {
         let pal = self.pal;
-        if !enabled {
+        let ink = if !enabled {
+            // `.btn:disabled`: the field fill and the faint ink; the glyph stays, faded with
+            // the words (a subtle button keeps no fill).
             self.reg_disabled(id, r, Role::Button, label);
-            if style == Style::Subtle {
-                self.p.text_center(Face::Ui, 13.0, r, label, pal.faint);
-            } else {
-                // The toolkit's disabled button centres its label; the icon is left out.
-                draw_dialog_button_disabled(self.p, &pal, r, label, style == Style::Accent);
+            if style != Style::Subtle {
+                draw_dialog_button_disabled(self.p, &pal, r, "", style == Style::Accent);
             }
-            return;
-        }
-        self.reg(id, r, Role::Button, label, true);
-        let (hot, down) = (self.hot(id), self.down(id));
-        let ink = match style {
-            Style::Accent => pal.on_accent,
-            Style::Standard | Style::Subtle => pal.text,
-        };
-        match style {
-            Style::Accent => draw_dialog_button(self.p, &pal, r, "", true, hot, down),
-            Style::Standard => draw_dialog_button(self.p, &pal, r, "", false, hot, down),
-            Style::Subtle => {
-                if let Some(fill) = chrome::button_fill(&pal, hot, down && hot, false, false) {
-                    self.p.rbox(r, 4.0, fill);
+            pal.faint
+        } else {
+            self.reg(id, r, Role::Button, label, true);
+            let (hot, down) = (self.hot(id), self.down(id));
+            match style {
+                Style::Accent => draw_dialog_button(self.p, &pal, r, "", true, hot, down),
+                Style::Standard => draw_dialog_button(self.p, &pal, r, "", false, hot, down),
+                Style::Subtle => {
+                    if let Some(fill) = chrome::button_fill(&pal, hot, down && hot, false, false) {
+                        self.p.rbox(r, 4.0, fill);
+                    }
                 }
             }
-        }
+            match style {
+                Style::Accent => pal.on_accent,
+                Style::Standard | Style::Subtle => pal.text,
+            }
+        };
         let face = if style == Style::Accent {
             Face::Semibold
         } else {
@@ -608,7 +608,9 @@ impl Ui<'_, '_, '_> {
             self.p
                 .text(face, size, x + iw, r.cy(), label, ink, r.w - iw);
         }
-        self.ring(id, r, 4.0);
+        if enabled {
+            self.ring(id, r, 4.0);
+        }
     }
 
     /// A square button that shows only an icon; `label` is what a screen reader says.

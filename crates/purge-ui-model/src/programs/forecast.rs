@@ -31,6 +31,9 @@ pub enum ForecastLineKind {
     Stays,
     /// User data that stays.
     UserData,
+    /// A note that is neither: what is not Purge's to remove (the mockup's `q` line, the info glyph
+    /// in the faint ink).
+    Note,
 }
 
 /// One line of "What Purge expects" in the details pane.
@@ -111,5 +114,16 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].locations.len(), 3);
         assert!(super::sample(&[]).is_empty());
+        // Docker's last line is the mockup's `q` line: a note, not something removed.
+        let notes: Vec<&str> = all
+            .iter()
+            .flat_map(|f| &f.lines)
+            .filter(|l| l.kind == super::ForecastLineKind::Note)
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            notes,
+            ["Windows features it enabled are not Purge\u{2019}s to remove"]
+        );
     }
 }

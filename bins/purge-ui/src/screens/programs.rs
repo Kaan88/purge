@@ -356,7 +356,7 @@ fn header(ui: &mut Ui, m: &Model, left: f32, right: f32, cy: f32, fit: Fit) {
         Some(glyph::DELETE),
         can,
     );
-    ui.icon_button(MORE, more, glyph::MORE, "More commands", Style::Subtle);
+    ui.icon_button(MORE, more, glyph::MORE, "More commands", Style::Standard);
 }
 
 fn stat_width(ui: &mut Ui, s: &HeaderStat) -> f32 {
@@ -1641,7 +1641,7 @@ fn where_it_would_be(
     }
     for (k, l) in d.locations.iter().enumerate() {
         let g = if l.key { glyph::KEY } else { glyph::FOLDER };
-        ui.p.icon(g, 14.0, x + 7.0, y + 9.0, pal.muted);
+        ui.p.icon(g, 14.0, x + 7.0, y + 9.0, pal.text);
         let fw = ui.p.measure(Face::Ui, 12.5, &l.detail) + 8.0;
         let pw = (w - 22.0 - fw).max(20.0);
         let path = ui.p.elide(Face::Mono, 12.0, &l.path, pw);
