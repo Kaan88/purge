@@ -51,6 +51,30 @@ pub fn initial_of(name: &str) -> String {
     }
 }
 
+/// The tone of a chip: the mockup's `.chip` classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChipTone {
+    /// Green: nothing expected.
+    Ok,
+    /// Amber: some leftovers expected.
+    Warn,
+    /// Red: large leftovers expected.
+    Bad,
+    /// The default chip: not known.
+    Neutral,
+    /// Page-coloured with an outline: shared or protected.
+    Outline,
+}
+
+/// The Expected leftovers chip of a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftoverChip {
+    /// Its words.
+    pub text: String,
+    /// Its tone.
+    pub tone: ChipTone,
+}
+
 /// One row of the program list.
 #[derive(Debug, Clone)]
 pub struct ProgramRow {
@@ -320,6 +344,27 @@ impl ProgramRow {
                 s
             }
         }
+    }
+
+    /// The Expected leftovers chip (docs/DESIGN_1_0.md, "Programs and scan intake"; mockup rev 4):
+    /// its words and its tone. A clean forecast is "Clean" (ok), a large one bad, some warn with
+    /// the estimate ("~2.1 GB profile"); with no forecast a part of Windows is "Protected" and a
+    /// part of another program "Shared" (both outline: Purge keeps shared parts), anything else
+    /// "Not known yet" (neutral). Never a guess of "Clean".
+    pub fn leftover_chip(&self) -> LeftoverChip {
+        let (text, tone) = match self.verdict() {
+            ForecastVerdict::Clean => (strings::LEFTOVERS_CLEAN.to_owned(), ChipTone::Ok),
+            ForecastVerdict::Some => (self.leftover_text(), ChipTone::Warn),
+            ForecastVerdict::Large => (self.leftover_text(), ChipTone::Bad),
+            ForecastVerdict::Unknown if self.entry.entry.flags.system_component => {
+                (strings::LEFTOVERS_PROTECTED.to_owned(), ChipTone::Outline)
+            }
+            ForecastVerdict::Unknown if self.class.is_child => {
+                (strings::LEFTOVERS_SHARED.to_owned(), ChipTone::Outline)
+            }
+            ForecastVerdict::Unknown => (strings::LEFTOVERS_UNKNOWN.to_owned(), ChipTone::Neutral),
+        };
+        LeftoverChip { text, tone }
     }
 
     /// For sorting by "likely junk": large first, unknown in the middle, clean last.

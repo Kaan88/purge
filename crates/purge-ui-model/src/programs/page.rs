@@ -296,14 +296,74 @@ pub struct CommandView {
     pub web_enabled: bool,
 }
 
+/// What a line of "What Purge expects" says of its part: the word a reader hears first (the
+/// glyph is decorative; TOOLKIT_ANSWERS TK-16 Final).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpectState {
+    /// The uninstaller removes it (check, ok ink).
+    Expected,
+    /// It may stay after the uninstaller (warn).
+    MayStay,
+    /// A note: nothing expected either way, or not known (info, faint).
+    Note,
+}
+
+impl ExpectState {
+    /// The word: "Expected", "May stay", "Note".
+    pub fn word(self) -> &'static str {
+        match self {
+            ExpectState::Expected => "Expected",
+            ExpectState::MayStay => "May stay",
+            ExpectState::Note => "Note",
+        }
+    }
+}
+
 /// One line of "What Purge expects".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectLine {
     /// What it says (`None`: not known, the "unknown" glyph).
     pub kind: Option<ForecastLineKind>,
+    /// Its state word.
+    pub state: ExpectState,
     /// The text.
     pub text: String,
-    /// The detail beside it.
+    /// The short figure at its right ("2.1 GB", "19 values"); empty for none.
+    pub detail: String,
+    /// Its accessible name, from the whole figure: "May stay: Profile folder stays, 2.1 GB".
+    pub accessible: String,
+}
+
+impl ExpectLine {
+    fn new(kind: Option<ForecastLineKind>, text: String, detail: String) -> ExpectLine {
+        let state = match kind {
+            Some(ForecastLineKind::Removed) => ExpectState::Expected,
+            Some(ForecastLineKind::Stays | ForecastLineKind::UserData) => ExpectState::MayStay,
+            None => ExpectState::Note,
+        };
+        let accessible = if detail.is_empty() {
+            format!("{}: {text}", state.word())
+        } else {
+            format!("{}: {text}, {detail}", state.word())
+        };
+        ExpectLine {
+            kind,
+            state,
+            text,
+            detail,
+            accessible,
+        }
+    }
+}
+
+/// One line of "Where it would be" (the Footprint view's pane): a folder or a key, and its size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhereLine {
+    /// A registry key (else a folder).
+    pub key: bool,
+    /// The path.
+    pub path: String,
+    /// Its figure; empty for none.
     pub detail: String,
 }
 
@@ -336,6 +396,14 @@ pub struct DetailsView {
     pub platform: &'static str,
     /// "What Purge expects".
     pub expects: Vec<ExpectLine>,
+    /// What the lines are from, beside the heading: "from its record · estimate", "no record".
+    pub basis: &'static str,
+    /// "Where it would be" in the Footprint view.
+    pub locations: Vec<WhereLine>,
+    /// The size fact: "252 MB · 64-bit".
+    pub size_fact: String,
+    /// Whether Purge may hold a recorded scan of it (the assistant's entry says so).
+    pub recorded: bool,
     /// "Also owns", comma-separated; empty hides the row.
     pub owns: String,
     /// The uninstall command.
@@ -493,6 +561,8 @@ pub struct ProgramsModel {
     // What the broker said of programs whose uninstaller cannot run (M4 F1): the medium engine
     // knows only whether a command is registered, not whether its file is there.
     uninstaller_states: HashMap<ProgramId, UninstallerState>,
+    // "Show all" under "Needs attention": every removed row, not the first five.
+    removed_all: bool,
     notice: Option<ProgramsNotice>,
     out: Vec<ProgramsRequest>,
 }
@@ -552,6 +622,7 @@ impl ProgramsModel {
             notice_serial_shown: 0,
             uninstalled_here: HashSet::new(),
             uninstaller_states: HashMap::new(),
+            removed_all: false,
             notice: None,
             out: vec![],
         }
@@ -810,7 +881,7 @@ impl ProgramsModel {
         self.removed.reprobe();
         if let Some(group) = &self.group {
             self.removed
-                .classify(group.shown().iter().map(|p| &p.program_id));
+                .classify(group.first(self.removed_limit()).iter().map(|p| &p.program_id));
             self.render_removed();
         }
         self.take()
@@ -1144,6 +1215,125 @@ impl ProgramsModel {
         self.notice = None;
     }
 
+    /// The ticked programs the search, the tab or a filter hides from the list.
+    pub fn hidden_count(&self) -> usize {
+        let shown: HashSet<&ProgramId> = self.shown.iter().collect();
+        self.ticked.iter().filter(|id| !shown.contains(id)).count()
+    }
+
+    /// Every ticked program, the ones the list shows first in its order, then the hidden ones in
+    /// the list's order (the "Selected programs" dialog; UI_TODO P1 1).
+    pub fn targets(&self) -> Vec<super::overview::TargetView> {
+        let shown: HashSet<&ProgramId> = self.shown.iter().collect();
+        let mut seen = HashSet::new();
+        self.shown
+            .iter()
+            .chain(self.all.iter().map(|r| r.id()))
+            .filter(|id| self.ticked.contains(*id) && seen.insert((*id).clone()))
+            .filter_map(|id| self.row(id))
+            .map(|r| super::overview::TargetView {
+                id: r.id().clone(),
+                name: r.name().to_owned(),
+                publisher: r.publisher().to_owned(),
+                hidden: !shown.contains(r.id()),
+            })
+            .collect()
+    }
+
+    /// Unticks one program, shown or hidden (the "Selected programs" dialog's tick): every count
+    /// follows.
+    pub fn untick(&mut self, id: &ProgramId) -> Vec<ProgramsRequest> {
+        if !self.ticked.contains(id) {
+            return vec![];
+        }
+        self.on_selection_changed(&[], std::slice::from_ref(id))
+    }
+
+    /// Shows a program in the details pane without ticking it or changing the ticks (the arrow
+    /// keys, a Footprint tile; docs/DESIGN_1_0.md, "Programs and scan intake").
+    pub fn inspect(&mut self, id: &ProgramId) -> Vec<ProgramsRequest> {
+        if self.row(id).is_none() {
+            return vec![];
+        }
+        self.current = Some(id.clone());
+        self.show_details();
+        self.take()
+    }
+
+    /// The list is the plain Apps list: no search and no filter ("Needs attention" shows only
+    /// there).
+    pub fn plain_list(&self) -> bool {
+        self.tab == ProgramTab::Apps && self.query.is_empty() && self.filters.count() == 0
+    }
+
+    /// Every filter off and the search empty, back on Apps (the empty state's "Clear filters").
+    pub fn clear_filters(&mut self) -> Vec<ProgramsRequest> {
+        self.filters = Filters::default();
+        self.query.clear();
+        self.tab = ProgramTab::Apps;
+        self.refresh();
+        self.take()
+    }
+
+    /// "Show all" (or "Show fewer") under "Needs attention": every removed row or the first five.
+    pub fn show_all_removed(&mut self, on: bool) -> Vec<ProgramsRequest> {
+        self.removed_all = on;
+        if let Some(group) = &self.group {
+            self.removed
+                .classify(group.first(self.removed_limit_of(on)).iter().map(|p| &p.program_id));
+            self.render_removed();
+        }
+        self.take()
+    }
+
+    /// Whether every removed row shows.
+    pub fn removed_all(&self) -> bool {
+        self.removed_all
+    }
+
+    fn removed_limit(&self) -> usize {
+        self.removed_limit_of(self.removed_all)
+    }
+
+    fn removed_limit_of(&self, all: bool) -> usize {
+        if all { usize::MAX } else { RemovedGroup::MAX_SHOWN }
+    }
+
+    /// How many shown programs' sizes are not measured.
+    pub fn unmeasured(&self, tab: ProgramTab) -> usize {
+        self.all
+            .iter()
+            .filter(|r| r.in_tab(tab) && r.size_bytes().is_none())
+            .count()
+    }
+
+    /// The measured bytes of a tab's programs.
+    pub fn tab_bytes(&self, tab: ProgramTab) -> i64 {
+        self.all
+            .iter()
+            .filter(|r| r.in_tab(tab))
+            .map(|r| r.size_bytes().unwrap_or(0))
+            .sum()
+    }
+
+    /// The Footprint of the programs the list shows.
+    pub fn footprint(&self) -> super::footprint::Footprint {
+        let rows: Vec<&ProgramRow> = self.shown.iter().filter_map(|id| self.row(id)).collect();
+        super::footprint::footprint(&rows)
+    }
+
+    /// The programs with what the scan intake matches a dropped target against.
+    pub fn known_programs(&self) -> Vec<super::intake::KnownProgram> {
+        self.all
+            .iter()
+            .map(|r| super::intake::KnownProgram {
+                id: r.id().clone(),
+                name: r.name().to_owned(),
+                location: r.entry().entry.install_location.clone(),
+            })
+            .collect()
+    }
+
     /// The programs "Uninstall" acts on: every ticked one (visible ones in list order first), else the
     /// details pane's.
     pub fn uninstall_targets(&self) -> Vec<UninstallTarget> {
@@ -1196,7 +1386,7 @@ impl ProgramsModel {
             ));
         }
         let n = self.ticked.len();
-        let hidden = n.saturating_sub(self.selected.len());
+        let hidden = self.hidden_count();
         let current_name = self
             .current
             .as_ref()
@@ -1280,11 +1470,11 @@ impl ProgramsModel {
         let can = self.engine.can_change_pc && !self.check_running();
         let hint = (!can).then(|| self.command_hint());
         // The toolbar button needs a program; the details pane's button only shows with one.
-        let picked = self.current.is_some() || ticked > 0;
+        let picked = ticked > 0;
         let current = self.current.as_ref().and_then(|c| self.row(c));
         let no_uninstaller = self.current.as_ref().and_then(|c| self.no_uninstaller(c));
         CommandView {
-            uninstall_enabled: can && picked,
+            uninstall_enabled: can && ticked > 0,
             uninstall_tooltip: hint.or((!picked).then_some(strings::SELECT_TO_UNINSTALL)),
             uninstall_label: strings::uninstall_label(ticked),
             uninstall_name: strings::uninstall_name(ticked, current_name),
@@ -1336,26 +1526,54 @@ impl ProgramsModel {
             )
         };
         let expects = match row.forecast() {
-            Some(f) => f
-                .lines
-                .iter()
-                .map(|l| ExpectLine {
-                    kind: Some(l.kind),
-                    text: l.text.clone(),
-                    detail: l.detail.clone().unwrap_or_default(),
-                })
-                .collect(),
-            None => vec![ExpectLine {
-                kind: None,
-                text: if self.forecasts.contains_key(row.id()) {
-                    d::NOT_KNOWN.into()
-                } else {
+            Some(f) => {
+                let mut sized = false;
+                f.lines
+                    .iter()
+                    .map(|l| {
+                        // The uninstaller's own part has the program's size beside it.
+                        let detail = match &l.detail {
+                            Some(d) => d.clone(),
+                            None if l.kind == ForecastLineKind::Removed
+                                && !sized
+                                && l.text.contains("program files")
+                                && !row.size_text().is_empty() =>
+                            {
+                                sized = true;
+                                row.size_text().to_owned()
+                            }
+                            None => String::new(),
+                        };
+                        ExpectLine::new(Some(l.kind), l.text.clone(), detail)
+                    })
+                    .collect()
+            }
+            None => vec![ExpectLine::new(
+                None,
+                if !self.forecasts.contains_key(row.id()) {
                     d::CHECKING.into()
+                } else if e.flags.system_component || row.is_child() {
+                    d::SHARED.into()
+                } else {
+                    d::NOT_KNOWN.into()
                 },
-                detail: String::new(),
-            }],
+                String::new(),
+            )],
         };
-        let scope = format!("for {}", row.scope_text());
+        let locations = row
+            .forecast()
+            .map(|f| {
+                f.locations
+                    .iter()
+                    .map(|l| WhereLine {
+                        key: l.kind == super::forecast::LocationKind::Key,
+                        path: l.path.clone(),
+                        detail: l.detail.clone().unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scope = row.scope_text().to_owned();
         Some(DetailsView {
             program_id: row.id().clone(),
             name: row.name().to_owned(),
@@ -1385,6 +1603,18 @@ impl ProgramsModel {
                 d::NOT_MEASURED.to_owned()
             },
             platform: row.bits_text(),
+            basis: if row.forecast().is_some() {
+                d::BASIS_RECORD
+            } else {
+                d::BASIS_NONE
+            },
+            locations,
+            size_fact: if row.size_text().is_empty() {
+                join(" · ", &[d::NOT_MEASURED, row.bits_text()])
+            } else {
+                join(" · ", &[row.size_text(), row.bits_text()])
+            },
+            recorded: self.removed.may_have_record(row.id()),
             expects,
             owns: self.related_to(row).join(", "),
             uninstall_command: if reading {
@@ -1443,7 +1673,7 @@ impl ProgramsModel {
             None
         };
         let rows = group
-            .shown()
+            .first(self.removed_limit())
             .iter()
             .map(|p| {
                 let mine = active == Some(&p.program_id);
@@ -1561,10 +1791,14 @@ impl ProgramsModel {
         self.refresh();
     }
 
+    /// The size bars: each row's share of the largest program the list shows (the search, the tab
+    /// and the filters decide what that is; docs/DESIGN_1_0.md, "Programs and scan intake").
     fn update_bars(&mut self) {
+        let shown: HashSet<&ProgramId> = self.shown.iter().collect();
         let max = self
             .all
             .iter()
+            .filter(|r| shown.contains(r.id()))
             .map(|r| r.size_bytes().unwrap_or(0))
             .max()
             .unwrap_or(0)
@@ -1709,6 +1943,7 @@ impl ProgramsModel {
             ),
         };
         self.shown = ordered.iter().map(|r| r.id().clone()).collect();
+        self.update_bars();
 
         let mut ticked = self.ticked.clone();
         if let Some(c) = &self.current {
@@ -1775,7 +2010,7 @@ impl ProgramsModel {
         }
         // Which of them Purge may have a fingerprint for: a file-system lookup by name, no prompt.
         self.removed
-            .classify(group.shown().iter().map(|p| &p.program_id));
+            .classify(group.first(self.removed_limit()).iter().map(|p| &p.program_id));
         self.group = Some(group);
         self.render_removed();
     }
@@ -1791,8 +2026,13 @@ impl ProgramsModel {
                 program_ids: vec![program_id.clone()],
             });
             // Rows that move up are probed when they are first shown.
+            let limit = if self.removed_all {
+                usize::MAX
+            } else {
+                RemovedGroup::MAX_SHOWN
+            };
             let shown: Vec<ProgramId> =
-                group.shown().iter().map(|p| p.program_id.clone()).collect();
+                group.first(limit).iter().map(|p| p.program_id.clone()).collect();
             self.removed.classify(shown.iter());
             self.render_removed();
         }

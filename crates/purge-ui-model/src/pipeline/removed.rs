@@ -78,6 +78,11 @@ impl RemovedGroup {
         &self.programs[..self.programs.len().min(Self::MAX_SHOWN)]
     }
 
+    /// The first `n` rows still in the group (all of them for "Show all").
+    pub fn first(&self, n: usize) -> &[ProgramRef] {
+        &self.programs[..self.programs.len().min(n)]
+    }
+
     /// Whether `program_id` is still in the group.
     pub fn contains(&self, program_id: &ProgramId) -> bool {
         self.programs.iter().any(|p| p.program_id == *program_id)
@@ -264,6 +269,12 @@ impl RemovedLeftovers {
     /// The state of `program_id` without probing (`Record` when it was never probed).
     pub fn known_state(&self, program_id: &ProgramId) -> Option<RemovedCheckState> {
         self.states.get(program_id).copied()
+    }
+
+    /// Whether Purge may hold a recorded fingerprint of `program_id` (the probe by file name: no
+    /// prompt, nothing read but a directory entry).
+    pub fn may_have_record(&self, program_id: &ProgramId) -> bool {
+        (self.may_have_record)(program_id)
     }
 
     /// Forgets what the probe said of every row that is not being checked, so each is probed again

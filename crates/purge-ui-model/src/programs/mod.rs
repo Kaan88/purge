@@ -5,7 +5,10 @@
 
 pub mod date;
 pub mod entries;
+pub mod footprint;
 pub mod forecast;
+pub mod intake;
+pub mod overview;
 pub mod page;
 pub mod row;
 pub mod rules;
@@ -13,12 +16,15 @@ pub mod strings;
 
 pub use date::{CivilDate, Clock, LocalOffset};
 pub use entries::{ProgramEntry, ProgramIcon};
-pub use forecast::{ForecastLine, ForecastLineKind, ForecastVerdict, LeftoverForecast};
+pub use forecast::{
+    ForecastLine, ForecastLineKind, ForecastLocation, ForecastVerdict, LeftoverForecast,
+    LocationKind,
+};
 pub use page::{
     BrokerUsers, EngineState, Filter, Filters, PageLayout, ProgramCommand, ProgramsModel,
     ProgramsPageView, ProgramsRequest, SortKey,
 };
-pub use row::ProgramRow;
+pub use row::{ChipTone, LeftoverChip, ProgramRow};
 pub use rules::{ListColumns, ProgramTab};
 
 #[cfg(test)]

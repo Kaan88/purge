@@ -11,6 +11,10 @@ pub const LEFTOVERS_CLEAN: &str = "Clean";
 pub const LEFTOVERS_UNKNOWN: &str = "Not known yet";
 /// The Leftovers cell: some, size unknown.
 pub const LEFTOVERS_SOME: &str = "Some";
+/// The Leftovers chip of a part of Windows with no forecast.
+pub const LEFTOVERS_PROTECTED: &str = "Protected";
+/// The Leftovers chip of a part of another program with no forecast.
+pub const LEFTOVERS_SHARED: &str = "Shared";
 
 /// The page's title.
 pub const TITLE: &str = "Programs";
@@ -110,7 +114,7 @@ pub fn filter_text(count: usize) -> String {
     if count == 0 {
         "Filter".into()
     } else {
-        format!("Filter ({count})")
+        format!("Filter \u{b7} {count}")
     }
 }
 
@@ -121,14 +125,14 @@ pub const FILTER_PER_USER: &str = "Installed for this user only";
 /// The filter menu's items.
 pub const FILTER_32: &str = "32-bit only";
 
-/// "3 selected (1 not shown)".
+/// "3 selected · 1 hidden by filter".
 pub fn selected_count(n: usize, hidden: usize) -> String {
     if n == 0 {
         return String::new();
     }
     let mut s = format!("{n} selected");
     if hidden > 0 {
-        s.push_str(&format!(" ({hidden} not shown)"));
+        s.push_str(&format!(" \u{b7} {hidden} hidden by filter"));
     }
     s
 }
@@ -237,7 +241,15 @@ pub mod details {
     /// No command.
     pub const NONE: &str = "None";
     /// The forecast line when the engine has none.
-    pub const NOT_KNOWN: &str = "Not known yet. Purge has no record of what this installer put on the PC, so it will scan after the uninstaller ran.";
+    pub const NOT_KNOWN: &str =
+        "No record yet. Purge records the program before its uninstaller runs";
+    /// The forecast line of a part of Windows or of another program, with no forecast.
+    pub const SHARED: &str =
+        "Owned with Windows or another program. Purge keeps shared parts";
+    /// What the lines are from: the record's forecast.
+    pub const BASIS_RECORD: &str = "from its record \u{b7} estimate";
+    /// What the lines are from: nothing.
+    pub const BASIS_NONE: &str = "no record";
     /// The forecast line before the engine answered.
     pub const CHECKING: &str = "Checking what this program is expected to leave…";
 }
@@ -245,15 +257,16 @@ pub mod details {
 /// The "removed outside Purge" rows.
 pub mod removed {
     /// No record.
-    pub const NO_RECORD: &str = "Removed outside Purge. Purge did not record what this program installed, so it cannot tell which leftovers are its own.";
+    pub const NO_RECORD: &str =
+        "Removed outside Purge \u{b7} no record, so leftovers cannot be attributed";
     /// The prompt is up.
     pub const STARTING: &str =
-        "Removed outside Purge. Purge is asking for administrator permission…";
+        "Removed outside Purge \u{b7} Purge is asking for administrator permission…";
     /// `leftovers.stored`.
-    pub const CHECKING: &str = "Removed outside Purge. Reading Purge's record of it…";
+    pub const CHECKING: &str = "Removed outside Purge \u{b7} reading Purge's record of it…";
     /// A record.
     pub const RECORD: &str =
-        "Removed outside Purge. Purge recorded it before, so it can look for what it left.";
+        "Removed outside Purge \u{b7} Purge recorded it, so it can look for what it left";
 
     /// The scan runs.
     pub fn scanning(progress: Option<&str>) -> String {
@@ -264,7 +277,7 @@ pub mod removed {
     }
 
     /// The button.
-    pub const CHECK: &str = "Check for leftovers";
+    pub const CHECK: &str = "Review leftovers";
     /// The button while its check runs.
     pub const STOP: &str = "Stop";
     /// The button's tooltip while its check runs.

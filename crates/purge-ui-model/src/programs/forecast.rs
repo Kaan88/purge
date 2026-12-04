@@ -45,6 +45,27 @@ pub struct ForecastLine {
     pub detail: Option<String>,
 }
 
+/// What a place of "Where it would be" is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LocationKind {
+    /// A folder.
+    Folder,
+    /// A registry key.
+    Key,
+}
+
+/// A place the leftovers would be in, with its size (the Footprint view's details pane).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForecastLocation {
+    /// A folder or a key.
+    pub kind: LocationKind,
+    /// The path, short: `AppData\Roaming\Mozilla\Firefox`.
+    pub path: String,
+    /// Its figure: "2.1 GB", "19 values".
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 /// The expected leftovers of one program, from what Purge recorded at install time and knowledge packs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftoverForecast {
@@ -62,4 +83,33 @@ pub struct LeftoverForecast {
     pub holds_user_data: bool,
     /// The details pane's lines.
     pub lines: Vec<ForecastLine>,
+    /// Where what stays would be (the Footprint view's "Where it would be").
+    #[serde(default)]
+    pub locations: Vec<ForecastLocation>,
+}
+
+/// The sample engine's forecasts (`--sample`; `sample-forecast.json`, the C# sample's programs in
+/// mockup rev 4's words): what `programs.forecast` would answer for `ids`. The live engine has no
+/// `programs.forecast` yet, so a live list stays "Not known yet" (docs/DECISIONS.md, 2026-12-04).
+pub fn sample(ids: &[ProgramId]) -> Vec<LeftoverForecast> {
+    let all: Vec<LeftoverForecast> =
+        serde_json::from_str(include_str!("sample-forecast.json")).unwrap_or_default();
+    all.into_iter()
+        .filter(|f| ids.contains(&f.program_id))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_sample_forecasts_read_and_answer_only_what_is_asked() {
+        let all: Vec<super::LeftoverForecast> =
+            serde_json::from_str(include_str!("sample-forecast.json")).expect("the sample");
+        assert_eq!(all.len(), 12);
+        let fox = all[1].program_id.clone();
+        let got = super::sample(std::slice::from_ref(&fox));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].locations.len(), 3);
+        assert!(super::sample(&[]).is_empty());
+    }
 }

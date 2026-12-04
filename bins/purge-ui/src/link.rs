@@ -674,11 +674,18 @@ impl Link {
             ProgramsRequest::Icons { generation, wanted } => {
                 self.start_icons(model, generation, wanted);
             }
-            ProgramsRequest::Forecasts { .. } => {
+            ProgramsRequest::Forecasts { program_ids } => {
                 // The engine has no `programs.forecast` yet: it knows no forecast for any program,
                 // so every row and details pane says "Not known yet" (an error would leave the
-                // pane "Checking..." for good).
-                let r = pr.page.on_forecasts(Ok(Vec::new()));
+                // pane "Checking..." for good). The sample data answers from its own forecasts
+                // (`forecast::sample`), as the C# sample engine did.
+                let answer = if model.mode == crate::model::Mode::Sample {
+                    purge_ui_model::programs::forecast::sample(&program_ids)
+                } else {
+                    Vec::new()
+                };
+                let pr = &mut model.programs;
+                let r = pr.page.on_forecasts(Ok(answer));
                 pr.take(r);
             }
             ProgramsRequest::Forget { program_ids } => {

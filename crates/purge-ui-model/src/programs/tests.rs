@@ -468,7 +468,7 @@ fn search_and_filters_say_why_nothing_matches() {
     m.set_search("");
     m.set_filter(Filter::Bits32, true);
     let v = m.view();
-    assert_eq!(v.filter_text, "Filter (1)");
+    assert_eq!(v.filter_text, "Filter · 1");
     assert_eq!(
         v.no_match,
         Some((
@@ -558,7 +558,7 @@ fn a_selection_asks_for_the_details_once_and_the_pane_reads_them() {
     assert_eq!(d.size, "Measuring…");
     assert_eq!(d.owns, "Mozilla Maintenance Service");
     assert_eq!(d.sub, "Mozilla · 1.0 · Other");
-    assert_eq!(d.installed, "for all users");
+    assert_eq!(d.installed, "all users");
     assert_eq!(d.platform, "64-bit");
     assert_eq!(
         d.expects[0].text,
@@ -590,7 +590,7 @@ fn a_selection_asks_for_the_details_once_and_the_pane_reads_them() {
     assert!(
         m.view().details.expect("the pane").expects[0]
             .text
-            .starts_with("Not known yet.")
+            .starts_with("No record yet.")
     );
 }
 
@@ -619,7 +619,11 @@ fn ticking_several_shows_the_count_and_uninstalls_them_in_list_order() {
 
     // One leaves the list: it stays ticked, and the count says so.
     m.set_search("user");
-    assert_eq!(m.view().selected_count, "2 selected (1 not shown)");
+    assert_eq!(m.view().selected_count, "2 selected · 1 hidden by filter");
+    assert_eq!(m.hidden_count(), 1);
+    let targets = m.targets();
+    let named: Vec<(&str, bool)> = targets.iter().map(|t| (t.name.as_str(), t.hidden)).collect();
+    assert_eq!(named, [("User Tool", false), ("Beta", true)], "shown first, then hidden");
     let out = m.run_command(ProgramCommand::Uninstall);
     assert_eq!(
         out,
@@ -821,9 +825,9 @@ fn the_removed_group_shows_once_with_its_rows() {
     assert_eq!(r.initial, "G");
     assert_eq!(
         r.detail,
-        "Removed outside Purge. Purge recorded it before, so it can look for what it left."
+        "Removed outside Purge · Purge recorded it, so it can look for what it left"
     );
-    assert_eq!(r.button_text, "Check for leftovers");
+    assert_eq!(r.button_text, "Review leftovers");
     assert!(r.can_check);
     assert_eq!(
         r.check_hint,
@@ -840,7 +844,7 @@ fn the_removed_group_shows_once_with_its_rows() {
     assert!(!r.button_visible);
     assert!(
         r.detail
-            .starts_with("Removed outside Purge. Purge did not record")
+            .ends_with("no record, so leftovers cannot be attributed")
     );
 }
 
@@ -860,7 +864,7 @@ fn a_finished_check_opens_the_leftovers_and_the_row_leaves_the_group() {
     let v = m.view();
     assert_eq!(
         v.removed.expect("the group").rows[0].detail,
-        "Removed outside Purge. Purge is asking for administrator permission…"
+        "Removed outside Purge · Purge is asking for administrator permission…"
     );
     assert_eq!(
         v.commands.details_uninstall_tooltip,
@@ -1103,4 +1107,266 @@ fn force_remove_needs_an_engine_that_can_change_the_pc() {
         );
         assert!(m.view().notice.is_some());
     }
+}
+
+// ---- Programs step 3 (docs/DESIGN_1_0.md, "Programs and scan intake") -------------------------------
+
+/// The page with sizes measured: Beta 300 MB, Mozilla Firefox 100 MB, alpha 1 KB, User Tool unknown.
+fn sized() -> (ProgramsModel, u64) {
+    let (mut m, out) = page();
+    let generation = out
+        .iter()
+        .find_map(|r| match r {
+            ProgramsRequest::Sizes { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("a size load");
+    let ready: SizeReady = wire(json!({
+        "request": 4,
+        "sizes": [
+            { "program_id": format!("{HKLM}Beta"), "bytes": 314_572_800u64 },
+            { "program_id": format!("{HKLM}Firefox"), "bytes": 104_857_600u64 },
+            { "program_id": format!("{HKLM}Alpha"), "bytes": 1024u64 },
+            { "program_id": format!("{HKLM}Maint"), "bytes": 2_097_152u64 },
+            { "program_id": format!("{HKLM}User"), "bytes": null },
+        ],
+    }));
+    m.on_sizes(generation, &ready.sizes);
+    (m, generation)
+}
+
+fn forecast(key: &str, verdict: ForecastVerdict, bytes: Option<i64>, what: &str) -> LeftoverForecast {
+    LeftoverForecast {
+        program_id: pid(key),
+        verdict,
+        estimate_bytes: bytes,
+        what: (!what.is_empty()).then(|| what.to_owned()),
+        holds_user_data: false,
+        lines: vec![
+            ForecastLine {
+                kind: ForecastLineKind::Removed,
+                text: "Uninstaller removes program files".into(),
+                detail: None,
+            },
+            ForecastLine {
+                kind: ForecastLineKind::UserData,
+                text: "Profile folder stays in AppData".into(),
+                detail: Some("2.1 GB".into()),
+            },
+        ],
+        locations: vec![ForecastLocation {
+            kind: LocationKind::Folder,
+            path: r"AppData\Roaming\Mozilla\Firefox".into(),
+            detail: Some("2.1 GB".into()),
+        }],
+    }
+}
+
+#[test]
+fn the_size_bar_is_a_share_of_the_largest_program_the_list_shows() {
+    let (mut m, _) = sized();
+    let bar = |m: &ProgramsModel, key: &str| m.row(&pid(key)).expect("a row").bar_width;
+    assert_eq!(bar(&m, "Beta"), row::BAR_MAX);
+    assert!((bar(&m, "Firefox") - row::BAR_MAX / 3.0).abs() < 0.01);
+    // Beta filtered out: Firefox is the largest visible one now.
+    m.set_search("mozilla");
+    assert_eq!(bar(&m, "Firefox"), row::BAR_MAX);
+    assert!(bar(&m, "Maint") < row::BAR_MAX / 10.0 && bar(&m, "Maint") >= 2.0);
+}
+
+#[test]
+fn inspecting_shows_the_pane_and_changes_no_tick() {
+    let (mut m, _) = page();
+    m.on_selection_changed(&[pid("Beta")], &[]);
+    m.inspect(&pid("Alpha"));
+    let v = m.view();
+    assert_eq!(v.details.map(|d| d.name), Some("alpha".to_owned()));
+    assert_eq!(m.ticked().len(), 1);
+    assert!(m.ticked().contains(&pid("Beta")));
+    assert_eq!(v.commands.uninstall_label, "Uninstall");
+    assert_eq!(m.hidden_count(), 0, "an inspected row is not a hidden tick");
+    assert!(m.inspect(&pid("Nope")).is_empty());
+}
+
+#[test]
+fn uninstall_waits_for_a_tick_and_unticking_a_hidden_target_recounts() {
+    let (mut m, _) = page();
+    m.inspect(&pid("Beta"));
+    let v = m.view();
+    assert!(!v.commands.uninstall_enabled, "nothing ticked: Uninstall is off");
+    assert_eq!(v.selected_count, "");
+    m.on_selection_changed(&[pid("Beta"), pid("User")], &[]);
+    m.set_search("user");
+    assert_eq!(m.view().commands.uninstall_label, "Uninstall 2");
+    assert_eq!(m.view().selected_count, "2 selected · 1 hidden by filter");
+    m.untick(&pid("Beta"));
+    let v = m.view();
+    assert_eq!(v.selected_count, "1 selected");
+    assert_eq!(v.commands.uninstall_label, "Uninstall");
+    assert_eq!(m.hidden_count(), 0);
+    assert_eq!(m.targets().len(), 1);
+    assert!(m.untick(&pid("Beta")).is_empty(), "not ticked any more");
+}
+
+#[test]
+fn clear_filters_returns_to_the_plain_apps_list() {
+    let (mut m, _) = page();
+    assert!(m.plain_list());
+    m.select_tab(ProgramTab::Components);
+    assert!(!m.plain_list());
+    m.set_search("zzz");
+    m.set_filter(Filter::PerUser, true);
+    m.clear_filters();
+    assert!(m.plain_list());
+    assert_eq!(m.view().shown.len(), 5);
+    assert_eq!(m.view().filters.count(), 0);
+}
+
+#[test]
+fn the_chip_says_the_forecast_or_why_there_is_none() {
+    let (mut m, _) = sized();
+    m.on_forecasts(Ok(vec![
+        forecast("Firefox", ForecastVerdict::Some, Some(2_254_857_830), "profile"),
+        forecast("Beta", ForecastVerdict::Large, Some(6_442_450_944), "WSL data"),
+        forecast("Alpha", ForecastVerdict::Clean, None, ""),
+    ]));
+    let chip = |key: &str| m.row(&pid(key)).expect("a row").leftover_chip();
+    assert_eq!(
+        chip("Firefox"),
+        LeftoverChip {
+            text: "~2.1 GB profile".into(),
+            tone: ChipTone::Warn
+        }
+    );
+    assert_eq!(chip("Beta").tone, ChipTone::Bad);
+    assert_eq!(chip("Beta").text, "~6.0 GB WSL data");
+    assert_eq!(chip("Alpha").text, "Clean");
+    assert_eq!(chip("Alpha").tone, ChipTone::Ok);
+    assert_eq!(chip("User").text, "Not known yet");
+    assert_eq!(chip("User").tone, ChipTone::Neutral);
+    assert_eq!(chip("Sys").text, "Protected");
+    assert_eq!(chip("Sys").tone, ChipTone::Outline);
+}
+
+#[test]
+fn the_checklist_has_state_words_short_figures_and_a_basis() {
+    let (mut m, _) = sized();
+    m.on_forecasts(Ok(vec![forecast(
+        "Firefox",
+        ForecastVerdict::Some,
+        Some(2_254_857_830),
+        "profile",
+    )]));
+    m.inspect(&pid("Firefox"));
+    let d = m.view().details.expect("the pane");
+    assert_eq!(d.basis, "from its record · estimate");
+    let lines: Vec<(&str, &str, &str)> = d
+        .expects
+        .iter()
+        .map(|l| (l.state.word(), l.detail.as_str(), l.accessible.as_str()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (
+                "Expected",
+                "100 MB",
+                "Expected: Uninstaller removes program files, 100 MB"
+            ),
+            (
+                "May stay",
+                "2.1 GB",
+                "May stay: Profile folder stays in AppData, 2.1 GB"
+            ),
+        ]
+    );
+    assert_eq!(d.locations.len(), 1);
+    assert!(!d.locations[0].key);
+    assert_eq!(d.size_fact, "100 MB · 64-bit");
+    assert_eq!(d.installed, "all users");
+    // No forecast: one note, "no record".
+    m.inspect(&pid("User"));
+    let d = m.view().details.expect("the pane");
+    assert_eq!(d.basis, "no record");
+    assert_eq!(d.expects.len(), 1);
+    assert_eq!(d.expects[0].state, page::ExpectState::Note);
+    assert_eq!(d.expects[0].accessible, format!("Note: {}", d.expects[0].text));
+    assert_eq!(d.size_fact, "Not measured · 64-bit");
+    assert!(d.locations.is_empty());
+}
+
+#[test]
+fn the_footprint_tiles_measured_programs_largest_first_and_lists_unknown_sizes_apart() {
+    let (mut m, _) = sized();
+    m.on_forecasts(Ok(vec![forecast(
+        "Firefox",
+        ForecastVerdict::Some,
+        Some(209_715_200),
+        "profile",
+    )]));
+    let f = m.footprint();
+    let names: Vec<&str> = f.tiles.iter().map(|t| t.name.as_str()).collect();
+    // alpha's 1 KB is under the share for a tile of its own, but alone it keeps one.
+    assert_eq!(
+        names,
+        ["Beta", "Mozilla Firefox", "Mozilla Maintenance Service", "alpha"]
+    );
+    assert_eq!(f.rest, None);
+    assert_eq!(f.unknown.len(), 1);
+    assert_eq!(f.unknown[0].1, "User Tool");
+    assert_eq!(
+        f.unknown_text().as_deref(),
+        Some("1 program's size is not measured yet")
+    );
+    let fox = &f.tiles[1];
+    assert_eq!(fox.hatch, 1.0, "clamped to the tile");
+    assert_eq!(
+        fox.accessible,
+        "Mozilla Firefox, 100 MB, expected leftovers ~200 MB profile"
+    );
+    assert_eq!(fox.tooltip, "Mozilla Firefox · 100 MB");
+    assert_eq!(
+        f.tiles[0].accessible,
+        "Beta, 300 MB, expected leftovers not known yet"
+    );
+    assert_eq!(f.tiles[0].hatch, 0.0);
+    assert_eq!(f.total, 314_572_800 + 104_857_600 + 1024 + 2_097_152);
+}
+
+#[test]
+fn many_small_programs_share_one_tile_last() {
+    let rows: Vec<ProgramRow> = (0..60)
+        .map(|k| {
+            let e = entry(&format!("P{k}"), &format!("Program {k:02}"));
+            let size = if k < 3 { 1_000_000_000 } else { 1000 + k };
+            ProgramRow::new(e, Some(size), None, TODAY)
+        })
+        .collect();
+    let refs: Vec<&ProgramRow> = rows.iter().collect();
+    let f = footprint::footprint(&refs);
+    assert_eq!(f.tiles.len(), 3);
+    let rest = f.rest.expect("the smaller programs");
+    assert_eq!(rest.label, "57 smaller programs");
+    assert_eq!(rest.ids.len(), 57);
+    assert_eq!(rest.ids[0], pid("P59"), "largest first");
+}
+
+#[test]
+fn show_all_lists_every_removed_program() {
+    let (mut m, _) = page();
+    let mut changes = changes();
+    let first = changes.disappeared[0].clone();
+    for k in 0..6 {
+        let mut p = first.clone();
+        p.program_id = pid(&format!("Gone{k}"));
+        p.name = format!("Gone {k}");
+        changes.disappeared.push(p);
+    }
+    m.on_changes(Some(changes));
+    assert_eq!(m.view().removed.expect("the group").rows.len(), 5);
+    m.show_all_removed(true);
+    assert!(m.removed_all());
+    assert_eq!(m.view().removed.expect("the group").rows.len(), 7);
+    m.show_all_removed(false);
+    assert_eq!(m.view().removed.expect("the group").rows.len(), 5);
 }
