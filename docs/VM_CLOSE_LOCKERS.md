@@ -164,7 +164,7 @@ the session `Committed` (`after-resume\history-before.json`). The service kept t
 and no further `attempting` record exists: nothing was closed again.
 
 ## Findings
-(F1 and F3 are fixed, see the rerun above; F2 is open.)
+(F1 and F3 are fixed, see the rerun above; F2 is answered: Windows' default, kept as a refusal; see the 2026-12-04 note under F2)
 
 - **F1 (product, check 2): a truly hung program is never forced. FIXED in `735270c`, verified in run-F.** On build 26100 `RmShutdown` returns error 351
   (`ERROR_FAIL_SHUTDOWN`) and the status after the request is `1` (registered) without the error-on-stop bit.
@@ -181,6 +181,12 @@ and no further `attempting` record exists: nothing was closed again.
   base-image property; whether it is Windows' default for the first account is unknown. If it is, a locked Start Menu
   shortcut of the owner's own account never gets the restart fallback. For the boot-move checks the rig removes that grant
   inside the guest (`setup`, record `startmenu-acl-before.json` and `boot-dir-acl.json`); the snapshot restore undoes it.
+  **2026-12-04: it is Windows' default for the first account.** On two real installs (the dev PC and the test laptop, both set up
+  normally, first account `kaank`), `icacls` shows `kaank:(OI)(CI)(IO)(DE,DC)` on `Public\Desktop` on both, and on
+  `ProgramData\Microsoft\Windows\Start Menu` on the PC. Decision (DECISIONS 2026-12-04): keep the refusal. A boot-time move runs as
+  SYSTEM, and an ancestor the user can delete or replace lets the path be redirected before the restart; that is the reason the
+  check exists. A locked shortcut there ends `HeldRetry` and the user retries after closing the program; the 1.0 Uninstall step
+  (plan step 4) words that outcome so it names the reason.
 - **F3 (check 8): History reports `attempting`, not "interrupted". FIXED in `89472a0`, verified in run-F.** The RPC record is `disposition.kind: "attempting"` with
   session `state: "Open"`. The UI's wording was not observed (UI tests are out of scope here). Decide whether the data needs an
   explicit interrupted state or the UI maps it.
