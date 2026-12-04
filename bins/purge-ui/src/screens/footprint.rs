@@ -9,7 +9,7 @@ use mdshared_ui::gfx::{Face, Hatch, Rect, mix};
 use mdshared_ui::treemap::{self, Layout, Options, REST_KEY, Tile, TileLook};
 
 use crate::model::Model;
-use crate::ui::{Id, Key, Role, Ui, grow, id, tile_colour};
+use crate::ui::{Id, Key, Role, Ui, id, tile_colour};
 use crate::view::View;
 
 /// The legend row under the map.
@@ -160,7 +160,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) -> Vec<super::Tip>
             .value(value)
             .high_contrast(ui.hc)
             .radius(RADIUS)
-            .min_label_share(LABEL_SHARE);
+            .min_label_share(LABEL_SHARE)
+            // TK-11b: no light line along a fully hatched tile's top edge; the selected program's
+            // tile gets the mockup's 2 DIP accent ring (`outline: 2px solid var(--acc)`).
+            .band_line_inside_only(true)
+            .inspected(on);
         let labelled = treemap::draw_tile(ui.p, &pal, tile, &look);
         v.tiles_labelled.push(labelled);
         // A tile too small for its words says them on keyboard focus too, as an icon-only
@@ -172,12 +176,6 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) -> Vec<super::Tip>
                 text: tip,
                 on_focus: !labelled,
             });
-        }
-        if on {
-            // The mockup's `outline: 2px solid var(--acc); outline-offset: -2px`: the outer 2 DIP
-            // of the leaf's box, over its 1.5 DIP card edge (the toolkit's selected ring is in
-            // the label's ink, inside the tile).
-            ui.p.frame_dashed(grow(tile.rect, BORDER), RADIUS, 2.0, 1.0, 0.0, pal.accent);
         }
         if ui.ringed(tid) {
             draw_ring(ui.p, &pal, tile.rect, RADIUS);

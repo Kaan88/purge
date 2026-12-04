@@ -17,9 +17,9 @@ use purge_ui_model::pipeline::stages::{self, ReviewStage, Stage, StageGlyph, Sta
 use purge_ui_model::pipeline::{LogEntry, NoticeKind, StepState, UninstallStep, strings};
 
 use crate::model::Model;
-use crate::tk::tk16;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id};
 use crate::view::View;
+use mdshared_ui::propgrid::Tone as LeadTone;
 
 /// What the idle page says an uninstall does (DESIGN_1_0, "Where everything lives", Uninstall).
 pub const IDLE_TEXT: &str = "Purge records the program, runs its own uninstaller, checks that it is gone, then scans for what it left.";
@@ -1117,13 +1117,18 @@ fn safety_card(ui: &mut Ui, m: &Model, v: &View, r: Rect) -> f32 {
     );
     for (k, (row, rh)) in rows.iter().zip(&heights).enumerate() {
         let (g, tone) = match row.state {
-            SafetyState::Done | SafetyState::InPlace => (glyph::CHECK, Some(tk16::Tone::Success)),
+            SafetyState::Done | SafetyState::InPlace => (glyph::CHECK, Some(LeadTone::Success)),
             SafetyState::Planned => (glyph::CLOCK, None),
-            SafetyState::Warning => (glyph::WARN, Some(tk16::Tone::Warning)),
+            SafetyState::Warning => (glyph::WARN, Some(LeadTone::Warning)),
             SafetyState::Off => (glyph::MINUS, None),
         };
         // The glyph is decoration: the row's name says its state.
-        let ink = tk16::lead_ink(tone, &pal, ui.hc);
+        // The toolkit's tone ink; a contrast theme draws every glyph in the text colour.
+        let ink = match tone {
+            _ if ui.hc => pal.text,
+            Some(t) => t.colour(&pal),
+            None => pal.muted,
+        };
         ui.p.icon(g, 14.0, x + 9.0, y + 9.0, ink);
         ui.p.paragraph(Face::Ui, 12.5, x + 24.0, y, tw, &row.text, pal.text);
         ui.reg(

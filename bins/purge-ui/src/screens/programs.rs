@@ -6,20 +6,26 @@
 //! `footprint`'s.
 
 use crate::bars::Pane;
-use crate::tk::tk19;
+use crate::icons::AtlasIcon;
+use mdshared_ui::Image;
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::controls::checkbox::State;
 use mdshared_ui::controls::display::{
-    StatusBadge, StatusTone, draw_status_badge, status_badge_width,
+    Avatar, AvatarLook, Radius, StatusBadge, StatusTone, draw_avatar_with, draw_status_badge,
+    initial, status_badge_width,
 };
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
+use mdshared_ui::picture::Picture;
 use mdshared_ui::segments::{self, SEGMENT_H};
 use mdshared_ui::slider::{ProgressLook, draw_progress_with};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use purge_ui_model::level::LevelAction;
 use purge_ui_model::pipeline::NoticeKind;
@@ -894,12 +900,12 @@ fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f3
         }
         // The gone tile: hover fill, muted letter.
         let t = Rect::new(x + 38.0 + 4.0, r.cy() - 14.0, 28.0, 28.0);
-        let look = tk19::AvatarLook::new()
-            .radius(tk19::Radius::Share(0.23))
+        let look = AvatarLook::new()
+            .radius(Radius::Share(0.23))
             .fill(pal.hover)
             .ink(pal.muted)
             .high_contrast(ui.hc);
-        tk19::draw_avatar_with(ui.p, &pal, t, tk19::Avatar::Initials(&row.initial), look);
+        draw_avatar_with(ui.p, &pal, t, Avatar::Initials(&row.initial), look);
         let (check_id, dismiss_id, key) = match &row.key {
             AttentionKey::Removed(p) => {
                 removed_k += 1;
@@ -1142,7 +1148,7 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
         );
         let bar = Rect::new(s.x + 10.0, row.cy() + 6.0, (s.w - 20.0).max(0.0), 2.0);
         // TK-8: 2 high, radius 1, at least 2 wide; the track `hover`, the fill `hover` 75 %
-        // toward the accent; under contrast the fill alone, no ring.
+        // toward the accent; under contrast the fill alone, ringed (`thin_outline`).
         let mut look = ProgressLook::default();
         look.height = Some(2.0);
         look.radius = Some(1.0);
@@ -1150,7 +1156,8 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
         look.track = Some(if ui.hc { pal.page } else { pal.hover });
         look.fill = Some(mix(pal.hover, pal.accent, 0.75));
         look.high_contrast = ui.hc;
-        look.contrast_ring = Some(false);
+        // The contrast form rings even a thin bar (TK-8 `thin_outline`, toolkit PR #262).
+        look.thin_outline = true;
         if g.bar > 0.0 {
             draw_progress_with(ui.p, &pal, bar, g.bar, look);
         }
@@ -1186,46 +1193,92 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
 /// colour, a white initial at 600; a gone program's tile is the hover fill with a muted letter.
 pub fn icon_tile(ui: &mut Ui, r: Rect, g: &Program, gone: bool) {
     let pal = ui.pal;
-    match &g.icon {
-        Some(icon) if !ui.hc && !gone => {
-            let px = u32::from(icon.px);
-            tk19::draw_avatar_with(
-                ui.p,
-                &pal,
-                r,
-                tk19::Avatar::Picture {
-                    rgba: &icon.bgra,
-                    px,
-                },
-                tk19::AvatarLook::new(),
-            );
-        }
-        _ => {
-            let initial = tk19::initial(&g.name);
-            let look = if gone {
-                tk19::AvatarLook::new().fill(pal.hover).ink(pal.muted)
-            } else {
-                tk19::AvatarLook::new()
-                    .fill(tile_colour(&g.publisher))
-                    .ink([255, 255, 255])
-            }
-            .radius(tk19::Radius::Share(0.23))
-            .high_contrast(ui.hc);
-            tk19::draw_avatar_with(ui.p, &pal, r, tk19::Avatar::Initials(&initial), look);
-        }
+    if let Some(icon) = &g.icon
+        && !ui.hc
+        && !gone
+        && draw_icon(ui, r, icon)
+    {
+        return;
     }
+    let initial = initial(&g.name);
+    let look = if gone {
+        AvatarLook::new().fill(pal.hover).ink(pal.muted)
+    } else {
+        AvatarLook::new()
+            .fill(tile_colour(&g.publisher))
+            .ink([255, 255, 255])
+    }
+    .radius(Radius::Share(0.23))
+    .high_contrast(ui.hc);
+    draw_avatar_with(ui.p, &pal, r, Avatar::Initials(&initial), look);
+}
+
+/// An icon's pictures by its identity and drawn size, each with the icon it was made from.
+type IconPictures = HashMap<(usize, u32), (Rc<AtlasIcon>, Option<Picture>)>;
+
+thread_local! {
+    /// The programs' icons as the toolkit draws them: one `Picture` per icon and drawn size (it
+    /// prepares one size at a time), each with the icon it was made from, so a replaced icon
+    /// (`Rc` identity, never reused while the entry holds it) makes a new picture.
+    static ICON_PICTURES: RefCell<IconPictures> = RefCell::new(HashMap::new());
+}
+
+/// Entries kept before the cache starts over (the list shows a few hundred rows at most).
+const ICON_PICTURES_MAX: usize = 512;
+
+/// The toolkit's picture of an atlas icon. The icon is BGRA (as the engine sends it and the atlas
+/// file keeps it); this is the one place its red and blue are swapped, to the RGBA a toolkit
+/// `Picture` takes, once per picture.
+fn icon_picture(icon: &AtlasIcon) -> Option<Picture> {
+    let px = u32::from(icon.px);
+    Image::new(px, px, rgba_of(icon)).map(Picture::new)
+}
+
+/// The icon's pixels with red and blue swapped.
+fn rgba_of(icon: &AtlasIcon) -> Vec<u8> {
+    icon.bgra
+        .chunks_exact(4)
+        .flat_map(|c| [c[2], c[1], c[0], c[3]])
+        .collect()
+}
+
+/// Draws the icon square with the toolkit's avatar; false when it has no usable picture.
+fn draw_icon(ui: &mut Ui, r: Rect, icon: &Rc<AtlasIcon>) -> bool {
+    let pal = ui.pal;
+    let key = (Rc::as_ptr(icon) as usize, r.w.min(r.h).to_bits());
+    ICON_PICTURES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= ICON_PICTURES_MAX && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        let entry = cache
+            .entry(key)
+            .or_insert_with(|| (Rc::clone(icon), icon_picture(icon)));
+        let Some(picture) = entry.1.as_mut() else {
+            return false;
+        };
+        // Square corners: the icon's own shape, as before.
+        draw_avatar_with(
+            ui.p,
+            &pal,
+            r,
+            Avatar::Picture(picture),
+            AvatarLook::new().radius(Radius::Px(0.0)),
+        );
+        true
+    })
 }
 
 /// A tile for a name and publisher with no program row (the dialogs' 22 DIP tiles).
 pub fn name_tile(ui: &mut Ui, r: Rect, name: &str, publisher: &str) {
     let pal = ui.pal;
-    let look = tk19::AvatarLook::new()
+    let look = AvatarLook::new()
         .fill(tile_colour(publisher))
         .ink([255, 255, 255])
-        .radius(tk19::Radius::Share(0.23))
+        .radius(Radius::Share(0.23))
         .high_contrast(ui.hc);
-    let initial = tk19::initial(name);
-    tk19::draw_avatar_with(ui.p, &pal, r, tk19::Avatar::Initials(&initial), look);
+    let initial = initial(name);
+    draw_avatar_with(ui.p, &pal, r, Avatar::Initials(&initial), look);
 }
 
 // ---- the details pane ------------------------------------------------------------------------
@@ -1960,4 +2013,20 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
         focused,
     );
     ui.ring(FORCE_PATH, r, 5.0);
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn an_icon_is_turned_from_bgra_to_rgba_exactly_once() {
+        // One pixel as the engine sends it: B=0x10, G=0x20, R=0x30, A=0x40.
+        let icon = AtlasIcon {
+            px: 1,
+            bgra: vec![0x10, 0x20, 0x30, 0x40],
+        };
+        assert_eq!(rgba_of(&icon), [0x30, 0x20, 0x10, 0x40]);
+        assert!(icon_picture(&icon).is_some());
+    }
 }

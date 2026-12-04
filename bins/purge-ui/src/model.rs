@@ -283,7 +283,7 @@ pub struct Program {
     pub location: String,
     pub uninstall: String,
     pub quiet: bool,
-    /// The program's own icon, once the atlas or the engine gave it, as straight-alpha RGBA.
+    /// The program's own icon, once the atlas or the engine gave it, as it sent it: straight-alpha BGRA.
     pub icon: Option<Rc<AtlasIcon>>,
     /// Gone from the list after a (pretend) uninstall of the sample data.
     pub removed: bool,
@@ -724,16 +724,13 @@ impl Programs {
     /// An icon the atlas or the engine gave.
     pub fn set_icon(&mut self, generation: u64, icon: ProgramIcon) {
         if let Some(bgra) = &icon.bgra {
-            // The toolkit draws straight-alpha RGBA: the engine's BGRA is turned once here.
-            let mut rgba = bgra.clone();
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
+            // Kept as the engine sent it, BGRA; the one turn to the toolkit's RGBA is
+            // `screens::programs::icon_picture`.
             self.icons.insert(
                 icon.program_id.clone(),
                 Rc::new(AtlasIcon {
                     px: icon.px,
-                    bgra: rgba,
+                    bgra: bgra.clone(),
                 }),
             );
         }
@@ -1196,6 +1193,23 @@ pub mod tests {
     use purge_rpc::methods::{NoParams, StdioCall};
     use purge_ui_model::programs::ProgramEntry;
     use purge_ui_model::programs::date::{CivilDate, LocalOffset};
+
+    /// An icon is kept as the engine sent it, BGRA: the one turn to RGBA is the picture's.
+    #[test]
+    fn set_icon_keeps_the_bytes_unchanged() {
+        let mut p = sample_programs();
+        let id = p.all[0].id.clone();
+        let bytes = vec![0x10, 0x20, 0x30, 0x40];
+        p.set_icon(
+            0,
+            ProgramIcon {
+                program_id: id.clone(),
+                px: 1,
+                bgra: Some(bytes.clone()),
+            },
+        );
+        assert_eq!(p.icons[&id].bgra, bytes);
+    }
 
     /// The fixed clock of the tests: 25 Nov 2026, UTC.
     pub fn clock() -> Clock {
