@@ -348,7 +348,10 @@ mod tests {
             "the anchor reaches the rail's edge"
         );
         let fold = r.tip(area, &look, COLLAPSE).expect("the collapse row's");
-        assert_eq!(fold.label, EXPAND_LABEL, "the row's own words; the tooltip is fold_words");
+        assert_eq!(
+            fold.label, EXPAND_LABEL,
+            "the row's own words; the tooltip is fold_words"
+        );
         assert_eq!(fold_words(true), "Expand sidebar");
         assert_eq!(fold_words(false), "Collapse sidebar");
     }

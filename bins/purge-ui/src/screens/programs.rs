@@ -6,26 +6,26 @@
 //! `footprint`'s.
 
 use crate::bars::Pane;
+use crate::icons::AtlasIcon;
+use mdshared_ui::Image;
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::controls::checkbox::State;
 use mdshared_ui::controls::display::{
-    Avatar, AvatarLook, Radius, StatusBadge, StatusTone, draw_avatar_with, draw_status_badge, initial,
-    status_badge_width,
+    Avatar, AvatarLook, Radius, StatusBadge, StatusTone, draw_avatar_with, draw_status_badge,
+    initial, status_badge_width,
 };
-use mdshared_ui::picture::Picture;
-use mdshared_ui::Image;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
-use crate::icons::AtlasIcon;
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
+use mdshared_ui::picture::Picture;
 use mdshared_ui::segments::{self, SEGMENT_H};
 use mdshared_ui::slider::{ProgressLook, draw_progress_with};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use purge_ui_model::level::LevelAction;
 use purge_ui_model::pipeline::NoticeKind;
@@ -1156,7 +1156,8 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
         look.track = Some(if ui.hc { pal.page } else { pal.hover });
         look.fill = Some(mix(pal.hover, pal.accent, 0.75));
         look.high_contrast = ui.hc;
-        look.contrast_ring = Some(false);
+        // The contrast form rings even a thin bar (TK-8 `thin_outline`, toolkit PR #262).
+        look.thin_outline = true;
         if g.bar > 0.0 {
             draw_progress_with(ui.p, &pal, bar, g.bar, look);
         }
@@ -1212,12 +1213,14 @@ pub fn icon_tile(ui: &mut Ui, r: Rect, g: &Program, gone: bool) {
     draw_avatar_with(ui.p, &pal, r, Avatar::Initials(&initial), look);
 }
 
+/// An icon's pictures by its identity and drawn size, each with the icon it was made from.
+type IconPictures = HashMap<(usize, u32), (Rc<AtlasIcon>, Option<Picture>)>;
+
 thread_local! {
     /// The programs' icons as the toolkit draws them: one `Picture` per icon and drawn size (it
     /// prepares one size at a time), each with the icon it was made from, so a replaced icon
     /// (`Rc` identity, never reused while the entry holds it) makes a new picture.
-    static ICON_PICTURES: RefCell<HashMap<(usize, u32), (Rc<AtlasIcon>, Option<Picture>)>> =
-        RefCell::new(HashMap::new());
+    static ICON_PICTURES: RefCell<IconPictures> = RefCell::new(HashMap::new());
 }
 
 /// Entries kept before the cache starts over (the list shows a few hundred rows at most).

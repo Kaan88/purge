@@ -17,9 +17,9 @@ use purge_ui_model::pipeline::stages::{self, ReviewStage, Stage, StageGlyph, Sta
 use purge_ui_model::pipeline::{LogEntry, NoticeKind, StepState, UninstallStep, strings};
 
 use crate::model::Model;
-use mdshared_ui::propgrid::Tone as LeadTone;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id};
 use crate::view::View;
+use mdshared_ui::propgrid::Tone as LeadTone;
 
 /// What the idle page says an uninstall does (DESIGN_1_0, "Where everything lives", Uninstall).
 pub const IDLE_TEXT: &str = "Purge records the program, runs its own uninstaller, checks that it is gone, then scans for what it left.";

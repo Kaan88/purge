@@ -19,9 +19,9 @@ use purge_ui_model::leftovers::{
 use purge_ui_model::pipeline::page::UninstallPageView;
 
 use crate::model::Model;
-use mdshared_ui::controls::stackbar;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id, ok_ink, within};
 use crate::view::View;
+use mdshared_ui::controls::stackbar;
 
 /// A row (mockup `.lrow` min 46) and a group header (`.ghead` 34).
 const ROW_H: f32 = 46.0;
@@ -1584,7 +1584,8 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 look.track = Some(if ui.hc { pal.page } else { pal.hover });
                 look.fill = Some(mdshared_ui::gfx::mix(ui.card_fill(), pal.accent, 0.75));
                 look.high_contrast = ui.hc;
-                look.contrast_ring = Some(false);
+                // The contrast form rings even a thin bar (TK-8 `thin_outline`, toolkit PR #262).
+                look.thin_outline = true;
                 mdshared_ui::slider::draw_progress_with(ui.p, &pal, meter, fraction, look);
                 ui.p.text_right(
                     Face::Ui,
