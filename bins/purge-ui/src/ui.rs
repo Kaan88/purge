@@ -564,13 +564,13 @@ impl Ui<'_, '_, '_> {
             // `.btn:disabled`: the field fill and the faint ink; the glyph stays, faded with
             // the words (a subtle button keeps no fill).
             self.reg_disabled(id, r, Role::Button, label);
-            push_face(self.p, &pal, r, style, false, false, false);
+            push_face(self.p, &pal, r, style, false, false, false, self.hc);
             pal.faint
         } else {
             self.reg(id, r, Role::Button, label, true);
             let (hot, down) = (self.hot(id), self.down(id));
-            push_face(self.p, &pal, r, style, hot, down, true);
-            push_ink(&pal, style, hot)
+            push_face(self.p, &pal, r, style, hot, down, true, self.hc);
+            push_ink(&pal, style, hot, self.hc)
         };
         let face = if style == Style::Accent {
             Face::Semibold
@@ -607,8 +607,8 @@ impl Ui<'_, '_, '_> {
         let pal = self.pal;
         self.reg(id, r, Role::Button, label, true);
         let (hot, down) = (self.hot(id), self.down(id));
-        push_face(self.p, &pal, r, style, hot, down, true);
-        let ink = push_ink(&pal, style, hot);
+        push_face(self.p, &pal, r, style, hot, down, true, self.hc);
+        let ink = push_ink(&pal, style, hot, self.hc);
         let size = if r.w < 30.0 { 14.0 } else { 16.0 };
         self.p.icon(glyph, size, r.cx(), r.cy(), ink);
         self.ring(id, r, 4.0);
@@ -630,7 +630,7 @@ impl Ui<'_, '_, '_> {
         }
         let pal = self.pal;
         self.reg_disabled(id, r, Role::Button, label);
-        push_face(self.p, &pal, r, style, false, false, false);
+        push_face(self.p, &pal, r, style, false, false, false, self.hc);
         let size = if r.w < 30.0 { 14.0 } else { 16.0 };
         self.p.icon(glyph, size, r.cx(), r.cy(), pal.faint);
     }
@@ -1102,15 +1102,29 @@ pub fn brightness(c: Rgb, k: f32) -> Rgb {
 }
 
 /// The words and glyph of an enabled push button: the primary's `on_accent`, filtered with its
-/// face while hovered; the text colour on the others.
-fn push_ink(pal: &Palette, style: Style, hot: bool) -> Rgb {
+/// face while hovered; the text colour on the others. In high contrast a primary keeps the
+/// system's pair (Highlight / HighlightText) hovered or not: a filtered colour is no system
+/// colour.
+fn push_ink(pal: &Palette, style: Style, hot: bool, hc: bool) -> Rgb {
     match style {
-        Style::Accent if hot => brightness(pal.on_accent, PRIMARY_HOVER),
+        Style::Accent if hot && !hc => brightness(pal.on_accent, PRIMARY_HOVER),
         Style::Accent => pal.on_accent,
         Style::Standard | Style::Subtle => pal.text,
     }
 }
 
+/// An enabled primary's face and, when it has one, the frame inside its edge. The mockup's
+/// `brightness(.93)` while hovered; in high contrast Highlight stays the face (a filtered colour
+/// is no system colour) and hovering or holding shows as a HighlightText frame inside it.
+fn primary_face(pal: &Palette, hot: bool, hc: bool) -> (Rgb, Option<Rgb>) {
+    match (hot, hc) {
+        (true, true) => (pal.accent, Some(pal.on_accent)),
+        (false, true) | (false, false) => (pal.accent, None),
+        (true, false) => (brightness(pal.accent, PRIMARY_HOVER), None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // the place, the style and the button's four states
 fn push_face(
     p: &mut Painter,
     pal: &Palette,
@@ -1119,6 +1133,7 @@ fn push_face(
     hot: bool,
     down: bool,
     enabled: bool,
+    hc: bool,
 ) {
     const RADIUS: f32 = 4.0;
     let press = down && hot;
@@ -1131,12 +1146,11 @@ fn push_face(
         Style::Accent if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.accent),
         Style::Standard if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.popup_line),
         Style::Accent => {
-            let fill = if hot {
-                brightness(pal.accent, PRIMARY_HOVER)
-            } else {
-                pal.accent
-            };
+            let (fill, frame) = primary_face(pal, hot || press, hc);
             p.rbox(r, RADIUS, fill);
+            if let Some(line) = frame {
+                crate::paint::frame(p, r.inset(1.0), RADIUS - 1.0, fill, line);
+            }
         }
         Style::Standard => {
             let fill = if press {
@@ -1166,11 +1180,31 @@ mod tests {
             let lum = |c: Rgb| c.iter().map(|v| u32::from(*v)).sum::<u32>();
             assert!(lum(h) < lum(pal.accent), "{:?} to {h:?}", pal.accent);
             assert_eq!(
-                push_ink(&pal, Style::Accent, true),
+                push_ink(&pal, Style::Accent, true, false),
                 brightness(pal.on_accent, 0.93)
             );
-            assert_eq!(push_ink(&pal, Style::Accent, false), pal.on_accent);
-            assert_eq!(push_ink(&pal, Style::Standard, true), pal.text);
+            assert_eq!(push_ink(&pal, Style::Accent, false, false), pal.on_accent);
+            assert_eq!(push_ink(&pal, Style::Standard, true, false), pal.text);
+        }
+    }
+
+    #[test]
+    fn in_high_contrast_a_hovered_primary_keeps_the_systems_colour_pair() {
+        // Reviewer nit (step 4 task b): no filtered, non-system colour under high contrast.
+        for pal in [LIGHT, DARK] {
+            assert_eq!(push_ink(&pal, Style::Accent, true, true), pal.on_accent);
+            assert_eq!(push_ink(&pal, Style::Accent, false, true), pal.on_accent);
+            assert_eq!(push_ink(&pal, Style::Standard, true, true), pal.text);
+            // The face: Highlight, and a HighlightText frame while hovered; never the filter.
+            assert_eq!(
+                primary_face(&pal, true, true),
+                (pal.accent, Some(pal.on_accent))
+            );
+            assert_eq!(primary_face(&pal, false, true), (pal.accent, None));
+            assert_eq!(
+                primary_face(&pal, true, false),
+                (brightness(pal.accent, PRIMARY_HOVER), None)
+            );
         }
     }
 }
