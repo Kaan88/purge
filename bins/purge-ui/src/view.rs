@@ -414,6 +414,9 @@ pub struct View {
     pub pdialog_scroll: SmoothScroll,
     pub pdialog_area: Rect,
     pub pdialog_content: f32,
+    /// The dropped-target sheet's model while it is open (TK-14, `overlay::Sheet`): its focus
+    /// scope, its scrim and card, and the press under way.
+    pub sheet: Option<mdshared_ui::overlay::Sheet<Id>>,
     /// The list's columns are the compact set (no Installed).
     pub table_compact: bool,
     /// The details pane is drawn (the list takes the width at a narrow window with nothing
@@ -492,6 +495,7 @@ impl View {
             pdialog_scroll: SmoothScroll::new(),
             pdialog_area: Rect::default(),
             pdialog_content: 0.0,
+            sheet: None,
             table_compact: false,
             pane_shown: true,
         }

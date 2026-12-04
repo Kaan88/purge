@@ -276,7 +276,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // UI-FULLFROST: the page is laid (drawn, or the switch's pictures blended): its opaque
     // surfaces become the glass's second layer. What follows (the sidebar's labels, dialogs,
     // menus, the palette, toasts) stays opaque.
-    if whole_glass(ui) {
+    if whole_glass(ui, m, v) {
         crate::glass::raise(ui.p, content);
     }
     rail_tips(ui, m, v);
@@ -398,7 +398,7 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_bo
     }
     // UI-FULLFROST: over the whole window the content card is glass like the chrome; what the
     // page draws on it opaquely becomes the second layer once it is laid (`glass::raise`).
-    if whole_glass(ui) {
+    if whole_glass(ui, m, v) {
         ui.cx.frost(ui.p, content);
     }
     let area = page_rect(content);
@@ -419,9 +419,12 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_bo
 }
 
 /// UI-FULLFROST: the backdrop covers the whole window, and the window is frosted just now. 1.0's
-/// backdrop is the chrome's only (`glass::FIXED`).
-fn whole_glass(ui: &Ui) -> bool {
-    crate::glass::FIXED.0 == crate::look::Covers::Window && ui.cx.frosted()
+/// backdrop is the chrome's only (`glass::FIXED`). Not while the dropped-target sheet is open:
+/// its scrim lies over opaque page pixels, as in the mockup (TOOLKIT_ANSWERS TK-14).
+fn whole_glass(ui: &Ui, m: &Model, v: &View) -> bool {
+    let sheet =
+        m.page == Page::Programs && matches!(v.pmodal, Some(crate::view::ProgramsModal::Drop(_)));
+    crate::glass::FIXED.0 == crate::look::Covers::Window && ui.cx.frosted() && !sheet
 }
 
 /// The content card: `content` and 12 px past the window's right and bottom edges, so only its

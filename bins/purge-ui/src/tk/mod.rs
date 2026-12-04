@@ -9,7 +9,6 @@
 //! |---|---|---|
 //! | [`tk10`] | `segments::Segment::with_count`, `draw_selector_animated_with` | PR #230 open |
 //! | [`tk11`] | `treemap::Layout::Balanced { flip }`, the Rest tile | no PR yet |
-//! | [`tk14`] | `overlay::sheet::{draw_scrim, scrim_alpha, sheet_card}` | PR #232 open |
 //! | [`tk19`] | `controls::display::{AvatarLook, Radius, draw_avatar_with, initial}` | PR #233 open |
 //!
 //! TK-8 (`slider::draw_progress_with`) and TK-12 (`gfx::Hatch`, `Painter::frame_dashed`) are
@@ -17,5 +16,4 @@
 
 pub mod tk10;
 pub mod tk11;
-pub mod tk14;
 pub mod tk19;

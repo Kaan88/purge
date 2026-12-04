@@ -14,13 +14,13 @@ use purge_ui_model::programs::intake::{self, IntakeMatch};
 use purge_ui_model::programs::overview::dialog as sel;
 
 use crate::model::Model;
-use crate::tk::tk14;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, id, within};
 use crate::view::{ProgramsModal, View};
 use mdshared_ui::controls::display::{
     StatusBadge, StatusTone, draw_status_badge, status_badge_width, status_colors,
 };
 use mdshared_ui::infobar::SeverityColors;
+use mdshared_ui::overlay::{Sheet, draw_scrim, sheet_card};
 
 /// The drop overlay: over the whole window, title row included, while files are dragged over it
 /// and nothing modal is open.
@@ -112,7 +112,7 @@ pub fn modal(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             v.pmodal = Some(ProgramsModal::Selected);
         }
         Some(ProgramsModal::Drop(plan)) => {
-            sheet(ui, &plan, content);
+            sheet(ui, &plan, v.sheet.as_mut(), content);
             v.pmodal = Some(ProgramsModal::Drop(plan));
         }
         Some(ProgramsModal::Programs { title, ids }) => {
@@ -298,8 +298,9 @@ impl Scrolled {
 }
 
 /// The dropped-target sheet: the scrim over the page body, the card with the facts, the notice
-/// and Cancel / Review scan target… (or Show the program).
-fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
+/// and Cancel / Review scan target… (or Show the program). `model` (TK-14's `Sheet`, opened with
+/// the dialog's focus scope) is placed here each frame, so its press rules know the card.
+fn sheet(ui: &mut Ui, p: &intake::DropPlan, model: Option<&mut Sheet<Id>>, content: Rect) {
     let pal = ui.pal;
     let area = super::page_rect(content);
     // The scrim and the card's pop on Purge's one 120 ms ease-out (TOOLKIT_ANSWERS TK-14 Final),
@@ -310,7 +311,7 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
         1.0,
         crate::transition::ENTRANCE_MOTION,
     );
-    tk14::draw_scrim(ui.p, &pal, area, ui.look.radius.min(10.0), t);
+    draw_scrim(ui.p, &pal, area, ui.look.radius.min(10.0), t);
     let cw = (area.w - 40.0).min(560.0);
     let iw = cw - 40.0;
     // The mockup's `.fact`: an 86 label column, 10 to the value, 5 between rows; paths in 12
@@ -384,7 +385,13 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, content: Rect) {
         + 12.0
         + BUTTON_H
         + 18.0;
-    let card = tk14::sheet_card(area, cw, ch);
+    let card = match model {
+        Some(s) => {
+            s.place(area, cw, ch);
+            s.card()
+        }
+        None => sheet_card(area, cw, ch),
+    };
     let dy = 8.0 * (1.0 - t);
     let card = Rect::new(card.x, card.y + dy, card.w, card.h);
     ui.modal = true;

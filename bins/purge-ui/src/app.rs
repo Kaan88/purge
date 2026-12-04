@@ -15,6 +15,7 @@ use mdshared_ui::focus::Focus;
 use mdshared_ui::gfx::{Gfx, Painter, Rect, Rgb};
 use mdshared_ui::host::{App, Button, Cx, Event, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::overlay::{Sheet, SheetOutcome};
 use mdshared_ui::palette::{Entry, Outcome as PaletteOutcome, Palette as CommandPalette};
 use mdshared_ui::platform;
 use mdshared_ui::rail::Outcome as RailOutcome;
@@ -611,6 +612,8 @@ impl PurgeApp {
     fn sync_scope(&mut self) {
         let want = self.overlay();
         let open = self.focus.scope() == Some(SCOPE);
+        // Whether what is open is the dropped-target sheet, whose scope is its `Sheet`'s (TK-14).
+        let mut sheet = false;
         // The dialog shown (the palette draws over a dialog, so it goes first).
         let start = if self.view.palette.is_some() {
             None
@@ -628,6 +631,7 @@ impl PurgeApp {
             Some(id("DialogCloseButton"))
         } else {
             // Programs step 3: Back, Cancel or Close of what is open over the page.
+            sheet = matches!(self.view.pmodal, Some(crate::view::ProgramsModal::Drop(_)));
             self.view
                 .pmodal
                 .as_ref()
@@ -636,7 +640,7 @@ impl PurgeApp {
         // One dialog directly after another: the keyboard starts over on the new one, never on
         // a control of the one before.
         if want && open && start != self.scope_start {
-            self.focus.pop_scope();
+            self.close_scope();
         }
         let open = self.focus.scope() == Some(SCOPE);
         if want && !open {
@@ -648,14 +652,40 @@ impl PurgeApp {
                 self.view.force_path.set_text(d.start_text());
                 self.view.force_path.select_all();
             }
-            match start {
-                Some(on) => self.focus.push_scope_on(SCOPE, on),
-                None => self.focus.push_scope(SCOPE),
+            if sheet {
+                // TK-14: the sheet opens its scope (`flyout::open_scope`) on Cancel.
+                self.view.sheet = Some(Sheet::open(&mut self.focus, SCOPE, start));
+            } else {
+                match start {
+                    Some(on) => self.focus.push_scope_on(SCOPE, on),
+                    None => self.focus.push_scope(SCOPE),
+                }
             }
             self.scope_start = start;
         } else if !want && open {
-            self.focus.pop_scope();
+            self.close_scope();
             self.scope_start = None;
+        }
+    }
+
+    /// Closes the scope of what is open over the page, giving the keyboard back to where it was:
+    /// the sheet's through its model (`flyout::close_scope`), any other dialog's directly.
+    fn close_scope(&mut self) {
+        let closed = match self.view.sheet.take() {
+            Some(mut s) => s.close(&mut self.focus),
+            None => false,
+        };
+        if !closed && self.focus.scope() == Some(SCOPE) {
+            self.focus.pop_scope();
+        }
+    }
+
+    /// The open sheet's model while the Programs page shows it (TK-14).
+    fn sheet_mut(&mut self) -> Option<&mut Sheet<Id>> {
+        if self.model.page == Page::Programs {
+            self.view.sheet.as_mut()
+        } else {
+            None
         }
     }
 
@@ -691,6 +721,8 @@ impl PurgeApp {
         let dragging = self.view.force_input.is_dragging();
         ended |= self.view.force_input.cancel() || dragging;
         ended |= self.view.assist.cancel();
+        // TK-14: the sheet drops a press under way.
+        ended |= self.view.sheet.as_mut().is_some_and(Sheet::cancel);
         // Programs step 3: an open menu closes with the press it might have held.
         ended |= self.close_menu(false);
         ended
@@ -1681,6 +1713,15 @@ impl PurgeApp {
             self.pressed = Some(open);
             return;
         }
+        // TK-14: while the dropped-target sheet is open only a press on its card is the
+        // content's. A press on the scrim is ignored (TOOLKIT_ANSWERS TK-14: a stray click must
+        // not drop the decision; Escape and Cancel close it), and one beside it acts on nothing.
+        if let Some(s) = self.sheet_mut()
+            && s.press(x, y) != SheetOutcome::Inside
+        {
+            self.pressed = None;
+            return;
+        }
         let Some(c) = self.hit(x, y).cloned() else {
             // The title row: drag the window, or maximize it on a double click.
             if y < self.look_at(cx.size().0).title_h && !self.overlay() {
@@ -1740,6 +1781,13 @@ impl PurgeApp {
             let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
             let o = p.pointer_release((x, y), cx.now(), gfx);
             return self.palette_outcome(cx, o);
+        }
+        // TK-14: a release is the sheet's content's only when its press began on the card.
+        if let Some(s) = self.sheet_mut()
+            && s.release(x, y) != SheetOutcome::Inside
+        {
+            self.pressed = None;
+            return;
         }
         let Some(pressed) = self.pressed.take() else {
             return;
@@ -1877,6 +1925,16 @@ impl PurgeApp {
         if self.menu_key(cx, &name) {
             return;
         }
+        // TK-14: the open sheet has the keys, unless a dialog of the flow stands over it: Escape
+        // is its `Close` (Cancel's), the rest go to its content.
+        let over_sheet = self.model.flow.dialog_open() || self.model.assist.dialog.is_some();
+        if !over_sheet
+            && let Some(s) = self.sheet_mut()
+            && s.key(&name) == SheetOutcome::Close
+        {
+            self.close_modal();
+            return;
+        }
 
         // An open menu, or the drop-down the keyboard is on, takes its keys first.
         let dd = self
@@ -1915,7 +1973,7 @@ impl PurgeApp {
                 } else if self.model.assist.dialog.is_some() {
                     self.assist_close_dialog(cx, false);
                 } else if self.view.pmodal.is_some() && self.model.page == Page::Programs {
-                    // Programs step 3: Escape cancels the sheet or closes the dialog.
+                    // Programs step 3: Escape closes the dialog (the sheet's is above).
                     self.close_modal();
                 } else if self.view.file_hover.is_hovering() {
                     // The drop overlay: Escape cancels it, and the drop then lands nowhere.
