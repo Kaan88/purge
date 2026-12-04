@@ -12,7 +12,7 @@ use mdshared_ui::infobar::{
     self, Hit, InfoBar, Severity, draw_infobar_with, severity_colors, severity_colors_in,
 };
 use mdshared_ui::link::{self, draw_link};
-use mdshared_ui::overlay::{dialog_button_w, draw_dialog_button, draw_dialog_button_disabled};
+use mdshared_ui::overlay::dialog_button_w;
 use mdshared_ui::slider;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, TOGGLE_H, TOGGLE_W, Toggle, draw_toggle_animated};
@@ -547,7 +547,8 @@ impl Ui<'_, '_, '_> {
             + if icon.is_some() { 22.0 } else { 0.0 }
     }
 
-    /// A push button: the toolkit's dialog button, with an icon in front when given.
+    /// A push button (the mockup's `.btn`, drawn by [`push_face`]), with an icon in front when
+    /// given.
     pub fn button(
         &mut self,
         id: Id,
@@ -562,22 +563,12 @@ impl Ui<'_, '_, '_> {
             // `.btn:disabled`: the field fill and the faint ink; the glyph stays, faded with
             // the words (a subtle button keeps no fill).
             self.reg_disabled(id, r, Role::Button, label);
-            if style != Style::Subtle {
-                draw_dialog_button_disabled(self.p, &pal, r, "", style == Style::Accent);
-            }
+            push_face(self.p, &pal, r, style, false, false, false);
             pal.faint
         } else {
             self.reg(id, r, Role::Button, label, true);
             let (hot, down) = (self.hot(id), self.down(id));
-            match style {
-                Style::Accent => draw_dialog_button(self.p, &pal, r, "", true, hot, down),
-                Style::Standard => draw_dialog_button(self.p, &pal, r, "", false, hot, down),
-                Style::Subtle => {
-                    if let Some(fill) = chrome::button_fill(&pal, hot, down && hot, false, false) {
-                        self.p.rbox(r, 4.0, fill);
-                    }
-                }
-            }
+            push_face(self.p, &pal, r, style, hot, down, true);
             match style {
                 Style::Accent => pal.on_accent,
                 Style::Standard | Style::Subtle => pal.text,
@@ -618,15 +609,7 @@ impl Ui<'_, '_, '_> {
         let pal = self.pal;
         self.reg(id, r, Role::Button, label, true);
         let (hot, down) = (self.hot(id), self.down(id));
-        match style {
-            Style::Accent => draw_dialog_button(self.p, &pal, r, "", true, hot, down),
-            Style::Standard => draw_dialog_button(self.p, &pal, r, "", false, hot, down),
-            Style::Subtle => {
-                if let Some(fill) = chrome::button_fill(&pal, hot, down && hot, false, false) {
-                    self.p.rbox(r, 4.0, fill);
-                }
-            }
-        }
+        push_face(self.p, &pal, r, style, hot, down, true);
         let ink = if style == Style::Accent {
             pal.on_accent
         } else {
@@ -653,9 +636,7 @@ impl Ui<'_, '_, '_> {
         }
         let pal = self.pal;
         self.reg_disabled(id, r, Role::Button, label);
-        if style != Style::Subtle {
-            draw_dialog_button_disabled(self.p, &pal, r, "", style == Style::Accent);
-        }
+        push_face(self.p, &pal, r, style, false, false, false);
         let size = if r.w < 30.0 { 14.0 } else { 16.0 };
         self.p.icon(glyph, size, r.cx(), r.cy(), pal.faint);
     }
@@ -1105,3 +1086,52 @@ impl Ui<'_, '_, '_> {
 
 /// The focus scope of whatever is open over the page (the dialog, the palette, the sheet).
 pub const SCOPE: Id = Id("Overlay", 0);
+
+/// A push button's face, the mockup's `.btn`: radius 4 (DESIGN_1_0 Tokens > Shape) with the
+/// `--pline` (`popup_line`) edge; `.primary` fills and edges with the accent. `.btn:disabled`
+/// swaps the fill for `field` and keeps the edge and the radius, so a disabled primary keeps its
+/// accent edge and a button does not change shape when it becomes usable. A subtle button has
+/// neither fill nor edge at rest (nor when disabled). The fills while hovered or held are the
+/// toolkit dialog button's (`overlay::draw_dialog_button`), whose 5 px corners and 6 px disabled
+/// frame do not match the mockup; the words and glyph are the caller's.
+fn push_face(
+    p: &mut Painter,
+    pal: &Palette,
+    r: Rect,
+    style: Style,
+    hot: bool,
+    down: bool,
+    enabled: bool,
+) {
+    const RADIUS: f32 = 4.0;
+    let press = down && hot;
+    match style {
+        Style::Subtle => {
+            if enabled && let Some(fill) = chrome::button_fill(pal, hot, press, false, false) {
+                p.rbox(r, RADIUS, fill);
+            }
+        }
+        Style::Accent if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.accent),
+        Style::Standard if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.popup_line),
+        Style::Accent => {
+            let fill = if press {
+                mix(pal.accent, pal.popup, 0.2)
+            } else if hot {
+                mix(pal.accent, pal.popup, 0.1)
+            } else {
+                pal.accent
+            };
+            p.rbox(r, RADIUS, fill);
+        }
+        Style::Standard => {
+            let fill = if press {
+                pal.press
+            } else if hot {
+                pal.hover
+            } else {
+                mix(pal.popup, pal.text, 0.04)
+            };
+            crate::paint::frame(p, r, RADIUS, fill, pal.popup_line);
+        }
+    }
+}
