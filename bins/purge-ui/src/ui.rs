@@ -569,10 +569,7 @@ impl Ui<'_, '_, '_> {
             self.reg(id, r, Role::Button, label, true);
             let (hot, down) = (self.hot(id), self.down(id));
             push_face(self.p, &pal, r, style, hot, down, true);
-            match style {
-                Style::Accent => pal.on_accent,
-                Style::Standard | Style::Subtle => pal.text,
-            }
+            push_ink(&pal, style, hot)
         };
         let face = if style == Style::Accent {
             Face::Semibold
@@ -610,11 +607,7 @@ impl Ui<'_, '_, '_> {
         self.reg(id, r, Role::Button, label, true);
         let (hot, down) = (self.hot(id), self.down(id));
         push_face(self.p, &pal, r, style, hot, down, true);
-        let ink = if style == Style::Accent {
-            pal.on_accent
-        } else {
-            pal.text
-        };
+        let ink = push_ink(&pal, style, hot);
         let size = if r.w < 30.0 { 14.0 } else { 16.0 };
         self.p.icon(glyph, size, r.cx(), r.cy(), ink);
         self.ring(id, r, 4.0);
@@ -1091,9 +1084,30 @@ pub const SCOPE: Id = Id("Overlay", 0);
 /// `--pline` (`popup_line`) edge; `.primary` fills and edges with the accent. `.btn:disabled`
 /// swaps the fill for `field` and keeps the edge and the radius, so a disabled primary keeps its
 /// accent edge and a button does not change shape when it becomes usable. A subtle button has
-/// neither fill nor edge at rest (nor when disabled). The fills while hovered or held are the
-/// toolkit dialog button's (`overlay::draw_dialog_button`), whose 5 px corners and 6 px disabled
-/// frame do not match the mockup; the words and glyph are the caller's.
+/// neither fill nor edge at rest (nor when disabled). A standard button's fill is `hover`
+/// while hovered and `press` while held (`.btn:hover`, `.btn:active`); a primary's whole face
+/// is the accent at `brightness(.93)` while hovered, held or not (`.btn.primary:hover`; its
+/// `background` outranks `.btn:active`), in every theme ([`PRIMARY_HOVER`], and its words and
+/// glyph with it, [`push_ink`]). The words and glyph are the caller's.
+/// The mockup's `.btn.primary:hover{filter:brightness(.93)}`.
+pub const PRIMARY_HOVER: f32 = 0.93;
+
+/// `c` through CSS `brightness(k)`: each channel times `k`, as the browser applies the filter
+/// to the sRGB values.
+pub fn brightness(c: Rgb, k: f32) -> Rgb {
+    c.map(|v| (f32::from(v) * k).round().clamp(0.0, 255.0) as u8)
+}
+
+/// The words and glyph of an enabled push button: the primary's `on_accent`, filtered with its
+/// face while hovered; the text colour on the others.
+fn push_ink(pal: &Palette, style: Style, hot: bool) -> Rgb {
+    match style {
+        Style::Accent if hot => brightness(pal.on_accent, PRIMARY_HOVER),
+        Style::Accent => pal.on_accent,
+        Style::Standard | Style::Subtle => pal.text,
+    }
+}
+
 fn push_face(
     p: &mut Painter,
     pal: &Palette,
@@ -1114,10 +1128,8 @@ fn push_face(
         Style::Accent if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.accent),
         Style::Standard if !enabled => crate::paint::frame(p, r, RADIUS, pal.field, pal.popup_line),
         Style::Accent => {
-            let fill = if press {
-                mix(pal.accent, pal.popup, 0.2)
-            } else if hot {
-                mix(pal.accent, pal.popup, 0.1)
+            let fill = if hot {
+                brightness(pal.accent, PRIMARY_HOVER)
             } else {
                 pal.accent
             };
@@ -1132,6 +1144,30 @@ fn push_face(
                 mix(pal.popup, pal.text, 0.04)
             };
             crate::paint::frame(p, r, RADIUS, fill, pal.popup_line);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_ui::theme::{DARK, LIGHT};
+
+    #[test]
+    fn a_hovered_primary_darkens_as_the_mockups_brightness_filter_in_every_theme() {
+        // `.btn.primary:hover{filter:brightness(.93)}`: the accent's channels times 0.93.
+        assert_eq!(brightness([0x71, 0x60, 0xE8], 0.93), [105, 89, 216]);
+        assert_eq!(brightness([255, 255, 255], 0.93), [237, 237, 237]);
+        for pal in [LIGHT, DARK] {
+            let h = brightness(pal.accent, PRIMARY_HOVER);
+            let lum = |c: Rgb| c.iter().map(|v| u32::from(*v)).sum::<u32>();
+            assert!(lum(h) < lum(pal.accent), "{:?} to {h:?}", pal.accent);
+            assert_eq!(
+                push_ink(&pal, Style::Accent, true),
+                brightness(pal.on_accent, 0.93)
+            );
+            assert_eq!(push_ink(&pal, Style::Accent, false), pal.on_accent);
+            assert_eq!(push_ink(&pal, Style::Standard, true), pal.text);
         }
     }
 }
