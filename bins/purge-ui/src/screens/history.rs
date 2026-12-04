@@ -250,7 +250,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         label,
         Style::Subtle,
         Some(glyph::RELOAD),
-        page.can_check_interrupted(),
+        m.pages_idle(),
     );
 
     let top = content.y + super::BODY_TOP;
@@ -493,7 +493,7 @@ fn storage(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) -> f32 {
         drives.len() as f32 * 22.0 + (drives.len() - 1) as f32 * 3.0
     };
 
-    let busy = m.history.page.busy();
+    let idle = m.pages_idle();
     let review = page.review_button();
     let list = [
         (
@@ -501,14 +501,14 @@ fn storage(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) -> f32 {
             "Review eligible items",
             Style::Standard,
             Some(glyph::CLOCK),
-            review.enabled && !busy,
+            review.enabled && idle,
         ),
         (
             id("EmptyQuarantineButton"),
             purge_ui_model::vault::text::EMPTY_QUARANTINE,
             Style::Standard,
             Some(glyph::DELETE),
-            page.can_empty() && !busy,
+            page.can_empty() && idle,
         ),
         (
             id("OpenStorage"),
@@ -620,7 +620,12 @@ fn storage(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) -> f32 {
         );
         bx += bw + 8.0;
     }
-    if let Some(tip) = review.tooltip
+    let review_tip = if idle {
+        review.tooltip
+    } else {
+        Some(vte::REVIEW_WAIT)
+    };
+    if let Some(tip) = review_tip
         && let Some(c) = ui
             .ctls
             .iter_mut()
@@ -802,7 +807,8 @@ fn timeline_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, tips: &mut Vec<s
         ((area.w - Timeline::<SessionId>::width_for(0)) / timeline::MIN_COLUMN).floor() as usize;
     if whole > 0 && whole < columns {
         let width = Timeline::<SessionId>::width_for(whole);
-        area.x += (area.w - width) / 2.0;
+        let centred = area.x + (area.w - width) / 2.0;
+        area.x = (centred * ui.p.scale).round() / ui.p.scale;
         area.w = width;
     }
     let layout = v.hist.tl.layout(area);
@@ -1326,22 +1332,22 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
 
     // The actions, wrapping line by line (`.actions`).
     let mut buttons: Vec<(Id, String, Style, Option<&str>, bool)> = Vec::new();
-    let vault_idle = !q.page.busy();
+    let idle = m.pages_idle();
+    let delete_choice = q.page.delete_now_choice(&s.id);
     if s.interrupted {
-        let ok = !page.busy() && vault_idle;
         buttons.push((
             id("RecoverResume"),
             format!("{}\u{2026}", text::RESUME),
             Style::Accent,
             None,
-            ok,
+            idle,
         ));
         buttons.push((
             id("RecoverRollBack"),
             format!("{}\u{2026}", text::ROLL_BACK),
             Style::Standard,
             None,
-            ok,
+            idle,
         ));
     } else {
         if page.checked_count() > 0 {
@@ -1350,14 +1356,14 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
                 format!("{}\u{2026}", d.restore_selected_text),
                 Style::Accent,
                 Some(glyph::UNDO),
-                d.restore_selected_enabled && vault_idle,
+                d.restore_selected_enabled && idle,
             ));
             buttons.push((
                 id("RestoreAll"),
                 "Put back all\u{2026}".to_string(),
                 Style::Standard,
                 Some(glyph::UNDO),
-                d.restore_all_enabled && vault_idle,
+                d.restore_all_enabled && idle,
             ));
         } else {
             buttons.push((
@@ -1365,7 +1371,7 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
                 "Put back all\u{2026}".to_string(),
                 Style::Accent,
                 Some(glyph::UNDO),
-                d.restore_all_enabled && vault_idle,
+                d.restore_all_enabled && idle,
             ));
         }
         if d.show_items_visible {
@@ -1374,16 +1380,15 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
                 "Choose items\u{2026}".to_string(),
                 Style::Standard,
                 None,
-                d.show_items_enabled && vault_idle,
+                d.show_items_enabled && idle,
             ));
         }
-        let can_delete = q.page.batch(&s.id).is_some() && vault_idle && !page.busy();
         buttons.push((
             id("HDeleteNow"),
             "Delete now\u{2026}".to_string(),
             Style::Subtle,
             Some(glyph::DELETE),
-            can_delete,
+            delete_choice.is_some() && idle,
         ));
     }
     let mut bx = x;
@@ -1410,12 +1415,12 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
     if !s.interrupted
         && let (Some(f), Some(c)) = (
             q.flyout.as_ref().filter(|f| f.session == s.id),
-            q.page.delete_now_choice(&s.id),
+            delete_choice,
         )
     {
         y += 10.0;
         let fh = super::quarantine::delete_choice_h(ui, w, &c);
-        y = super::quarantine::delete_choice(ui, Rect::new(x, y, w, fh), f.also_backups, &c);
+        y = super::quarantine::delete_choice(ui, Rect::new(x, y, w, fh), f.also_backups, &c, idle);
     }
     y += 14.0;
     y - top

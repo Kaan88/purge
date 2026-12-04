@@ -66,7 +66,9 @@ the pointer), so the 150 DIP tiles with "Files 13 d · registry 147 d" are gone:
 deadline for putting back). The strip scrolls by the wheel, by a drag (which pans and never selects), by Earlier and
 Later (disabled when their end is in view) and by Left, Right, Home, End, Page Up and Page Down (which also choose a
 point). Walk steps `history-labels`, `history-long-title-tip`, `history-drag-pans`, `history-earlier-later`,
-`history-wheel`, `history-keys` and `history-tree` at 1360 x 860 and 1080 x 700.
+`history-wheel`, `history-keys` and `history-tree` at 1360 x 860 and 1080 x 700. The whole-label
+requirement holds at rest after initial layout, Earlier and Later paging, and keyboard reveals.
+It will hold after a wheel or drag gesture once the toolkit supports settling on a column edge.
 
 Open items for History
 

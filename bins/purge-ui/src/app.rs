@@ -2718,7 +2718,9 @@ impl PurgeApp {
         }
         pr.sel.cursor().hash(&mut h);
         self.view.list.offset.to_bits().hash(&mut h);
-        if let Some(layout) = self.view.hist.layout {
+        if self.model.page == Page::History
+            && let Some(layout) = self.view.hist.layout
+        {
             layout.shown.to_bits().hash(&mut h);
             layout.column_w.to_bits().hash(&mut h);
             (layout.can_earlier, layout.can_later).hash(&mut h);
@@ -3665,6 +3667,7 @@ impl PurgeApp {
         // The rows act on what they showed when drawn (`Ctl::key`), not on a place in a list
         // that an answer may have changed since.
         let key = self.key_of(Id(name, n as u32));
+        let idle = self.model.pages_idle();
         let h = &mut self.model.history;
         let q = &mut self.model.quarantine;
         match name {
@@ -3678,19 +3681,20 @@ impl PurgeApp {
             screens::history::VIEW if n > 0 => self.view.hist.list = n == 2,
             // "Delete now…" of the cleanup shown: the quarantine's own choice, opened under
             // its actions (it asks again in the Purge security prompt, as it always did).
-            "HDeleteNow" if !h.page.busy() && !q.page.busy() => {
-                if let Some(sel) = h.page.selected().map(|s| s.id.clone()) {
+            "HDeleteNow" if idle => {
+                if let Some(s) = h.page.selected().filter(|s| !s.interrupted)
+                    && q.page.delete_now_choice(&s.id).is_some()
+                {
                     q.flyout = match &q.flyout {
-                        Some(f) if f.session == sel => None,
-                        _ if q.page.delete_now_choice(&sel).is_some() => Some(DeleteFlyout {
-                            session: sel,
+                        Some(f) if f.session == s.id => None,
+                        _ => Some(DeleteFlyout {
+                            session: s.id.clone(),
                             also_backups: false,
                         }),
-                        _ => None,
                     };
                 }
             }
-            "ShowItems" if !q.page.busy() => {
+            "ShowItems" if idle => {
                 h.dismissed.clear();
                 let r = h.page.show_items();
                 h.take(r);
@@ -3708,17 +3712,17 @@ impl PurgeApp {
                     h.page.set_checked(op, !checked);
                 }
             }
-            "RestoreSelected" | "RestoreAll" if !q.page.busy() => {
+            "RestoreSelected" | "RestoreAll" if idle => {
                 h.dismissed.clear();
                 let r = h.page.restore(name == "RestoreAll");
                 h.take(r);
             }
-            "CheckInterrupted" => {
+            "CheckInterrupted" if idle => {
                 h.dismissed.clear();
                 let r = h.page.check_interrupted();
                 h.take(r);
             }
-            "RecoverResume" | "RecoverRollBack" if !q.page.busy() => {
+            "RecoverResume" | "RecoverRollBack" if idle => {
                 h.dismissed.clear();
                 let r = h.page.recover(name == "RecoverRollBack");
                 h.take(r);
@@ -3756,19 +3760,19 @@ impl PurgeApp {
                     }
                 }
             }
-            "VRestore" => {
+            "VRestore" if idle => {
                 if let Some(id) = q.selected.clone() {
                     let r = q.page.restore(&id);
                     q.take(r);
                 }
             }
-            "VChooseItems" => {
+            "VChooseItems" if idle => {
                 if let Some(id) = q.selected.clone() {
                     let r = q.page.show_items(&id);
                     q.take(r);
                 }
             }
-            "VDeleteNow" => {
+            "VDeleteNow" if idle => {
                 q.flyout = match (&q.flyout, q.selected.clone()) {
                     (Some(_), _) | (_, None) => None,
                     (None, Some(session)) => Some(DeleteFlyout {
@@ -3782,7 +3786,7 @@ impl PurgeApp {
                     f.also_backups = !f.also_backups;
                 }
             }
-            "FlyoutContinue" if self.model.page != Page::History || !h.page.busy() => {
+            "FlyoutContinue" if idle => {
                 if let Some(f) = q.flyout.take() {
                     let r = q.page.delete_now(&f.session, f.also_backups);
                     q.take(r);
@@ -3790,7 +3794,7 @@ impl PurgeApp {
             }
             "FlyoutCancel" => q.flyout = None,
             "ItemsClose" => q.page.close_items(),
-            "ItemDelete" => {
+            "ItemDelete" if idle => {
                 // `delete_item_now` checks the id is still one of the items shown.
                 if let Some(Key::Expiry(id)) = key {
                     let r = q.page.delete_item_now(id);
@@ -3798,12 +3802,12 @@ impl PurgeApp {
                 }
             }
             // M4-SETTINGS: everything the quarantine holds, through the broker's purge dialogs.
-            "EmptyQuarantineButton" => {
+            "EmptyQuarantineButton" if idle => {
                 q.flyout = None;
                 let r = q.page.empty_all();
                 q.take(r);
             }
-            "ReviewButton" | "BarReview" => {
+            "ReviewButton" | "BarReview" if idle => {
                 let r = q.page.review_expired();
                 q.take(r);
             }

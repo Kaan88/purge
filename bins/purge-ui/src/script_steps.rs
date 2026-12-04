@@ -295,6 +295,21 @@ fn history_end(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
     history_scroll(app, true);
 }
 
+/// The header button's centre hits the raw timeline layout, where the page clips it away.
+fn history_header_overlap(app: &PurgeApp) -> Result<(f32, f32), String> {
+    let button = app.ctl(id("CheckInterrupted")).ok_or("no header button")?;
+    let l = app.view.hist.layout.ok_or("no strip")?;
+    let (x, y) = (button.rect.cx(), button.rect.cy());
+    want(
+        !app.view.page_area.contains(x, y) && l.hit(x, y) != timeline::Hit::Nothing,
+        format!(
+            "the header centre ({x}, {y}) must hit the clipped strip {:?}",
+            l.strip
+        ),
+    )?;
+    Ok((x, y))
+}
+
 /// A step that only scrolls: a frame later the controls are where the next step clicks.
 fn scroll_step(name: &'static str, act: fn(&mut PurgeApp, &mut Cx<'_, ()>)) -> Step {
     Step {
@@ -2958,6 +2973,9 @@ pub fn steps() -> Vec<Step> {
                 let l = v.hist.layout.ok_or("no strip")?;
                 want(!l.can_later, "the strip stayed at its newest edge")?;
                 let room = (v.page_content - v.page_area.h).max(0.0);
+                if starts_collapsed(app) {
+                    want(room > 0.0, "the compact page must have room to scroll")?;
+                }
                 let moved = v.page_scroll.target();
                 want(
                     (moved - room.min(120.0)).abs() < 0.5,
@@ -3029,6 +3047,37 @@ pub fn steps() -> Vec<Step> {
         },
         scroll_step("history-delete-into-view", history_end),
         Step {
+            name: "history-delete-items-read",
+            act: |app, cx| {
+                app.click(cx, id("ShowItems"));
+            },
+            check: |app| {
+                has(app, "HTraceText")?;
+                Ok("the selected cleanup's items and watch summary are shown".into())
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "history-delete-item-ticked",
+            act: |app, cx| {
+                app.click(cx, Id("DItemTick", 1));
+            },
+            check: |app| {
+                // The watch summary and the wrapped restore actions give the wider window
+                // enough content below the strip to scroll it behind the header button.
+                want(
+                    app.model.history.page.checked_count() == 1,
+                    "one item ticked",
+                )?;
+                has(app, "RestoreSelected")?;
+                Ok("Put back selected and Put back all are offered".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        scroll_step("history-delete-actions-into-view", history_end),
+        Step {
             name: "history-delete-choice",
             act: |app, cx| {
                 app.click(cx, id("HDeleteNow"));
@@ -3076,12 +3125,53 @@ pub fn steps() -> Vec<Step> {
             settle: 500,
             early: false,
         },
-        scroll_step("history-end-with-delete-choice", history_end),
         Step {
-            name: "history-check-interrupted-at-end",
+            name: "history-end-with-delete-choice",
+            act: history_end,
+            check: |app| {
+                let choice = app
+                    .ctl(id("DeleteNowFlyout"))
+                    .ok_or("no delete choice")?
+                    .rect;
+                let cancel = app.ctl(id("FlyoutCancel")).ok_or("no Cancel button")?.rect;
+                want(
+                    cancel.w > 0.0
+                        && cancel.h == crate::ui::BUTTON_H
+                        && a11y::clip(cancel, choice) == Some(cancel),
+                    format!("Cancel {cancel:?} must be fully inside the choice {choice:?}"),
+                )?;
+                Ok("Cancel fits inside the delete choice".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-strip-behind-header",
+            act: |app, _| {
+                if let Some(button) = app.ctl(id("CheckInterrupted")).map(|c| c.rect)
+                    && let Some(l) = app.view.hist.layout
+                {
+                    let v = &mut app.view;
+                    let to = v.page_scroll.target() + l.strip.cy() - button.cy();
+                    v.page_scroll.jump_to(to, v.page_content, v.page_area.h);
+                }
+            },
+            check: |app| {
+                let (x, y) = history_header_overlap(app)?;
+                Ok(format!(
+                    "the raw strip overlaps the button centre at ({x}, {y})"
+                ))
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-check-interrupted-over-strip",
             act: |app, cx| {
-                if app.model.quarantine.flyout.is_some() {
-                    app.click(cx, id("CheckInterrupted"));
+                if app.model.quarantine.flyout.is_some()
+                    && let Ok((x, y)) = history_header_overlap(app)
+                {
+                    app.click_at(cx, x, y);
                 }
             },
             check: |app| {

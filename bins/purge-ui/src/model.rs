@@ -1041,6 +1041,11 @@ pub const SELECT_FIRST: &str = "Select a program first.";
 pub const STILL_RUNNING: &str = "An uninstall is still running. Try again when it has finished.";
 
 impl Model {
+    /// History and Quarantine share the broker, so either page's pending action blocks new ones.
+    pub fn pages_idle(&self) -> bool {
+        !self.history.page.busy() && !self.quarantine.page.busy()
+    }
+
     pub fn new(prefs: Prefs, programs: Programs, sample: bool) -> Model {
         let mut flow = crate::flow::Flow::new();
         flow.page.set_start_values(prefs.start_values(sample));

@@ -20,6 +20,7 @@ use crate::view::View;
 
 const ROW_H: f32 = 62.0;
 const ITEM_H: f32 = 50.0;
+const DELETE_CHOICE_GAP: f32 = 8.0;
 
 /// The colour that says how long a cleanup has left: the same in its ring and in its volume's bar.
 pub(super) fn days_ink(ui: &Ui, days_left: i32) -> Rgb {
@@ -62,6 +63,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let w = right - left;
 
     let y = content.y + super::HEAD_CY;
+    let idle = m.pages_idle();
     let review = page.review_button();
     let can_empty = page.can_empty();
     let list = [
@@ -70,18 +72,23 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             text::REVIEW_AND_DELETE,
             Style::Standard,
             Some(glyph::DELETE),
-            review.enabled,
+            review.enabled && idle,
         ),
         (
             id("EmptyQuarantineButton"),
             text::EMPTY_QUARANTINE,
             Style::Standard,
             None,
-            can_empty,
+            can_empty && idle,
         ),
     ];
     let bx = ui.buttons_right(right, y - BUTTON_H / 2.0, &list);
-    if let Some(tip) = review.tooltip
+    let review_tip = if idle {
+        review.tooltip
+    } else {
+        Some(text::REVIEW_WAIT)
+    };
+    if let Some(tip) = review_tip
         && let Some(c) = ui
             .ctls
             .iter_mut()
@@ -124,8 +131,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             Some(VaultBarAction::OpenHistory) => {
                 vec![(id("BarOpenHistory"), VaultBarAction::OpenHistory.text())]
             }
-            Some(VaultBarAction::Review) => vec![(id("BarReview"), VaultBarAction::Review.text())],
-            None => Vec::new(),
+            // This toolkit pin has no disabled InfoBar action. Keep the notice visible.
+            Some(VaultBarAction::Review) if idle => {
+                vec![(id("BarReview"), VaultBarAction::Review.text())]
+            }
+            _ => Vec::new(),
         };
         y = model_bars::bar(ui, host, left, y, w, &bar, None, &actions) + 8.0;
     }
@@ -513,6 +523,8 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let Some(row) = page.batch_row(at) else {
         return;
     };
+    let idle = m.pages_idle();
+    let can_act = row.can_act && idle;
     let view = r.inset(1.0);
     let flyout = q.flyout.as_ref().filter(|f| f.session == b.id);
     let choice = page.delete_now_choice(&b.id);
@@ -582,7 +594,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         row.restore_text,
         Style::Accent,
         Some(glyph::UNDO),
-        row.can_act,
+        can_act,
     );
     bx += restore_w + 8.0;
     if row.delete_visible {
@@ -594,7 +606,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             label,
             Style::Standard,
             None,
-            row.can_act,
+            can_act,
         );
         ui.say_whole("Delete what this cleanup still holds now");
         bx += dw + 8.0;
@@ -609,7 +621,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 label,
                 Style::Subtle,
                 None,
-                row.can_act,
+                can_act,
             );
             ui.say_whole("Choose items to delete now");
         } else {
@@ -620,7 +632,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 label,
                 Style::Subtle,
                 None,
-                row.can_act,
+                can_act,
             );
             ui.say_whole("Choose items to delete now");
         }
@@ -628,7 +640,13 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     y += BUTTON_H + 12.0;
 
     if let (Some(f), Some(c)) = (flyout, &choice) {
-        y = delete_choice(ui, Rect::new(x, y, w, flyout_h - 14.0), f.also_backups, c) + 14.0;
+        y = delete_choice(
+            ui,
+            Rect::new(x, y, w, flyout_h - 14.0),
+            f.also_backups,
+            c,
+            idle,
+        ) + 14.0;
     }
 
     ui.link(
@@ -703,6 +721,13 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     );
 }
 
+/// The button widths in the choice and whether Cancel needs its own row.
+fn delete_choice_buttons(ui: &mut Ui, w: f32) -> (f32, f32, bool) {
+    let gw = ui.button_w(text::CONTINUE_TO_PROMPT, None).min(w);
+    let cw = ui.button_w("Cancel", None).min(w);
+    (gw, cw, gw + DELETE_CHOICE_GAP + cw > w)
+}
+
 /// The height of the "Delete now" choice drawn `w` wide.
 pub(super) fn delete_choice_h(
     ui: &mut Ui,
@@ -717,7 +742,13 @@ pub(super) fn delete_choice_h(
     } else {
         0.0
     };
-    28.0 + intro + 12.0 + also + BUTTON_H
+    let (_, _, wraps) = delete_choice_buttons(ui, w - 28.0);
+    let buttons = if wraps {
+        2.0 * BUTTON_H + DELETE_CHOICE_GAP
+    } else {
+        BUTTON_H
+    };
+    28.0 + intro + 12.0 + also + buttons
 }
 
 /// The "Delete now" choice (the WinUI flyout), under the cleanup's buttons: what it deletes, the
@@ -727,6 +758,7 @@ pub(super) fn delete_choice(
     r: Rect,
     also: bool,
     c: &purge_ui_model::vault::DeleteNowChoice,
+    idle: bool,
 ) -> f32 {
     let pal = ui.pal;
     ui.p.frame(r, 6.0, pal.page, pal.popup_line);
@@ -764,19 +796,23 @@ pub(super) fn delete_choice(
     } else {
         c.can_continue_unticked
     };
-    let gw = ui.button_w(text::CONTINUE_TO_PROMPT, None);
+    let (gw, cw, wraps) = delete_choice_buttons(ui, w);
     ui.button(
         id("FlyoutContinue"),
         Rect::new(x, y, gw, BUTTON_H),
         text::CONTINUE_TO_PROMPT,
         Style::Accent,
         None,
-        can,
+        can && idle,
     );
-    let cw = ui.button_w("Cancel", None);
+    let (cancel_x, cancel_y) = if wraps {
+        (x, y + BUTTON_H + DELETE_CHOICE_GAP)
+    } else {
+        (x + gw + DELETE_CHOICE_GAP, y)
+    };
     ui.button(
         id("FlyoutCancel"),
-        Rect::new(x + gw + 8.0, y, cw, BUTTON_H),
+        Rect::new(cancel_x, cancel_y, cw, BUTTON_H),
         "Cancel",
         Style::Standard,
         None,
@@ -799,7 +835,7 @@ fn item_row(ui: &mut Ui, m: &Model, r: Rect, k: usize, item: &VaultItem, view: R
             label,
             Style::Standard,
             None,
-            page.items_can_act(),
+            page.items_can_act() && m.pages_idle(),
         );
         ui.say_whole(&item.delete_label());
         ui.key(did, Key::Expiry(item.expiry_id));
