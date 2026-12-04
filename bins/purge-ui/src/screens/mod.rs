@@ -22,7 +22,9 @@ use crate::ui::{BUTTON_H, Id, Role, Style, Ui, id, within};
 use crate::view::{DD_ALL, DD_RESTORE, View};
 
 pub(crate) mod assist;
+mod footprint;
 mod history;
+mod intake;
 mod leftovers;
 // UI-PAGES2: the bars of the History and Quarantine models.
 mod model_bars;
@@ -48,9 +50,11 @@ pub const BODY_TOP: f32 = 14.0 + 40.0 + 10.0;
 /// What the strip says at its right whenever the window shows the sample data.
 pub const SAMPLE_NOTICE: &str = "Sample data \u{b7} changes stay in this demo";
 
+pub use footprint::{REST as TILE_REST, TILE};
 pub use pipeline::IDLE_TEXT;
-pub use programs::FORCE_PATH;
 pub use programs::TAB_IDS as TAB_NAMES;
+pub use programs::{DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE};
+pub use programs::{SORT_IDS as SORT_NAMES, SORT_KEYS as SORT_COLUMN_KEYS};
 pub use settings::{AFTER_TITLES, KEEP_NONE, SECTIONS, baseline_line, section_id, swatch_id};
 
 /// The tab of the Programs page a control is, if it is one.
@@ -90,6 +94,9 @@ pub fn search_live(m: &Model, v: &View) -> bool {
         && m.assist.dialog.is_none()
         && v.palette.is_none()
         && v.dds.open().is_none()
+        && v.menu.is_none()
+        && v.pmodal.is_none()
+        && !v.file_hover.is_hovering()
 }
 
 /// The content card: everything right of the sidebar and under the title row.
@@ -286,6 +293,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
             programs::force_dialog(ui, m, v);
         } else if m.assist.dialog.is_some() && v.palette.is_none() {
             assist::dialog(ui, &m.assist, &mut v.assist);
+        } else if v.pmodal.is_some() && m.page == Page::Programs {
+            // Programs step 3: Selected programs, the dropped-target sheet, a list to inspect.
+            intake::modal(ui, m, v, content);
         }
     }
     if m.flow.dialog_open() || v.palette.is_some() {
@@ -327,9 +337,17 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
             draw_dropdown_menu_animated(ui.p, &pal, ui.cx.anim(), (dd, "menu"), d, window);
         }
     }
+    // Programs step 3: the open menu, over everything but a toast.
+    intake::menu(ui, v);
     if let Some(toast) = &v.toast {
         let t = ui.cx.anim().toggle("toast", true, fluent::ENTER);
         Bubble::toast(ui.p, &toast.text, content).draw_presence(ui.p, &pal, t);
+    }
+
+    // The drop overlay (TK-13): the whole window, title row included, while files are dragged
+    // over it and nothing is open over the page.
+    if !m.flow.dialog_open() && m.assist.dialog.is_none() && v.pmodal.is_none() {
+        intake::veil(ui, v);
     }
 
     // The search field's edit menu (right click, Shift+F10), last, over everything (AGENTS
@@ -358,6 +376,7 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, flow: bool, flow_bo
     v.page_area = Rect::default();
     if m.page != Page::Programs {
         v.list.area = Rect::default();
+        v.details_area = Rect::default();
     }
     card(ui, content, lk.radius.min(10.0));
     v.shell.band = lk.wash && !ui.hc;

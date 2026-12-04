@@ -30,16 +30,19 @@ pub enum Pane {
     AssistCards,
     /// The assistant's dialog body (`AssistView::modal`).
     AssistModal,
+    /// The Programs page's details pane (`View::details_scroll`).
+    Details,
 }
 
 impl Pane {
-    pub const ALL: [Pane; 6] = [
+    pub const ALL: [Pane; 7] = [
         Pane::Programs,
         Pane::Left,
         Pane::Page,
         Pane::Confirm,
         Pane::AssistCards,
         Pane::AssistModal,
+        Pane::Details,
     ];
 
     fn index(self) -> usize {
@@ -55,6 +58,7 @@ impl Pane {
             Pane::Confirm => "purge.bar.confirm",
             Pane::AssistCards => "purge.bar.assist-cards",
             Pane::AssistModal => "purge.bar.assist-modal",
+            Pane::Details => "purge.bar.details",
         }
     }
 }
@@ -74,7 +78,7 @@ pub struct Drawn {
 /// The pointers of the panes' bars, one each.
 #[derive(Clone, Debug)]
 pub struct Pointers {
-    each: [BarPointer; 6],
+    each: [BarPointer; 7],
 }
 
 impl Default for Pointers {
@@ -99,7 +103,7 @@ impl Pointers {
     }
 
     /// Which panes' bars to draw active (hovered or held), by [`Pane::ALL`]'s order.
-    pub fn active(&self) -> [bool; 6] {
+    pub fn active(&self) -> [bool; 7] {
         self.each.map(|p| p.active().0)
     }
 
@@ -155,7 +159,7 @@ mod tests {
             ptr.deadline()
                 .is_some_and(|d| d >= now + Duration::from_millis(200))
         );
-        assert_eq!(p.active(), [false, true, false, false, false, false]);
+        assert_eq!(p.active(), [false, true, false, false, false, false, false]);
         assert!(p.cancel());
         assert!(p.get(Pane::Left).held().is_none());
         assert!(!p.cancel(), "nothing left to let go");

@@ -622,8 +622,15 @@ fn ticking_several_shows_the_count_and_uninstalls_them_in_list_order() {
     assert_eq!(m.view().selected_count, "2 selected · 1 hidden by filter");
     assert_eq!(m.hidden_count(), 1);
     let targets = m.targets();
-    let named: Vec<(&str, bool)> = targets.iter().map(|t| (t.name.as_str(), t.hidden)).collect();
-    assert_eq!(named, [("User Tool", false), ("Beta", true)], "shown first, then hidden");
+    let named: Vec<(&str, bool)> = targets
+        .iter()
+        .map(|t| (t.name.as_str(), t.hidden))
+        .collect();
+    assert_eq!(
+        named,
+        [("User Tool", false), ("Beta", true)],
+        "shown first, then hidden"
+    );
     let out = m.run_command(ProgramCommand::Uninstall);
     assert_eq!(
         out,
@@ -1135,7 +1142,12 @@ fn sized() -> (ProgramsModel, u64) {
     (m, generation)
 }
 
-fn forecast(key: &str, verdict: ForecastVerdict, bytes: Option<i64>, what: &str) -> LeftoverForecast {
+fn forecast(
+    key: &str,
+    verdict: ForecastVerdict,
+    bytes: Option<i64>,
+    what: &str,
+) -> LeftoverForecast {
     LeftoverForecast {
         program_id: pid(key),
         verdict,
@@ -1193,7 +1205,10 @@ fn uninstall_waits_for_a_tick_and_unticking_a_hidden_target_recounts() {
     let (mut m, _) = page();
     m.inspect(&pid("Beta"));
     let v = m.view();
-    assert!(!v.commands.uninstall_enabled, "nothing ticked: Uninstall is off");
+    assert!(
+        !v.commands.uninstall_enabled,
+        "nothing ticked: Uninstall is off"
+    );
     assert_eq!(v.selected_count, "");
     m.on_selection_changed(&[pid("Beta"), pid("User")], &[]);
     m.set_search("user");
@@ -1226,8 +1241,18 @@ fn clear_filters_returns_to_the_plain_apps_list() {
 fn the_chip_says_the_forecast_or_why_there_is_none() {
     let (mut m, _) = sized();
     m.on_forecasts(Ok(vec![
-        forecast("Firefox", ForecastVerdict::Some, Some(2_254_857_830), "profile"),
-        forecast("Beta", ForecastVerdict::Large, Some(6_442_450_944), "WSL data"),
+        forecast(
+            "Firefox",
+            ForecastVerdict::Some,
+            Some(2_254_857_830),
+            "profile",
+        ),
+        forecast(
+            "Beta",
+            ForecastVerdict::Large,
+            Some(6_442_450_944),
+            "WSL data",
+        ),
         forecast("Alpha", ForecastVerdict::Clean, None, ""),
     ]));
     let chip = |key: &str| m.row(&pid(key)).expect("a row").leftover_chip();
@@ -1290,7 +1315,10 @@ fn the_checklist_has_state_words_short_figures_and_a_basis() {
     assert_eq!(d.basis, "no record");
     assert_eq!(d.expects.len(), 1);
     assert_eq!(d.expects[0].state, page::ExpectState::Note);
-    assert_eq!(d.expects[0].accessible, format!("Note: {}", d.expects[0].text));
+    assert_eq!(
+        d.expects[0].accessible,
+        format!("Note: {}", d.expects[0].text)
+    );
     assert_eq!(d.size_fact, "Not measured · 64-bit");
     assert!(d.locations.is_empty());
 }
@@ -1309,7 +1337,12 @@ fn the_footprint_tiles_measured_programs_largest_first_and_lists_unknown_sizes_a
     // alpha's 1 KB is under the share for a tile of its own, but alone it keeps one.
     assert_eq!(
         names,
-        ["Beta", "Mozilla Firefox", "Mozilla Maintenance Service", "alpha"]
+        [
+            "Beta",
+            "Mozilla Firefox",
+            "Mozilla Maintenance Service",
+            "alpha"
+        ]
     );
     assert_eq!(f.rest, None);
     assert_eq!(f.unknown.len(), 1);

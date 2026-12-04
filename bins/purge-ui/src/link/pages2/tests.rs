@@ -224,6 +224,8 @@ fn the_history_pages_broker_calls_go_to_its_session_and_their_answers_come_back(
     until(&mut link, &mut model, |m| {
         !m.history.page.sessions().is_empty()
     });
+    // Programs read the quarantine's index too (its header, step 3): what it holds now.
+    let held = model.quarantine.page.batches().len();
     // As if the page's launch had ended with this session; no broker is ever started here.
     link.mode = Mode::Live;
     let (client, asked) = fake_broker(link.sink.clone());
@@ -251,8 +253,9 @@ fn the_history_pages_broker_calls_go_to_its_session_and_their_answers_come_back(
     assert!(asked.contains(&"history.get".to_string()), "{asked:?}");
     assert!(asked.contains(&"undo.run".to_string()), "{asked:?}");
     assert!(link.broker.launching.is_none(), "nothing was launched");
-    assert!(
-        model.quarantine.page.batches().is_empty(),
+    assert_eq!(
+        model.quarantine.page.batches().len(),
+        held,
         "Quarantine untouched"
     );
 }

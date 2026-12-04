@@ -177,8 +177,7 @@ pub mod text {
         format!("{n} items were dropped. Drop one program, folder or shortcut at a time.")
     }
     /// A web link.
-    pub const LINK: &str =
-        "This is a web link. Purge does not open links; drop a program, a folder or a shortcut to one.";
+    pub const LINK: &str = "This is a web link. Purge does not open links; drop a program, a folder or a shortcut to one.";
     /// Gone.
     pub const MISSING: &str = "This item is not there any more. Nothing was scanned.";
     /// A shortcut whose target is not a path.
@@ -189,12 +188,11 @@ pub mod text {
     pub const TARGET_MISSING: &str =
         "The shortcut points to something that is not there any more. Nothing was scanned.";
     /// A file that is not a program.
-    pub const NOT_A_PROGRAM: &str = "This is a file, not a program. Drop the program's own file or its folder.";
+    pub const NOT_A_PROGRAM: &str =
+        "This is a file, not a program. Drop the program's own file or its folder.";
     /// A broad folder.
     pub fn broad(folder: &str) -> String {
-        format!(
-            "{folder} holds more than one program. Choose the program's own folder to scan."
-        )
+        format!("{folder} holds more than one program. Choose the program's own folder to scan.")
     }
     /// A registered program.
     pub fn registered(name: &str) -> String {
@@ -212,7 +210,8 @@ pub fn plan(paths: &[String], fs: &dyn DropFs, programs: &[KnownProgram]) -> Opt
     let dropped = first.clone();
     let dropped_name = last_part(&dropped).to_owned();
     let lower = dropped.to_ascii_lowercase();
-    let is_url = lower.starts_with("http:") || lower.starts_with("https:") || lower.ends_with(".url");
+    let is_url =
+        lower.starts_with("http:") || lower.starts_with("https:") || lower.ends_with(".url");
     let exists = if is_url { None } else { fs.kind(&dropped) };
     let kind = if is_url {
         DroppedKind::Link
@@ -462,7 +461,11 @@ mod tests {
 
     fn programs() -> Vec<KnownProgram> {
         vec![
-            known("Firefox", "Mozilla Firefox", Some(r"C:\Program Files\Mozilla Firefox\")),
+            known(
+                "Firefox",
+                "Mozilla Firefox",
+                Some(r"C:\Program Files\Mozilla Firefox\"),
+            ),
             known("Odd", "Odd Tool", Some(r"C:\Program Files")),
             known("NoLoc", "No Location", None),
         ]
@@ -518,7 +521,11 @@ mod tests {
     #[test]
     fn several_owners_need_a_choice() {
         let mut list = programs();
-        list.push(known("Firefox2", "Firefox Helper", Some(r"C:\Program Files\Mozilla Firefox")));
+        list.push(known(
+            "Firefox2",
+            "Firefox Helper",
+            Some(r"C:\Program Files\Mozilla Firefox"),
+        ));
         let exe = r"C:\Program Files\Mozilla Firefox\firefox.exe";
         let mut p = plan(&[exe.into()], &Fs::new().file(exe), &list).expect("a plan");
         let IntakeMatch::Several(owners) = &p.matched else {
@@ -548,7 +555,9 @@ mod tests {
             assert_eq!(p.folder, None, "{exe}");
             assert!(!p.can_continue(), "{exe}");
             assert!(
-                p.problem.as_deref().is_some_and(|s| s.contains("Choose the program's own folder")),
+                p.problem
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Choose the program's own folder")),
                 "{exe}: {:?}",
                 p.problem
             );

@@ -10,11 +10,11 @@ use mdshared_ui::gfx::{Gfx, Rect};
 use mdshared_ui::palette::Palette as CommandPalette;
 use mdshared_ui::rows::Rows;
 use mdshared_ui::scroll::SmoothScroll;
-use mdshared_ui::table::{self, Align, Column, Table};
+use mdshared_ui::table::{Align, Column, Table};
 use mdshared_ui::textfield::{EditLabels, FieldArea, FieldInput, TextField};
 
 use crate::look::ThemeChoice;
-use crate::model::{Model, Page, SortKey};
+use crate::model::{Model, Page};
 use crate::transition::PageSwitch;
 use crate::ui::{Ctl, Id};
 
@@ -33,6 +33,9 @@ pub struct ListView {
     pub bar_held: bool,
     /// The row under the pointer.
     pub hot: Option<usize>,
+    /// What scrolls above the first row: the "Needs attention" group and the list's label
+    /// (Programs step 3). The rows start this far down the content.
+    pub lead: f32,
 }
 
 impl ListView {
@@ -46,21 +49,38 @@ impl ListView {
             bar: None,
             bar_held: false,
             hot: None,
+            lead: 0.0,
         }
     }
 
     pub fn content(&self) -> f32 {
-        self.count as f32 * self.row_h
+        self.lead + self.count as f32 * self.row_h
     }
 
-    /// The rows as the last frame drew them.
+    /// The rows as the last frame drew them: their scroll is the list's less the lead, so a row's
+    /// rectangle and the row under a point are where the frame drew them.
     pub fn rows(&self) -> Rows {
         Rows {
             row_h: self.row_h,
             view: self.area.h,
             count: self.count,
-            scroll: self.offset,
+            scroll: self.offset - self.lead,
         }
+    }
+
+    /// The rows the viewport shows, with the lead above them.
+    pub fn visible(&self) -> std::ops::Range<usize> {
+        if self.count == 0 || self.row_h <= 0.0 {
+            return 0..0;
+        }
+        let top = (self.offset - self.lead).max(0.0);
+        let bottom = self.offset + self.area.h - self.lead;
+        if bottom <= 0.0 {
+            return 0..0;
+        }
+        let first = ((top / self.row_h).floor() as usize).min(self.count);
+        let end = ((bottom / self.row_h).ceil() as usize).clamp(first, self.count);
+        first..end
     }
 
     /// The rows where the scroll is going, for the keys: a second arrow press while the list
@@ -84,7 +104,16 @@ impl ListView {
     }
 
     pub fn reveal(&mut self, row: usize) {
-        let to = self.rows_at_target().reveal(row);
+        let top = self.lead + row as f32 * self.row_h;
+        let bottom = top + self.row_h;
+        let now = self.scroll.target();
+        let to = if top < now {
+            top
+        } else if bottom > now + self.area.h {
+            bottom - self.area.h
+        } else {
+            now
+        };
         self.scroll.scroll_to(to, self.content(), self.area.h);
     }
 
@@ -95,7 +124,6 @@ impl ListView {
 
 /// The drop-downs. Each holds indices; the model holds what they mean.
 pub struct Dropdowns {
-    pub sort: Dropdown<usize>,
     pub restore: Dropdown<usize>,
     /// M4-SETTINGS: where the restore-point box starts, and scan or ask.
     pub pref_restore: Dropdown<usize>,
@@ -105,7 +133,6 @@ pub struct Dropdowns {
 /// The id of the programs table's check column (the other columns' ids are the sort keys').
 pub const CHECK_COLUMN: u32 = 5;
 
-pub const DD_SORT: Id = Id("SortButton", 0);
 /// The segmented row of Theme: each option is `Id(name, n)`, n from 1 in
 /// [`crate::look::Choice::ALL`] order, in a radio group named by `name` (the AutomationId the
 /// drop-down had).
@@ -114,7 +141,7 @@ pub const DD_RESTORE: Id = Id("RestorePointBox", 0);
 // M4-SETTINGS.
 pub const DD_PREF_RESTORE: Id = Id("PrefRestorePoint", 0);
 pub const DD_AFTER: Id = Id("PrefAfterUninstall", 0);
-pub const DD_ALL: [Id; 4] = [DD_PREF_RESTORE, DD_AFTER, DD_SORT, DD_RESTORE];
+pub const DD_ALL: [Id; 3] = [DD_PREF_RESTORE, DD_AFTER, DD_RESTORE];
 
 pub const RESTORE_MODES: [&str; 3] = ["Off", "High-risk changes only (default)", "Always"];
 
@@ -122,10 +149,6 @@ impl Dropdowns {
     fn new() -> Dropdowns {
         let of = |labels: Vec<String>| Dropdown::new(labels.into_iter().enumerate(), 0);
         Dropdowns {
-            sort: of(SortKey::ALL
-                .iter()
-                .map(|s| format!("Sort: {}", s.title()))
-                .collect()),
             restore: of(RESTORE_MODES.iter().map(|s| s.to_string()).collect()),
             pref_restore: of(RESTORE_MODES.iter().map(|s| s.to_string()).collect()),
             after: of(crate::screens::AFTER_TITLES
@@ -137,7 +160,6 @@ impl Dropdowns {
 
     pub fn get(&mut self, id: Id) -> Option<&mut Dropdown<usize>> {
         match id {
-            DD_SORT => Some(&mut self.sort),
             DD_RESTORE => Some(&mut self.restore),
             DD_PREF_RESTORE => Some(&mut self.pref_restore),
             DD_AFTER => Some(&mut self.after),
@@ -148,7 +170,6 @@ impl Dropdowns {
     /// The drop-down `id`, to read.
     pub fn get_ref(&self, id: Id) -> Option<&Dropdown<usize>> {
         match id {
-            DD_SORT => Some(&self.sort),
             DD_RESTORE => Some(&self.restore),
             DD_PREF_RESTORE => Some(&self.pref_restore),
             DD_AFTER => Some(&self.after),
@@ -159,7 +180,6 @@ impl Dropdowns {
     /// The drop-down whose menu is open, if any.
     pub fn open(&self) -> Option<Id> {
         [
-            (DD_SORT, &self.sort),
             (DD_RESTORE, &self.restore),
             (DD_PREF_RESTORE, &self.pref_restore),
             (DD_AFTER, &self.after),
@@ -176,7 +196,6 @@ impl Dropdowns {
                 d.select(i);
             }
         };
-        set(&mut self.sort, m.programs.sort.index());
         set(&mut self.restore, m.flow_restore_index());
         set(
             &mut self.pref_restore,
@@ -197,6 +216,60 @@ pub const EDIT_LABELS: EditLabels = EditLabels::ENGLISH;
 /// The timer of the folder field of a forced removal (M4 F2), as [`SEARCH_TIMER`] is the search
 /// field's.
 pub const FORCE_PATH_TIMER: &str = "purge.force-path-field";
+
+/// Which of the Programs page's menus is open (TK-15 glyph rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKind {
+    /// The page's More: Force remove a folder, Refresh, Record now, and the sort.
+    PageMore,
+    /// The details pane's More: the web, the uninstall command, Force remove.
+    DetailMore,
+    /// Filter: the three filters and Clear all.
+    Filter,
+}
+
+/// An open menu of the Programs page: the toolkit's menu, its kind and the button it hangs from
+/// (which gets the keyboard back when it closes).
+pub struct PageMenu {
+    pub kind: MenuKind,
+    pub menu: mdshared_ui::menu::Menu<u32>,
+    pub anchor: Id,
+}
+
+/// What is open over the Programs page: a dialog or a sheet of its own.
+pub enum ProgramsModal {
+    /// "Selected programs": every ticked program by name.
+    Selected,
+    /// The dropped-target sheet (or Scan a folder...).
+    Drop(Box<purge_ui_model::programs::intake::DropPlan>),
+    /// A list of programs to inspect: the Footprint's smaller programs or unknown sizes.
+    Programs {
+        title: String,
+        ids: Vec<purge_model::ProgramId>,
+    },
+}
+
+impl ProgramsModal {
+    /// The dialog's name, its visible heading.
+    pub fn title(&self) -> String {
+        match self {
+            ProgramsModal::Selected => {
+                purge_ui_model::programs::overview::dialog::TITLE.to_string()
+            }
+            ProgramsModal::Drop(p) => p.heading.to_string(),
+            ProgramsModal::Programs { title, .. } => title.clone(),
+        }
+    }
+
+    /// Where the keyboard starts in it.
+    pub fn start(&self) -> Id {
+        match self {
+            ProgramsModal::Selected => Id("SelectedBack", 0),
+            ProgramsModal::Drop(_) => Id("SheetCancel", 0),
+            ProgramsModal::Programs { .. } => Id("ListClose", 0),
+        }
+    }
+}
 
 /// What the last frame drew of the shell (`View::shell`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -312,19 +385,33 @@ pub struct View {
     pub confirm_content: f32,
     /// The launch marker: ms from the start of `main` to the first frame drawn.
     pub first_frame_ms: Option<f64>,
+    /// Programs step 3: the open menu.
+    pub menu: Option<PageMenu>,
+    /// What is open over the Programs page.
+    pub pmodal: Option<ProgramsModal>,
+    /// The Footprint view (else the list).
+    pub footprint: bool,
+    /// The files dragged over the window (TK-13), and what the overlay says of the first.
+    pub file_hover: mdshared_ui::dnd::FileHover,
+    pub drag_target: Option<(String, Option<String>)>,
+    /// The files dropped since the last frame took them.
+    pub dropped: Vec<std::path::PathBuf>,
+    /// The Footprint's tiles as drawn, in size order, for the arrows.
+    pub tiles: Vec<Rect>,
+    /// The details pane's own scroll, its viewport and its content's height.
+    pub details_scroll: SmoothScroll,
+    pub details_area: Rect,
+    pub details_content: f32,
+    /// The list's columns are the compact set (no Installed).
+    pub table_compact: bool,
+    /// The details pane is drawn (the list takes the width at a narrow window with nothing
+    /// inspected).
+    pub pane_shown: bool,
 }
 
 impl View {
     pub fn new() -> View {
-        let table = Table::new(vec![
-            // The selection's tick box (the toolkit's check column), then the program's icon.
-            table::check_column(CHECK_COLUMN),
-            Column::new(0, "", 36.0).min(36.0).unsortable().fixed(),
-            Column::new(1, "Name", 220.0).min(160.0).flex(1.0),
-            Column::new(2, "Size", 100.0).align(Align::Right).fixed(),
-            Column::new(3, "Expected leftovers", 214.0).fixed(),
-            Column::new(4, "Installed", 108.0).fixed(),
-        ]);
+        let table = program_table(false);
         View {
             assist: crate::screens::assist::AssistView::default(),
             search: TextField::new(),
@@ -379,17 +466,42 @@ impl View {
             confirm_area: Rect::default(),
             confirm_content: 0.0,
             first_frame_ms: None,
+            menu: None,
+            pmodal: None,
+            footprint: false,
+            file_hover: mdshared_ui::dnd::FileHover::new(),
+            drag_target: None,
+            dropped: Vec::new(),
+            tiles: Vec::new(),
+            details_scroll: SmoothScroll::new(),
+            details_area: Rect::default(),
+            details_content: 0.0,
+            table_compact: false,
+            pane_shown: true,
         }
     }
 }
 
-/// The table's column for a sort key.
-pub fn column_of(key: SortKey) -> u32 {
-    match key {
-        // Publisher has no column: the Name column (its second line) shows the arrow.
-        SortKey::Name | SortKey::Publisher => 1,
-        SortKey::Size => 2,
-        SortKey::Junk => 3,
-        SortKey::Date => 4,
+/// The list's columns (mockup rev 4 `.cols`): the tick 38, the icon 36, the name the rest (at
+/// least 150), Size 104, Expected leftovers 148 and Installed 96; `compact` (the container 900
+/// wide or less) is 38, 36, the name (at least 120), 84 and 132, with no Installed.
+pub fn program_table(compact: bool) -> Table {
+    let mut cols = vec![
+        Column::new(CHECK_COLUMN, "", 38.0)
+            .min(38.0)
+            .unsortable()
+            .fixed(),
+        Column::new(0, "", 36.0).min(36.0).unsortable().fixed(),
+        Column::new(1, "Name", 220.0)
+            .min(if compact { 120.0 } else { 150.0 })
+            .flex(1.0),
+        Column::new(2, "Size", if compact { 84.0 } else { 104.0 })
+            .align(Align::Right)
+            .fixed(),
+        Column::new(3, "Expected leftovers", if compact { 132.0 } else { 148.0 }).fixed(),
+    ];
+    if !compact {
+        cols.push(Column::new(4, "Installed", 96.0).fixed());
     }
+    Table::new(cols)
 }

@@ -296,9 +296,12 @@ pub struct Ui<'a, 'p, 'c> {
     /// The scrollbars this frame draws, for the pointer (`bars`).
     pub bars: Vec<crate::bars::Drawn>,
     /// Which panes' bars are hovered or held, by `bars::Pane::ALL`'s order.
-    pub bar_active: [bool; 6],
+    pub bar_active: [bool; 7],
     /// The page this frame draws.
     pub page: crate::model::Page,
+    /// While set, the controls declared take the pointer only inside it: the viewport of a
+    /// scrolled pane (DESIGN_1_0 "Input and access": targets are clipped to the painted view).
+    pub hit_clip: Option<Rect>,
 }
 
 impl Ui<'_, '_, '_> {
@@ -353,6 +356,10 @@ impl Ui<'_, '_, '_> {
     /// Declares a control: it takes the pointer where `rect` is, and the keyboard when
     /// `focusable`.
     pub fn reg(&mut self, id: Id, rect: Rect, role: Role, label: &str, focusable: bool) {
+        let rect = match self.hit_clip {
+            Some(c) => within(rect, c),
+            None => rect,
+        };
         if focusable {
             if self.modal {
                 self.focus.add_in(SCOPE, id);
@@ -374,6 +381,10 @@ impl Ui<'_, '_, '_> {
 
     /// Declares a control that is there but cannot be used.
     pub fn reg_disabled(&mut self, id: Id, rect: Rect, role: Role, label: &str) {
+        let rect = match self.hit_clip {
+            Some(c) => within(rect, c),
+            None => rect,
+        };
         self.ctls.push(Ctl {
             id,
             key: None,
@@ -503,6 +514,11 @@ impl Ui<'_, '_, '_> {
 
     // -- buttons --
 
+    /// A small button's width (`.btn.sm`: padding 0 10, 12 px words, a 13 px glyph 7 before).
+    pub fn small_button_w(&mut self, label: &str, icon: Option<&str>) -> f32 {
+        self.p.measure(Face::Ui, 12.0, label) + 20.0 + if icon.is_some() { 20.0 } else { 0.0 }
+    }
+
     pub fn button_w(&mut self, label: &str, icon: Option<&str>) -> f32 {
         dialog_button_w(self.p, label).max(self.p.measure(Face::Semibold, 13.0, label) + 28.0)
             + if icon.is_some() { 22.0 } else { 0.0 }
@@ -549,19 +565,25 @@ impl Ui<'_, '_, '_> {
         } else {
             Face::Ui
         };
-        let tw = self.p.measure(face, 13.0, label);
+        // A small button (26 high, the mockup's `.btn.sm`) has 12 px words and a 13 px glyph.
+        let (size, glyph) = if r.h < 30.0 {
+            (12.0, 13.0)
+        } else {
+            (13.0, 15.0)
+        };
+        let tw = self.p.measure(face, size, label);
         let iw = if icon.is_some() {
-            if label.is_empty() { 16.0 } else { 22.0 }
+            if label.is_empty() { 16.0 } else { glyph + 7.0 }
         } else {
             0.0
         };
         let x = r.x + ((r.w - tw - iw) / 2.0).max(4.0);
         if let Some(g) = icon {
-            self.p.icon(g, 15.0, x + 8.0, r.cy(), ink);
+            self.p.icon(g, glyph, x + glyph / 2.0, r.cy(), ink);
         }
         if !label.is_empty() {
             self.p
-                .text(face, 13.0, x + iw, r.cy(), label, ink, r.w - iw);
+                .text(face, size, x + iw, r.cy(), label, ink, r.w - iw);
         }
         self.ring(id, r, 4.0);
     }
@@ -585,8 +607,32 @@ impl Ui<'_, '_, '_> {
         } else {
             pal.text
         };
-        self.p.icon(glyph, 16.0, r.cx(), r.cy(), ink);
+        let size = if r.w < 30.0 { 14.0 } else { 16.0 };
+        self.p.icon(glyph, size, r.cx(), r.cy(), ink);
         self.ring(id, r, 4.0);
+    }
+
+    /// [`Ui::icon_button`] that may be disabled: drawn quiet, its glyph faint, and it takes
+    /// neither the pointer nor the keyboard.
+    pub fn icon_button_enabled(
+        &mut self,
+        id: Id,
+        r: Rect,
+        glyph: &str,
+        label: &str,
+        style: Style,
+        enabled: bool,
+    ) {
+        if enabled {
+            return self.icon_button(id, r, glyph, label, style);
+        }
+        let pal = self.pal;
+        self.reg_disabled(id, r, Role::Button, label);
+        if style != Style::Subtle {
+            draw_dialog_button_disabled(self.p, &pal, r, "", style == Style::Accent);
+        }
+        let size = if r.w < 30.0 { 14.0 } else { 16.0 };
+        self.p.icon(glyph, size, r.cx(), r.cy(), pal.faint);
     }
 
     /// Buttons laid from `right` leftwards; returns the left edge of the leftmost.

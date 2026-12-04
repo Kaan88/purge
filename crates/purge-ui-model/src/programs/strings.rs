@@ -244,8 +244,7 @@ pub mod details {
     pub const NOT_KNOWN: &str =
         "No record yet. Purge records the program before its uninstaller runs";
     /// The forecast line of a part of Windows or of another program, with no forecast.
-    pub const SHARED: &str =
-        "Owned with Windows or another program. Purge keeps shared parts";
+    pub const SHARED: &str = "Owned with Windows or another program. Purge keeps shared parts";
     /// What the lines are from: the record's forecast.
     pub const BASIS_RECORD: &str = "from its record \u{b7} estimate";
     /// What the lines are from: nothing.

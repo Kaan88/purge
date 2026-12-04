@@ -120,8 +120,17 @@ fn plain(text: impl Into<String>) -> StatPart {
 /// The header's statistics: the apps with their installed size ("at least" while some sizes are
 /// still unmeasured), what quarantine holds, and the measured bytes past retention. A store that
 /// is read, held or unreadable says so instead of a figure that may be stale. No score, no cards.
-pub fn header_stats(apps: usize, bytes: i64, unmeasured: usize, vault: &VaultFacts) -> Vec<HeaderStat> {
-    let noun = if apps == 1 { " app \u{b7} " } else { " apps \u{b7} " };
+pub fn header_stats(
+    apps: usize,
+    bytes: i64,
+    unmeasured: usize,
+    vault: &VaultFacts,
+) -> Vec<HeaderStat> {
+    let noun = if apps == 1 {
+        " app \u{b7} "
+    } else {
+        " apps \u{b7} "
+    };
     let mut first = vec![strong(apps.to_string()), plain(noun)];
     if unmeasured > 0 {
         first.push(plain("at least "));
@@ -437,7 +446,11 @@ mod tests {
     #[test]
     fn a_store_not_read_held_or_unreadable_gives_a_reason_not_a_stale_figure() {
         for (vault, q, r) in [
-            (VaultFacts::Reading, "Reading quarantine…", "Reclaimable: reading…"),
+            (
+                VaultFacts::Reading,
+                "Reading quarantine…",
+                "Reclaimable: reading…",
+            ),
             (
                 VaultFacts::Busy,
                 "Quarantine is busy",
@@ -469,7 +482,11 @@ mod tests {
     fn the_group_shows_on_the_plain_apps_list_only_and_pages_past_five() {
         let g = group(6);
         assert_eq!(attention(false, Some(&g), &[itunes()], &[], false), None);
-        assert_eq!(attention(true, None, &[], &[], false), None, "nothing to say");
+        assert_eq!(
+            attention(true, None, &[], &[], false),
+            None,
+            "nothing to say"
+        );
         let v = attention(true, Some(&g), &[itunes()], &[], false).expect("the group");
         assert_eq!(v.label, "Needs attention · 7");
         assert_eq!(v.rows.len(), 5);
@@ -483,7 +500,10 @@ mod tests {
             last.line,
             "1.2 MB in quarantine is past its 30 days · eligible for deletion"
         );
-        assert_eq!(last.button.as_ref().map(|b| b.label), Some("Review eligible"));
+        assert_eq!(
+            last.button.as_ref().map(|b| b.label),
+            Some("Review eligible")
+        );
         // A row without a record has no button, only Dismiss.
         assert!(all.rows[1].button.is_none() && all.rows[1].can_dismiss);
         assert!(all.rows[0].button.is_some());

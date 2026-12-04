@@ -975,7 +975,16 @@ mod tests {
             link.pump(&mut model);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(model.programs.all.iter().all(|p| p.junk == "Not known yet"));
+        // The sample answers its own forecasts (`forecast::sample`): some rows have one, the
+        // rest stay "Not known yet".
+        let chips: Vec<&str> = model
+            .programs
+            .all
+            .iter()
+            .map(|p| p.chip.text.as_str())
+            .collect();
+        assert!(chips.contains(&"~2.1 GB profile"), "{chips:?}");
+        assert!(chips.contains(&"Not known yet"), "{chips:?}");
         assert!(
             model.programs.all.iter().any(|p| p.icon.is_some()),
             "the sample's icons reach the rows"

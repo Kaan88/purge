@@ -89,7 +89,13 @@ impl Link {
                     let r = model.history.page.load();
                     model.history.take(r);
                 }
+                // Programs step 3: the header's quarantine figures and "Needs attention"'s
+                // cleanups past retention come from the same index (an engine read, no prompt).
                 Page::Quarantine => {
+                    let r = model.quarantine.page.load();
+                    model.quarantine.take(r);
+                }
+                Page::Programs if !model.quarantine.page.busy() => {
                     let r = model.quarantine.page.load();
                     model.quarantine.take(r);
                 }

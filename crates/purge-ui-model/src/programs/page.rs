@@ -880,8 +880,12 @@ impl ProgramsModel {
     pub fn reprobe_removed(&mut self) -> Vec<ProgramsRequest> {
         self.removed.reprobe();
         if let Some(group) = &self.group {
-            self.removed
-                .classify(group.first(self.removed_limit()).iter().map(|p| &p.program_id));
+            self.removed.classify(
+                group
+                    .first(self.removed_limit())
+                    .iter()
+                    .map(|p| &p.program_id),
+            );
             self.render_removed();
         }
         self.take()
@@ -1279,8 +1283,12 @@ impl ProgramsModel {
     pub fn show_all_removed(&mut self, on: bool) -> Vec<ProgramsRequest> {
         self.removed_all = on;
         if let Some(group) = &self.group {
-            self.removed
-                .classify(group.first(self.removed_limit_of(on)).iter().map(|p| &p.program_id));
+            self.removed.classify(
+                group
+                    .first(self.removed_limit_of(on))
+                    .iter()
+                    .map(|p| &p.program_id),
+            );
             self.render_removed();
         }
         self.take()
@@ -1296,7 +1304,11 @@ impl ProgramsModel {
     }
 
     fn removed_limit_of(&self, all: bool) -> usize {
-        if all { usize::MAX } else { RemovedGroup::MAX_SHOWN }
+        if all {
+            usize::MAX
+        } else {
+            RemovedGroup::MAX_SHOWN
+        }
     }
 
     /// How many shown programs' sizes are not measured.
@@ -2009,8 +2021,12 @@ impl ProgramsModel {
             return;
         }
         // Which of them Purge may have a fingerprint for: a file-system lookup by name, no prompt.
-        self.removed
-            .classify(group.first(self.removed_limit()).iter().map(|p| &p.program_id));
+        self.removed.classify(
+            group
+                .first(self.removed_limit())
+                .iter()
+                .map(|p| &p.program_id),
+        );
         self.group = Some(group);
         self.render_removed();
     }
@@ -2031,8 +2047,11 @@ impl ProgramsModel {
             } else {
                 RemovedGroup::MAX_SHOWN
             };
-            let shown: Vec<ProgramId> =
-                group.first(limit).iter().map(|p| p.program_id.clone()).collect();
+            let shown: Vec<ProgramId> = group
+                .first(limit)
+                .iter()
+                .map(|p| p.program_id.clone())
+                .collect();
             self.removed.classify(shown.iter());
             self.render_removed();
         }

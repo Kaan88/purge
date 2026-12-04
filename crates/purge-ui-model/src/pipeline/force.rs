@@ -150,6 +150,13 @@ impl ForceDialog {
         Self::new(ForceDialogKind::Folder, arm_delay)
     }
 
+    /// The folder dialog with `path` in its field (a dropped target's folder to scan).
+    pub fn folder_at(path: impl Into<String>, arm_delay: Duration) -> Self {
+        let mut d = Self::folder(arm_delay);
+        d.start_text = path.into();
+        d
+    }
+
     /// The folder dialog again after the broker refused `path`: the path back in the field and
     /// the broker's words under it. The tick box starts empty again.
     pub fn refused(

@@ -35,6 +35,7 @@ mod screens;
 mod script;
 mod script_steps;
 mod search_bar;
+mod tk;
 mod transition;
 mod ui;
 mod view;

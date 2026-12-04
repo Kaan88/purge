@@ -28,8 +28,8 @@ use purge_ui_model::programs::page::ProgramsRequest;
 use purge_ui_model::programs::row::BAR_MAX;
 use purge_ui_model::programs::strings as program_strings;
 use purge_ui_model::programs::{
-    Clock, EngineState, Filter, ForecastVerdict, ProgramCommand, ProgramIcon, ProgramRow,
-    ProgramTab, ProgramsModel, ProgramsPageView, SortKey as ModelSort,
+    Clock, EngineState, Filter, ProgramCommand, ProgramIcon, ProgramRow, ProgramTab, ProgramsModel,
+    ProgramsPageView, SortKey as ModelSort,
 };
 
 use purge_model::exec::session::{RetentionClass, SessionId};
@@ -160,26 +160,6 @@ impl Dest {
 
 // ---- programs --------------------------------------------------------------------------------
 
-/// What Purge expects a program to leave behind (the forecast's verdict, as the drawing needs it).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Expect {
-    Clean,
-    Some,
-    Large,
-    Unknown,
-}
-
-impl From<ForecastVerdict> for Expect {
-    fn from(v: ForecastVerdict) -> Expect {
-        match v {
-            ForecastVerdict::Clean => Expect::Clean,
-            ForecastVerdict::Some => Expect::Some,
-            ForecastVerdict::Large => Expect::Large,
-            ForecastVerdict::Unknown => Expect::Unknown,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tab {
     Apps,
@@ -298,11 +278,8 @@ pub struct Program {
     pub size: String,
     /// The size bar's share of the largest program, 0 to 1.
     pub bar: f32,
-    pub expect: Expect,
-    /// The Expected leftovers cell: "Clean", "~1.2 GB cache", "Not known yet".
-    pub junk: String,
-    /// Expected leftovers in MB, when the forecast says.
-    pub junk_mb: f32,
+    /// The Expected leftovers chip: its words and tone (Programs step 3).
+    pub chip: purge_ui_model::programs::LeftoverChip,
     /// "5 Nov 2026", or empty.
     pub installed: String,
     pub location: String,
@@ -321,10 +298,7 @@ pub struct Program {
 impl Program {
     fn of(r: &ProgramRow, icon: Option<Rc<AtlasIcon>>, removed: bool) -> Program {
         let e = &r.entry().entry;
-        let forecast = r.forecast();
-        let junk_mb = forecast
-            .and_then(|f| f.estimate_bytes)
-            .map_or(0.0, |b| b as f32 / 1_048_576.0);
+
         Program {
             id: r.id().clone(),
             name: r.name().to_string(),
@@ -334,9 +308,7 @@ impl Program {
             size_mb: r.size_bytes().map_or(0.0, |b| b as f32 / 1_048_576.0),
             size: r.size_text().to_string(),
             bar: (r.bar_width / BAR_MAX) as f32,
-            expect: r.verdict().into(),
-            junk: r.leftover_text(),
-            junk_mb,
+            chip: r.leftover_chip(),
             installed: r.installed_text().to_string(),
             location: e.install_location.clone().unwrap_or_default(),
             uninstall: e.uninstall_string.clone().unwrap_or_default(),
@@ -346,18 +318,6 @@ impl Program {
             row_text: format!("{}{}\n{}", r.name(), r.new_tag(), r.sub_line()),
             accessible: r.accessible_name(),
         }
-    }
-}
-
-pub fn size_text(mb: f32) -> String {
-    // The sum of no sizes at all is -0.0, which would print as "-0.0 MB".
-    let mb = if mb > 0.0 { mb } else { 0.0 };
-    if mb >= 1000.0 {
-        format!("{:.1} GB", mb / 1024.0)
-    } else if mb >= 100.0 {
-        format!("{mb:.0} MB")
-    } else {
-        format!("{mb:.1} MB")
     }
 }
 
@@ -400,6 +360,8 @@ pub struct Programs {
     by_id: HashMap<ProgramId, usize>,
     /// Programs a pretend uninstall of the sample data took off the list.
     gone: HashSet<ProgramId>,
+    /// The "past retention" rows of "Needs attention" dismissed this session, by name.
+    pub attn_dismissed: Vec<String>,
 }
 
 impl Programs {
@@ -424,6 +386,7 @@ impl Programs {
             icons: HashMap::new(),
             by_id: HashMap::new(),
             gone: HashSet::new(),
+            attn_dismissed: Vec::new(),
         }
     }
 
@@ -623,6 +586,48 @@ impl Programs {
             .filter(|r| self.gone.contains(r.id()) && r.in_tab(tab.model()))
             .count();
         n.saturating_sub(gone)
+    }
+
+    /// How many programs a tab has, whatever the search and the filters (the list's label says
+    /// "1 of 27").
+    pub fn tab_total(&self, tab: Tab) -> usize {
+        self.page
+            .rows()
+            .iter()
+            .filter(|r| r.in_tab(tab.model()) && !self.gone.contains(r.id()))
+            .count()
+    }
+
+    /// Shows the program of row `row` in the details pane, ticks unchanged (the arrows).
+    pub fn inspect_row(&mut self, row: usize) {
+        let Some(id) = self.rows.get(row).map(|i| self.all[*i].id.clone()) else {
+            return;
+        };
+        self.inspect(&id);
+    }
+
+    /// Shows a program in the details pane, ticks unchanged (a Footprint tile, a list dialog).
+    pub fn inspect(&mut self, id: &ProgramId) {
+        self.commit_sel();
+        let r = self.page.inspect(id);
+        self.take(r);
+        if let Some(row) = self.row_of(id) {
+            self.sel.set_cursor(row);
+        }
+    }
+
+    /// Unticks a program, shown or hidden ("Selected programs").
+    pub fn untick(&mut self, id: &ProgramId) {
+        self.commit_sel();
+        let r = self.page.untick(id);
+        self.take(r);
+    }
+
+    /// The empty list's Clear filters: no search, no filter, Apps.
+    pub fn clear_filters(&mut self) {
+        self.commit_sel();
+        let r = self.page.clear_filters();
+        self.take(r);
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -847,6 +852,43 @@ impl Quarantine {
         self.page.batches().iter().map(|b| b.items).sum()
     }
 
+    /// What the Programs header says of the store (DESIGN_1_0: a held or busy store gives a
+    /// reason, not a stale figure).
+    pub fn facts(&self) -> purge_ui_model::programs::overview::VaultFacts {
+        use purge_ui_model::programs::overview::VaultFacts;
+        use purge_ui_model::vault::VaultPhase;
+        if self.page.busy() {
+            return VaultFacts::Busy;
+        }
+        match self.page.phase() {
+            VaultPhase::Loading => VaultFacts::Reading,
+            VaultPhase::Error => VaultFacts::Unreadable,
+            VaultPhase::Empty | VaultPhase::Ready => VaultFacts::Ready {
+                bytes: self.total_bytes(),
+                cleanups: self.page.batches().len(),
+                reclaimable: self
+                    .page
+                    .expired_batches()
+                    .fold(0u64, |sum, b| sum.saturating_add(b.bytes)),
+            },
+        }
+    }
+
+    /// The cleanups past retention, for "Needs attention".
+    pub fn past_retention(&self) -> Vec<purge_ui_model::programs::overview::PastRetention> {
+        if self.page.busy() {
+            return Vec::new();
+        }
+        self.page
+            .expired_batches()
+            .map(|b| purge_ui_model::programs::overview::PastRetention {
+                name: b.name.clone(),
+                bytes: b.bytes,
+                days: self.keep_days,
+            })
+            .collect()
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.page
             .batches()
@@ -1027,6 +1069,16 @@ impl Model {
     /// Uninstall (the toolbar, the details pane, Delete or Enter on the list): the programs go to
     /// the Uninstall page. `Err` with the sentence to say when nothing was started and nothing
     /// was said: nothing picked, the startup not answered yet, or the engine failed.
+    /// The header's quarantine statistics.
+    pub fn vault_facts(&self) -> purge_ui_model::programs::overview::VaultFacts {
+        self.quarantine.facts()
+    }
+
+    /// The quarantined cleanups past retention.
+    pub fn past_retention(&self) -> Vec<purge_ui_model::programs::overview::PastRetention> {
+        self.quarantine.past_retention()
+    }
+
     pub fn ask_uninstall(&mut self) -> Result<(), String> {
         match &self.mode {
             Mode::Sample => {

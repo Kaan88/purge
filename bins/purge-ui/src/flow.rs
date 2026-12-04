@@ -590,6 +590,25 @@ impl Model {
         self.open_force(ForceDialog::folder(ARM_DELAY))
     }
 
+    /// The folder dialog of a forced scan with `path` in its field: the dropped-target sheet's
+    /// "Review scan target…" (Programs step 3). Its box and its button wait as ever; the scan
+    /// opens with nothing ticked.
+    pub fn ask_force_folder_at(&mut self, path: &str) -> Result<(), String> {
+        match &self.mode {
+            Mode::Starting | Mode::Fallback(_) => {
+                Err(self.mode.refusal().unwrap_or_default().to_owned())
+            }
+            Mode::Live if !self.programs.view.commands.force_enabled => Err(self
+                .programs
+                .view
+                .commands
+                .details_uninstall_tooltip
+                .unwrap_or_default()
+                .to_owned()),
+            Mode::Sample | Mode::Live => self.open_force(ForceDialog::folder_at(path, ARM_DELAY)),
+        }
+    }
+
     fn open_force(&mut self, dialog: ForceDialog) -> Result<(), String> {
         if self.flow.page.is_busy() {
             return Err(crate::model::STILL_RUNNING.into());

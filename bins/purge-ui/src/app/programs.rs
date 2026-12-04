@@ -1,0 +1,640 @@
+//! Host input of the Programs page's step-3 parts (docs/DESIGN_1_0.md, "Programs and scan
+//! intake"): its menus (TK-15 glyph rows: the page's More, the details pane's More, Filter), the
+//! dialogs and the sheet over it ("Selected programs", the dropped-target sheet, a list to
+//! inspect), the List | Footprint choice and the Footprint's tiles, the drop of a file on the
+//! window (TK-13) and "Scan a folder…".
+
+use std::path::{Path, PathBuf};
+
+use mdshared_ui::host::Cx;
+use mdshared_ui::keys::KeyName;
+use mdshared_ui::menu::{Item, MarkedItem, Menu};
+use mdshared_ui::{glyph, platform};
+
+use purge_model::ProgramId;
+use purge_ui_model::programs::intake::{self, DropFs, IntakeMatch};
+use purge_ui_model::programs::{Filter, ProgramCommand};
+
+use super::PurgeApp;
+use crate::model::{Page, SortKey};
+use crate::screens;
+use crate::ui::{Id, Key};
+use crate::view::{MenuKind, PageMenu, ProgramsModal};
+
+/// The menus' item ids.
+mod item {
+    pub const FORCE_FOLDER: u32 = 1;
+    pub const REFRESH: u32 = 2;
+    pub const RECORD_NOW: u32 = 3;
+    /// The five sorts: 10 + `SortKey::index`.
+    pub const SORT: u32 = 10;
+    pub const WEB: u32 = 20;
+    pub const COPY_COMMAND: u32 = 21;
+    pub const FORCE_REMOVE: u32 = 22;
+    /// The three filters: 30 + their place in `Filter::MENU`.
+    pub const FILTER: u32 = 30;
+    pub const CLEAR_FILTERS: u32 = 39;
+}
+
+/// The author ids the menus' nodes have (TK-5).
+pub fn menu_author(kind: MenuKind) -> &'static str {
+    match kind {
+        MenuKind::PageMore => "CommandsMenu",
+        MenuKind::DetailMore => "DMoreMenu",
+        MenuKind::Filter => "FilterMenu",
+    }
+}
+
+/// The menus' names.
+pub fn menu_label(kind: MenuKind) -> &'static str {
+    match kind {
+        MenuKind::PageMore => "More commands",
+        MenuKind::DetailMore => "More actions",
+        MenuKind::Filter => "Filter",
+    }
+}
+
+/// The file system as the intake reads it: kinds by metadata, shortcuts by their file
+/// (`purge_win::shelllink`, which never resolves through the shell).
+struct RealFs;
+
+impl DropFs for RealFs {
+    fn kind(&self, path: &str) -> Option<bool> {
+        std::fs::metadata(path).ok().map(|m| m.is_dir())
+    }
+
+    fn shortcut_target(&self, path: &str) -> Result<String, String> {
+        let info =
+            purge_win::shelllink::read_shell_link(Path::new(path)).map_err(|e| e.to_string())?;
+        match info.raw_path {
+            Some(p) => Ok(expand(&p)),
+            None if info.aumid.is_some() => Err("it opens a Store app".into()),
+            None => Err("it does not point to a file".into()),
+        }
+    }
+}
+
+/// `%VAR%` in a shortcut's raw path, from this process's environment (the link is never resolved).
+fn expand(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%') {
+            Some(b) => {
+                let name = &after[..b];
+                match std::env::var(name) {
+                    Ok(v) if !name.is_empty() => out.push_str(&v),
+                    _ => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[b + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The sample data's own file system: the mockup's shortcut, its portable program and folder,
+/// over the real one for anything else.
+struct SampleFs;
+
+/// The sample shortcut (mockup rev 4's "Scan a drop").
+pub const SAMPLE_LINK: &str = r"C:\Users\Sample\Desktop\Process Explorer.lnk";
+/// Its target.
+pub const SAMPLE_EXE: &str = r"D:\Portable\ProcessExplorer\procexp64.exe";
+const SAMPLE_DIR: &str = r"D:\Portable\ProcessExplorer";
+
+impl DropFs for SampleFs {
+    fn kind(&self, path: &str) -> Option<bool> {
+        let p = path.trim_end_matches('\\');
+        if p.eq_ignore_ascii_case(SAMPLE_LINK) || p.eq_ignore_ascii_case(SAMPLE_EXE) {
+            Some(false)
+        } else if p.eq_ignore_ascii_case(SAMPLE_DIR) {
+            Some(true)
+        } else {
+            RealFs.kind(path)
+        }
+    }
+
+    fn shortcut_target(&self, path: &str) -> Result<String, String> {
+        if path.eq_ignore_ascii_case(SAMPLE_LINK) {
+            Ok(SAMPLE_EXE.to_owned())
+        } else {
+            RealFs.shortcut_target(path)
+        }
+    }
+}
+
+impl PurgeApp {
+    fn drop_fs(&self) -> Box<dyn DropFs> {
+        if self.model.sample() {
+            Box::new(SampleFs)
+        } else {
+            Box::new(RealFs)
+        }
+    }
+
+    // ---- the menus ----------------------------------------------------------------------------
+
+    /// Opens a menu under its button; the keyboard goes into it.
+    pub(crate) fn open_menu(&mut self, kind: MenuKind) {
+        self.close_dropdowns();
+        let anchor = match kind {
+            MenuKind::PageMore => screens::MORE,
+            MenuKind::DetailMore => screens::DMORE,
+            MenuKind::Filter => screens::FILTER,
+        };
+        let Some(at) = self.ctl(anchor).map(|c| c.rect) else {
+            return;
+        };
+        let pr = &self.model.programs;
+        let c = &pr.view.commands;
+        let items: Vec<MarkedItem<u32>> = match kind {
+            MenuKind::PageMore => {
+                let force = self.model.sample() || c.force_enabled;
+                let mut v: Vec<MarkedItem<u32>> = vec![
+                    Item::new(item::FORCE_FOLDER, "Force remove a folder\u{2026}")
+                        .icon(glyph::FOLDER)
+                        .enabled(force)
+                        .into(),
+                    Item::new(item::REFRESH, "Refresh the list")
+                        .icon(glyph::RELOAD)
+                        .into(),
+                    Item::new(item::RECORD_NOW, "Record installed programs now")
+                        .icon(glyph::SAVE)
+                        .into(),
+                ];
+                // The five sorts (Publisher has no column), as radio rows.
+                for (k, key) in SortKey::ALL.iter().enumerate() {
+                    let mut it =
+                        Item::new(item::SORT + k as u32, format!("Sort by {}", key.title()));
+                    if k == 0 {
+                        it = it.sep();
+                    }
+                    v.push(it.radio(pr.sort == *key));
+                }
+                v
+            }
+            MenuKind::DetailMore => {
+                let has_command = pr.view.details.as_ref().is_some_and(|d| {
+                    !d.uninstall_command.is_empty()
+                        && d.uninstall_command != "None"
+                        && d.uninstall_command != "\u{2026}"
+                });
+                vec![
+                    Item::new(item::WEB, "Look up on the web")
+                        .icon(glyph::GLOBE)
+                        .enabled(c.web_enabled)
+                        .into(),
+                    Item::new(item::COPY_COMMAND, "Copy uninstall command")
+                        .icon(glyph::COPY)
+                        .enabled(has_command)
+                        .into(),
+                    Item::new(item::FORCE_REMOVE, "Force remove\u{2026}")
+                        .icon(glyph::WARN)
+                        .enabled(self.model.sample() || c.force_enabled)
+                        .into(),
+                ]
+            }
+            MenuKind::Filter => {
+                let f = pr.view.filters;
+                let on = [f.only_leftovers, f.only_per_user, f.only_32];
+                let mut v: Vec<MarkedItem<u32>> = Filter::MENU
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (_, text))| {
+                        Item::new(item::FILTER + k as u32, *text)
+                            .checked(on[k])
+                            .into()
+                    })
+                    .collect();
+                v.push(
+                    Item::new(item::CLEAR_FILTERS, "Clear all")
+                        .sep()
+                        .enabled(f.count() > 0)
+                        .into(),
+                );
+                v
+            }
+        };
+        let mut menu = Menu::new_marked(items, at.x, at.bottom() + 4.0, false)
+            .around(at)
+            .min_width(at.w.max(200.0));
+        menu.step(true);
+        self.view.menu = Some(PageMenu { kind, menu, anchor });
+    }
+
+    /// Closes the open menu; `refocus` gives the keyboard back to its button.
+    pub(crate) fn close_menu(&mut self, refocus: bool) -> bool {
+        match self.view.menu.take() {
+            Some(pm) => {
+                if refocus {
+                    self.focus.focus(pm.anchor);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The menu's keys: the arrows, Home and End move; Enter or Space choose; Escape and Tab
+    /// close. True when the menu took the key.
+    pub(crate) fn menu_key(&mut self, cx: &mut Cx<'_, ()>, name: &KeyName) -> bool {
+        let Some(pm) = &mut self.view.menu else {
+            return false;
+        };
+        match name {
+            KeyName::Down => pm.menu.step(true),
+            KeyName::Up => pm.menu.step(false),
+            KeyName::Home => {
+                let first = (0..pm.menu.items.len()).find(|i| pm.menu.items[*i].enabled);
+                if let Some(i) = first {
+                    pm.menu.highlight(i);
+                }
+            }
+            KeyName::End => {
+                let last = (0..pm.menu.items.len())
+                    .rev()
+                    .find(|i| pm.menu.items[*i].enabled);
+                if let Some(i) = last {
+                    pm.menu.highlight(i);
+                }
+            }
+            KeyName::Enter | KeyName::Space | KeyName::Char(' ') => {
+                if let Some(chosen) = pm.menu.chosen() {
+                    let kind = pm.kind;
+                    self.close_menu(true);
+                    self.menu_chosen(cx, kind, chosen);
+                }
+            }
+            KeyName::Escape => {
+                self.close_menu(true);
+            }
+            KeyName::Tab => {
+                self.close_menu(false);
+                return false;
+            }
+            _ => {}
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    /// A menu row was chosen.
+    pub(crate) fn menu_chosen(&mut self, cx: &mut Cx<'_, ()>, kind: MenuKind, chosen: u32) {
+        match (kind, chosen) {
+            (MenuKind::PageMore, item::FORCE_FOLDER) => self.ask_force(cx, true),
+            (MenuKind::PageMore, item::REFRESH) => {
+                self.model.programs.command(ProgramCommand::Refresh)
+            }
+            (MenuKind::PageMore, item::RECORD_NOW) => {
+                let r = self.model.records.page.record_now();
+                self.model.records.take(r);
+                self.records_bar_answered();
+                // The card in Settings shows the run's progress.
+                self.go(Page::Settings);
+            }
+            (MenuKind::PageMore, n) if (item::SORT..item::SORT + 5).contains(&n) => {
+                let key = SortKey::ALL[(n - item::SORT) as usize];
+                if self.model.programs.sort != key {
+                    self.model.programs.sort_menu(key);
+                    self.sort_changed();
+                }
+            }
+            (MenuKind::DetailMore, item::WEB) => self.model.programs.command(ProgramCommand::Web),
+            (MenuKind::DetailMore, item::COPY_COMMAND) => {
+                let command = self
+                    .model
+                    .programs
+                    .view
+                    .details
+                    .as_ref()
+                    .map(|d| d.uninstall_command.clone())
+                    .unwrap_or_default();
+                if !command.is_empty() && platform::set_clipboard_text(&command) {
+                    self.toast(cx, "Uninstall command copied");
+                }
+            }
+            (MenuKind::DetailMore, item::FORCE_REMOVE) => self.ask_force(cx, false),
+            (MenuKind::Filter, n) if (item::FILTER..item::FILTER + 3).contains(&n) => {
+                let (filter, _) = Filter::MENU[(n - item::FILTER) as usize];
+                let f = self.model.programs.view.filters;
+                let on = match filter {
+                    Filter::Leftovers => f.only_leftovers,
+                    Filter::PerUser => f.only_per_user,
+                    Filter::Bits32 => f.only_32,
+                };
+                self.model.programs.set_filter(filter, !on);
+                self.view.list.jump_top();
+            }
+            (MenuKind::Filter, item::CLEAR_FILTERS) => {
+                for (filter, _) in Filter::MENU {
+                    self.model.programs.set_filter(filter, false);
+                }
+                self.view.list.jump_top();
+            }
+            _ => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    // ---- the page's own controls ----------------------------------------------------------------
+
+    /// A click, Enter or Space on one of step 3's controls; false for any other.
+    pub(crate) fn programs_activate(&mut self, cx: &mut Cx<'_, ()>, cid: Id) -> bool {
+        let n = cid.1 as usize;
+        match cid.0 {
+            "Commands" => self.open_menu(MenuKind::PageMore),
+            "DMoreButton" => self.open_menu(MenuKind::DetailMore),
+            "FilterButton" => self.open_menu(MenuKind::Filter),
+            "DFolderButton" => self.model.programs.command(ProgramCommand::OpenFolder),
+            "ScanFolderButton" => self.scan_folder(cx),
+            screens::VIEW_CHOICE if n > 0 => {
+                self.view.footprint = n == 2;
+                self.view.details_scroll = mdshared_ui::scroll::SmoothScroll::new();
+            }
+            "TickAll" => {
+                let pr = &mut self.model.programs;
+                let all = pr.rows.len();
+                if pr.sel.len() >= all && all > 0 {
+                    pr.with_sel(|s| s.clear());
+                } else {
+                    pr.with_sel(|s| s.select_all(all));
+                }
+            }
+            "StatQuarantine" => self.go(Page::History),
+            "SelectionLink" => self.open_modal(ProgramsModal::Selected),
+            "ClearFiltersButton" => {
+                self.view.search.clear();
+                self.model.programs.clear_filters();
+                self.view.list.jump_top();
+                self.focus
+                    .focus(screens::programs_tab_id(crate::model::Tab::Apps));
+            }
+            "AttnShowAll" => {
+                let pr = &mut self.model.programs;
+                let on = !pr.page.removed_all();
+                let r = pr.page.show_all_removed(on);
+                pr.take(r);
+            }
+            "RetentionReview" => self.go(Page::History),
+            "RetentionDismiss" => {
+                if let Some(Key::Bar(name)) = self.key_of(cid) {
+                    self.model.programs.attn_dismissed.push(name);
+                }
+            }
+            "AskWriteButton" => {
+                // The inline assistant's flow is plan step 7: this entry opens what there is.
+                self.toast(
+                    cx,
+                    "Ask about this program from the leftovers review for now.",
+                );
+            }
+            "Tile" | "ListItem" => {
+                if let Some(Key::Program(p)) = self.key_of(cid) {
+                    self.model.programs.inspect(&p);
+                    if cid.0 == "ListItem" {
+                        self.close_modal();
+                    }
+                }
+            }
+            "TileRest" => {
+                let f = self.model.programs.page.footprint();
+                if let Some(rest) = f.rest {
+                    self.open_modal(ProgramsModal::Programs {
+                        title: rest.label,
+                        ids: rest.ids,
+                    });
+                }
+            }
+            "UnknownSizes" => {
+                let f = self.model.programs.page.footprint();
+                let n = f.unknown.len();
+                self.open_modal(ProgramsModal::Programs {
+                    title: if n == 1 {
+                        "1 program with no measured size".to_string()
+                    } else {
+                        format!("{n} programs with no measured size")
+                    },
+                    ids: f.unknown.into_iter().map(|(p, _)| p).collect(),
+                });
+            }
+            "ListClose" | "SelectedBack" | "SheetCancel" if self.view.pmodal.is_some() => {
+                self.close_modal()
+            }
+            "SelectedTick" => {
+                if let Some(Key::Program(p)) = self.key_of(cid) {
+                    self.model.programs.untick(&p);
+                    if self.model.programs.page.ticked().is_empty() {
+                        self.close_modal();
+                    }
+                }
+            }
+            "SelectedReview" => {
+                self.close_modal();
+                self.ask_uninstall(cx);
+            }
+            "SheetChoice" => {
+                if let (Some(Key::Program(p)), Some(ProgramsModal::Drop(plan))) =
+                    (self.key_of(cid), &mut self.view.pmodal)
+                {
+                    plan.choose(&p);
+                }
+            }
+            "SheetChange" => {
+                self.picking_for_intake = true;
+                self.browse_folder(cx);
+            }
+            "SheetPrimary" => self.sheet_primary(cx),
+            _ => return false,
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    pub(crate) fn open_modal(&mut self, m: ProgramsModal) {
+        self.close_menu(false);
+        self.close_dropdowns();
+        self.let_go();
+        self.view.pmodal = Some(m);
+        self.sync_scope();
+    }
+
+    pub(crate) fn close_modal(&mut self) {
+        if self.view.pmodal.take().is_some() {
+            self.sync_scope();
+        }
+    }
+
+    /// The sheet's primary: a registered program is shown in the list; a portable target opens
+    /// the forced scan's folder review with the folder in it (its box and its delay as ever).
+    fn sheet_primary(&mut self, cx: &mut Cx<'_, ()>) {
+        let Some(ProgramsModal::Drop(plan)) = &self.view.pmodal else {
+            return;
+        };
+        if !plan.can_continue() {
+            return;
+        }
+        let plan = plan.clone();
+        self.close_modal();
+        match &plan.matched {
+            IntakeMatch::Registered { id, .. } => {
+                self.view.footprint = false;
+                let pr = &mut self.model.programs;
+                let r = pr.page.reveal(id);
+                pr.take(r);
+                pr.inspect(id);
+                if let Some(row) = pr.row_of(id) {
+                    self.view.list.reveal(row);
+                }
+                self.focus.focus(screens::LIST_ID);
+            }
+            IntakeMatch::Portable => {
+                let folder = plan.folder.clone().unwrap_or_default();
+                if let Err(said) = self.model.ask_force_folder_at(&folder)
+                    && !said.is_empty()
+                {
+                    self.toast(cx, &said);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// "Scan a folder…": the folder dialog, then the same sheet as a drop.
+    fn scan_folder(&mut self, cx: &mut Cx<'_, ()>) {
+        self.picking_for_intake = true;
+        self.browse_folder(cx);
+    }
+
+    /// A folder picked for the intake: the sheet's folder when it is open, else a new sheet.
+    pub(crate) fn intake_picked(&mut self, path: PathBuf) {
+        let path = path.to_string_lossy().to_string();
+        if let Some(ProgramsModal::Drop(plan)) = &mut self.view.pmodal {
+            plan.set_folder(&path);
+            return;
+        }
+        let fs = self.drop_fs();
+        let known = self.model.programs.page.known_programs();
+        if let Some(plan) = intake::plan_folder(&path, fs.as_ref(), &known) {
+            self.go(Page::Programs);
+            self.open_modal(ProgramsModal::Drop(Box::new(plan)));
+        }
+    }
+
+    // ---- the drop (TK-13) ------------------------------------------------------------------------
+
+    /// A file came over the window: the overlay names the first, with where a shortcut points.
+    pub(crate) fn file_hovered(&mut self, cx: &mut Cx<'_, ()>, path: &Path) {
+        if self.view.file_hover.hover(path) || self.view.drag_target.is_none() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            let text = path.to_string_lossy().to_string();
+            let target = if text.to_ascii_lowercase().ends_with(".lnk") {
+                self.drop_fs().shortcut_target(&text).ok()
+            } else {
+                None
+            };
+            self.view.drag_target = Some((name, target));
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The drag left the window, or Escape cancelled the overlay.
+    pub(crate) fn file_hover_ended(&mut self, cx: &mut Cx<'_, ()>) {
+        self.view.file_hover.end();
+        self.view.drag_target = None;
+        cx.request_redraw_all();
+    }
+
+    /// A file was dropped: kept until the frame takes the drop's files together.
+    pub(crate) fn file_dropped(&mut self, cx: &mut Cx<'_, ()>, path: PathBuf) {
+        self.view.file_hover.end();
+        self.view.drag_target = None;
+        self.view.dropped.push(path);
+        cx.request_redraw_all();
+    }
+
+    /// The files of a drop, together: the sheet over Programs, or why a scan cannot start now.
+    pub(crate) fn take_drop(&mut self, cx: &mut Cx<'_, ()>) {
+        if self.view.dropped.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = std::mem::take(&mut self.view.dropped)
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        if self.overlay() {
+            self.toast(cx, "Close what is open first, then drop it again.");
+            return;
+        }
+        if self.model.flow.page.is_busy() {
+            self.toast(
+                cx,
+                "An uninstall is running. Drop it again when it has finished.",
+            );
+            return;
+        }
+        let fs = self.drop_fs();
+        let known = self.model.programs.page.known_programs();
+        if let Some(plan) = intake::plan(&paths, fs.as_ref(), &known) {
+            self.go(Page::Programs);
+            self.open_modal(ProgramsModal::Drop(Box::new(plan)));
+        }
+    }
+
+    /// The details of the plan the sheet shows (the walk reads them).
+    pub fn drop_plan(&self) -> Option<&intake::DropPlan> {
+        match &self.view.pmodal {
+            Some(ProgramsModal::Drop(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The Footprint's arrows: to the nearest tile that way (TK-11).
+    pub(crate) fn tile_key(&mut self, from: Id, name: &KeyName) -> bool {
+        let (dx, dy) = match name {
+            KeyName::Left => (-1, 0),
+            KeyName::Right => (1, 0),
+            KeyName::Up => (0, -1),
+            KeyName::Down => (0, 1),
+            _ => return false,
+        };
+        let at = if from == screens::TILE_REST {
+            self.view.tiles.len().saturating_sub(1)
+        } else {
+            from.1 as usize
+        };
+        if let Some(to) = crate::tk::tk11::nav(&self.view.tiles, at, dx, dy) {
+            let tiles = self.ctls.iter().filter(|c| c.id.0 == screens::TILE).count();
+            let to_id = if to >= tiles {
+                screens::TILE_REST
+            } else {
+                Id(screens::TILE, to as u32)
+            };
+            self.focus.focus(to_id);
+            self.focus.key_used();
+        }
+        true
+    }
+
+    /// The program a row's tick node stands for (UIA Toggle on "Select <name>").
+    pub(crate) fn toggle_program(&mut self, program: &ProgramId) {
+        let pr = &mut self.model.programs;
+        if let Some(row) = pr.row_of(program) {
+            pr.with_sel(|s| s.toggle(row));
+        }
+    }
+}

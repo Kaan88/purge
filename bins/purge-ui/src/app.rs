@@ -42,10 +42,12 @@ use crate::screens::{self, nav_id};
 use crate::script::Script;
 use crate::ui::{Ctl, Id, Key, Look, Role, SCOPE, Ui, id};
 use crate::view::{DD_AFTER, DD_PREF_RESTORE};
-use crate::view::{DD_ALL, DD_RESTORE, DD_SORT, EDIT_LABELS, THEME_CHOICE, Toast, View};
+use crate::view::{DD_ALL, DD_RESTORE, EDIT_LABELS, THEME_CHOICE, Toast, View};
 use crate::winplace::Placer;
 
 mod assist;
+mod programs;
+pub use programs::{SAMPLE_EXE, SAMPLE_LINK};
 
 const MCP_BRIDGE_RETRY_TIMER: &str = "mcp-bridge-retry";
 const LIST: Id = Id("ProgramList", 0);
@@ -92,7 +94,14 @@ pub struct Options {
 
 /// The short lists of `Role::Item`s the accessibility tree gathers under a list box: the
 /// items' id name, and the list's name.
-const ITEM_LISTS: [(&str, &str); 1] = [("SettingsSection", "Settings sections")];
+const ITEM_LISTS: [(&str, &str); 4] = [
+    ("SettingsSection", "Settings sections"),
+    // Programs step 3: the Footprint's tiles (a list item each, TK-11), a list to inspect, and
+    // the programs a dropped folder belongs to.
+    ("Tile", "Disk footprint"),
+    ("ListItem", "Programs"),
+    ("SheetChoice", "Programs that use this folder"),
+];
 
 /// One row of tabs while the accessibility tree is built: its tabs so far and the rectangle
 /// around them.
@@ -127,6 +136,9 @@ impl TabRow {
         self.tabs.push(tab);
     }
 }
+
+/// The press an open menu of the Programs page holds (`PurgeApp::pressed`).
+const PAGE_MENU: Id = Id("PageMenu", 0);
 
 pub struct PurgeApp {
     pub model: Model,
@@ -213,6 +225,9 @@ pub struct PurgeApp {
     /// The folder the Windows folder dialog of a forced removal chose (M4 F2), handed over from
     /// the dialog's thread: `Some(None)` when it was cancelled.
     picked_folder: std::sync::Arc<std::sync::Mutex<Option<Option<PathBuf>>>>,
+    /// The folder dialog was opened by "Scan a folder…" or the sheet's "Change…" (Programs
+    /// step 3), not by the force dialog's "Browse…".
+    picking_for_intake: bool,
     /// UI-LEVEL: this run's arguments, handed to the copy "Restart normally" starts.
     args: Vec<String>,
     /// For the walk: what "Restart normally" answers instead of starting Purge again (`Ok`: the
@@ -349,6 +364,7 @@ impl PurgeApp {
             // UI-FULLFROST.
             glass_keys: None,
             picked_folder: Default::default(),
+            picking_for_intake: false,
             args: o.args,
             fake_relaunch: Ok(()),
             relaunch_asked: 0,
@@ -537,6 +553,7 @@ impl PurgeApp {
         self.model.flow.dialog_open()
             || self.model.assist.dialog.is_some()
             || self.view.palette.is_some()
+            || (self.view.pmodal.is_some() && self.model.page == Page::Programs)
     }
 
     /// Whether a press, a release, a wheel turn or the pointer at `x, y` is passed over: it is
@@ -609,7 +626,11 @@ impl PurgeApp {
             // M4 F1: "Not now" is where the keyboard starts, as in every dialog of Purge's.
             Some(id("DialogCloseButton"))
         } else {
-            None
+            // Programs step 3: Back, Cancel or Close of what is open over the page.
+            self.view
+                .pmodal
+                .as_ref()
+                .map(crate::view::ProgramsModal::start)
         };
         // One dialog directly after another: the keyboard starts over on the new one, never on
         // a control of the one before.
@@ -669,6 +690,8 @@ impl PurgeApp {
         let dragging = self.view.force_input.is_dragging();
         ended |= self.view.force_input.cancel() || dragging;
         ended |= self.view.assist.cancel();
+        // Programs step 3: an open menu closes with the press it might have held.
+        ended |= self.close_menu(false);
         ended
     }
 
@@ -744,7 +767,9 @@ impl PurgeApp {
     /// palette or a drop-down's menu, a page's bar only while no dialog is over it and its page
     /// is still the one shown, a dialog's only while a dialog is open.
     fn live_bar(&self, pane: crate::bars::Pane) -> Option<crate::bars::Drawn> {
-        let popup = self.view.palette.is_some() || self.view.dds.open().is_some();
+        let popup = self.view.palette.is_some()
+            || self.view.dds.open().is_some()
+            || self.view.menu.is_some();
         let overlay = self.overlay();
         let page = self.model.page;
         self.bars_drawn
@@ -879,6 +904,14 @@ impl PurgeApp {
     /// open.
     fn take_picked_folder(&mut self) {
         let picked = self.picked_folder.lock().ok().and_then(|mut s| s.take());
+        if self.picking_for_intake && picked.is_some() {
+            // "Scan a folder…" or the sheet's "Change…" (Programs step 3).
+            self.picking_for_intake = false;
+            if let Some(Some(path)) = picked {
+                self.intake_picked(path);
+            }
+            return;
+        }
         if let Some(Some(path)) = picked
             && self.model.force_folder_open()
         {
@@ -1014,6 +1047,7 @@ impl PurgeApp {
         if self.model.page != page {
             self.model.page = page;
             self.close_dropdowns();
+            self.close_menu(false);
             // Nothing held on the page left goes on over the next one: the list's scroll
             // thumb held through Ctrl+2, the search field's drag or its menu (review S2).
             self.let_go();
@@ -1051,6 +1085,9 @@ impl PurgeApp {
             return;
         }
         let n = id.1 as usize;
+        if self.programs_activate(cx, id) {
+            return;
+        }
         if let Some(dest) = screens::nav_dest(id.0) {
             self.go(dest.page());
             self.view.rail_tip_hidden = None;
@@ -1078,22 +1115,11 @@ impl PurgeApp {
                 self.model.programs.sort_by(key);
                 self.sort_changed();
             }
-            "FilterButton" => {
-                let on = !self.model.programs.only_junk;
-                self.model.programs.set_filter(Filter::Leftovers, on);
-                self.view.list.jump_top();
-            }
             "UninstallButton" | "DUninstallButton" => self.ask_uninstall(cx),
-            // M4 F1, F2: the force-remove dialogs.
-            "DForceRemoveButton" => self.ask_force(cx, false),
-            "ForceFolderButton" => self.ask_force(cx, true),
             "ForceUnderstandBox" if self.force_shown() => self.model.flow_force_toggle(),
             "ForceBrowseButton" if self.force_live() => self.browse_folder(cx),
             "DialogPrimaryButton" if self.force_shown() => self.force_confirm(cx),
             "DialogCloseButton" if self.force_shown() => self.model.flow_force_close(),
-            // The page's other commands (folder, web search, refresh, the other filters) are in
-            // the command palette, which the "..." button opens.
-            "Commands" => self.open_palette(),
             "DLocationText" => self.model.programs.command(ProgramCommand::OpenFolder),
             "NoticeDismiss" => {
                 self.model.programs.page.dismiss_notice();
@@ -1385,13 +1411,6 @@ impl PurgeApp {
 
     fn dropdown_changed(&mut self, cx: &mut Cx<'_, ()>, dd: Id, i: usize) {
         match dd {
-            DD_SORT => {
-                let key = SortKey::ALL[i.min(SortKey::ALL.len() - 1)];
-                if self.model.programs.sort != key {
-                    self.model.programs.sort_menu(key);
-                    self.sort_changed();
-                }
-            }
             DD_RESTORE => self.model.flow_restore_point(i.min(2)),
             // M4-SETTINGS.
             DD_PREF_RESTORE => {
@@ -1435,7 +1454,8 @@ impl PurgeApp {
         for (no, alias, place) in PAGE_ALIASES {
             entries.push(Entry::new(no, alias).group(0).hint(place));
         }
-        let n = self.model.programs.sel.len();
+        // Every ticked program, the hidden ones too: the count Uninstall N says (UI_TODO 1).
+        let n = self.model.programs.page.ticked().len();
         entries.push(
             Entry::new(20, format!("Uninstall the {n} selected\u{2026}"))
                 .group(1)
@@ -1577,6 +1597,14 @@ impl PurgeApp {
         {
             cx.request_redraw_all();
         }
+        // An open menu has the pointer: its row under it is lit, nothing under it is hot.
+        if let Some(pm) = &mut self.view.menu {
+            if pm.menu.pointer(x, y) {
+                cx.request_redraw_all();
+            }
+            cx.set_cursor(Cursor::Default);
+            return;
+        }
         if self.blocked(cx, x, y) {
             // Over a page still coming in: nothing there is hot until it is in place (the
             // frame that ends the switch looks again). What the rail had hot no longer is.
@@ -1623,6 +1651,17 @@ impl PurgeApp {
             let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
             let o = p.pointer_press((x, y), cx.mods(), clicks.min(3) as u8, cx.now(), gfx);
             return self.palette_outcome(cx, o);
+        }
+        // An open menu of the page takes the press: on it the press is its, elsewhere the menu
+        // closes and the press acts on nothing.
+        if let Some(pm) = &mut self.view.menu {
+            if pm.menu.contains(x, y) {
+                pm.menu.pointer(x, y);
+                self.pressed = Some(PAGE_MENU);
+            } else {
+                self.close_menu(false);
+            }
+            return;
         }
         // An open menu takes the press: on a row it is remembered, elsewhere the menu closes.
         if let Some(open) = self.view.dds.open() {
@@ -1673,8 +1712,14 @@ impl PurgeApp {
                 // the last click without dropping the rest. A press on empty space still clears.
                 let mods = Mods { ctrl: true, ..mods };
                 self.model.programs.click(row, mods);
+                // The row clicked is the one inspected, ticked or unticked (step 3).
+                self.model.programs.inspect_row(row);
             }
-            None if !mods.ctrl && !mods.shift => self.model.programs.sel.clear(),
+            // A press under the last row clears; one on the group above the rows ("Needs
+            // attention", the list's label) changes nothing.
+            None if !mods.ctrl && !mods.shift && y > l.area.y + l.lead - l.offset => {
+                self.model.programs.sel.clear()
+            }
             None => {}
         }
     }
@@ -1690,6 +1735,21 @@ impl PurgeApp {
         let Some(pressed) = self.pressed.take() else {
             return;
         };
+        if pressed == PAGE_MENU {
+            let chosen = self.view.menu.as_mut().and_then(|pm| {
+                (pm.menu.contains(x, y) && {
+                    pm.menu.pointer(x, y);
+                    true
+                })
+                .then(|| pm.menu.chosen().map(|c| (pm.kind, c)))
+                .flatten()
+            });
+            if let Some((kind, c)) = chosen {
+                self.close_menu(true);
+                self.menu_chosen(cx, kind, c);
+            }
+            return;
+        }
         if DD_ALL.contains(&pressed) {
             let field = self.ctl(pressed).map(|c| c.rect).unwrap_or_default();
             if let Some(d) = self.view.dds.get(pressed)
@@ -1735,6 +1795,12 @@ impl PurgeApp {
             }
             return;
         }
+        if let Some(pm) = &mut self.view.menu {
+            if pm.menu.contains(x, y) && pm.menu.scroll_by(-dy) {
+                cx.request_redraw_all();
+            }
+            return;
+        }
         if self.assist_wheel(dy) {
             cx.request_redraw_all();
             return;
@@ -1760,6 +1826,9 @@ impl PurgeApp {
             v.left_scroll.scroll_by(-dy, v.left_content, v.left_area.h)
         } else if v.page_area.contains(x, y) {
             v.page_scroll.scroll_by(-dy, v.page_content, v.page_area.h)
+        } else if self.model.page == Page::Programs && v.details_area.contains(x, y) {
+            v.details_scroll
+                .scroll_by(-dy, v.details_content, v.details_area.h)
         } else {
             false
         };
@@ -1785,6 +1854,10 @@ impl PurgeApp {
         }
         self.focus.key_used();
         if self.assist_modal_key(&name) {
+            return;
+        }
+        // Programs step 3: an open menu has the keys.
+        if self.menu_key(cx, &name) {
             return;
         }
 
@@ -1824,6 +1897,12 @@ impl PurgeApp {
                     self.model.flow_force_close();
                 } else if self.model.assist.dialog.is_some() {
                     self.assist_close_dialog(cx, false);
+                } else if self.view.pmodal.is_some() && self.model.page == Page::Programs {
+                    // Programs step 3: Escape cancels the sheet or closes the dialog.
+                    self.close_modal();
+                } else if self.view.file_hover.is_hovering() {
+                    // The drop overlay: Escape cancels it (the drop then lands nowhere).
+                    self.file_hover_ended(cx);
                 } else if let Some(t) = self.view.rail_tip_shown {
                     // A collapsed sidebar row's label, under the pointer or the ring, goes
                     // first (WCAG 1.4.13: dismissable without moving either).
@@ -1956,6 +2035,21 @@ impl PurgeApp {
                     self.activate(cx, c.id);
                 }
             }
+            Role::Item(_) | Role::Button
+                if (c.id.0 == screens::TILE || c.id == screens::TILE_REST)
+                    && matches!(
+                        name,
+                        KeyName::Left | KeyName::Right | KeyName::Up | KeyName::Down
+                    ) =>
+            {
+                // The Footprint: the arrows go to the nearest tile that way (TK-11).
+                self.tile_key(c.id, &name);
+            }
+            Role::Item(_) if c.id.0 == screens::TILE => {
+                if press {
+                    self.activate(cx, c.id);
+                }
+            }
             Role::Item(_) => {
                 // A short list: the arrows move to the item before or after and select it.
                 let step = match name {
@@ -2047,15 +2141,17 @@ impl PurgeApp {
         };
         let pr = &mut self.model.programs;
         if let Some(nav) = nav {
-            let to = if mods.ctrl && !mods.shift {
-                // Ctrl with an arrow moves the cursor and selects nothing new.
+            let to = if mods.shift {
+                // Shift with an arrow adds the run from the anchor, as before.
+                pr.with_sel(|s| s.nav(&rows, nav, true))
+            } else {
+                // The arrows inspect the row they reach and change no tick (DESIGN_1_0
+                // "Programs and scan intake"); Space ticks it.
                 let to = rows.nav(pr.sel.cursor(), nav);
                 if let Some(to) = to {
-                    pr.sel.set_cursor(to);
+                    pr.inspect_row(to);
                 }
                 to
-            } else {
-                pr.sel.nav(&rows, nav, mods.shift)
             };
             if let Some(to) = to {
                 self.view.list.reveal(to);
@@ -2363,6 +2459,7 @@ impl PurgeApp {
         // while one is open the tree is built every frame (the update holds what changed only).
         if self.view.palette.is_some()
             || self.view.dds.open().is_some()
+            || self.view.menu.is_some()
             || !self.edit_menus().is_empty()
         {
             self.frames.hash(&mut h);
@@ -2473,7 +2570,7 @@ impl PurgeApp {
                     area: c.rect,
                     row_h: self.view.list.row_h,
                     count: pr.rows.len(),
-                    scroll: self.view.list.offset,
+                    scroll: self.view.list.offset - self.view.list.lead,
                     multiselect: true,
                 };
                 let list = a11y::list(tree, &l, |i| {
@@ -2498,8 +2595,24 @@ impl PurgeApp {
                         self.view.list.row_h,
                     );
                     tree.add(text, a11y::text(&g.row_text, "", r));
+                    // The row's tick: a check box of its own, "Select <name>", whose Toggle adds
+                    // or removes this one row (UI_TODO 24); the row's SelectionItem still selects
+                    // it alone.
+                    let tick = a11y::id(&format!("{}.Tick.{at}", LIST.0));
+                    let mut t = a11y::check_box(
+                        &format!("Select {}", g.name),
+                        "",
+                        r,
+                        Some(pr.sel.contains(i)),
+                        false,
+                    );
+                    if overlay {
+                        t.set_hidden();
+                    }
+                    tree.add(tick, t);
                     if let Some(n) = tree.get_mut(row) {
                         n.push_child(text);
+                        n.push_child(tick);
                     }
                 }
                 if overlay && let Some(n) = tree.get_mut(list) {
@@ -2524,6 +2637,18 @@ impl PurgeApp {
                         .map(|row| a11y::id(&row.id.author()))
                         .collect::<Vec<_>>(),
                 );
+            }
+            // TK-7 seam: the sorted column's header says its direction.
+            if let Some(k) = screens::SORT_NAMES.iter().position(|n| *n == c.id.0) {
+                let pr = &self.model.programs;
+                let key = screens::SORT_COLUMN_KEYS[k];
+                let sorted =
+                    pr.sort == key || (key == SortKey::Name && pr.sort == SortKey::Publisher);
+                crate::tk::tk7::set_sort(&mut node, sorted.then_some(pr.descending));
+            }
+            // The tabs' counts are their descriptions (TK-10).
+            if let Some(tab) = screens::programs_tab(c.id) {
+                node.set_description(self.model.programs.count(tab).to_string());
             }
             // M4 F1: a program whose uninstaller cannot run says why on its disabled Uninstall.
             if c.id == id("DUninstallButton")
@@ -2664,6 +2789,9 @@ impl PurgeApp {
                 t
             } else if self.model.assist.dialog.is_some() && self.view.palette.is_none() {
                 screens::assist::dialog_title(&self.model.assist)
+            } else if let Some(pm) = &self.view.pmodal {
+                // The dialog's name is its visible heading (TK-14 Final).
+                pm.title()
             } else {
                 "Commands".to_string()
             };
@@ -2758,6 +2886,14 @@ impl PurgeApp {
                 top.push(n.popup);
             }
         }
+        if let Some(pm) = &self.view.menu {
+            // Programs step 3: the open menu, tied to its button, with the keyboard in it.
+            let author = programs::menu_author(pm.kind);
+            let n = a11y::menu(tree, &pm.menu, programs::menu_label(pm.kind), author);
+            a11y::set_controls(tree, a11y::id(&pm.anchor.author()), n.popup);
+            top.push(n.popup);
+            focus = n.active.unwrap_or(n.popup);
+        }
         for which in self.edit_menus() {
             let Some(menu) = self.edit_input(which).menu() else {
                 continue;
@@ -2841,6 +2977,23 @@ impl PurgeApp {
             }
             return true;
         }
+        // Programs step 3: the open menu's row is lit, then a Click chooses it.
+        if let Some(pm) = &mut self.view.menu {
+            let author = programs::menu_author(pm.kind);
+            if let Some(row) = a11y::key_of(author, pm.menu.items.len(), node) {
+                let lit = pm.menu.highlight(row);
+                cx.request_redraw_all();
+                if click
+                    && lit
+                    && let Some(chosen) = pm.menu.chosen()
+                {
+                    let kind = pm.kind;
+                    self.close_menu(true);
+                    self.menu_chosen(cx, kind, chosen);
+                }
+                return true;
+            }
+        }
         // A drop-down's open list: the option is lit, then Enter chooses it.
         for dd in DD_ALL {
             let field = self.ctl(dd).map(|c| c.rect).unwrap_or_default();
@@ -2914,8 +3067,23 @@ impl PurgeApp {
             let key = a11y::key_of(LIST.0, pr.all.len(), node)?;
             pr.rows.iter().position(|r| *r == key)
         };
+        // A row's tick node ("Select <name>"): its Toggle adds or removes that row (UI_TODO 24).
+        let tick_of = |app: &PurgeApp, node: accesskit::NodeId| {
+            let pr = &app.model.programs;
+            pr.rows
+                .iter()
+                .find(|at| a11y::id(&format!("{}.Tick.{at}", LIST.0)) == node)
+                .map(|at| pr.all[*at].id.clone())
+        };
         cx.request_redraw_all();
         match req {
+            a11y::Request::Click(node) if tick_of(self, node).is_some() => {
+                if !self.overlay()
+                    && let Some(p) = tick_of(self, node)
+                {
+                    self.toggle_program(&p);
+                }
+            }
             a11y::Request::Click(node) => {
                 if let Some(c) = find(self, node) {
                     if c.disabled || (self.overlay() && !c.modal) {
@@ -2928,8 +3096,11 @@ impl PurgeApp {
                     } else {
                         self.activate(cx, c.id);
                     }
-                } else if let Some(row) = row_of(self, node) {
-                    // Select: that row only; a click on a selected row keeps it selected.
+                } else if let Some(row) = row_of(self, node)
+                    && !self.overlay()
+                {
+                    // Select: that row only; a click on a selected row keeps it selected. Not
+                    // behind a dialog (UI_TODO 25).
                     if !self.model.programs.sel.contains(row) {
                         self.model.programs.sel.select_only(row);
                     }
@@ -3398,6 +3569,10 @@ impl App for PurgeApp {
             Event::Wake(now) => self.wake(cx, now),
             Event::CloseRequested => self.close(cx),
             Event::Action(req) => self.request(cx, req),
+            // TK-13: the drop on the whole window.
+            Event::FileHovered(path) => self.file_hovered(cx, &path),
+            Event::FileHoverCancelled => self.file_hover_ended(cx),
+            Event::FileDropped(path) => self.file_dropped(cx, path),
             _ => {}
         }
         self.pump(cx);
@@ -3414,6 +3589,9 @@ impl App for PurgeApp {
 
     fn draw(&mut self, cx: &mut Cx<'_, ()>, p: &mut Painter, _damage: Rect) {
         let began = Instant::now();
+        // TK-13: the files of a drop come one event each with nothing marking the last; the
+        // frame after them takes them together.
+        self.take_drop(cx);
         if let Some(place) = &mut self.place {
             place.drawn(cx);
         }
@@ -3445,6 +3623,7 @@ impl App for PurgeApp {
                 bars: Vec::new(),
                 bar_active: self.bar_ptrs.active(),
                 page: self.model.page,
+                hit_clip: None,
             };
             screens::draw(&mut ui, &self.model, &mut self.view);
             self.bars_drawn = std::mem::take(&mut ui.bars);
@@ -3642,6 +3821,7 @@ fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScro
         Pane::Confirm => &mut v.confirm_scroll,
         Pane::AssistCards => &mut v.assist.cards,
         Pane::AssistModal => &mut v.assist.modal,
+        Pane::Details => &mut v.details_scroll,
     }
 }
 

@@ -1,256 +1,418 @@
-//! The Programs page: the tabs and tools, the list and the details pane.
+//! The Programs page (docs/DESIGN_1_0.md, "Programs and scan intake", 1.0 UI plan step 3;
+//! mockup rev 4): the header with its statistics, the selection link and Uninstall; the toolbar
+//! (lists with counts, List | Footprint, the filter field, Filter, Scan a folder…); the list with
+//! "Needs attention" first, its size bars, chips and dates, or the Footprint; and the details
+//! pane. The menus, the drop overlay and the sheets are `intake`'s; the Footprint is
+//! `footprint`'s.
 
 use crate::bars::Pane;
+use crate::tk::{tk7, tk9, tk10, tk19};
 use mdshared_ui::check::{TICK, Tick};
-use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
-use mdshared_ui::gfx::{self, Face, Rect};
+use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
 use mdshared_ui::glyph;
-use mdshared_ui::link::LINK_H;
-use mdshared_ui::pane::draw_row_fill;
-use mdshared_ui::rows::Rows;
-use mdshared_ui::segments::{self, SEGMENT_H, draw_selector_animated};
-use mdshared_ui::table::{self, Align, HeaderHit, Sort};
+use mdshared_ui::infobar::{InfoBar, Severity};
+use mdshared_ui::segments::SEGMENT_H;
+use mdshared_ui::slider::{ProgressLook, draw_progress_with};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
 
-use mdshared_ui::infobar::{InfoBar, Severity};
 use purge_ui_model::level::LevelAction;
 use purge_ui_model::pipeline::NoticeKind;
-use purge_ui_model::programs::ForecastLineKind;
-use purge_ui_model::programs::page::RemovedGroupView;
+use purge_ui_model::programs::overview::{self, AttentionKey, AttentionView, HeaderStat, StatKind};
+use purge_ui_model::programs::page::ExpectState;
+use purge_ui_model::programs::{ChipTone, LeftoverChip};
 
-use crate::model::{Expect, Model, Program, SortKey, Tab, size_text};
-use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, bad_ink, id, ok_ink, tile_colour};
-use crate::view::{DD_SORT, View, column_of};
+use crate::model::{Model, Program, SortKey, Tab};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, bad_ink, id, ok_ink, tile_colour};
+use crate::view::{View, program_table};
 
 pub const TAB_IDS: [&str; 4] = ["TabApps", "TabComponents", "TabUnnamed", "TabRecent"];
 pub const SORT_IDS: [&str; 4] = ["SortName", "SortSize", "SortJunk", "SortDate"];
-/// The keys of the sortable columns, in [`SORT_IDS`] order (Publisher is the Sort menu's only).
+/// The keys of the sortable columns, in [`SORT_IDS`] order (Publisher is the More menu's only).
 pub const SORT_KEYS: [SortKey; 4] = [SortKey::Name, SortKey::Size, SortKey::Junk, SortKey::Date];
 pub const LIST: Id = Id("ProgramList", 0);
 pub const SEARCH: Id = Id("SearchBox", 0);
 /// The folder field of a forced removal (M4 F2).
 pub const FORCE_PATH: Id = Id("ForcePathField", 0);
+/// The List | Footprint choice: `Id(VIEW_CHOICE, 1)` is List, `2` Footprint.
+pub const VIEW_CHOICE: &str = "ViewChoice";
+/// The page's More button.
+pub const MORE: Id = Id("Commands", 0);
+/// The details pane's More button.
+pub const DMORE: Id = Id("DMoreButton", 0);
+/// The Filter button.
+pub const FILTER: Id = Id("FilterButton", 0);
+/// The header's tick of every row the list shows.
+pub const TICK_ALL: Id = Id("TickAll", 0);
+
+/// The scrollbar's gutter at the list's right: the header and the rows stop short of it (TK-7
+/// Final).
+const GUTTER: f32 = 12.0;
+/// A row of the list (`.prow`).
+pub const ROW_H: f32 = 44.0;
+/// A group label (`.glabel`).
+const LABEL_H: f32 = 26.0;
+/// A "Needs attention" row and the 2 under it (`.arow`).
+const ATTN_H: f32 = 46.0;
+/// The "Show all" row under the group.
+const MORE_H: f32 = 30.0;
 
 pub fn tab_id(tab: Tab) -> Id {
     id(TAB_IDS[tab.index()])
 }
 
+/// The page's widths: the mockup's container queries over `main`'s content.
+#[derive(Clone, Copy, Debug)]
+pub struct Fit {
+    /// 1020 or narrower: Scan a folder… is its glyph, the filter field 200.
+    pub narrow: bool,
+    /// 900 or narrower: the pane 290, the compact columns, no reclaimable statistic.
+    pub compact: bool,
+    /// 640 or narrower: one column, the pane under the list.
+    pub single: bool,
+}
+
+impl Fit {
+    pub fn of(w: f32) -> Fit {
+        Fit {
+            narrow: w <= 1020.0,
+            compact: w <= 900.0,
+            single: w <= 640.0,
+        }
+    }
+}
+
+/// The row a "selected" fill is (`--rowsel`): the accent 10 % over the card, 15 % in a dark
+/// palette.
+pub fn rowsel(ui: &Ui) -> Rgb {
+    let card = ui.card_fill();
+    mix(card, ui.pal.accent, if ui.pal.dark { 0.15 } else { 0.10 })
+}
+
+/// The "Needs attention" row fill (`--attn`).
+fn attn_fill(ui: &Ui) -> Rgb {
+    if ui.pal.dark {
+        rgb(0x3A3020)
+    } else {
+        rgb(0xFFF4CE)
+    }
+}
+
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
-    let pal = ui.pal;
     let lk = ui.look;
-    let pr = &m.programs;
     let left = content.x + lk.margin;
     let right = content.right() - lk.margin;
+    let fit = Fit::of(right - left);
 
-    // The title, and the page's commands at the right.
-    let y = content.y + super::HEAD_CY;
+    header(ui, m, left, right, content.y + super::HEAD_CY, fit);
+    let mut top = toolbar(ui, m, v, left, right, content.y + super::BODY_TOP, fit) + 10.0;
+    top = bars(ui, m, left, right, top);
+
+    let bottom = content.bottom() - 12.0;
+    let pr = &m.programs;
+    // The pane: 330 (290 at 900 or narrower); under the list at 640 or narrower. At a compact
+    // width with nothing inspected the list takes the room (UI_TODO 13: names have first claim).
+    let inspected = pr.view.details.is_some();
+    v.pane_shown = inspected || !fit.compact;
+    let (list, pane) = if !v.pane_shown {
+        (Rect::new(left, top, right - left, bottom - top), None)
+    } else if fit.single {
+        let h = ((bottom - top) * 0.45).max(160.0);
+        (
+            Rect::new(
+                left,
+                top,
+                right - left,
+                (bottom - top - h - 14.0).max(120.0),
+            ),
+            Some(Rect::new(left, bottom - h, right - left, h)),
+        )
+    } else {
+        let pw = if fit.compact { 290.0 } else { 330.0 };
+        (
+            Rect::new(left, top, right - left - pw - 14.0, bottom - top),
+            Some(Rect::new(right - pw, top, pw, bottom - top)),
+        )
+    };
+    if v.footprint {
+        v.list.area = Rect::default();
+        super::footprint::draw(ui, m, v, list);
+    } else {
+        v.tiles.clear();
+        program_list(ui, m, v, list, fit);
+    }
+    if let Some(pane) = pane {
+        details(ui, m, v, pane);
+    } else {
+        v.details_area = Rect::default();
+    }
+}
+
+// ---- the header ------------------------------------------------------------------------------
+
+/// The statistics of the header, from the model and the vault.
+pub fn stats(m: &Model) -> Vec<HeaderStat> {
+    use purge_ui_model::programs::ProgramTab;
+    let page = &m.programs.page;
+    let apps = m.programs.count(Tab::Apps);
+    overview::header_stats(
+        apps,
+        page.tab_bytes(ProgramTab::Apps),
+        page.unmeasured(ProgramTab::Apps),
+        &m.vault_facts(),
+    )
+}
+
+fn header(ui: &mut Ui, m: &Model, left: f32, right: f32, cy: f32, fit: Fit) {
+    let pal = ui.pal;
+    let pr = &m.programs;
+    let tw = ui.p.measure(Face::Semibold, ui.look.h1, "Programs");
+    ui.heading(left, cy, "Programs", id("PageTitle"), "", tw + 4.0);
+
+    // The actions, laid from the right: More, Uninstall N, the selection link.
+    let more = Rect::new(right - 32.0, cy - 16.0, 32.0, BUTTON_H);
+    let n = pr.page.ticked().len();
     let label = pr.view.commands.uninstall_label.clone();
-    let more = Rect::new(right - 32.0, y - 16.0, 32.0, BUTTON_H);
     let uw = ui.button_w(&label, Some(glyph::DELETE));
-    let folder_label = purge_ui_model::programs::strings::FORCE_FOLDER;
-    let fw = ui.button_w(folder_label, None);
-    let sub = pr.view.summary.clone();
-    // With sample data the mockup's confirmation and pipeline stand in for the Uninstall page;
-    // with the engine the model says when Uninstall can act.
-    let can_uninstall = if m.sample() {
-        !pr.page.ticked().is_empty()
+    let ur = Rect::new(more.x - 8.0 - uw, cy - 16.0, uw, BUTTON_H);
+    let link = overview::selection_link(n, pr.page.hidden_count());
+    let link_w = link.as_ref().map_or(0.0, |(a, b)| {
+        let mut w = ui.p.measure(Face::Ui, 13.0, a) + 16.0;
+        if let Some(b) = b {
+            w += ui.p.measure(Face::Ui, 13.0, " \u{b7} ") + ui.p.measure(Face::Semibold, 13.0, b);
+        }
+        w
+    });
+    let actions_left = ur.x - if link.is_some() { 8.0 + link_w } else { 0.0 };
+
+    // The statistics, between the title and the actions, aligned to the row's foot; dropped from
+    // the end while they would not fit (reclaimable first, then quarantine).
+    let mut list = stats(m);
+    if fit.compact {
+        list.retain(|s| s.kind != StatKind::Reclaimable);
+    }
+    let sx = left + tw + 14.0;
+    let room = (actions_left - 14.0 - sx).max(0.0);
+    let widths = |ui: &mut Ui, l: &[HeaderStat]| -> Vec<f32> {
+        l.iter()
+            .enumerate()
+            .map(|(k, s)| stat_width(ui, s) + if k == 0 { 12.0 } else { 24.0 })
+            .collect()
+    };
+    let mut w = widths(ui, &list);
+    while w.iter().sum::<f32>() > room && !list.is_empty() {
+        list.pop();
+        w = widths(ui, &list);
+    }
+    let baseline = cy + 20.0 - 6.0 - 9.0;
+    let all_said: Vec<String> = stats(m).iter().map(HeaderStat::text).collect();
+    let mut x = sx;
+    let start = x;
+    for (k, s) in list.iter().enumerate() {
+        if k > 0 {
+            let px = ui.p.px();
+            ui.p.fill(Rect::new(x, baseline - 9.0, px, 18.0), pal.line);
+            x += 12.0;
+        }
+        let g = match s.kind {
+            StatKind::Apps => glyph::OUTLINE,
+            StatKind::Quarantine => glyph::BOX,
+            StatKind::Reclaimable => glyph::CLOCK,
+        };
+        let sw = stat_width(ui, s);
+        let r = Rect::new(x - 2.0, baseline - 11.0, sw + 4.0, 22.0);
+        if s.kind == StatKind::Quarantine {
+            // A link to History's storage: the whole statistic is the target.
+            let sid = id("StatQuarantine");
+            ui.reg(sid, r, Role::Link, &s.text(), true);
+            if ui.hot(sid) {
+                ui.p.rbox_a(r, 4.0, pal.text, 0.05);
+            }
+            ui.ring(sid, r, 4.0);
+        }
+        ui.p.icon(g, 14.0, x + 7.0, baseline, pal.muted);
+        let mut tx = x + 20.0;
+        for part in &s.parts {
+            let (face, ink) = if part.strong {
+                (Face::Semibold, pal.text)
+            } else {
+                (Face::Ui, pal.muted)
+            };
+            tx += ui.p.text(face, 12.5, tx, baseline, &part.text, ink, 400.0);
+        }
+        x += sw + 12.0;
+    }
+    // The statistics as one text a test and a reader read ("Summary"), every one of them.
+    ui.reg(
+        id("Summary"),
+        Rect::new(start, baseline - 10.0, (x - start).max(1.0), 20.0),
+        Role::Text,
+        &all_said.join(" \u{b7} "),
+        false,
+    );
+
+    if let Some((count, hidden)) = &link {
+        let r = Rect::new(actions_left, cy - 16.0, link_w, BUTTON_H);
+        let lid = id("SelectionLink");
+        let said = match hidden {
+            Some(h) => format!("{count} \u{b7} {h}"),
+            None => count.clone(),
+        };
+        ui.reg(lid, r, Role::Link, &said, true);
+        if ui.hot(lid) {
+            ui.p.rbox(r, 4.0, pal.hover);
+        }
+        let ink = ui.link_ink.unwrap_or(pal.accent);
+        let mut tx = r.x + 8.0;
+        tx += ui.p.text(Face::Ui, 13.0, tx, r.cy(), count, ink, 300.0);
+        if let Some(h) = hidden {
+            tx += ui.p.text(Face::Ui, 13.0, tx, r.cy(), " \u{b7} ", ink, 40.0);
+            ui.p.text(Face::Semibold, 13.0, tx, r.cy(), h, ink, 300.0);
+        }
+        ui.ring(lid, r, 4.0);
+    }
+    let can = if m.sample() {
+        n > 0
     } else {
         pr.view.commands.uninstall_enabled
     };
-    ui.heading(
-        left,
-        y,
-        "Programs",
-        id("Summary"),
-        &sub,
-        more.x - 24.0 - uw - fw - left,
-    );
-    let ur = Rect::new(more.x - 8.0 - uw, y - 16.0, uw, BUTTON_H);
-    // M4 F2: a folder with no uninstall entry (a portable app). Declared before Uninstall, so Tab
-    // reaches it first, as it is drawn.
-    ui.button(
-        id("ForceFolderButton"),
-        Rect::new(ur.x - 8.0 - fw, y - 16.0, fw, BUTTON_H),
-        folder_label,
-        Style::Standard,
-        None,
-        m.sample() || pr.view.commands.force_enabled,
-    );
     ui.button(
         id("UninstallButton"),
         ur,
         &label,
         Style::Accent,
         Some(glyph::DELETE),
-        can_uninstall,
+        can,
     );
-    ui.icon_button(
-        id("Commands"),
-        more,
-        glyph::MORE,
-        "More commands",
-        Style::Standard,
-    );
+    ui.icon_button(MORE, more, glyph::MORE, "More commands", Style::Subtle);
+}
 
-    // Tabs, then the tools at the right.
-    let y = content.y + super::BODY_TOP;
-    let labels: Vec<String> = Tab::ALL
+fn stat_width(ui: &mut Ui, s: &HeaderStat) -> f32 {
+    20.0 + s
+        .parts
         .iter()
-        .map(|t| format!("{} {}", t.title(), pr.count(*t)))
+        .map(|p| {
+            let face = if p.strong { Face::Semibold } else { Face::Ui };
+            ui.p.measure(face, 12.5, &p.text)
+        })
+        .sum::<f32>()
+}
+
+// ---- the toolbar -----------------------------------------------------------------------------
+
+/// The toolbar; returns the y under it (two rows when one would not hold it).
+fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, fit: Fit) -> f32 {
+    let pal = ui.pal;
+    let pr = &m.programs;
+    let counts: Vec<u64> = Tab::ALL.iter().map(|t| pr.count(*t) as u64).collect();
+    let segs: Vec<tk10::Segment> = Tab::ALL
+        .iter()
+        .zip(&counts)
+        .map(|(t, c)| tk10::Segment::new(t.title()).with_count(*c))
         .collect();
-    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let tw = segments::bar_width(ui.p, &refs);
+    let tw = tk10::bar_width_with(ui.p, &segs);
+    let views = [tk10::Segment::new("List"), tk10::Segment::new("Footprint")];
+    let vw = tk10::bar_width_with(ui.p, &views);
+    let field_w = if fit.narrow { 200.0 } else { 240.0 };
+    let filter_label = pr.view.filter_text.clone();
+    let fw = ui.button_w(&filter_label, Some(glyph::FILTER)) - 6.0;
+    let scan_label = "Scan a folder\u{2026}";
+    let sw = if fit.narrow {
+        32.0
+    } else {
+        ui.button_w(scan_label, Some(glyph::DOWNLOAD)) - 6.0
+    };
+    let right_w = field_w + 8.0 + fw + 8.0 + sw;
+    let left_w = tw + 8.0 + vw;
+    // Wrap the right group to its own row before anything clips.
+    let (ry, bottom) = if left_w + 16.0 + right_w > right - left {
+        (y + 40.0, y + 40.0 + BUTTON_H)
+    } else {
+        (y, y + BUTTON_H)
+    };
+
+    let sy = y + (BUTTON_H - SEGMENT_H) / 2.0;
     let hovered = Tab::ALL.iter().position(|t| ui.hot(tab_id(*t)));
-    let rects = draw_selector_animated(
+    let rects = tk10::draw_selector_animated_with(
         ui.p,
         &pal,
         ui.cx.anim(),
         "program-tabs",
-        Rect::new(left, y, tw, SEGMENT_H),
-        &refs,
+        Rect::new(left, sy, tw, SEGMENT_H),
+        &segs,
         Some(pr.tab.index()),
         hovered,
     );
-    for ((t, r), label) in Tab::ALL.iter().zip(&rects).zip(&labels) {
-        ui.reg(tab_id(*t), *r, Role::Tab(*t == pr.tab), label, true);
+    for ((t, r), s) in Tab::ALL.iter().zip(&rects).zip(&segs) {
+        // The tab's name is the bare title; the count is its description (TK-10).
+        ui.reg(tab_id(*t), *r, Role::Tab(*t == pr.tab), t.title(), true);
+        let _ = s;
         ui.ring(tab_id(*t), *r, 4.0);
     }
-
-    // Laid out from the right, declared from the left (the Tab order).
-    let sort = Rect::new(right - 190.0, y, 190.0, DROPDOWN_H);
-    let filter_label = pr.view.filter_text.as_str();
-    let fw = ui.button_w(filter_label, Some(glyph::FILTER)).max(78.0);
-    let filter = Rect::new(sort.x - 8.0 - fw, y, fw, DROPDOWN_H);
-    let selected = pr.view.selected_count.clone();
-    let sw = ui.p.measure(Face::Ui, 12.5, &selected);
-    let tabs_end = left + tw + 16.0;
-    let room = filter.x - 20.0 - sw - tabs_end;
-    let search_w = room.clamp(0.0, 240.0);
-    if search_w >= 120.0 {
-        let field = Rect::new(filter.x - 20.0 - sw - search_w, y, search_w, DROPDOWN_H);
-        search_box(ui, v, field);
-        ui.text(
-            id("SelectedCount"),
-            Face::Ui,
-            12.5,
-            filter.x - 8.0 - sw,
-            y + 14.0,
-            &selected,
-            pal.muted,
-            sw + 2.0,
+    let vx = left + tw + 8.0;
+    let hovered = (1..=2).position(|k| ui.hot(Id(VIEW_CHOICE, k)));
+    let chosen = usize::from(v.footprint);
+    let vrects = tk10::draw_selector_animated_with(
+        ui.p,
+        &pal,
+        ui.cx.anim(),
+        "program-view",
+        Rect::new(vx, sy, vw, SEGMENT_H),
+        &views,
+        Some(chosen),
+        hovered,
+    );
+    for (k, r) in vrects.iter().enumerate() {
+        let vid = Id(VIEW_CHOICE, k as u32 + 1);
+        ui.reg(
+            vid,
+            *r,
+            Role::Segment {
+                on: k == chosen,
+                group: "View",
+            },
+            views[k].label(),
+            true,
         );
-    } else {
-        // A narrow window keeps the search and gives up the count beside it.
-        let field = Rect::new(
-            tabs_end,
-            y,
-            (filter.x - 8.0 - tabs_end).max(60.0),
-            DROPDOWN_H,
-        );
-        search_box(ui, v, field);
+        ui.ring(vid, *r, 4.0);
     }
-    let style = if pr.view.filters.count() > 0 {
-        Style::Standard
-    } else {
-        Style::Subtle
-    };
+
+    let mut x = right - right_w;
+    search_box(ui, v, Rect::new(x, ry, field_w, BUTTON_H));
+    x += field_w + 8.0;
     ui.button(
-        id("FilterButton"),
-        filter,
-        filter_label,
-        style,
+        FILTER,
+        Rect::new(x, ry, fw, BUTTON_H),
+        &filter_label,
+        Style::Subtle,
         Some(glyph::FILTER),
         true,
     );
-    ui.dropdown(DD_SORT, sort, &v.dds.sort, "Sort");
-
-    let mut top = y + SEGMENT_H + 12.0;
-    // The bar (why the engine could not be used, a folder that is gone, a hint) and the
-    // "removed outside Purge" group stand over the list and the details pane.
-    if let Some(notice) = &pr.view.notice {
-        let severity = match notice.kind {
-            NoticeKind::Info => Severity::Info,
-            NoticeKind::Warning => Severity::Warning,
-            NoticeKind::Error => Severity::Error,
-        };
-        let bar = InfoBar::new(severity, "", &notice.message);
-        top = ui.infobar(
-            id("InfoBarHost"),
-            left,
-            top,
-            right - left,
-            &bar,
-            Some(id("NoticeDismiss")),
-        ) + 8.0;
+    x += fw + 8.0;
+    let scan = id("ScanFolderButton");
+    if fit.narrow {
+        ui.icon_button(
+            scan,
+            Rect::new(x, ry, 32.0, BUTTON_H),
+            glyph::DOWNLOAD,
+            scan_label,
+            Style::Subtle,
+        );
+    } else {
+        ui.button(
+            scan,
+            Rect::new(x, ry, sw, BUTTON_H),
+            scan_label,
+            Style::Subtle,
+            Some(glyph::DOWNLOAD),
+            true,
+        );
     }
-    // M4-EXT-UI (F3): the one-time bar about recording, until "Record now" or its close.
-    if matches!(
-        m.mode,
-        crate::model::Mode::Sample | crate::model::Mode::Live
-    ) && let Some(bar) = m.records.page.programs_bar()
-    {
-        let k = u32::from(pr.view.notice.is_some());
-        let record = purge_ui_model::records::text::RECORD_NOW;
-        top = super::model_bars::bar(
-            ui,
-            Id("InfoBarHost", k),
-            left,
-            top,
-            right - left,
-            &bar,
-            Some(Id("BarClose", 1)),
-            &[(Id("BarButton", 1), record)],
-        ) + 8.0;
-    }
-    // UI-LEVEL: Purge's level against the desktop's (started as administrator, another account,
-    // no desktop), with "Restart normally" where it helps and "Dismiss". After the bars above, so
-    // their ids stay as the rig knows them.
-    if let Some(level) = m.level {
-        let k = u32::from(pr.view.notice.is_some())
-            + u32::from(
-                matches!(
-                    m.mode,
-                    crate::model::Mode::Sample | crate::model::Mode::Live
-                ) && m.records.page.programs_bar().is_some(),
-            );
-        let actions: Vec<(Id, &str)> = level
-            .actions()
-            .into_iter()
-            .map(|a| {
-                let host = match a {
-                    LevelAction::RestartNormally => "LevelRestartButton",
-                    LevelAction::Dismiss => "LevelDismissButton",
-                };
-                (id(host), a.label())
-            })
-            .collect();
-        top = super::model_bars::bar(
-            ui,
-            Id("InfoBarHost", k),
-            left,
-            top,
-            right - left,
-            &level.info_bar(),
-            None,
-            &actions,
-        ) + 8.0;
-    }
-    if let Some(group) = &pr.view.removed {
-        top = removed_group(ui, group, left, top, right - left) + 8.0;
-    }
-    let bottom = content.bottom() - 12.0;
-    let details_w = if lk.soft { 348.0 } else { 330.0 };
-    let details = Rect::new(right - details_w, top, details_w, bottom - top);
-    let list = Rect::new(left, top, details.x - 16.0 - left, bottom - top);
-    program_list(ui, m, v, list);
-    program_details(ui, m, v, details);
-
-    // The status line is the shell's strip under the page now (`screens::status_strip`).
+    bottom
 }
 
-/// The search field in its box, with a search icon.
+/// The filter field: 32 high, radius 4, the search glyph, no shortcut.
 fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
     let pal = ui.pal;
     let focused = ui.focus.is_focused(SEARCH) && ui.cx.focused();
@@ -264,15 +426,15 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
         true,
     );
     let edge = if focused { pal.accent } else { pal.popup_line };
-    ui.p.frame(r, 5.0, pal.field, edge);
-    ui.p.icon(glyph::SEARCH, 14.0, r.x + 15.0, r.cy(), pal.muted);
+    ui.p.frame(r, 4.0, pal.field, edge);
+    ui.p.icon(glyph::SEARCH, 14.0, r.x + 17.0, r.cy(), pal.muted);
     let colors = FieldColors {
         text: pal.text,
         placeholder: pal.muted,
         selection: pal.selection,
         caret: pal.text,
     };
-    let area = Rect::new(r.x + 28.0, r.y + 1.0, r.w - 34.0, r.h - 2.0);
+    let area = Rect::new(r.x + 32.0, r.y + 1.0, r.w - 40.0, r.h - 2.0);
     v.search_area = area;
     // The whole box takes the press (the icon and the padding too); the text is hit as drawn.
     v.search_field = Some(FieldArea::new(
@@ -296,357 +458,679 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
         "Filter this list",
         focused,
     );
-    ui.ring(SEARCH, r, 5.0);
+    ui.ring(SEARCH, r, 4.0);
 }
 
-fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
+/// The page's bars (why the engine could not be used, the one-time records bar, Purge's level)
+/// over the list and the pane; returns the y under them.
+fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
+    let pr = &m.programs;
+    if let Some(notice) = &pr.view.notice {
+        let severity = match notice.kind {
+            NoticeKind::Info => Severity::Info,
+            NoticeKind::Warning => Severity::Warning,
+            NoticeKind::Error => Severity::Error,
+        };
+        let bar = InfoBar::new(severity, "", &notice.message);
+        top = ui.infobar(
+            id("InfoBarHost"),
+            left,
+            top,
+            right - left,
+            &bar,
+            Some(id("NoticeDismiss")),
+        ) + 8.0;
+    }
+    // M4-EXT-UI (F3): the one-time bar about recording, until "Record now" or its close.
+    let live = matches!(
+        m.mode,
+        crate::model::Mode::Sample | crate::model::Mode::Live
+    );
+    if live && let Some(bar) = m.records.page.programs_bar() {
+        let k = u32::from(pr.view.notice.is_some());
+        let record = purge_ui_model::records::text::RECORD_NOW;
+        top = super::model_bars::bar(
+            ui,
+            Id("InfoBarHost", k),
+            left,
+            top,
+            right - left,
+            &bar,
+            Some(Id("BarClose", 1)),
+            &[(Id("BarButton", 1), record)],
+        ) + 8.0;
+    }
+    // UI-LEVEL: Purge's level against the desktop's.
+    if let Some(level) = m.level {
+        let k = u32::from(pr.view.notice.is_some())
+            + u32::from(live && m.records.page.programs_bar().is_some());
+        let actions: Vec<(Id, &str)> = level
+            .actions()
+            .into_iter()
+            .map(|a| {
+                let host = match a {
+                    LevelAction::RestartNormally => "LevelRestartButton",
+                    LevelAction::Dismiss => "LevelDismissButton",
+                };
+                (id(host), a.label())
+            })
+            .collect();
+        top = super::model_bars::bar(
+            ui,
+            Id("InfoBarHost", k),
+            left,
+            top,
+            right - left,
+            &level.info_bar(),
+            None,
+            &actions,
+        ) + 8.0;
+    }
+    top
+}
+
+// ---- the list --------------------------------------------------------------------------------
+
+/// The list's label: "All apps · 27", "Components · 3", "All apps · 1 of 27" while filtered.
+pub fn inventory_label(m: &Model) -> String {
+    let pr = &m.programs;
+    let shown = pr.rows.len();
+    let of = pr.tab_total(pr.tab);
+    let name = if pr.tab == Tab::Apps {
+        "All apps"
+    } else {
+        pr.tab.title()
+    };
+    if shown < of {
+        format!("{name} \u{b7} {shown} of {of}")
+    } else {
+        format!("{name} \u{b7} {shown}")
+    }
+}
+
+/// The "Needs attention" group as the page shows it now.
+pub fn attention(m: &Model) -> Option<AttentionView> {
+    let pr = &m.programs;
+    overview::attention(
+        pr.page.plain_list(),
+        pr.view.removed.as_ref(),
+        &m.past_retention(),
+        &pr.attn_dismissed,
+        pr.page.removed_all(),
+    )
+}
+
+fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     let pal = ui.pal;
-    let lk = ui.look;
     let pr = &m.programs;
     ui.card(r);
-    let inner = r.inset(6.0);
+    ui.reg(id("ProgramsCard"), r, Role::Text, "Programs", false);
+    if v.table_compact != fit.compact || v.table.columns().len() != if fit.compact { 5 } else { 6 }
+    {
+        v.table = program_table(fit.compact);
+        v.table_compact = fit.compact;
+    }
+    // Header and rows share the columns, laid out short of the scrollbar's gutter.
+    let inner = Rect::new(r.x + 6.0, r.y, r.w - 12.0, r.h - 6.0);
+    v.table.layout(inner.w - GUTTER);
+    let header = Rect::new(inner.x, r.y, inner.w - GUTTER, 30.0);
+    list_header(ui, m, v, header);
+    let px = ui.p.px();
+    ui.p.fill(Rect::new(r.x, header.bottom(), r.w, px), pal.line);
 
-    v.table.layout(inner.w);
-    v.table.set_sort(Some(Sort {
-        column: column_of(pr.sort),
-        descending: pr.descending,
-    }));
-    let header = Rect::new(inner.x, inner.y, inner.w, table::HEADER_H);
-    let hot = (0..4).find(|k| ui.hot(id(SORT_IDS[*k])));
-    let pressed = hot.is_some_and(|k| ui.down(id(SORT_IDS[k])));
-    table::draw_header(
-        ui.p,
-        &pal,
-        &v.table,
-        header,
-        hot.map(|k| HeaderHit::Title(k + 2)),
-        pressed,
+    let view = Rect::new(
+        r.x,
+        header.bottom() + 1.0,
+        r.w,
+        (r.bottom() - header.bottom() - 7.0).max(0.0),
     );
+    let attn = attention(m);
+    // The lead: the group (its label, rows and Show all) and the list's label.
+    let attn_h = attn.as_ref().map_or(0.0, |a| {
+        LABEL_H + ATTN_H * a.rows.len() as f32 + if a.more.is_some() { MORE_H } else { 0.0 }
+    });
+    let lead = attn_h + LABEL_H;
+    let count = pr.rows.len();
+    let empty_h = if count == 0 { 220.0 } else { 0.0 };
+    v.list.area = view;
+    v.list.row_h = ROW_H;
+    v.list.count = count;
+    v.list.lead = lead;
+    let content = lead + count as f32 * ROW_H + empty_h;
+    let off = v
+        .list
+        .scroll
+        .offset(ui.cx.anim(), "programs-scroll", content, view.h);
+    v.list.offset = off;
+    ui.reg(LIST, view, Role::List, "Programs", true);
+
+    let old = ui.clip(view);
+    let saved = ui.hit_clip.replace(view);
+    let x = inner.x;
+    let w = inner.w - GUTTER;
+    let mut y = view.y - off;
+    if let Some(a) = &attn {
+        y = attention_group(ui, a, x, y, w);
+    }
+    // The list's label: "All apps · 27".
+    let label = inventory_label(m);
+    caption(
+        ui,
+        id("AllAppsLabel"),
+        x + 8.0,
+        y + 6.0 + 10.0,
+        &label,
+        pal.muted,
+        None,
+    );
+    y += LABEL_H;
+
+    if count == 0 {
+        empty_state(ui, m, x, y, w);
+    }
+    let list_ring = ui.ringed(LIST);
+    for i in v.list.visible() {
+        let row = Rect::new(x, y + i as f32 * ROW_H, w, ROW_H);
+        program_row(ui, m, v, row, i);
+        if list_ring && pr.sel.cursor() == Some(i) {
+            draw_ring(ui.p, &pal, row.inset(1.0), 5.0);
+        }
+    }
+    ui.hit_clip = saved;
+    ui.p.restore(old);
+
+    // The list's scrollbar in its gutter: its thumb drags and its track pages (TK-4).
+    v.list.bar = ui.scrollbar(
+        Pane::Programs,
+        "programs-bar",
+        Rect::new(view.x, view.y + 2.0, r.right() - 3.0 - view.x, view.h - 4.0),
+        content,
+        view.h,
+        off.clamp(0.0, (content - view.h).max(0.0)),
+        false,
+    );
+}
+
+/// A section caption (`.cap`): 11 px, 600, upper case, muted; with a glyph before it.
+fn caption(ui: &mut Ui, cid: Id, x: f32, cy: f32, text: &str, ink: Rgb, g: Option<&str>) {
+    let mut tx = x;
+    if let Some(g) = g {
+        ui.p.icon(g, 13.0, x + 6.5, cy, ink);
+        tx += 19.0;
+    }
+    let upper = text.to_uppercase();
+    ui.text(cid, Face::Semibold, 11.0, tx, cy, &upper, ink, 600.0);
+    // A reader says it as written, not in capitals.
+    ui.say_whole(text);
+}
+
+/// The header row: the tick of every shown row, the icon column, the sort buttons.
+fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
+    let pal = ui.pal;
+    let pr = &m.programs;
+    let cell = |k: usize| v.table.cell(header, k);
+    // The tri-state tick of the rows the list shows.
+    let shown = pr.rows.len();
+    let on = pr.sel.len().min(shown);
+    let state = tk7::of_count(on, shown);
+    let c0 = cell(0);
+    let tr = Rect::new(c0.cx() - TICK / 2.0, c0.cy() - TICK / 2.0, TICK, TICK);
+    let checked = match state {
+        tk7::State::Checked => Some(true),
+        tk7::State::Unchecked => Some(false),
+        tk7::State::Mixed => None,
+    };
+    ui.reg(
+        TICK_ALL,
+        c0,
+        Role::Check(checked),
+        "Select all in this list",
+        shown > 0,
+    );
+    let tick = Tick {
+        on: state == tk7::State::Checked,
+        enabled: shown > 0,
+        focused: ui.ringed(TICK_ALL),
+    };
+    tk7::draw_tick_state(ui.p, &pal, tr, state, tick);
+
+    let px = ui.p.px();
+    let compact = v.table_compact;
     for (k, key) in SORT_KEYS.into_iter().enumerate() {
-        let cell = v.table.cell(header, k + 2);
+        if compact && key == SortKey::Date {
+            continue;
+        }
+        let c = cell(k + 2);
         let sid = id(SORT_IDS[k]);
-        let way = match (pr.sort == key, pr.descending) {
+        let sorted = pr.sort == key || (key == SortKey::Name && pr.sort == SortKey::Publisher);
+        let way = match (sorted, pr.descending) {
             (false, _) => "",
             (true, false) => ", ascending",
             (true, true) => ", descending",
         };
         ui.reg(
             sid,
-            cell,
+            c,
             Role::Button,
             &format!("Sort by {}{way}", key.title()),
             true,
         );
-        ui.ring(sid, cell.inset(2.0), 3.0);
+        ui.p.fill(Rect::new(c.x, c.y + 7.0, px, c.h - 14.0), pal.line);
+        let hot = ui.hot(sid);
+        let (face, ink) = if sorted {
+            (Face::Semibold, pal.text)
+        } else if hot {
+            (Face::Ui, pal.text)
+        } else {
+            (Face::Ui, pal.muted)
+        };
+        let title = match key {
+            SortKey::Name if pr.sort == SortKey::Publisher => "Publisher",
+            _ => key.title(),
+        };
+        let title = if key == SortKey::Junk {
+            "Expected leftovers"
+        } else if key == SortKey::Date {
+            "Installed"
+        } else {
+            title
+        };
+        let tw = ui.p.measure(face, 12.0, title);
+        let arrow = if sorted { 16.0 } else { 0.0 };
+        let tx = if key == SortKey::Size {
+            c.right() - 10.0 - tw - arrow
+        } else {
+            c.x + 10.0
+        };
+        ui.p.text(face, 12.0, tx, c.cy(), title, ink, c.w - 20.0);
+        if sorted {
+            let g = if pr.descending {
+                glyph::DOWN
+            } else {
+                glyph::UP
+            };
+            ui.p.icon(g, 12.0, tx + tw + 4.0 + 6.0, c.cy(), ink);
+        }
+        ui.ring(sid, c.inset(2.0), 3.0);
     }
+}
 
-    let cap = Rect::new(inner.x, header.bottom() + 2.0, inner.w, 26.0);
-    let caption = pr.view.all_label.clone();
-    ui.text(
-        id("AllAppsLabel"),
-        Face::Semibold,
-        11.0,
-        cap.x + 8.0,
-        cap.cy() + 2.0,
-        &caption,
-        pal.muted,
-        300.0,
+/// The "Needs attention" group; returns the y under it.
+fn attention_group(ui: &mut Ui, a: &AttentionView, x: f32, y: f32, w: f32) -> f32 {
+    let pal = ui.pal;
+    let warn = if ui.hc { pal.text } else { pal.warn };
+    caption(
+        ui,
+        id("AttnLabel"),
+        x + 8.0,
+        y + 6.0 + 10.0,
+        &a.label,
+        warn,
+        Some(glyph::WARN),
     );
+    let mut y = y + LABEL_H;
+    let mut removed_k = 0u32;
+    let mut kept_k = 0u32;
+    for row in &a.rows {
+        let r = Rect::new(x, y, w, ATTN_H - 2.0);
+        if ui.hc {
+            ui.p.frame(r, 5.0, pal.page, pal.text);
+        } else {
+            ui.p.rbox(r, 5.0, attn_fill(ui));
+        }
+        // The gone tile: hover fill, muted letter.
+        let t = Rect::new(x + 38.0 + 4.0, r.cy() - 14.0, 28.0, 28.0);
+        let look = tk19::AvatarLook::new()
+            .radius(tk19::Radius::Share(0.23))
+            .fill(pal.hover)
+            .ink(pal.muted)
+            .high_contrast(ui.hc);
+        tk19::draw_avatar_with(ui.p, &pal, t, tk19::Avatar::Initials(&row.initial), look);
+        let (check_id, dismiss_id, key) = match &row.key {
+            AttentionKey::Removed(p) => {
+                removed_k += 1;
+                (
+                    Id("RemovedCheck", removed_k - 1),
+                    Id("RemovedDismiss", removed_k - 1),
+                    Key::Program(p.clone()),
+                )
+            }
+            AttentionKey::Retention(name) => {
+                kept_k += 1;
+                (
+                    Id("RetentionReview", kept_k - 1),
+                    Id("RetentionDismiss", kept_k - 1),
+                    Key::Bar(name.clone()),
+                )
+            }
+        };
+        // The actions at the right: a small button with its glyph, then Dismiss.
+        let dw = 26.0;
+        let dx = r.right() - 6.0 - dw;
+        let bw = row
+            .button
+            .as_ref()
+            .map_or(0.0, |b| ui.small_button_w(b.label, Some(glyph::SEARCH)));
+        let bx = dx - 4.0 - bw;
+        let nx = x + 38.0 + 36.0 + 10.0;
+        let nw = (bx - 8.0 - nx).max(40.0);
+        let name = ui.p.elide(Face::Ui, 13.5, &row.name, nw);
+        let nid = match &row.key {
+            AttentionKey::Removed(_) => Id("RemovedName", removed_k - 1),
+            AttentionKey::Retention(_) => Id("RetentionName", kept_k - 1),
+        };
+        ui.text(nid, Face::Ui, 13.5, nx, r.cy() - 8.0, &name, pal.text, nw);
+        ui.say_whole(&row.name);
+        let line = ui.p.elide(Face::Ui, 11.5, &row.line, nw);
+        let lid = match &row.key {
+            AttentionKey::Removed(_) => Id("RemovedLine", removed_k - 1),
+            AttentionKey::Retention(_) => Id("RetentionLine", kept_k - 1),
+        };
+        ui.text(lid, Face::Ui, 11.5, nx, r.cy() + 9.0, &line, pal.muted, nw);
+        ui.say_whole(&row.line);
+        if let Some(b) = &row.button {
+            let g = match &row.key {
+                AttentionKey::Retention(_) => glyph::CLOCK,
+                AttentionKey::Removed(_) if b.stop => glyph::CLOSE,
+                AttentionKey::Removed(_) => glyph::SEARCH,
+            };
+            ui.button(
+                check_id,
+                Rect::new(bx, r.cy() - 13.0, bw, 26.0),
+                b.label,
+                Style::Standard,
+                Some(g),
+                b.enabled,
+            );
+            ui.key(check_id, key.clone());
+        }
+        let dr = Rect::new(dx, r.cy() - 13.0, dw, 26.0);
+        if row.can_dismiss {
+            ui.icon_button(
+                dismiss_id,
+                dr,
+                glyph::CLOSE,
+                &overview::text::dismiss(&row.name),
+                Style::Subtle,
+            );
+            ui.key(dismiss_id, key);
+        } else {
+            ui.reg_disabled(
+                dismiss_id,
+                dr,
+                Role::Button,
+                &overview::text::dismiss(&row.name),
+            );
+            ui.p.icon(glyph::CLOSE, 14.0, dr.cx(), dr.cy(), pal.faint);
+        }
+        y += ATTN_H;
+    }
+    if let Some(more) = &a.more {
+        let mw = ui.small_button_w(more, None);
+        ui.button(
+            id("AttnShowAll"),
+            Rect::new(x + 74.0, y + 2.0, mw, 26.0),
+            more,
+            Style::Subtle,
+            None,
+            true,
+        );
+        y += MORE_H;
+    }
+    y
+}
 
-    let view = Rect::new(
-        inner.x,
-        cap.bottom(),
-        inner.w,
-        inner.bottom() - cap.bottom(),
-    );
-    let count = pr.rows.len();
-    v.list.area = view;
-    v.list.row_h = lk.row_h;
-    v.list.count = count;
-    let off = v
-        .list
-        .scroll
-        .offset(ui.cx.anim(), "programs-scroll", v.list.content(), view.h);
-    v.list.offset = off;
-    let rows = Rows {
-        row_h: lk.row_h,
-        view: view.h,
-        count,
-        scroll: off,
-    };
-    ui.reg(LIST, view, Role::List, "Programs", true);
-
-    // An empty list says why: nothing matches, or the list is still on its way.
-    let empty = if !pr.loaded {
-        Some(("Reading the installed programs\u{2026}".to_string(), ""))
-    } else if count == 0 {
-        Some(pr.view.no_match.clone().unwrap_or_else(|| {
-            (
-                format!("No programs in {}.", pr.tab.title()),
-                "Try another tab.",
-            )
-        }))
-    } else {
-        None
-    };
-    if let Some((what, hint)) = empty {
-        let cy = view.y + (view.h / 2.0).min(120.0);
-        let tw = ui.p.measure(Face::Semibold, 16.0, &what).min(view.w - 24.0);
+/// "No matching programs": the emblem, the words and Clear filters.
+fn empty_state(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) {
+    let pal = ui.pal;
+    let pr = &m.programs;
+    let cx = x + w / 2.0;
+    let top = y + 24.0;
+    if !pr.loaded {
+        let t = "Reading the installed programs\u{2026}";
+        let tw = ui.p.measure(Face::Ui, 13.0, t).min(w - 24.0);
         ui.text(
             id("NoMatchText"),
-            Face::Semibold,
-            16.0,
-            view.cx() - tw / 2.0,
-            cy,
-            &what,
-            pal.text,
-            view.w - 24.0,
-        );
-        let hw = ui.p.measure(Face::Ui, 13.0, hint).min(view.w - 24.0);
-        ui.text(
-            id("NoMatchHint"),
             Face::Ui,
             13.0,
-            view.cx() - hw / 2.0,
-            cy + 26.0,
-            hint,
+            cx - tw / 2.0,
+            top + 20.0,
+            t,
             pal.muted,
-            view.w - 24.0,
+            w - 24.0,
         );
+        return;
     }
-
-    let list_ring = ui.ringed(LIST);
-    let old = ui.clip(view);
-    for i in rows.visible() {
-        let row = rows.rect(view, i);
-        program_row(ui, m, v, row, i);
-        if list_ring && pr.sel.cursor() == Some(i) {
-            draw_ring(
-                ui.p,
-                &pal,
-                Rect::new(row.x + 2.0, row.y + 3.0, row.w - 10.0, row.h - 6.0),
-                4.0,
-            );
-        }
+    let e = Rect::new(cx - 26.0, top, 52.0, 52.0);
+    if ui.hc {
+        ui.p.frame(e, 14.0, pal.page, pal.text);
+    } else {
+        ui.p.rbox(e, 14.0, pal.on);
     }
-    ui.p.restore(old);
-
-    // The list's scrollbar: its thumb drags and its track pages (TK-4, `bars`).
-    v.list.bar = ui.scrollbar(
-        Pane::Programs,
-        "programs-bar",
-        Rect::new(view.x, view.y + 2.0, r.right() - 3.0 - view.x, view.h - 4.0),
-        rows.content(),
-        rows.view,
-        rows.clamp_scroll(rows.scroll),
-        false,
+    ui.p.icon(
+        glyph::SEARCH,
+        24.0,
+        e.cx(),
+        e.cy(),
+        if ui.hc { pal.text } else { pal.accent },
+    );
+    let what = "No matching programs";
+    let tw = ui.p.measure(Face::Semibold, 16.0, what).min(w - 24.0);
+    ui.text(
+        id("NoMatchText"),
+        Face::Semibold,
+        16.0,
+        cx - tw / 2.0,
+        e.bottom() + 22.0,
+        what,
+        pal.text,
+        w - 24.0,
+    );
+    let hint = format!(
+        "Nothing in {} matches the search and filters.",
+        pr.tab.title()
+    );
+    let hw = ui.p.measure(Face::Ui, 13.0, &hint).min(w - 24.0);
+    ui.text(
+        id("NoMatchHint"),
+        Face::Ui,
+        13.0,
+        cx - hw / 2.0,
+        e.bottom() + 46.0,
+        &hint,
+        pal.muted,
+        w - 24.0,
+    );
+    let bw = ui.button_w("Clear filters", None);
+    ui.button(
+        id("ClearFiltersButton"),
+        Rect::new(cx - bw / 2.0, e.bottom() + 66.0, bw, BUTTON_H),
+        "Clear filters",
+        Style::Standard,
+        None,
+        true,
     );
 }
 
-/// What a program is expected to leave, as a chip's words and tone.
-fn verdict_chip(g: &Program) -> (String, Tone) {
-    match g.expect {
-        Expect::Clean => ("Clean".to_string(), Tone::Good),
-        Expect::Some => (g.junk.clone(), Tone::Caution),
-        Expect::Large => (g.junk.clone(), Tone::Bad),
-        Expect::Unknown => ("Not known yet".to_string(), Tone::Neutral),
-    }
-}
-
-fn verdict(ui: &mut Ui, cell: Rect, g: &Program) {
-    let pal = ui.pal;
-    if ui.look.soft {
-        // D1: one chip per row, so the column reads as a column of the same thing.
-        let (text, tone) = verdict_chip(g);
-        let max = cell.w - table::CELL_PAD * 2.0 - 18.0;
-        let text = ui.p.elide(Face::Ui, 11.5, &text, max.max(20.0));
-        ui.chip(cell.x + table::CELL_PAD, cell.cy(), &text, tone);
-        return;
-    }
-    let (icon, text, face, c) = match g.expect {
-        Expect::Clean => (Some(glyph::CHECK), "Clean", Face::Ui, ok_ink(&pal)),
-        Expect::Some => (Some(glyph::WARN), g.junk.as_str(), Face::Ui, pal.warn),
-        Expect::Large => (
-            Some(glyph::WARN),
-            g.junk.as_str(),
-            Face::Semibold,
-            bad_ink(&pal),
-        ),
-        Expect::Unknown => (None, "Not known yet", Face::Ui, pal.muted),
+/// The Expected leftovers chip of a row (TK-9): its tone from the model.
+pub fn leftover_badge(c: &LeftoverChip) -> tk9::StatusBadge<'_> {
+    let tone = match c.tone {
+        ChipTone::Ok => tk9::StatusTone::Success,
+        ChipTone::Warn => tk9::StatusTone::Warning,
+        ChipTone::Bad => tk9::StatusTone::Error,
+        ChipTone::Neutral => tk9::StatusTone::Neutral,
+        ChipTone::Outline => tk9::StatusTone::Outline,
     };
-    let mut x = cell.x + table::CELL_PAD;
-    if let Some(g) = icon {
-        ui.p.icon(g, 13.0, x + 7.0, cell.cy(), c);
-        x += 19.0;
-    }
-    let max = cell.right() - x - 4.0;
-    let s = ui.p.elide(face, 12.5, text, max);
-    ui.p.text(face, 12.5, x, cell.cy(), &s, c, max);
+    tk9::StatusBadge::new(&c.text, tone)
 }
 
 fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
     let pal = ui.pal;
     let pr = &m.programs;
-    let Some(g) = pr.rows.get(i).map(|n| &pr.all[*n]) else {
+    let Some(&at) = pr.rows.get(i) else {
         return;
     };
-    let selected = pr.sel.contains(i);
-    let body = Rect::new(row.x, row.y + 1.0, row.w - 6.0, row.h - 2.0);
+    let g = &pr.all[at];
+    let ticked = pr.sel.contains(i);
+    let inspected = pr.current() == Some(at);
     let hot = v.list.hot == Some(i) && !v.list.bar_held;
-    draw_row_fill(ui.p, &pal, body, hot, false, selected);
+    if inspected {
+        if ui.hc {
+            ui.p.frame(row, 5.0, pal.page, pal.accent);
+        } else {
+            ui.p.rbox(row, 5.0, rowsel(ui));
+        }
+        ui.p.rbox(
+            Rect::new(row.x, row.y + 10.0, 3.0, row.h - 20.0),
+            2.0,
+            pal.accent,
+        );
+    } else if hot {
+        ui.p.rbox_a(row, 5.0, pal.text, 0.05);
+    }
     let cell = |k: usize| v.table.cell(row, k);
 
-    // The box shows the selection, as a WinUI list with several selected shows it: the
-    // toolkit's check column, its box centred on whole pixels (the whole cell takes the click,
-    // `PurgeApp::press_list`). The row's fill stays the rounded one above.
-    table::draw_check(ui.p, &pal, cell(0), Tick::new(selected));
+    // The tick: the whole cell takes the press (`PurgeApp::press_list`).
+    let c0 = cell(0);
+    let tr = Rect::new(c0.cx() - TICK / 2.0, c0.cy() - TICK / 2.0, TICK, TICK);
+    mdshared_ui::check::draw_tick(ui.p, &pal, tr, Tick::new(ticked));
     let t = cell(1);
-    let side = (row.h - 14.0).min(28.0);
     icon_tile(
         ui,
-        Rect::new(t.x + 4.0, row.cy() - side / 2.0, side, side),
+        Rect::new(t.cx() - 14.0, row.cy() - 14.0, 28.0, 28.0),
         g,
+        false,
     );
 
+    // The name, semibold when ticked, and "publisher · installer" under it.
     let c = cell(2);
-    let x = c.x + table::CELL_PAD;
-    let max = c.w - table::CELL_PAD * 2.0;
-    let name = ui.p.elide(Face::Ui, 14.0, &g.name, max - 34.0);
-    let w =
-        ui.p.text(Face::Ui, 14.0, x, row.cy() - 8.0, &name, pal.text, max);
+    let x = c.x + 10.0;
+    let max = (c.w - 20.0).max(10.0);
+    let face = if ticked { Face::Semibold } else { Face::Ui };
+    let name = ui.p.elide(
+        face,
+        13.5,
+        &g.name,
+        max - if g.new_tag { 34.0 } else { 0.0 },
+    );
+    let nw =
+        ui.p.text(face, 13.5, x, row.cy() - 8.5, &name, pal.text, max);
     if g.new_tag {
         ui.p.text(
             Face::Semibold,
             11.0,
-            x + w + 8.0,
-            row.cy() - 8.0,
+            x + nw + 8.0,
+            row.cy() - 8.5,
             "new",
             ok_ink(&pal),
             40.0,
         );
     }
-    let by = ui.p.elide(Face::Ui, 12.0, &g.sub, max);
-    ui.p.text(Face::Ui, 12.0, x, row.cy() + 9.0, &by, pal.muted, max);
+    let by = ui.p.elide(Face::Ui, 11.5, &g.sub, max);
+    ui.p.text(Face::Ui, 11.5, x, row.cy() + 8.5, &by, pal.muted, max);
 
-    // The size and, under it, a bar of its share of the largest (none until it is measured).
+    // The size, right-aligned, and under it its bar: a share of the largest program shown.
     let s = cell(3);
-    table::draw_cell_text(
-        ui.p,
-        Rect::new(s.x, s.y - 3.0, s.w, s.h),
-        Align::Right,
-        &g.size,
-        pal.text,
-    );
-    if g.bar > 0.0 {
-        let bw = ((s.w - table::CELL_PAD * 2.0).min(96.0) * g.bar).max(4.0);
-        ui.p.rbox_a(
-            Rect::new(s.right() - table::CELL_PAD - bw, row.cy() + 8.0, bw, 3.0),
-            1.5,
-            pal.accent,
-            0.7,
-        );
-    }
-
-    verdict(ui, cell(4), g);
-    table::draw_cell_text(ui.p, cell(5), Align::Left, &g.installed, pal.muted);
-}
-
-/// The program's own icon, or the tile with its first letter while it has none.
-fn icon_tile(ui: &mut Ui, r: Rect, g: &Program) {
-    match &g.icon {
-        Some(icon) if !ui.hc => {
-            let px = u32::from(icon.px);
-            ui.p.image(&icon.bgra, px, px, r, 0.0, 1.0);
-        }
-        _ => ui.tile(r, &g.name, &g.publisher),
-    }
-}
-
-/// The "removed outside Purge" group: programs the last session listed that are gone now, each
-/// with its check for leftovers and Dismiss. Returns the y under it.
-fn removed_group(ui: &mut Ui, group: &RemovedGroupView, x: f32, y: f32, w: f32) -> f32 {
-    let pal = ui.pal;
-    let row_h = 44.0;
-    let h = 36.0 + row_h * group.rows.len() as f32;
-    let r = Rect::new(x, y, w, h);
-    ui.card(r);
-    ui.reg(id("RemovedGroup"), r, Role::Text, &group.header, false);
-    ui.p.text(
-        Face::Semibold,
-        13.0,
-        x + 16.0,
-        y + 18.0,
-        &group.header,
-        pal.text,
-        w - 32.0,
-    );
-    let mut ry = y + 36.0;
-    for (k, row) in group.rows.iter().enumerate() {
-        let n = k as u32;
-        let cy = ry + row_h / 2.0;
-        ui.tile(
-            Rect::new(x + 16.0, cy - 14.0, 28.0, 28.0),
-            &row.name,
-            &row.name,
-        );
-        let dismiss_w = ui.button_w("Dismiss", None);
-        let check_w = if row.button_visible {
-            ui.button_w(row.button_text, None)
-        } else {
-            0.0
-        };
-        let text_w = (w - 76.0 - dismiss_w - check_w - 24.0).max(40.0);
-        let name = ui.p.elide(Face::Ui, 13.5, &row.name, text_w);
-        ui.text(
-            Id("RemovedName", n),
-            Face::Ui,
-            13.5,
-            x + 56.0,
-            cy - 8.0,
-            &name,
-            pal.text,
-            text_w,
-        );
-        let detail = ui.p.elide(Face::Ui, 12.0, &row.detail, text_w);
+    if !g.size.is_empty() {
+        let sw = ui.p.measure(Face::Ui, 13.0, &g.size);
         ui.p.text(
             Face::Ui,
-            12.0,
-            x + 56.0,
-            cy + 9.0,
-            &detail,
-            pal.muted,
-            text_w,
+            13.0,
+            s.right() - 10.0 - sw,
+            row.cy() - 3.5,
+            &g.size,
+            pal.text,
+            s.w,
         );
-        let mut bx = x + w - 16.0 - dismiss_w;
-        ui.button(
-            Id("RemovedDismiss", n),
-            Rect::new(bx, cy - BUTTON_H / 2.0, dismiss_w, BUTTON_H),
-            "Dismiss",
-            Style::Subtle,
-            None,
-            row.can_dismiss,
-        );
-        // Review SF3: the row acts on the program it showed, never on its place in the group.
-        ui.key(
-            Id("RemovedDismiss", n),
-            Key::Program(row.program_id.clone()),
-        );
-        if row.button_visible {
-            bx -= 8.0 + check_w;
-            ui.button(
-                Id("RemovedCheck", n),
-                Rect::new(bx, cy - BUTTON_H / 2.0, check_w, BUTTON_H),
-                row.button_text,
-                Style::Standard,
-                None,
-                row.can_check,
-            );
-            ui.key(Id("RemovedCheck", n), Key::Program(row.program_id.clone()));
+        let bar = Rect::new(s.x + 10.0, row.cy() + 6.0, (s.w - 20.0).max(0.0), 2.0);
+        // TK-8: 2 high, radius 1, at least 2 wide; the track `hover`, the fill `hover` 75 %
+        // toward the accent; under contrast the fill alone, no ring.
+        let mut look = ProgressLook::default();
+        look.height = Some(2.0);
+        look.radius = Some(1.0);
+        look.min_fill = Some(2.0);
+        look.track = Some(if ui.hc { pal.page } else { pal.hover });
+        look.fill = Some(mix(pal.hover, pal.accent, 0.75));
+        look.high_contrast = ui.hc;
+        look.contrast_ring = Some(false);
+        if g.bar > 0.0 {
+            draw_progress_with(ui.p, &pal, bar, g.bar, look);
         }
-        ry += row_h;
     }
-    y + h
+
+    // The chip, and the date.
+    let lc = cell(4);
+    let chip = &g.chip;
+    let badge = leftover_badge(chip);
+    let cw = tk9::status_badge_width(ui.p, &badge).min(lc.w - 20.0);
+    tk9::draw_status_badge(
+        ui.p,
+        &pal,
+        Rect::new(lc.x + 10.0, row.cy() - 10.0, cw, 20.0),
+        &badge,
+        ui.hc,
+    );
+    if !v.table_compact {
+        let d = cell(5);
+        ui.p.text(
+            Face::Ui,
+            12.5,
+            d.x + 10.0,
+            row.cy(),
+            &g.installed,
+            pal.muted,
+            d.w - 20.0,
+        );
+    }
 }
+
+/// The program's own icon, or its tile with its initial (TK-19): radius 23 %, the publisher's
+/// colour, a white initial at 600; a gone program's tile is the hover fill with a muted letter.
+pub fn icon_tile(ui: &mut Ui, r: Rect, g: &Program, gone: bool) {
+    let pal = ui.pal;
+    match &g.icon {
+        Some(icon) if !ui.hc && !gone => {
+            let px = u32::from(icon.px);
+            tk19::draw_avatar_with(
+                ui.p,
+                &pal,
+                r,
+                tk19::Avatar::Picture {
+                    rgba: &icon.bgra,
+                    px,
+                },
+                tk19::AvatarLook::new(),
+            );
+        }
+        _ => {
+            let initial = tk19::initial(&g.name);
+            let look = if gone {
+                tk19::AvatarLook::new().fill(pal.hover).ink(pal.muted)
+            } else {
+                tk19::AvatarLook::new()
+                    .fill(tile_colour(&g.publisher))
+                    .ink([255, 255, 255])
+            }
+            .radius(tk19::Radius::Share(0.23))
+            .high_contrast(ui.hc);
+            tk19::draw_avatar_with(ui.p, &pal, r, tk19::Avatar::Initials(&initial), look);
+        }
+    }
+}
+
+/// A tile for a name and publisher with no program row (the dialogs' 22 DIP tiles).
+pub fn name_tile(ui: &mut Ui, r: Rect, name: &str, publisher: &str) {
+    let pal = ui.pal;
+    let look = tk19::AvatarLook::new()
+        .fill(tile_colour(publisher))
+        .ink([255, 255, 255])
+        .radius(tk19::Radius::Share(0.23))
+        .high_contrast(ui.hc);
+    let initial = tk19::initial(name);
+    tk19::draw_avatar_with(ui.p, &pal, r, tk19::Avatar::Initials(&initial), look);
+}
+
+// ---- the details pane ------------------------------------------------------------------------
 
 /// Breaks a path or a command after a backslash or a space, so that no line is wider than `max`.
 pub fn wrap_path(ui: &mut Ui, size: f32, text: &str, max: f32) -> Vec<String> {
@@ -674,101 +1158,113 @@ pub fn mono(ui: &mut Ui, size: f32, x: f32, y: f32, w: f32, text: &str) -> f32 {
     y
 }
 
-fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
+fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let pal = ui.pal;
     let pr = &m.programs;
     ui.card(r);
-    ui.reg(id("DetailsCard"), r, Role::Text, "Details", false);
-    let x = r.x + 18.0;
-    let w = r.w - 36.0;
-    let mut y = r.y + 18.0;
-
     let (Some(g), Some(d)) = (pr.current().map(|i| &pr.all[i]), pr.view.details.as_ref()) else {
-        let cy = r.y + (r.h / 2.0).min(140.0);
-        ui.p.icon(glyph::INFO, 22.0, r.cx(), cy - 30.0, pal.faint);
+        ui.reg(id("DetailsCard"), r, Role::Text, "Details", false);
+        v.details_area = Rect::default();
+        let cy = r.y + (r.h / 2.0).min(160.0);
+        ui.p.icon(glyph::INFO, 20.0, r.cx(), cy - 24.0, pal.faint);
         let t = "Select a program to see what uninstalling it involves.";
-        ui.para(Face::Ui, 13.0, x + 20.0, cy, w - 40.0, t, pal.muted);
+        let tw = ui.p.paragraph_height(Face::Ui, 13.0, r.w - 48.0, t);
+        let _ = tw;
+        ui.para(Face::Ui, 13.0, r.x + 24.0, cy, r.w - 48.0, t, pal.muted);
         return;
     };
-    let old = ui.clip(r.inset(1.0));
-    let lk = ui.look;
-    if lk.hero && !ui.hc {
-        // D3: the program's own colour falls away behind its name.
-        let fill = ui.card_fill();
-        let band = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, 96.0);
-        let from = gfx::mix(fill, tile_colour(&g.publisher), 0.26);
-        crate::paint::gradient_down(ui.p, band, lk.radius - 1.0, from, fill, 1.0);
-    }
-    // D1 keeps the one button that acts at the foot of the pane, where it does not move as
-    // the selection changes what is above it.
-    let foot = if lk.soft { BUTTON_H + 30.0 } else { 0.0 };
-    let pane_bottom = r.bottom() - foot;
-
-    icon_tile(ui, Rect::new(x, y, 44.0, 44.0), g);
-    let tx = x + 56.0;
-    let name = ui.p.elide(Face::Semibold, 18.0, &d.name, w - 56.0);
-    ui.text(
-        id("DName"),
-        Face::Semibold,
-        18.0,
-        tx,
-        y + 13.0,
-        &name,
-        pal.text,
-        w - 56.0,
+    ui.reg(
+        id("DetailsCard"),
+        r,
+        Role::Text,
+        &format!("Details of {}", d.name),
+        false,
     );
-    // The rig reads the whole name (an elided one would not match).
-    ui.say_whole(&d.name);
-    let sub = ui.p.elide(Face::Ui, 12.0, &d.sub, w - 56.0);
+    // The body scrolls on its own (UI_TODO 14), its controls clipped to what shows.
+    let body = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
+    v.details_area = body;
+    let off = v
+        .details_scroll
+        .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+    let old = ui.clip(body);
+    let saved = ui.hit_clip.replace(body);
+    let x = r.x + 16.0;
+    let w = r.w - 32.0;
+    let top = r.y + 14.0 - off;
+    let mut y = top;
+
+    // The header: the 40 tile, the name (it wraps), "publisher · version · installer".
+    icon_tile(ui, Rect::new(x, y, 40.0, 40.0), g, false);
+    let tx = x + 50.0;
+    let tw = w - 50.0;
+    let nh =
+        ui.p.paragraph_height(Face::Semibold, 16.0, tw, &d.name)
+            .max(22.0);
+    ui.p.paragraph(Face::Semibold, 16.0, tx, y, tw, &d.name, pal.text);
+    ui.reg(
+        id("DName"),
+        Rect::new(tx, y, tw, nh),
+        Role::Text,
+        &d.name,
+        false,
+    );
+    let sub = ui.p.elide(Face::Ui, 12.0, &d.sub, tw);
     ui.text(
         id("DSub"),
         Face::Ui,
         12.0,
         tx,
-        y + 34.0,
+        y + nh + 9.0,
         &sub,
         pal.muted,
-        w - 56.0,
+        tw,
     );
-    y += 56.0;
-    let n = pr.sel.len();
-    let label = if n > 1 {
-        format!("Uninstall {n} selected")
+    ui.say_whole(&d.sub);
+    y += (nh + 20.0).max(40.0) + 10.0;
+
+    // The actions: Uninstall (the width), the folder, More.
+    let targets = pr.page.uninstall_targets().len();
+    let label = if targets > 1 {
+        format!("Uninstall {targets}")
     } else {
         "Uninstall".to_string()
     };
     let no_uninstaller = pr.view.commands.details_no_uninstaller;
-    let can_uninstall =
+    let can =
         (m.sample() || pr.view.commands.details_uninstall_enabled) && no_uninstaller.is_none();
-    let can_force = m.sample() || pr.view.commands.force_enabled;
-    let force_label = purge_ui_model::programs::strings::FORCE_REMOVE;
-    if lk.soft {
-        // D1: the verdict first, as the chip the list shows for this program.
-        let (text, tone) = verdict_chip(g);
-        let text = ui.p.elide(Face::Ui, 11.5, &text, w - 20.0);
-        ui.chip(x, y + 6.0, &text, tone);
-        y += 34.0;
+    // One filled primary on the page: the pane's is filled only while the header's waits for a
+    // tick (DESIGN_1_0 "at most one filled primary"; DECISIONS 2026-12-04).
+    let style = if pr.page.ticked().is_empty() {
+        Style::Accent
     } else {
-        ui.button(
-            id("DUninstallButton"),
-            Rect::new(x, y, w, BUTTON_H),
-            &label,
-            Style::Accent,
-            Some(glyph::DELETE),
-            can_uninstall,
-        );
-        y += BUTTON_H + 8.0;
-        // M4 F1: without running the uninstaller, behind its own dialog.
-        ui.button(
-            id("DForceRemoveButton"),
-            Rect::new(x, y, w, BUTTON_H),
-            force_label,
-            Style::Standard,
-            None,
-            can_force,
-        );
-        y += BUTTON_H + 12.0;
-    }
+        Style::Standard
+    };
+    let bw = w - 2.0 * (32.0 + 8.0);
+    ui.button(
+        id("DUninstallButton"),
+        Rect::new(x, y, bw, BUTTON_H),
+        &label,
+        style,
+        Some(glyph::DELETE),
+        can,
+    );
+    let fr = Rect::new(x + bw + 8.0, y, 32.0, BUTTON_H);
+    ui.icon_button_enabled(
+        id("DFolderButton"),
+        fr,
+        glyph::FOLDER_OPEN,
+        "Open install folder",
+        Style::Standard,
+        pr.view.commands.open_folder_enabled,
+    );
+    ui.icon_button(
+        DMORE,
+        Rect::new(fr.right() + 8.0, y, 32.0, BUTTON_H),
+        glyph::MORE,
+        "More actions",
+        Style::Standard,
+    );
+    y += BUTTON_H + 10.0;
     if let Some(reason) = no_uninstaller {
         let h = ui.p.paragraph_height(Face::Ui, 12.5, w - 22.0, reason);
         ui.p.icon(glyph::INFO, 13.0, x + 7.0, y + 8.0, pal.muted);
@@ -780,131 +1276,81 @@ fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             reason,
             false,
         );
-        y += h + 16.0;
-    }
-    if lk.hero {
-        y = stats(ui, g, x, y + 4.0, w);
-    }
-    if !lk.soft {
-        ui.divider(x, y, w);
-        y += 18.0;
+        y += h + 10.0;
     }
 
-    ui.p.text(
-        Face::Semibold,
-        13.0,
+    if v.footprint {
+        y = where_it_would_be(ui, d, x, y, w);
+    } else {
+        y = expects(ui, d, x, y, w);
+    }
+
+    // A rule, then the facts.
+    y += 2.0;
+    ui.divider(x, y, w);
+    y += 10.0;
+    let label_w = 86.0;
+    ui.p.text(Face::Ui, 12.5, x, y + 9.0, "Location", pal.muted, label_w);
+    if d.location_tooltip.is_some() {
+        // The folder opens in File Explorer; a long path wraps anywhere.
+        let lines = wrap_path(ui, 12.0, &d.location, w - label_w);
+        let lh = 18.0 * lines.len() as f32;
+        let lr = Rect::new(x + label_w, y, w - label_w, lh);
+        let lid = id("DLocationText");
+        ui.reg(lid, lr, Role::Link, &d.location, true);
+        let ink = ui.link_ink.unwrap_or(pal.accent);
+        for (k, line) in lines.iter().enumerate() {
+            ui.p.text(
+                Face::Mono,
+                12.0,
+                lr.x,
+                y + 9.0 + 18.0 * k as f32,
+                line,
+                ink,
+                lr.w,
+            );
+        }
+        if ui.hot(lid) {
+            let uw = lr.w.min(ui.p.measure(Face::Mono, 12.0, &lines[0]));
+            let px = ui.p.px();
+            let uy = y + 17.0 + 18.0 * (lines.len() - 1) as f32;
+            ui.p.fill(Rect::new(lr.x, uy, uw, px), ink);
+        }
+        ui.ring(lid, lr, 3.0);
+        y += lh + 5.0;
+    } else {
+        y = ui.fact(id("DLocation"), x, y, label_w, w, "", &d.location) - 1.0;
+    }
+    y = ui.fact(
+        id("DInstalled"),
         x,
         y,
-        "What Purge expects",
-        pal.text,
+        label_w,
         w,
-    );
-    y += 24.0;
-    // The model's lines: the engine's forecast when it has one, else "Not known yet".
-    let ok = ok_ink(&pal);
-    let expects: Vec<(&str, _, &str, &str)> = d
-        .expects
-        .iter()
-        .map(|l| {
-            let (icon, c) = match l.kind {
-                Some(ForecastLineKind::Removed) => (glyph::CHECK, ok),
-                Some(ForecastLineKind::Stays) => (
-                    glyph::WARN,
-                    if g.expect == Expect::Large {
-                        bad_ink(&pal)
-                    } else {
-                        pal.warn
-                    },
-                ),
-                Some(ForecastLineKind::UserData) => (glyph::WARN, pal.warn),
-                None => (glyph::INFO, pal.muted),
-            };
-            (icon, c, l.text.as_str(), l.detail.as_str())
-        })
-        .collect();
-    for (k, (icon, c, text, detail)) in expects.into_iter().enumerate() {
-        ui.p.icon(icon, 14.0, x + 7.0, y + 8.0, c);
-        let h =
-            ui.p.paragraph(Face::Ui, 12.5, x + 22.0, y, w - 22.0, text, pal.text);
-        ui.reg(
-            Id("DExpects", k as u32),
-            Rect::new(x, y, w, h),
-            Role::Text,
-            text,
-            false,
-        );
-        y += h + 2.0;
-        if !detail.is_empty() {
-            ui.p.text(
-                Face::Ui,
-                12.0,
-                x + 22.0,
-                y + 8.0,
-                detail,
-                pal.muted,
-                w - 22.0,
-            );
-            y += 18.0;
-        }
-        y += 6.0;
-    }
+        "Installed",
+        &d.installed,
+    ) - 1.0;
+    y = ui.fact(id("DSize"), x, y, label_w, w, "Size", &d.size_fact) - 1.0;
+    y = ui.fact(
+        id("DUninstaller"),
+        x,
+        y,
+        label_w,
+        w,
+        "Uninstaller",
+        &d.uninstaller,
+    ) - 1.0;
     y += 4.0;
-    let label_w = 76.0;
-    let mut fx = x;
-    let mut fw = w;
-    if lk.soft {
-        // D1: the facts in a box of their own, in place of the rules above and below them.
-        ui.well(Rect::new(x, y, w, 5.0 * 23.0 + 14.0));
-        y += 18.0;
-        fx += 12.0;
-        fw -= 24.0;
-    } else {
-        ui.divider(x, y, w);
-        y += 16.0;
-    }
 
-    let facts = [
-        ("Uninstaller", "DUninstaller", d.uninstaller.clone()),
-        ("Location", "DLocation", d.location.clone()),
-        ("Installed", "DInstalled", d.installed.clone()),
-        ("Size", "DSize", d.size.clone()),
-        ("Platform", "DPlatform", d.platform.to_string()),
-    ];
-    for (label, name, value) in facts {
-        if lk.hero && name == "DSize" {
-            // D3 says the size beside its ring, above.
-            continue;
-        }
-        ui.p.text(Face::Ui, 12.0, fx, y, label, pal.muted, label_w);
-        // A folder that is recorded opens in File Explorer.
-        if name == "DLocation" && d.location_tooltip.is_some() {
-            let shown = ui.p.elide(Face::Ui, 13.0, &value, fw - label_w);
-            ui.link(id("DLocationText"), fx + label_w, y - LINK_H / 2.0, &shown);
-        } else {
-            ui.text(
-                id(name),
-                Face::Ui,
-                12.5,
-                fx + label_w,
-                y,
-                &value,
-                pal.text,
-                fw - label_w,
-            );
-        }
-        y += 23.0;
-    }
-    y += 4.0;
-    if lk.soft {
-        y += 6.0;
-    }
-
-    // The commands, under an expander that opens and closes.
+    // "Commands and registry key" (TK-18): the commands in wells, wrapping anywhere.
     let cmd = id("Commands.Expander");
-    let mut lines: Vec<(&str, &str, String)> =
-        vec![("Uninstall", "DUninstall", d.uninstall_command.clone())];
-    if !d.quiet_command.is_empty() {
-        lines.push(("Quiet", "DQuiet", d.quiet_command.clone()));
+    let mut lines: Vec<(&str, &str, String)> = vec![(
+        "Uninstall command",
+        "DUninstall",
+        d.uninstall_command.clone(),
+    )];
+    if !d.quiet_command.is_empty() && d.quiet_command != "None" {
+        lines.push(("Quiet command", "DQuiet", d.quiet_command.clone()));
     }
     if let Some(code) = &d.product_code {
         lines.push(("Product code", "DProductCode", code.clone()));
@@ -913,17 +1359,17 @@ fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let wrapped: Vec<(&str, &str, String, Vec<String>)> = lines
         .into_iter()
         .map(|(l, n, t)| {
-            let w = wrap_path(ui, 11.5, &t, w);
-            (l, n, t, w)
+            let parts = wrap_path(ui, 12.0, &t, w - 20.0 - 20.0);
+            (l, n, t, parts)
         })
         .collect();
-    let full: f32 = 6.0
-        + wrapped
-            .iter()
-            .map(|l| 24.0 + 15.0 * l.3.len() as f32)
-            .sum::<f32>();
-    let area = Rect::new(x - 6.0, y, w + 12.0, (pane_bottom - y - 4.0).max(0.0));
-    let head = expander::header_rect(area);
+    let full: f32 = wrapped
+        .iter()
+        .map(|l| 18.0 + 6.0 + 16.0 + 18.0 * l.3.len() as f32 + 6.0)
+        .sum::<f32>()
+        + 4.0;
+    let area = Rect::new(x, y, w, 34.0 + full);
+    let head = Rect::new(x, y, w, 34.0);
     ui.reg(
         cmd,
         head,
@@ -937,7 +1383,9 @@ fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         focused: ui.ringed(cmd),
         disabled: false,
     };
-    let body = expander::draw_expander_animated(
+    let fill = if v.commands_open { 34.0 + full } else { 34.0 };
+    ui.p.frame(Rect::new(x, y, w, fill), 5.0, pal.popup, pal.line);
+    let body_r = expander::draw_expander_animated(
         ui.p,
         &pal,
         ui.cx.anim(),
@@ -948,119 +1396,270 @@ fn program_details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         look,
         full,
     );
-    if body.h > 0.5 {
-        let inner = ui.clip(body);
-        let mut y = body.y + 6.0;
+    if body_r.h > 0.5 {
+        let inner = ui.clip(body_r);
+        let mut cy = body_r.y + 2.0;
         for (label, name, text, parts) in &wrapped {
-            ui.p.text(Face::Ui, 12.0, x, y, label, pal.muted, w);
-            let top = y;
-            y += 10.0;
-            for line in parts {
-                ui.p.text(Face::Mono, 11.5, x, y + 6.0, line, pal.text, w);
-                y += 15.0;
-            }
-            ui.reg(
-                id(name),
-                Rect::new(x, top, w, y - top),
-                Role::Text,
-                text,
-                false,
+            ui.p.text(
+                Face::Ui,
+                12.0,
+                x + 10.0,
+                cy + 9.0,
+                label,
+                pal.muted,
+                w - 20.0,
             );
-            y += 14.0;
+            cy += 18.0 + 6.0;
+            let well = Rect::new(x + 10.0, cy, w - 20.0, 16.0 + 18.0 * parts.len() as f32);
+            ui.well(well);
+            for (k, line) in parts.iter().enumerate() {
+                ui.p.text(
+                    Face::Mono,
+                    12.0,
+                    well.x + 10.0,
+                    well.y + 8.0 + 9.0 + 18.0 * k as f32,
+                    line,
+                    pal.text,
+                    well.w - 20.0,
+                );
+            }
+            ui.reg(id(name), well, Role::Text, text, false);
+            cy = well.bottom() + 6.0;
         }
         ui.p.restore(inner);
     }
-    if lk.soft {
-        // Declared last, so Tab reaches it after everything it acts on.
-        let fill = ui.card_fill();
-        ui.p.fill(
-            Rect::new(r.x + 1.0, pane_bottom, r.w - 2.0, foot - lk.radius),
-            fill,
-        );
-        ui.divider(x, pane_bottom, w);
-        // D1: the two buttons side by side at the foot, Uninstall first.
-        let half = (w - 8.0) / 2.0;
-        ui.button(
-            id("DUninstallButton"),
-            Rect::new(x, pane_bottom + 14.0, half, BUTTON_H),
-            &label,
-            Style::Accent,
-            Some(glyph::DELETE),
-            can_uninstall,
-        );
-        ui.button(
-            id("DForceRemoveButton"),
-            Rect::new(x + half + 8.0, pane_bottom + 14.0, half, BUTTON_H),
-            force_label,
-            Style::Standard,
-            None,
-            can_force,
-        );
+    y += body_r.h + 34.0 + 10.0;
+
+    // The inline assistant's entry: only with the assistant enabled (spec; step 7 is its flow).
+    if m.assist.ready().is_some() {
+        y = ask_entry(ui, d, x, y, w) + 10.0;
     }
+
+    ui.hit_clip = saved;
     ui.p.restore(old);
+    v.details_content = (y + off) - r.y + 4.0;
+    ui.scrollbar(
+        Pane::Details,
+        "details-bar",
+        Rect::new(r.x, body.y + 4.0, r.w - 3.0, body.h - 8.0),
+        v.details_content,
+        body.h,
+        off,
+        false,
+    );
 }
 
-/// D3: the program's size and what it is expected to leave, each beside a ring. The first
-/// ring is the program's share of the largest one listed; the second is the share of its
-/// footprint that stays behind. Returns the y under them.
-fn stats(ui: &mut Ui, g: &Program, x: f32, y: f32, w: f32) -> f32 {
+/// "What Purge expects", its basis at the right, and the checklist; returns the y under it.
+fn expects(
+    ui: &mut Ui,
+    d: &purge_ui_model::programs::page::DetailsView,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
     let pal = ui.pal;
-    let half = (w - 12.0) / 2.0;
-    let cy = y + 22.0;
-    let radius = 17.0;
-
-    let share = g.bar;
-    let ink = if ui.hc { pal.text } else { pal.accent };
-    ui.ring_gauge(x + radius + 2.0, cy, radius, share, "", ink);
-    ui.p.icon(glyph::OUTLINE, 13.0, x + radius + 2.0, cy, pal.muted);
-    let tx = x + 2.0 * radius + 14.0;
-    let tw = half - 2.0 * radius - 14.0;
+    let mut y = y;
     ui.text(
-        id("DSize"),
+        id("DExpectsTitle"),
         Face::Semibold,
-        14.0,
-        tx,
-        cy - 8.0,
-        if g.size.is_empty() {
-            "Not measured"
+        13.5,
+        x,
+        y + 9.0,
+        "What Purge expects",
+        pal.text,
+        w,
+    );
+    let bw = ui.p.measure(Face::Ui, 12.0, d.basis);
+    ui.text(
+        id("DBasis"),
+        Face::Ui,
+        12.0,
+        x + w - bw,
+        y + 9.0,
+        d.basis,
+        pal.muted,
+        bw + 2.0,
+    );
+    y += 24.0;
+    let ok = if ui.hc { pal.text } else { ok_ink(&pal) };
+    let warn = if ui.hc { pal.text } else { pal.warn };
+    for (k, l) in d.expects.iter().enumerate() {
+        let (g, ink) = match l.state {
+            ExpectState::Expected => (glyph::CHECK, ok),
+            ExpectState::MayStay => (glyph::WARN, warn),
+            ExpectState::Note => (glyph::INFO, pal.faint),
+        };
+        let fw = if l.detail.is_empty() {
+            0.0
         } else {
-            &g.size
-        },
-        pal.text,
-        tw,
-    );
-    ui.p.text(Face::Ui, 11.5, tx, cy + 9.0, "Size", pal.muted, tw);
-
-    let x2 = x + half + 12.0;
-    let (icon, ink, value) = match g.expect {
-        Expect::Clean => (glyph::CHECK, ok_ink(&pal), "Clean".to_string()),
-        Expect::Some => (glyph::WARN, pal.warn, size_text(g.junk_mb)),
-        Expect::Large => (glyph::WARN, bad_ink(&pal), size_text(g.junk_mb)),
-        Expect::Unknown => (glyph::INFO, pal.muted, "Not known".to_string()),
-    };
-    let ink = if ui.hc { pal.text } else { ink };
-    let stays = match g.expect {
-        Expect::Some | Expect::Large => {
-            (g.junk_mb / (g.junk_mb + g.size_mb).max(1.0)).clamp(0.04, 1.0)
+            ui.p.measure(Face::Ui, 12.5, &l.detail) + 6.0
+        };
+        let tw = (w - 24.0 - fw).max(40.0);
+        let h = ui.p.paragraph_height(Face::Ui, 12.5, tw, &l.text).max(17.0);
+        ui.p.icon(g, 14.0, x + 7.0, y + 9.0, ink);
+        ui.p.paragraph(Face::Ui, 12.5, x + 24.0, y, tw, &l.text, pal.text);
+        if !l.detail.is_empty() {
+            ui.p.text(
+                Face::Ui,
+                12.5,
+                x + w - fw + 6.0,
+                y + 9.0,
+                &l.detail,
+                pal.muted,
+                fw,
+            );
         }
-        _ => 0.0,
-    };
-    ui.ring_gauge(x2 + radius + 2.0, cy, radius, stays, "", ink);
-    ui.p.icon(icon, 13.0, x2 + radius + 2.0, cy, ink);
-    let tx = x2 + 2.0 * radius + 14.0;
-    let value = ui.p.elide(Face::Semibold, 14.0, &value, tw);
+        // The name says the state, the sentence and the whole figure (TK-16 Final).
+        ui.reg(
+            Id("DExpects", k as u32),
+            Rect::new(x, y, w, h),
+            Role::Text,
+            &l.accessible,
+            false,
+        );
+        y += h + 5.0;
+    }
+    y + 4.0
+}
+
+/// The Footprint view's "Where it would be"; returns the y under it.
+fn where_it_would_be(
+    ui: &mut Ui,
+    d: &purge_ui_model::programs::page::DetailsView,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let pal = ui.pal;
+    let mut y = y;
     ui.text(
-        id("DStays"),
+        id("DWhereTitle"),
         Face::Semibold,
-        14.0,
-        tx,
-        cy - 8.0,
-        &value,
+        13.5,
+        x,
+        y + 9.0,
+        "Where it would be",
         pal.text,
-        tw,
+        w,
     );
-    ui.p.text(Face::Ui, 11.5, tx, cy + 9.0, "Stays behind", pal.muted, tw);
-    y + 2.0 * radius + 22.0
+    let ew = ui.p.measure(Face::Ui, 12.0, "estimate");
+    ui.p.text(
+        Face::Ui,
+        12.0,
+        x + w - ew,
+        y + 9.0,
+        "estimate",
+        pal.muted,
+        ew + 2.0,
+    );
+    y += 24.0;
+    if d.locations.is_empty() {
+        ui.text(
+            id("DWhereNone"),
+            Face::Ui,
+            12.0,
+            x,
+            y + 9.0,
+            "No recorded leftover locations.",
+            pal.muted,
+            w,
+        );
+        return y + 24.0;
+    }
+    for (k, l) in d.locations.iter().enumerate() {
+        let g = if l.key { glyph::KEY } else { glyph::FOLDER };
+        ui.p.icon(g, 14.0, x + 7.0, y + 9.0, pal.muted);
+        let fw = ui.p.measure(Face::Ui, 12.5, &l.detail) + 8.0;
+        let pw = (w - 22.0 - fw).max(20.0);
+        let path = ui.p.elide(Face::Mono, 12.0, &l.path, pw);
+        ui.p.text(Face::Mono, 12.0, x + 22.0, y + 9.0, &path, pal.text, pw);
+        ui.p.text(
+            Face::Ui,
+            12.5,
+            x + w - fw + 8.0,
+            y + 9.0,
+            &l.detail,
+            pal.muted,
+            fw,
+        );
+        let said = if l.detail.is_empty() {
+            l.path.clone()
+        } else {
+            format!("{}, {}", l.path, l.detail)
+        };
+        ui.reg(
+            Id("DWhere", k as u32),
+            Rect::new(x, y, w, 18.0),
+            Role::Text,
+            &said,
+            false,
+        );
+        y += 22.0;
+    }
+    y + 4.0
+}
+
+/// "Ask about <name>": the entry point of the inline assistant (its flow is step 7). Returns the
+/// y under it.
+fn ask_entry(
+    ui: &mut Ui,
+    d: &purge_ui_model::programs::page::DetailsView,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let pal = ui.pal;
+    let title = format!("Ask about {}", d.name);
+    let line = if d.recorded {
+        "Recorded scan available \u{b7} nothing is sent until you approve the request"
+    } else {
+        "An opinion needs a leftover scan. Uninstall it, or force a scan from the \u{22ef} menu."
+    };
+    let lh = ui.p.paragraph_height(Face::Ui, 12.0, w - 20.0, line);
+    let h = 9.0 + 20.0 + 6.0 + lh + if d.recorded { 6.0 + 26.0 } else { 0.0 } + 9.0;
+    let r = Rect::new(x, y, w, h);
+    let fill = mix(ui.card_fill(), pal.accent, 0.06);
+    crate::paint::frame(ui.p, r, 8.0, if ui.hc { pal.page } else { fill }, pal.line);
+    ui.p.icon(
+        glyph::SPARK,
+        14.0,
+        x + 10.0 + 7.0,
+        y + 9.0 + 10.0,
+        if ui.hc { pal.text } else { pal.accent },
+    );
+    let t = ui.p.elide(Face::Semibold, 13.5, &title, w - 44.0);
+    ui.text(
+        id("AskTitle"),
+        Face::Semibold,
+        13.5,
+        x + 32.0,
+        y + 9.0 + 10.0,
+        &t,
+        pal.text,
+        w - 44.0,
+    );
+    ui.say_whole(&title);
+    let ly = y + 9.0 + 20.0 + 6.0;
+    ui.p.paragraph(Face::Ui, 12.0, x + 10.0, ly, w - 20.0, line, pal.muted);
+    ui.reg(
+        id("AskLine"),
+        Rect::new(x + 10.0, ly, w - 20.0, lh),
+        Role::Text,
+        line,
+        false,
+    );
+    if d.recorded {
+        let bw = ui.small_button_w("Write a question", Some(glyph::EDIT));
+        ui.button(
+            id("AskWriteButton"),
+            Rect::new(x + 10.0, ly + lh + 6.0, bw, 26.0),
+            "Write a question",
+            Style::Standard,
+            Some(glyph::EDIT),
+            true,
+        );
+    }
+    y + h
 }
 
 // ---- the force-remove dialogs (M4 F1, F2) -------------------------------------------------------
