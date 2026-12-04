@@ -966,7 +966,17 @@ fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
         None => rail.cancel(),
     };
     rail.focus(ring);
-    rail.draw(ui.p, &pal, area, &look);
+    // Over the glass the rail draws rows only and would lift its muted ink against the title
+    // colour; it is given the ink that reads on the tint Purge laid (`glass::rail_muted`).
+    let rail_pal = if frosted && matches!(bg, Background::Wash { .. }) {
+        mdshared_ui::theme::Palette {
+            muted: crate::glass::rail_muted(&pal),
+            ..pal
+        }
+    } else {
+        pal
+    };
+    rail.draw(ui.p, &rail_pal, area, &look);
     // Nothing of this stays: the keys and the tips read the window's own state.
     rail.focus(None);
     rail.leave();

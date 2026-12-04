@@ -283,7 +283,7 @@ pub struct Program {
     pub location: String,
     pub uninstall: String,
     pub quiet: bool,
-    /// The program's own icon, once the atlas or the engine gave it, as straight-alpha RGBA.
+    /// The program's own icon, once the atlas or the engine gave it, as it sent it: straight-alpha BGRA.
     pub icon: Option<Rc<AtlasIcon>>,
     /// Gone from the list after a (pretend) uninstall of the sample data.
     pub removed: bool,
@@ -724,16 +724,13 @@ impl Programs {
     /// An icon the atlas or the engine gave.
     pub fn set_icon(&mut self, generation: u64, icon: ProgramIcon) {
         if let Some(bgra) = &icon.bgra {
-            // The toolkit draws straight-alpha RGBA: the engine's BGRA is turned once here.
-            let mut rgba = bgra.clone();
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
+            // Kept as the engine sent it, BGRA; the one turn to the toolkit's RGBA is
+            // `screens::programs::icon_picture`.
             self.icons.insert(
                 icon.program_id.clone(),
                 Rc::new(AtlasIcon {
                     px: icon.px,
-                    bgra: rgba,
+                    bgra: bgra.clone(),
                 }),
             );
         }

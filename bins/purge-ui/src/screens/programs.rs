@@ -1148,7 +1148,7 @@ fn program_row(ui: &mut Ui, m: &Model, v: &View, row: Rect, i: usize) {
         );
         let bar = Rect::new(s.x + 10.0, row.cy() + 6.0, (s.w - 20.0).max(0.0), 2.0);
         // TK-8: 2 high, radius 1, at least 2 wide; the track `hover`, the fill `hover` 75 %
-        // toward the accent; under contrast the fill alone, no ring.
+        // toward the accent; under contrast the fill alone, ringed (`thin_outline`).
         let mut look = ProgressLook::default();
         look.height = Some(2.0);
         look.radius = Some(1.0);
@@ -1226,15 +1226,20 @@ thread_local! {
 /// Entries kept before the cache starts over (the list shows a few hundred rows at most).
 const ICON_PICTURES_MAX: usize = 512;
 
-/// The toolkit's picture of an atlas icon: the engine's BGRA turned to RGBA, once.
+/// The toolkit's picture of an atlas icon. The icon is BGRA (as the engine sends it and the atlas
+/// file keeps it); this is the one place its red and blue are swapped, to the RGBA a toolkit
+/// `Picture` takes, once per picture.
 fn icon_picture(icon: &AtlasIcon) -> Option<Picture> {
-    let rgba: Vec<u8> = icon
-        .bgra
+    let px = u32::from(icon.px);
+    Image::new(px, px, rgba_of(icon)).map(Picture::new)
+}
+
+/// The icon's pixels with red and blue swapped.
+fn rgba_of(icon: &AtlasIcon) -> Vec<u8> {
+    icon.bgra
         .chunks_exact(4)
         .flat_map(|c| [c[2], c[1], c[0], c[3]])
-        .collect();
-    let px = u32::from(icon.px);
-    Image::new(px, px, rgba).map(Picture::new)
+        .collect()
 }
 
 /// Draws the icon square with the toolkit's avatar; false when it has no usable picture.
@@ -2008,4 +2013,20 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
         focused,
     );
     ui.ring(FORCE_PATH, r, 5.0);
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn an_icon_is_turned_from_bgra_to_rgba_exactly_once() {
+        // One pixel as the engine sends it: B=0x10, G=0x20, R=0x30, A=0x40.
+        let icon = AtlasIcon {
+            px: 1,
+            bgra: vec![0x10, 0x20, 0x30, 0x40],
+        };
+        assert_eq!(rgba_of(&icon), [0x30, 0x20, 0x10, 0x40]);
+        assert!(icon_picture(&icon).is_some());
+    }
 }

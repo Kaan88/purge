@@ -769,11 +769,14 @@ impl PurgeApp {
             let ptr = self.bar_ptrs.get_mut(pane);
             let Some(d) = live else {
                 // A bar that is gone (its content fits now, a popup opened over it) still gets
-                // the release of a press it held: the toolkit keeps a vanished thumb's press
-                // until then (PR #262). Anything else lets go.
-                let redraw = if matches!(event, Event::Release { .. }) {
+                // the moves and the release of a press it held: the toolkit keeps a vanished
+                // thumb's press, and takes no hover meanwhile, until the release (PR #262).
+                // Any other event lets go.
+                let redraw = if matches!(event, Event::Release { .. } | Event::PointerMove { .. }) {
                     let mut vp = Viewport::new((0.0, 0.0), (0.0, 0.0));
-                    ptr.input_event(cx, &mut vp, (None, None), event).redraw()
+                    let out = ptr.input_event(cx, &mut vp, (None, None), event);
+                    taken |= out.over;
+                    out.redraw()
                 } else {
                     ptr.cancel()
                 };

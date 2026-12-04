@@ -68,7 +68,7 @@ purge-rpc = { path = "crates/purge-rpc" }
 purge-trace = { path = "crates/purge-trace" }
 purge-assist = { path = "crates/purge-assist" }
 
-# The shared Rust UI toolkit (markdown-shared-rs), pinned to main 8c864dc (2026-12-04: TK-2b..TK-21 rail looks, stacked bar, program icons; before it 26d957a: TK-10 segment counts, TK-25
+# The shared Rust UI toolkit (markdown-shared-rs), pinned to 8c864dc (toolkit main on 2026-12-04: TK-2b..TK-21 rail looks, stacked bar, program icons; before it 26d957a: TK-10 segment counts, TK-25
 # fixed Information fill, feed, popover; before it d94c7f2: TK-7 header tick, TK-9 status chip,
 # TK-11 treemap, TK-14 scrim and sheet, TK-20 stepper; before it dc4e428: TK-8 cell meter, TK-12 hatch and dashed
 # frames; before it 56dbab1: TK-2 rail, TK-3 glyphs, TK-4 bar pointer,

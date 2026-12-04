@@ -305,6 +305,15 @@ pub fn wash_muted(pal: &Palette) -> Rgb {
     mix(pal.muted, pal.text, 0.5)
 }
 
+/// The secondary ink the sidebar's rows are given over a wash whose ends are `top` and `bottom`
+/// (the toolkit's rail lifts its muted ink against the window's title colour when it does not
+/// draw the wash itself, TOOLKIT_REQUESTS TK-2d): [`wash_muted`], lifted until it reads on both
+/// ends. What the glass's clamp counts as drawn there (`glass::grounds`).
+pub fn rail_muted(pal: &Palette, top: Rgb, bottom: Rgb) -> Rgb {
+    let m = legible_muted(pal, wash_muted(pal), top);
+    legible_muted(pal, m, bottom)
+}
+
 /// Secondary text's least contrast: WCAG AA for text of its size (docs/DESIGN_1_0.md, "Tokens":
 /// every text/background pair 4.5 : 1).
 pub const SECONDARY_CONTRAST: f32 = 4.5;

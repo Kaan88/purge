@@ -438,7 +438,7 @@ pub struct View {
     /// The sidebar's model: the toolkit's navigation rail (TK-2, `crate::rail`), given the
     /// model's page, counts and collapsed state each frame.
     pub rail: mdshared_ui::rail::Rail,
-    /// Where the last frame laid the rail out (`rail::rows_area`), for its accessible tab list.
+    /// Where the last frame laid the rail out (the sidebar itself, `screens::rail_layout`), for its accessible tab list.
     pub rail_rows: Rect,
     /// What the last frame drew of the shell, for the walk's checks: the sidebar's background,
     /// whether Bold's band was laid behind the page's title, and whether the search field was

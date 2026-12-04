@@ -140,6 +140,16 @@ fn veil_of(keep: f32) -> u8 {
 /// a little of the accent (docs/DECISIONS.md, 2026-12-04).
 pub const RAIL_TINT: (f32, f32) = (0.22, 0.06);
 
+/// The secondary ink the sidebar's rows are drawn in over the tinted glass (`screens::chrome`
+/// hands it to the rail as the palette's muted): what the clamp counts.
+pub fn rail_muted(pal: &Palette) -> Rgb {
+    crate::look::rail_muted(
+        pal,
+        mix(pal.title, pal.accent, RAIL_TINT.0),
+        mix(pal.title, pal.accent, RAIL_TINT.1),
+    )
+}
+
 /// Bold: the accent's share at the top of the band behind a page's title (`screens::page`,
 /// `look::BAND`); the band fades to the page. Bold is dark; the light value is the old Bold's in
 /// light, which no theme gives now. Over the whole window it is glass, and the title is drawn
@@ -189,12 +199,13 @@ fn grounds(pal: &Palette, covers: Covers, wash: bool) -> Vec<Ground> {
         // N8: finer than the 5 and 3 points it was; the clamp's margin covers what lies between,
         // and a test samples at 64).
         let (top, bottom) = RAIL_TINT;
+        let muted = rail_muted(pal);
         for i in 0..=GRADIENT_STEPS {
             let t = top + (bottom - top) * i as f32 / GRADIENT_STEPS as f32;
             out.push(Ground {
                 colour: mix(pal.title, pal.accent, t),
                 text: true,
-                muted: crate::look::wash_muted(pal),
+                muted,
             });
         }
         if covers == Covers::Window {
@@ -682,7 +693,7 @@ mod tests {
             for d in [WORST_DARK.0, WORST_DARK.1] {
                 for tint in rail {
                     let text = contrast(at(pal.text, d), at(tint, d));
-                    let muted = contrast(at(crate::look::wash_muted(&pal), d), at(tint, d));
+                    let muted = contrast(at(rail_muted(&pal), d), at(tint, d));
                     assert!(
                         text >= TEXT_CONTRAST && muted >= MUTED_CONTRAST,
                         "rail {tint:?} over {d}: {text:.2} {muted:.2}"
@@ -711,7 +722,7 @@ mod tests {
                 let (top, bottom) = RAIL_TINT;
                 for i in 0..=N {
                     let t = top + (bottom - top) * i as f32 / N as f32;
-                    fine.push((mix(pal.title, pal.accent, t), crate::look::wash_muted(&pal)));
+                    fine.push((mix(pal.title, pal.accent, t), rail_muted(&pal)));
                 }
                 if *covers == Covers::Window {
                     let from = hero_tint(pal.dark);
