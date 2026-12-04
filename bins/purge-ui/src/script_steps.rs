@@ -130,6 +130,34 @@ fn click_row_adding(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
     app.click_at(cx, x, y);
 }
 
+/// Opens a menu of the Programs page from its button (a click) and chooses the row that says
+/// `label` with the keyboard, as a user does: the arrows to it, then Enter. False when there is
+/// no such row or it is disabled.
+fn menu_pick(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, button: Id, label: &str) -> bool {
+    app.click(cx, button);
+    let Some(at) = app
+        .view
+        .menu
+        .as_ref()
+        .and_then(|m| m.menu.items.iter().position(|i| i.label == label))
+    else {
+        return false;
+    };
+    for _ in 0..12 {
+        let on = app.view.menu.as_ref().and_then(|m| m.menu.hover);
+        if on == Some(at) {
+            break;
+        }
+        app.press_key(cx, KeyName::Down, NONE);
+    }
+    if app.view.menu.as_ref().and_then(|m| m.menu.hover) != Some(at) {
+        app.press_key(cx, KeyName::Escape, NONE);
+        return false;
+    }
+    app.press_key(cx, KeyName::Enter, NONE);
+    true
+}
+
 /// Presses Tab until the focus comes round again, and returns the controls it stopped on.
 fn tab_round(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, shift: bool) -> Vec<Id> {
     let mut seen = Vec::new();
@@ -206,7 +234,10 @@ pub fn steps() -> Vec<Step> {
                     "TabUnnamed",
                     "TabRecent",
                     "FilterButton",
-                    "SortButton",
+                    "ScanFolderButton",
+                    "Commands",
+                    "TickAll",
+                    "AllAppsLabel",
                     "SortName",
                     "SortSize",
                     "SortJunk",
@@ -353,20 +384,37 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "arrows-space-ctrl-a",
             act: |app, cx| {
+                // The arrows inspect the row they reach and change no tick (DESIGN_1_0
+                // "Programs and scan intake"); Space ticks the row the keyboard is on.
                 click_row(app, cx, 1);
                 app.press_key(cx, KeyName::Down, NONE);
                 app.press_key(cx, KeyName::Down, NONE);
-                app.press_key(cx, KeyName::Down, SHIFT);
-                app.press_key(cx, KeyName::Down, SHIFT);
-                // Ctrl+Down moves the cursor only; Space then adds that row.
+                let pr = &app.model.programs;
+                let shown = pr.current().map(|i| pr.all[i].name.clone());
+                let want_name = pr.rows.get(3).map(|i| pr.all[*i].name.clone());
+                app.note = format!(
+                    "{:?} {:?} {}",
+                    pr.sel.iter().collect::<Vec<_>>(),
+                    pr.sel.cursor(),
+                    shown == want_name
+                );
+                app.press_key(cx, KeyName::Space, NONE);
+                // Ctrl with an arrow moves as the arrow does; Space then adds that row.
                 app.press_key(cx, KeyName::Down, CTRL);
                 app.press_key(cx, KeyName::Down, CTRL);
                 app.press_key(cx, KeyName::Space, NONE);
             },
             check: |app| {
+                want(
+                    app.note == "[1] Some(3) true",
+                    format!(
+                        "two Downs from 1 (ticks, cursor, pane on row 3): {}",
+                        app.note
+                    ),
+                )?;
                 let got: Vec<usize> = app.model.programs.sel.iter().collect();
                 want(
-                    got == vec![3, 4, 5, 7],
+                    got == vec![1, 3, 5],
                     format!("arrows and Space gave {got:?}"),
                 )?;
                 want(
@@ -754,36 +802,31 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "sort-option-by-automation",
             act: |app, cx| {
-                // The sort drop-down open: its second option, invoked, sorts by it and closes
-                // the list, as a click on it does; then the first sort is chosen back the same way.
-                use crate::view::DD_SORT;
-                let Some(field) = app.ctl(DD_SORT).map(|c| c.rect) else {
-                    app.note = "no sort drop-down".to_string();
-                    return;
-                };
-                let was = app.view.dds.get_ref(DD_SORT).and_then(|d| d.selected());
+                // The page's More menu (TK-15 glyph rows) holds the five sorts as radio rows, the
+                // Publisher sort among them (it has no column): a row invoked through UIA sorts by
+                // it and closes the menu, as a click on it does; then the first sort is chosen back
+                // the same way. The sort rows follow the menu's three commands.
+                let was = app.model.programs.sort;
                 let pick = |app: &mut PurgeApp, cx: &mut Cx<'_, ()>, k: usize| {
-                    if let Some(d) = app.view.dds.get(DD_SORT) {
-                        d.open_menu(field);
-                    }
+                    app.click(cx, crate::screens::MORE);
                     app.event(
                         cx,
                         Event::Action(accesskit::ActionRequest {
                             action: accesskit::Action::Click,
                             target_tree: accesskit::TreeId::ROOT,
-                            target_node: a11y::item_id(a11y::id("SortButtonList"), k),
+                            target_node: a11y::item_id(a11y::id("CommandsMenu"), 3 + k),
                             data: None,
                         }),
                     );
                 };
-                let other = if was == Some(1) { 2 } else { 1 };
+                let other = if was == SortKey::Publisher { 2 } else { 1 };
                 pick(app, cx, other);
                 let sorted = app.model.programs.sort == SortKey::ALL[other];
-                let closed = app.view.dds.open().is_none();
-                pick(app, cx, was.unwrap_or(0));
+                let closed = app.view.menu.is_none();
+                pick(app, cx, was.index());
                 app.note = format!(
                     "{sorted} {closed} {}",
-                    app.model.programs.sort == SortKey::ALL[was.unwrap_or(0)]
+                    app.model.programs.sort == was && app.view.menu.is_none()
                 );
             },
             check: |app| {
@@ -791,27 +834,23 @@ pub fn steps() -> Vec<Step> {
                     app.note == "true true true",
                     format!("sorted, closed, sorted back: {}", app.note),
                 )?;
-                Ok("the option chose the sort".to_string())
+                Ok("the menu row chose the sort".to_string())
             },
             settle: 500,
         },
         Step {
             name: "popup-nodes-in-the-tree",
-            act: |app, _| {
-                // TK-5: an open drop-down's list is a list box its field controls, with the
-                // current option as the field's active descendant; the open palette is a dialog
-                // with its results, and everything else is hidden behind it.
-                use crate::view::DD_SORT;
+            act: |app, cx| {
+                // TK-5: an open menu is a menu node its button controls, with its lit row the
+                // focus; the open palette is a dialog with its results, and everything else is
+                // hidden behind it.
                 let build = |app: &PurgeApp| {
                     let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
                     tree.begin();
                     let focus = app.build_tree(&mut tree, "Purge", 1.0);
                     tree.end(focus)
                 };
-                let field = app.ctl(DD_SORT).map(|c| c.rect).unwrap_or_default();
-                if let Some(d) = app.view.dds.get(DD_SORT) {
-                    d.open_menu(field);
-                }
+                app.click(cx, crate::screens::MORE);
                 let u = build(app);
                 let node = |u: &accesskit::TreeUpdate, n: accesskit::NodeId| {
                     u.nodes
@@ -819,14 +858,18 @@ pub fn steps() -> Vec<Step> {
                         .find(|(i, _)| *i == n)
                         .map(|(_, x)| x.clone())
                 };
-                let list = node(&u, a11y::id("SortButtonList"));
-                let owner = node(&u, a11y::id("SortButton"));
+                let list = node(&u, a11y::id("CommandsMenu"));
+                let owner = node(&u, a11y::id("Commands"));
                 let options = list.as_ref().map_or(0, |l| l.children().len());
                 let controlled = owner
                     .as_ref()
-                    .is_some_and(|o| o.controls().contains(&a11y::id("SortButtonList")));
-                let active = owner.as_ref().and_then(|o| o.active_descendant()).is_some();
-                app.close_dropdowns();
+                    .is_some_and(|o| o.controls().contains(&a11y::id("CommandsMenu")));
+                let active = list
+                    .as_ref()
+                    .is_some_and(|l| l.children().contains(&u.focus));
+                app.press_key(cx, KeyName::Escape, NONE);
+                let closed =
+                    app.view.menu.is_none() && app.focus.focused() == Some(crate::screens::MORE);
                 app.open_palette();
                 let u = build(app);
                 let palette = node(&u, a11y::id("CommandPalette"));
@@ -835,20 +878,23 @@ pub fn steps() -> Vec<Step> {
                     node(&u, a11y::id(crate::rail::LIST_AUTHOR)).is_some_and(|n| n.is_hidden());
                 app.view.palette = None;
                 app.note = format!(
-                    "{} {options} {controlled} {active} {} {} {rail_hidden} {:?}",
-                    list.is_some_and(|l| l.role() == accesskit::Role::ListBox),
+                    "{} {options} {controlled} {active} {closed} {} {} {rail_hidden} {:?}",
+                    list.is_some_and(|l| l.role() == accesskit::Role::Menu),
                     palette.is_some_and(|p| p.role() == accesskit::Role::Dialog),
                     results.is_some_and(|r| r.role() == accesskit::Role::ListBox),
                     u.focus == a11y::id("CommandPaletteQuery"),
                 );
             },
             check: |app| {
-                let want_note =
-                    format!("true {} true true true true true true", SortKey::ALL.len());
+                // Three commands and the five sorts.
+                let want_note = format!(
+                    "true {} true true true true true true true",
+                    3 + SortKey::ALL.len()
+                );
                 want(
                     app.note == want_note,
                     format!(
-                        "list, options, controls, active, palette, results, hidden, focus: {}",
+                        "menu, rows, controls, focus, Esc, palette, results, hidden, focus: {}",
                         app.note
                     ),
                 )?;
@@ -2426,6 +2472,7 @@ pub fn steps() -> Vec<Step> {
             settle: 600,
         },
     ]);
+    s.extend(programs_step3_steps());
     s.extend(flow_steps());
     s.extend(appearance_steps());
     s.extend(shell_steps());
@@ -4392,7 +4439,13 @@ fn force_steps() -> Vec<Step> {
                     app.ctl(id("DUninstallButton")).is_some_and(|c| c.disabled),
                     "the details pane's Uninstall is disabled",
                 )?;
-                want(enabled(app, "DForceRemoveButton"), "Force remove stays")?;
+                // Force remove is a row of the details pane's More menu now: the button is there
+                // and the row would be offered.
+                want(enabled(app, "DMoreButton"), "the pane's More is offered")?;
+                want(
+                    app.model.sample() || app.model.programs.view.commands.force_enabled,
+                    "Force remove stays",
+                )?;
                 Ok(why)
             },
             settle: 900,
@@ -4404,7 +4457,7 @@ fn force_steps() -> Vec<Step> {
                 retype_search(app, cx, "keepass");
                 refocus(app, cx);
                 click_row(app, cx, 0);
-                app.click(cx, id("DForceRemoveButton"));
+                menu_pick(app, cx, crate::screens::DMORE, "Force remove\u{2026}");
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
             settle: 900,
@@ -4450,9 +4503,9 @@ fn force_steps() -> Vec<Step> {
                 want(app.model.flow.force.is_none(), "closed")?;
                 want(!app.model.flow.page.is_busy(), "nothing runs")?;
                 want(
-                    app.focus.focused() == Some(id("DForceRemoveButton")),
+                    app.focus.focused() == Some(crate::screens::DMORE),
                     format!(
-                        "the keyboard is back on Force remove, is on {:?}",
+                        "the keyboard is back on More, is on {:?}",
                         app.focus.focused()
                     ),
                 )?;
@@ -4463,6 +4516,9 @@ fn force_steps() -> Vec<Step> {
         Step {
             name: "force-dialog-by-key",
             act: |app, cx| {
+                // Enter on More opens its menu; End goes to Force remove…, Enter chooses it.
+                app.press_key(cx, KeyName::Enter, NONE);
+                app.press_key(cx, KeyName::End, NONE);
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
@@ -4477,9 +4533,9 @@ fn force_steps() -> Vec<Step> {
                 want(app.model.flow.force.is_none(), "Not now closed it")?;
                 want(!app.model.flow.page.is_busy(), "nothing runs")?;
                 want(
-                    app.focus.focused() == Some(id("DForceRemoveButton")),
+                    app.focus.focused() == Some(crate::screens::DMORE),
                     format!(
-                        "the keyboard is back on Force remove, is on {:?}",
+                        "the keyboard is back on More, is on {:?}",
                         app.focus.focused()
                     ),
                 )?;
@@ -4490,6 +4546,9 @@ fn force_steps() -> Vec<Step> {
         Step {
             name: "force-dialog-third",
             act: |app, cx| {
+                // Space opens the menu and chooses as Enter does.
+                app.press_key(cx, KeyName::Space, NONE);
+                app.press_key(cx, KeyName::End, NONE);
                 app.press_key(cx, KeyName::Space, NONE);
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
@@ -4582,7 +4641,12 @@ fn force_steps() -> Vec<Step> {
         Step {
             name: "force-folder-opens",
             act: |app, cx| {
-                app.click(cx, id("ForceFolderButton"));
+                menu_pick(
+                    app,
+                    cx,
+                    crate::screens::MORE,
+                    "Force remove a folder\u{2026}",
+                );
             },
             check: |app| {
                 has(app, "ForcePathField")?;
@@ -4843,7 +4907,12 @@ fn records_steps() -> Vec<Step> {
         },
         Step {
             name: "records-removed-rows",
-            act: nothing,
+            act: |app, _| {
+                // "Needs attention" shows on the plain Apps list only: the force steps left a
+                // search in the field.
+                app.view.search.clear();
+                app.model.programs.set_query("");
+            },
             check: |app| {
                 let group = app
                     .model
@@ -4861,8 +4930,8 @@ fn records_steps() -> Vec<Step> {
                 };
                 let notion = row("Notion")?;
                 want(
-                    notion.button_visible && notion.button_text == "Check for leftovers",
-                    "Notion has a record: Check for leftovers",
+                    notion.button_visible && notion.button_text == "Review leftovers",
+                    "Notion has a record: Review leftovers",
                 )?;
                 let slack = row("Slack")?;
                 want(!slack.button_visible, "Slack has no record: no button")?;
@@ -6833,4 +6902,768 @@ fn assist_steps() -> Vec<Step> {
             settle: 300,
         },
     ]
+}
+
+// ---- Programs step 3 (docs/DESIGN_1_0.md, "Programs and scan intake"; mockup rev 4) ----------------
+
+/// Back to the plain Apps list: Programs, no search, no filter, nothing ticked, the List view.
+fn plain_programs(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.press_key(cx, KeyName::Char('1'), CTRL);
+    app.view.menu = None;
+    app.view.footprint = false;
+    app.view.search.clear();
+    app.model.programs.clear_filters();
+    app.model.programs.with_sel(|s| s.clear());
+    app.view.list.jump_top();
+}
+
+/// The control's label, or "" when the last frame declared none.
+fn said(app: &PurgeApp, i: Id) -> String {
+    app.ctl(i).map(|c| c.label.clone()).unwrap_or_default()
+}
+
+/// A file dragged over the window and dropped, as the host sends it (TK-13).
+fn drop_files(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, paths: &[&str]) {
+    for p in paths {
+        app.event(cx, Event::FileHovered(std::path::PathBuf::from(p)));
+    }
+    for p in paths {
+        app.event(cx, Event::FileDropped(std::path::PathBuf::from(p)));
+    }
+}
+
+fn programs_step3_steps() -> Vec<Step> {
+    use crate::view::{MenuKind, ProgramsModal};
+    use purge_ui_model::programs::ChipTone;
+    vec![
+        Step {
+            name: "p3-header",
+            act: plain_programs,
+            check: |app| {
+                // The statistics: apps and size, quarantine (a link to History), reclaimable.
+                let summary = said(app, id("Summary"));
+                want(
+                    summary.contains(" apps \u{b7} ") && summary.contains("in quarantine"),
+                    format!("the statistics say {summary:?}"),
+                )?;
+                let q = app.ctl(id("StatQuarantine")).ok_or("no StatQuarantine")?;
+                want(q.role == Role::Link, "the quarantine statistic is a link")?;
+                // Nothing ticked: "Uninstall", disabled, and no selection link.
+                let u = app.ctl(id("UninstallButton")).ok_or("no UninstallButton")?;
+                want(
+                    u.label == "Uninstall" && u.disabled,
+                    format!(
+                        "Uninstall with nothing ticked: {:?} {}",
+                        u.label, u.disabled
+                    ),
+                )?;
+                want(app.ctl(id("SelectionLink")).is_none(), "no selection link")?;
+                let more = app.ctl(crate::screens::MORE).ok_or("no More")?;
+                want(more.label == "More commands", "More is named")?;
+                Ok(summary)
+            },
+            settle: 900,
+        },
+        Step {
+            name: "p3-tab-counts-are-the-lists",
+            act: |app, _| {
+                // Each tab's count is what its list shows (UI_TODO 3).
+                let mut out = Vec::new();
+                for t in Tab::ALL {
+                    let count = app.model.programs.count(t);
+                    app.model.programs.set_tab(t);
+                    out.push(format!(
+                        "{}:{}={}",
+                        t.title(),
+                        count,
+                        app.model.programs.rows.len()
+                    ));
+                }
+                app.model.programs.set_tab(Tab::Apps);
+                app.note = out.join(" ");
+            },
+            check: |app| {
+                let bad: Vec<&str> = app
+                    .note
+                    .split(' ')
+                    .filter(|p| {
+                        let (_, nums) = p.split_once(':').unwrap_or_default();
+                        let (a, b) = nums.split_once('=').unwrap_or_default();
+                        a != b
+                    })
+                    .collect();
+                want(bad.is_empty(), format!("counts and lists differ: {bad:?}"))?;
+                // The tab's name is its title alone (the count is its description, TK-10).
+                want(said(app, id("TabApps")) == "Apps", "the tab is named Apps")?;
+                Ok(app.note.clone())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-needs-attention",
+            act: plain_programs,
+            check: |app| {
+                let label = said(app, id("AttnLabel"));
+                want(
+                    label.starts_with("Needs attention \u{b7} "),
+                    format!("the group's label is {label:?}"),
+                )?;
+                let names: Vec<String> = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "RemovedName")
+                    .map(|c| c.label.clone())
+                    .collect();
+                want(
+                    names.iter().any(|n| n == "Notion") && names.iter().any(|n| n == "Slack"),
+                    format!("the removed rows: {names:?}"),
+                )?;
+                want(
+                    app.ctls
+                        .iter()
+                        .any(|c| c.id.0 == "RemovedDismiss" && c.label == "Dismiss Slack"),
+                    "Slack's Dismiss is named",
+                )?;
+                let all = said(app, id("AllAppsLabel"));
+                want(
+                    all.starts_with("All apps \u{b7} "),
+                    format!("the list's label is {all:?}"),
+                )?;
+                Ok(format!("{label}; {}", names.join(", ")))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "p3-needs-attention-plain-list-only",
+            act: |app, cx| retype_search(app, cx, "a"),
+            check: |app| {
+                want(
+                    app.ctl(id("AttnLabel")).is_none(),
+                    "no group while a search is on",
+                )?;
+                let all = said(app, id("AllAppsLabel"));
+                want(all.contains(" of "), format!("the list's label is {all:?}"))?;
+                Ok(all)
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-hidden-by-filter",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                click_row_adding(app, cx, 0);
+                click_row_adding(app, cx, 1);
+                let pr = &app.model.programs;
+                let first = pr.all[pr.rows[0]].name.clone();
+                retype_search(app, cx, &first);
+                refocus(app, cx);
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                want(
+                    pr.page.ticked().len() == 2 && pr.page.hidden_count() == 1,
+                    format!(
+                        "ticked {} hidden {}",
+                        pr.page.ticked().len(),
+                        pr.page.hidden_count()
+                    ),
+                )?;
+                let link = said(app, id("SelectionLink"));
+                want(
+                    link == "2 selected \u{b7} 1 hidden by filter",
+                    format!("the link says {link:?}"),
+                )?;
+                let u = said(app, id("UninstallButton"));
+                want(u == "Uninstall 2", format!("Uninstall says {u:?}"))?;
+                Ok(link)
+            },
+            settle: 700,
+        },
+        Step {
+            name: "p3-selected-programs",
+            act: |app, cx| {
+                app.click(cx, id("SelectionLink"));
+            },
+            check: |app| {
+                want(
+                    matches!(app.view.pmodal, Some(ProgramsModal::Selected)),
+                    "the dialog is open",
+                )?;
+                want(
+                    said(app, id("DialogTitle")) == "Selected programs",
+                    "its title",
+                )?;
+                want(
+                    app.focus.focused() == Some(id("SelectedBack")),
+                    format!("the keyboard is on Back, is on {:?}", app.focus.focused()),
+                )?;
+                let ticks = app.ctls.iter().filter(|c| c.id.0 == "SelectedTick").count();
+                let hidden = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == "SelectedHidden")
+                    .count();
+                want(
+                    ticks == 2 && hidden == 1,
+                    format!("{ticks} rows, {hidden} hidden"),
+                )?;
+                // Nothing behind it is hit (a modal page).
+                want(
+                    app.ctls.iter().any(|c| c.id == id("TabApps") && !c.modal),
+                    "the page is still drawn behind",
+                )?;
+                Ok(format!("{ticks} named, {hidden} hidden by filter"))
+            },
+            settle: 700,
+        },
+        Step {
+            name: "p3-selected-untick-recounts",
+            act: |app, cx| {
+                // Untick the hidden one: every count follows.
+                let k = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "SelectedHidden")
+                    .map(|c| c.id.1)
+                    .unwrap_or(0);
+                app.click(cx, Id("SelectedTick", k));
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                want(app.view.pmodal.is_none(), "Esc closed the dialog")?;
+                want(
+                    pr.page.ticked().len() == 1 && pr.page.hidden_count() == 0,
+                    "one ticked, none hidden",
+                )?;
+                let link = said(app, id("SelectionLink"));
+                want(link == "1 selected", format!("the link says {link:?}"))?;
+                want(said(app, id("UninstallButton")) == "Uninstall", "Uninstall")?;
+                want(
+                    app.focus.focused() == Some(id("SelectionLink")),
+                    format!("the keyboard is back, on {:?}", app.focus.focused()),
+                )?;
+                Ok(link)
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-filter-menu",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                app.click(cx, crate::screens::FILTER);
+                let rows: Vec<(String, bool, bool)> = app
+                    .view
+                    .menu
+                    .as_ref()
+                    .map(|m| {
+                        m.menu
+                            .items
+                            .iter()
+                            .map(|i| (i.label.clone(), i.checked, i.enabled))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                app.note = format!("{rows:?}");
+                app.press_key(cx, KeyName::Escape, NONE);
+                menu_pick(app, cx, crate::screens::FILTER, "32-bit only");
+            },
+            check: |app| {
+                want(
+                    app.note
+                        .contains("(\"Would leave leftovers\", false, true)")
+                        && app.note.contains("(\"Clear all\", false, false)"),
+                    format!("the menu: {}", app.note),
+                )?;
+                let pr = &app.model.programs;
+                want(pr.view.filters.only_32, "32-bit only is on")?;
+                want(
+                    said(app, crate::screens::FILTER) == "Filter \u{b7} 1",
+                    "Filter says how many",
+                )?;
+                want(
+                    app.ctl(id("AttnLabel")).is_none(),
+                    "no group under a filter",
+                )?;
+                let again = menu_row_enabled_ref(app, "Clear all");
+                Ok(format!("{} rows; Clear all {again}", pr.rows.len()))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-filter-clear-all",
+            act: |app, cx| {
+                menu_pick(app, cx, crate::screens::FILTER, "Clear all");
+            },
+            check: |app| {
+                want(app.model.programs.view.filters.count() == 0, "no filter on")?;
+                want(app.view.menu.is_none(), "the menu closed")?;
+                Ok("cleared".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-empty-state",
+            act: |app, cx| {
+                retype_search(app, cx, "zzzz");
+            },
+            check: |app| {
+                want(
+                    said(app, id("NoMatchText")) == "No matching programs",
+                    "No matching programs",
+                )?;
+                has(app, "ClearFiltersButton")?;
+                Ok(said(app, id("NoMatchHint")))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-clear-filters",
+            act: |app, cx| {
+                refocus(app, cx);
+                app.click(cx, id("ClearFiltersButton"));
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                want(
+                    pr.query.is_empty() && pr.tab == Tab::Apps,
+                    "back to Apps, no search",
+                )?;
+                want(!pr.rows.is_empty(), "the rows are back")?;
+                Ok(format!("{} rows", pr.rows.len()))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-rows",
+            act: plain_programs,
+            check: |app| {
+                let l = &app.view.list;
+                want(l.row_h == 44.0, format!("rows are {} high", l.row_h))?;
+                let cols: Vec<f32> = (0..app.view.table.columns().len())
+                    .map(|k| {
+                        app.view
+                            .table
+                            .cell(mdshared_ui::gfx::Rect::new(0.0, 0.0, 0.0, 44.0), k)
+                            .w
+                    })
+                    .collect();
+                want(
+                    cols.len() == 6
+                        && cols[0] == 38.0
+                        && cols[1] == 36.0
+                        && cols[3] == 104.0
+                        && cols[4] == 148.0
+                        && cols[5] == 96.0,
+                    format!("the columns are {cols:?}"),
+                )?;
+                let pr = &app.model.programs;
+                let fox = pr
+                    .all
+                    .iter()
+                    .find(|p| p.name.starts_with("Mozilla Firefox"))
+                    .ok_or("no Firefox")?;
+                want(
+                    fox.chip.text == "~2.1 GB profile" && fox.chip.tone == ChipTone::Warn,
+                    format!("Firefox's chip is {:?}", fox.chip),
+                )?;
+                let bars: Vec<f32> = pr.rows.iter().map(|i| pr.all[*i].bar).collect();
+                let top = bars.iter().copied().fold(0.0, f32::max);
+                want(
+                    (top - 1.0).abs() < 0.001,
+                    format!("the largest bar is {top}"),
+                )?;
+                Ok(format!("{} rows; chip {:?}", pr.rows.len(), fox.chip.text))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-tick-all",
+            act: |app, cx| {
+                app.click(cx, crate::screens::TICK_ALL);
+                app.note = app.model.programs.sel.len().to_string();
+                app.click(cx, crate::screens::TICK_ALL);
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                want(
+                    app.note == pr.rows.len().to_string(),
+                    format!("the tick ticked {} of {}", app.note, pr.rows.len()),
+                )?;
+                want(pr.sel.is_empty(), "a second click unticks them")?;
+                let t = app.ctl(crate::screens::TICK_ALL).ok_or("no tick")?;
+                want(
+                    t.label == "Select all in this list" && t.role == Role::Check(Some(false)),
+                    format!("{:?} {:?}", t.label, t.role),
+                )?;
+                Ok(format!("{} ticked then none", app.note))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-row-tick-by-automation",
+            act: |app, cx| {
+                // The row's tick node ("Select <name>") toggles that row alone (UI_TODO 24).
+                app.note.clear();
+                let pr = &app.model.programs;
+                let at = pr.rows[2];
+                let node = a11y::id(&format!("ProgramList.Tick.{at}"));
+                for _ in 0..2 {
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: node,
+                            data: None,
+                        }),
+                    );
+                    app.note.push_str(&format!(
+                        "{:?}",
+                        app.model.programs.sel.iter().collect::<Vec<_>>()
+                    ));
+                }
+            },
+            check: |app| {
+                want(app.note == "[2][]", format!("toggled twice: {}", app.note))?;
+                Ok(app.note.clone())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "p3-details",
+            act: |app, cx| {
+                app.note.clear();
+                retype_search(app, cx, "docker");
+                refocus(app, cx);
+                click_row(app, cx, 0);
+            },
+            check: |app| {
+                let name = said(app, id("DName"));
+                let pr = &app.model.programs;
+                want(
+                    name == "Docker Desktop",
+                    format!(
+                        "the pane shows {name:?} (query {:?}, tab {:?}, filters {}, rows {}, ticked {:?}, current {:?})",
+                        pr.query,
+                        pr.tab,
+                        pr.view.filters.count(),
+                        pr.rows.len(),
+                        pr.sel.iter().collect::<Vec<_>>(),
+                        pr.current()
+                    ),
+                )?;
+                want(
+                    said(app, id("DetailsCard")) == format!("Details of {name}"),
+                    "the pane is named",
+                )?;
+                want(
+                    said(app, id("DBasis")) == "from its record \u{b7} estimate",
+                    "the basis",
+                )?;
+                let first = said(app, Id("DExpects", 0));
+                want(
+                    first.starts_with("Expected: Uninstaller removes program files, "),
+                    format!("the first line says {first:?}"),
+                )?;
+                let second = said(app, Id("DExpects", 1));
+                want(
+                    second == "May stay: WSL disk image stays in AppData\\Local, 5.8 GB",
+                    format!("the second line says {second:?}"),
+                )?;
+                let size = said(app, id("DSize"));
+                want(
+                    size.ends_with(" \u{b7} 64-bit"),
+                    format!("Size says {size:?}"),
+                )?;
+                has(app, "DFolderButton")?;
+                has(app, "DMoreButton")?;
+                Ok(first)
+            },
+            settle: 700,
+        },
+        Step {
+            name: "p3-detail-more-menu",
+            act: |app, cx| {
+                app.click(cx, crate::screens::DMORE);
+                app.note = app
+                    .view
+                    .menu
+                    .as_ref()
+                    .filter(|m| m.kind == MenuKind::DetailMore)
+                    .map(|m| {
+                        m.menu
+                            .items
+                            .iter()
+                            .map(|i| format!("{}|{}", i.label, i.icon))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                let want_rows = format!(
+                    "Look up on the web|{}, Copy uninstall command|{}, Force remove\u{2026}|{}",
+                    mdshared_ui::glyph::GLOBE,
+                    mdshared_ui::glyph::COPY,
+                    mdshared_ui::glyph::WARN
+                );
+                want(app.note == want_rows, format!("the menu: {}", app.note))?;
+                want(app.view.menu.is_none(), "Esc closed it")?;
+                want(
+                    app.focus.focused() == Some(crate::screens::DMORE),
+                    "the keyboard is back on More",
+                )?;
+                Ok("three glyph rows".to_string())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "p3-footprint",
+            act: |app, cx| {
+                app.view.search.clear();
+                app.model.programs.set_query("");
+                app.click(cx, Id(crate::screens::VIEW_CHOICE, 2));
+            },
+            check: |app| {
+                want(app.view.footprint, "the Footprint shows")?;
+                let tiles: Vec<&str> = app
+                    .ctls
+                    .iter()
+                    .filter(|c| c.id.0 == crate::screens::TILE)
+                    .map(|c| c.label.as_str())
+                    .collect();
+                want(tiles.len() >= 3, format!("{} tiles", tiles.len()))?;
+                want(
+                    tiles.iter().all(|t| t.contains(", expected leftovers ")),
+                    format!("the tiles' names: {tiles:?}"),
+                )?;
+                has(app, "FootprintLegend")?;
+                want(
+                    said(app, id("DWhereTitle")) == "Where it would be",
+                    "the pane says where",
+                )?;
+                want(
+                    said(app, Id("DWhere", 0)) == "AppData\\Local\\Docker\\wsl, 5.8 GB",
+                    format!("the first place: {:?}", said(app, Id("DWhere", 0))),
+                )?;
+                Ok(format!("{} tiles; first {:?}", tiles.len(), tiles[0]))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "p3-footprint-tile-inspects",
+            act: |app, cx| {
+                app.note = format!("{:?}", app.model.programs.sel.iter().collect::<Vec<_>>());
+                app.click(cx, Id(crate::screens::TILE, 0));
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                let first = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id == Id(crate::screens::TILE, 0))
+                    .ok_or("no tile")?;
+                want(
+                    first.role == Role::Item(true),
+                    "the tile is the inspected one",
+                )?;
+                want(
+                    format!("{:?}", pr.sel.iter().collect::<Vec<_>>()) == app.note,
+                    "a tile ticks nothing",
+                )?;
+                Ok(said(app, id("DName")))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-footprint-arrows",
+            act: |app, cx| {
+                app.focus.focus(Id(crate::screens::TILE, 0));
+                app.press_key(cx, KeyName::Right, NONE);
+                app.note = format!("{:?}", app.focus.focused());
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    app.note != format!("{:?}", Some(Id(crate::screens::TILE, 0))),
+                    format!("Right moved the keyboard: {}", app.note),
+                )?;
+                let on = app.focus.focused().ok_or("nothing focused")?;
+                let c = app.ctl(on).ok_or("no control")?;
+                want(
+                    c.role == Role::Item(true) || c.id == crate::screens::TILE_REST,
+                    format!("Enter inspected it: {:?}", c.role),
+                )?;
+                Ok(app.note.clone())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-footprint-to-list",
+            act: |app, cx| {
+                app.click(cx, Id(crate::screens::VIEW_CHOICE, 1));
+            },
+            check: |app| {
+                want(!app.view.footprint, "the list again")?;
+                has(app, "AllAppsLabel").map(|()| "the list".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-drop-overlay",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                app.event(
+                    cx,
+                    Event::FileHovered(std::path::PathBuf::from(crate::app::SAMPLE_LINK)),
+                );
+                app.note = format!(
+                    "{} {:?}",
+                    app.view.file_hover.is_hovering(),
+                    app.view.drag_target
+                );
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                let want_note = format!(
+                    "true {:?}",
+                    Some((
+                        "Process Explorer.lnk".to_string(),
+                        Some(crate::app::SAMPLE_EXE.to_string())
+                    ))
+                );
+                want(
+                    app.note == want_note,
+                    format!("the overlay named {}", app.note),
+                )?;
+                want(!app.view.file_hover.is_hovering(), "Esc cancelled it")?;
+                want(app.view.pmodal.is_none(), "nothing opened")?;
+                Ok("named and resolved, never run".to_string())
+            },
+            settle: 400,
+        },
+        Step {
+            name: "p3-drop-sheet",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('3'), CTRL);
+                drop_files(app, cx, &[crate::app::SAMPLE_LINK]);
+            },
+            check: |app| {
+                want(
+                    app.model.page == Page::Programs,
+                    "the drop goes to Programs",
+                )?;
+                let p = app.drop_plan().ok_or("no sheet")?;
+                want(
+                    said(app, id("DialogTitle")) == "Review dropped shortcut",
+                    "its heading",
+                )?;
+                want(
+                    said(app, Id("SheetFact", 1))
+                        == format!("Resolves to: {}", crate::app::SAMPLE_EXE),
+                    format!("{:?}", said(app, Id("SheetFact", 1))),
+                )?;
+                want(
+                    said(app, Id("SheetFact", 2))
+                        == "Match: Portable program \u{b7} no registered uninstaller",
+                    format!("{:?}", said(app, Id("SheetFact", 2))),
+                )?;
+                want(
+                    p.folder.as_deref() == Some(r"D:\Portable\ProcessExplorer"),
+                    "the folder to scan",
+                )?;
+                want(
+                    enabled(app, "SheetPrimary"),
+                    "Review scan target is offered",
+                )?;
+                want(
+                    app.focus.focused() == Some(id("SheetCancel")),
+                    format!("the keyboard is on Cancel, is on {:?}", app.focus.focused()),
+                )?;
+                want(app.model.flow.force.is_none(), "nothing opened yet")?;
+                Ok(said(app, Id("SheetFact", 3)))
+            },
+            settle: 700,
+        },
+        Step {
+            name: "p3-drop-review-target",
+            act: |app, cx| {
+                app.click(cx, id("SheetPrimary"));
+            },
+            check: |app| {
+                want(app.view.pmodal.is_none(), "the sheet closed")?;
+                want(app.model.force_folder_open(), "the folder review is open")?;
+                want(
+                    app.view.force_path.text() == r"D:\Portable\ProcessExplorer",
+                    format!("its field holds {:?}", app.view.force_path.text()),
+                )?;
+                want(
+                    !app.model.flow.page.is_busy(),
+                    "nothing runs before its box",
+                )?;
+                Ok("the forced review waits for its box".to_string())
+            },
+            settle: 800,
+        },
+        Step {
+            name: "p3-drop-a-link",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                drop_files(app, cx, &["https://example.com/"]);
+            },
+            check: |app| {
+                let p = app.drop_plan().ok_or("no sheet")?;
+                want(!p.can_continue(), "nothing goes on from a link")?;
+                want(!enabled(app, "SheetPrimary"), "Review scan target waits")?;
+                let why = said(app, id("SheetProblem"));
+                want(
+                    why.starts_with("This is a web link."),
+                    format!("explained in place: {why:?}"),
+                )?;
+                want(app.model.flow.force.is_none(), "nothing opened")?;
+                Ok(why)
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-drop-two-items",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                drop_files(app, cx, &[crate::app::SAMPLE_LINK, crate::app::SAMPLE_EXE]);
+            },
+            check: |app| {
+                let p = app.drop_plan().ok_or("no sheet")?;
+                want(!p.can_continue(), "two items: nothing goes on")?;
+                let why = said(app, id("SheetProblem"));
+                want(
+                    why == "2 items were dropped. Drop one program, folder or shortcut at a time.",
+                    format!("explained in place: {why:?}"),
+                )?;
+                Ok(why)
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-drop-esc",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    app.view.pmodal.is_none() && app.model.flow.force.is_none(),
+                    "Esc cancelled the sheet; nothing open",
+                )?;
+                Ok("cancelled".to_string())
+            },
+            settle: 400,
+        },
+    ]
+}
+
+/// Whether the open menu's row `label` is enabled (the menu stays open).
+fn menu_row_enabled_ref(app: &PurgeApp, label: &str) -> bool {
+    app.view
+        .menu
+        .as_ref()
+        .is_some_and(|m| m.menu.items.iter().any(|i| i.label == label && i.enabled))
 }
