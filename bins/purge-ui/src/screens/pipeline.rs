@@ -12,8 +12,8 @@ use purge_ui_model::leftovers::LeftoversPhase;
 use purge_ui_model::pipeline::page::{Bar, BarClose, UninstallPageView};
 use purge_ui_model::pipeline::{NoticeKind, StepState, UninstallStep};
 
-use crate::model::{Model, Page};
-use crate::ui::{BUTTON_H, Id, Key, Look, Role, Style, Tone, Ui, id, ok_ink};
+use crate::model::Model;
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id, ok_ink};
 use crate::view::{DD_RESTORE, View};
 
 const STEP_H: f32 = 58.0;
@@ -941,23 +941,6 @@ fn stage(m: &Model) -> usize {
         }
         LeftoversPhase::Empty => at_end(n),
     }
-}
-
-/// The stage the flow's pipeline page shows; `None` for any other page, and in a design without
-/// the flow. The window pushes the old stage out when this changes.
-pub fn flow_stage(m: &Model, lk: &Look) -> Option<usize> {
-    (lk.flow && m.page == Page::Pipeline).then(|| stage(m))
-}
-
-/// The part of D2's pipeline page that changes with the stage: all of it under the strip.
-pub fn flow_body(content: Rect) -> Rect {
-    let top = content.y + super::BODY_TOP + STRIP_H;
-    Rect::new(
-        content.x + 1.0,
-        top,
-        content.w - 1.0,
-        content.bottom() - top,
-    )
 }
 
 fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {

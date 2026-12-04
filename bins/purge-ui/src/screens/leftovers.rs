@@ -774,20 +774,28 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
         pal.text,
         220.0,
     );
-    let dw = ui.text(
-        id("FooterDetail"),
-        Face::Ui,
-        13.0,
-        left + cw,
-        cy,
-        &foot.detail,
-        pal.muted,
-        220.0,
-    );
+    // The detail takes what the delete box, the security prompt's hint and the button leave it:
+    // the hint (which warns of the second prompt when "delete" is ticked) keeps its place and the
+    // detail is cut short instead, down to `DETAIL_MIN`; only below that does the hint give way
+    // (user findings 2026-12-04; the footer wraps in plan step 4).
     let mw = ui.button_w(&foot.move_text, None);
     let move_r = Rect::new(right - mw, cy - BUTTON_H / 2.0, mw, BUTTON_H);
     let bw = 26.0 + ui.p.measure(Face::Ui, 12.0, foot.delete_after_text);
     let hw = ui.p.measure(Face::Ui, 12.0, foot.hint);
+    // The mockup's `small` under the bold count: 12 DIP.
+    let detail_w = ui.p.measure(Face::Ui, 12.0, &foot.detail).ceil() + 2.0;
+    let room = move_r.x - 16.0 - bw - 24.0 - (left + cw);
+    let detail_max = footer_detail_max(detail_w, room, hw + 20.0);
+    let dw = ui.text(
+        id("FooterDetail"),
+        Face::Ui,
+        12.0,
+        left + cw,
+        cy,
+        &foot.detail,
+        pal.muted,
+        detail_max,
+    );
     let free = move_r.x - 16.0 - (left + cw + dw + 24.0);
     let bx = move_r.x
         - 16.0
@@ -838,6 +846,35 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
     );
     // The WinUI button's text block, which the VM rig reads for the count.
     ui.reg(id("MoveText"), move_r, Role::Text, &foot.move_text, false);
+}
+
+/// The narrowest the footer's detail is cut to so the hint keeps its place beside it.
+const DETAIL_MIN: f32 = 140.0;
+
+/// How wide the footer's detail may be: `detail_w` is its whole width, `room` what the delete box
+/// and the button leave, `hint` what the hint takes with its gap. The hint comes first while the
+/// detail keeps `DETAIL_MIN`; without it the detail has `room`, never under 220 DIP (the box
+/// gives way below that).
+fn footer_detail_max(detail_w: f32, room: f32, hint: f32) -> f32 {
+    if room - hint >= detail_w.min(DETAIL_MIN) {
+        detail_w.min(room - hint)
+    } else if room >= detail_w {
+        detail_w
+    } else {
+        room.max(220.0)
+    }
+}
+
+#[test]
+fn the_footer_hint_keeps_its_place() {
+    // Room for all: the detail whole and the hint.
+    assert_eq!(footer_detail_max(200.0, 500.0, 250.0), 200.0);
+    // The detail is cut so the hint fits.
+    assert_eq!(footer_detail_max(280.0, 500.0, 250.0), 250.0);
+    // Too little for both: the hint gives way and the detail takes the room.
+    assert_eq!(footer_detail_max(280.0, 300.0, 250.0), 280.0);
+    assert_eq!(footer_detail_max(280.0, 260.0, 250.0), 260.0);
+    assert_eq!(footer_detail_max(280.0, 100.0, 250.0), 220.0);
 }
 
 /// The groups and their items, scrolled as one list.
@@ -972,11 +1009,15 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     glyph::FOLDER
                 };
                 ui.p.icon(icon, 15.0, ix, cy, pal.muted);
+                let badge = m.assist.pane.toggle_visible(&m.assist.settings)
+                    && l.assist_badge(&item.candidate_id, m.assist.pane.marks());
+                // With the assistant's badge under it, the size goes up to the title's line, the
+                // badge on the reason's: the two never overlap (user findings 2026-12-04).
                 ui.p.text_right(
                     Face::Ui,
                     12.0,
                     rr.right() - 10.0,
-                    cy,
+                    if badge { cy - 8.0 } else { cy },
                     &item.size_text,
                     pal.muted,
                 );
@@ -1007,9 +1048,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     item.why.clone()
                 };
                 let mut why = why;
-                if m.assist.pane.toggle_visible(&m.assist.settings)
-                    && l.assist_badge(&item.candidate_id, m.assist.pane.marks())
-                {
+                if badge {
                     let suggested = m
                         .assist
                         .pane
@@ -1021,10 +1060,10 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                         purge_ui_model::assist::text::AI_BADGE
                     };
                     let bw = ui.chip_w(label);
-                    ui.chip(rr.right() - bw - 9.0, cy + 12.0, label, Tone::Outline);
+                    ui.chip(rr.right() - bw - 9.0, cy + 10.0, label, Tone::Outline);
                     ui.reg(
                         Id("AssistBadge", n),
-                        Rect::new(rr.right() - bw - 9.0, cy + 2.0, bw, 20.0),
+                        Rect::new(rr.right() - bw - 9.0, cy, bw, 20.0),
                         Role::Text,
                         label,
                         false,

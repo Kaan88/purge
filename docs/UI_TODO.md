@@ -3,6 +3,65 @@
 The user's UI findings, kept as to-dos (user, 2026-12-03: "don't start ui workers … these are todos").
 Nothing here is being worked on until the user says so. Newest first.
 
+## User findings 2026-12-04
+
+The owner tried a preview build (`--sample`) and reported three things; branch `ui/user-fixes-1`
+fixed what it could and leaves the rest here as acceptance items for the plan steps that rebuild
+those pages. Shots: hidden-desktop walks at 1360 × 860 (with off-screen redraws at 125 % and
+150 %, `--shot-as`) and at 1080 × 700 (`--size`).
+
+**Fixed on `ui/user-fixes-1`.**
+
+- "Uninstall steps slides the page in after every step": the stage push is gone and the page
+  entrance plays only when the place or page changes (`screens::enters`, DECISIONS 2026-12-04).
+- Settings in four sections with a working index (user decision, DECISIONS 2026-12-04): the index
+  follows the scroll, the last section is current at the end, and a clicked row stays current.
+- The review's "AI" / "Suggested" badge was drawn over the item's size: the size moves up to the
+  title's line when the badge shows.
+- The review footer's detail ("2.2 MB, 2 file items, 1 registry item, 1 task") was cut at a fixed
+  220 DIP: it is 12 DIP as the mockup's `small` and takes the room the delete box, the security
+  prompt's hint and the button leave it; the hint keeps its place while the detail keeps 140 DIP
+  (see item 1).
+- The status strip's text started 12 DIP right of the page title at the compact width: it uses
+  the page margin.
+- History's timeline cut its labels ("Files 13 d · registry 1…", "Zoom Workpl…") at 150 DIP
+  tiles and cut the first tile shown through its text: a cleanup's tile now grows to fit its two
+  labels (up to 280 DIP) and the strip starts at a tile's edge.
+
+**Acceptance for step 4 (Uninstall).**
+
+1. The review footer wraps to a second row as the mockup's `.footer` (flex-wrap). Today, with
+   files, registry items and a task ticked, the detail is cut short so the "You'll confirm in the
+   Purge security prompt" hint (or the two-prompt warning) keeps its place, and below 140 DIP for
+   the detail the hint gives way; nothing of the footer should have to give way.
+2. The evidence pane breaks "Mozilla Firefox (x64 en-US)" at its hyphen ("en-" / "US).") in
+   **Shared**: no break inside a program's name.
+3. "Its uninstaller ran at administrator." reads wrong ("as administrator"), and says "ran" while
+   the run still waits for the security prompt ("Nothing has run yet"). The VM rig reads these
+   lines (`vm/truth`): change the words and the rig's expectations together.
+
+**Acceptance for step 5 (History, on TK-22).**
+
+4. Every timeline label reads whole at 1360 × 860, 1080 × 700, 125 % and 150 %; a name too long
+   for the widest tile is elided with its whole text on hover and in UI Automation.
+5. The strip scrolls (wheel, drag, keys) and shows that older cleanups lie past its edge; today it
+   only shifts to keep the selected one in view, so older cleanups are out of reach there (the
+   interim starts it at a tile's edge and widens the cleanups shown to end flush right).
+6. "Files 13 d · registry 147 d": spell the days out where there is room.
+
+**Acceptance for step 7 (Assistant).**
+
+7. The pane's checked places (`C:\Program Files\7Zip`, `HKLM\SOFTWARE\Classes\7Zip.Document`)
+   are centred under left-aligned text; align them with the rest.
+8. The outbox lists entries as centred full-width buttons with UTC timestamps
+   ("2026-12-04T08:12:53Z"); the spec asks for the local time, destination/model and byte count.
+
+**Programs branch (`ui/programs-1.0`, recorded only).**
+
+9. Treemap: hatched tiles show a hard light edge along their top.
+10. Treemap: a partly hatched tile's hatch strip has square corners against the rounded tile.
+11. The Footprint caption under the treemap is cut off at the bottom of the pane.
+
 ## UI audit (2026-12-03)
 
 The release build passed all 284 checks in the standard sample walk. The compact layout exposed problems the default-size walk misses.\

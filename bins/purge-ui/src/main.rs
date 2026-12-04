@@ -73,8 +73,11 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
                        print what was checked, close; starts from the default settings and
                        saves nothing
   --shots <dir>        with --script: write a PNG of the frame after each step
-  --size <w>x<h>       with --script or --seconds: the window's client size in DIP (the
-                       compact acceptance walks at 1080x700, the supported minimum)
+  --size <w>x<h>       with --script or --seconds: the window's client size in DIP instead of
+                       1360x860, no smaller than 1080x700 (the compact acceptance walks at
+                       1080x700, the supported minimum)
+  --shot-as <list>     with --shots or --shot: also draw each shot off screen at these
+                       logical sizes and scales, as 1080x700@1,1360x860@1.5
   --timeout <n>        end the process after n seconds, whatever it is doing
                        (default: 240 with --script, n + 15 with --seconds, none otherwise)
 
@@ -167,13 +170,14 @@ fn main() {
     let mut script = false;
     let mut shots: Option<PathBuf> = None;
     let mut shot_at_end: Option<PathBuf> = None;
+    let mut shot_as = Vec::new();
+    let mut fixed_size: Option<(f32, f32)> = None;
     let mut bench_exit = false;
     let mut bench_until = BenchUntil::Names;
     let mut source: Option<link::Source> = None;
     let mut timeout: Option<u64> = None;
     let mut broker_consent = ConsentUi::default();
     let mut restarted = false;
-    let mut walk_size: Option<(f32, f32)> = None;
     // UI-LEVEL: kept whole for "Restart normally", which starts Purge again with them.
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut args = argv.iter().cloned();
@@ -236,10 +240,20 @@ fn main() {
             "--shots" => shots = args.next().map(PathBuf::from),
             "--shot" => shot_at_end = args.next().map(PathBuf::from),
             "--size" => {
-                walk_size = args.next().and_then(|s| {
-                    let (w, h) = s.split_once(['x', 'X'])?;
-                    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-                })
+                // One meaning for the compact walk and for an audit at another size: the
+                // client size in DIP (a scale after `@` is passed over).
+                fixed_size = args
+                    .next()
+                    .and_then(|s| app::ShotAs::parse(&s.to_ascii_lowercase()))
+                    .map(|s| s.size);
+            }
+            "--shot-as" => {
+                shot_as = args
+                    .next()
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(app::ShotAs::parse)
+                    .collect();
             }
             "--help" | "-h" | "/?" => {
                 println!("{HELP}");
@@ -307,10 +321,11 @@ fn main() {
     let size = if remember_place {
         winplace::DEFAULT
     } else {
-        // A run nobody sees may ask for its size (never under the supported minimum).
-        walk_size.map_or(winplace::FIXED, |(w, h)| {
-            (w.max(winplace::MIN.0), h.max(winplace::MIN.1))
-        })
+        // `--size`: the walk or a timed run at another size than the fixed one (the compact
+        // acceptance walk, an audit at the compact size); never under the smallest.
+        fixed_size
+            .map(|s| (s.0.max(winplace::MIN.0), s.1.max(winplace::MIN.1)))
+            .unwrap_or(winplace::FIXED)
     };
     let config = Config::new("Purge")
         .size(size.0, size.1)
@@ -343,6 +358,7 @@ fn main() {
         script,
         shots,
         shot_at_end,
+        shot_as,
         launched,
         args: argv,
         level,

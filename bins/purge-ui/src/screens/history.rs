@@ -242,11 +242,20 @@ fn strip(ui: &mut Ui, m: &Model, strip: Rect) {
     let n_days = timeline.len() - n_sessions;
     let room = strip.w - 12.0 - n_days as f32 * DAY_TILE_W;
     let tile_w = (room / n_sessions.max(1) as f32).clamp(150.0, 220.0);
-    let widths: Vec<f32> = timeline
+    // A cleanup's tile is wide enough for its name and what is left of it, up to a cap, so the
+    // labels read whole where they can (user findings 2026-12-04; the strip is rebuilt on TK-22
+    // in plan step 5).
+    let mut widths: Vec<f32> = timeline
         .iter()
         .map(|r| match r {
             HistoryRow::Day(_) => DAY_TILE_W,
-            HistoryRow::Session(_) => tile_w,
+            HistoryRow::Session(i) => page.sessions().get(*i).map_or(tile_w, |s| {
+                let title = format!("{}  {}", s.time, s.name);
+                let need = (ui.p.measure(Face::Ui, 13.0, &title) + 20.0)
+                    .max(ui.p.measure(Face::Ui, 11.5, &s.restorable()) + 36.0)
+                    + 6.0;
+                need.ceil().clamp(tile_w, TILE_MAX_W.max(tile_w))
+            }),
         })
         .collect();
     let total: f32 = widths.iter().sum();
@@ -261,6 +270,13 @@ fn strip(ui: &mut Ui, m: &Model, strip: Rect) {
         }
         x += widths[k];
     }
+    // The first tile shown starts at the strip's edge: none is cut through its text. What that
+    // leaves at the right end goes to the cleanups' tiles shown, so the strip still ends flush.
+    let sessions: Vec<bool> = timeline
+        .iter()
+        .map(|r| matches!(r, HistoryRow::Session(_)))
+        .collect();
+    shift = fit_strip(&mut widths, &sessions, shift, view_w);
 
     let old = ui.clip(strip.inset(1.0));
     let mut x = strip.x + 6.0 - shift;
@@ -336,6 +352,90 @@ fn strip(ui: &mut Ui, m: &Model, strip: Rect) {
         ui.ring(sid, r, 4.0);
     }
     ui.p.restore(old);
+}
+
+/// The widest a cleanup's tile in the strip grows to fit its labels.
+const TILE_MAX_W: f32 = 280.0;
+
+/// The start of the first tile at or after `shift` along tiles `widths` wide (or `shift` past
+/// them all).
+fn first_edge(widths: &[f32], shift: f32) -> f32 {
+    let mut x = 0.0;
+    for w in widths {
+        if x >= shift - 0.5 {
+            return x;
+        }
+        x += w;
+    }
+    shift
+}
+
+/// Moves `shift` to the first tile's edge (`first_edge`) and, when that leaves a gap at the right
+/// end of a strip `view_w` wide, shares that gap out among the tiles shown that `grows` marks, so
+/// the last tile still ends at the strip's edge. Returns the new shift.
+fn fit_strip(widths: &mut [f32], grows: &[bool], shift: f32, view_w: f32) -> f32 {
+    let edge = first_edge(widths, shift);
+    let total: f32 = widths.iter().sum();
+    // Only the gap the move itself opens: a strip with room to spare keeps its tiles' widths.
+    let gap = (view_w - (total - edge)).min(edge - shift);
+    if gap <= 0.5 {
+        return edge;
+    }
+    let mut x = 0.0;
+    let first = widths
+        .iter()
+        .position(|w| {
+            let at = x;
+            x += w;
+            at >= edge - 0.5
+        })
+        .unwrap_or(widths.len());
+    let shown = (first..widths.len()).filter(|&k| grows[k]).count();
+    if shown == 0 {
+        return edge;
+    }
+    let each = gap / shown as f32;
+    for k in first..widths.len() {
+        if grows[k] {
+            widths[k] += each;
+        }
+    }
+    edge
+}
+
+#[test]
+fn the_strip_ends_flush() {
+    // No gap: unchanged.
+    let mut w = [100.0, 50.0, 200.0];
+    assert_eq!(fit_strip(&mut w, &[true, false, true], 0.0, 300.0), 0.0);
+    assert_eq!(w, [100.0, 50.0, 200.0]);
+    // The newest flush right cut the first tile at 50: the strip starts at 100 and the 50 DIP
+    // left at the end go to the cleanup shown.
+    let mut w = [100.0, 50.0, 200.0];
+    assert_eq!(fit_strip(&mut w, &[true, false, true], 50.0, 300.0), 100.0);
+    assert_eq!(w, [100.0, 50.0, 250.0]);
+    assert_eq!(w[1..].iter().sum::<f32>(), 300.0);
+    // Two cleanups shown share it.
+    let mut w = [100.0, 100.0, 100.0];
+    assert_eq!(fit_strip(&mut w, &[true, true, true], 40.0, 260.0), 100.0);
+    assert_eq!(w, [100.0, 130.0, 130.0]);
+    // A strip with room to spare keeps its widths.
+    let mut w = [100.0, 50.0];
+    assert_eq!(fit_strip(&mut w, &[true, true], 0.0, 400.0), 0.0);
+    assert_eq!(w, [100.0, 50.0]);
+    // Only days shown: the gap stays.
+    let mut w = [100.0, 50.0];
+    assert_eq!(fit_strip(&mut w, &[true, false], 40.0, 110.0), 100.0);
+    assert_eq!(w, [100.0, 50.0]);
+}
+
+#[test]
+fn the_strip_starts_at_a_tile() {
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 0.0), 0.0);
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 30.0), 100.0);
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 100.0), 100.0);
+    assert_eq!(first_edge(&[100.0, 50.0, 200.0], 120.0), 150.0);
+    assert_eq!(first_edge(&[100.0, 50.0], 400.0), 400.0);
 }
 
 fn session_tile(ui: &mut Ui, m: &Model, r: Rect, s: &HistorySession) {

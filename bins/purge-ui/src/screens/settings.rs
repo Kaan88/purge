@@ -4,9 +4,9 @@
 //! backdrop); the other sections hold what the WinUI app's `Views/SettingsView.xaml` had: the
 //! choices a run starts from and the rule of what Purge ticks for you, the records card, the
 //! "Always keep" rules and the knowledge packs, the quarantine's keeping times with "Open
-//! quarantine", the assistant's services, privacy, the keyboard, and About with the version, a
-//! link to the third-party notices (`THIRD-PARTY-NOTICES.txt` beside Purge.exe) and the launch
-//! markers' expander in a development build.
+//! quarantine", the assistant's services, its request history, privacy, the keyboard, and About
+//! with the version, a link to the third-party notices (`THIRD-PARTY-NOTICES.txt` beside
+//! Purge.exe) and the launch markers' expander in a development build.
 //!
 //! M4-EXT-UI adds the card `CardRecords`, "Programs Purge has recorded" (docs/M4_PLAN.md F3)
 //! ([`records_card`]). M4-SETTINGS (docs/M4_PLAN.md F7) adds the choices that work: where a run's
@@ -82,45 +82,42 @@ pub fn swatch_id(i: usize) -> Id {
     Id("ColourSwatch", i as u32 + 1)
 }
 
-/// The index's sections, in order, with their glyphs (the mockup's `sections`).
-pub const SECTIONS: [(&str, &str); 10] = [
+/// The index's sections, in order, with their glyphs. The user regrouped the mockup's ten into
+/// four (DECISIONS 2026-12-04, "(user)"): each holds the old sections as parts under their
+/// captions ([`groups`]).
+pub const SECTIONS: [(&str, &str); 4] = [
     ("Appearance", glyph::SUN),
-    ("Uninstalling", glyph::DELETE),
-    ("Records", glyph::SAVE),
-    ("Leftovers", glyph::SEARCH),
-    ("Quarantine", glyph::BOX),
-    ("Assistant", glyph::SPARK),
-    ("Request history", glyph::RECENT),
-    ("Privacy", glyph::SHIELD),
-    ("Keyboard", glyph::KEYBOARD),
-    ("About", glyph::INFO),
+    ("Uninstall & leftovers", glyph::DELETE),
+    ("Assistant & privacy", glyph::SPARK),
+    ("Keyboard & about", glyph::KEYBOARD),
 ];
 
-/// "Request history" in [`SECTIONS`]: the assistant's card holds it (its outbox), so it opens
-/// the same part as "Assistant".
-const REQUEST_HISTORY: usize = 6;
+/// "Assistant & privacy" in [`SECTIONS`]: it holds the assistant's services, its request history
+/// (the outbox) and privacy.
+pub const ASSISTANT_SECTION: usize = 2;
 
 /// The index's button of section `i`.
 pub fn section_id(i: usize) -> Id {
     Id("SettingsSection", i as u32 + 1)
 }
 
-/// Where section `i` of [`SECTIONS`] is among the page's parts ([`parts`]).
-fn part_of(section: usize) -> usize {
-    match section {
-        s if s < REQUEST_HISTORY => s,
-        REQUEST_HISTORY => REQUEST_HISTORY - 1,
-        s => s - 1,
-    }
+/// A part of the page a link outside the index scrolls to: its caption at the top of the view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Anchor {
+    /// "Programs Purge has recorded" (the Programs page's bar about recording).
+    Records,
+    /// "Always keep" and the knowledge packs (the walk's way into a part of a long section; no
+    /// link targets it).
+    Leftovers,
+    /// The assistant's services (the assistant's "Settings" link, `scroll_to_settings`).
+    Assistant,
+    /// The request history's row (the walk's; the assistant panes' links open the list itself).
+    RequestHistory,
 }
 
-/// The section of [`SECTIONS`] the page's part `k` is.
-fn section_of(part: usize) -> usize {
-    if part < REQUEST_HISTORY {
-        part
-    } else {
-        part + 1
-    }
+/// The id of caption `n` (from 0, in page order) over a part: read out by the part's name.
+pub fn caption_id(n: usize) -> Id {
+    Id("SettingsPartCaption", n as u32 + 1)
 }
 
 const TICKS: &[&str] = &[
@@ -156,6 +153,22 @@ fn quarantine_rows() -> Vec<Row> {
         title: "Keeping times",
         detail: "Files are kept 30 days; registry, service and task backups 180 days. When something expires, Purge offers to delete it and asks first; nothing is deleted on its own.".into(),
         control: Control::Button(id("OpenQuarantine"), "Open quarantine"),
+    }]
+}
+
+/// The request history's row: what it keeps, and the button that opens the same list as the
+/// assistant's "See what was sent".
+fn request_history_rows() -> Vec<Row> {
+    let cap = purge_assist::MAX_OUTBOX_BYTES / (1024 * 1024);
+    vec![Row {
+        title: "Request history",
+        detail: format!(
+            "Purge's local copies of every request the assistant sent, kept up to {cap} MiB, the oldest dropped first."
+        ),
+        control: Control::Button(
+            id("RequestHistoryButton"),
+            purge_ui_model::assist::text::OPEN_OUTBOX,
+        ),
     }]
 }
 
@@ -211,8 +224,8 @@ fn row_h(ui: &mut Ui, row: &Row, w: f32) -> f32 {
 
 /// One part of the page beside the index, as it is laid out top to bottom.
 enum Part {
-    /// A card of rows under a section's label.
-    Rows(&'static str, Vec<Row>),
+    /// A card of rows, and the link anchor it answers to.
+    Rows(Vec<Row>, Option<Anchor>),
     Records,
     /// The "Always keep" and "Knowledge packs" cards.
     Leftovers,
@@ -222,31 +235,112 @@ enum Part {
 }
 
 impl Part {
-    fn label(&self) -> &'static str {
+    fn anchor(&self) -> Option<Anchor> {
         match self {
-            Part::Rows(label, _) => label,
-            Part::Records => "Records",
-            Part::Leftovers => "Leftovers",
-            Part::Assistant => "Assistant",
-            Part::Keyboard => "Keyboard",
-            Part::About => "About",
+            Part::Records => Some(Anchor::Records),
+            Part::Leftovers => Some(Anchor::Leftovers),
+            Part::Assistant => Some(Anchor::Assistant),
+            Part::Rows(_, anchor) => *anchor,
+            _ => None,
         }
     }
 }
 
-/// The page's parts in the index's order ([`SECTIONS`], less "Request history").
-fn parts(m: &Model) -> Vec<Part> {
-    vec![
-        Part::Rows("Appearance", appearance_rows(m)),
-        Part::Rows("Uninstalling", uninstalling_rows(m)),
-        Part::Records,
-        Part::Leftovers,
-        Part::Rows("Quarantine", quarantine_rows()),
-        Part::Assistant,
-        Part::Rows("Privacy", privacy_rows()),
-        Part::Keyboard,
-        Part::About,
+/// The page's parts by section of [`SECTIONS`], each with the old section's name as its
+/// caption where it helps (a section of one part has none: its title says it).
+fn groups(m: &Model) -> [Vec<(Option<&'static str>, Part)>; 4] {
+    [
+        vec![(None, Part::Rows(appearance_rows(m), None))],
+        vec![
+            (Some("Uninstalling"), Part::Rows(uninstalling_rows(m), None)),
+            (Some("Records"), Part::Records),
+            (Some("Leftovers"), Part::Leftovers),
+            (Some("Quarantine"), Part::Rows(quarantine_rows(), None)),
+        ],
+        vec![
+            (Some("Assistant services"), Part::Assistant),
+            (
+                Some("Request history"),
+                Part::Rows(request_history_rows(), Some(Anchor::RequestHistory)),
+            ),
+            (Some("Privacy"), Part::Rows(privacy_rows(), None)),
+        ],
+        vec![
+            (Some("Keyboard"), Part::Keyboard),
+            (Some("About"), Part::About),
+        ],
     ]
+}
+
+/// A section's title over its parts.
+const GROUP_H: f32 = 36.0;
+/// Between two sections, over the gap after a part.
+const GROUP_GAP: f32 = 14.0;
+
+/// Where the page's sections and parts are, from the top of its content: built from each part's
+/// section, whether it has a caption, and its height.
+#[derive(Debug, PartialEq)]
+struct Layout {
+    /// Each section's top (its title).
+    sections: Vec<f32>,
+    /// Each part's top (its caption, else its card) and its card's top.
+    parts: Vec<(f32, f32)>,
+    total: f32,
+}
+
+fn layout(parts: &[(usize, bool, f32)]) -> Layout {
+    let mut out = Layout {
+        sections: Vec::new(),
+        parts: Vec::with_capacity(parts.len()),
+        total: 0.0,
+    };
+    let mut at = 0.0;
+    for &(g, caption, h) in parts {
+        if out.sections.len() <= g {
+            if !out.sections.is_empty() {
+                at += GROUP_GAP;
+            }
+            while out.sections.len() <= g {
+                out.sections.push(at);
+            }
+            at += GROUP_H;
+        }
+        let card = at + if caption { LABEL_H } else { 0.0 };
+        out.parts.push((at, card));
+        at = card + h + GAP;
+    }
+    out.total = at + 6.0;
+    out
+}
+
+/// The section the index shows as current, with the view's top `target` down the content,
+/// `view_h` high, over `total` of content (user 2026-12-04): the one the index chose while the
+/// view is where that put it (`pick`, even a section too short to reach the top); else at the
+/// end of the scroll the last; else of the sections whose title is above or in the top third of
+/// the view, the one whose title is nearest the view's top.
+fn current_section(
+    sections: &[f32],
+    target: f32,
+    view_h: f32,
+    total: f32,
+    pick: Option<(usize, f32)>,
+) -> usize {
+    if let Some((section, at)) = pick
+        && (target - at).abs() < 0.5
+    {
+        return section;
+    }
+    let end = (total - view_h).max(0.0);
+    if end > 0.5 && target >= end - 0.5 {
+        return sections.len().saturating_sub(1);
+    }
+    let line = target + view_h / 3.0;
+    sections
+        .iter()
+        .enumerate()
+        .filter(|(_, top)| **top <= line)
+        .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()))
+        .map_or(0, |(k, _)| k)
 }
 
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
@@ -266,17 +360,18 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 
     // The index beside the content, or above it when there is no room for both.
     let one_column = room < ONE_COLUMN_BELOW;
+    let index_w = index_width(ui);
     let (index, body_x, body_w) = if one_column {
         (Rect::new(left, top, room, 0.0), left, room.min(BODY_MAX))
     } else {
-        let w = (room - INDEX_W - INDEX_GAP).min(BODY_MAX);
+        let w = (room - index_w - INDEX_GAP).min(BODY_MAX);
         (
-            Rect::new(left, top, INDEX_W, 0.0),
-            left + INDEX_W + INDEX_GAP,
+            Rect::new(left, top, index_w, 0.0),
+            left + index_w + INDEX_GAP,
             w,
         )
     };
-    let index_rows = index_layout(ui, index);
+    let index_rows = index_layout(ui, index, !one_column);
     let index_h = if one_column {
         index_rows.last().map_or(0.0, |r| r.bottom() - top) + 10.0
     } else {
@@ -295,59 +390,99 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         (content.bottom() - view_top).max(0.0),
     );
 
-    let parts = parts(m);
-    let heights: Vec<f32> = parts.iter().map(|p| part_h(ui, m, v, p, body_w)).collect();
-    let mut offsets = Vec::with_capacity(parts.len());
-    let mut at = 0.0;
-    for h in &heights {
-        offsets.push(at);
-        at += LABEL_H + h + GAP;
+    let groups = groups(m);
+    let mut parts: Vec<(usize, Option<&'static str>, &Part)> = Vec::new();
+    for (g, group) in groups.iter().enumerate() {
+        for (caption, part) in group {
+            parts.push((g, *caption, part));
+        }
     }
-    let total = at + 6.0;
+    let heights: Vec<f32> = parts
+        .iter()
+        .map(|(_, _, p)| part_h(ui, m, v, p, body_w))
+        .collect();
+    let shape: Vec<(usize, bool, f32)> = parts
+        .iter()
+        .zip(&heights)
+        .map(|((g, caption, _), h)| (*g, caption.is_some(), *h))
+        .collect();
+    let at = layout(&shape);
+    let total = at.total;
     v.page_area = view;
     v.page_content = total;
-    let assist_at = offsets[part_of(5)] + LABEL_H;
+    let card_of = |anchor: Anchor| {
+        parts
+            .iter()
+            .position(|(_, _, p)| p.anchor() == Some(anchor))
+            .map_or(0.0, |k| at.parts[k].1)
+    };
+    let top_of = |anchor: Anchor| {
+        parts
+            .iter()
+            .position(|(_, _, p)| p.anchor() == Some(anchor))
+            .map_or(0.0, |k| at.parts[k].0)
+    };
     if m.assist.scroll_to_settings && !v.assist.reveal_settings {
-        v.page_scroll.jump_to(assist_at, total, view.h);
+        v.page_scroll
+            .jump_to(card_of(Anchor::Assistant), total, view.h);
     }
     v.assist.reveal_settings = m.assist.scroll_to_settings;
-    // The index asked for a section: its part to the top of the view, at once.
+    // The index asked for a section: its title to the top of the view, at once.
     if let Some(section) = v.settings_section.take() {
-        let k = part_of(section.min(SECTIONS.len() - 1));
-        v.page_scroll.jump_to(offsets[k], total, view.h);
+        let section = section.min(SECTIONS.len() - 1);
+        v.page_scroll.jump_to(at.sections[section], total, view.h);
         v.settings_pick = Some((section, v.page_scroll.target()));
+    }
+    // A link asked for a part: its caption to the top of the view, and its section current while
+    // the view stays there (a short part near a section's end would leave the next title nearer).
+    if let Some(anchor) = v.settings_anchor.take() {
+        v.page_scroll.jump_to(top_of(anchor), total, view.h);
+        v.settings_pick = parts
+            .iter()
+            .find(|(_, _, p)| p.anchor() == Some(anchor))
+            .map(|(g, _, _)| (*g, v.page_scroll.target()));
     }
     let off = v
         .page_scroll
         .offset(ui.cx.anim(), "settings-scroll", total, view.h);
 
-    // The current section: the one whose part is at the top of the view; the one the index chose
-    // stays current while the view is where that put it.
-    let target = v.page_scroll.target();
-    let current = match v.settings_pick {
-        Some((section, at)) if (target - at).abs() < 0.5 => section,
-        _ => {
-            v.settings_pick = None;
-            let k = offsets
-                .iter()
-                .rposition(|o| *o <= target + 1.0)
-                .unwrap_or(0);
-            section_of(k)
-        }
-    };
+    let current = current_section(
+        &at.sections,
+        v.page_scroll.target(),
+        view.h,
+        total,
+        v.settings_pick,
+    );
+    // The index's choice holds only while the view stays where it put it.
+    if v.settings_pick
+        .is_some_and(|(_, at)| (v.page_scroll.target() - at).abs() >= 0.5)
+    {
+        v.settings_pick = None;
+    }
     section_index(ui, &index_rows, current);
 
     let old = ui.clip(view);
-    let mut y = view.y + 6.0 - off;
+    let y0 = view.y + 6.0 - off;
     let seen = |r: Rect| r.bottom() > view.y + 8.0 && r.y < view.bottom() - 8.0;
-    for (k, part) in parts.iter().enumerate() {
-        let h = heights[k];
-        if y + LABEL_H + h >= view.y && y <= view.bottom() {
-            section_label(ui, body_x, y, body_w, part.label());
-            let card = Rect::new(body_x, y + LABEL_H, body_w, h);
+    let shows = |top: f32, bottom: f32| bottom >= view.y && top <= view.bottom();
+    for (g, top) in at.sections.iter().enumerate() {
+        let y = y0 + top;
+        if shows(y, y + GROUP_H) {
+            section_title(ui, g, body_x, y, body_w, SECTIONS[g].0);
+        }
+    }
+    let mut captions = 0;
+    for (k, (_, caption, part)) in parts.iter().enumerate() {
+        let (top, card_top) = at.parts[k];
+        let card = Rect::new(body_x, y0 + card_top, body_w, heights[k]);
+        let n = captions;
+        captions += usize::from(caption.is_some());
+        if shows(y0 + top, card.bottom()) {
+            if let Some(caption) = caption {
+                section_label(ui, n, body_x, y0 + top, body_w, caption);
+            }
             draw_part(ui, m, v, part, card, view, &seen);
         }
-        y += LABEL_H + h + GAP;
     }
     ui.p.restore(old);
 
@@ -365,7 +500,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 /// A part's height under its label, `w` wide.
 fn part_h(ui: &mut Ui, m: &Model, v: &View, part: &Part, w: f32) -> f32 {
     match part {
-        Part::Rows(_, rows) => rows.iter().map(|r| row_h(ui, r, w)).sum(),
+        Part::Rows(rows, _) => rows.iter().map(|r| row_h(ui, r, w)).sum(),
         Part::Records => records_height(ui, m, w),
         Part::Leftovers => keep_height(ui, m, w) + GAP + packs_height(ui, m, w),
         Part::Assistant => super::assist::settings_height(&m.assist),
@@ -399,7 +534,7 @@ fn draw_part(
     seen: &dyn Fn(Rect) -> bool,
 ) {
     match part {
-        Part::Rows(_, rows) => {
+        Part::Rows(rows, _) => {
             ui.card(card);
             let mut ry = card.y;
             for row in rows {
@@ -443,8 +578,7 @@ fn draw_part(
 }
 
 /// The index's buttons in `area`: a column, or rows that wrap when it is above the content.
-fn index_layout(ui: &mut Ui, area: Rect) -> Vec<Rect> {
-    let column = area.w <= INDEX_W;
+fn index_layout(ui: &mut Ui, area: Rect, column: bool) -> Vec<Rect> {
     let mut out = Vec::with_capacity(SECTIONS.len());
     let (mut x, mut y) = (area.x, area.y);
     for (name, _) in SECTIONS {
@@ -452,7 +586,7 @@ fn index_layout(ui: &mut Ui, area: Rect) -> Vec<Rect> {
             out.push(Rect::new(area.x, y, area.w, INDEX_ROW));
             y += INDEX_ROW + 2.0;
         } else {
-            let w = (35.0 + ui.p.measure(Face::Ui, 13.0, name) + 10.0).ceil();
+            let w = (35.0 + ui.p.measure(Face::Semibold, 13.0, name) + 10.0).ceil();
             if x + w > area.right() && x > area.x {
                 x = area.x;
                 y += INDEX_ROW + 2.0;
@@ -462,6 +596,15 @@ fn index_layout(ui: &mut Ui, area: Rect) -> Vec<Rect> {
         }
     }
     out
+}
+
+/// The index column's width: the mockup's 168, or wider when a name in semibold (the current
+/// one's face) would not fit whole beside its glyph.
+fn index_width(ui: &mut Ui) -> f32 {
+    SECTIONS
+        .iter()
+        .map(|(name, _)| (35.0 + ui.p.measure(Face::Semibold, 13.0, name) + 12.0).ceil())
+        .fold(INDEX_W, f32::max)
 }
 
 /// The section index: a button per section (32 high, the glyph at 15), the current one with the
@@ -700,10 +843,28 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
     rows
 }
 
-/// The name over a section: small, semibold and in capitals, `muted`.
-fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
+/// A section's title over its parts: the index's name in the card title's type (16 semibold) and
+/// the text colour, read out as text so a screen reader hears where a section begins.
+fn section_title(ui: &mut Ui, g: usize, x: f32, y: f32, w: f32, title: &str) {
     let pal = ui.pal;
-    ui.p.text(
+    ui.text(
+        Id("SettingsSectionTitle", g as u32 + 1),
+        Face::Semibold,
+        16.0,
+        x + 2.0,
+        y + 16.0,
+        title,
+        pal.text,
+        w,
+    );
+}
+
+/// Caption `n` over a part (an old section's name): small, semibold and in capitals, `muted`;
+/// read out as text by the part's name as written, not its capitals.
+fn section_label(ui: &mut Ui, n: usize, x: f32, y: f32, w: f32, title: &str) {
+    let pal = ui.pal;
+    ui.text(
+        caption_id(n),
         Face::Semibold,
         11.0,
         x + 2.0,
@@ -712,6 +873,7 @@ fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
         pal.muted,
         w,
     );
+    ui.say_whole(title);
 }
 
 /// The accent presets' swatches in `field`, each in its accent for the theme in force (the
@@ -1346,18 +1508,73 @@ fn segmented(
 mod tests {
     use super::*;
 
+    /// The four sections of the user's regrouping (2026-12-04), Appearance first.
     #[test]
-    fn every_section_opens_a_part_and_request_history_the_assistants() {
-        for s in 0..SECTIONS.len() {
-            assert!(part_of(s) < 9, "{s}");
-        }
-        assert_eq!(part_of(5), 5);
-        assert_eq!(part_of(REQUEST_HISTORY), 5);
-        assert_eq!(part_of(7), 6, "Privacy");
-        assert_eq!(part_of(9), 8, "About");
-        for k in 0..9 {
-            assert_eq!(part_of(section_of(k)), k, "{k}");
-        }
-        assert_eq!(SECTIONS[REQUEST_HISTORY].0, "Request history");
+    fn four_sections_hold_the_old_ten() {
+        let names: Vec<&str> = SECTIONS.iter().map(|s| s.0).collect();
+        assert_eq!(
+            names,
+            [
+                "Appearance",
+                "Uninstall & leftovers",
+                "Assistant & privacy",
+                "Keyboard & about"
+            ]
+        );
+        assert_eq!(SECTIONS[ASSISTANT_SECTION].1, glyph::SPARK);
+        assert_eq!(SECTIONS[1].1, glyph::DELETE);
+        assert_eq!(SECTIONS[3].1, glyph::KEYBOARD);
+    }
+
+    /// Sections' titles come first, captions sit over their cards, and a section with one part
+    /// has no caption.
+    #[test]
+    fn the_layout_puts_titles_captions_and_cards_in_order() {
+        let at = layout(&[
+            (0, false, 200.0),
+            (1, true, 300.0),
+            (1, true, 100.0),
+            (2, true, 50.0),
+        ]);
+        assert_eq!(at.sections.len(), 3);
+        assert_eq!(at.sections[0], 0.0);
+        assert_eq!(at.sections[1], GROUP_H + 200.0 + GAP + GROUP_GAP);
+        assert_eq!(at.parts[0], (GROUP_H, GROUP_H));
+        let s1 = at.sections[1];
+        assert_eq!(at.parts[1], (s1 + GROUP_H, s1 + GROUP_H + LABEL_H));
+        assert_eq!(at.parts[2].0, at.parts[1].1 + 300.0 + GAP);
+        assert!(at.sections[2] > at.parts[2].1 + 100.0);
+        assert_eq!(at.total, at.parts[3].1 + 50.0 + GAP + 6.0);
+    }
+
+    #[test]
+    fn the_index_follows_the_scroll() {
+        // Four sections at 0, 400, 1400 and 1900 of 2300, a view 600 high (end at 1700).
+        let tops = [0.0, 400.0, 1400.0, 1900.0];
+        let at = |t| current_section(&tops, t, 600.0, 2300.0, None);
+        assert_eq!(at(0.0), 0);
+        // A title just under the top of the view is the nearest one.
+        assert_eq!(at(380.0), 1);
+        assert_eq!(at(150.0), 0, "the next title is still in the lower part");
+        assert_eq!(at(900.0), 1, "deep in a long section");
+        assert_eq!(at(1300.0), 2);
+        // At the end of the scroll, the last, though its title never reaches the top.
+        assert_eq!(at(1700.0), 3);
+        assert_eq!(at(1690.0), 2);
+        // What the index chose stays current while the view is where it put it.
+        assert_eq!(
+            current_section(&tops, 1700.0, 600.0, 2300.0, Some((2, 1700.0))),
+            2
+        );
+        assert_eq!(
+            current_section(&tops, 1600.0, 600.0, 2300.0, Some((2, 1700.0))),
+            2
+        );
+        assert_eq!(
+            current_section(&tops, 1650.0, 600.0, 2300.0, Some((3, 1700.0))),
+            2
+        );
+        // No scroll at all: the first.
+        assert_eq!(current_section(&tops[..1], 0.0, 600.0, 300.0, None), 0);
     }
 }

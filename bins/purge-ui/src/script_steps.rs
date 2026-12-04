@@ -2299,7 +2299,7 @@ pub fn steps() -> Vec<Step> {
                         y: r.cy(),
                     },
                 );
-                for _ in 0..12 {
+                for _ in 0..24 {
                     app.event(
                         cx,
                         Event::Wheel {
@@ -2324,6 +2324,15 @@ pub fn steps() -> Vec<Step> {
                     format!("About says {about:?}"),
                 )?;
                 has_id(app, Id("Shortcut", 1))?;
+                // At the end of the scroll the last section is current, though its title never
+                // reaches the top (user 2026-12-04).
+                want(
+                    app.ctl(crate::screens::section_id(
+                        crate::screens::SECTIONS.len() - 1,
+                    ))
+                    .is_some_and(|c| c.role == Role::Item(true)),
+                    "the last section is current at the foot",
+                )?;
                 Ok("the foot of the page".to_string())
             },
             settle: 900,
@@ -2901,11 +2910,18 @@ fn leftovers_m4_steps() -> Vec<Step> {
         Step {
             name: "settings-keep-and-packs",
             act: |app, cx| {
-                // The index's "Leftovers".
-                app.click(cx, crate::screens::section_id(3));
+                // The index's "Uninstall & leftovers", then its "Leftovers" part (a link's
+                // anchor: the section is longer than the view).
+                app.click(cx, crate::screens::section_id(1));
+                app.view.settings_anchor = Some(crate::screens::Anchor::Leftovers);
             },
             check: |app| {
                 want(app.model.page == Page::Settings, "on Settings")?;
+                want(
+                    app.ctl(crate::screens::section_id(1))
+                        .is_some_and(|c| c.role == Role::Item(true)),
+                    "Uninstall & leftovers is the current section",
+                )?;
                 has(app, "CardKeep")?;
                 has(app, "CardPacks")?;
                 let rules = label_of(app, "KeepRuleList");
@@ -3022,7 +3038,9 @@ fn flow_steps() -> Vec<Step> {
         },
         Step {
             name: "flow-arrives-at-review",
-            act: nothing,
+            // From here the stages change in place (user 2026-12-04): `flow-moved` checks no
+            // page entrance began since.
+            act: |app, _| app.note = app.view.entrances.to_string(),
             check: |app| {
                 want(
                     app.model.page == Page::Pipeline,
@@ -3078,6 +3096,13 @@ fn flow_steps() -> Vec<Step> {
                 ] {
                     has(app, name)?;
                 }
+                want(
+                    app.view.entrances.to_string() == app.note,
+                    format!(
+                        "a stage change played the page entrance ({} then {})",
+                        app.note, app.view.entrances
+                    ),
+                )?;
                 Ok(app.model.flow.leftovers.result_title_text().to_string())
             },
             settle: 5000,
@@ -3370,32 +3395,111 @@ fn appearance_steps() -> Vec<Step> {
         Step {
             name: "settings-index-about",
             act: |app, cx| {
-                app.click(cx, crate::screens::section_id(9));
+                app.click(cx, crate::screens::section_id(3));
             },
             check: |app| {
                 has(app, "AboutLine")?;
+                has_id(app, Id("Shortcut", 1))?;
                 want(
-                    app.ctl(crate::screens::section_id(9))
+                    app.ctl(crate::screens::section_id(3))
                         .is_some_and(|c| c.role == Role::Item(true)),
-                    "About is the current section",
+                    "Keyboard & about is the current section",
                 )?;
-                Ok("About".to_string())
+                Ok("Keyboard & about".to_string())
             },
             settle: 500,
         },
         Step {
             name: "settings-index-request-history",
             act: |app, cx| {
-                app.click(cx, crate::screens::section_id(6));
+                app.click(
+                    cx,
+                    crate::screens::section_id(crate::screens::ASSISTANT_SECTION),
+                );
             },
             check: |app| {
                 has(app, "CardAssistant")?;
+                has(app, "OpenOutboxButton")?;
                 want(
-                    app.ctl(crate::screens::section_id(6))
-                        .is_some_and(|c| c.role == Role::Item(true)),
-                    "Request history is the current section",
+                    app.ctl(crate::screens::section_id(
+                        crate::screens::ASSISTANT_SECTION,
+                    ))
+                    .is_some_and(|c| c.role == Role::Item(true)),
+                    "Assistant & privacy is the current section",
                 )?;
                 Ok("the assistant's card".to_string())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "settings-request-history-row",
+            act: |app, _| {
+                app.view.settings_anchor = Some(crate::screens::Anchor::RequestHistory);
+            },
+            check: |app| {
+                has(app, "RequestHistoryButton")?;
+                // The caption reads the part's name, not its capitals (captions in page order:
+                // Uninstalling, Records, Leftovers, Quarantine, Assistant services, Request
+                // history, Privacy, Keyboard, About).
+                let caption = app
+                    .ctl(crate::screens::caption_id(5))
+                    .map(|c| (c.role.clone(), c.label.clone()))
+                    .ok_or("no caption over the request history")?;
+                want(
+                    caption == (Role::Text, "Request history".to_string()),
+                    format!("the caption reads {caption:?}"),
+                )?;
+                let privacy = app
+                    .ctl(crate::screens::caption_id(6))
+                    .map(|c| c.label.clone())
+                    .unwrap_or_default();
+                want(
+                    privacy == "Privacy",
+                    format!("the next caption reads {privacy:?}"),
+                )?;
+                has(app, "SendNothing")?;
+                // The link's section stays current, though the next section's title is near.
+                want(
+                    app.ctl(crate::screens::section_id(
+                        crate::screens::ASSISTANT_SECTION,
+                    ))
+                    .is_some_and(|c| c.role == Role::Item(true)),
+                    "Assistant & privacy is the current section",
+                )?;
+                Ok(caption.1)
+            },
+            settle: 500,
+        },
+        Step {
+            name: "settings-request-history-opens",
+            act: |app, cx| {
+                app.click(cx, id("RequestHistoryButton"));
+            },
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.dialog,
+                        Some(crate::link::assist::Dialog::Outbox)
+                    ),
+                    "the row opened the request history",
+                )?;
+                has(app, "DialogCloseButton")?;
+                Ok(label_of(app, "DialogTitle"))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "settings-request-history-closed",
+            act: |app, cx| {
+                app.click(cx, id("DialogCloseButton"));
+            },
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none(),
+                    "Close closed the request history",
+                )?;
+                has(app, "RequestHistoryButton")?;
+                Ok("closed".to_string())
             },
             settle: 500,
         },
@@ -4854,17 +4958,10 @@ fn sample_counts(app: &PurgeApp) -> (usize, usize) {
     (recorded, all.len())
 }
 
-/// Brings the records card into the Settings page's view, from where the last frame drew it (or
-/// a little way down when it was out of sight).
+/// Brings the records card into the Settings page's view: its part's caption to the top, as the
+/// Programs page's bar about recording does.
 fn records_into_view(app: &mut PurgeApp) {
-    let v = &mut app.view;
-    let to = match app.ctls.iter().find(|c| c.id == id("CardRecords")) {
-        Some(c) => v.page_scroll.target() + (c.rect.y - v.page_area.y) - 12.0,
-        None => 840.0,
-    };
-    // The content height may still be another page's: the page clamps when it draws.
-    let content = v.page_content.max(to + v.page_area.h);
-    v.page_scroll.jump_to(to.max(0.0), content, v.page_area.h);
+    app.view.settings_anchor = Some(crate::screens::Anchor::Records);
 }
 
 /// The text of the one-time bar, as `bar_texts` has it (a bar without a title).
@@ -6247,9 +6344,9 @@ fn assist_steps() -> Vec<Step> {
             "AssistModeOnline",
             "AssistTestButton",
         ];
-        // The first is the Settings index's "Assistant" (`screens::SECTIONS`).
+        // The first is the Settings index's "Assistant & privacy" (`screens::SECTIONS`).
         let control = if N == 0 {
-            crate::screens::section_id(5)
+            crate::screens::section_id(crate::screens::ASSISTANT_SECTION)
         } else {
             id(CONTROLS[N])
         };
@@ -6659,7 +6756,10 @@ fn assist_steps() -> Vec<Step> {
                 app.click(cx, id("NavSettings"));
             },
             check: |app| {
-                has_id(app, crate::screens::section_id(5))?;
+                has_id(
+                    app,
+                    crate::screens::section_id(crate::screens::ASSISTANT_SECTION),
+                )?;
                 Ok("Settings".into())
             },
             settle: 500,
