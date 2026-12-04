@@ -3,8 +3,8 @@
 //! footer with Move, the wait for the Purge security prompt, the result and "Put back all". The
 //! model decides what is ticked and what may be moved; this file only shows it.
 
-use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect};
+use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};

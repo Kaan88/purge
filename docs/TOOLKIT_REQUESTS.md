@@ -10,7 +10,7 @@ own and the section here gets the revision that closed it.
 |---|---|---|---|
 | TK-1 | A fixed list of font files instead of the system's font collection | The broker's toolkit consent dialog (M3_DESIGN 8.3, review B1) | **Closed at `aff4312`** (toolkit PR #80, 2026-11-28); used by the broker's dialog since the pin moved there. The toolkit dialog is still not the default: M3_DESIGN 8.3, "Before the toolkit dialog can be the default" |
 | TK-2 | A navigation rail that collapses from labels to icons | Shell (plan step 2) | Open. New model and drawing; the pieces it is made of exist at the pin |
-| TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | Open. None of the nine exists at `f70174e` or `f43818d` |
+| TK-3 | Glyphs: spark, pause, clock, treemap, drive, registry key, window, half, diamond; and Purge's five | All pages (plan steps 2 to 7) | **Closed at `56dbab1`** (toolkit PR #217, merged at `d9b4e7c`); Purge's own glyph seam and its five constants are gone |
 | TK-4 | Scrollbar thumb drag and track paging in `ScrollArea` | Every scrolled list and pane (plan step 8; UI_TODO user finding 4) | Open. Geometry and drawing exist at the pin; the pointer model does not, at either revision |
 | TK-5 | UI Automation nodes for open menus, drop-down lists and result lists | All pages (plan step 9, the UI Automation probe; UI audit P1 21, table row 8) | Open. Missing at `f70174e` and `f43818d` |
 | TK-6 | Keyboard and automation reach of rows that are scrolled out of view | Leftovers, History, Settings, assistant cards (plan step 8; UI audit P1 20, table row 7) | **Exists at `f70174e`**: no toolkit work. Purge wires it |
@@ -337,6 +337,17 @@ And take `SHIELD`, `LOCK`, `FILTER`, `BOX`, `GEAR` from Purge's `ui.rs` as they 
 1. Each name is in `glyph::ALL` and passes the toolkit's glyph tests (parses, stays inside the grid).
 2. At 12, 14, 16 and 20 px each reads at 100 % and 150 % scale in light and dark (the toolkit's specimen page).
 3. After the pin moves Purge deletes its five constants and `xtask check-deps` passes.
+
+### Closed at `56dbab1`
+
+The toolkit's PR #217 (merged at `d9b4e7c`, in the pin `56dbab1`; notes in its `docs/features/tk3-glyphs.md`) adds the
+fourteen names to `glyph.rs` and `glyph::ALL`, with one more of its own (`MAIL`). Purge's five (`SHIELD`, `LOCK`,
+`FILTER`, `BOX`, `GEAR`) and eight of the nine are the paths above, character for character. `WINDOW` was redrawn
+on half units so its edges are whole pixels at 16 px (`M2.5 3.5h11v9h-11zM2.5 6.5h11` for the mockup's
+`M2 3h12v10H2zM2 5.8h12`): Purge does not draw it yet (plan step 4); when it does, the toolkit's is the one.
+
+After the move Purge's `bins/purge-ui/src/glyphs.rs` (the seam that held the nine and the five, which had left
+`ui.rs` earlier) is deleted and every screen names `mdshared_ui::glyph` again.
 
 ## TK-4: Scrollbar thumb drag and track paging in `ScrollArea`
 

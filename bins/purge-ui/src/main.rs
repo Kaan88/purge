@@ -19,7 +19,6 @@ mod clock;
 mod flow;
 // UI-FULLFROST.
 mod glass;
-mod glyphs;
 mod icons;
 mod keep_file;
 mod link;

@@ -430,7 +430,7 @@ impl Rail {
         let ground = hover(p, pal, r, bg, s, look, hc);
         // Text: 4.5 : 1 on what is under it, like the count.
         let muted = crate::look::legible_muted(pal, muted, ground);
-        let glyph = crate::glyphs::SIDEBAR;
+        let glyph = mdshared_ui::glyph::SIDEBAR;
         if self.collapsed {
             p.icon(glyph, 15.0, r.cx(), r.cy(), muted);
         } else {

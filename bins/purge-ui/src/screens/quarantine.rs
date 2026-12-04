@@ -5,8 +5,8 @@
 //! its quarantined items, each with its own "Delete now…". The header also has "Empty
 //! quarantine…" (docs/M4_PLAN.md F7): everything held, in one request the broker asks about.
 
-use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect, Rgb};
+use mdshared_ui::glyph;
 use mdshared_ui::link::LINK_H;
 use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::leftovers::format_size;

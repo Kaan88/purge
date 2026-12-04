@@ -14,8 +14,8 @@ use mdshared_ui::overlay::{
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
-use crate::glyphs as glyph;
 use crate::rail::{Background, Badge, Collapse, Item, Rail, RailLook, RowState};
+use mdshared_ui::glyph;
 use purge_ui_model::pipeline::page::ConfirmButton;
 
 use crate::model::{Dest, Model, Page};

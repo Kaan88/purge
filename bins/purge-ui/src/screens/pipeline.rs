@@ -4,8 +4,8 @@
 //! as one flow: the steps in a strip across the page, the step that runs in a card of its own, and
 //! the review of the leftovers on the same page once the scan is in.
 
-use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect, Wrap};
+use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, Severity};
 use mdshared_ui::slider::draw_spinner;
 use purge_ui_model::leftovers::LeftoversPhase;

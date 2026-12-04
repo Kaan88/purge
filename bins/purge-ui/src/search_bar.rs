@@ -83,7 +83,13 @@ pub fn draw(ui: &mut Ui, r: Rect, open: bool) {
         ui.p.rbox(crate::ui::grow(r, 1.0), H / 2.0 + 1.0, pal.accent);
     }
     crate::paint::frame(ui.p, r, H / 2.0, pal.field, edge);
-    ui.p.icon(crate::glyphs::SEARCH, 14.0, r.x + 19.0, r.cy(), pal.muted);
+    ui.p.icon(
+        mdshared_ui::glyph::SEARCH,
+        14.0,
+        r.x + 19.0,
+        r.cy(),
+        pal.muted,
+    );
     let keys: &[&str] = if open { &["Esc"] } else { &["Ctrl", "K"] };
     let caps_w = keycaps(ui, r, keys);
     ui.p.text(

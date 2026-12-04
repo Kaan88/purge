@@ -3,8 +3,8 @@
 //! cleanups, oldest left), the list its rows with day headers, the pane its detail of the selected
 //! cleanup with the items "Show items" read, and the bars its bars.
 
-use crate::glyphs as glyph;
 use mdshared_ui::gfx::{Face, Rect, Rgb};
+use mdshared_ui::glyph;
 use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::history::{HistoryChip, HistoryEntry, HistoryRow, HistorySession, text};
 

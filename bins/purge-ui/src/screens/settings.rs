@@ -27,11 +27,11 @@ use mdshared_ui::overlay::draw_keycaps;
 use mdshared_ui::scroll::{draw_scrollbar_animated, scrollbar};
 use mdshared_ui::toggle::TOGGLE_W;
 
-use crate::glyphs as glyph;
 use crate::look::{Choice, Preset, ThemeChoice};
 use crate::model::{Model, Packs};
 use crate::ui::{BUTTON_H, Id, Role, Style, Ui, grow, id};
 use crate::view::{DD_AFTER, DD_PREF_RESTORE, THEME_CHOICE, View};
+use mdshared_ui::glyph;
 use mdshared_ui::segments::{self, SEGMENT_H};
 
 const ROW_H: f32 = 66.0;

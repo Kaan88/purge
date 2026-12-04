@@ -1,11 +1,11 @@
 //! The Programs page: the tabs and tools, the list and the details pane.
 
-use crate::glyphs as glyph;
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::dropdown::DROPDOWN_H;
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{self, Face, Rect};
+use mdshared_ui::glyph;
 use mdshared_ui::link::LINK_H;
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::rows::Rows;
