@@ -104,6 +104,9 @@ pub fn section_id(i: usize) -> Id {
 /// A part of the page a link outside the index scrolls to: its caption at the top of the view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Anchor {
+    Row(&'static str),
+    Section(usize),
+    Privacy,
     /// "Programs Purge has recorded" (the Programs page's bar about recording).
     Records,
     /// "Always keep" and the knowledge packs (the walk's way into a part of a long section; no
@@ -174,6 +177,10 @@ fn request_history_rows() -> Vec<Row> {
 
 fn privacy_rows() -> Vec<Row> {
     vec![Row {
+        title: "Recent searches",
+        detail: "Searches stay on this PC.".into(),
+        control: Control::Button(id("ClearRecentSearches"), "Clear recent searches"),
+    }, Row {
         title: "Send nothing",
         detail: "Purge has no telemetry. The optional assistant asks before sending a request."
             .into(),
@@ -263,13 +270,30 @@ fn groups(m: &Model) -> [Vec<(Option<&'static str>, Part)>; 4] {
                 Some("Request history"),
                 Part::Rows(request_history_rows(), Some(Anchor::RequestHistory)),
             ),
-            (Some("Privacy"), Part::Rows(privacy_rows(), None)),
+            (Some("Privacy"), Part::Rows(privacy_rows(), Some(Anchor::Privacy))),
         ],
         vec![
             (Some("Keyboard"), Part::Keyboard),
             (Some("About"), Part::About),
         ],
     ]
+}
+
+pub fn search_settings(m: &Model) -> Vec<(Anchor, &'static str, &'static str)> {
+    let mut rows = Vec::new();
+    for (section, parts) in groups(m).into_iter().enumerate() {
+        let name = SECTIONS[section].0;
+        for (caption, part) in parts {
+            let group = caption.unwrap_or(name);
+            if let Part::Rows(settings, _) = &part {
+                rows.extend(settings.iter().map(|r| (Anchor::Row(r.title), r.title, group)));
+            } else if let Some(title) = caption {
+                let anchor = part.anchor().unwrap_or(Anchor::Section(section));
+                rows.push((anchor, title, name));
+            }
+        }
+    }
+    rows
 }
 
 /// A section's title over its parts.
@@ -436,11 +460,21 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // A link asked for a part: its caption to the top of the view, and its section current while
     // the view stays there (a short part near a section's end would leave the next title nearer).
     if let Some(anchor) = v.settings_anchor.take() {
-        v.page_scroll.jump_to(top_of(anchor), total, view.h);
-        v.settings_pick = parts
-            .iter()
-            .find(|(_, _, p)| p.anchor() == Some(anchor))
-            .map(|(g, _, _)| (*g, v.page_scroll.target()));
+        let destination = match anchor {
+            Anchor::Section(section) => Some((section, at.sections[section])),
+            Anchor::Row(title) => parts.iter().enumerate().find_map(|(i, (section, _, part))| {
+                let Part::Rows(rows, _) = part else { return None };
+                let row = rows.iter().position(|row| row.title == title)?;
+                let before: f32 = rows[..row].iter().map(|row| row_h(ui, row, body_w)).sum();
+                Some((*section, at.parts[i].1 + before))
+            }),
+            _ => parts.iter().find(|(_, _, p)| p.anchor() == Some(anchor))
+                .map(|(g, _, _)| (*g, top_of(anchor))),
+        };
+        if let Some((section, y)) = destination {
+            v.page_scroll.jump_to(y, total, view.h);
+            v.settings_pick = Some((section, v.page_scroll.target()));
+        }
     }
     let off = v
         .page_scroll

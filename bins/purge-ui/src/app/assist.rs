@@ -171,7 +171,6 @@ impl PurgeApp {
     pub(super) fn assist_modal_key(&mut self, name: &KeyName) -> bool {
         if self.model.assist.dialog.is_none()
             || self.model.flow.dialog_open()
-            || self.view.palette.is_some()
         {
             return false;
         }
@@ -205,7 +204,7 @@ impl PurgeApp {
         let overlay = self.overlay();
         let review_shown = self.assist_review_shown();
         let a = &mut self.model.assist;
-        if a.dialog.is_some() && !self.model.flow.dialog_open() && self.view.palette.is_none() {
+        if a.dialog.is_some() && !self.model.flow.dialog_open() {
             match control {
                 PRIMARY => self.assist_close_dialog(cx, true),
                 CLOSE => self.assist_close_dialog(cx, false),

@@ -16,7 +16,6 @@ use mdshared_ui::gfx::{Gfx, Painter, Rect, Rgb};
 use mdshared_ui::host::{App, Button, Cx, Event, KeyPress};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay::{Sheet, SheetOutcome};
-use mdshared_ui::palette::{Entry, Outcome as PaletteOutcome, Palette as CommandPalette};
 use mdshared_ui::platform;
 use mdshared_ui::rail::Outcome as RailOutcome;
 use mdshared_ui::rows::Nav;
@@ -27,14 +26,12 @@ use mdshared_ui::textfield::FieldOutcome;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::tokens::{self, Tokens};
 
-use purge_ui_model::programs::strings as program_strings;
 use purge_ui_model::programs::{Filter, ProgramCommand};
 
 use crate::link::{Link, Source};
 use crate::look::{Choice, Preset, ThemeChoice};
 use crate::markers::{self, BenchUntil};
 use purge_ui_model::keep::KeepRefused;
-use purge_ui_model::leftovers::LeftoversPhase;
 
 use crate::model::DeleteFlyout;
 use crate::model::{Dest, Model, Page, Programs, SortKey, Tab};
@@ -48,6 +45,8 @@ use crate::winplace::Placer;
 
 mod assist;
 mod programs;
+mod search;
+use crate::search_bar::{self, FIELD as TITLE_SEARCH};
 pub use programs::{SAMPLE_EXE, SAMPLE_LINK};
 
 const MCP_BRIDGE_RETRY_TIMER: &str = "mcp-bridge-retry";
@@ -246,16 +245,6 @@ pub struct PurgeApp {
 /// The folder field of a forced removal (M4 F2).
 const FORCE_PATH: Id = screens::FORCE_PATH;
 
-/// The old pages' names in the palette, as aliases of their places now: the entry's number, its
-/// name and where it goes (docs/DESIGN_1_0.md: Queue, Leftovers, History & undo and Quarantine
-/// stay search aliases).
-const PAGE_ALIASES: [(u32, &str, &str); 4] = [
-    (4, "Queue", "Uninstall"),
-    (5, "Leftovers", "Uninstall"),
-    (6, "History & undo", "History"),
-    (7, "Quarantine", "History"),
-];
-
 /// "Always keep" (M4 F6) when `keep.json` could not be read: it is left as it is.
 const KEEP_UNREADABLE: &str = "keep.json could not be read, so Purge keeps it as it is and makes no rule. Fix or delete the file to make rules again.";
 const KEEP_FULL: &str = "There are too many \"Always keep\" rules. Remove some in Settings first.";
@@ -304,6 +293,7 @@ impl PurgeApp {
         let keep = o.keep.load();
         model.flow.leftovers.set_keep_rules(keep);
         let mut view = View::new();
+        view.title_search.recent = o.store.load_recent_searches();
         if let Some(e) = model.assist.settings.active() {
             view.assist
                 .edit(screens::assist::ADDRESS)
@@ -562,7 +552,6 @@ impl PurgeApp {
     fn overlay(&self) -> bool {
         self.model.flow.dialog_open()
             || self.model.assist.dialog.is_some()
-            || self.view.palette.is_some()
             || (self.view.pmodal.is_some() && self.model.page == Page::Programs)
             || (self.view.ask.is_some() && self.model.page.dest() == crate::model::Dest::Uninstall)
     }
@@ -624,10 +613,7 @@ impl PurgeApp {
         let open = self.focus.scope() == Some(SCOPE);
         // Whether what is open is the dropped-target sheet, whose scope is its `Sheet`'s (TK-14).
         let mut sheet = false;
-        // The dialog shown (the palette draws over a dialog, so it goes first).
-        let start = if self.view.palette.is_some() {
-            None
-        } else if self.model.flow.confirm.is_some() {
+        let start = if self.model.flow.confirm.is_some() {
             Some(id("ConfirmNotNowButton"))
         } else if self.model.flow.elevation.showing().is_some() {
             Some(id("DialogPrimaryButton"))
@@ -725,9 +711,8 @@ impl PurgeApp {
                 ended |= d.cancel();
             }
         }
-        if let Some(p) = &mut self.view.palette {
-            ended |= p.cancel();
-        }
+        ended |= self.view.title_search.widget.cancel();
+        ended |= self.view.title_search.input.cancel();
         let dragging = self.view.search_input.is_dragging();
         ended |= self.view.search_input.cancel() || dragging;
         // M4 F2: the folder field of a forced removal.
@@ -893,7 +878,7 @@ impl PurgeApp {
         self.force_shown()
             && self.model.force_folder_open()
             && self.view.force_field.is_some()
-            && self.view.palette.is_none()
+           
     }
 
     /// Gives one event to the folder field's input, as [`Self::search_event`] does for the
@@ -1106,6 +1091,7 @@ impl PurgeApp {
         };
         if self.model.page != page {
             self.model.page = page;
+            self.close_title_search(true);
             self.close_dropdowns();
             self.close_menu(false);
             // Nothing held on the page left goes on over the next one: the list's scroll
@@ -1117,6 +1103,7 @@ impl PurgeApp {
             self.view.ask = None;
             // UI-PAGES2: History's and Quarantine's lists scroll with it too.
             self.view.left_scroll = scroll::SmoothScroll::new();
+            self.view.reveal_leftover = None;
             self.view.assist.edit(screens::assist::KEY).field.clear();
             self.model.assist.scroll_to_settings = false;
         }
@@ -1560,7 +1547,8 @@ impl PurgeApp {
                 self.model.settings.markers_open = !self.model.settings.markers_open
             }
             // The title row's search field (TK-23 seam): the palette until plan step 6.
-            "PaletteButton" | "CommandField" => self.open_palette(),
+            "PaletteButton" | "CommandField" => self.open_title_search(cx),
+            "ClearRecentSearches" => self.clear_recent_searches(cx),
             _ => {}
         }
         cx.request_redraw_all();
@@ -1589,165 +1577,10 @@ impl PurgeApp {
         cx.request_redraw_all();
     }
 
-    // ---- the command palette ------------------------------------------------------------------
-
-    pub fn open_palette(&mut self) {
-        self.close_dropdowns();
-        let mut p = CommandPalette::new();
-        // AGENTS rule 4: the query box's edit menu speaks the app's words.
-        p.set_edit_labels(EDIT_LABELS);
-        p.set_placeholder("Type a command or a page");
-        p.set_groups(vec![(0, "Go to".to_string()), (1, "Do".to_string())]);
-        // The four places, Ctrl+1 to Ctrl+4, and the old pages' names as aliases of where they
-        // live now (docs/DESIGN_1_0.md, "Shell and navigation").
-        let mut entries: Vec<Entry> = Dest::ALL
-            .iter()
-            .map(|d| {
-                Entry::new(d.index() as u32, d.title())
-                    .group(0)
-                    .hint(d.shortcut())
-            })
-            .collect();
-        for (no, alias, place) in PAGE_ALIASES {
-            entries.push(Entry::new(no, alias).group(0).hint(place));
-        }
-        // Every ticked program, the hidden ones too: the count Uninstall N says (UI_TODO 1).
-        let n = self.model.programs.page.ticked().len();
-        entries.push(
-            Entry::new(20, format!("Uninstall the {n} selected\u{2026}"))
-                .group(1)
-                .hint("Del")
-                .enabled(n > 0),
-        );
-        entries.push(Entry::new(21, "Filter the programs list").group(1));
-        let c = &self.model.programs.view.commands;
-        entries.push(
-            Entry::new(26, "Open install folder")
-                .group(1)
-                .enabled(c.open_folder_enabled),
-        );
-        entries.push(
-            Entry::new(27, "Search the web")
-                .group(1)
-                .enabled(c.web_enabled),
-        );
-        entries.push(Entry::new(28, "Refresh list").group(1));
-        let f = self.model.programs.view.filters;
-        let mark = |on: bool| if on { " (on)" } else { "" };
-        for (no, text, on) in [
-            (29, program_strings::FILTER_PER_USER, f.only_per_user),
-            (30, program_strings::FILTER_32, f.only_32),
-        ] {
-            entries.push(Entry::new(no, format!("Filter: {text}{}", mark(on))).group(1));
-        }
-        entries.push(
-            Entry::new(22, "Review leftovers")
-                .group(1)
-                .enabled(self.model.flow.leftovers.phase() == LeftoversPhase::Review),
-        );
-        entries.push(Entry::new(23, "Theme: light").group(1));
-        entries.push(Entry::new(24, "Theme: dark").group(1));
-        entries.push(Entry::new(25, "Theme: use Windows setting").group(1));
-        entries.push(Entry::new(31, "Theme: bold").group(1));
-        p.set_entries(entries);
-        // The toolkit writes "Enter to choose  Esc to close" at the right of the footer itself.
-        // It has room for about thirty characters before it is cut short.
-        p.set_footer(Some("Uninstalling always asks first".to_string()));
-        p.open("");
-        self.view.palette = Some(p);
-    }
-
-    fn run_command(&mut self, cx: &mut Cx<'_, ()>, command: u32) {
-        self.view.palette = None;
-        match command {
-            // Like Ctrl+1..4: focus goes with the page, so no ring stays on the page just left.
-            0..=3 => {
-                let dest = Dest::ALL[command as usize];
-                self.go(dest.page());
-                // The palette's scope is closed first, or closing it later would put the
-                // keyboard back where it was before the palette opened.
-                self.sync_scope();
-                self.focus.focus(nav_id(dest));
-            }
-            // The old pages' names: where each lives now.
-            4..=7 => {
-                let page = match command {
-                    4 => Page::Pipeline,
-                    5 => Page::Leftovers,
-                    6 => Page::History,
-                    _ => Page::Quarantine,
-                };
-                self.go(page);
-                self.sync_scope();
-                self.focus.focus(nav_id(page.dest()));
-            }
-            20 => {
-                self.go(Page::Programs);
-                self.ask_uninstall(cx);
-            }
-            21 => {
-                self.sync_scope();
-                self.focus_filter();
-            }
-            // The review is the Uninstall page's last step.
-            22 => self.go(Page::Leftovers),
-            26..=28 => {
-                self.go(Page::Programs);
-                let command = [
-                    ProgramCommand::OpenFolder,
-                    ProgramCommand::Web,
-                    ProgramCommand::Refresh,
-                ][command as usize - 26];
-                self.model.programs.command(command);
-            }
-            29 | 30 => {
-                self.go(Page::Programs);
-                let f = self.model.programs.view.filters;
-                let (filter, on) = if command == 29 {
-                    (Filter::PerUser, !f.only_per_user)
-                } else {
-                    (Filter::Bits32, !f.only_32)
-                };
-                self.model.programs.set_filter(filter, on);
-                self.view.list.jump_top();
-            }
-            23..=25 => {
-                let theme = [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System]
-                    [command as usize - 23];
-                self.set_theme(cx, theme);
-            }
-            31 => self.set_theme(cx, ThemeChoice::Bold),
-            _ => {}
-        }
-        cx.request_redraw_all();
-    }
-
-    /// What the palette answered, read as the title row's search answers (TK-23 seam).
-    fn palette_outcome(&mut self, cx: &mut Cx<'_, ()>, o: PaletteOutcome) {
-        use crate::search_bar::Outcome;
-        match crate::search_bar::outcome(o) {
-            Outcome::Run { result, .. } => self.run_command(cx, result),
-            Outcome::Closed => {
-                self.view.palette = None;
-                cx.request_redraw_all();
-            }
-            Outcome::None => {}
-            Outcome::Changed => cx.request_redraw_all(),
-        }
-    }
-
     // ---- the pointer -------------------------------------------------------------------------
 
     fn pointer_move(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
         self.pointer = (x, y);
-        if let Some(p) = &mut self.view.palette {
-            let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
-            if p.pointer_motion((x, y), cx.now(), gfx) {
-                cx.request_redraw_all();
-            }
-            cx.set_cursor(p.cursor_at((x, y)).unwrap_or(Cursor::Default));
-            return;
-        }
         if let Some(open) = self.view.dds.open()
             && let Some(d) = self.view.dds.get(open)
             && d.pointer(x, y)
@@ -1804,11 +1637,6 @@ impl PurgeApp {
         self.pointer = (x, y);
         self.focus.pointer_used();
         cx.request_redraw_all();
-        if let Some(p) = &mut self.view.palette {
-            let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
-            let o = p.pointer_press((x, y), cx.mods(), clicks.min(3) as u8, cx.now(), gfx);
-            return self.palette_outcome(cx, o);
-        }
         // An open menu of the page takes the press: on it the press is its, elsewhere the menu
         // closes and the press acts on nothing.
         if let Some(pm) = &mut self.view.menu {
@@ -1899,11 +1727,6 @@ impl PurgeApp {
     fn release(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
         self.pointer = (x, y);
         cx.request_redraw_all();
-        if let Some(p) = &mut self.view.palette {
-            let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
-            let o = p.pointer_release((x, y), cx.now(), gfx);
-            return self.palette_outcome(cx, o);
-        }
         // TK-14: a release is the sheet's content's only when its press began on the card.
         if let Some(s) = self.sheet_mut()
             && s.release(x, y) != SheetOutcome::Inside
@@ -1960,12 +1783,6 @@ impl PurgeApp {
     fn wheel(&mut self, cx: &mut Cx<'_, ()>, dy: f32) {
         let (x, y) = self.pointer;
         self.focus.pointer_used();
-        if let Some(p) = &mut self.view.palette {
-            if p.wheel(-dy) {
-                cx.request_redraw_all();
-            }
-            return;
-        }
         if let Some(open) = self.view.dds.open() {
             if let Some(d) = self.view.dds.get(open)
                 && d.wheel(x, y, -dy)
@@ -2044,11 +1861,6 @@ impl PurgeApp {
         let plain = !mods.ctrl && !mods.alt && !mods.shift;
         cx.request_redraw_all();
 
-        if let Some(p) = &mut self.view.palette {
-            let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
-            let o = p.key_with_menu(&name, mods, k.text.as_deref(), gfx);
-            return self.palette_outcome(cx, o);
-        }
         self.focus.key_used();
         if self.assist_modal_key(&name) {
             return;
@@ -2156,6 +1968,11 @@ impl PurgeApp {
             KeyName::Tab if !mods.ctrl && !mods.alt => {
                 let from = self.focus.focused();
                 self.focus.tab(mods.shift);
+                if self.focus.is_focused(TITLE_SEARCH) {
+                    self.open_title_search_from(cx, from);
+                } else if from == Some(TITLE_SEARCH) {
+                    self.close_title_search(false);
+                }
                 // A sidebar label Esc dismissed on keyboard focus shows again once the keyboard
                 // comes back to its row (unless the pointer still rests on it).
                 if from.is_some()
@@ -2173,7 +1990,7 @@ impl PurgeApp {
             match name {
                 // The title row's search, from any page (TK-23 seam: the palette until plan
                 // step 6). The Programs page's own filter has no shortcut of its own.
-                KeyName::Char('f' | 'k') => return self.open_palette(),
+                KeyName::Char('f' | 'k') => return self.open_title_search(cx),
                 // The four places; focus goes with the page. Ctrl+5 and Ctrl+6 (the old
                 // Quarantine and Settings) have no place now.
                 KeyName::Char(c @ '1'..='4') => {
@@ -2205,6 +2022,11 @@ impl PurgeApp {
             return;
         }
         match c.role {
+            Role::Edit(_) if c.id == TITLE_SEARCH => {
+                if plain && name == KeyName::Enter {
+                    self.open_title_search(cx);
+                }
+            }
             // The folder field of a forced removal: Enter is the dialog's "Force remove".
             Role::Edit(_) if c.id == FORCE_PATH => {
                 if plain && name == KeyName::Enter {
@@ -2500,8 +2322,6 @@ impl PurgeApp {
             self.view.toast.as_ref().map(|t| t.until),
             self.script.as_ref().and_then(|s| s.due()),
             self.place.as_ref().and_then(|p| p.due(cx.now())),
-            // The palette's query box: a drag's edge scroll, its edit menu's delay.
-            self.view.palette.as_ref().and_then(|p| p.text_deadline()),
         ];
         if let Some(at) = wakes.into_iter().flatten().min() {
             cx.wake_at(at);
@@ -2509,14 +2329,6 @@ impl PurgeApp {
     }
 
     fn wake(&mut self, cx: &mut Cx<'_, ()>, now: Instant) {
-        if let Some(p) = &mut self.view.palette
-            && p.text_deadline().is_some_and(|at| at <= now)
-        {
-            let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
-            if p.tick_text(now, gfx) {
-                cx.request_redraw_all();
-            }
-        }
         if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now)) {
             self.store.save_window(&self.saved, state);
         }
@@ -2733,7 +2545,7 @@ impl PurgeApp {
         self.focus.focused().hash(&mut h);
         // An open popup's rows, their highlight and the palette's query change no control:
         // while one is open the tree is built every frame (the update holds what changed only).
-        if self.view.palette.is_some()
+        if self.view.title_search.widget.is_open()
             || self.view.dds.open().is_some()
             || self.view.menu.is_some()
             || !self.edit_menus().is_empty()
@@ -2839,6 +2651,13 @@ impl PurgeApp {
         for c in &self.ctls {
             let nid = a11y::id(&c.id.author());
             if !seen.insert(nid) {
+                continue;
+            }
+            if c.id == TITLE_SEARCH && !overlay {
+                let node = a11y::search_field(&self.view.title_search.widget, &c.label, &c.id.author(), c.rect);
+                tree.add(nid, node);
+                top.push(nid);
+                if focused == Some(c.id) { focus = nid; }
                 continue;
             }
             if c.id == screens::history::TIMELINE {
@@ -3160,7 +2979,7 @@ impl PurgeApp {
                 screens::takeover_title(t)
             } else if let Some(t) = self.model.force_title() {
                 t
-            } else if self.model.assist.dialog.is_some() && self.view.palette.is_none() {
+            } else if self.model.assist.dialog.is_some() {
                 screens::assist::dialog_title(&self.model.assist)
             } else if let Some(pm) = &self.view.pmodal {
                 // The dialog's name is its visible heading (TK-14 Final).
@@ -3269,6 +3088,14 @@ impl PurgeApp {
             top.push(n.popup);
             focus = n.active.unwrap_or(n.popup);
         }
+        if !self.overlay() && let Some(nodes) = a11y::search_list(
+            tree, &self.view.title_search.widget, "Search results", search_bar::AUTHOR, &mut search::describe,
+        ) {
+            let field = a11y::id(&TITLE_SEARCH.author());
+            top.push(nodes.popup);
+            a11y::set_controls(tree, field, nodes.popup);
+            a11y::set_active_descendant(tree, field, nodes.active);
+        }
         for which in self.edit_menus() {
             let Some(menu) = self.edit_input(which).menu() else {
                 continue;
@@ -3278,21 +3105,15 @@ impl PurgeApp {
             tree.hide_behind(n.popup);
             focus = n.active.unwrap_or(n.popup);
         }
-        if let Some(p) = &self.view.palette {
-            let n = a11y::palette(tree, p, PALETTE_LABEL, PALETTE_AUTHOR);
-            top.push(n.popup);
-            tree.hide_behind(n.popup);
-            if let Some(field) = n.field {
-                a11y::set_active_descendant(tree, field, n.active);
-                focus = field;
-            }
-        }
         focus
     }
 
     /// The text fields whose edit menu is open.
     fn edit_menus(&self) -> Vec<EditMenu> {
         let mut out = Vec::new();
+        if self.view.title_search.input.menu_open() && !self.overlay() {
+            out.push(EditMenu::TitleSearch);
+        }
         if self.view.search_input.menu().is_some() {
             out.push(EditMenu::Search);
         }
@@ -3309,6 +3130,7 @@ impl PurgeApp {
 
     fn edit_input(&self, which: EditMenu) -> &mdshared_ui::textfield::FieldInput {
         match which {
+            EditMenu::TitleSearch => &self.view.title_search.input,
             EditMenu::Search => &self.view.search_input,
             EditMenu::Force => &self.view.force_input,
             EditMenu::Assist(i) => &self.view.assist.edits[i].input,
@@ -3317,6 +3139,7 @@ impl PurgeApp {
 
     fn edit_input_mut(&mut self, which: EditMenu) -> &mut mdshared_ui::textfield::FieldInput {
         match which {
+            EditMenu::TitleSearch => &mut self.view.title_search.input,
             EditMenu::Search => &mut self.view.search_input,
             EditMenu::Force => &mut self.view.force_input,
             EditMenu::Assist(i) => &mut self.view.assist.edits[i].input,
@@ -3329,29 +3152,6 @@ impl PurgeApp {
     fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
         let node = r.node();
         let click = matches!(r, a11y::Request::Click(_));
-        // The palette: an entry is selected, then Enter runs it. Nothing behind it is acted on
-        // while it is open (it hides the rest of the tree).
-        if let Some(p) = &mut self.view.palette {
-            let message = a11y::id(&format!("{PALETTE_AUTHOR}Message"));
-            let entry = a11y::palette_entry(PALETTE_AUTHOR, p, node);
-            if entry.is_none() && node != message {
-                return true;
-            }
-            let chosen = match entry {
-                Some(e) => p
-                    .listed_ids()
-                    .iter()
-                    .position(|i| *i == e)
-                    .is_some_and(|at| p.select(at)),
-                None => true,
-            };
-            cx.request_redraw_all();
-            if click && chosen {
-                let o = p.key(&KeyName::Enter, Mods::default(), None);
-                self.palette_outcome(cx, o);
-            }
-            return true;
-        }
         // Programs step 3: the open menu's row is lit, then a Click chooses it.
         if let Some(pm) = &mut self.view.menu {
             let author = programs::menu_author(pm.kind);
@@ -3433,7 +3233,7 @@ impl PurgeApp {
         if !self.scripted && !cx.accessibility_accepts(req.node()) {
             return;
         }
-        if self.popup_request(cx, &req) {
+        if self.popup_request(cx, &req) || self.title_search_request(cx, &req) {
             return;
         }
         let find = |app: &PurgeApp, node: accesskit::NodeId| app.ctl_of_node(node);
@@ -3961,6 +3761,7 @@ impl App for PurgeApp {
         self.take_picked_folder();
         self.pump(cx);
         // The link's answer may have opened a dialog or moved the flow off the page.
+        self.title_search_settle(cx);
         self.search_settle(cx);
         self.assist_settle();
         // The bench's window waits for the icon load to end before it closes.
@@ -3976,6 +3777,9 @@ impl App for PurgeApp {
     fn timer_fired(&mut self, cx: &mut Cx<'_, ()>, name: &str) {
         if name == MCP_BRIDGE_RETRY_TIMER {
             return self.pump(cx);
+        }
+        if name == search_bar::TIMER {
+            return self.title_search_timer(cx, name);
         }
         if self.bar_timer(cx, name) {
             return;
@@ -4014,7 +3818,9 @@ impl App for PurgeApp {
         // (`View::page_dirty`): the pointer's moves and the timers say so themselves, the
         // modifiers alone change nothing, and the presses, releases and wheel turns on a page
         // still coming in are passed over (`blocked`).
+        let title_taken = self.title_search_event(cx, &event);
         let blocked = match event {
+            _ if title_taken => false,
             Event::PointerMove { .. } | Event::Wake(_) | Event::Modifiers(_) => false,
             Event::Press { x, y, .. } | Event::Release { x, y, .. } if self.blocked(cx, x, y) => {
                 // Nothing pressed before goes on past a passed-over press or release: the
@@ -4036,7 +3842,7 @@ impl App for PurgeApp {
         // elsewhere is what ends its drag and closes its menu.
         // Then the scrollbars: a press on one, and everything while one is held, is the bar's
         // and reaches nothing under it (TK-4).
-        let taken = !blocked
+        let taken = title_taken || !blocked
             && (self.force_event(cx, &event)
                 || self.assist_field_event(cx, &event)
                 || self.search_event(cx, &event)
@@ -4060,19 +3866,6 @@ impl App for PurgeApp {
                 button: Button::Left,
                 clicks,
             } => self.press(cx, x, y, clicks),
-            // The right button: the palette's query box has an edit menu.
-            Event::Press {
-                x,
-                y,
-                button: Button::Right,
-                ..
-            } => {
-                if let Some(p) = &mut self.view.palette {
-                    let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
-                    let o = p.secondary_press((x, y), cx.now(), gfx);
-                    self.palette_outcome(cx, o);
-                }
-            }
             Event::Release {
                 x,
                 y,
@@ -4080,17 +3873,6 @@ impl App for PurgeApp {
             } => self.release(cx, x, y),
             Event::Wheel { dy, .. } => self.wheel(cx, dy),
             Event::Key(k) => self.key(cx, k),
-            // The search field's text was its input's (`search_event`).
-            Event::Text(t) => {
-                // Committed text is dropped while the query box's edit menu is open, as a
-                // field's input drops it.
-                if let Some(p) = &mut self.view.palette
-                    && !p.edit_menu_open()
-                {
-                    let o = p.key(&KeyName::Char(' '), Mods::default(), Some(&t));
-                    self.palette_outcome(cx, o);
-                }
-            }
             // winit sends no release when the window loses the mouse in the middle of a press
             // (Alt+Tab, a dialog): everything that holds one lets go where it is. The host follows
             // a `Focus(false)` with a `PressLost` for each button still down; both let go.
@@ -4378,9 +4160,7 @@ fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScro
     }
 }
 
-/// The command palette's name and AutomationId in the accessibility tree (TK-5).
 const PALETTE_LABEL: &str = "Commands";
-const PALETTE_AUTHOR: &str = "CommandPalette";
 /// What a text field's edit menu is called to a reader.
 const EDIT_MENU_LABEL: &str = "Edit";
 
@@ -4392,6 +4172,7 @@ fn dd_list_author(dd: Id) -> String {
 /// A text field with an edit menu (`textfield::FieldInput`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditMenu {
+    TitleSearch,
     Search,
     Force,
     Assist(usize),
@@ -4401,6 +4182,7 @@ impl EditMenu {
     /// The menu's AutomationId.
     fn author(self) -> String {
         match self {
+            EditMenu::TitleSearch => "TitleSearchEditMenu".to_string(),
             EditMenu::Search => "SearchEditMenu".to_string(),
             EditMenu::Force => "ForcePathEditMenu".to_string(),
             EditMenu::Assist(i) => format!("AssistEditMenu{i}"),

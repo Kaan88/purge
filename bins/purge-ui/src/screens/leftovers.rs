@@ -1464,6 +1464,18 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let content: f32 = rows.iter().map(height).sum();
     v.left_area = view;
     v.left_content = content;
+    if let Some(id) = v.reveal_leftover.take() {
+        let mut y = 0.0;
+        for row in &rows {
+            if let ListRow::Model(LeftoversRow::Item(index)) = *row
+                && l.items().get(index).is_some_and(|item| item.candidate_id == id)
+            {
+                v.left_scroll.jump_to(y, content, view.h);
+                break;
+            }
+            y += height(row);
+        }
+    }
     let off = v
         .left_scroll
         .offset(ui.cx.anim(), "leftovers-scroll", content, view.h);

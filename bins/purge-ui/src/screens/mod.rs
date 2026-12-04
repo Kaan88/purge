@@ -55,13 +55,13 @@ pub use intake::DIALOG_ROW_H;
 pub use pipeline::IDLE_TEXT;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use programs::{
-    DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE, tick_state,
+    draw_program_icon, DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE, tick_state,
 };
 pub use programs::{SORT_IDS as SORT_NAMES, SORT_KEYS as SORT_COLUMN_KEYS};
 pub use programs::{STAT_RECLAIMABLE, stat_description};
 pub use settings::{
     AFTER_TITLES, ASSISTANT_SECTION, Anchor, KEEP_NONE, SECTIONS, baseline_line, caption_id,
-    section_id, swatch_id,
+    section_id, swatch_id, search_settings,
 };
 
 /// The tab of the Programs page a control is, if it is one.
@@ -99,7 +99,6 @@ pub fn search_live(m: &Model, v: &View) -> bool {
         && v.search_field.is_some()
         && !m.flow.dialog_open()
         && m.assist.dialog.is_none()
-        && v.palette.is_none()
         && v.dds.open().is_none()
         && v.menu.is_none()
         && v.pmodal.is_none()
@@ -280,7 +279,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         } else if m.flow.force.is_some() {
             // M4 F1, F2: the force-remove dialogs (`programs::force_dialog`).
             programs::force_dialog(ui, m, v);
-        } else if m.assist.dialog.is_some() && v.palette.is_none() {
+        } else if m.assist.dialog.is_some() {
             assist::dialog(ui, &m.assist, &mut v.assist);
         } else if v.pmodal.is_some() && m.page == Page::Programs {
             // Programs step 3: Selected programs, the dropped-target sheet, a list to inspect.
@@ -291,7 +290,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
             ask(ui, a);
         }
     }
-    if m.flow.dialog_open() || v.palette.is_some() {
+    if m.flow.dialog_open() {
         reset_covered_assistant(m.assist.dialog.as_ref());
     }
     // A force-remove dialog another dialog covers waits its ARM_DELAY again when it shows.
@@ -313,13 +312,6 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         t.opened.reset();
     }
     v.dialog_opened = m.flow.dialog_open() || m.assist.dialog.is_some();
-
-    if let Some(palette) = &mut v.palette {
-        ui.modal = true;
-        let caret = ui.cx.focused();
-        palette.draw(ui.p, &pal, Rect::new(0.0, 0.0, w, h), lk.title_h, caret);
-        ui.modal = false;
-    }
 
     // The open drop-down's menu, over everything.
     let window = Rect::new(0.0, 0.0, w, h);
@@ -880,11 +872,12 @@ fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
     let name_w =
         ui.p.text(Face::Semibold, 13.0, 40.0, cy, "Purge", pal.text, 80.0);
 
-    // The search field, centred (TK-23 seam). It is open while the palette is.
     let captions = w - 3.0 * WIN_BTN_W;
-    if let Some(r) = crate::search_bar::rect(w, lk.title_h, 40.0 + name_w + 16.0, captions - 12.0) {
-        v.shell.field_open = v.palette.is_some();
-        crate::search_bar::draw(ui, r, v.shell.field_open);
+    let title_search = &mut v.title_search;
+    title_search.area = crate::search_bar::rect(w, lk.title_h, 40.0 + name_w + 16.0, captions - 12.0, title_search.widget.field().height());
+    if let Some(r) = title_search.area {
+        v.shell.field_open = title_search.widget.is_open();
+        crate::search_bar::draw_field(ui, title_search, r, v.blink);
     }
 
     for (i, (b, name, label)) in CAPTIONS.into_iter().enumerate() {
