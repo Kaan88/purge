@@ -13,7 +13,7 @@ use mdshared_ui::overlay::{
 };
 use mdshared_ui::toggle::TOGGLE_W;
 
-use crate::rail::{Background, Card, RowState};
+use crate::rail::{Background, Card};
 use mdshared_ui::glyph;
 use purge_ui_model::pipeline::page::ConfirmButton;
 
@@ -134,10 +134,9 @@ pub fn rail_area(ui: &Ui) -> Rect {
     )
 }
 
-/// Where the sidebar's rail is laid out this frame, and its measures (`rail::rows_area`).
+/// Where the sidebar's rail is laid out this frame (the sidebar itself), and its measures.
 pub fn rail_layout(ui: &Ui) -> (Rect, mdshared_ui::rail::Look) {
-    let look = crate::rail::look(ui.hc);
-    (crate::rail::rows_area(rail_area(ui), &look), look)
+    (rail_area(ui), crate::rail::look(ui.hc))
 }
 
 fn reset_covered_assistant(dialog: Option<&crate::link::assist::Dialog>) {
@@ -865,7 +864,12 @@ fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
     } else {
         Background::Flat(pal.title)
     };
-    crate::rail::draw_background(ui.p, area, bg);
+    // While the window is frosted the sidebar's background is laid here, so the frost mark comes
+    // before the rows; otherwise the rail draws it with the rows (`rail::with_background`).
+    let frosted = ui.cx.frosted();
+    if frosted {
+        crate::rail::draw_background(ui.p, area, bg);
+    }
     v.shell.rail = Some(bg);
     ui.cx.frost(ui.p, title);
     ui.cx.frost(ui.p, area);
@@ -934,33 +938,39 @@ fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {
             ),
         }
     }
-    let states: Vec<RowState> = (0..rows.len())
-        .map(|k| {
-            let nid = v.rail.id_at(k).and_then(crate::rail::ctl_of);
-            nid.map(|nid| RowState {
-                hot: ui.hot(nid),
-                down: ui.down(nid) && ui.hot(nid),
-                ringed: ui.ringed(nid),
-            })
-            .unwrap_or_default()
-        })
-        .collect();
-    let rail = &v.rail;
-    crate::rail::draw(
-        ui.p,
-        &pal,
-        rail,
-        area,
-        &look,
-        bg,
-        &rows,
-        |rid| {
-            rail.index_of(rid)
-                .and_then(|k| states.get(k).copied())
-                .unwrap_or_default()
-        },
-        ui.hc,
-    );
+    // The window's view of each row (hot, held, ringed) goes to the rail, which draws the rows.
+    let look = crate::rail::with_background(look, bg, frosted);
+    let rail = &mut v.rail;
+    let (mut hot, mut held, mut ring) = (None, None, None);
+    for (k, row) in rows.iter().enumerate() {
+        let (Some(rid), Some(nid)) = (rail.id_at(k), rail.id_at(k).and_then(crate::rail::ctl_of))
+        else {
+            continue;
+        };
+        if ui.ringed(nid) {
+            ring = Some(rid);
+        }
+        if ui.hot(nid) {
+            hot = Some(*row);
+            if ui.down(nid) {
+                held = Some(*row);
+            }
+        }
+    }
+    match hot {
+        Some(r) => rail.hover(at, &look, r.cx(), r.cy()),
+        None => rail.leave(),
+    };
+    match held {
+        Some(r) => rail.press(at, &look, r.cx(), r.cy()),
+        None => rail.cancel(),
+    };
+    rail.focus(ring);
+    rail.draw(ui.p, &pal, area, &look);
+    // Nothing of this stays: the keys and the tips read the window's own state.
+    rail.focus(None);
+    rail.leave();
+    rail.cancel();
 }
 
 /// A dialog's card rising into place over the backdrop: what `anim::pop` does, here by hand
