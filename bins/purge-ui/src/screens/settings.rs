@@ -1103,6 +1103,7 @@ fn records_bar<A>(bar: &purge_ui_model::info_bar::InfoBar<A>) -> mdshared_ui::in
         bar.title.as_str(),
         bar.message.as_str(),
     )
+    .info_fill(mdshared_ui::infobar::InfoFill::Fixed)
     .closable(bar.closable)
 }
 

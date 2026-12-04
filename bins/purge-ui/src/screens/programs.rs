@@ -16,7 +16,7 @@ use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
 use mdshared_ui::glyph;
-use mdshared_ui::infobar::{InfoBar, Severity};
+use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
 use mdshared_ui::segments::{self, SEGMENT_H};
 use mdshared_ui::slider::{ProgressLook, draw_progress_with};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
@@ -404,7 +404,10 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
         .map(|(t, c)| segments::Segment::new(t.title()).with_count(*c))
         .collect();
     let tw = segments::bar_width_with(ui.p, &segs);
-    let views = [segments::Segment::new("List"), segments::Segment::new("Footprint")];
+    let views = [
+        segments::Segment::new("List"),
+        segments::Segment::new("Footprint"),
+    ];
     let vw = segments::bar_width_with(ui.p, &views);
     let field_w = if fit.narrow { 200.0 } else { 240.0 };
     let filter_label = pr.view.filter_text.clone();
@@ -563,7 +566,7 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
             NoticeKind::Warning => Severity::Warning,
             NoticeKind::Error => Severity::Error,
         };
-        let bar = InfoBar::new(severity, "", &notice.message);
+        let bar = InfoBar::new(severity, "", &notice.message).info_fill(InfoFill::Fixed);
         top = ui.infobar(
             id("InfoBarHost"),
             left,

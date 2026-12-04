@@ -31,7 +31,7 @@ own and the section here gets the revision that closed it.
 | TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open: toolkit PR #244, not merged at `d94c7f2` |
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
-| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open: toolkit PR #240, not merged at `d94c7f2`. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
+| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
 
 ### Follow-ups at `56dbab1`
 
@@ -954,7 +954,7 @@ A module `search` (or an anchored mode of `palette`), additive:
 
 ## TK-25: A fixed Information fill (an opt-out of the accent's tint)
 
-For: Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens", Information). State: Open.
+For: Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens", Information). State: **Closed at `16a1a69`** (toolkit PR #240).
 
 ### Why
 
@@ -981,3 +981,11 @@ Additive, either of:
    `mix(fill, accent, 0.45)` (Violet: #B3A9F2 / #62608F), for a bar and for `severity_colors_in`.
 2. Without it nothing changes from `56dbab1`.
 3. Contrast themes unchanged (the page as fill, the ink as edge).
+
+### Closed at `16a1a69`
+
+Toolkit PR #240, merged at `16a1a69` and in Purge's pin from `26d957a`. Taken: the builder `InfoBar::info_fill(InfoFill::Fixed)`
+on every bar Purge builds (a builder, not a field of `Look`: the toolkit's notes give why), and
+`severity_colors_with(severity, pal, hc, InfoFill::Fixed)` for Purge's own Information chips and the scan intake's
+notice. Not taken: nothing. A toolkit `StatusBadge` with `StatusTone::Info` keeps the tint (`status_colors` has no
+choice); Purge draws none, listed under "Follow-ups at `26d957a`".

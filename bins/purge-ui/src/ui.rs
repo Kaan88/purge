@@ -9,7 +9,8 @@ use mdshared_ui::focus::{Focus, draw_ring};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix, rgb};
 use mdshared_ui::host::Cx;
 use mdshared_ui::infobar::{
-    self, Hit, InfoBar, Severity, draw_infobar_with, severity_colors, severity_colors_in,
+    self, Hit, InfoBar, InfoFill, Severity, draw_infobar_with, severity_colors,
+    severity_colors_with,
 };
 use mdshared_ui::link::{self, draw_link};
 use mdshared_ui::overlay::dialog_button_w;
@@ -938,7 +939,8 @@ impl Ui<'_, '_, '_> {
         let r = Rect::new(x, cy - 10.0, w, 20.0);
         let (fill, line, ink) = match tone {
             Tone::Good | Tone::Caution | Tone::Accent | Tone::Bad => {
-                let c = severity_colors_in(
+                // TK-25: Information is the mockup's fixed #EEF5FC / #1B2A33, not the accent's tint.
+                let c = severity_colors_with(
                     match tone {
                         Tone::Good => Severity::Success,
                         Tone::Caution => Severity::Warning,
@@ -947,6 +949,7 @@ impl Ui<'_, '_, '_> {
                     },
                     &pal,
                     self.hc,
+                    InfoFill::Fixed,
                 );
                 (c.fill, c.line, c.ink)
             }

@@ -6,7 +6,7 @@
 
 use mdshared_ui::gfx::{Face, Rect, Wrap};
 use mdshared_ui::glyph;
-use mdshared_ui::infobar::{InfoBar, Severity};
+use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
 use mdshared_ui::slider::draw_spinner;
 use purge_ui_model::leftovers::LeftoversPhase;
 use purge_ui_model::pipeline::page::{Bar, BarClose, UninstallPageView};
@@ -135,8 +135,9 @@ fn severity(kind: NoticeKind) -> Severity {
 /// buttons and close button. Returns the y under them.
 fn bars(ui: &mut Ui, bars: &[Bar], x: f32, mut y: f32, w: f32) -> f32 {
     for (k, b) in bars.iter().enumerate() {
-        let mut bar =
-            InfoBar::new(severity(b.kind), &b.title, &b.message).closable(b.close != BarClose::No);
+        let mut bar = InfoBar::new(severity(b.kind), &b.title, &b.message)
+            .info_fill(InfoFill::Fixed)
+            .closable(b.close != BarClose::No);
         let mut ids = Vec::new();
         let mut actions = Vec::new();
         for (j, button) in b.buttons.iter().enumerate() {

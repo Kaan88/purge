@@ -6,7 +6,7 @@ use mdshared_ui::anim::fluent;
 use mdshared_ui::chrome::{WIN_BTN_W, WinButton, draw_win_button};
 use mdshared_ui::dropdown::{DROPDOWN_H, draw_dropdown_menu_animated};
 use mdshared_ui::gfx::{Face, Rect, Wrap, mix};
-use mdshared_ui::infobar::{InfoBar, Look, Severity, draw_infobar_with};
+use mdshared_ui::infobar::{InfoBar, InfoFill, Look, Severity, draw_infobar_with};
 use mdshared_ui::overlay::{
     Bubble, DIALOG_FOOTER, DIALOG_PAD, DIALOG_RISE, Side, dialog_bounds, dialog_card,
     draw_backdrop_presence, draw_dialog_card,
@@ -1041,7 +1041,9 @@ fn confirm_height(ui: &mut Ui, c: &crate::flow::Confirm, cw: f32) -> f32 {
     h += z.steps.iter().map(|s| s + STEP_GAP).sum::<f32>();
     h += 10.0 + 20.0 + z.command + 2.0 * COMMAND_PAD + 8.0 + 24.0;
     if let Some(running) = &d.still_running {
-        let bar = InfoBar::new(Severity::Warning, "", running).closable(false);
+        let bar = InfoBar::new(Severity::Warning, "", running)
+            .info_fill(InfoFill::Fixed)
+            .closable(false);
         h += bar.height(ui.p, cw) + 16.0;
     }
     h += 28.0 + z.quiet_line + 14.0;
@@ -1158,7 +1160,9 @@ fn confirm(ui: &mut Ui, m: &Model, v: &mut View) {
     ui.say_whole(&d.signer);
     y += 24.0;
     if let Some(running) = &d.still_running {
-        let bar = InfoBar::new(Severity::Warning, "", running).closable(false);
+        let bar = InfoBar::new(Severity::Warning, "", running)
+            .info_fill(InfoFill::Fixed)
+            .closable(false);
         let bh = bar.height(ui.p, cw);
         let br = Rect::new(x, y, cw, bh);
         let look = Look {

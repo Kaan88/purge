@@ -6,7 +6,7 @@
 use crate::bars::Pane;
 use mdshared_ui::gfx::{Face, Rect};
 use mdshared_ui::glyph;
-use mdshared_ui::infobar::{InfoBar, Severity};
+use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
 use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::info_bar::Severity as ModelSeverity;
 use purge_ui_model::leftovers::{LeftoversModel, LeftoversPhase, LeftoversRow, Look, text};
@@ -81,7 +81,9 @@ pub fn review_buttons(ui: &mut Ui, m: &Model, right: f32, cy: f32) -> f32 {
 /// The page's bars from `y`; returns the y under them.
 fn bars(ui: &mut Ui, m: &Model, x: f32, mut y: f32, w: f32) -> f32 {
     for (k, b) in m.flow_leftovers_bars().iter().enumerate() {
-        let mut bar = InfoBar::new(severity(b.severity), &b.title, &b.message).closable(b.closable);
+        let mut bar = InfoBar::new(severity(b.severity), &b.title, &b.message)
+            .info_fill(InfoFill::Fixed)
+            .closable(b.closable);
         let mut ids = Vec::new();
         if let Some(a) = b.action {
             bar = bar.action(0, a.text());
