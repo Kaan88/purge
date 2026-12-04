@@ -9406,7 +9406,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                 has(app, "DoneButton")?;
                 Ok(next.label.clone())
             },
-            settle: 3000,
+            settle: 9000,
         },
         Step {
             name: "u4-next-done-goes-on",
