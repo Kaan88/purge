@@ -40,9 +40,23 @@ pub use item::{
     ReportHint, TIDY_UP_MARK, format_size, group_name_of, sample_fixture, sample_items,
 };
 pub use rows::{
-    BandSummary, DetailPane, EvidenceGlyph, EvidenceLine, Footer, GroupHeader, ItemRow,
-    LeftoversAction, LeftoversRow,
+    BandPart, BandSummary, DetailPane, EvidenceGlyph, EvidenceLine, Footer, GroupHeader, ItemRow,
+    LeftoversAction, LeftoversRow, ScanBands,
 };
+
+/// What a group box did ([`LeftoversModel::toggle_group`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupTick {
+    /// Nothing: the group has nothing eligible, or the review is not open.
+    Nothing,
+    /// The group had weak matches the list hid: they are shown and the group is open, and
+    /// nothing was ticked (DESIGN_1_0 "Group header": disclose them before including them).
+    Revealed(usize),
+    /// Every eligible row was ticked.
+    Ticked,
+    /// Every eligible row was unticked.
+    Cleared,
+}
 
 /// The broker's largest `scan.candidates` page.
 pub const CANDIDATE_PAGE_SIZE: u16 = 500;
@@ -174,6 +188,8 @@ enum EmptyReason {
     LinkGone,
     /// The link ended (ended for another page, or the broker died) during a review or a scan.
     Ended,
+    /// The user skipped the review (mockup rev 4 "Skip this review?").
+    Skipped,
 }
 
 /// The change the page waits for.
@@ -251,6 +267,8 @@ pub struct LeftoversModel {
     result_title: Option<String>,
     result_detail: Option<String>,
     restore_point_text: Option<String>,
+    /// The restore point's actual outcome of the last move (the Safety net says it).
+    restore_outcome: Option<purge_model::exec::session::RestorePointOutcome>,
     undo_title: Option<String>,
     undo_detail: Option<String>,
     rescan_message: Option<String>,
@@ -305,6 +323,7 @@ impl LeftoversModel {
             result_title: None,
             result_detail: None,
             restore_point_text: None,
+            restore_outcome: None,
             undo_title: None,
             undo_detail: None,
             rescan_message: None,
@@ -439,6 +458,11 @@ impl LeftoversModel {
     /// The restore-point line of the result.
     pub fn restore_point_text(&self) -> Option<&str> {
         self.restore_point_text.as_deref()
+    }
+
+    /// The restore point's actual outcome of the last move; `None` before one.
+    pub fn restore_outcome(&self) -> Option<&purge_model::exec::session::RestorePointOutcome> {
+        self.restore_outcome.as_ref()
     }
 
     /// The "Put back" panel's title (AutomationId `UndoTitleText`).
@@ -723,16 +747,30 @@ impl LeftoversModel {
             .collect()
     }
 
-    /// Group boxes tick Safe items only (design 9.4); only the list groups have one (not
-    /// Tidy-up, not the sections).
-    pub fn group_can_tick(&self, group: usize) -> bool {
-        self.groups.get(group).is_some_and(|g| {
-            g.kind == GroupKind::List
-                && g.items.iter().any(|&i| {
+    /// The rows a group box ticks: every row the user may tick but Tidy-up's (DECISIONS 330:
+    /// never Protected, refused, kept, report-only, another user's or a Tidy-up row), whatever
+    /// its band (DESIGN_1_0 "Group header", which reverses design 9.4's Safe only), hidden weak
+    /// matches included.
+    pub fn group_eligible(&self, group: usize) -> Vec<usize> {
+        self.groups.get(group).map_or_else(Vec::new, |g| {
+            if g.kind == GroupKind::TidyUp {
+                return Vec::new();
+            }
+            g.items
+                .iter()
+                .copied()
+                .filter(|&i| {
                     let item = &self.items[i];
-                    item.selectable() && item.look == Look::Safe
+                    item.selectable() && !item.is_tidy_up()
                 })
+                .collect()
         })
+    }
+
+    /// Whether a group box has something to tick (its box is disabled, with the reason, when
+    /// not; Tidy-up has no box).
+    pub fn group_can_tick(&self, group: usize) -> bool {
+        !self.group_eligible(group).is_empty()
     }
 
     /// Bytes of a group's items.
@@ -793,25 +831,40 @@ impl LeftoversModel {
         }
     }
 
-    /// A group box ticks the group's Safe items only; a second click unticks the group.
-    pub fn toggle_group(&mut self, group: usize) {
-        if !self.group_can_tick(group) {
-            return;
+    /// A group box (DESIGN_1_0 "Group header"; UI_TODO 0.2.2 #1): with weak matches the list
+    /// hides, the first click shows them and opens the group and ticks nothing; else, with every
+    /// eligible row ticked it unticks them, and otherwise it ticks them all, whatever their band.
+    /// It works on a collapsed group too.
+    pub fn toggle_group(&mut self, group: usize) -> GroupTick {
+        if self.phase != LeftoversPhase::Review || self.pending.is_some() {
+            return GroupTick::Nothing;
         }
-        let members = self.groups[group].items.clone();
-        let all = members
+        let eligible = self.group_eligible(group);
+        if eligible.is_empty() {
+            return GroupTick::Nothing;
+        }
+        let hidden = eligible
             .iter()
-            .filter(|&&i| self.items[i].selectable())
-            .all(|&i| self.items[i].checked);
-        for i in members {
-            let item = &mut self.items[i];
-            if all {
-                self.assist_unticked.remove(&item.candidate_id);
-                item.checked = false;
-            } else if item.selectable() && item.look == Look::Safe {
-                self.assist_unticked.remove(&item.candidate_id);
-                item.checked = true;
+            .filter(|&&i| !self.show_weak && self.items[i].is_weak())
+            .count();
+        if hidden > 0 {
+            self.show_weak = true;
+            if let Some(g) = self.groups.get_mut(group) {
+                g.expanded = true;
             }
+            self.list_version += 1;
+            return GroupTick::Revealed(hidden);
+        }
+        let all = eligible.iter().all(|&i| self.items[i].checked);
+        for i in eligible {
+            let item = &mut self.items[i];
+            self.assist_unticked.remove(&item.candidate_id);
+            item.checked = !all;
+        }
+        if all {
+            GroupTick::Cleared
+        } else {
+            GroupTick::Ticked
         }
     }
 
@@ -1008,6 +1061,7 @@ impl LeftoversModel {
         self.attention.clear();
         self.refusal_lines.clear();
         self.phase = LeftoversPhase::Scanning;
+        self.empty_reason = EmptyReason::NoScan;
         self.scan_progress = progress.into();
     }
 
@@ -1361,6 +1415,40 @@ impl LeftoversModel {
         self.plan.as_ref().map(|plan| plan.lockers.as_slice())
     }
 
+    /// "Back to review" and Escape at the holder choice (DESIGN_1_0 step 8; audit 23): the
+    /// prepared plan is dropped, the review comes back with the same ticks, and nothing is sent to
+    /// the broker. False when the choice was not open.
+    pub fn back_to_review(&mut self) -> bool {
+        if !matches!(self.pending, Some(Pending::ChooseLockers { .. })) {
+            return false;
+        }
+        self.pending = None;
+        self.plan = None;
+        self.code = None;
+        self.attention.clear();
+        for item in &mut self.items {
+            item.attention = false;
+        }
+        self.phase = LeftoversPhase::Review;
+        true
+    }
+
+    /// The footer's Skip (mockup rev 4 "Skip this review?"): the review ends with nothing moved,
+    /// and the page says so. Only from the review with no change under way.
+    pub fn skip_review(&mut self) -> bool {
+        if self.phase != LeftoversPhase::Review || self.pending.is_some() {
+            return false;
+        }
+        self.phase = LeftoversPhase::Empty;
+        self.empty_reason = EmptyReason::Skipped;
+        true
+    }
+
+    /// Whether the last review ended by Skip.
+    pub fn review_skipped(&self) -> bool {
+        self.phase == LeftoversPhase::Empty && self.empty_reason == EmptyReason::Skipped
+    }
+
     /// Continues to the separate broker prompt with the user's choice for the listed holders.
     pub fn choose_lockers(&mut self, close: bool) -> Vec<LeftoversCall> {
         let Some(Pending::ChooseLockers {
@@ -1536,7 +1624,14 @@ impl LeftoversModel {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                text::held_line(&held.display_name, &lockers)
+                if text::boot_move_refused(&held.display_name) {
+                    // DECISIONS F2 (2026-12-04): a locked shortcut under the Start Menu or the
+                    // Public Desktop is held, never moved at restart; say why, and that closing
+                    // the program and retrying works.
+                    text::held_shared_line(&held.display_name, &lockers)
+                } else {
+                    text::held_line(&held.display_name, &lockers)
+                }
             })
             .collect();
         self.failed_lines.clear();
@@ -1573,6 +1668,7 @@ impl LeftoversModel {
             detail.push_str(text::NOT_CLOSED_DETAIL);
         }
         self.result_detail = Some(detail);
+        self.restore_outcome = Some(result.restore_point.clone());
         self.restore_point_text = match result.restore_point {
             purge_model::exec::session::RestorePointOutcome::Created { sequence } => {
                 Some(text::restore_point(sequence))
@@ -1979,6 +2075,9 @@ impl LeftoversModel {
             }
             LeftoversPhase::Empty if self.empty_reason == EmptyReason::Ended => {
                 Some((text::LINK_GONE_TITLE, &self.ended_text))
+            }
+            LeftoversPhase::Empty if self.empty_reason == EmptyReason::Skipped => {
+                Some((text::SKIPPED_TITLE, text::SKIPPED_TEXT))
             }
             LeftoversPhase::Empty => Some((text::NO_SCAN_TITLE, text::NO_SCAN_TEXT)),
             _ => None,

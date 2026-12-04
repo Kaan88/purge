@@ -1448,3 +1448,41 @@ mod watch {
         assert_eq!(text(&c), None);
     }
 }
+
+// ---- the run's log (Uninstall step 4) -----------------------------------------------------------------
+
+#[test]
+fn the_run_log_says_what_each_step_reported_in_order_and_a_new_run_clears_it() {
+    let mut rig = Rig::new(
+        Broker::new(prepared_for(Route::Broker, Some(QUIET))),
+        Medium::new(),
+    );
+    let mut c = UninstallController::new();
+    run_through(&mut rig, &mut c);
+    let log = c.log();
+    assert!(!log.is_empty());
+    let texts: Vec<&str> = log.iter().map(|l| l.text.as_str()).collect();
+    // Windows' answer first, then the record with its count, then the run, then the scan.
+    let at = |needle: &str| {
+        texts
+            .iter()
+            .position(|t| t.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?} in {texts:?}"))
+    };
+    assert_eq!(log[at("approved elevation")].source, LogSource::Windows);
+    let recorded = at("installation entr");
+    assert!(texts[recorded].starts_with("Purge recorded "));
+    let run = at("Run its own uninstaller: ");
+    assert_eq!(log[run].source, LogSource::Uninstaller);
+    assert!(recorded < run && run < at("Find its leftovers: "));
+    // No line twice in a row.
+    assert!(texts.windows(2).all(|w| w[0] != w[1]));
+    // A new program starts with an empty log.
+    let requests = c.begin(target());
+    assert!(
+        c.log()
+            .iter()
+            .all(|l| !l.text.contains("Find its leftovers"))
+    );
+    rig.pump(&mut c, requests);
+}

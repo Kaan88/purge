@@ -218,6 +218,44 @@ pub const STEP_TITLES: [&str; 5] = [
     "Ready for review",
 ];
 
+/// The run log's line when Windows approved the administrator part for this run.
+pub const LOG_ELEVATION_APPROVED: &str = "Windows approved elevation for this run.";
+
+/// The run log's line once the record step is in (mockup rev 4: "Purge recorded 412 installation
+/// entries.").
+pub fn log_recorded(n: u64) -> String {
+    if n == 1 {
+        "Purge recorded 1 installation entry.".to_owned()
+    } else {
+        format!("Purge recorded {n} installation entries.")
+    }
+}
+
+/// The stepper's "Installer data" line: what the record step read of the uninstaller.
+pub fn installer_data(quiet: bool, signed: bool) -> String {
+    format!(
+        "{} · {}",
+        if quiet {
+            "Quiet uninstaller"
+        } else {
+            "Interactive uninstaller"
+        },
+        if signed { "signed" } else { "not signed" }
+    )
+}
+
+/// A step's state in the run log's words, for a step that reports no line of its own.
+pub fn step_state_word(state: super::StepState) -> &'static str {
+    match state {
+        super::StepState::Pending => "not started",
+        super::StepState::Active => "started",
+        super::StepState::Done => "done",
+        super::StepState::Warning => "done, with a warning",
+        super::StepState::Failed => "failed",
+        super::StepState::Skipped => "skipped",
+    }
+}
+
 /// The glyph of a done step.
 pub const GLYPH_DONE: &str = "\u{2713}";
 /// The glyph of the active step.
@@ -386,6 +424,59 @@ pub const NEXT_WAITS_STEP: &str = "Waits until this program's step has finished.
 pub const NEXT_WAITS_LEFTOVERS: &str = "Waits until the Leftovers page has finished its change.";
 /// Why "Uninstall next" waits: a scan is held.
 pub const NEXT_WAITS_HELD: &str = "Waits until this program's scan has gone to the Leftovers page.";
+
+/// Why "Uninstall next" waits: "Pause after this one" holds the queue.
+pub const NEXT_WAITS_PAUSED: &str = "The queue is paused. Choose Resume queue to go on.";
+
+/// The run header's actions (mockup rev 4 `running`).
+pub const PAUSE_QUEUE: &str = "Pause after this one";
+/// "Pause after this one" once chosen.
+pub const RESUME_QUEUE: &str = "Resume queue";
+/// The subtle header action that drops the programs after this one.
+pub const CANCEL_REMAINING: &str = "Cancel remaining\u{2026}";
+/// Its confirmation's title.
+pub const CANCEL_REMAINING_TITLE: &str = "Cancel the remaining queue?";
+/// Its confirmation's primary.
+pub const CANCEL_REMAINING_OK: &str = "Cancel remaining";
+
+/// Its confirmation's body: the current uninstall finishes; the named programs leave the queue
+/// (DESIGN_1_0: name the queued targets it drops).
+pub fn cancel_remaining_body(names: &[String]) -> String {
+    let who = match names {
+        [] => "No program".to_owned(),
+        [one] => one.clone(),
+        more => {
+            let (last, rest) = more.split_last().expect("two or more");
+            format!("{} and {last}", rest.join(", "))
+        }
+    };
+    format!("The current uninstall will finish. {who} will be removed from the queue.")
+}
+
+/// The run header's subtitle: where the queue is, and the one elevation this run saw (DESIGN_1_0:
+/// never a promise for the batch).
+pub fn run_subtitle(position: Option<(usize, usize)>, cancelled: bool, elevated: bool) -> String {
+    let queue = if cancelled {
+        Some("Remaining queue cancelled".to_owned())
+    } else {
+        position.map(|(i, n)| format!("{i} of {n} in the queue"))
+    };
+    match (queue, elevated) {
+        (Some(q), true) => format!("{q} \u{b7} one admin prompt this run"),
+        (Some(q), false) => q,
+        (None, true) => "One admin prompt this run".to_owned(),
+        (None, false) => String::new(),
+    }
+}
+
+/// The Queue card's line for the program running now, by its step.
+pub const NOW_RECORDING: &str = "Recording what it registered";
+/// The program's leftovers are scanned.
+pub const NOW_SCANNING: &str = "Scanning for leftovers";
+/// The scan is in.
+pub const NOW_REVIEW: &str = "Leftovers review";
+/// Before its run, or after a stop.
+pub const NOW_WAITING: &str = "Waiting for you";
 
 /// The Next card's line.
 pub fn next_text(name: &str, position: usize, count: usize) -> String {

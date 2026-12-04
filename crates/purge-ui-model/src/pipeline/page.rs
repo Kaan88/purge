@@ -361,6 +361,8 @@ pub struct UninstallPage {
     // at a time, and the one broker link goes with it.
     force: ForceController,
     forcing: bool,
+    // "Cancel remaining…" dropped the programs after the current one (the header says so).
+    queue_cancelled: bool,
 }
 
 impl UninstallPage {
@@ -476,6 +478,7 @@ impl UninstallPage {
         let Some(first) = self.queue.start(targets).cloned() else {
             return vec![];
         };
+        self.queue_cancelled = false;
         self.start_queued(first, env)
     }
 
@@ -523,6 +526,74 @@ impl UninstallPage {
             Some(next) => self.start_queued(next, env),
             None => vec![],
         }
+    }
+
+    /// "Pause after this one" (true) and "Resume queue" (false): the next program waits until
+    /// the queue is resumed ([`strings::NEXT_WAITS_PAUSED`]). The current one goes on.
+    pub fn set_queue_paused(&mut self, paused: bool) -> Vec<PageRequest> {
+        self.queue.set_paused(paused);
+        vec![PageRequest::HeldScanChanged]
+    }
+
+    /// Whether the queue is paused.
+    pub fn queue_paused(&self) -> bool {
+        self.queue.is_paused()
+    }
+
+    /// Whether "Cancel remaining…" has dropped the programs after this one.
+    pub fn queue_cancelled(&self) -> bool {
+        self.queue_cancelled
+    }
+
+    /// The names "Cancel remaining…" would drop, for its confirmation.
+    pub fn remaining_names(&self) -> Vec<String> {
+        self.queue
+            .rest()
+            .iter()
+            .map(|t| {
+                if t.program_name.is_empty() {
+                    strings::THE_NEXT_PROGRAM_CAP.to_owned()
+                } else {
+                    t.program_name.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// "Cancel remaining": the current program finishes; every program after it leaves the
+    /// queue.
+    pub fn cancel_remaining(&mut self) -> Vec<PageRequest> {
+        if !self.queue.cancel_rest().is_empty() {
+            self.queue_cancelled = true;
+        }
+        vec![PageRequest::HeldScanChanged]
+    }
+
+    /// Notes what the current program came to, for its Done row in the Queue card once the
+    /// queue moves on ("3 leftovers moved").
+    pub fn note_outcome(&mut self, note: impl Into<String>) {
+        self.queue.note_current(note);
+    }
+
+    /// The Queue card's rows; empty for a single program.
+    pub fn queue_rows(&self) -> Vec<super::queue::QueueRow> {
+        if !self.queue.is_batch() && !self.queue_cancelled {
+            return Vec::new();
+        }
+        let c = &self.controller;
+        let now = if c.is_busy() {
+            match c.current_step() {
+                UninstallStep::Record => strings::NOW_RECORDING,
+                UninstallStep::Run if c.quiet() => strings::RUNNING_QUIET,
+                UninstallStep::Run | UninstallStep::CheckGone => strings::RUNNING,
+                UninstallStep::FindLeftovers | UninstallStep::Ready => strings::NOW_SCANNING,
+            }
+        } else if self.ready() {
+            strings::NOW_REVIEW
+        } else {
+            strings::NOW_WAITING
+        };
+        self.queue.rows(now)
     }
 
     /// "Skip" of the Next card.
@@ -921,7 +992,9 @@ impl UninstallPage {
 
     /// Why the next queued program may not start yet; `None` when it may.
     pub fn why_not_next(&self, env: PageEnv) -> Option<&'static str> {
-        if self.is_busy() {
+        if self.queue.is_paused() {
+            Some(strings::NEXT_WAITS_PAUSED)
+        } else if self.is_busy() {
             Some(strings::NEXT_WAITS_STEP)
         } else if env.check_running {
             Some(strings::CHECK_RUNNING_HINT)

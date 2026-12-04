@@ -1310,7 +1310,15 @@ impl PurgeApp {
                 };
                 match group {
                     Some(g) if id.0 == "Group" => l.toggle_expanded(g),
-                    Some(g) => l.toggle_group(g),
+                    Some(g) => {
+                        // A group with hidden weak matches shows them first and ticks nothing;
+                        // the next click includes them (DESIGN_1_0 "Group header").
+                        if let purge_ui_model::leftovers::GroupTick::Revealed(n) = l.toggle_group(g)
+                        {
+                            let (title, body) = purge_ui_model::leftovers::text::weak_revealed(n);
+                            self.toast(cx, &format!("{title}. {body}"));
+                        }
+                    }
                     None => {}
                 }
             }

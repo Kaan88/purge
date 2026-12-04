@@ -49,6 +49,45 @@ impl UninstallStep {
     ];
 }
 
+/// Where a line of the run's log comes from (DESIGN_1_0 step 3: the log is time-ordered with its
+/// source and its gaps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSource {
+    /// Purge itself: the record, the check, the scan.
+    Purge,
+    /// Windows: the security prompt for the run.
+    Windows,
+    /// The program's own uninstaller, as the broker or the engine reports it.
+    Uninstaller,
+    /// Purge's watch of the uninstaller (M5).
+    Watch,
+}
+
+impl LogSource {
+    /// The source as the log names it.
+    pub fn word(self) -> &'static str {
+        match self {
+            LogSource::Purge => "Purge",
+            LogSource::Windows => "Windows",
+            LogSource::Uninstaller => "Uninstaller",
+            LogSource::Watch => "Watch",
+        }
+    }
+}
+
+/// One line of the run's log ("What it is doing"): what the pipeline was told, in the order it was
+/// told. The UI stamps the time it first shows a line; nothing here is made up (per-file events
+/// are not delivered, so the log says what each step reports, and the watch's own summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    /// Where it comes from.
+    pub source: LogSource,
+    /// What happened.
+    pub text: String,
+    /// A gap: a line that says what was not seen (the watch off, dropped events).
+    pub gap: bool,
+}
+
 /// What happens once the uninstaller has run and the broker has checked (docs/M4_PLAN.md F7,
 /// "After uninstalling").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -469,6 +508,8 @@ pub struct UninstallController {
     waiting: Option<Waiting>,
     /// M5: the watch of the run on screen.
     watch: WatchStatus,
+    /// The run's log, oldest first ([`UninstallController::log`]).
+    log: Vec<LogEntry>,
 }
 
 impl Default for UninstallController {
@@ -510,10 +551,24 @@ impl UninstallController {
             detached: false,
             waiting: None,
             watch: WatchStatus::Unknown,
+            log: Vec::new(),
         }
     }
 
     // ---- state ------------------------------------------------------------------------------------
+
+    /// The run's log, oldest first: each step's report as it changed, the security prompt's
+    /// answer, the bars, and the watch's summary. Cleared when a new program starts.
+    pub fn log(&self) -> &[LogEntry] {
+        &self.log
+    }
+
+    fn log_line(&mut self, source: LogSource, text: String, gap: bool) {
+        if text.is_empty() || self.log.last().is_some_and(|l| l.text == text) {
+            return;
+        }
+        self.log.push(LogEntry { source, text, gap });
+    }
 
     /// M5: how the watch of the run stands; its [`WatchStatus::text`] is the Run step's watch line
     /// (`TraceStatusText`).
@@ -548,6 +603,13 @@ impl UninstallController {
         } else {
             self.command.as_deref()
         }
+    }
+
+    /// How many installation entries the record step read (files and folders, registry keys and
+    /// values, services, tasks and rules), once it has; from the broker's fingerprint summary.
+    pub fn recorded_entries(&self) -> Option<u64> {
+        let f = &self.prepared.as_ref()?.fingerprint_summary;
+        Some(u64::from(f.files) + u64::from(f.registry) + u64::from(f.objects))
     }
 
     /// The interactive command, once recorded.
@@ -880,6 +942,11 @@ impl UninstallController {
         let mut out = vec![];
         match launch.state {
             LaunchState::Started => {
+                self.log_line(
+                    LogSource::Windows,
+                    strings::LOG_ELEVATION_APPROVED.to_owned(),
+                    false,
+                );
                 self.has_broker = true;
                 self.gather(&mut out);
                 return out;
@@ -958,6 +1025,7 @@ impl UninstallController {
                     // M5: the broker's word that it watches; the watch line says it, the step's
                     // own line stays.
                     self.watch = WatchStatus::Watching;
+                    self.log_watch();
                     return;
                 }
                 UninstallStep::Run
@@ -1149,6 +1217,7 @@ impl UninstallController {
                 purge_model::TraceReason::Failed,
             )),
         };
+        self.log_watch();
         let mut out = vec![];
         self.run_user_stage(&mut out, true);
         out
@@ -1383,6 +1452,9 @@ impl UninstallController {
     }
 
     fn finish_prepare(&mut self, out: &mut Vec<PipelineRequest>) {
+        if let Some(n) = self.recorded_entries() {
+            self.log_line(LogSource::Purge, strings::log_recorded(n), false);
+        }
         self.quiet_available = self.quiet_command.as_deref().is_some_and(|q| !q.is_empty());
         self.quiet = self.quiet_available && self.start.quiet;
         let medium = self
@@ -1436,6 +1508,7 @@ impl UninstallController {
             Some(false) => WatchStatus::Off,
             None => WatchStatus::Unknown,
         };
+        self.log_watch();
         if medium {
             if self.target.is_none() {
                 self.end();
@@ -1510,6 +1583,21 @@ impl UninstallController {
             (None, reported @ WatchStatus::Reported(_)) => reported,
             (None, _) => WatchStatus::Unknown,
         };
+        self.log_watch();
+    }
+
+    /// The watch's summary as a log line; a gap when the watch was off or missed events.
+    fn log_watch(&mut self) {
+        let gap = match &self.watch {
+            WatchStatus::Off => true,
+            WatchStatus::Reported(summary) => {
+                summary.has_gaps() || summary.state != purge_model::TraceState::Watched
+            }
+            WatchStatus::Unknown | WatchStatus::Watching => false,
+        };
+        if let Some(text) = self.watch.text() {
+            self.log_line(LogSource::Watch, text, gap);
+        }
     }
 
     fn check_gone(&mut self, gone: bool, out: &mut Vec<PipelineRequest>) {
@@ -1741,6 +1829,7 @@ impl UninstallController {
         self.completed = None;
         self.watch = WatchStatus::Unknown;
         self.current_step = UninstallStep::Record;
+        self.log.clear();
         self.clear_steps();
         self.set_step(UninstallStep::Record, StepState::Pending, None);
     }
@@ -1752,6 +1841,22 @@ impl UninstallController {
     }
 
     fn set_step(&mut self, step: UninstallStep, state: StepState, detail: Option<String>) {
+        if state != StepState::Pending || detail.is_some() {
+            let source = if step == UninstallStep::Run {
+                LogSource::Uninstaller
+            } else {
+                LogSource::Purge
+            };
+            let title = strings::STEP_TITLES[UninstallStep::ALL
+                .iter()
+                .position(|s| *s == step)
+                .unwrap_or(0)];
+            let text = match &detail {
+                Some(d) if !d.is_empty() => format!("{title}: {d}"),
+                _ => format!("{title}: {}", strings::step_state_word(state)),
+            };
+            self.log_line(source, text, false);
+        }
         self.steps.insert(step, (state, detail));
         if state == StepState::Active {
             self.active_step = Some(step);
@@ -1764,6 +1869,12 @@ impl UninstallController {
     }
 
     fn add_notice(&mut self, notice: UninstallNotice) {
+        let line = if notice.message.is_empty() {
+            notice.title.clone()
+        } else {
+            format!("{} {}", notice.title, notice.message)
+        };
+        self.log_line(LogSource::Purge, line, false);
         if self
             .notices
             .iter()

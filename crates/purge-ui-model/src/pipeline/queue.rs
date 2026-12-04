@@ -12,7 +12,54 @@ use super::UninstallTarget;
 pub struct UninstallQueue {
     targets: Vec<UninstallTarget>,
     index: Option<usize>,
+    /// What each program that was run came to ("3 leftovers moved"), by its place.
+    notes: Vec<Option<String>>,
+    /// "Pause after this one": the next program waits until the queue is resumed.
+    paused: bool,
 }
+
+/// Where a program of the queue is (mockup rev 4's Queue card chips).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueState {
+    /// Run before the current one.
+    Done,
+    /// The current one.
+    Now,
+    /// Waits for its turn.
+    Queued,
+    /// Waits while the queue is paused.
+    Paused,
+}
+
+impl QueueState {
+    /// The chip's word.
+    pub fn word(self) -> &'static str {
+        match self {
+            QueueState::Done => "Done",
+            QueueState::Now => "Now",
+            QueueState::Queued => "Queued",
+            QueueState::Paused => "Paused",
+        }
+    }
+}
+
+/// One program of the Queue card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRow {
+    /// The program's name.
+    pub name: String,
+    /// Where it is.
+    pub state: QueueState,
+    /// Its line: what it came to, what it does now, or what it waits for.
+    pub detail: String,
+}
+
+/// A queued program's line.
+pub const QUEUED_DETAIL: &str = "Waits for this one";
+/// A paused program's line.
+pub const PAUSED_DETAIL: &str = "Waits until you resume the queue";
+/// A program run before, with nothing noted.
+pub const DONE_DETAIL: &str = "Finished";
 
 impl UninstallQueue {
     /// An empty queue.
@@ -67,7 +114,82 @@ impl UninstallQueue {
                 .filter(|t| seen.insert(t.program_id.clone())),
         );
         self.index = (!self.targets.is_empty()).then_some(0);
+        self.notes = vec![None; self.targets.len()];
+        self.paused = false;
         self.current()
+    }
+
+    /// Notes what the current program came to, for its Done row once the queue moves on.
+    pub fn note_current(&mut self, note: impl Into<String>) {
+        if let Some(i) = self.index
+            && let Some(n) = self.notes.get_mut(i)
+        {
+            *n = Some(note.into());
+        }
+    }
+
+    /// Whether "Pause after this one" holds the next program.
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// "Pause after this one" (true) or "Resume queue" (false).
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused && self.next().is_some();
+    }
+
+    /// "Cancel remaining": drops every program after the current one (it finishes); returns the
+    /// programs dropped.
+    pub fn cancel_rest(&mut self) -> Vec<UninstallTarget> {
+        let Some(i) = self.index else {
+            return Vec::new();
+        };
+        self.paused = false;
+        self.notes.truncate(i + 1);
+        self.targets.split_off((i + 1).min(self.targets.len()))
+    }
+
+    /// The programs after the current one.
+    pub fn rest(&self) -> &[UninstallTarget] {
+        match self.index {
+            Some(i) => self.targets.get(i + 1..).unwrap_or(&[]),
+            None => &[],
+        }
+    }
+
+    /// The Queue card's rows: the programs run before (with what they came to), the current one
+    /// with `now` as its line, and the ones that wait. Empty when the queue is.
+    pub fn rows(&self, now: &str) -> Vec<QueueRow> {
+        let Some(at) = self.index else {
+            return Vec::new();
+        };
+        self.targets
+            .iter()
+            .enumerate()
+            .map(|(k, t)| {
+                let (state, detail) = if k < at {
+                    (
+                        QueueState::Done,
+                        self.notes
+                            .get(k)
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_else(|| DONE_DETAIL.to_owned()),
+                    )
+                } else if k == at {
+                    (QueueState::Now, now.to_owned())
+                } else if self.paused {
+                    (QueueState::Paused, PAUSED_DETAIL.to_owned())
+                } else {
+                    (QueueState::Queued, QUEUED_DETAIL.to_owned())
+                };
+                QueueRow {
+                    name: t.program_name.clone(),
+                    state,
+                    detail,
+                }
+            })
+            .collect()
     }
 
     /// Moves on to [`Self::next`] and returns it; at the end the queue is empty and this returns `None`.
@@ -85,13 +207,22 @@ impl UninstallQueue {
     pub fn skip_next(&mut self) -> Option<UninstallTarget> {
         self.next()?;
         let i = self.index? + 1;
-        Some(self.targets.remove(i))
+        if i < self.notes.len() {
+            self.notes.remove(i);
+        }
+        let skipped = self.targets.remove(i);
+        if self.next().is_none() {
+            self.paused = false;
+        }
+        Some(skipped)
     }
 
     /// Forgets the queue.
     pub fn clear(&mut self) {
         self.targets.clear();
+        self.notes.clear();
         self.index = None;
+        self.paused = false;
     }
 }
 
@@ -155,6 +286,36 @@ mod tests {
         queue.start([a.clone(), a, b]);
         assert_eq!(queue.count(), 2);
         assert_eq!(UninstallQueue::new().start([]), None);
+    }
+
+    #[test]
+    fn the_queue_card_says_done_now_and_queued_and_pauses_and_cancels() {
+        let (a, b, c) = (t("A", "Alpha"), t("B", "Beta"), t("C", "Gamma"));
+        let mut queue = UninstallQueue::new();
+        queue.start([a, b, c.clone()]);
+        queue.note_current("3 leftovers moved");
+        queue.advance();
+        let rows = queue.rows("Running its uninstaller");
+        let states: Vec<_> = rows.iter().map(|r| (r.state, r.detail.as_str())).collect();
+        assert_eq!(
+            states,
+            [
+                (QueueState::Done, "3 leftovers moved"),
+                (QueueState::Now, "Running its uninstaller"),
+                (QueueState::Queued, QUEUED_DETAIL),
+            ]
+        );
+        queue.set_paused(true);
+        assert!(queue.is_paused());
+        assert_eq!(queue.rows("")[2].state, QueueState::Paused);
+        assert_eq!(queue.rest(), std::slice::from_ref(&c));
+        assert_eq!(queue.cancel_rest(), vec![c]);
+        assert!(!queue.is_paused());
+        assert_eq!(queue.next(), None);
+        assert_eq!(queue.rows("").len(), 2);
+        // Nothing left to hold: pausing does nothing.
+        queue.set_paused(true);
+        assert!(!queue.is_paused());
     }
 
     #[test]
