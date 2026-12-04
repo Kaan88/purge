@@ -149,7 +149,7 @@ fn tile(r: &ProgramRow, bytes: i64) -> Tile {
         accessible: format!(
             "{}, {size}, expected leftovers {}",
             r.name(),
-            leftovers.to_lowercase_first()
+            lower_first(&leftovers)
         ),
         tooltip: format!("{} \u{b7} {size}", r.name()),
         size,
@@ -158,19 +158,13 @@ fn tile(r: &ProgramRow, bytes: i64) -> Tile {
     }
 }
 
-trait LowerFirst {
-    fn to_lowercase_first(&self) -> String;
-}
-
-impl LowerFirst for String {
-    /// "Not known yet" reads "not known yet" after "expected leftovers"; "~2.1 GB profile" stays.
-    fn to_lowercase_first(&self) -> String {
-        let mut c = self.chars();
-        match c.next() {
-            Some(f) if f.is_uppercase() && c.clone().next().is_some_and(char::is_lowercase) => {
-                f.to_lowercase().chain(c).collect()
-            }
-            _ => self.clone(),
+/// "Not known yet" reads "not known yet" after "expected leftovers"; "~2.1 GB profile" stays.
+pub(crate) fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) if f.is_uppercase() && c.clone().next().is_some_and(char::is_lowercase) => {
+            f.to_lowercase().chain(c).collect()
         }
+        _ => s.to_owned(),
     }
 }

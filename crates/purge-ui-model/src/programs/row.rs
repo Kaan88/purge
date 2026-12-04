@@ -279,6 +279,29 @@ impl ProgramRow {
         s
     }
 
+    /// The list row's whole name for a reader: [`Self::accessible_name`], then what the row's
+    /// other columns show, in their order: the size, the expected leftovers chip and the install
+    /// date ("Mozilla Firefox, Mozilla · EXE, 252 MB, expected leftovers ~2.1 GB profile,
+    /// installed 5 Nov 2026"), each left out while empty. The Footprint's tiles say the same
+    /// parts (`footprint::Tile::accessible`).
+    pub fn list_said(&self) -> String {
+        let mut s = self.accessible_name();
+        if !self.size_text.is_empty() {
+            s.push_str(", ");
+            s.push_str(&self.size_text);
+        }
+        let chip = self.leftover_chip();
+        if !chip.text.is_empty() {
+            s.push_str(", expected leftovers ");
+            s.push_str(&super::footprint::lower_first(&chip.text));
+        }
+        if !self.installed_text.is_empty() {
+            s.push_str(", installed ");
+            s.push_str(&self.installed_text);
+        }
+        s
+    }
+
     /// Measured size on disk; `None` until `size.ready` has it.
     pub fn size_bytes(&self) -> Option<i64> {
         self.size_bytes

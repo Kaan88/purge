@@ -296,7 +296,7 @@ pub struct Ui<'a, 'p, 'c> {
     /// The scrollbars this frame draws, for the pointer (`bars`).
     pub bars: Vec<crate::bars::Drawn>,
     /// Which panes' bars are hovered or held, by `bars::Pane::ALL`'s order.
-    pub bar_active: [bool; 7],
+    pub bar_active: [bool; 8],
     /// The page this frame draws.
     pub page: crate::model::Page,
     /// While set, the controls declared take the pointer only inside it: the viewport of a

@@ -291,7 +291,8 @@ pub struct Program {
     pub removed: bool,
     /// The row's text for the accessibility tree: "Name[  new]\nsub line", the WinUI row's.
     pub row_text: String,
-    /// The row's name for a reader: name, publisher, size, the WinUI row's.
+    /// The row's name for a reader: name, sub line, size, expected leftovers and install date
+    /// (`ProgramRow::list_said`); it starts as the WinUI row's did ("Name, ").
     pub accessible: String,
 }
 
@@ -316,7 +317,7 @@ impl Program {
             icon,
             removed,
             row_text: format!("{}{}\n{}", r.name(), r.new_tag(), r.sub_line()),
-            accessible: r.accessible_name(),
+            accessible: r.list_said(),
         }
     }
 }

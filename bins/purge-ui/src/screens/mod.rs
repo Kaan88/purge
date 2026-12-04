@@ -51,6 +51,7 @@ pub const BODY_TOP: f32 = 14.0 + 40.0 + 10.0;
 pub const SAMPLE_NOTICE: &str = "Sample data \u{b7} changes stay in this demo";
 
 pub use footprint::{REST as TILE_REST, TILE};
+pub use intake::DIALOG_ROW_H;
 pub use pipeline::IDLE_TEXT;
 pub use programs::TAB_IDS as TAB_NAMES;
 pub use programs::{DMORE, FILTER, FORCE_PATH, LIST as LIST_ID, MORE, TICK_ALL, VIEW_CHOICE};
@@ -276,7 +277,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         crate::glass::raise(ui.p, content);
     }
     rail_tips(ui, m, v);
-    swatch_tip(ui, v);
+    page_tip(ui, v);
     watch_count_tip(ui, m);
 
     if m.flow.confirm.is_some() {
@@ -717,21 +718,96 @@ fn a_tip_holds_the_gap_to_its_row_on_every_side() {
     }
 }
 
-/// The accent swatch's name tooltip (Settings → Appearance), as the page chose it
-/// (`View::swatch_tip`): over the page, held under the pointer and dismissed by Esc as the
-/// sidebar's tips are.
-pub const SWATCH_TIP: Id = Id("AccentTip", 0);
+/// The page's tooltip (an accent swatch's name in Settings → Appearance, a Programs control's
+/// label), as the page chose it (`View::page_tip`): over the page, held under the pointer and
+/// dismissed by Esc as the sidebar's tips are.
+pub const PAGE_TIP: Id = Id("PageTip", 0);
 
-fn swatch_tip(ui: &mut Ui, v: &mut View) {
-    v.swatch_tip_shown = None;
-    let Some((sid, anchor, text, by_pointer)) = v.swatch_tip.take() else {
+/// A control's tooltip (the mockup's `title`): its words on hover, and on keyboard focus too
+/// for an icon-only control (DESIGN_1_0 "Component contracts").
+pub struct Tip {
+    pub id: Id,
+    pub at: Rect,
+    pub text: String,
+    pub on_focus: bool,
+}
+
+/// Chooses the page's tooltip from `tips`, drawn this frame: the control under the pointer's,
+/// or the one whose tip the pointer rests on, else the ringed control's when it shows one on
+/// focus (WCAG 1.4.13, as `settings::swatches` chooses a swatch's). Leaves `View::page_tip`
+/// alone when none of them has the pointer or the ring.
+pub fn choose_tip(ui: &Ui, v: &mut View, tips: &[Tip]) {
+    let on_tip = ui.hot(PAGE_TIP);
+    if let Some(d) = v.page_tip_hidden
+        && tips.iter().any(|t| t.id == d)
+        && !(ui.hot(d) || ui.ringed(d) || on_tip)
+    {
+        v.page_tip_hidden = None;
+    }
+    let open = |n: Id| v.page_tip_hidden != Some(n);
+    let pointed = tips
+        .iter()
+        .find(|t| ui.hot(t.id) && !ui.down(t.id) && open(t.id))
+        .or_else(|| {
+            tips.iter()
+                .find(|t| on_tip && v.page_tip_shown == Some(t.id) && open(t.id))
+        });
+    let ringed = tips
+        .iter()
+        .find(|t| t.on_focus && ui.ringed(t.id) && open(t.id));
+    if let Some(t) = pointed {
+        v.page_tip = Some((t.id, t.at, t.text.clone(), true));
+    } else if let Some(t) = ringed {
+        v.page_tip = Some((t.id, t.at, t.text.clone(), false));
+    }
+}
+
+/// The keyboard went to a control a scrolled area cut off: brings it into view (DESIGN_1_0
+/// "Input and access": reveal offscreen items before focusing them). `first` is the first
+/// control the area declared this frame, at its full rectangle (clip the rectangles after), `view`
+/// the area, `off` its offset this frame, `content` its height. As the confirmation's body does.
+pub fn reveal_ringed(
+    ui: &mut Ui,
+    first: usize,
+    view: Rect,
+    off: f32,
+    scroll: &mut mdshared_ui::scroll::SmoothScroll,
+    content: f32,
+) {
+    let ringed = ui.ctls[first..]
+        .iter()
+        .find(|c| c.focusable && ui.ringed(c.id))
+        .map(|c| c.rect);
+    if let Some(rr) = ringed
+        && (rr.y < view.y || rr.bottom() > view.bottom())
+    {
+        let top = rr.y - view.y + off;
+        let to = if rr.y < view.y {
+            top - 8.0
+        } else {
+            top + rr.h + 8.0 - view.h
+        };
+        if scroll.scroll_to(to, content, view.h) {
+            ui.cx.request_redraw_all();
+        }
+    }
+}
+
+/// Text that takes the pointer for its tooltip alone (it does nothing when pressed).
+pub fn shows_tip(id: Id) -> bool {
+    id == programs::STAT_RECLAIMABLE
+}
+
+fn page_tip(ui: &mut Ui, v: &mut View) {
+    v.page_tip_shown = None;
+    let Some((sid, anchor, text, by_pointer)) = v.page_tip.take() else {
         return;
     };
     let window = Rect::new(0.0, 0.0, ui.size.0, ui.size.1);
-    let t = Bubble::tip_beside(ui.p, text, anchor, window, 240.0, Side::Below, 8.0);
+    let t = Bubble::tip_beside(ui.p, &text, anchor, window, 240.0, Side::Below, 8.0);
     t.draw_presence(ui.p, &ui.pal, 1.0);
-    hold_tip(ui, SWATCH_TIP, t.rect(), anchor, text, by_pointer);
-    v.swatch_tip_shown = Some(sid);
+    hold_tip(ui, PAGE_TIP, t.rect(), anchor, &text, by_pointer);
+    v.page_tip_shown = Some(sid);
 }
 
 /// The collapse control's tooltip: held under the pointer like [`NAV_TIP`].
@@ -740,7 +816,7 @@ pub const FOLD_TIP: Id = Id("NavCollapseTip", 0);
 /// The tooltips that take the pointer (they hold themselves under it and cover the page), though
 /// they are text.
 pub fn holds_pointer(id: Id) -> bool {
-    id == NAV_TIP || id == FOLD_TIP || id == SWATCH_TIP
+    id == NAV_TIP || id == FOLD_TIP || id == PAGE_TIP
 }
 
 fn chrome(ui: &mut Ui, m: &Model, v: &mut View) {

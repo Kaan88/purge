@@ -720,7 +720,7 @@ fn section_label(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
 /// arrows choosing as in the Theme row. A click chooses one; the tooltip names it ("Violet
 /// (default)") on hover and on keyboard focus, so the colours are not told apart by hue alone.
 /// One tooltip: the swatch under the pointer's, else the ringed one's; drawn over the page with
-/// the sidebar's tips (`screens::swatch_tip`), which the pointer may rest on and Esc dismisses
+/// the sidebar's tips (`screens::page_tip`), which the pointer may rest on and Esc dismisses
 /// (WCAG 1.4.13), until neither the pointer nor the ring is on that swatch.
 fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
     const ACCENT_GROUP: &str = "Accent colour";
@@ -728,13 +728,13 @@ fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
     let accent = mdshared_ui::platform::system_accent();
     let cy = field.cy();
     let ring_ground = ui.card_fill();
-    let on_tip = ui.hot(super::SWATCH_TIP);
-    if let Some(d) = v.swatch_tip_hidden
+    let on_tip = ui.hot(super::PAGE_TIP);
+    if let Some(d) = v.page_tip_hidden
         && !(ui.hot(d) || ui.ringed(d) || on_tip)
     {
-        v.swatch_tip_hidden = None;
+        v.page_tip_hidden = None;
     }
-    let open = |n: Id| v.swatch_tip_hidden != Some(n);
+    let open = |n: Id| v.page_tip_hidden != Some(n);
     let (mut pointed, mut ringed) = (None, None);
     let mut kept = None;
     for (i, preset) in Preset::ALL.iter().enumerate() {
@@ -769,7 +769,7 @@ fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
         let at = (sid, sr, preset.title());
         if ui.hot(sid) && open(sid) {
             pointed = Some(at);
-        } else if on_tip && v.swatch_tip_shown == Some(sid) && open(sid) {
+        } else if on_tip && v.page_tip_shown == Some(sid) && open(sid) {
             kept = Some(at);
         }
         if ui.ringed(sid) && open(sid) {
@@ -777,9 +777,9 @@ fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
         }
     }
     let pointed = pointed.or(kept);
-    v.swatch_tip = pointed
-        .map(|(n, r, t)| (n, r, t, true))
-        .or(ringed.map(|(n, r, t)| (n, r, t, false)));
+    v.page_tip = pointed
+        .map(|(n, r, t)| (n, r, t.to_string(), true))
+        .or(ringed.map(|(n, r, t)| (n, r, t.to_string(), false)));
 }
 
 /// What the keyboard does, each with its keys as the toolkit's keycaps.

@@ -3264,7 +3264,7 @@ fn appearance_steps() -> Vec<Step> {
                     "Dark is flat too",
                 )?;
                 let tip = app
-                    .ctl(crate::screens::SWATCH_TIP)
+                    .ctl(crate::screens::PAGE_TIP)
                     .ok_or("no name beside the ringed swatch")?;
                 want(
                     tip.label == "Rose",
@@ -3280,7 +3280,7 @@ fn appearance_steps() -> Vec<Step> {
             act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
             check: |app| {
                 want(
-                    app.ctl(crate::screens::SWATCH_TIP).is_none(),
+                    app.ctl(crate::screens::PAGE_TIP).is_none(),
                     "Esc left the swatch's name",
                 )?;
                 want(
@@ -7674,6 +7674,311 @@ fn programs_step3_steps() -> Vec<Step> {
                 Ok("cancelled".to_string())
             },
             settle: 400,
+        },
+        // Fix round 1: the mockup's hover labels (`title`), on hover; an icon-only control's on
+        // keyboard focus too; Esc dismisses it (WCAG 1.4.13).
+        Step {
+            name: "p3-tip-on-hover",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                if let Some(r) = app.ctl(id("StatQuarantine")).map(|c| c.rect) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: r.cx(),
+                            y: r.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(crate::screens::PAGE_TIP)
+                    .ok_or("no label beside the quarantine statistic")?;
+                want(
+                    tip.label == "Open quarantine storage in History",
+                    format!("the label says {:?}", tip.label),
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-tip-on-focus",
+            act: |app, cx| {
+                // The pointer off every control with a label, the keyboard on More.
+                app.event(cx, Event::PointerMove { x: 2.0, y: 300.0 });
+                app.focus.focus(crate::screens::MORE);
+                app.focus.key_used();
+            },
+            check: |app| {
+                let tip = app
+                    .ctl(crate::screens::PAGE_TIP)
+                    .ok_or("no label beside the ringed More")?;
+                want(
+                    tip.label == "More: Force remove a folder\u{2026}, Refresh, Record now",
+                    format!("the label says {:?}", tip.label),
+                )?;
+                Ok(tip.label.clone())
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-tip-esc",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    app.ctl(crate::screens::PAGE_TIP).is_none(),
+                    "Esc left More's label",
+                )?;
+                want(
+                    app.focus.ring_visible(crate::screens::MORE) && app.view.menu.is_none(),
+                    "the ring stays on More; nothing opened",
+                )?;
+                Ok("dismissed".to_string())
+            },
+            settle: 400,
+        },
+        // Type-ahead inspects the row it finds and leaves the ticks alone, as the arrows do.
+        Step {
+            name: "p3-typeahead-keeps-ticks",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                click_row_adding(app, cx, 0);
+                click_row_adding(app, cx, 1);
+                let pr = &app.model.programs;
+                let n = pr.rows.len();
+                let target = (2..n)
+                    .find(|&i| {
+                        let c = pr.all[pr.rows[i]].name.chars().next();
+                        (0..i).all(|j| pr.all[pr.rows[j]].name.chars().next() != c)
+                    })
+                    .unwrap_or(n - 1);
+                let name = pr.all[pr.rows[target]].name.clone();
+                app.note = name.clone();
+                app.focus.focus(crate::screens::LIST_ID);
+                let c = name.chars().next().unwrap_or('a');
+                app.press_key(cx, KeyName::Char(c.to_ascii_lowercase()), NONE);
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                want(
+                    pr.page.ticked().len() == 2,
+                    format!("{} ticked after typing", pr.page.ticked().len()),
+                )?;
+                let shown = said(app, id("DName"));
+                want(
+                    shown == app.note,
+                    format!("the pane shows {shown:?}, typed for {:?}", app.note),
+                )?;
+                Ok(shown)
+            },
+            settle: 600,
+        },
+        // The details pane's Uninstall acts on the program it shows; Uninstall N on the ticks.
+        Step {
+            name: "p3-pane-uninstall-is-the-shown-one",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                click_row_adding(app, cx, 0);
+                app.focus.focus(crate::screens::LIST_ID);
+                app.press_key(cx, KeyName::Down, NONE);
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                let first = pr.all[pr.rows[0]].name.clone();
+                let second = pr.all[pr.rows[1]].name.clone();
+                let shown = pr
+                    .page
+                    .shown_target()
+                    .map(|t| t.program_name)
+                    .unwrap_or_default();
+                let ticked: Vec<String> = pr
+                    .page
+                    .uninstall_targets()
+                    .into_iter()
+                    .map(|t| t.program_name)
+                    .collect();
+                want(
+                    shown == second,
+                    format!("the pane's Uninstall acts on {shown:?}"),
+                )?;
+                want(
+                    ticked == [first.clone()],
+                    format!("Uninstall 1 acts on {ticked:?}"),
+                )?;
+                want(
+                    said(app, id("DUninstallButton")) == "Uninstall",
+                    "the pane's button says Uninstall",
+                )?;
+                Ok(format!("pane {second}, header {first}"))
+            },
+            settle: 600,
+        },
+        // A reader hears a row's size, expected leftovers and install date.
+        Step {
+            name: "p3-row-says-its-columns",
+            act: plain_programs,
+            check: |app| {
+                let pr = &app.model.programs;
+                let g = pr
+                    .rows
+                    .iter()
+                    .map(|i| &pr.all[*i])
+                    .find(|g| !g.size.is_empty())
+                    .ok_or("no measured row")?;
+                want(
+                    g.accessible.starts_with(&format!("{}, ", g.name))
+                        && g.accessible
+                            .contains(&format!(", {}, expected leftovers ", g.size)),
+                    format!("the row says {:?}", g.accessible),
+                )?;
+                want(
+                    g.installed.is_empty()
+                        || g.accessible
+                            .ends_with(&format!(", installed {}", g.installed)),
+                    format!("the row says {:?}", g.accessible),
+                )?;
+                Ok(g.accessible.clone())
+            },
+            settle: 300,
+        },
+        // "Selected programs" with every row ticked scrolls: each row is declared, End reaches
+        // the last and brings it into view.
+        Step {
+            name: "p3-selected-scrolls-tick-all",
+            act: |app, cx| {
+                plain_programs(app, cx);
+                app.focus.focus(crate::screens::LIST_ID);
+                app.press_key(cx, KeyName::Char('a'), CTRL);
+            },
+            check: |app| {
+                let n = app.model.programs.page.ticked().len();
+                want(n > 9, format!("{n} ticked"))?;
+                has(app, "SelectionLink").map(|()| format!("{n} ticked"))
+            },
+            settle: 500,
+        },
+        Step {
+            name: "p3-selected-scrolls-open",
+            act: |app, cx| {
+                app.click(cx, id("SelectionLink"));
+            },
+            check: |app| {
+                want(
+                    matches!(app.view.pmodal, Some(ProgramsModal::Selected)),
+                    "the dialog is open",
+                )?;
+                Ok("open".to_string())
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-selected-scrolls",
+            act: |app, cx| {
+                app.focus.focus(Id("SelectedTick", 0));
+                app.focus.key_used();
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                let n = app.model.programs.page.ticked().len();
+                let ticks = app.ctls.iter().filter(|c| c.id.0 == "SelectedTick").count();
+                want(n > 9 && ticks == n, format!("{ticks} rows of {n} ticked"))?;
+                let last = Id("SelectedTick", n as u32 - 1);
+                want(
+                    app.focus.focused() == Some(last),
+                    format!("End went to {:?}", app.focus.focused()),
+                )?;
+                let r = app.ctl(last).map(|c| c.rect).unwrap_or_default();
+                let area = app.view.pdialog_area;
+                want(
+                    r.h > 20.0 && r.y >= area.y - 0.5 && r.bottom() <= area.bottom() + 0.5,
+                    format!("the last row {r:?} shows in {area:?}"),
+                )?;
+                Ok(format!("{n} rows; the last in view"))
+            },
+            settle: 900,
+        },
+        Step {
+            name: "p3-selected-scrolls-close",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                plain_programs(app, cx);
+            },
+            check: |app| {
+                want(app.view.pmodal.is_none(), "closed")?;
+                Ok("closed".to_string())
+            },
+            settle: 400,
+        },
+        // A list of programs to inspect: the arrows move the keyboard and choose nothing; Enter
+        // inspects and closes.
+        Step {
+            name: "p3-list-dialog-open",
+            act: |app, _cx| {
+                let pr = &app.model.programs;
+                let ids: Vec<purge_model::ProgramId> = pr
+                    .rows
+                    .iter()
+                    .take(14)
+                    .map(|i| pr.all[*i].id.clone())
+                    .collect();
+                app.open_modal(ProgramsModal::Programs {
+                    title: "14 smaller programs".to_string(),
+                    ids,
+                });
+            },
+            check: |app| {
+                let rows = app.ctls.iter().filter(|c| c.id.0 == "ListItem").count();
+                want(rows == 14, format!("{rows} rows declared"))?;
+                Ok(format!("{rows} rows"))
+            },
+            settle: 600,
+        },
+        Step {
+            name: "p3-list-dialog-arrows",
+            act: |app, cx| {
+                app.focus.focus(Id("ListItem", 0));
+                app.focus.key_used();
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::PageDown, NONE);
+            },
+            check: |app| {
+                want(
+                    matches!(app.view.pmodal, Some(ProgramsModal::Programs { .. })),
+                    "the arrows left the dialog open",
+                )?;
+                let on = app.focus.focused().ok_or("nothing focused")?;
+                want(
+                    on.0 == "ListItem" && on.1 > 1,
+                    format!("Down then Page Down went to {on:?}"),
+                )?;
+                let r = app.ctl(on).map(|c| c.rect).unwrap_or_default();
+                want(r.h > 20.0, format!("the row {r:?} is in view"))?;
+                Ok(format!("{on:?}"))
+            },
+            settle: 700,
+        },
+        Step {
+            name: "p3-list-dialog-enter",
+            act: |app, cx| {
+                let on = app.focus.focused();
+                app.note = on
+                    .and_then(|i| app.ctl(i))
+                    .map(|c| c.label.split(", ").next().unwrap_or("").to_string())
+                    .unwrap_or_default();
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(app.view.pmodal.is_none(), "Enter closed the list")?;
+                let shown = said(app, id("DName"));
+                want(
+                    shown == app.note,
+                    format!("the pane shows {shown:?}, chose {:?}", app.note),
+                )?;
+                Ok(shown)
+            },
+            settle: 600,
         },
     ]
 }

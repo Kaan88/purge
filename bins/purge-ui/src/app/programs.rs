@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::Cx;
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::menu::{Item, MarkedItem, Menu};
@@ -496,7 +497,45 @@ impl PurgeApp {
         self.close_dropdowns();
         self.let_go();
         self.view.pmodal = Some(m);
+        self.view.pdialog_scroll = mdshared_ui::scroll::SmoothScroll::new();
+        self.view.pdialog_area = Rect::default();
         self.sync_scope();
+    }
+
+    /// The keys of a dialog's list over Programs ("Selected programs"' ticks, a list of programs
+    /// to inspect, the sheet's candidates): Up and Down move to the row before or after, Home
+    /// and End to the first and last, Page Up and Page Down by the rows that show; the keyboard
+    /// moves and nothing is chosen (Enter or Space chooses). The body scrolls the row into view
+    /// (`screens::intake`). True when the key was taken.
+    pub(crate) fn dialog_list_key(&mut self, from: Id, name: &KeyName) -> bool {
+        if self.view.pmodal.is_none()
+            || !matches!(from.0, "SelectedTick" | "ListItem" | "SheetChoice")
+        {
+            return false;
+        }
+        let same: Vec<Id> = self
+            .ctls
+            .iter()
+            .filter(|c| c.id.0 == from.0)
+            .map(|c| c.id)
+            .collect();
+        let Some(at) = same.iter().position(|c| *c == from) else {
+            return false;
+        };
+        let page = ((self.view.pdialog_area.h / screens::DIALOG_ROW_H).floor() as usize).max(1);
+        let last = same.len() - 1;
+        let to = match name {
+            KeyName::Up => at.saturating_sub(1),
+            KeyName::Down => (at + 1).min(last),
+            KeyName::Home => 0,
+            KeyName::End => last,
+            KeyName::PageUp => at.saturating_sub(page),
+            KeyName::PageDown => (at + page).min(last),
+            _ => return false,
+        };
+        self.focus.focus(same[to]);
+        self.focus.key_used();
+        true
     }
 
     pub(crate) fn close_modal(&mut self) {

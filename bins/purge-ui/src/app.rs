@@ -599,6 +599,7 @@ impl PurgeApp {
         self.ctls.iter().rev().find(|c| {
             !c.disabled
                 && (screens::holds_pointer(c.id)
+                    || screens::shows_tip(c.id)
                     || !matches!(c.role, Role::Text | Role::Progress(_)))
                 && c.rect.contains(x, y)
                 && (c.modal || !overlay)
@@ -1823,6 +1824,14 @@ impl PurgeApp {
             {
                 cx.request_redraw_all();
             }
+            // So does the list of a dialog over Programs.
+            if v.pmodal.is_some()
+                && v.pdialog_area.contains(x, y)
+                && v.pdialog_scroll
+                    .scroll_by(-dy, v.pdialog_content, v.pdialog_area.h)
+            {
+                cx.request_redraw_all();
+            }
             return;
         }
         let v = &mut self.view;
@@ -1915,9 +1924,9 @@ impl PurgeApp {
                     // A collapsed sidebar row's label, under the pointer or the ring, goes
                     // first (WCAG 1.4.13: dismissable without moving either).
                     self.view.rail_tip_hidden = Some(t);
-                } else if let Some(t) = self.view.swatch_tip_shown {
+                } else if let Some(t) = self.view.page_tip_shown {
                     // An accent swatch's name, the same.
-                    self.view.swatch_tip_hidden = Some(t);
+                    self.view.page_tip_hidden = Some(t);
                 } else if self.focus.is_focused(SEARCH) {
                     if self.view.search.is_empty() {
                         self.focus.focus(LIST);
@@ -1983,6 +1992,9 @@ impl PurgeApp {
             return;
         };
         let press = plain && matches!(name, KeyName::Enter | KeyName::Space);
+        if plain && self.dialog_list_key(c.id, &name) {
+            return;
+        }
         match c.role {
             // The folder field of a forced removal: Enter is the dialog's "Force remove".
             Role::Edit(_) if c.id == FORCE_PATH => {
@@ -2086,10 +2098,6 @@ impl PurgeApp {
                                     let r = self.model.flow.leftovers.select(c);
                                     self.model.flow.ltake(r);
                                 }
-                            } else if matches!(to.0, "ListItem" | "SheetChoice") {
-                                // A list to choose from (the sheet's candidates, a list of
-                                // programs to inspect): the arrows browse it; Enter or Space
-                                // commits, which picks the drop's target or closes the list.
                             } else {
                                 self.activate(cx, to);
                             }
@@ -2577,13 +2585,14 @@ impl PurgeApp {
             }
             if c.role == Role::List && c.id == LIST {
                 let pr = &self.model.programs;
+                let scroll = self.view.list.offset - self.view.list.lead;
                 let l = a11y::List {
                     label: "Programs",
                     author: LIST.0,
                     area: c.rect,
                     row_h: self.view.list.row_h,
                     count: pr.rows.len(),
-                    scroll: self.view.list.offset - self.view.list.lead,
+                    scroll,
                     multiselect: true,
                 };
                 let list = a11y::list(tree, &l, |i| {
@@ -2601,6 +2610,8 @@ impl PurgeApp {
                     let g = &pr.all[*at];
                     let row = a11y::item_id(list, *at);
                     let text = a11y::id(&format!("{}.Text.{at}", LIST.0));
+                    // In the list's own frame, as `a11y::list` places the row: the list node's
+                    // transform moves its rows and their parts by the scroll together.
                     let r = Rect::new(
                         c.rect.x,
                         c.rect.y + i as f32 * self.view.list.row_h,
@@ -2668,6 +2679,12 @@ impl PurgeApp {
                 && let Some(why) = self.model.programs.view.commands.details_no_uninstaller
             {
                 node.set_description(why);
+            }
+            // A Needs attention row's Dismiss waits while its check runs, and says so.
+            if c.id.0 == "RemovedDismiss" && c.disabled {
+                node.set_description(
+                    purge_ui_model::programs::overview::text::DISMISS_WAITS.to_string(),
+                );
             }
             if c.id == id("TraceStatusText")
                 && let Some(hint) = self.model.flow.page.controller().watch().count_hint()
@@ -3835,6 +3852,7 @@ fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScro
         Pane::AssistCards => &mut v.assist.cards,
         Pane::AssistModal => &mut v.assist.modal,
         Pane::Details => &mut v.details_scroll,
+        Pane::ProgramsDialog => &mut v.pdialog_scroll,
     }
 }
 

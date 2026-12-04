@@ -24,7 +24,7 @@ use purge_ui_model::programs::page::ExpectState;
 use purge_ui_model::programs::{ChipTone, LeftoverChip};
 
 use crate::model::{Model, Program, SortKey, Tab};
-use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, bad_ink, id, ok_ink, tile_colour};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, bad_ink, id, ok_ink, tile_colour, within};
 use crate::view::{View, program_table};
 
 pub const TAB_IDS: [&str; 4] = ["TabApps", "TabComponents", "TabUnnamed", "TabRecent"];
@@ -45,6 +45,12 @@ pub const DMORE: Id = Id("DMoreButton", 0);
 pub const FILTER: Id = Id("FilterButton", 0);
 /// The header's tick of every row the list shows.
 pub const TICK_ALL: Id = Id("TickAll", 0);
+/// The reclaimable statistic: text whose tooltip the pointer shows (`screens::shows_tip`).
+pub const STAT_RECLAIMABLE: Id = Id("StatReclaimable", 0);
+/// The Scan a folder… button.
+const SCAN: Id = Id("ScanFolderButton", 0);
+/// The details pane's folder button.
+const DFOLDER: Id = Id("DFolderButton", 0);
 
 /// The scrollbar's gutter at the list's right: the header and the rows stop short of it (TK-7
 /// Final).
@@ -135,9 +141,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             Some(Rect::new(right - pw, top, pw, bottom - top)),
         )
     };
+    let mut tips = Vec::new();
     if v.footprint {
         v.list.area = Rect::default();
-        super::footprint::draw(ui, m, v, list);
+        tips = super::footprint::draw(ui, m, v, list);
     } else {
         v.tiles.clear();
         program_list(ui, m, v, list, fit);
@@ -147,6 +154,65 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     } else {
         v.details_area = Rect::default();
     }
+    page_tips(ui, m, v, fit, tips);
+}
+
+/// The page's More: what it holds (mockup `title`).
+const MORE_TIP: &str = "More: Force remove a folder\u{2026}, Refresh, Record now";
+/// The details pane's More: what it holds (mockup `title`).
+const DMORE_TIP: &str = "More: look up on the web, force remove\u{2026}";
+
+/// The mockup's hover labels (`title`) on Programs, each where its control was drawn this frame:
+/// the quarantine and reclaimable statistics, the selection link, More, Scan a folder…, the
+/// details pane's folder and More, each Dismiss and (from the Footprint) each tile. The
+/// icon-only ones show theirs on keyboard focus too (DESIGN_1_0 "Component contracts").
+fn page_tips(ui: &mut Ui, m: &Model, v: &mut View, fit: Fit, mut tips: Vec<super::Tip>) {
+    let scan = if fit.narrow {
+        "Scan a folder\u{2026} Or drop a program, folder or shortcut anywhere on the window"
+    } else {
+        "Or drop a program, folder or shortcut anywhere on the window"
+    };
+    let stats = stats(m);
+    let tip_of = |kind: StatKind| {
+        stats
+            .iter()
+            .find(|s| s.kind == kind)
+            .and_then(|s| s.tooltip)
+            .unwrap_or_default()
+    };
+    let fixed: [(Id, &str, bool); 7] = [
+        (id("StatQuarantine"), tip_of(StatKind::Quarantine), false),
+        (STAT_RECLAIMABLE, tip_of(StatKind::Reclaimable), false),
+        (id("SelectionLink"), overview::text::SELECTION_TIP, false),
+        (MORE, MORE_TIP, true),
+        (SCAN, scan, fit.narrow),
+        (DFOLDER, "Open install folder", true),
+        (DMORE, DMORE_TIP, true),
+    ];
+    for (tid, text, on_focus) in fixed {
+        if let Some(c) = ui.ctls.iter().rev().find(|c| c.id == tid)
+            && !text.is_empty()
+        {
+            tips.push(super::Tip {
+                id: tid,
+                at: c.rect,
+                text: text.to_string(),
+                on_focus,
+            });
+        }
+    }
+    tips.extend(
+        ui.ctls
+            .iter()
+            .filter(|c| matches!(c.id.0, "RemovedDismiss" | "RetentionDismiss") && !c.disabled)
+            .map(|c| super::Tip {
+                id: c.id,
+                at: c.rect,
+                text: "Dismiss".to_string(),
+                on_focus: true,
+            }),
+    );
+    super::choose_tip(ui, v, &tips);
 }
 
 // ---- the header ------------------------------------------------------------------------------
@@ -231,6 +297,10 @@ fn header(ui: &mut Ui, m: &Model, left: f32, right: f32, cy: f32, fit: Fit) {
                 ui.p.rbox_a(r, 4.0, pal.text, 0.05);
             }
             ui.ring(sid, r, 4.0);
+        }
+        if s.kind == StatKind::Reclaimable {
+            // Text, which the pointer still takes for its tooltip (`page_tips`).
+            ui.reg(STAT_RECLAIMABLE, r, Role::Text, &s.text(), false);
         }
         ui.p.icon(g, 14.0, x + 7.0, baseline, pal.muted);
         let mut tx = x + 20.0;
@@ -391,7 +461,7 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
         true,
     );
     x += fw + 8.0;
-    let scan = id("ScanFolderButton");
+    let scan = SCAN;
     if fit.narrow {
         ui.icon_button(
             scan,
@@ -606,13 +676,20 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     ui.reg(LIST, view, Role::List, "Programs", true);
 
     let old = ui.clip(view);
-    let saved = ui.hit_clip.replace(view);
+    // The lead's controls (Needs attention's buttons, Show all) are declared whole and brought
+    // into view when the keyboard is on one cut off, then clipped; the rows take the list's clip.
+    let lead_first = ui.ctls.len();
     let x = inner.x;
     let w = inner.w - GUTTER;
     let mut y = view.y - off;
     if let Some(a) = &attn {
         y = attention_group(ui, a, x, y, w);
     }
+    super::reveal_ringed(ui, lead_first, view, off, &mut v.list.scroll, content);
+    for c in &mut ui.ctls[lead_first..] {
+        c.rect = within(c.rect, view);
+    }
+    let saved = ui.hit_clip.replace(view);
     // The list's label: "All apps · 27".
     let label = inventory_label(m);
     caption(
@@ -1188,7 +1265,9 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         .details_scroll
         .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
     let old = ui.clip(body);
-    let saved = ui.hit_clip.replace(body);
+    // The controls are declared whole, then brought into view when the keyboard is on one cut
+    // off, then clipped to what shows (`reveal_ringed`).
+    let first = ui.ctls.len();
     let x = r.x + 16.0;
     let w = r.w - 32.0;
     let top = r.y + 14.0 - off;
@@ -1248,7 +1327,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     );
     let fr = Rect::new(x + bw + 8.0, y, 32.0, BUTTON_H);
     ui.icon_button_enabled(
-        id("DFolderButton"),
+        DFOLDER,
         fr,
         glyph::FOLDER_OPEN,
         "Open install folder",
@@ -1433,9 +1512,19 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         y = ask_entry(ui, d, x, y, w) + 10.0;
     }
 
-    ui.hit_clip = saved;
     ui.p.restore(old);
     v.details_content = (y + off) - r.y + 4.0;
+    super::reveal_ringed(
+        ui,
+        first,
+        body,
+        off,
+        &mut v.details_scroll,
+        v.details_content,
+    );
+    for c in &mut ui.ctls[first..] {
+        c.rect = within(c.rect, body);
+    }
     ui.scrollbar(
         Pane::Details,
         "details-bar",

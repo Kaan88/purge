@@ -97,6 +97,8 @@ pub mod text {
     pub fn dismiss(name: &str) -> String {
         format!("Dismiss {name}")
     }
+    /// Why Dismiss waits (its description while disabled; the row's line says the check runs).
+    pub const DISMISS_WAITS: &str = "Dismiss is available when the check has finished";
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

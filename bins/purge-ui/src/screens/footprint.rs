@@ -21,7 +21,8 @@ pub const TILE: &str = "Tile";
 pub const REST: Id = Id("TileRest", 0);
 pub const UNKNOWN: Id = Id("UnknownSizes", 0);
 
-pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) {
+/// Draws the view; returns each tile's hover label (the mockup's `title`, "<name> · <size>").
+pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) -> Vec<super::Tip> {
     let pal = ui.pal;
     let pr = &m.programs;
     ui.card(card);
@@ -44,6 +45,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) {
         ui.p.scale,
     );
     v.tiles.clear();
+    let mut tips = Vec::new();
     if cells.iter().all(Option::is_none) {
         let t = if pr.loaded {
             "No measured sizes yet. The list shows every program meanwhile."
@@ -74,6 +76,12 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) {
         let on = current.as_ref() == Some(&t.id);
         ui.reg(tid, cell, Role::Item(on), &t.accessible, true);
         ui.key(tid, Key::Program(t.id.clone()));
+        tips.push(super::Tip {
+            id: tid,
+            at: cell,
+            text: t.tooltip.clone(),
+            on_focus: false,
+        });
         let fill = mix(card_fill, tile_colour(&t.publisher), 0.78);
         let label = tk11::labelled(cell, area).then_some((t.name.as_str(), t.size.as_str()));
         tile(ui, cell, fill, t.hatch, label, on, ui.ringed(tid));
@@ -114,6 +122,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) {
         let tw = ui.p.measure(Face::Ui, 12.0, &u);
         ui.link(UNKNOWN, card.right() - 12.0 - tw - 4.0, ly - 10.0, &u);
     }
+    tips
 }
 
 const WHITE: Rgb = [255, 255, 255];

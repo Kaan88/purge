@@ -15,7 +15,7 @@ use purge_ui_model::programs::overview::dialog as sel;
 
 use crate::model::Model;
 use crate::tk::{tk9, tk14};
-use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, id};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, id, within};
 use crate::view::{ProgramsModal, View};
 
 /// The drop overlay: over the whole window, title row included, while files are dragged over it
@@ -105,7 +105,7 @@ pub fn veil(ui: &mut Ui, v: &View) {
 pub fn modal(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     match v.pmodal.take() {
         Some(ProgramsModal::Selected) => {
-            selected(ui, m);
+            selected(ui, m, v);
             v.pmodal = Some(ProgramsModal::Selected);
         }
         Some(ProgramsModal::Drop(plan)) => {
@@ -113,21 +113,24 @@ pub fn modal(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             v.pmodal = Some(ProgramsModal::Drop(plan));
         }
         Some(ProgramsModal::Programs { title, ids }) => {
-            programs(ui, m, &title, &ids);
+            programs(ui, m, v, &title, &ids);
             v.pmodal = Some(ProgramsModal::Programs { title, ids });
         }
         None => {}
     }
 }
 
-/// "Selected programs": every ticked program by name, hidden ones marked, each untickable.
-fn selected(ui: &mut Ui, m: &Model) {
+/// "Selected programs": every ticked program by name, hidden ones marked, each untickable. The
+/// list scrolls past 320 (DESIGN_1_0 "Dialogs"): the wheel, the bar, and the keyboard
+/// (`PurgeApp::dialog_list_key`) reach every row.
+fn selected(ui: &mut Ui, m: &Model, v: &mut View) {
     let pal = ui.pal;
     let targets = m.programs.page.targets();
     let cw = 460.0;
     let th = ui.p.paragraph_height(Face::Ui, 13.0, cw, sel::TEXT);
-    let row_h = 34.0;
-    let list_h = (row_h * targets.len() as f32).clamp(row_h, 320.0);
+    let row_h = DIALOG_ROW_H;
+    let content = row_h * targets.len() as f32;
+    let list_h = content.clamp(row_h, 320.0);
     let ch = super::DIALOG_PAD
         + 24.0
         + 12.0
@@ -157,23 +160,14 @@ fn selected(ui: &mut Ui, m: &Model) {
         false,
     );
     y += th + 12.0;
-    let list = Rect::new(x, y, cw, list_h);
-    let old = ui.clip(list);
+    let list = Rect::new(x - 4.0, y, cw + 8.0, list_h);
+    let s = Scrolled::begin(ui, v, "programs-selected-scroll", list, content);
     for (k, t) in targets.iter().enumerate() {
-        let ry = y + row_h * k as f32;
-        if ry > list.bottom() {
-            break;
-        }
+        let ry = s.top + row_h * k as f32;
         let tid = Id("SelectedTick", k as u32);
         let cy = ry + row_h / 2.0;
         ui.tick(tid, x, cy, Some(true), true, &format!("Select {}", t.name));
         ui.key(tid, Key::Program(t.id.clone()));
-        super::programs::name_tile(
-            ui,
-            Rect::new(x + TICK + 10.0, cy - 11.0, 22.0, 22.0),
-            &t.name,
-            &t.publisher,
-        );
         let nx = x + TICK + 10.0 + 22.0 + 10.0;
         let chip = t
             .hidden
@@ -182,6 +176,15 @@ fn selected(ui: &mut Ui, m: &Model) {
             .as_ref()
             .map_or(0.0, |c| tk9::status_badge_width(ui.p, c));
         let nw = (x + cw - nx - chw - 8.0).max(40.0);
+        let shown = ry + row_h > list.y && ry < list.bottom();
+        if shown {
+            super::programs::name_tile(
+                ui,
+                Rect::new(x + TICK + 10.0, cy - 11.0, 22.0, 22.0),
+                &t.name,
+                &t.publisher,
+            );
+        }
         let name = ui.p.elide(Face::Ui, 13.0, &t.name, nw);
         ui.text(
             Id("SelectedName", k as u32),
@@ -195,13 +198,15 @@ fn selected(ui: &mut Ui, m: &Model) {
         );
         ui.say_whole(&t.name);
         if let Some(c) = &chip {
-            tk9::draw_status_badge(
-                ui.p,
-                &pal,
-                Rect::new(x + cw - chw, cy - 10.0, chw, 20.0),
-                c,
-                ui.hc,
-            );
+            if shown {
+                tk9::draw_status_badge(
+                    ui.p,
+                    &pal,
+                    Rect::new(x + cw - chw, cy - 10.0, chw, 20.0),
+                    c,
+                    ui.hc,
+                );
+            }
             ui.reg(
                 Id("SelectedHidden", k as u32),
                 Rect::new(x + cw - chw, cy - 10.0, chw, 20.0),
@@ -215,7 +220,7 @@ fn selected(ui: &mut Ui, m: &Model) {
             c.rect = Rect::new(x - 4.0, ry + 1.0, nx + nw - x + 4.0, row_h - 2.0);
         }
     }
-    ui.p.restore(old);
+    s.end(ui, v, "programs-selected-bar");
     let can = !targets.is_empty() && (m.sample() || m.programs.view.commands.uninstall_enabled);
     let list = [
         (id("SelectedBack"), sel::BACK, Style::Standard, None, true),
@@ -230,6 +235,65 @@ fn selected(ui: &mut Ui, m: &Model) {
     let by = o.footer.y + (super::DIALOG_FOOTER - BUTTON_H) / 2.0;
     ui.buttons_right(o.footer.right() - super::DIALOG_PAD, by, &list);
     super::close_dialog(ui, o);
+}
+
+/// A row of a dialog's list over Programs.
+pub const DIALOG_ROW_H: f32 = 34.0;
+
+/// The scrolled list of a dialog over Programs (`View::pdialog_scroll`), between
+/// [`Scrolled::begin`] and [`Scrolled::end`]: every row is drawn and declared at `top` plus its
+/// place, the list clips them, and the end brings the ringed row into view, lets the rows take
+/// the pointer only where they show, and draws the bar.
+struct Scrolled {
+    /// Where the first row starts this frame: the list's top less the offset.
+    top: f32,
+    list: Rect,
+    content: f32,
+    off: f32,
+    clip: (i32, i32, i32, i32),
+    first: usize,
+}
+
+impl Scrolled {
+    fn begin(ui: &mut Ui, v: &mut View, key: &'static str, list: Rect, content: f32) -> Scrolled {
+        v.pdialog_area = list;
+        v.pdialog_content = content;
+        let off = v.pdialog_scroll.offset(ui.cx.anim(), key, content, list.h);
+        let clip = ui.clip(list);
+        Scrolled {
+            top: list.y - off,
+            list,
+            content,
+            off,
+            clip,
+            first: ui.ctls.len(),
+        }
+    }
+
+    fn end(self, ui: &mut Ui, v: &mut View, bar: &'static str) {
+        let Scrolled {
+            list,
+            content,
+            off,
+            clip,
+            first,
+            ..
+        } = self;
+        ui.p.restore(clip);
+        super::reveal_ringed(ui, first, list, off, &mut v.pdialog_scroll, content);
+        for c in &mut ui.ctls[first..] {
+            c.rect = within(c.rect, list);
+        }
+        ui.scrollbar(
+            crate::bars::Pane::ProgramsDialog,
+            bar,
+            Rect::new(list.right() - 4.0, list.y + 4.0, 3.0, list.h - 8.0),
+            content,
+            list.h,
+            off,
+            false,
+        );
+    }
 }
 
 /// The dropped-target sheet: the scrim over the page body, the card with the facts, the notice
@@ -403,13 +467,19 @@ fn notice_box(ui: &mut Ui, nid: Id, x: f32, y: f32, w: f32, text: &str, warn: bo
 }
 
 /// A dialog listing programs to inspect: the Footprint's "N smaller programs" or the programs
-/// whose size is not measured. A row inspects its program and closes the dialog.
-fn programs(ui: &mut Ui, m: &Model, title: &str, ids: &[purge_model::ProgramId]) {
+/// whose size is not measured. A row inspects its program and closes the dialog. The list
+/// scrolls past 360, as "Selected programs"' does.
+fn programs(ui: &mut Ui, m: &Model, v: &mut View, title: &str, ids: &[purge_model::ProgramId]) {
     let pal = ui.pal;
     let pr = &m.programs;
     let cw = 420.0;
-    let row_h = 34.0;
-    let list_h = (row_h * ids.len() as f32).clamp(row_h, 360.0);
+    let row_h = DIALOG_ROW_H;
+    let rows: Vec<(&purge_model::ProgramId, usize)> = ids
+        .iter()
+        .filter_map(|pid| pr.index_of(pid).map(|i| (pid, i)))
+        .collect();
+    let content = row_h * rows.len() as f32;
+    let list_h = content.clamp(row_h, 360.0);
     let ch = super::DIALOG_PAD + 24.0 + 12.0 + list_h + super::DIALOG_PAD + super::DIALOG_FOOTER;
     let o = super::open_dialog(ui, "programs-list", cw, ch);
     let x = o.card.x + super::DIALOG_PAD;
@@ -424,15 +494,10 @@ fn programs(ui: &mut Ui, m: &Model, title: &str, ids: &[purge_model::ProgramId])
     );
     y += 24.0 + 12.0;
     let list = Rect::new(x - 4.0, y, cw + 8.0, list_h);
-    let old = ui.clip(list);
-    for (k, pid) in ids.iter().enumerate() {
-        let Some(g) = pr.index_of(pid).map(|i| &pr.all[i]) else {
-            continue;
-        };
-        let r = Rect::new(x - 4.0, y + row_h * k as f32, cw + 8.0, row_h - 2.0);
-        if r.y > list.bottom() {
-            break;
-        }
+    let s = Scrolled::begin(ui, v, "programs-list-scroll", list, content);
+    for (k, (pid, i)) in rows.iter().enumerate() {
+        let g = &pr.all[*i];
+        let r = Rect::new(x - 4.0, s.top + row_h * k as f32, cw + 8.0, row_h - 2.0);
         let lid = Id("ListItem", k as u32);
         let said = if g.size.is_empty() {
             g.name.clone()
@@ -440,7 +505,10 @@ fn programs(ui: &mut Ui, m: &Model, title: &str, ids: &[purge_model::ProgramId])
             format!("{}, {}", g.name, g.size)
         };
         ui.reg(lid, r, Role::Item(false), &said, true);
-        ui.key(lid, Key::Program(pid.clone()));
+        ui.key(lid, Key::Program((*pid).clone()));
+        if r.bottom() < list.y || r.y > list.bottom() {
+            continue;
+        }
         if ui.hot(lid) {
             ui.p.rbox(r, 5.0, pal.hover);
         }
@@ -471,7 +539,7 @@ fn programs(ui: &mut Ui, m: &Model, title: &str, ids: &[purge_model::ProgramId])
         );
         ui.ring(lid, r, 5.0);
     }
-    ui.p.restore(old);
+    s.end(ui, v, "programs-list-bar");
     let list = [(id("ListClose"), "Close", Style::Standard, None, true)];
     let by = o.footer.y + (super::DIALOG_FOOTER - BUTTON_H) / 2.0;
     ui.buttons_right(o.footer.right() - super::DIALOG_PAD, by, &list);

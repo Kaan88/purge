@@ -341,18 +341,19 @@ pub struct View {
     /// The collapsed sidebar row whose label the last frame showed: Esc dismisses it, and the
     /// pointer on the label keeps it.
     pub rail_tip_shown: Option<Id>,
-    /// Settings: the accent swatch whose name tooltip this frame shows, where the swatch is, the
-    /// name, and whether the pointer (not the ring) shows it; drawn over the page after it
-    /// (`screens::swatch_tip`). Not kept across frames the page is not drawn in.
-    pub swatch_tip: Option<(Id, Rect, &'static str, bool)>,
+    /// The page's one tooltip this frame (an accent swatch's name in Settings, a Programs
+    /// control's label): the control, where it is, the words, and whether the pointer (not the
+    /// ring) shows it; drawn over the page after it (`screens::page_tip`). Not kept across frames
+    /// the page is not drawn in.
+    pub page_tip: Option<(Id, Rect, String, bool)>,
     /// The pointer moved since the last key: of the collapse row's tooltip under the pointer and
     /// a ringed row's label, the later one shows (`screens::rail_tips`).
     pub pointer_newer: bool,
-    /// The swatch whose tooltip the last frame showed: Esc dismisses it, and the pointer on it
+    /// The control whose tooltip the last frame showed: Esc dismisses it, and the pointer on it
     /// keeps it.
-    pub swatch_tip_shown: Option<Id>,
-    /// The swatch whose tooltip Esc dismissed, until neither the pointer nor the ring is on it.
-    pub swatch_tip_hidden: Option<Id>,
+    pub page_tip_shown: Option<Id>,
+    /// The control whose tooltip Esc dismissed, until neither the pointer nor the ring is on it.
+    pub page_tip_hidden: Option<Id>,
     /// Settings: the section its index asked for, scrolled into view by the next frame; and the
     /// one it last chose with where that left the scroll (it stays current while the view is
     /// there).
@@ -405,6 +406,11 @@ pub struct View {
     pub details_scroll: SmoothScroll,
     pub details_area: Rect,
     pub details_content: f32,
+    /// The list of the dialog open over Programs ("Selected programs", a list of programs to
+    /// inspect): its offset, where it shows and how tall its rows are together.
+    pub pdialog_scroll: SmoothScroll,
+    pub pdialog_area: Rect,
+    pub pdialog_content: f32,
     /// The list's columns are the compact set (no Installed).
     pub table_compact: bool,
     /// The details pane is drawn (the list takes the width at a narrow window with nothing
@@ -448,10 +454,10 @@ impl View {
             entrance: crate::transition::ENTRANCE_TIME,
             rail_tip_hidden: None,
             rail_tip_shown: None,
-            swatch_tip: None,
+            page_tip: None,
             pointer_newer: false,
-            swatch_tip_shown: None,
-            swatch_tip_hidden: None,
+            page_tip_shown: None,
+            page_tip_hidden: None,
             settings_section: None,
             settings_pick: None,
             page_tx: PageSwitch::new("page"),
@@ -480,6 +486,9 @@ impl View {
             details_scroll: SmoothScroll::new(),
             details_area: Rect::default(),
             details_content: 0.0,
+            pdialog_scroll: SmoothScroll::new(),
+            pdialog_area: Rect::default(),
+            pdialog_content: 0.0,
             table_compact: false,
             pane_shown: true,
         }

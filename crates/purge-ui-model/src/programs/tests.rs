@@ -1410,6 +1410,22 @@ fn the_footprint_tiles_measured_programs_largest_first_and_lists_unknown_sizes_a
     );
     assert_eq!(f.tiles[0].hatch, 0.0);
     assert_eq!(f.total, 314_572_800 + 104_857_600 + 1024 + 2_097_152);
+    // The list's rows say the same parts to a reader, after the name and the sub line.
+    let row = m.row(&pid("Firefox")).expect("the row");
+    let said = row.list_said();
+    assert!(
+        said.starts_with(&format!("{}, ", row.accessible_name())),
+        "{said}"
+    );
+    assert!(
+        said.contains(", 100 MB, expected leftovers ~200 MB profile"),
+        "{said}"
+    );
+    let beta = m.row(&pid("Beta")).expect("the row").list_said();
+    assert!(
+        beta.contains(", 300 MB, expected leftovers not known yet"),
+        "{beta}"
+    );
 }
 
 #[test]
