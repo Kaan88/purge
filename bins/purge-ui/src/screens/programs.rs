@@ -155,7 +155,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 pub fn stats(m: &Model) -> Vec<HeaderStat> {
     use purge_ui_model::programs::ProgramTab;
     let page = &m.programs.page;
-    let apps = m.programs.count(Tab::Apps);
+    // Every app, whatever the search and the filters (the list's label says "1 of 27").
+    let apps = m.programs.tab_total(Tab::Apps);
     overview::header_stats(
         apps,
         page.tab_bytes(ProgramTab::Apps),

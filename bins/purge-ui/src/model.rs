@@ -579,11 +579,15 @@ impl Programs {
             .iter()
             .find(|t| t.tab == tab.model())
             .map_or(0, |t| t.count);
+        // The sample's pretend uninstalls are off the list: off the count too, as far as the
+        // search and the filters would have shown them (UI_TODO 3: the list's own predicate).
         let gone = self
             .page
             .rows()
             .iter()
-            .filter(|r| self.gone.contains(r.id()) && r.in_tab(tab.model()))
+            .filter(|r| {
+                self.gone.contains(r.id()) && r.in_tab(tab.model()) && self.page.passes_list(r)
+            })
             .count();
         n.saturating_sub(gone)
     }
@@ -596,6 +600,16 @@ impl Programs {
             .iter()
             .filter(|r| r.in_tab(tab.model()) && !self.gone.contains(r.id()))
             .count()
+    }
+
+    /// The Footprint of the rows the list shows (the sample's pretend uninstalls are not there).
+    pub fn footprint(&self) -> purge_ui_model::programs::footprint::Footprint {
+        let rows: Vec<&ProgramRow> = self
+            .rows
+            .iter()
+            .filter_map(|i| self.page.row(&self.all[*i].id))
+            .collect();
+        purge_ui_model::programs::footprint::footprint(&rows)
     }
 
     /// Shows the program of row `row` in the details pane, ticks unchanged (the arrows).

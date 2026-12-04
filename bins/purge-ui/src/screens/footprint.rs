@@ -25,7 +25,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) {
     let pal = ui.pal;
     let pr = &m.programs;
     ui.card(card);
-    let f = pr.page.footprint();
+    let f = pr.footprint();
     let area = Rect::new(
         card.x + 8.0,
         card.y + 8.0,

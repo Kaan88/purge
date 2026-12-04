@@ -1219,6 +1219,12 @@ impl ProgramsModel {
         self.notice = None;
     }
 
+    /// Whether the search and the filters let `row` through (the tabs' counts' predicate).
+    pub fn passes_list(&self, row: &ProgramRow) -> bool {
+        let filtering = !self.query.is_empty() || self.filters.count() > 0;
+        !filtering || (row.matches(&self.query) && self.filters.passes(row))
+    }
+
     /// The ticked programs the search, the tab or a filter hides from the list.
     pub fn hidden_count(&self) -> usize {
         let shown: HashSet<&ProgramId> = self.shown.iter().collect();

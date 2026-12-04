@@ -409,7 +409,7 @@ impl PurgeApp {
                 }
             }
             "TileRest" => {
-                let f = self.model.programs.page.footprint();
+                let f = self.model.programs.footprint();
                 if let Some(rest) = f.rest {
                     self.open_modal(ProgramsModal::Programs {
                         title: rest.label,
@@ -418,7 +418,7 @@ impl PurgeApp {
                 }
             }
             "UnknownSizes" => {
-                let f = self.model.programs.page.footprint();
+                let f = self.model.programs.footprint();
                 let n = f.unknown.len();
                 self.open_modal(ProgramsModal::Programs {
                     title: if n == 1 {

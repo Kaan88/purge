@@ -1224,6 +1224,22 @@ fn uninstall_waits_for_a_tick_and_unticking_a_hidden_target_recounts() {
 }
 
 #[test]
+fn one_program_is_one_app() {
+    assert_eq!(
+        strings::status_left(1, ProgramTab::Apps, "3.4 GB"),
+        "1 app · 3.4 GB"
+    );
+    assert_eq!(
+        strings::status_left(2, ProgramTab::Apps, "3.4 GB"),
+        "2 apps · 3.4 GB"
+    );
+    assert_eq!(
+        strings::status_left(1, ProgramTab::Components, "1 MB"),
+        "1 component · 1 MB"
+    );
+}
+
+#[test]
 fn clear_filters_returns_to_the_plain_apps_list() {
     let (mut m, _) = page();
     assert!(m.plain_list());

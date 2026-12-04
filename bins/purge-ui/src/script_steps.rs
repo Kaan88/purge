@@ -7041,6 +7041,16 @@ fn programs_step3_steps() -> Vec<Step> {
                     app.ctl(id("AttnLabel")).is_none(),
                     "no group while a search is on",
                 )?;
+                // The tab's count is the list's own predicate under a search too (UI_TODO 3).
+                let pr = &app.model.programs;
+                want(
+                    pr.count(Tab::Apps) == pr.rows.len(),
+                    format!(
+                        "Apps says {} for {} rows",
+                        pr.count(Tab::Apps),
+                        pr.rows.len()
+                    ),
+                )?;
                 let all = said(app, id("AllAppsLabel"));
                 want(all.contains(" of "), format!("the list's label is {all:?}"))?;
                 Ok(all)

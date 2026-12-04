@@ -452,7 +452,8 @@ pub fn page_status(m: &Model, dest: Dest) -> String {
         Dest::Programs => {
             let pr = &m.programs;
             let mut s = pr.view.status_left.clone();
-            let n = pr.sel.len();
+            // Every ticked program, the hidden ones too (the count Uninstall N says).
+            let n = pr.page.ticked().len();
             if n > 0 {
                 s.push_str(&format!(" \u{b7} {n} selected"));
             }

@@ -49,9 +49,15 @@ pub fn all_label(tab: ProgramTab, shown: usize) -> String {
     format!("ALL {} · {shown}", tab_label(tab).to_uppercase())
 }
 
-/// The footer's left part: "12 apps · 1.4 GB".
+/// The footer's left part: "12 apps · 1.4 GB", "1 app · 3.4 GB" (UI_TODO 7: the noun follows
+/// the count).
 pub fn status_left(shown: usize, tab: ProgramTab, size: &str) -> String {
-    format!("{shown} {} · {size}", tab_label(tab).to_lowercase())
+    let noun = match (tab, shown) {
+        (ProgramTab::Apps, 1) => "app".to_owned(),
+        (ProgramTab::Components, 1) => "component".to_owned(),
+        _ => tab_label(tab).to_lowercase(),
+    };
+    format!("{shown} {noun} · {size}")
 }
 
 /// The footer's right part with a live engine.
