@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use mdshared_ui::controls::checkbox::State;
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::Cx;
 use mdshared_ui::keys::KeyName;
@@ -390,12 +391,13 @@ impl PurgeApp {
                 self.view.details_scroll = mdshared_ui::scroll::SmoothScroll::new();
             }
             "TickAll" => {
+                // TK-7: mixed and off become on (every shown row), on becomes off.
                 let pr = &mut self.model.programs;
                 let all = pr.rows.len();
-                if pr.sel.len() >= all && all > 0 {
-                    pr.with_sel(|s| s.clear());
-                } else {
-                    pr.with_sel(|s| s.select_all(all));
+                let now = screens::tick_state(pr.sel.len().min(all), all);
+                match now.toggled() {
+                    State::Checked => pr.with_sel(|s| s.select_all(all)),
+                    _ => pr.with_sel(|s| s.clear()),
                 }
             }
             "StatQuarantine" => self.go(Page::History),

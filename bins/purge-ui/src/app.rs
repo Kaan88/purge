@@ -2662,13 +2662,13 @@ impl PurgeApp {
                         .collect::<Vec<_>>(),
                 );
             }
-            // TK-7 seam: the sorted column's header says its direction.
+            // TK-7: the sorted column's header says its direction (UIA AriaProperties `sort=`).
             if let Some(k) = screens::SORT_NAMES.iter().position(|n| *n == c.id.0) {
                 let pr = &self.model.programs;
                 let key = screens::SORT_COLUMN_KEYS[k];
                 let sorted =
                     pr.sort == key || (key == SortKey::Name && pr.sort == SortKey::Publisher);
-                crate::tk::tk7::set_sort(&mut node, sorted.then_some(pr.descending));
+                a11y::set_sort(&mut node, sorted.then_some(pr.descending));
             }
             // The tabs' counts are their descriptions (TK-10).
             if let Some(tab) = screens::programs_tab(c.id) {

@@ -7,7 +7,6 @@
 //!
 //! | Seam | Toolkit | State at `dc4e428` |
 //! |---|---|---|
-//! | [`tk7`] | `check::draw_tick_state`, `checkbox::State::toggled`, `a11y::set_sort` | PR #225 open |
 //! | [`tk9`] | `controls::display::StatusBadge`, `draw_status_badge` | PR #228 open |
 //! | [`tk10`] | `segments::Segment::with_count`, `draw_selector_animated_with` | PR #230 open |
 //! | [`tk11`] | `treemap::Layout::Balanced { flip }`, the Rest tile | no PR yet |
@@ -21,5 +20,4 @@ pub mod tk10;
 pub mod tk11;
 pub mod tk14;
 pub mod tk19;
-pub mod tk7;
 pub mod tk9;

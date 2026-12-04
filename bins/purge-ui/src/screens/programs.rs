@@ -6,8 +6,9 @@
 //! `footprint`'s.
 
 use crate::bars::Pane;
-use crate::tk::{tk7, tk9, tk10, tk19};
+use crate::tk::{tk9, tk10, tk19};
 use mdshared_ui::check::{TICK, Tick};
+use mdshared_ui::controls::checkbox::State;
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
@@ -758,6 +759,17 @@ fn caption(ui: &mut Ui, cid: Id, x: f32, cy: f32, text: &str, ink: Rgb, g: Optio
     ui.say_whole(text);
 }
 
+/// The state of the header's tick over `on` ticked of `of` shown rows: none, all, or some.
+pub fn tick_state(on: usize, of: usize) -> State {
+    if on == 0 || of == 0 {
+        State::Unchecked
+    } else if on >= of {
+        State::Checked
+    } else {
+        State::Mixed
+    }
+}
+
 /// The header row: the tick of every shown row, the icon column, the sort buttons.
 fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
     let pal = ui.pal;
@@ -766,13 +778,12 @@ fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
     // The tri-state tick of the rows the list shows.
     let shown = pr.rows.len();
     let on = pr.sel.len().min(shown);
-    let state = tk7::of_count(on, shown);
+    let state = tick_state(on, shown);
     let c0 = cell(0);
-    let tr = Rect::new(c0.cx() - TICK / 2.0, c0.cy() - TICK / 2.0, TICK, TICK);
     let checked = match state {
-        tk7::State::Checked => Some(true),
-        tk7::State::Unchecked => Some(false),
-        tk7::State::Mixed => None,
+        State::Checked => Some(true),
+        State::Unchecked => Some(false),
+        State::Mixed => None,
     };
     ui.reg(
         TICK_ALL,
@@ -781,12 +792,13 @@ fn list_header(ui: &mut Ui, m: &Model, v: &View, header: Rect) {
         "Select all in this list",
         shown > 0,
     );
+    // TK-7: the header's box for "all rows", with the mixed bar on whole device pixels.
     let tick = Tick {
-        on: state == tk7::State::Checked,
+        on: false,
         enabled: shown > 0,
         focused: ui.ringed(TICK_ALL),
     };
-    tk7::draw_tick_state(ui.p, &pal, tr, state, tick);
+    mdshared_ui::table::draw_header_check(ui.p, &pal, c0, state, tick);
 
     let px = ui.p.px();
     let compact = v.table_compact;
