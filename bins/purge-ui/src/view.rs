@@ -398,7 +398,10 @@ pub struct View {
     /// The files dropped since the last frame took them.
     pub dropped: Vec<std::path::PathBuf>,
     /// Escape cancelled the overlay of the drag under way: its drop is not taken. The next drag
-    /// over the window (or the drag leaving it) ends this.
+    /// over the window (or the drag leaving it) ends this. During a real system drag Windows runs
+    /// its own OLE loop and the window gets no keys: the drag source takes Escape there, which
+    /// arrives as `FileHoverCancelled`. This covers a key that does reach the window (the walk's
+    /// synthetic events); it is harmless otherwise.
     pub drop_cancelled: bool,
     /// The Footprint's tiles as drawn, in size order, for the arrows.
     pub tiles: Vec<Rect>,

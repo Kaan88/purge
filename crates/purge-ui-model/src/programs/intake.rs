@@ -47,6 +47,17 @@ pub fn unc(path: &str) -> bool {
     lower.starts_with(r"\\")
 }
 
+/// The drive letter a local path starts with (`C:\x`, `\\?\C:\x`), if any.
+pub fn drive_letter(path: &str) -> Option<char> {
+    let t = path.trim().replace('/', "\\");
+    let t = t
+        .strip_prefix(r"\\?\")
+        .or_else(|| t.strip_prefix(r"\\.\"))
+        .unwrap_or(&t);
+    let b = t.as_bytes();
+    (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| b[0] as char)
+}
+
 /// A program of the list, with what the intake matches a dropped target against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownProgram {
@@ -144,13 +155,14 @@ impl DropPlan {
         true
     }
 
-    /// The user picked the folder to scan ("Change…"): a broad folder is refused in place.
-    pub fn set_folder(&mut self, folder: &str) {
+    /// The user picked the folder to scan ("Change…"): a broad folder, or one on another
+    /// computer as `fs` decides it for a drop (a mapped network drive too), is refused in place.
+    pub fn set_folder(&mut self, folder: &str, fs: &dyn DropFs) {
         let folder = trim_slash(folder.trim());
         if folder.is_empty() {
             return;
         }
-        if unc(folder) {
+        if fs.remote(folder) {
             self.folder = None;
             self.problem = Some(text::REMOTE.to_owned());
         } else if broad(folder) {
@@ -374,7 +386,7 @@ pub fn plan(paths: &[String], fs: &dyn DropFs, programs: &[KnownProgram]) -> Opt
     } else {
         parent(&target).to_owned()
     };
-    p.set_folder(&folder);
+    p.set_folder(&folder, fs);
     if p.folder.is_none() && p.problem.is_none() {
         p.problem = Some(text::broad(&folder));
     }
@@ -461,6 +473,7 @@ mod tests {
     struct Fs {
         kinds: HashMap<String, bool>,
         links: HashMap<String, Result<String, String>>,
+        remote: Option<char>,
     }
 
     impl Fs {
@@ -468,7 +481,13 @@ mod tests {
             Fs {
                 kinds: HashMap::new(),
                 links: HashMap::new(),
+                remote: None,
             }
+        }
+        /// A drive letter mapped to a share.
+        fn remote_drive(mut self, d: char) -> Fs {
+            self.remote = Some(d);
+            self
         }
         fn dir(mut self, p: &str) -> Fs {
             self.kinds.insert(p.to_ascii_lowercase(), true);
@@ -497,6 +516,13 @@ mod tests {
                 .get(&path.to_ascii_lowercase())
                 .cloned()
                 .unwrap_or_else(|| Err("no link".into()))
+        }
+        fn remote(&self, path: &str) -> bool {
+            unc(path)
+                || self
+                    .remote
+                    .zip(drive_letter(path))
+                    .is_some_and(|(d, l)| d.eq_ignore_ascii_case(&l))
         }
     }
 
@@ -617,10 +643,11 @@ mod tests {
     fn change_picks_a_folder_and_refuses_a_broad_one_in_place() {
         let exe = r"C:\Users\Sample\Desktop\tool.exe";
         let mut p = plan(&[exe.into()], &Fs::new().file(exe), &programs()).expect("a plan");
-        p.set_folder(r"C:\Tools\Tool\");
+        let fs = Fs::new().file(exe);
+        p.set_folder(r"C:\Tools\Tool\", &fs);
         assert_eq!(p.folder.as_deref(), Some(r"C:\Tools\Tool"));
         assert!(p.problem.is_none() && p.can_continue());
-        p.set_folder(r"C:\Users\Sample");
+        p.set_folder(r"C:\Users\Sample", &fs);
         assert_eq!(p.folder, None);
         assert!(!p.can_continue());
     }
@@ -703,11 +730,29 @@ mod tests {
         assert_eq!(p.matched, IntakeMatch::Portable);
         // "Change..." to a share is refused in place.
         let mut p = p;
-        p.set_folder(r"\\files\tools");
+        p.set_folder(r"\\files\tools", &fs);
         assert_eq!(
             (p.folder.as_deref(), p.problem.as_deref()),
             (None, Some(text::REMOTE))
         );
+        // So is a folder the file system calls remote (a mapped network drive), as a drop of
+        // that path is, in a long path too.
+        let mapped = Fs::new().file(r"C:\Tools\tool.exe").remote_drive('Z');
+        for folder in [r"Z:\tools", r"\\?\Z:\tools"] {
+            let mut p = plan(&[r"C:\Tools\tool.exe".into()], &mapped, &[]).expect("a plan");
+            assert!(p.can_continue(), "{folder}: {:?}", p.problem);
+            p.set_folder(folder, &mapped);
+            assert_eq!(
+                (p.folder.as_deref(), p.problem.as_deref()),
+                (None, Some(text::REMOTE)),
+                "{folder}"
+            );
+            let d = plan(&[format!(r"{folder}\x.exe")], &mapped, &[]).expect("a plan");
+            assert_eq!(d.problem.as_deref(), Some(text::REMOTE), "{folder}");
+        }
+        assert_eq!(drive_letter(r"\\?\z:\x"), Some('z'));
+        assert_eq!(drive_letter("C:/x"), Some('C'));
+        assert_eq!(drive_letter(r"\\host\share"), None);
         assert!(unc(r"\\host\share") && unc(r"\\?\unc\host\share"));
         assert!(!unc(r"C:\x") && !unc(r"\\?\C:\x") && !unc(r"\\.\C:"));
     }

@@ -75,19 +75,15 @@ impl DropFs for RealFs {
     }
 
     /// A UNC path, or a drive letter Windows maps to a network share (`GetDriveTypeW`, which
-    /// reads the drive's mapping and does not contact the share).
+    /// reads the drive's mapping and does not contact the share), a long path's (`\\?\Z:\`) too.
     fn remote(&self, path: &str) -> bool {
         if intake::unc(path) {
             return true;
         }
-        let b = path.trim().as_bytes();
-        if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() {
+        let Some(d) = intake::drive_letter(path) else {
             return false;
-        }
-        let root: Vec<u16> = format!("{}:\\", b[0] as char)
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        };
+        let root: Vec<u16> = format!("{d}:\\").encode_utf16().chain(Some(0)).collect();
         // SAFETY: `root` is NUL-terminated and outlives the call.
         let kind = unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) };
         // `DRIVE_REMOTE` (as `purge_win::fs` spells its `DRIVE_FIXED`, 3).
@@ -588,11 +584,12 @@ impl PurgeApp {
     /// A folder picked for the intake: the sheet's folder when it is open, else a new sheet.
     pub(crate) fn intake_picked(&mut self, path: PathBuf) {
         let path = path.to_string_lossy().to_string();
+        let fs = self.drop_fs();
         if let Some(ProgramsModal::Drop(plan)) = &mut self.view.pmodal {
-            plan.set_folder(&path);
+            // Remote as for a drop: a mapped network drive too.
+            plan.set_folder(&path, fs.as_ref());
             return;
         }
-        let fs = self.drop_fs();
         let known = self.model.programs.page.known_programs();
         if let Some(plan) = intake::plan_folder(&path, fs.as_ref(), &known) {
             self.go(Page::Programs);
