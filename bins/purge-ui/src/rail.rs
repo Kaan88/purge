@@ -216,6 +216,9 @@ pub fn draw(
             under: ground_at(bg, area, row.cy()).unwrap_or(pal.title),
             muted,
             labels,
+            // The collapsed row's centre, kept while the width animates, so an icon does not
+            // jump when the labels go or come (the toolkit's rail keeps a fixed inset too).
+            icon_x: row.x + look.narrow / 2.0 - look.pad,
             radius: look.radius,
             hc,
         };
@@ -236,6 +239,8 @@ struct Row {
     under: Rgb,
     muted: Rgb,
     labels: bool,
+    /// Where the icon's centre sits without labels: the collapsed row's centre.
+    icon_x: f32,
     radius: f32,
     hc: bool,
 }
@@ -258,7 +263,7 @@ fn draw_item(p: &mut Painter, pal: &Palette, rail: &Rail, item: &Item, row: Row)
         .get(item.id() as usize)
         .map_or(mdshared_ui::glyph::SIDEBAR, |(d, _)| icon(*d));
     if !row.labels {
-        p.icon(glyph, 16.0, r.cx(), r.cy(), ink);
+        p.icon(glyph, 16.0, row.icon_x, r.cy(), ink);
     } else {
         p.icon(glyph, 16.0, r.x + 20.0, r.cy(), ink);
         let face = if on { Face::Semibold } else { Face::Ui };
@@ -317,7 +322,7 @@ fn draw_fold(p: &mut Painter, pal: &Palette, row: Row) {
     let muted = crate::look::legible_muted(pal, row.muted, ground);
     let glyph = mdshared_ui::glyph::SIDEBAR;
     if !row.labels {
-        p.icon(glyph, 15.0, r.cx(), r.cy(), muted);
+        p.icon(glyph, 15.0, row.icon_x, r.cy(), muted);
     } else {
         p.icon(glyph, 15.0, r.x + 19.5, r.cy(), muted);
         p.text(
