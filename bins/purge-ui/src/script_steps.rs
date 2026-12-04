@@ -3191,6 +3191,18 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "quarantine",
             act: |app, _| {
+                // Leave Zoom's read items behind so the later watch check reads them afresh.
+                if let Some(key) = app
+                    .model
+                    .history
+                    .page
+                    .sessions()
+                    .iter()
+                    .find(|s| s.name == "CCleaner")
+                    .map(|s| s.id.clone())
+                {
+                    app.history_select(&key);
+                }
                 // The quarantine's storage is History's (docs/DESIGN_1_0.md).
                 app.go(Page::Quarantine);
             },
@@ -7772,6 +7784,10 @@ fn watch_steps() -> Vec<Step> {
                 let h = &app.model.history.page;
                 let name = h.selected().map(|s| s.name.clone()).unwrap_or_default();
                 want(name == "Zoom Workplace", format!("{name:?} selected"))?;
+                want(
+                    h.items().is_none(),
+                    "the watch check starts with unread items",
+                )?;
                 Ok(name)
             },
             settle: 700,
