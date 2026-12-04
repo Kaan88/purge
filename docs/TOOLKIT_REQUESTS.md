@@ -31,7 +31,7 @@ own and the section here gets the revision that closed it.
 | TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | Open. New at both revisions |
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
-| TK-24 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
+| TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | Open. At `56dbab1` the fill follows the accent (toolkit `f9b2c5d`), which moves Purge off mockup rev 4 with Violet |
 
 ### Follow-ups at `56dbab1`
 
@@ -45,7 +45,7 @@ hand over and track.
 | TK-2 | A tooltip on a labelled row: the mockup's `title` "Programs (Ctrl+1)" (mockup rev 4 line 677). `Rail::tip` answers only while collapsed (toolkit `rail.rs:636`), so Purge's labelled rows have none; step 2 fix round 1 (j) left this to TK-2 | Still open: a mockup detail not drawn |
 | TK-5 | The palette's query box's edit menu as nodes (`a11y::palette` does not expose it) and a `docs/ROADMAP.md` row for it | Its rows cannot be read or invoked by UIA |
 | TK-5 | A UI Automation client run over Purge (like the toolkit's `tests/uia/popup_access.ps1`, on the rig): invoke `NavHistory` behind an open edit menu and behind the palette | The walk skips `Cx::accessibility_accepts` (its tree is the first frame's), so the host's refusal of hidden nodes is not exercised by any Purge test |
-| TK-24 | The request below | — |
+| TK-25 | The request below | — |
 | Rule 5 | The sibling revision row for Purge at `56dbab1` in the toolkit's `docs/CATALOGUE.md` | Not sent: the task that moved the pin forbade pull requests to the toolkit |
 
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
@@ -875,7 +875,7 @@ A module `search` (or an anchored mode of `palette`), additive:
 4. A press on the window's title row beside the field still drags the window; a press in the field does not.
 5. Narrator reads group, title, detail and the number of actions of the current row as it changes.
 
-## TK-24: A fixed Information fill (an opt-out of the accent's tint)
+## TK-25: A fixed Information fill (an opt-out of the accent's tint)
 
 For: Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens", Information). State: Open.
 
