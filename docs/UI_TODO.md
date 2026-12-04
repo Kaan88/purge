@@ -19,8 +19,9 @@ those pages. Shots: hidden-desktop walks at 1360 × 860 (with off-screen redraws
 - The review's "AI" / "Suggested" badge was drawn over the item's size: the size moves up to the
   title's line when the badge shows.
 - The review footer's detail ("2.2 MB, 2 file items, 1 registry item, 1 task") was cut at a fixed
-  220 DIP: it is 12 DIP as the mockup's `small` and takes the room left beside the delete box,
-  before the hint (see item 1).
+  220 DIP: it is 12 DIP as the mockup's `small` and takes the room the delete box, the security
+  prompt's hint and the button leave it; the hint keeps its place while the detail keeps 140 DIP
+  (see item 1).
 - The status strip's text started 12 DIP right of the page title at the compact width: it uses
   the page margin.
 - History's timeline cut its labels ("Files 13 d · registry 1…", "Zoom Workpl…") at 150 DIP
@@ -30,9 +31,9 @@ those pages. Shots: hidden-desktop walks at 1360 × 860 (with off-screen redraws
 **Acceptance for step 4 (Uninstall).**
 
 1. The review footer wraps to a second row as the mockup's `.footer` (flex-wrap). Today, with
-   files, registry items and a task ticked, the detail reads whole at 1360 × 860 and 1080 × 700
-   only because the "You'll confirm in the Purge security prompt" hint gives way to it; nothing
-   of the footer should have to give way.
+   files, registry items and a task ticked, the detail is cut short so the "You'll confirm in the
+   Purge security prompt" hint (or the two-prompt warning) keeps its place, and below 140 DIP for
+   the detail the hint gives way; nothing of the footer should have to give way.
 2. The evidence pane breaks "Mozilla Firefox (x64 en-US)" at its hyphen ("en-" / "US).") in
    **Shared**: no break inside a program's name.
 3. "Its uninstaller ran at administrator." reads wrong ("as administrator"), and says "ran" while
@@ -44,8 +45,8 @@ those pages. Shots: hidden-desktop walks at 1360 × 860 (with off-screen redraws
 4. Every timeline label reads whole at 1360 × 860, 1080 × 700, 125 % and 150 %; a name too long
    for the widest tile is elided with its whole text on hover and in UI Automation.
 5. The strip scrolls (wheel, drag, keys) and shows that older cleanups lie past its edge; today it
-   only shifts to keep the selected one in view, so older cleanups are out of reach there, and
-   since it starts at a tile's edge the newest tile no longer sits flush with its right end.
+   only shifts to keep the selected one in view, so older cleanups are out of reach there (the
+   interim starts it at a tile's edge and widens the cleanups shown to end flush right).
 6. "Files 13 d · registry 147 d": spell the days out where there is room.
 
 **Acceptance for step 7 (Assistant).**

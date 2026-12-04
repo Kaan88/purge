@@ -435,7 +435,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     for (g, top) in at.sections.iter().enumerate() {
         let y = y0 + top;
         if shows(y, y + GROUP_H) {
-            section_title(ui, body_x, y, body_w, SECTIONS[g].0);
+            section_title(ui, g, body_x, y, body_w, SECTIONS[g].0);
         }
     }
     for (k, (_, caption, part)) in parts.iter().enumerate() {
@@ -807,10 +807,20 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
     rows
 }
 
-/// A section's title over its parts: the index's name, semibold, in the text colour.
-fn section_title(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
+/// A section's title over its parts: the index's name in the card title's type (16 semibold) and
+/// the text colour, read out as text so a screen reader hears where a section begins.
+fn section_title(ui: &mut Ui, g: usize, x: f32, y: f32, w: f32, title: &str) {
     let pal = ui.pal;
-    ui.p.text(Face::Semibold, 15.0, x + 2.0, y + 16.0, title, pal.text, w);
+    ui.text(
+        Id("SettingsSectionTitle", g as u32 + 1),
+        Face::Semibold,
+        16.0,
+        x + 2.0,
+        y + 16.0,
+        title,
+        pal.text,
+        w,
+    );
 }
 
 /// The caption over a part (an old section's name): small, semibold and in capitals, `muted`.
