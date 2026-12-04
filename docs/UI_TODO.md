@@ -40,6 +40,15 @@ those pages. Shots: hidden-desktop walks at 1360 × 860 (with off-screen redraws
    the run still waits for the security prompt ("Nothing has run yet"). The VM rig reads these
    lines (`vm/truth`): change the words and the rig's expectations together.
 
+**Done in step 4 (`ui/uninstall-1.0`).** Items 1 to 3: the review footer wraps line by line and
+nothing in it gives way (`screens::leftovers::footer_lines`, the walk's `u4-review-arrives` and
+`u4-footer-two-prompts` at both sizes); **Shared** never breaks inside a program's name; the route
+line says "as administrator" and "will run" until the uninstaller has run (the rig reads neither
+line). Also from the lists below: 0.2.2 #1 (a box in every group, DECISIONS step 4), 0.2.1 #1 (the
+receipt is the mockup's centred card) and #5 (a running program is an observation). Left open by
+step 4: the run log's scrollbar takes the wheel but not the pointer yet (a `feed` has no
+`bars::Pointers` slot; TOOLKIT_REQUESTS "Follow-ups at `26d957a`").
+
 **Acceptance for step 5 (History, on TK-22).**
 
 4. Every timeline label reads whole at 1360 × 860, 1080 × 700, 125 % and 150 %; a name too long

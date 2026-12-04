@@ -261,6 +261,8 @@ pub struct LeftoversModel {
     prompt_up: bool,
     waiting_title: String,
     waiting_detail: String,
+    /// The holder choice the running move was sent with (`None` with no holders).
+    locker_choice: Option<bool>,
     scan_progress: String,
     error: Option<String>,
     info: Option<String>,
@@ -317,6 +319,7 @@ impl LeftoversModel {
             prompt_up: false,
             waiting_title: String::new(),
             waiting_detail: text::NOTHING_MOVED_YET.into(),
+            locker_choice: None,
             scan_progress: String::new(),
             error: None,
             info: None,
@@ -410,6 +413,22 @@ impl LeftoversModel {
     /// The waiting panel's detail line.
     pub fn waiting_detail(&self) -> &str {
         &self.waiting_detail
+    }
+
+    /// The plan's scope on the waiting panel (DESIGN_1_0 step 9; mockup "Security prompt"
+    /// facts): the selection and who selected it, and the holder choice when the plan had
+    /// holders. Empty with no plan.
+    pub fn waiting_facts(&self) -> Vec<(&'static str, String)> {
+        let Some(plan) = self.plan.as_ref() else {
+            return Vec::new();
+        };
+        let mut facts = vec![(text::FACT_SELECTION, text::selection_fact(&plan.counts))];
+        if !plan.lockers.is_empty()
+            && let Some(close) = self.locker_choice
+        {
+            facts.push((text::FACT_LOCKER_CHOICE, text::locker_choice(close).into()));
+        }
+        facts
     }
 
     /// The waiting panel's code (AutomationId `WaitingCodeText`): the code, or "—".
@@ -1484,6 +1503,7 @@ impl LeftoversModel {
             text::CONFIRM_MOVE_DETAIL
         }
         .into();
+        self.locker_choice = Some(close_lockers);
         self.pending = Some(Pending::Execute { delete_after });
         vec![
             LeftoversCall::AllowForeground,
@@ -1666,6 +1686,9 @@ impl LeftoversModel {
         let mut detail = parts.join(" · ");
         if result.outcome == Outcome::NotClosed {
             detail.push_str(text::NOT_CLOSED_DETAIL);
+        } else if counts.done > 0 && !deleted_after(result) {
+            // The receipt's line (mockup rev 4): where the moved files are and how they come back.
+            detail.push_str(text::MOVED_RECOVERY);
         }
         self.result_detail = Some(detail);
         self.restore_outcome = Some(result.restore_point.clone());

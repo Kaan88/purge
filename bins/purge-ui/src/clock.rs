@@ -31,6 +31,14 @@ pub fn now() -> local_time::Clock {
     }
 }
 
+/// The local time of day now, "HH:MM:SS" (the run's log stamps its lines with it) and "HH:MM".
+pub fn time_of_day() -> (String, String) {
+    let now = now_unix();
+    let sod = (now + offset_at(now)).rem_euclid(86_400);
+    let (h, m, s) = (sod / 3600, sod / 60 % 60, sod % 60);
+    (format!("{h:02}:{m:02}:{s:02}"), format!("{h:02}:{m:02}"))
+}
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

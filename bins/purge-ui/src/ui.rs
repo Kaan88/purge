@@ -73,7 +73,25 @@ pub enum Role {
         on: bool,
         group: &'static str,
     },
+    /// One item of a read-only list (UIA List / ListItem, `a11y::plain_list`'s shape): the list
+    /// is named by [`PLAIN_LISTS`] and its AutomationId is `list`; the items say "3 of 6".
+    Entry(&'static str),
+    /// Text a reader announces when it changes (`a11y::live_text`): the stepper's one status
+    /// line.
+    Live,
+    /// A picture with a name (the stacked bar of the scan).
+    Image,
 }
+
+/// The read-only lists whose items are declared one by one ([`Role::Entry`]): (AutomationId,
+/// name). A `Role::List` control with the same id stands for the list itself.
+pub const PLAIN_LISTS: [(&str, &str); 5] = [
+    ("StepperHost", "Uninstall steps"),
+    ("SafetyNet", "Safety net"),
+    ("QueueList", "Queue"),
+    ("RunLog", "What it is doing"),
+    ("EvidenceList", "Evidence"),
+];
 
 /// What a row's control stands for, kept with the control when it is drawn (UI-REVIEW1 S7): a
 /// click is resolved by this, never by the row's place in a list that may have changed since the
@@ -288,6 +306,8 @@ pub struct Ui<'a, 'p, 'c> {
     pub link_ink: Option<Rgb>,
     pub focus: &'a mut Focus<Id>,
     pub ctls: Vec<Ctl>,
+    /// Descriptions (UIA FullDescription) of controls this frame declared ([`Ui::describe`]).
+    pub descs: Vec<(Id, String)>,
     pub hover: Option<Id>,
     pub pressed: Option<Id>,
     /// The controls being declared belong to what is open over the page.
@@ -297,7 +317,7 @@ pub struct Ui<'a, 'p, 'c> {
     /// The scrollbars this frame draws, for the pointer (`bars`).
     pub bars: Vec<crate::bars::Drawn>,
     /// Which panes' bars are hovered or held, by `bars::Pane::ALL`'s order.
-    pub bar_active: [bool; 8],
+    pub bar_active: [bool; 9],
     /// The page this frame draws.
     pub page: crate::model::Page,
     /// While set, the controls declared take the pointer only inside it: the viewport of a
@@ -458,6 +478,16 @@ impl Ui<'_, '_, '_> {
         let r = Rect::new(x, cy - size * 0.7, w.max(1.0), size * 1.4);
         self.reg(id, r, Role::Text, text, false);
         w
+    }
+
+    /// Gives the control declared last `text` as its description (UIA FullDescription): a
+    /// step's detail, a disabled control's reason.
+    pub fn describe(&mut self, text: &str) {
+        if let Some(c) = self.ctls.last() {
+            let id = c.id;
+            self.descs.retain(|(d, _)| *d != id);
+            self.descs.push((id, text.to_string()));
+        }
     }
 
     /// Gives the control declared last the whole of `text` as its name, for text drawn elided:
@@ -932,6 +962,53 @@ impl Ui<'_, '_, '_> {
         self.p.measure(Face::Ui, 11.5, label) + 16.0
     }
 
+    /// The width of a chip with a leading 12 DIP glyph (the mockup's `.chip .ic`).
+    pub fn chip_glyph_w(&mut self, label: &str) -> f32 {
+        self.chip_w(label) + 16.0
+    }
+
+    /// A chip with a leading glyph in its ink (mockup rev 4 `chip(text, tone, glyph)`); returns
+    /// its width.
+    pub fn chip_glyph(&mut self, x: f32, cy: f32, label: &str, tone: Tone, glyph: &str) -> f32 {
+        let pal = self.pal;
+        let w = self.chip_glyph_w(label);
+        let r = Rect::new(x, cy - 10.0, w, 20.0);
+        let (fill, line, ink) = self.chip_colours(tone);
+        if self.hc {
+            self.p.frame(r, 10.0, pal.page, pal.text);
+        } else {
+            self.p.frame(r, 10.0, fill, line);
+        }
+        let ink = if self.hc { pal.text } else { ink };
+        self.p.icon(glyph, 12.0, x + 8.0 + 6.0, cy, ink);
+        self.p
+            .text(Face::Ui, 11.5, x + 8.0 + 16.0, cy, label, ink, w - 24.0);
+        w
+    }
+
+    /// A chip's fill, edge and ink for `tone`.
+    fn chip_colours(&self, tone: Tone) -> (Rgb, Rgb, Rgb) {
+        let pal = self.pal;
+        match tone {
+            Tone::Good | Tone::Caution | Tone::Accent | Tone::Bad => {
+                let c = severity_colors_with(
+                    match tone {
+                        Tone::Good => Severity::Success,
+                        Tone::Caution => Severity::Warning,
+                        Tone::Bad => Severity::Error,
+                        _ => Severity::Info,
+                    },
+                    &pal,
+                    self.hc,
+                    InfoFill::Fixed,
+                );
+                (c.fill, c.line, c.ink)
+            }
+            Tone::Neutral => (pal.hover, pal.line, pal.muted),
+            Tone::Outline => (pal.page, pal.popup_line, pal.muted),
+        }
+    }
+
     /// A small labelled pill; returns its width.
     pub fn chip(&mut self, x: f32, cy: f32, label: &str, tone: Tone) -> f32 {
         let pal = self.pal;
@@ -1072,11 +1149,6 @@ impl Ui<'_, '_, '_> {
             }
             from += sweep;
         }
-    }
-
-    /// The colours of the three ratings: safe, likely, protected.
-    pub fn rating_inks(&self) -> [Rgb; 3] {
-        [ok_ink(&self.pal), self.pal.warn, self.pal.muted]
     }
 }
 

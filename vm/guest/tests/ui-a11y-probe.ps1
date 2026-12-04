@@ -225,7 +225,8 @@ try {
     Check 'NavQueue: a TabItem with SelectionItem' ((Get-Type $nq) -eq 'TabItem' -and (Test-Pattern $nq 'SelectionItem')) (Describe $nq)
     $null = Invoke-E2eElement $nq; Start-Sleep -Seconds 1
     $qt = @(Get-E2eTexts $win)
-    Check 'the pipeline page says its steps (Step_n texts)' ([bool](Find-E2eById $win 'Step_1') -and [bool](Find-E2eById $win 'StepperHost')) "$(@($qt | Where-Object { $_ -match '^\d\. ' }).Count) step texts"
+    # Step 4 (TK-20): the stepper is a list StepperHost whose items Step_1... read "Uninstaller running, in progress".
+    Check 'the pipeline page says its steps (Step_n items)' ([bool](Find-E2eById $win 'Step_1') -and [bool](Find-E2eById $win 'StepperHost')) "$(@($qt | Where-Object { $_ -match ', (done|in progress|your turn|pending|done, with a warning|failed|skipped)' }).Count) step items"
     $ec = (Wait-E2eElement { if (@(Get-E2eTexts $win | Where-Object { $null -ne (Get-E2eExitCodeFromText $_) }).Count -gt 0) { $win } } 20).el
     Check 'ui-wait-scan: an exit code in a step detail ("exit code N")' ([bool]$ec) "$(@(Get-E2eTexts $win | Where-Object { $null -ne (Get-E2eExitCodeFromText $_) }) -join ' | ')"
     $mv = (Wait-E2eElement { Find-E2eById $win 'MoveButton' } $ScanWaitSec).el

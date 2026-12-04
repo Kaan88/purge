@@ -387,6 +387,14 @@ impl Model {
 
     /// "Uninstall next" of the Next card.
     pub fn flow_next(&mut self) {
+        // What this program came to, for its Done row in the Queue card.
+        let l = &self.flow.leftovers;
+        let note = match l.phase() {
+            purge_ui_model::leftovers::LeftoversPhase::Result => l.result_title_text().to_owned(),
+            _ if l.review_skipped() => purge_ui_model::leftovers::text::SKIPPED_TITLE.to_owned(),
+            _ => purge_ui_model::pipeline::queue::DONE_DETAIL.to_owned(),
+        };
+        self.flow.page.note_outcome(note);
         let env = self.flow_env();
         let r = self.flow.page.uninstall_next(env);
         self.flow.take(r);

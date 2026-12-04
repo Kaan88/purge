@@ -286,6 +286,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         } else if v.pmodal.is_some() && m.page == Page::Programs {
             // Programs step 3: Selected programs, the dropped-target sheet, a list to inspect.
             intake::modal(ui, m, v, content);
+        } else if let Some(a) = &v.ask
+            && m.page.dest() == Dest::Uninstall
+        {
+            ask(ui, a);
         }
     }
     if m.flow.dialog_open() || v.palette.is_some() {
@@ -364,6 +368,8 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // wheel over Settings would scroll the leftovers list it last drew there.
     v.left_area = Rect::default();
     v.page_area = Rect::default();
+    v.run.log_area = Rect::default();
+    v.ev_area = Rect::default();
     if m.page != Page::Programs {
         v.list.area = Rect::default();
         v.details_area = Rect::default();
@@ -1368,6 +1374,46 @@ fn elevation(ui: &mut Ui, read_only: bool) {
             None,
             true,
         ),
+    ];
+    let by = o.footer.y + (DIALOG_FOOTER - BUTTON_H) / 2.0;
+    ui.buttons_right(o.footer.right() - DIALOG_PAD, by, &list);
+    close_dialog(ui, o);
+}
+
+/// A question of the Uninstall page (step 4; mockup rev 4's `confirm` dialogs): a title, a line,
+/// Cancel (where the keyboard starts; Escape) and the primary that acts.
+fn ask(ui: &mut Ui, a: &crate::view::Ask) {
+    let pal = ui.pal;
+    let (title, body, cancel, ok) = a.words();
+    let cw = 440.0;
+    let th =
+        ui.p.paragraph_height(Face::Semibold, 20.0, cw, &title)
+            .max(24.0);
+    let bh = ui.p.paragraph_height(Face::Ui, 14.0, cw, &body);
+    let ch = DIALOG_PAD + th + 14.0 + bh + DIALOG_PAD + DIALOG_FOOTER;
+    let o = open_dialog(ui, "uninstall-ask", cw, ch);
+    let x = o.card.x + DIALOG_PAD;
+    let mut y = o.card.y + DIALOG_PAD;
+    ui.p.paragraph(Face::Semibold, 20.0, x, y, cw, &title, pal.text);
+    ui.reg(
+        id("DialogTitle"),
+        Rect::new(x, y, cw, th),
+        Role::Text,
+        &title,
+        false,
+    );
+    y += th + 14.0;
+    let h = ui.p.paragraph(Face::Ui, 14.0, x, y, cw, &body, pal.text);
+    ui.reg(
+        id("DialogText"),
+        Rect::new(x, y, cw, h),
+        Role::Text,
+        &body,
+        false,
+    );
+    let list = [
+        (id("AskCancelButton"), cancel, Style::Standard, None, true),
+        (id("AskOkButton"), ok, Style::Accent, None, true),
     ];
     let by = o.footer.y + (DIALOG_FOOTER - BUTTON_H) / 2.0;
     ui.buttons_right(o.footer.right() - DIALOG_PAD, by, &list);

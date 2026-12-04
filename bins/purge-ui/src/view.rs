@@ -132,6 +132,94 @@ impl ListView {
     }
 }
 
+/// What the Uninstall page stamps on what the model tells it, which has no clock: when each
+/// line of the run's log was first shown, how long the uninstaller has run, when the program was
+/// confirmed gone, how long the scan took and when a restore point was seen made; and the log's
+/// feed (`mdshared_ui::feed`, which follows its end while the user is at it).
+pub struct RunStamps {
+    /// The program the stamps are for ("" before one).
+    pub program: String,
+    /// "HH:MM:SS" of each line of the log, as first shown.
+    pub log: Vec<String>,
+    /// When the uninstaller step became busy; `None` while it is not.
+    pub run_since: Option<std::time::Instant>,
+    /// "HH:MM" when the program was confirmed gone.
+    pub gone_at: Option<String>,
+    /// When the scan began, and how long it took in seconds.
+    pub scan_since: Option<std::time::Instant>,
+    pub scan_took: Option<f32>,
+    /// "HH:MM" when the move's restore point was seen made.
+    pub restore_at: Option<String>,
+    /// The log's feed and the width its heights were measured at.
+    pub feed: mdshared_ui::feed::Feed,
+    pub feed_w: f32,
+    /// Where the log's lines are (the wheel scrolls the feed there).
+    pub log_area: Rect,
+}
+
+impl RunStamps {
+    pub fn new() -> RunStamps {
+        RunStamps {
+            program: String::new(),
+            log: Vec::new(),
+            run_since: None,
+            gone_at: None,
+            scan_since: None,
+            scan_took: None,
+            restore_at: None,
+            feed: mdshared_ui::feed::Feed::new(0.0).with_gap(3.0),
+            feed_w: 0.0,
+            log_area: Rect::default(),
+        }
+    }
+}
+
+impl Default for RunStamps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A question the Uninstall page asks before it acts (mockup rev 4's `confirm` dialogs): its
+/// Cancel has the keyboard first, Escape is Cancel, and the primary does the act.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// "Cancel the remaining queue?", naming the programs it drops.
+    CancelRemaining(Vec<String>),
+    /// "Skip this review?"
+    SkipReview,
+    /// "Always keep this item?"
+    KeepItem,
+}
+
+impl Ask {
+    /// Its title, body, Cancel's and the primary's words.
+    pub fn words(&self) -> (String, String, &'static str, &'static str) {
+        use purge_ui_model::leftovers::text as lt;
+        use purge_ui_model::pipeline::strings as ps;
+        match self {
+            Ask::CancelRemaining(names) => (
+                ps::CANCEL_REMAINING_TITLE.to_owned(),
+                ps::cancel_remaining_body(names),
+                "Cancel",
+                ps::CANCEL_REMAINING_OK,
+            ),
+            Ask::SkipReview => (
+                lt::SKIP_TITLE.to_owned(),
+                lt::SKIP_BODY.to_owned(),
+                "Cancel",
+                lt::SKIP_OK,
+            ),
+            Ask::KeepItem => (
+                lt::KEEP_ASK_TITLE.to_owned(),
+                lt::KEEP_ASK_BODY.to_owned(),
+                "Cancel",
+                lt::KEEP_ASK_OK,
+            ),
+        }
+    }
+}
+
 /// The drop-downs. Each holds indices; the model holds what they mean.
 pub struct Dropdowns {
     pub restore: Dropdown<usize>,
@@ -333,6 +421,14 @@ pub struct View {
     /// list opens below the pane's actions, at 1080 x 700 below its bottom, and is scrolled to
     /// once, on the first frame that shows it (DESIGN_1_0: reveal before focusing or invoking).
     pub items_revealed: Option<purge_model::exec::session::SessionId>,
+    /// The Uninstall run's stamps and log feed.
+    pub run: RunStamps,
+    /// A question open over the Uninstall page.
+    pub ask: Option<Ask>,
+    /// The leftovers review's evidence pane scrolls on its own (audit P1 12).
+    pub ev_scroll: SmoothScroll,
+    pub ev_area: Rect,
+    pub ev_content: f32,
     /// The page and theme the last frame drew, to start the entrance when the page changes.
     pub shown: Option<(Page, ThemeChoice)>,
     /// The sidebar's width the last frame drew: while it moves, a page switch ends.
@@ -472,6 +568,11 @@ impl View {
             left_content: 0.0,
             page_scroll: SmoothScroll::new(),
             items_revealed: None,
+            run: RunStamps::new(),
+            ask: None,
+            ev_scroll: SmoothScroll::new(),
+            ev_area: Rect::default(),
+            ev_content: 0.0,
             page_area: Rect::default(),
             page_content: 0.0,
             shown: None,

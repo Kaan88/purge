@@ -257,9 +257,11 @@ pub fn of(checked: usize, all: usize) -> String {
 pub const EXPAND_ALL: &str = "Expand all";
 pub const COLLAPSE_ALL: &str = "Collapse all";
 
+/// "Show weak matches (1)" while they are hidden, "Hide weak matches" while they show (mockup
+/// rev 4: the count says what showing would add).
 pub fn weak_button(showing: bool, weak: usize) -> String {
     if showing {
-        format!("Hide weak matches ({weak})")
+        "Hide weak matches".to_owned()
     } else {
         format!("Show weak matches ({weak})")
     }
@@ -313,7 +315,15 @@ pub const SKIP: &str = "Skip";
 pub const SKIP_TITLE: &str = "Skip this review?";
 pub const SKIP_BODY: &str = "Leave the scan without moving any selected items.";
 pub const SKIP_OK: &str = "Skip review";
+/// "Always keep"'s confirmation (mockup rev 4).
+pub const KEEP_ASK_TITLE: &str = "Always keep this item?";
+pub const KEEP_ASK_BODY: &str =
+    "It will be left out of future selections. Manage keep rules in Settings.";
+pub const KEEP_ASK_OK: &str = "Keep this item";
 /// The receipt after Skip (mockup rev 4).
+/// After the receipt's counts when files moved and none was deleted (mockup rev 4 receipt).
+pub const MOVED_RECOVERY: &str =
+    ". The files are held for recovery. History shows their original locations.";
 pub const SKIPPED_TITLE: &str = "Review skipped";
 pub const SKIPPED_TEXT: &str = "No items moved during this review.";
 
@@ -507,7 +517,7 @@ pub fn title_of(name: &str) -> String {
 
 pub const SUB_SCANNING: &str = "Scanning…";
 pub const SUB_SCANNING_PREFIX: &str = "Scanning: ";
-pub const SUB_WAITING: &str = "Waiting for the security prompt";
+pub const SUB_WAITING: &str = "Waiting for your decision in the Purge security prompt";
 pub const SUB_RESULT: &str = "The result is in · restorable from History & undo";
 pub const SUB_UNDONE: &str = "Put back";
 pub const SUB_INTERRUPTED: &str = "Interrupted · check History & undo";
@@ -523,6 +533,38 @@ pub fn review_subtitle(mode: &str, items: usize) -> String {
 }
 
 pub const NO_CODE: &str = "—";
+
+/// The waiting panel's facts (mockup "Security prompt").
+pub const FACT_SELECTION: &str = "Selection";
+pub const FACT_LOCKER_CHOICE: &str = "Locker choice";
+
+/// "8 items from the review · 6 pre-selected by Purge, 2 ticked by you": the plan's scope and
+/// who selected it (DESIGN_1_0 step 9: name the selection origin, never "safe").
+pub fn selection_fact(c: &purge_rpc::methods::PlanCounts) -> String {
+    let n = c.items;
+    let noun = if n == 1 { "item" } else { "items" };
+    let mut origin = Vec::new();
+    if c.preselected > 0 {
+        origin.push(format!("{} pre-selected by Purge", c.preselected));
+    }
+    if c.ticked > 0 {
+        origin.push(format!("{} ticked by you", c.ticked));
+    }
+    if origin.is_empty() {
+        format!("{n} {noun} from the review")
+    } else {
+        format!("{n} {noun} from the review \u{b7} {}", origin.join(", "))
+    }
+}
+
+/// The holder choice the move was sent with.
+pub fn locker_choice(close: bool) -> &'static str {
+    if close {
+        "Close the listed holders"
+    } else {
+        "Schedule eligible locked files at restart"
+    }
+}
 
 pub fn attention_header(n: usize) -> String {
     format!("Items that need attention ({n})")

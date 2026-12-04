@@ -1245,17 +1245,6 @@ pub fn wrap_path(ui: &mut Ui, size: f32, text: &str, max: f32) -> Vec<String> {
     lines
 }
 
-/// Text in the monospaced face, wrapped as a path; returns the y under it.
-pub fn mono(ui: &mut Ui, size: f32, x: f32, y: f32, w: f32, text: &str) -> f32 {
-    let c = ui.pal.text;
-    let mut y = y;
-    for line in wrap_path(ui, size, text, w) {
-        ui.p.text(Face::Mono, size, x, y + size * 0.7, &line, c, w);
-        y += size * 1.4;
-    }
-    y
-}
-
 fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let pal = ui.pal;
     let pr = &m.programs;

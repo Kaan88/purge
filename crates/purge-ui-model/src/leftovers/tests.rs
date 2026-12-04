@@ -1343,6 +1343,12 @@ fn complete_result_names_moved_and_already_gone() {
     assert!(detail.contains("2 moved"));
     assert!(detail.contains("1 already gone"));
     assert!(
+        detail.ends_with(
+            ". The files are held for recovery. History shows their original locations."
+        ),
+        "the receipt says where the moved files are: {detail}"
+    );
+    assert!(
         model
             .restore_point_text()
             .expect("a restore point")
@@ -1634,6 +1640,7 @@ fn weak_matches_are_hidden_counted_and_unticked_when_hidden_again() {
 
     model.toggle_weak();
     assert_eq!(model.rows().len(), 3);
+    assert_eq!(model.weak_button_text(), "Hide weak matches");
     model.set_checked(&id(2), true);
     model.toggle_weak();
     assert!(!checked(&model, 2), "hiding weak matches unticks them");

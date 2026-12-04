@@ -1,127 +1,43 @@
-//! The Uninstall page, drawn from `purge-ui-model`'s [`UninstallPageView`] (UI-FLOW): the
-//! program and its route, the exact command, the five steps, the quiet and restore-point choices,
-//! the bars with their actions, and the card of the next queued program. D2 lays the same run out
-//! as one flow: the steps in a strip across the page, the step that runs in a card of its own, and
-//! the review of the leftovers on the same page once the scan is in.
+//! The Uninstall page (DESIGN_1_0 "An uninstall, end to end" and plan step 4; mockup rev 4
+//! `uninstall()`), drawn from `purge-ui-model`'s [`UninstallPageView`]: nothing running (the idle
+//! card), the run (its header with the queue's actions, the stepper, the command, the live log,
+//! the queue and the safety net), and from the scan on the leftovers review, the holder choice,
+//! the security prompt's wait and the receipt (`screens::leftovers`). The page changes in place
+//! between its stages (DECISIONS 2026-12-04: no slide).
 
-use mdshared_ui::gfx::{Face, Rect, Wrap};
+use mdshared_ui::gfx::{Face, Rect, Rgb, Wrap};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
-use mdshared_ui::slider::draw_spinner;
+use mdshared_ui::stepper::{self, State, Step, Words};
 use purge_ui_model::leftovers::LeftoversPhase;
 use purge_ui_model::pipeline::page::{Bar, BarClose, UninstallPageView};
-use purge_ui_model::pipeline::{NoticeKind, StepState, UninstallStep};
+use purge_ui_model::pipeline::queue::{QueueRow, QueueState};
+use purge_ui_model::pipeline::safety::{self, SafetyState};
+use purge_ui_model::pipeline::stages::{self, ReviewStage, Stage, StageGlyph, StageState};
+use purge_ui_model::pipeline::{LogEntry, NoticeKind, StepState, UninstallStep, strings};
 
 use crate::model::Model;
-use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id, ok_ink};
-use crate::view::{DD_RESTORE, View};
-
-const STEP_H: f32 = 58.0;
+use crate::tk::tk16;
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id};
+use crate::view::View;
 
 /// What the idle page says an uninstall does (DESIGN_1_0, "Where everything lives", Uninstall).
 pub const IDLE_TEXT: &str = "Purge records the program, runs its own uninstaller, checks that it is gone, then scans for what it left.";
 /// How many buttons a bar may have: its buttons' ids are `BarButton_{bar * BAR_BUTTONS + k + 1}`.
 pub const BAR_BUTTONS: u32 = 8;
 
-/// The mark of a step: in the list of D0 and in the strip of D2.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mark {
-    Done,
-    Busy,
-    /// The flow waits for the user here (D2's review).
-    Yours,
-    Waiting,
-    Warning,
-    Failed,
-    Skipped,
-}
-
-impl Mark {
-    fn of(state: StepState) -> Mark {
-        match state {
-            StepState::Done => Mark::Done,
-            StepState::Active => Mark::Busy,
-            StepState::Pending => Mark::Waiting,
-            StepState::Warning => Mark::Warning,
-            StepState::Failed => Mark::Failed,
-            // M4 F1: a forced removal's uninstaller and check, not done on purpose.
-            StepState::Skipped => Mark::Skipped,
-        }
-    }
-
-    fn word(self) -> &'static str {
-        match self {
-            Mark::Done => "Done",
-            Mark::Busy => "Running",
-            Mark::Yours => "Your turn",
-            Mark::Waiting => "Waiting",
-            Mark::Warning => "Done, with a warning",
-            Mark::Failed => "Failed",
-            Mark::Skipped => "Skipped",
-        }
-    }
-}
-
-/// `key` tells apart the marks drawn at once (the spinner animates by it).
-fn mark(ui: &mut Ui, mark: Mark, cx: f32, cy: f32, number: usize, key: u32) {
-    let pal = ui.pal;
-    let r = Rect::new(cx - 11.0, cy - 11.0, 22.0, 22.0);
-    match mark {
-        Mark::Done => {
-            if ui.hc {
-                ui.p.ring(cx, cy, 10.0, 1.5, pal.text, 1.0);
-                ui.p.icon(glyph::CHECK, 12.0, cx, cy, pal.text);
-            } else {
-                ui.p.rbox(r, 11.0, ok_ink(&pal));
-                ui.p.icon(glyph::CHECK, 12.0, cx, cy, pal.page);
-            }
-        }
-        Mark::Busy => {
-            draw_spinner(
-                ui.p,
-                &pal,
-                ui.cx.anim(),
-                Id("StepSpinner", key),
-                cx,
-                cy,
-                9.5,
-            );
-        }
-        Mark::Yours => {
-            if ui.hc {
-                ui.p.ring(cx, cy, 10.0, 2.5, pal.text, 1.0);
-                ui.p.text_center(Face::Semibold, 11.5, r, &number.to_string(), pal.text);
-            } else {
-                ui.p.rbox(r, 11.0, pal.accent);
-                ui.p.text_center(Face::Semibold, 11.5, r, &number.to_string(), pal.on_accent);
-            }
-        }
-        Mark::Waiting => {
-            ui.p.ring(cx, cy, 10.0, 1.25, pal.faint, 1.0);
-            ui.p.text_center(Face::Ui, 11.5, r, &number.to_string(), pal.muted);
-        }
-        Mark::Warning | Mark::Failed => {
-            let (g, ink) = if mark == Mark::Warning {
-                (
-                    glyph::WARN,
-                    mdshared_ui::infobar::severity_colors(Severity::Warning, &pal).ink,
-                )
-            } else {
-                (
-                    glyph::CLOSE,
-                    mdshared_ui::infobar::severity_colors(Severity::Error, &pal).ink,
-                )
-            };
-            let ink = if ui.hc { pal.text } else { ink };
-            ui.p.ring(cx, cy, 10.0, 1.5, ink, 1.0);
-            ui.p.icon(g, 12.0, cx, cy, ink);
-        }
-        Mark::Skipped => {
-            ui.p.ring(cx, cy, 10.0, 1.25, pal.faint, 1.0);
-            ui.p.icon(glyph::MINUS, 11.0, cx, cy, pal.muted);
-        }
-    }
-}
+/// The gap between the page's cards (mockup `.split` gap 14).
+const GAP: f32 = 14.0;
+/// The run's right column (mockup `grid-template-columns: minmax(0,1fr) 300px`).
+const SIDE_W: f32 = 300.0;
+/// A card's padding (mockup `.card` 14 / 16).
+const PAD_Y: f32 = 14.0;
+const PAD_X: f32 = 16.0;
+/// The log's time column and its gap (mockup `.log li` 64 | 1fr, gap 10).
+const LOG_TIME_W: f32 = 64.0;
+const LOG_GAP: f32 = 10.0;
+/// A log line's height (mono 12/18).
+const LOG_LINE: f32 = 18.0;
 
 fn severity(kind: NoticeKind) -> Severity {
     match kind {
@@ -161,21 +77,23 @@ fn bars(ui: &mut Ui, bars: &[Bar], x: f32, mut y: f32, w: f32) -> f32 {
     y
 }
 
-/// The share of the run that is through, for the bars and the ring.
-fn fraction(v: &UninstallPageView) -> f32 {
-    let done = v
-        .steps
-        .iter()
-        .map(|s| match s.state {
-            StepState::Done | StepState::Warning | StepState::Failed | StepState::Skipped => 1.0,
-            StepState::Active => 0.5,
-            StepState::Pending => 0.0,
-        })
-        .sum::<f32>();
-    done / v.steps.len().max(1) as f32
+// ---- where the page is -------------------------------------------------------------------------
+
+/// The flow's stages after the run's steps: 1 to `steps` for the step reached, then the review,
+/// its result, and the end when the scan went nowhere.
+fn at_review(steps: usize) -> usize {
+    steps + 1
 }
 
-/// The step the stepper names now: the active one, else the last one reached.
+fn at_result(steps: usize) -> usize {
+    steps + 2
+}
+
+fn at_end(steps: usize) -> usize {
+    steps + 3
+}
+
+/// The step the run is at: the active one, else the last one reached.
 fn current(v: &UninstallPageView) -> usize {
     v.steps
         .iter()
@@ -184,477 +102,1020 @@ fn current(v: &UninstallPageView) -> usize {
         .unwrap_or(0)
 }
 
-pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
-    if ui.look.flow {
-        return flow(ui, m, v, content);
+/// Where the flow is: 0 with nothing started, then as [`at_review`] says.
+fn stage(m: &Model) -> usize {
+    let page = &m.flow.page;
+    if page.target().is_none() {
+        return 0;
     }
-    let pal = ui.pal;
+    let pv = page.view(m.flow_env());
+    let n = pv.steps.len();
+    if !page.ready() || page.is_busy() {
+        return 1 + current(&pv);
+    }
+    match m.flow.leftovers.phase() {
+        LeftoversPhase::Scanning | LeftoversPhase::Review | LeftoversPhase::Waiting => at_review(n),
+        LeftoversPhase::Result | LeftoversPhase::Undone | LeftoversPhase::Interrupted => {
+            at_result(n)
+        }
+        LeftoversPhase::Empty => at_end(n),
+    }
+}
+
+/// The last stage of the stepper: the leftovers review.
+fn review_stage(m: &Model) -> ReviewStage {
+    if !m.flow.page.ready() || m.flow.page.is_busy() {
+        return ReviewStage::NotYet;
+    }
+    let l = &m.flow.leftovers;
+    match l.phase() {
+        LeftoversPhase::Scanning | LeftoversPhase::Review | LeftoversPhase::Waiting => {
+            ReviewStage::Reviewing
+        }
+        LeftoversPhase::Result | LeftoversPhase::Undone => ReviewStage::Done,
+        LeftoversPhase::Interrupted => ReviewStage::Skipped,
+        LeftoversPhase::Empty if l.review_skipped() => ReviewStage::Skipped,
+        LeftoversPhase::Empty => ReviewStage::NotYet,
+    }
+}
+
+// ---- the page ----------------------------------------------------------------------------------
+
+pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let lk = ui.look;
     let pv = m.flow.page.view(m.flow_env());
     let left = content.x + lk.margin;
     let right = content.right() - lk.margin;
     let w = right - left;
-
+    let st = stage(m);
+    stamp(ui, m, v, &pv);
     let y = content.y + super::HEAD_CY;
-    heading(ui, m, &pv, left, right, y, true);
 
-    let fy = footer(ui, content, pv.footer);
-    // The sample data's notice is the status strip's (`screens::status_strip`).
-    let mut y = content.y + super::BODY_TOP;
-    y = bars(ui, &m.flow_bars(), left, y, w);
-    if pv.empty {
-        nothing_card(ui, left, y, w, pv.footer);
+    // Nothing started: the header, any bar, and the idle card (DESIGN_1_0, "Where everything
+    // lives", Uninstall; mockup scene Empty): no stepper.
+    if st == 0 {
+        ui.heading(left, y, m.page.title(), id("SubtitleText"), &pv.subtitle, w);
+        ui.say_whole(&pv.subtitle);
+        let y = bars(ui, &m.flow_bars(), left, content.y + super::BODY_TOP, w);
+        let y = y + (0.06 * ui.size.1).round();
+        idle_card(ui, left, right, y, IDLE_TEXT);
         return;
     }
-
-    // The whole run's progress.
-    let f = fraction(&pv);
-    let at = current(&pv);
-    let status = pv.steps.get(at).map_or("", |s| s.title).to_string();
-    if lk.hero {
-        // D3: the run as one ring, with the program and the step beside it.
-        let hero = Rect::new(left, y, w, 112.0);
-        ui.card(hero);
-        let (rcx, rcy, rr) = (hero.x + 64.0, hero.cy(), 36.0);
-        let ink = if ui.hc { pal.text } else { pal.accent };
-        ui.ring_gauge(rcx, rcy, rr, f, &format!("{:.0}%", f * 100.0), ink);
-        let ring = Rect::new(rcx - rr, rcy - rr, rr * 2.0, rr * 2.0);
-        ui.reg(
-            id("OverallProgress"),
-            ring,
-            Role::Progress(Some(f)),
-            "Uninstall progress",
-            false,
-        );
-        let tx = hero.x + 124.0;
-        let tw = hero.right() - 24.0 - tx;
-        let caption = format!("STEP {} OF {}", at + 1, pv.steps.len());
-        ui.p.text(
-            Face::Semibold,
-            11.0,
-            tx,
-            hero.y + 26.0,
-            &caption,
-            pal.muted,
-            tw,
-        );
-        let s = ui.p.elide(Face::Semibold, 20.0, &status, tw);
-        ui.text(
-            id("ProgressText"),
-            Face::Semibold,
-            20.0,
-            tx,
-            hero.y + 52.0,
-            &s,
-            pal.text,
-            tw,
-        );
-        ui.say_whole(&status);
-        ui.tile(
-            Rect::new(tx, hero.y + 74.0, 22.0, 22.0),
-            &pv.program_name,
-            "",
-        );
-        let name = ui.p.elide(Face::Ui, 13.0, &pv.program_name, tw * 0.5);
-        ui.text(
-            id("ProgramNameText"),
-            Face::Ui,
-            13.0,
-            tx + 30.0,
-            hero.y + 85.0,
-            &name,
-            pal.text,
-            tw * 0.5,
-        );
-        ui.say_whole(&pv.program_name);
-        y += hero.h + 16.0;
-    } else {
-        let size = if lk.soft { 15.0 } else { 13.0 };
-        let face = if lk.soft { Face::Semibold } else { Face::Ui };
-        let s = ui.p.elide(face, size, &status, w - 60.0);
-        ui.text(
-            id("ProgressText"),
-            face,
-            size,
-            left,
-            y + 8.0,
-            &s,
-            pal.text,
-            w - 60.0,
-        );
-        ui.p.text_right(
-            Face::Ui,
-            12.0,
-            right,
-            y + 8.0,
-            &format!("{:.0}%", f * 100.0),
-            pal.muted,
-        );
-        ui.progress(
-            id("OverallProgress"),
-            Rect::new(left, y + 24.0, w, 4.0),
-            Some(f),
-            "Uninstall progress",
-        );
-        y += 44.0;
+    let n = pv.steps.len();
+    let phase = m.flow.leftovers.phase();
+    // From the review on, the page is the leftovers review and what follows it (mockup `review`,
+    // the holder choice, the security prompt, the receipt); while the scan is read the run's
+    // page stays, with the stepper.
+    if (st == at_review(n) && phase != LeftoversPhase::Scanning) || st >= at_result(n) {
+        let top = super::leftovers::header(ui, m, v, &pv, left, right, y);
+        let area = Rect::new(content.x, top, content.w, content.bottom() - top);
+        super::leftovers::body(ui, m, v, area);
+        return;
     }
-
+    let top = run_header(ui, m, &pv, left, right, y);
+    let mut y = stepper_card(ui, m, v, &pv, left, top, w) + GAP;
+    if st == at_review(n) {
+        // The scan is read: its progress under the stepper.
+        let area = Rect::new(content.x, y, content.w, content.bottom() - y);
+        super::leftovers::body(ui, m, v, area);
+        return;
+    }
+    y = bars(ui, &m.flow_bars(), left, y, w);
     if let Some(h) = next_card(ui, &pv, left, y, w) {
         y += h + 12.0;
     }
-    if let Some(h) = running_card(ui, &pv, left, y, w) {
-        y += h + 12.0;
-    }
-
-    // The program and its steps at the left, the choices at the right.
-    let side_w = 330.0_f32.min(w * 0.36);
-    // The command is shown in full: a long one grows the head of the card.
-    let extra = command_extra(ui, &pv, w - side_w - 16.0 - 36.0);
-    let head_h = if lk.hero { 60.0 } else { 112.0 } + extra;
-    // M5-UI: the watch line under the stepper.
-    let trace_h = if pv.trace_text.is_some() {
-        TRACE_H
-    } else {
-        0.0
-    };
-    let main = Rect::new(
-        left,
-        y,
-        w - side_w - 16.0,
-        (head_h + pv.steps.len() as f32 * STEP_H + trace_h + 12.0).min(fy - 12.0 - y),
-    );
-    ui.card(main);
-    let old = ui.clip(main.inset(1.0));
-    let x = main.x + 18.0;
-    let mw = main.w - 36.0;
-    let mut hy = main.y + 22.0;
-    if !lk.hero {
-        ui.tile(
-            Rect::new(x, main.y + 16.0, 36.0, 36.0),
-            &pv.program_name,
-            "",
-        );
-        let name =
-            ui.p.elide(Face::Semibold, 15.0, &pv.program_name, mw - 48.0);
-        ui.text(
-            id("ProgramNameText"),
-            Face::Semibold,
-            15.0,
-            x + 48.0,
-            main.y + 25.0,
-            &name,
-            pal.text,
-            mw - 48.0,
-        );
-        ui.say_whole(&pv.program_name);
-        let rd = ui.p.elide(Face::Ui, 12.0, &pv.route_detail, mw - 48.0);
-        ui.text(
-            id("RouteDetailText"),
-            Face::Ui,
-            12.0,
-            x + 48.0,
-            main.y + 44.0,
-            &rd,
-            pal.muted,
-            mw - 48.0,
-        );
-        ui.say_whole(&pv.route_detail);
-        hy = main.y + 70.0;
-    }
-    command_lines(ui, &pv, x, hy, mw);
-    ui.divider(x, main.y + head_h - 12.0, mw);
-    steps(
+    run_view(
         ui,
+        m,
+        v,
         &pv,
-        Rect::new(x, main.y + head_h, mw, pv.steps.len() as f32 * STEP_H),
+        Rect::new(left, y, w, content.bottom() - 12.0 - y),
     );
-    if let Some(text) = &pv.trace_text {
-        let ty = main.y + head_h + pv.steps.len() as f32 * STEP_H + 4.0;
-        trace_line(ui, x, ty, mw, text);
-    }
-    ui.p.restore(old);
-
-    side_card(ui, m, v, &pv, Rect::new(right - side_w, y, side_w, main.h));
 }
 
-/// The title, and at its right the route chip.
-/// The page's title and summary, and the route chip at `edge` (left out with `chip` false: the
-/// idle page's header is the title and "Nothing is running" only).
-#[allow(clippy::too_many_arguments)] // a place and what to show
-fn heading(
+/// What the page stamps from the model each frame (the model has no clock).
+fn stamp(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView) {
+    let s = &mut v.run;
+    let c = m.flow.page.controller();
+    let log = c.log();
+    if s.program != pv.program_name || log.len() < s.log.len() {
+        let feed_view = s.feed.view();
+        *s = crate::view::RunStamps::new();
+        s.feed.set_view(feed_view);
+        s.program = pv.program_name.clone();
+    }
+    let (now_s, now_m) = crate::clock::time_of_day();
+    while s.log.len() < log.len() {
+        s.log.push(now_s.clone());
+    }
+    let state = |step| {
+        pv.steps
+            .iter()
+            .find(|r| r.step == step)
+            .map(|r| r.state)
+            .unwrap_or(StepState::Pending)
+    };
+    let now = ui.cx.now();
+    match (state(UninstallStep::Run), s.run_since) {
+        (StepState::Active, None) => s.run_since = Some(now),
+        (StepState::Active, Some(_)) => {}
+        (_, Some(_)) => s.run_since = None,
+        _ => {}
+    }
+    if s.gone_at.is_none() && state(UninstallStep::CheckGone) == StepState::Done {
+        s.gone_at = Some(now_m.clone());
+    }
+    match (state(UninstallStep::FindLeftovers), s.scan_since) {
+        (StepState::Active, None) => s.scan_since = Some(now),
+        (StepState::Done, Some(t)) if s.scan_took.is_none() => {
+            s.scan_took = Some(now.duration_since(t).as_secs_f32());
+        }
+        _ => {}
+    }
+    let l = &m.flow.leftovers;
+    if s.restore_at.is_none()
+        && l.phase() == LeftoversPhase::Result
+        && l.program_name() == s.program
+        && matches!(
+            l.restore_outcome(),
+            Some(purge_model::exec::session::RestorePointOutcome::Created { .. })
+        )
+    {
+        s.restore_at = Some(now_m);
+    }
+}
+
+/// The program's tile, its initial on its colour (the toolkit's avatar is TK-19's seam on
+/// Programs; here the model's initial and colour).
+fn program_tile(ui: &mut Ui, r: Rect, pv: &UninstallPageView) {
+    let pal = ui.pal;
+    let initial = if pv.initial.is_empty() {
+        "?"
+    } else {
+        pv.initial.as_str()
+    };
+    if ui.hc {
+        ui.p.frame(r, r.w * 0.23, pal.page, pal.text);
+        ui.p.text_center(Face::Semibold, r.w * 0.45, r, initial, pal.text);
+    } else {
+        let colours = purge_ui_model::programs::row::TILE_COLORS;
+        let colour: Rgb = colours[pv.tile % colours.len()];
+        ui.p.rbox(r, r.w * 0.23, colour);
+        ui.p.text_center(Face::Semibold, r.w * 0.45, r, initial, [255, 255, 255]);
+    }
+}
+
+/// A page header with the program's tile (mockup `head(title, sub, actions, app)`): the 40 DIP
+/// tile, the title (`title_id`) and the subtitle on its baseline, the actions at the right (they
+/// go to a row of their own before they would clip). Returns the y under it.
+#[allow(clippy::too_many_arguments)] // a place, the words and the actions
+pub fn tile_header(
+    ui: &mut Ui,
+    pv: &UninstallPageView,
+    title_id: Id,
+    title: &str,
+    subtitle: &str,
+    left: f32,
+    right: f32,
+    cy: f32,
+    actions: &[(Id, &str, Style, Option<&str>, bool)],
+) -> f32 {
+    let pal = ui.pal;
+    let h1 = ui.look.h1;
+    let tile = Rect::new(left, cy - 20.0, 40.0, 40.0);
+    program_tile(ui, tile, pv);
+    let x = left + 40.0 + 12.0;
+    let mut widths = 0.0;
+    for a in actions {
+        widths += ui.button_w(a.1, a.3) + 8.0;
+    }
+    let tw = ui.p.measure(Face::Semibold, h1, title);
+    let sw = ui.p.measure(Face::Ui, 13.0, subtitle);
+    // The actions wrap under the header before the title and subtitle would be cut.
+    let mut wrap = !actions.is_empty() && x + tw + 14.0 + sw.min(260.0) + 16.0 + widths > right;
+    let edge = |wrap: bool| {
+        if wrap || actions.is_empty() {
+            right
+        } else {
+            right - widths - 8.0
+        }
+    };
+    let title_w = |wrap: bool| tw.min(edge(wrap) - x);
+    // A subtitle that does not fit on the title's baseline goes to a line of its own under the
+    // title (left of any wrapped actions) rather than being cut short (compact width, a long
+    // program name).
+    let mut below = !subtitle.is_empty() && x + title_w(wrap) + 14.0 + sw > edge(wrap);
+    if below && !actions.is_empty() {
+        wrap = true;
+        below = x + title_w(wrap) + 14.0 + sw > edge(wrap);
+    }
+    let edge = edge(wrap);
+    let shown = ui.p.elide(Face::Semibold, h1, title, edge - x);
+    let drawn =
+        ui.p.text(Face::Semibold, h1, x, cy, &shown, pal.text, edge - x);
+    ui.reg(
+        title_id,
+        Rect::new(x, cy - h1 * 0.7, drawn.max(1.0), h1 * 1.4),
+        Role::Text,
+        title,
+        false,
+    );
+    let row_cy = cy + 26.0 + BUTTON_H / 2.0;
+    if !subtitle.is_empty() {
+        let (sx, sy, room) = if below {
+            let room = if wrap {
+                right - widths - 8.0 - 12.0 - x
+            } else {
+                right - x
+            };
+            (x, row_cy, room.max(0.0))
+        } else {
+            (
+                x + drawn + 14.0,
+                cy + h1 * 0.2,
+                (edge - x - drawn - 14.0).max(0.0),
+            )
+        };
+        let s = ui.p.elide(Face::Ui, 13.0, subtitle, room);
+        ui.text(
+            id("SubtitleText"),
+            Face::Ui,
+            13.0,
+            sx,
+            sy,
+            &s,
+            pal.muted,
+            room,
+        );
+        ui.say_whole(subtitle);
+    }
+    if wrap {
+        ui.buttons_right(right, cy + 26.0, actions);
+        cy + 26.0 + BUTTON_H
+    } else if below {
+        row_cy + 10.0
+    } else {
+        if !actions.is_empty() {
+            ui.buttons_right(right, cy - BUTTON_H / 2.0, actions);
+        }
+        cy + 20.0
+    }
+}
+
+/// The run's header (mockup `running`): "Uninstalling Mozilla Firefox", "2 of 3 in the queue ·
+/// one admin prompt this run", and the queue's actions while programs wait after this one.
+fn run_header(
     ui: &mut Ui,
     m: &Model,
     pv: &UninstallPageView,
     left: f32,
-    edge: f32,
-    y: f32,
-    chip: bool,
-) {
-    if !chip {
-        ui.heading(
-            left,
-            y,
-            m.page.title(),
-            id("SubtitleText"),
-            &pv.subtitle,
-            edge - left,
-        );
-        ui.say_whole(&pv.subtitle);
-        return;
+    right: f32,
+    cy: f32,
+) -> f32 {
+    let page = &m.flow.page;
+    let c = page.controller();
+    let name = if pv.program_name.is_empty() {
+        "the program"
+    } else {
+        pv.program_name.as_str()
+    };
+    let title = if page.is_forcing() {
+        format!("Force removing {name}")
+    } else {
+        format!("Uninstalling {name}")
+    };
+    let q = page.queue();
+    let position = q.is_batch().then(|| (q.position(), q.count()));
+    let elevated = c.launch_state() == Some(purge_ui_model::pipeline::LaunchState::Started);
+    let subtitle = strings::run_subtitle(position, page.queue_cancelled(), elevated);
+    let waiting = !q.rest().is_empty();
+    let pause = if page.queue_paused() {
+        (strings::RESUME_QUEUE, glyph::PLAY)
+    } else {
+        (strings::PAUSE_QUEUE, glyph::PAUSE)
+    };
+    let mut actions = Vec::new();
+    if waiting {
+        actions.push((
+            id("PauseQueueButton"),
+            pause.0,
+            Style::Standard,
+            Some(pause.1),
+            true,
+        ));
+        actions.push((
+            id("CancelRemainingButton"),
+            strings::CANCEL_REMAINING,
+            Style::Subtle,
+            None,
+            true,
+        ));
     }
-    let route = if pv.route_chip {
-        pv.route_text
-    } else {
-        "Waiting"
-    };
-    let tone = if pv.route_chip {
-        Tone::Accent
-    } else {
-        Tone::Neutral
-    };
-    let cw = ui.chip_w(route);
-    ui.heading(
+    let bottom = tile_header(
+        ui,
+        pv,
+        id("ProgramNameText"),
+        &title,
+        &subtitle,
         left,
-        y,
-        m.page.title(),
-        id("SubtitleText"),
-        &pv.subtitle,
-        edge - cw - 16.0 - left,
+        right,
+        cy,
+        &actions,
     );
-    ui.say_whole(&pv.subtitle);
-    ui.chip(edge - cw, y, route, tone);
-    ui.reg(
-        id("RouteText"),
-        Rect::new(edge - cw, y - 10.0, cw, 20.0),
-        Role::Text,
-        route,
-        false,
-    );
-}
-
-/// The height of one line of the command's text.
-fn command_line_h(ui: &mut Ui, w: f32) -> f32 {
-    ui.p.paragraph_height(Face::Mono, 12.0, w, "C")
-}
-
-/// How much taller than one line the command is, wrapped `w` wide: what its card grows by.
-fn command_extra(ui: &mut Ui, pv: &UninstallPageView, w: f32) -> f32 {
-    let Some(command) = &pv.command else {
-        return 0.0;
-    };
-    let one = command_line_h(ui, w);
-    let all =
-        ui.p.paragraph_height_wrapped(Face::Mono, 12.0, w, command, Wrap::Anywhere);
-    (all - one).max(0.0)
-}
-
-/// The exact command, in full (wrapped anywhere: a path has no spaces to break at), and its
-/// signer under it. `y` is the middle of the command's first line; the card leaves
-/// [`command_extra`] for the lines after it.
-fn command_lines(ui: &mut Ui, pv: &UninstallPageView, x: f32, y: f32, w: f32) {
-    let pal = ui.pal;
-    // Before the record step there is no command yet: the route line above says why.
-    let Some(command) = &pv.command else {
-        return;
-    };
-    let one = command_line_h(ui, w);
-    let top = y - one / 2.0;
-    let h = ui.p.paragraph_wrapped(
-        Face::Mono,
-        12.0,
-        x,
-        top,
-        w,
-        command,
-        pal.text,
-        Wrap::Anywhere,
-    );
-    ui.reg(
-        id("CommandText"),
-        Rect::new(x, top, w, h.max(one)),
-        Role::Text,
-        command,
-        false,
-    );
-    let extra = (h - one).max(0.0);
-    let s = ui.p.elide(Face::Ui, 12.0, &pv.signer, w);
-    ui.text(
-        id("SignerText"),
-        Face::Ui,
-        12.0,
-        x,
-        y + 18.0 + extra,
-        &s,
-        pal.muted,
-        w,
-    );
-    ui.say_whole(&pv.signer);
-}
-
-/// M5-UI: the height the watch line takes.
-const TRACE_H: f32 = 22.0;
-
-/// M5-UI: the watch of the uninstaller, one line (Text `TraceStatusText`) at `y`.
-fn trace_line(ui: &mut Ui, x: f32, y: f32, w: f32, text: &str) {
-    let pal = ui.pal;
-    let shown = ui.p.elide(Face::Ui, 12.0, text, w - 20.0);
-    ui.p.icon(glyph::INFO, 12.0, x + 6.0, y + 8.0, pal.muted);
-    ui.text(
-        id("TraceStatusText"),
-        Face::Ui,
-        12.0,
-        x + 20.0,
-        y + 8.0,
-        &shown,
-        pal.muted,
-        w - 20.0,
-    );
-    ui.say_whole(text);
-}
-
-/// The stepper: each step a Text `Step_n` named "n. Title: Word. Detail".
-fn steps(ui: &mut Ui, pv: &UninstallPageView, host: Rect) {
-    let pal = ui.pal;
-    let at = current(pv);
-    let status = pv.steps.get(at).map_or("", |s| s.title).to_string();
-    ui.reg(id("StepperHost"), host, Role::Text, &status, false);
-    let (x, mw) = (host.x, host.w);
-    if ui.look.soft
-        && !ui.hc
-        && let Some(i) = pv.steps.iter().position(|s| s.state == StepState::Active)
+    // The program's name alone, as before (the rig reads it).
+    if let Some(ctl) = ui
+        .ctls
+        .iter_mut()
+        .rev()
+        .find(|c| c.id == id("ProgramNameText"))
     {
-        // D1: the step that runs stands on a tint of the accent.
-        let fill = mdshared_ui::gfx::mix(ui.card_fill(), pal.accent, 0.12);
-        let top = host.y + i as f32 * STEP_H;
-        ui.p.rbox(
-            Rect::new(x - 8.0, top - 5.0, mw + 16.0, STEP_H - 2.0),
-            8.0,
-            fill,
-        );
+        ctl.label = pv.program_name.clone();
     }
-    let n = pv.steps.len();
-    for (i, step) in pv.steps.iter().enumerate() {
-        let top = host.y + i as f32 * STEP_H;
-        let (cx, cy) = (x + 13.0, top + 15.0);
-        let done_ink = ok_ink(&pal);
-        if i + 1 < n {
-            let c = if step.state == StepState::Done {
-                done_ink
-            } else {
-                pal.line
-            };
-            ui.p.fill(Rect::new(cx - 1.0, cy + 13.0, 2.0, STEP_H - 26.0), c);
-        }
-        let mk = Mark::of(step.state);
-        mark(ui, mk, cx, cy, i + 1, 0);
-        let word = mk.word();
-        let word_ink = match step.state {
-            StepState::Done => done_ink,
-            StepState::Active => pal.accent,
-            StepState::Pending => pal.faint,
-            StepState::Warning | StepState::Failed => pal.text,
-            StepState::Skipped => pal.muted,
-        };
-        let ww = ui.p.text_right(
-            Face::Ui,
-            12.0,
-            x + mw,
-            cy,
-            word,
-            if ui.hc { pal.text } else { word_ink },
+    bottom.max(cy + 20.0) + 10.0
+}
+
+fn state_of(s: StageState) -> State {
+    match s {
+        StageState::Done => State::Done,
+        StageState::Busy => State::Busy,
+        StageState::Current => State::Current,
+        StageState::Pending => State::Pending,
+        StageState::Warning => State::Warning,
+        StageState::Failed => State::Failed,
+        StageState::Skipped => State::Skipped,
+    }
+}
+
+fn glyph_of(g: StageGlyph) -> &'static str {
+    match g {
+        StageGlyph::Save => glyph::SAVE,
+        StageGlyph::Box => glyph::BOX,
+        StageGlyph::Play => glyph::PLAY,
+        StageGlyph::View => glyph::VIEW,
+        StageGlyph::Search => glyph::SEARCH,
+        StageGlyph::Shield => glyph::SHIELD,
+    }
+}
+
+/// The stages and what each one's line says: the model's detail, the uninstaller's elapsed time
+/// while it runs, or the state's word ("Pending"; TOOLKIT_ANSWERS TK-20 Q2's words, the
+/// toolkit's English ones).
+fn stage_lines(m: &Model, v: &View, pv: &UninstallPageView) -> (Vec<Stage>, Vec<String>) {
+    let page = &m.flow.page;
+    let c = page.controller();
+    let list = stages::stages(
+        pv,
+        page.is_forcing(),
+        c.quiet_available(),
+        c.signer().is_some_and(|s| !s.is_empty()),
+        review_stage(m),
+    );
+    let w = Words::ENGLISH;
+    let lines = list
+        .iter()
+        .map(|s| {
+            if s.state == StageState::Busy
+                && s.kind == stages::StageKind::Step(UninstallStep::Run)
+                && let Some(since) = v.run.run_since
+            {
+                let secs = since.elapsed().as_secs();
+                return format!("{:02}:{:02} elapsed", secs / 60, secs % 60);
+            }
+            // Recorded: how many entries it read (mockup "412 entries read").
+            if s.kind == stages::StageKind::Step(UninstallStep::Record)
+                && s.state == StageState::Done
+                && let Some(n) = c.recorded_entries()
+            {
+                return format!("{n} entries read");
+            }
+            s.detail
+                .clone()
+                .unwrap_or_else(|| w.sub_line(state_of(s.state)))
+        })
+        .collect();
+    (list, lines)
+}
+
+/// The stepper in its card (TK-20; mockup `.stepper`): six steps, or a forced removal's. A list
+/// (`StepperHost`) whose items `Step_1`... read "Uninstaller running, in progress" with the line
+/// under the label as the description; a finished step's name also carries its line (the rig
+/// reads an exit code there, DECISIONS step 4). The status line is announced once per change of
+/// step (`StepperStatus`, `a11y::live_text`). Returns the y under the card.
+fn stepper_card(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    pv: &UninstallPageView,
+    left: f32,
+    top: f32,
+    w: f32,
+) -> f32 {
+    let pal = ui.pal;
+    let (list, lines) = stage_lines(m, v, pv);
+    let steps: Vec<Step> = list
+        .iter()
+        .zip(&lines)
+        .map(|(s, line)| {
+            Step::new(s.label, state_of(s.state))
+                .detail(line)
+                .glyph(glyph_of(s.glyph))
+        })
+        .collect();
+    let widths = stepper::label_widths(ui.p, &steps);
+    let area = Rect::new(left + 8.0, top, w - 16.0, 0.0);
+    let layout = stepper::layout(area, &widths);
+    let card = Rect::new(left, top, w, layout.height() + 10.0);
+    ui.card(card);
+    stepper::draw_animated(
+        ui.p,
+        &pal,
+        ui.cx.anim(),
+        "uninstall-stepper",
+        &layout,
+        &steps,
+        stepper::Look::new(ui.hc),
+    );
+    // The busy ring turns by itself; the elapsed time needs a frame each second.
+    if v.run.run_since.is_some() {
+        let next = ui.cx.now() + std::time::Duration::from_millis(1000);
+        ui.cx.anim().wake_at(next);
+    }
+    let words = Words::ENGLISH;
+    ui.reg(
+        id("StepperHost"),
+        card,
+        Role::List,
+        "Uninstall steps",
+        false,
+    );
+    for (k, (s, step)) in list.iter().zip(&steps).enumerate() {
+        let r = layout.column(k).unwrap_or(card);
+        let mut name = stepper::item_label(step, &words);
+        let finished = matches!(
+            s.state,
+            StageState::Done | StageState::Warning | StageState::Failed | StageState::Skipped
         );
-        let tx = x + 38.0;
-        let tw = mw - 38.0 - ww - 12.0;
-        let (face, ink) = match step.state {
-            StepState::Active => (Face::Semibold, pal.text),
-            StepState::Pending | StepState::Skipped => (Face::Ui, pal.muted),
-            _ => (Face::Ui, pal.text),
-        };
-        ui.p.text(face, 14.0, tx, cy - 1.0, step.title, ink, tw);
-        let detail = step.detail.clone().unwrap_or_default();
-        let shown = ui.p.elide(Face::Ui, 12.0, &detail, tw);
-        ui.p.text(Face::Ui, 12.0, tx, cy + 18.0, &shown, pal.muted, tw);
-        let label = if detail.is_empty() {
-            format!("{}. {}: {word}.", i + 1, step.title)
-        } else {
-            format!("{}. {}: {word}. {detail}", i + 1, step.title)
-        };
+        if finished && let Some(d) = &s.detail {
+            name = format!("{name}. {d}");
+        }
         ui.reg(
-            Id("Step", i as u32 + 1),
-            Rect::new(x, top, mw, STEP_H),
-            Role::Text,
-            &label,
+            Id("Step", k as u32 + 1),
+            r,
+            Role::Entry("StepperHost"),
+            &name,
             false,
         );
-        if step.state == StepState::Active {
-            let bar = Rect::new(tx, cy + 31.0, tw.min(360.0), 3.0);
-            ui.progress(Id("StepProgress", 0), bar, None, step.title);
-        }
+        ui.describe(&lines[k]);
     }
+    if let Some(status) = stepper::status_text(&steps, &words) {
+        ui.reg(
+            id("StepperStatus"),
+            Rect::new(card.x, card.y, 1.0, 1.0),
+            Role::Live,
+            &status,
+            false,
+        );
+    }
+    card.bottom()
 }
 
-/// The line at the foot of the page. Returns where it begins.
-fn footer(ui: &mut Ui, content: Rect, text: &str) -> f32 {
-    let pal = ui.pal;
-    let left = content.x + ui.look.margin;
-    let w = content.w - 2.0 * ui.look.margin;
-    let fy = content.bottom() - 30.0;
-    ui.divider(content.x + 1.0, fy, content.w);
-    let shown = ui.p.elide(Face::Ui, 12.0, text, w);
-    ui.text(
-        id("FooterText"),
-        Face::Ui,
-        12.0,
-        left,
-        fy + 15.0,
-        &shown,
-        pal.muted,
-        w,
-    );
-    ui.say_whole(text);
-    fy
+// ---- the run -----------------------------------------------------------------------------------
+
+/// The run's body (mockup `running`): at the left the running notice, the command card and the
+/// log; at the right the queue and the safety net. One column when the page is too narrow for
+/// both (mockup container query `max-width: 640px`).
+fn run_view(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rect) {
+    let two = r.w >= 640.0;
+    let side_w = if two { SIDE_W } else { r.w };
+    let main_w = if two { r.w - SIDE_W - GAP } else { r.w };
+    let mut y = r.y;
+    if let Some(h) = running_notice(ui, pv, r.x, y, main_w) {
+        y += h + GAP;
+    }
+    y += command_card(ui, m, pv, Rect::new(r.x, y, main_w, 0.0)) + GAP;
+    let side_x = if two { r.right() - side_w } else { r.x };
+    let side_y = if two { r.y } else { y };
+    let rows = m.flow.page.queue_rows();
+    let mut sy = side_y;
+    if !rows.is_empty() {
+        sy += queue_card(ui, &rows, Rect::new(side_x, sy, side_w, 0.0)) + GAP;
+    }
+    sy += safety_card(ui, m, v, Rect::new(side_x, sy, side_w, 0.0)) + GAP;
+    let log_top = if two { y } else { sy };
+    let log_h = (r.bottom() - log_top).max(150.0);
+    log_card(ui, m, v, pv, Rect::new(r.x, log_top, main_w, log_h));
 }
 
-/// The card shown while nothing was started.
-fn nothing_card(ui: &mut Ui, left: f32, y: f32, w: f32, text: &str) {
+/// "Firefox is still open…" as the mockup's warn notice (`.notice.warn`, the window glyph), with
+/// Check again. Returns its height, when there is one.
+fn running_notice(ui: &mut Ui, pv: &UninstallPageView, x: f32, y: f32, w: f32) -> Option<f32> {
     let pal = ui.pal;
-    let cw = w.min(620.0);
-    let th = ui.p.paragraph_height(Face::Ui, 13.0, cw - 56.0, text);
-    let card = Rect::new(
-        left,
-        y,
-        cw,
-        28.0 + 24.0 + 10.0 + th + 16.0 + BUTTON_H + 28.0,
-    );
-    ui.card(card);
+    let running = pv.running.as_ref()?;
+    let c =
+        mdshared_ui::infobar::severity_colors_with(Severity::Warning, &pal, ui.hc, InfoFill::Fixed);
+    let bw = ui.small_button_w(strings::confirm::CHECK_AGAIN, None);
+    let tw = w - 12.0 - 26.0 - 12.0 - bw - 12.0;
+    let th =
+        ui.p.paragraph_height(Face::Ui, 13.0, tw, &running.text)
+            .max(18.0);
+    let r = Rect::new(x, y, w, (th + 18.0).max(44.0));
+    crate::paint::frame(ui.p, r, 5.0, c.fill, c.line);
+    let ink = if ui.hc { pal.text } else { c.ink };
+    ui.p.icon(glyph::WINDOW, 16.0, r.x + 20.0, r.y + 18.0, ink);
+    let tx = r.x + 12.0 + 26.0;
+    ui.p.paragraph(Face::Ui, 13.0, tx, r.y + 9.0, tw, &running.text, pal.text);
     ui.reg(
-        id("EmptyCard"),
-        card,
+        id("RunningText"),
+        Rect::new(tx, r.y + 9.0, tw, th),
         Role::Text,
-        "Nothing is running",
+        &running.text,
         false,
     );
-    let x = card.x + 28.0;
-    ui.p.icon(glyph::DELETE, 18.0, x + 9.0, card.y + 40.0, pal.muted);
-    ui.p.text(
-        Face::Semibold,
-        16.0,
-        x + 28.0,
-        card.y + 40.0,
-        "Nothing is running",
-        pal.text,
-        cw - 84.0,
-    );
-    let ty = ui.para(Face::Ui, 13.0, x, card.y + 62.0, cw - 56.0, text, pal.muted);
-    let bw = ui.button_w("Go to Programs", None);
     ui.button(
-        id("GoPrograms"),
-        Rect::new(x, ty + 16.0, bw, BUTTON_H),
-        "Go to Programs",
+        id("RecheckButton"),
+        Rect::new(r.right() - 12.0 - bw, r.cy() - 13.0, bw, 26.0),
+        strings::confirm::CHECK_AGAIN,
         Style::Standard,
         None,
-        true,
+        running.retry_enabled,
     );
+    if let Some(tip) = running.retry_tooltip {
+        ui.describe(tip);
+    }
+    Some(r.h)
+}
+
+/// "Command Purge is running" (mockup): the signer chip, the exact command once in a well
+/// (`CommandText`), the moving bar while the uninstaller runs, and the run's route and its own
+/// line under it. Returns its height.
+fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 {
+    let pal = ui.pal;
+    let c = m.flow.page.controller();
+    let run_row = pv.steps.iter().find(|s| s.step == UninstallStep::Run);
+    let run = run_row.map_or(StepState::Pending, |s| s.state);
+    let x = r.x + PAD_X;
+    let w = r.w - 2.0 * PAD_X;
+    let title = match run {
+        StepState::Active => "Command Purge is running",
+        StepState::Pending => "Command Purge will run",
+        _ => "Command Purge ran",
+    };
+    // The height first: the title row, the well, the bar, the line under it.
+    let well_w = w - 24.0;
+    let one = ui.p.paragraph_height(Face::Mono, 12.0, well_w, "C");
+    let command_h = match &pv.command {
+        Some(cmd) => {
+            ui.p.paragraph_height_wrapped(Face::Mono, 12.0, well_w, cmd, Wrap::Anywhere)
+                .max(one)
+        }
+        None => {
+            ui.p.paragraph_height(Face::Ui, 13.0, well_w, &pv.route_detail)
+        }
+    };
+    let well_h = command_h + 16.0;
+    let h = PAD_Y + 22.0 + 10.0 + well_h + 10.0 + 3.0 + 10.0 + 18.0 + PAD_Y;
+    let card = Rect::new(r.x, r.y, r.w, h);
+    ui.card(card);
+    let mut y = card.y + PAD_Y;
+    ui.text(
+        id("CommandTitle"),
+        Face::Semibold,
+        14.0,
+        x,
+        y + 11.0,
+        title,
+        pal.text,
+        w * 0.55,
+    );
+    // The signer, at the right of the title (mockup: "Signed by Mozilla Corporation").
+    let signed = c.signer().is_some_and(|s| !s.is_empty());
+    let (tone, g) = if signed {
+        (Tone::Good, glyph::SHIELD)
+    } else {
+        (Tone::Neutral, glyph::INFO)
+    };
+    // A long signer is cut short inside its chip (its whole name is the node's) rather than
+    // running past the card (compact width).
+    let room = (w - ui.p.measure(Face::Semibold, 14.0, title).min(w * 0.55) - 12.0).max(60.0);
+    let signer = if ui.chip_glyph_w(&pv.signer) > room {
+        let pad = ui.chip_glyph_w("");
+        ui.p.elide(Face::Ui, 11.5, &pv.signer, room - pad)
+    } else {
+        pv.signer.clone()
+    };
+    let cw = ui.chip_glyph_w(&signer);
+    ui.chip_glyph(x + w - cw, y + 11.0, &signer, tone, g);
+    ui.reg(
+        id("SignerText"),
+        Rect::new(x + w - cw, y + 1.0, cw, 20.0),
+        Role::Text,
+        &pv.signer,
+        false,
+    );
+    y += 22.0 + 10.0;
+    let well = Rect::new(x, y, w, well_h);
+    ui.well(well);
+    match &pv.command {
+        Some(cmd) => {
+            ui.p.paragraph_wrapped(
+                Face::Mono,
+                12.0,
+                well.x + 12.0,
+                well.y + 8.0,
+                well_w,
+                cmd,
+                pal.text,
+                Wrap::Anywhere,
+            );
+            ui.reg(
+                id("CommandText"),
+                Rect::new(well.x + 12.0, well.y + 8.0, well_w, command_h),
+                Role::Text,
+                cmd,
+                false,
+            );
+        }
+        None => {
+            // Before the record step there is no command yet: the route line says why.
+            ui.p.paragraph(
+                Face::Ui,
+                13.0,
+                well.x + 12.0,
+                well.y + 8.0,
+                well_w,
+                &pv.route_detail,
+                pal.muted,
+            );
+        }
+    }
+    y += well_h + 10.0;
+    // The mockup's `.prog`: 3 high, the accent moving over the track while the uninstaller runs.
+    let bar = Rect::new(x, y, w, 3.0);
+    if run == StepState::Active {
+        ui.progress(id("StepProgress"), bar, None, title);
+    } else {
+        ui.p.rbox(bar, 1.5, pal.hover);
+    }
+    y += 3.0 + 10.0;
+    // The route at the left (`RouteDetailText`), the Run step's own line at the right.
+    let mode = match (&pv.command, c.quiet()) {
+        (None, _) => "",
+        (Some(_), true) => " \u{b7} quiet uninstall",
+        (Some(_), false) => " \u{b7} interactive uninstall",
+    };
+    let route = if mode.is_empty() {
+        pv.route_detail.clone()
+    } else {
+        format!("{}{mode}", pv.route_detail.trim_end_matches('.'))
+    };
+    let detail = run_row.and_then(|s| s.detail.clone()).unwrap_or_default();
+    let dw = ui.p.measure(Face::Ui, 12.0, &detail).min(w * 0.5);
+    let rw = (w - dw - 16.0).max(40.0);
+    let shown = ui.p.elide(Face::Ui, 12.0, &route, rw);
+    ui.text(
+        id("RouteDetailText"),
+        Face::Ui,
+        12.0,
+        x,
+        y + 9.0,
+        &shown,
+        pal.muted,
+        rw,
+    );
+    ui.say_whole(&route);
+    ui.reg(
+        id("RouteText"),
+        Rect::new(x, y, 1.0, 18.0),
+        Role::Text,
+        pv.route_text,
+        false,
+    );
+    if !detail.is_empty() {
+        let d = ui.p.elide(Face::Ui, 12.0, &detail, dw);
+        ui.text(
+            id("RunStateText"),
+            Face::Ui,
+            12.0,
+            x + w - dw,
+            y + 9.0,
+            &d,
+            pal.muted,
+            dw + 2.0,
+        );
+        ui.say_whole(&detail);
+    }
+    h
+}
+
+/// "What it is doing" (mockup): the run's log, time-ordered, in a mono well with the time in
+/// the accent; it follows its end while the user is there (`feed`). Under it the watch's own
+/// summary (`TraceStatusText`), or where the lines come from.
+fn log_card(ui: &mut Ui, m: &Model, v: &mut View, pv: &UninstallPageView, r: Rect) {
+    let pal = ui.pal;
+    ui.card(r);
+    let x = r.x + PAD_X;
+    let w = r.w - 2.0 * PAD_X;
+    let mut y = r.y + PAD_Y;
+    ui.text(
+        id("RunLogTitle"),
+        Face::Semibold,
+        14.0,
+        x,
+        y + 11.0,
+        "What it is doing",
+        pal.text,
+        w * 0.6,
+    );
+    if m.flow.page.is_busy() {
+        let cw = ui.chip_w("live");
+        ui.chip(x + w - cw, y + 11.0, "live", Tone::Accent);
+    }
+    y += 22.0 + 10.0;
+    let foot_h = 18.0;
+    let well = Rect::new(x, y, w, (r.bottom() - PAD_Y - foot_h - 8.0 - y).max(40.0));
+    ui.well(well);
+    let c = m.flow.page.controller();
+    let log: &[LogEntry] = c.log();
+    let inner = Rect::new(well.x + 12.0, well.y + 8.0, well.w - 24.0, well.h - 16.0);
+    let text_w = (inner.w - LOG_TIME_W - LOG_GAP).max(40.0);
+    // The feed: one item per line, its height measured at this width.
+    let s = &mut v.run;
+    s.feed.set_view(inner.h);
+    if (s.feed_w - text_w).abs() > 0.5 {
+        s.feed.clear();
+        s.feed_w = text_w;
+    }
+    while s.feed.len() < log.len() {
+        let e = &log[s.feed.len()];
+        let h =
+            ui.p.paragraph_height_wrapped(Face::Mono, 12.0, text_w, &e.text, Wrap::Anywhere)
+                .max(LOG_LINE);
+        s.feed.push(h);
+    }
+    s.log_area = inner;
+    let old = ui.clip(inner);
+    ui.reg(id("RunLog"), inner, Role::List, "What it is doing", false);
+    if log.is_empty() {
+        ui.p.text(
+            Face::Ui,
+            12.5,
+            inner.x,
+            inner.y + 9.0,
+            "Nothing yet.",
+            pal.muted,
+            inner.w,
+        );
+    }
+    let time_ink = if ui.hc { pal.text } else { pal.accent };
+    for i in v.run.feed.visible() {
+        let Some(e) = log.get(i) else { continue };
+        let lr = v.run.feed.rect(inner, i);
+        let time = v.run.log.get(i).cloned().unwrap_or_default();
+        ui.p.text(
+            Face::Mono,
+            12.0,
+            lr.x,
+            lr.y + 9.0,
+            &time,
+            time_ink,
+            LOG_TIME_W,
+        );
+        // A gap (the watch off, events dropped) is marked in the quieter ink.
+        let ink = if e.gap { pal.muted } else { pal.text };
+        ui.p.paragraph_wrapped(
+            Face::Mono,
+            12.0,
+            lr.x + LOG_TIME_W + LOG_GAP,
+            lr.y,
+            text_w,
+            &e.text,
+            ink,
+            Wrap::Anywhere,
+        );
+        let said = format!("{time}, {}: {}", e.source.word(), e.text);
+        ui.reg(
+            Id("RunLogLine", i as u32 + 1),
+            crate::ui::within(lr, inner),
+            Role::Entry("RunLog"),
+            &said,
+            false,
+        );
+    }
+    ui.p.restore(old);
+    let (content, view, off) = (
+        v.run.feed.content() as f32,
+        inner.h,
+        v.run.feed.scroll() as f32,
+    );
+    if content > view + 0.5
+        && let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(
+            Rect::new(well.x, well.y + 2.0, well.w - 3.0, well.h - 4.0),
+            content,
+            view,
+            off,
+        )
+    {
+        mdshared_ui::scroll::draw_scrollbar(ui.p, &pal, track, thumb, false);
+    }
+    let fy = well.bottom() + 8.0 + 9.0;
+    let (fid, text) = match &pv.trace_text {
+        Some(text) => (id("TraceStatusText"), text.as_str()),
+        None => (
+            id("RunLogSource"),
+            "Source: Purge\u{2019}s watch of the uninstaller \u{b7} gaps are marked when monitoring is off.",
+        ),
+    };
+    let shown = ui.p.elide(Face::Ui, 12.0, text, w);
+    ui.text(fid, Face::Ui, 12.0, x, fy, &shown, pal.muted, w);
+    ui.say_whole(text);
+}
+
+/// The Queue card (mockup): each program with its tile, its line and its chip (Done, Now,
+/// Queued, Paused); the one running now on the selected row fill. Returns its height.
+fn queue_card(ui: &mut Ui, rows: &[QueueRow], r: Rect) -> f32 {
+    let pal = ui.pal;
+    let row_h = 44.0;
+    let h = PAD_Y + 22.0 + 8.0 + rows.len() as f32 * (row_h + 2.0) + PAD_Y - 2.0;
+    let card = Rect::new(r.x, r.y, r.w, h);
+    ui.card(card);
+    let x = card.x + PAD_X - 8.0;
+    let w = card.w - 2.0 * (PAD_X - 8.0);
+    ui.text(
+        id("QueueTitle"),
+        Face::Semibold,
+        14.0,
+        card.x + PAD_X,
+        card.y + PAD_Y + 11.0,
+        "Queue",
+        pal.text,
+        w,
+    );
+    let mut y = card.y + PAD_Y + 22.0 + 8.0;
+    ui.reg(
+        id("QueueList"),
+        Rect::new(x, y, w, rows.len() as f32 * (row_h + 2.0)),
+        Role::List,
+        "Queue",
+        false,
+    );
+    for (k, row) in rows.iter().enumerate() {
+        let rr = Rect::new(x, y, w, row_h);
+        if row.state == QueueState::Now {
+            let fill = super::programs::rowsel(ui);
+            ui.p.rbox(rr, 5.0, fill);
+        }
+        let tile = Rect::new(rr.x + 8.0, rr.cy() - 14.0, 28.0, 28.0);
+        ui.tile(tile, &row.name, &row.name);
+        let word = row.state.word();
+        let tone = match row.state {
+            QueueState::Done => Tone::Good,
+            QueueState::Now => Tone::Accent,
+            QueueState::Queued | QueueState::Paused => Tone::Neutral,
+        };
+        let cw = ui.chip_w(word);
+        ui.chip(rr.right() - 8.0 - cw, rr.cy(), word, tone);
+        let tx = tile.right() + 10.0;
+        let tw = rr.right() - 8.0 - cw - 10.0 - tx;
+        let name = ui.p.elide(Face::Ui, 13.0, &row.name, tw);
+        ui.p.text(Face::Ui, 13.0, tx, rr.cy() - 8.0, &name, pal.text, tw);
+        let d = ui.p.elide(Face::Ui, 12.0, &row.detail, tw);
+        ui.p.text(Face::Ui, 12.0, tx, rr.cy() + 9.0, &d, pal.muted, tw);
+        let said = format!("{}, {word}, {}", row.name, row.detail);
+        ui.reg(
+            Id("QueueRow", k as u32 + 1),
+            rr,
+            Role::Entry("QueueList"),
+            &said,
+            false,
+        );
+        y += row_h + 2.0;
+    }
+    h
+}
+
+/// The Safety net (mockup; TK-16's checklist rows): the restore point's actual outcome,
+/// quarantine first and the way back, each "State: sentence" for a reader; guarantees are "In
+/// place", never "Done". Returns its height.
+fn safety_card(ui: &mut Ui, m: &Model, v: &View, r: Rect) -> f32 {
+    let pal = ui.pal;
+    // The restore point is made at the cleanup step: its outcome is this program's only once
+    // its move is done (the leftovers page may still hold the last program's).
+    let l = &m.flow.leftovers;
+    let ours = matches!(l.phase(), LeftoversPhase::Result | LeftoversPhase::Undone)
+        && l.program_name() == v.run.program;
+    let rows = safety::rows(
+        m.flow.page.controller().restore_point(),
+        if ours { l.restore_outcome() } else { None },
+        v.run.restore_at.as_deref(),
+    );
+    let x = r.x + PAD_X;
+    let w = r.w - 2.0 * PAD_X;
+    let tw = w - 24.0;
+    let mut heights = Vec::with_capacity(rows.len());
+    for row in &rows {
+        heights.push(
+            ui.p.paragraph_height(Face::Ui, 12.5, tw, &row.text)
+                .max(18.0),
+        );
+    }
+    let list_h: f32 = heights.iter().map(|h| h + 6.0).sum::<f32>() - 6.0;
+    let h = PAD_Y + 22.0 + 8.0 + list_h + PAD_Y;
+    let card = Rect::new(r.x, r.y, r.w, h);
+    ui.card(card);
+    ui.text(
+        id("SafetyTitle"),
+        Face::Semibold,
+        14.0,
+        x,
+        card.y + PAD_Y + 11.0,
+        safety::TITLE,
+        pal.text,
+        w,
+    );
+    let mut y = card.y + PAD_Y + 22.0 + 8.0;
+    ui.reg(
+        id("SafetyNet"),
+        Rect::new(x, y, w, list_h),
+        Role::List,
+        safety::TITLE,
+        false,
+    );
+    for (k, (row, rh)) in rows.iter().zip(&heights).enumerate() {
+        let (g, tone) = match row.state {
+            SafetyState::Done | SafetyState::InPlace => (glyph::CHECK, Some(tk16::Tone::Success)),
+            SafetyState::Planned => (glyph::CLOCK, None),
+            SafetyState::Warning => (glyph::WARN, Some(tk16::Tone::Warning)),
+            SafetyState::Off => (glyph::MINUS, None),
+        };
+        // The glyph is decoration: the row's name says its state.
+        let ink = tk16::lead_ink(tone, &pal, ui.hc);
+        ui.p.icon(g, 14.0, x + 9.0, y + 9.0, ink);
+        ui.p.paragraph(Face::Ui, 12.5, x + 24.0, y, tw, &row.text, pal.text);
+        ui.reg(
+            Id("SafetyRow", k as u32 + 1),
+            Rect::new(x, y, w, *rh),
+            Role::Entry("SafetyNet"),
+            &row.said(),
+            false,
+        );
+        y += rh + 6.0;
+    }
+    h
+}
+
+/// The card of the next queued program, with Skip (DESIGN_1_0: Skip and Resume are kept).
+/// Returns its height, when there is one.
+fn next_card(ui: &mut Ui, pv: &UninstallPageView, left: f32, y: f32, w: f32) -> Option<f32> {
+    let pal = ui.pal;
+    let next = pv.next.as_ref()?;
+    let card = Rect::new(left, y, w, 66.0);
+    ui.card(card);
+    ui.p.icon(glyph::RIGHT, 18.0, card.x + 27.0, card.cy(), pal.accent);
+    let list = [
+        (id("SkipButton"), "Skip", Style::Standard, None, true),
+        (
+            id("NextButton"),
+            next.button.as_str(),
+            Style::Accent,
+            None,
+            next.enabled,
+        ),
+    ];
+    let bx = ui.buttons_right(card.right() - 18.0, card.cy() - BUTTON_H / 2.0, &list);
+    if let Some(tip) = next.tooltip {
+        ui.describe(tip);
+    }
+    // The Skip button's name says whom it skips.
+    if let Some(c) = ui.ctls.iter_mut().rev().find(|c| c.id == id("SkipButton")) {
+        c.label = next.skip_name.clone();
+    }
+    let tw = bx - 16.0 - (card.x + 50.0);
+    let t = ui.p.elide(Face::Semibold, 14.0, &next.text, tw);
+    ui.text(
+        id("NextText"),
+        Face::Semibold,
+        14.0,
+        card.x + 50.0,
+        card.cy() - 9.0,
+        &t,
+        pal.text,
+        tw,
+    );
+    ui.say_whole(&next.text);
+    let detail = next.tooltip.unwrap_or(next.detail);
+    let d = ui.p.elide(Face::Ui, 12.0, detail, tw);
+    ui.text(
+        id("NextDetail"),
+        Face::Ui,
+        12.0,
+        card.x + 50.0,
+        card.cy() + 10.0,
+        &d,
+        pal.muted,
+        tw,
+    );
+    ui.say_whole(detail);
+    Some(card.h)
 }
 
 /// 1.0's idle Uninstall page (mockup `centre`): a card up to 620 wide, centred, padding 28 and
@@ -717,497 +1178,4 @@ fn idle_card(ui: &mut Ui, left: f32, right: f32, y: f32, text: &str) {
         Some(glyph::OUTLINE),
         true,
     );
-}
-
-/// The card of the next queued program. Returns its height, when there is one.
-fn next_card(ui: &mut Ui, pv: &UninstallPageView, left: f32, y: f32, w: f32) -> Option<f32> {
-    let pal = ui.pal;
-    let next = pv.next.as_ref()?;
-    let card = Rect::new(left, y, w, 66.0);
-    ui.card(card);
-    ui.p.icon(glyph::RIGHT, 18.0, card.x + 27.0, card.cy(), pal.accent);
-    let list = [
-        (id("SkipButton"), "Skip", Style::Standard, None, true),
-        (
-            id("NextButton"),
-            next.button.as_str(),
-            Style::Accent,
-            None,
-            next.enabled,
-        ),
-    ];
-    let bx = ui.buttons_right(card.right() - 18.0, card.cy() - BUTTON_H / 2.0, &list);
-    // The Skip button's name says whom it skips.
-    if let Some(c) = ui_ctl_named(ui, id("SkipButton")) {
-        c.label = next.skip_name.clone();
-    }
-    let tw = bx - 16.0 - (card.x + 50.0);
-    let t = ui.p.elide(Face::Semibold, 14.0, &next.text, tw);
-    ui.text(
-        id("NextText"),
-        Face::Semibold,
-        14.0,
-        card.x + 50.0,
-        card.cy() - 9.0,
-        &t,
-        pal.text,
-        tw,
-    );
-    ui.say_whole(&next.text);
-    let detail = next.tooltip.unwrap_or(next.detail);
-    let d = ui.p.elide(Face::Ui, 12.0, detail, tw);
-    ui.text(
-        id("NextDetail"),
-        Face::Ui,
-        12.0,
-        card.x + 50.0,
-        card.cy() + 10.0,
-        &d,
-        pal.muted,
-        tw,
-    );
-    ui.say_whole(detail);
-    Some(card.h)
-}
-
-/// The last control declared with `id`, to rename it.
-fn ui_ctl_named<'a>(ui: &'a mut Ui, cid: Id) -> Option<&'a mut crate::ui::Ctl> {
-    ui.ctls.iter_mut().rev().find(|c| c.id == cid)
-}
-
-/// The card of the processes that hold the program. Returns its height, when there is one.
-fn running_card(ui: &mut Ui, pv: &UninstallPageView, left: f32, y: f32, w: f32) -> Option<f32> {
-    let pal = ui.pal;
-    let running = pv.running.as_ref()?;
-    let card = Rect::new(left, y, w, 56.0);
-    ui.card(card);
-    ui.p.icon(glyph::WARN, 16.0, card.x + 27.0, card.cy(), pal.text);
-    let list = [(
-        id("RecheckButton"),
-        "Check again",
-        Style::Standard,
-        None,
-        running.retry_enabled,
-    )];
-    let bx = ui.buttons_right(card.right() - 18.0, card.cy() - BUTTON_H / 2.0, &list);
-    let tw = bx - 16.0 - (card.x + 50.0);
-    let t = ui.p.elide(Face::Ui, 13.0, &running.text, tw);
-    ui.text(
-        id("RunningText"),
-        Face::Ui,
-        13.0,
-        card.x + 50.0,
-        card.cy(),
-        &t,
-        pal.text,
-        tw,
-    );
-    ui.say_whole(&running.text);
-    Some(card.h)
-}
-
-/// The choices of this run: quiet mode and the restore point.
-fn side_card(ui: &mut Ui, m: &Model, v: &View, pv: &UninstallPageView, side: Rect) {
-    let pal = ui.pal;
-    ui.card(side);
-    let old = ui.clip(side.inset(1.0));
-    let x = side.x + 18.0;
-    let sw = side.w - 36.0;
-    let mut sy = side.y + 26.0;
-    ui.p.text(Face::Semibold, 13.0, x, sy, "This run", pal.text, sw);
-    sy += 26.0;
-    if pv.quiet_row {
-        ui.p.text(Face::Ui, 13.0, x, sy, "Use quiet mode", pal.text, sw - 50.0);
-        // The confirmation has its own QuietSwitch: under it the page's is another control.
-        let sid = Id("QuietSwitch", u32::from(m.flow.dialog_open()));
-        ui.switch_enabled(
-            sid,
-            x + sw - mdshared_ui::toggle::TOGGLE_W,
-            sy,
-            pv.quiet_on,
-            pv.quiet_enabled,
-            purge_ui_model::pipeline::strings::confirm::QUIET_SWITCH_NAME,
-        );
-        sy += 22.0;
-    }
-    let h =
-        ui.p.paragraph(Face::Ui, 12.0, x, sy, sw, pv.quiet_note, pal.muted);
-    ui.reg(
-        id("QuietNote"),
-        Rect::new(x, sy, sw, h),
-        Role::Text,
-        pv.quiet_note,
-        false,
-    );
-    sy += h + 16.0;
-    ui.p.text(
-        Face::Ui,
-        13.0,
-        x,
-        sy,
-        "Restore point for the cleanup step",
-        pal.text,
-        sw,
-    );
-    sy += 14.0;
-    let field = Rect::new(x, sy, sw.min(280.0), mdshared_ui::dropdown::DROPDOWN_H);
-    if pv.restore_enabled && !m.flow.dialog_open() {
-        ui.dropdown(
-            DD_RESTORE,
-            field,
-            &v.dds.restore,
-            "Restore point at the cleanup step",
-        );
-    } else {
-        ui.p.frame(field, 4.0, pal.page, pal.line);
-        let value = crate::view::RESTORE_MODES[m.flow_restore_index()];
-        ui.p.text(
-            Face::Ui,
-            13.0,
-            field.x + 10.0,
-            field.cy(),
-            value,
-            pal.muted,
-            field.w - 20.0,
-        );
-        ui.reg_disabled(
-            DD_RESTORE,
-            field,
-            Role::Combo {
-                value: value.to_string(),
-                open: false,
-            },
-            "Restore point at the cleanup step",
-        );
-    }
-    sy += field.h + 14.0;
-    if let Some(tip) = pv.choices_tooltip {
-        ui.para(Face::Ui, 12.0, x, sy, sw, tip, pal.muted);
-    }
-    sy = side.bottom() - 74.0;
-    ui.divider(x, sy, sw);
-    ui.para(
-        Face::Ui,
-        12.0,
-        x,
-        sy + 12.0,
-        sw,
-        if m.flow.page.is_forcing() {
-            purge_ui_model::pipeline::strings::FORCE_SIDE_NOTE
-        } else {
-            "Purge never closes a program for you, and it removes nothing by itself: the uninstaller does the uninstalling."
-        },
-        pal.muted,
-    );
-    ui.p.restore(old);
-}
-
-// ---- D2: the run and the review as one flow ---------------------------------------------------
-
-/// The height of the strip of stages, with the gap under it.
-const STRIP_H: f32 = 76.0;
-/// The two stages of the flow after the run's steps: the user's.
-const USER_STAGES: [&str; 2] = ["Review", "Quarantine"];
-
-/// The flow's stages for a run of `steps` steps: 1 to `steps` for the step reached, then the
-/// review, its result, and the end when the scan went nowhere (the Leftovers page has none to
-/// show). An uninstall has five steps, a folder's forced removal two (M4 F2).
-fn at_review(steps: usize) -> usize {
-    steps + 1
-}
-
-fn at_result(steps: usize) -> usize {
-    steps + 2
-}
-
-fn at_end(steps: usize) -> usize {
-    steps + 3
-}
-
-/// Where the flow is: 0 with nothing started, then as [`at_review`] says.
-fn stage(m: &Model) -> usize {
-    let page = &m.flow.page;
-    if page.target().is_none() {
-        return 0;
-    }
-    let pv = page.view(m.flow_env());
-    let n = pv.steps.len();
-    if !page.ready() || page.is_busy() {
-        return 1 + current(&pv);
-    }
-    match m.flow.leftovers.phase() {
-        LeftoversPhase::Scanning | LeftoversPhase::Review | LeftoversPhase::Waiting => at_review(n),
-        LeftoversPhase::Result | LeftoversPhase::Undone | LeftoversPhase::Interrupted => {
-            at_result(n)
-        }
-        LeftoversPhase::Empty => at_end(n),
-    }
-}
-
-fn flow(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
-    let pal = ui.pal;
-    let lk = ui.look;
-    let pv = m.flow.page.view(m.flow_env());
-    let left = content.x + lk.margin;
-    let right = content.right() - lk.margin;
-    let w = right - left;
-    let st = stage(m);
-    let moved = m.flow.leftovers.phase() == LeftoversPhase::Result;
-    let n = pv.steps.len();
-    let (at_review, at_result, at_end) = (at_review(n), at_result(n), at_end(n));
-    let stages: Vec<&str> = pv
-        .steps
-        .iter()
-        .map(|s| s.short)
-        .chain(USER_STAGES)
-        .collect();
-
-    let y = content.y + super::HEAD_CY;
-    let mut edge = right;
-    if st == at_review && m.flow.leftovers.phase() == LeftoversPhase::Review {
-        edge = super::leftovers::review_buttons(ui, m, right, y) - 12.0;
-    }
-    // Nothing started: the header, any bar, and the idle card (DESIGN_1_0, "Where everything
-    // lives", Uninstall; mockup scene Empty): no stages and no footer line.
-    let idle = st == 0;
-    heading(ui, m, &pv, left, edge, y, !idle);
-    if idle {
-        let y = bars(ui, &m.flow_bars(), left, content.y + super::BODY_TOP, w);
-        let y = y + (0.06 * ui.size.1).round();
-        idle_card(ui, left, right, y, IDLE_TEXT);
-        return;
-    }
-
-    // The strip: every stage, and how far the flow has come.
-    let top = content.y + super::BODY_TOP;
-    let cell = w / stages.len() as f32;
-    let cy = top + 14.0;
-    let done_ink = ok_ink(&pal);
-    ui.reg(
-        id("StepperHost"),
-        Rect::new(left, top, w, 52.0),
-        Role::Text,
-        &pv.subtitle,
-        false,
-    );
-    for (k, &stage_name) in stages.iter().enumerate() {
-        let step = pv.steps.get(k);
-        let mk = if let Some(s) = step {
-            Mark::of(s.state)
-        } else if k == pv.steps.len() {
-            if st == at_review {
-                Mark::Yours
-            } else if st == at_result {
-                Mark::Done
-            } else if st == at_end {
-                Mark::Skipped
-            } else {
-                Mark::Waiting
-            }
-        } else if st == at_result && moved {
-            Mark::Done
-        } else if st == at_result {
-            Mark::Skipped
-        } else {
-            Mark::Waiting
-        };
-        let cx = left + cell * (k as f32 + 0.5);
-        if k + 1 < stages.len() {
-            let line = Rect::new(cx + 16.0, cy - 1.0, cell - 32.0, 2.0);
-            ui.p.fill(line, pal.line);
-            if mk == Mark::Done {
-                let ink = if ui.hc { pal.text } else { done_ink };
-                ui.p.fill(line, ink);
-            }
-        }
-        mark(ui, mk, cx, cy, k + 1, 1);
-        let (face, ink) = match mk {
-            Mark::Busy | Mark::Yours => (Face::Semibold, pal.text),
-            Mark::Done | Mark::Warning | Mark::Failed => (Face::Ui, pal.text),
-            _ => (Face::Ui, pal.muted),
-        };
-        let label = ui.p.elide(face, 12.5, stage_name, cell - 8.0);
-        let cell_r = Rect::new(cx - cell / 2.0, top, cell, 52.0);
-        ui.p.text_center(
-            face,
-            12.5,
-            Rect::new(cell_r.x, top + 30.0, cell, 20.0),
-            &label,
-            ink,
-        );
-        let said = match step {
-            Some(s) => match &s.detail {
-                Some(d) => format!("{}. {}: {}. {d}", k + 1, s.title, mk.word()),
-                None => format!("{}. {}: {}.", k + 1, s.title, mk.word()),
-            },
-            None => format!("{}. {stage_name}: {}.", k + 1, mk.word()),
-        };
-        ui.reg(Id("Step", k as u32 + 1), cell_r, Role::Text, &said, false);
-    }
-
-    let area = Rect::new(
-        content.x,
-        top + STRIP_H,
-        content.w,
-        content.bottom() - top - STRIP_H,
-    );
-    if st == at_review || st == at_result {
-        super::leftovers::body(ui, m, v, area);
-        return;
-    }
-    let fy = footer(ui, content, pv.footer);
-    let mut y = bars(ui, &m.flow_bars(), left, area.y, w);
-    if let Some(h) = next_card(ui, &pv, left, y, w) {
-        y += h + 12.0;
-    }
-    if let Some(h) = running_card(ui, &pv, left, y, w) {
-        y += h + 12.0;
-    }
-    let side_w = 330.0_f32.min(w * 0.36);
-    let h = 470.0_f32.min(fy - 12.0 - y).max(120.0);
-    step_card(ui, &pv, Rect::new(left, y, w - side_w - 16.0, h));
-    side_card(ui, m, v, &pv, Rect::new(right - side_w, y, side_w, h));
-}
-
-/// D2: the step that runs, alone in a card, with what is done under it.
-fn step_card(ui: &mut Ui, pv: &UninstallPageView, r: Rect) {
-    let pal = ui.pal;
-    ui.card(r);
-    let old = ui.clip(r.inset(1.0));
-    let x = r.x + 24.0;
-    let w = r.w - 48.0;
-    ui.tile(Rect::new(x, r.y + 22.0, 44.0, 44.0), &pv.program_name, "");
-    let name = ui.p.elide(Face::Semibold, 17.0, &pv.program_name, w - 58.0);
-    ui.text(
-        id("ProgramNameText"),
-        Face::Semibold,
-        17.0,
-        x + 58.0,
-        r.y + 34.0,
-        &name,
-        pal.text,
-        w - 58.0,
-    );
-    ui.say_whole(&pv.program_name);
-    let rd = ui.p.elide(Face::Ui, 12.0, &pv.route_detail, w - 58.0);
-    ui.text(
-        id("RouteDetailText"),
-        Face::Ui,
-        12.0,
-        x + 58.0,
-        r.y + 55.0,
-        &rd,
-        pal.muted,
-        w - 58.0,
-    );
-    ui.say_whole(&pv.route_detail);
-    let extra = command_extra(ui, pv, w);
-    command_lines(ui, pv, x, r.y + 88.0, w);
-    ui.divider(x, r.y + 122.0 + extra, w);
-
-    let i = current(pv);
-    let Some(step) = pv.steps.get(i) else {
-        ui.p.restore(old);
-        return;
-    };
-    let mut y = r.y + 146.0 + extra;
-    let caption = format!("STEP {} OF {}", i + 1, pv.steps.len());
-    ui.text(
-        id("StepCaption"),
-        Face::Semibold,
-        11.0,
-        x,
-        y,
-        &caption,
-        pal.muted,
-        w,
-    );
-    y += 32.0;
-    mark(ui, Mark::of(step.state), x + 11.0, y, i + 1, 2);
-    let title = ui.p.elide(Face::Semibold, 22.0, step.title, w - 36.0);
-    ui.text(
-        id("ProgressText"),
-        Face::Semibold,
-        22.0,
-        x + 36.0,
-        y,
-        &title,
-        pal.text,
-        w - 36.0,
-    );
-    y += 30.0;
-    let detail = step.detail.clone().unwrap_or_default();
-    let d = ui.p.elide(Face::Ui, 13.0, &detail, w - 36.0);
-    ui.text(
-        id("StepDetail"),
-        Face::Ui,
-        13.0,
-        x + 36.0,
-        y,
-        &d,
-        pal.muted,
-        w - 36.0,
-    );
-    ui.say_whole(&detail);
-    y += 26.0;
-    if step.step == UninstallStep::Run
-        && let Some(text) = &pv.trace_text
-    {
-        trace_line(ui, x + 36.0, y - 8.0, w - 36.0, text);
-        y += TRACE_H;
-    }
-    if step.state == StepState::Active {
-        let bar = Rect::new(x + 36.0, y, (w - 36.0 - 48.0).min(520.0), 4.0);
-        ui.progress(Id("StepProgress", 0), bar, None, step.title);
-    }
-    y += 30.0;
-    ui.divider(x, y, w);
-    y += 24.0;
-    ui.p.text(Face::Semibold, 13.0, x, y, "Done so far", pal.text, w);
-    y += 26.0;
-    if i == 0 {
-        ui.text(
-            Id("DoneStep", 0),
-            Face::Ui,
-            12.5,
-            x,
-            y,
-            "Nothing yet.",
-            pal.muted,
-            w,
-        );
-    }
-    for (k, before) in pv.steps.iter().enumerate().take(i) {
-        // A step a forced removal skipped is not shown as done.
-        let (g, ink) = if before.state == StepState::Skipped {
-            (glyph::MINUS, pal.muted)
-        } else {
-            (glyph::CHECK, if ui.hc { pal.text } else { ok_ink(&pal) })
-        };
-        ui.p.icon(g, 13.0, x + 7.0, y, ink);
-        let said = match &before.detail {
-            Some(d) => format!("{}: {d}", before.title),
-            None => before.title.to_string(),
-        };
-        let s = ui.p.elide(Face::Ui, 12.5, &said, w - 24.0);
-        ui.text(
-            Id("DoneStep", k as u32 + 1),
-            Face::Ui,
-            12.5,
-            x + 24.0,
-            y,
-            &s,
-            pal.text,
-            w - 24.0,
-        );
-        ui.say_whole(&said);
-        y += 24.0;
-        if before.step == UninstallStep::Run
-            && let Some(text) = &pv.trace_text
-        {
-            trace_line(ui, x + 24.0, y - 8.0, w - 24.0, text);
-            y += TRACE_H;
-        }
-    }
-    ui.p.restore(old);
 }
