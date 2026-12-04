@@ -2730,9 +2730,15 @@ impl PurgeApp {
                     pr.sort == key || (key == SortKey::Name && pr.sort == SortKey::Publisher);
                 a11y::set_sort(&mut node, sorted.then_some(pr.descending));
             }
-            // The tabs' counts are their descriptions (TK-10).
+            // The tabs' counts are their descriptions, as drawn ("1,284"; TK-10).
             if let Some(tab) = screens::programs_tab(c.id) {
-                node.set_description(self.model.programs.count(tab).to_string());
+                let count = self.model.programs.count(tab) as u64;
+                if let Some(text) = mdshared_ui::segments::Segment::new("")
+                    .with_count(count)
+                    .count_text()
+                {
+                    node.set_description(text);
+                }
             }
             // The header's quarantine link and reclaimable figure say what their tooltip says.
             if let Some(tip) = screens::stat_description(&self.model, c.id) {

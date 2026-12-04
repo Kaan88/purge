@@ -17,7 +17,7 @@ own and the section here gets the revision that closed it.
 | TK-7 | Table: a tri-state tick in the header; the styled header | Programs list (plan step 3) | **Closed at `d94c7f2`** (toolkit PR #225, merged at `9bc986b`): the Programs header's tick is `table::draw_header_check` over `checkbox::State` (`State::toggled` for TickAll), the sort buttons say their direction with `a11y::set_sort`. Purge draws its own header row (no `draw_header_styled`, so no `header_check_hit` or `skip_untitled_edges`) |
 | TK-8 | A proportional bar for a table cell (cell meter) | Programs (Size), leftover group headers, History drives (plan steps 3 to 5) | **Closed at `dc4e428`** (toolkit PR #227, merged at `dc4e428`): `slider::draw_progress_with` and `ProgressLook` draw the Programs Size bar |
 | TK-9 | A status chip with a tone and a leading glyph | Expected leftovers, evidence bands and states on every page (plan steps 3 to 7) | **Closed at `d94c7f2`** (toolkit PR #228, merged at `2a880d7`): `controls::display::StatusBadge`, `StatusTone`, `status_badge_width`, `draw_status_badge` and `status_colors` draw Programs' chips and the sheet's notice |
-| TK-10 | A count on each option of a selector bar | Programs tabs Apps / Components / Unnamed / Recent (plan step 3) | Open: toolkit PR #230, not merged at `d94c7f2`; Programs draws the tabs through the seam `bins/purge-ui/src/tk/tk10.rs` |
+| TK-10 | A count on each option of a selector bar | Programs tabs Apps / Components / Unnamed / Recent (plan step 3) | **Closed at `26d957a`** (toolkit PR #230, merged at `94b3943`): the Programs tabs and the List / Footprint switch are `segments::Segment::new(label).with_count(n)` with `bar_width_with` and `draw_selector_animated_with`; a tab's UIA description is `Segment::count_text`. The seam `tk10` is gone; its mockup look (pad 13, radii 5 and 4) is a follow-up below |
 | TK-11 | Treemap | Programs, Footprint view (plan step 3) | **Closed at `d94c7f2`** (toolkit PR #236, merged at `3640a33`): the Footprint is `treemap::layout` (`Layout::Balanced { flip: 1.7 }`, the Rest tile from `group_below`), `draw_tile` and `nav`. Purge keeps its own list nodes (not `a11y::tile_list`) and the mockup's accent outline; draw follow-ups below |
 | TK-12 | Hatch fill and dashed stroke in the painter | Footprint tiles, the Weak band, drive bars; the drop overlay (plan steps 3 to 5) | **Closed at `dc4e428`** (toolkit PR #224, merged at `b741437`): `gfx::Hatch`, `Painter::hatch`, `frame_dashed` (the legend's key, the drop overlay's frame, the inspected tile's outline) |
 | TK-13 | Files dragged onto the window from Explorer | Programs scan intake, the whole window (plan step 3) | **Exists at `f70174e`**: no toolkit work beyond TK-12's dashed frame |
@@ -59,6 +59,20 @@ coordinator to hand over and track (Purge opens no pull request against the tool
 | TK-11 | A `TileLook` option for the mockup's inspected outline: the accent, 2 DIP, over the leaf's whole box including its 1.5 DIP card edge (`outline-offset:-2px`). `selected` draws a ring in the label's ink inside the tile, so Purge draws the outline itself after `draw_tile` (`frame_dashed` with no gap) | Optional; today's split works |
 | TK-11 | No text shadow under the labels (the mockup's `0 1px 2px #0009`): the toolkit's notes give it as deliberate; Purge records it as a departure from the mockup (DECISIONS 2026-12-04) | For the owner's eye only |
 | Rule 5 | The sibling revision rows for Purge at `dc4e428` and `d94c7f2` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request |
+
+### Follow-ups at `26d957a`
+
+What the pin move to `26d957a` and step 4 (Uninstall) left open on the toolkit's side, for the coordinator to hand
+over and track (Purge opens no pull request against the toolkit).
+
+| For | What | Why |
+|---|---|---|
+| TK-10 | A look option on the selector bar for the mockup's `.seg`: option padding 13 (the toolkit's `SEGMENT_PAD` is 14), the bar's radius 5 and an option's 4 (the toolkit draws 6 and 5). Step 3's seam drew those; the swap takes the toolkit's, so each tab is 2 DIP wider and the corners 1 DIP rounder than mockup rev 4 (DECISIONS 2026-12-04, step 4 TK-10) | A mockup detail no longer drawn |
+| TK-9, TK-25 | `controls::display::status_colors(StatusTone::Info)` has no `InfoFill` choice: an Information `StatusBadge` keeps the accent's tint. Purge's Information chips and notices draw with `infobar::severity_colors_with(.., InfoFill::Fixed)` instead; a `StatusBadge` with `StatusTone::Info` would need the option | Purge draws none today; one line each when it does |
+| TK-11b | (Toolkit PR #258, not merged at `26d957a`.) `TileLook::band_line_inside_only(true)` and `inspected(true)` replace Purge's own inspected outline and the band's top line over a fully hatched tile (Follow-ups at `d94c7f2`, TK-11 rows); Purge keeps its current drawing until the pin moves | Waiting for the merge |
+| TK-16 | (Toolkit PR #242, not merged at `26d957a`.) `propgrid::Tone::{Success, Warning, Error}`, `PropGrid::with_lead_tone` / `set_lead_tone`, `set_high_contrast` and `with_columns(lead_width(), 0.0)` after `with_lead_icon_size`: the Uninstall run's Safety net draws through the seam `bins/purge-ui/src/tk/tk16.rs` with that API | Waiting for the merge |
+| TK-21 | (Toolkit PR #244, not merged at `26d957a`.) `controls::stackbar` (`Part::new(weight, fill, label, value).hatched()`, `StackLook::default().track(..).whole(..)`, `draw_with`, `legend`): the leftovers review's "Whole scan by evidence band" draws through the seam `bins/purge-ui/src/tk/tk21.rs` with that API | Waiting for the merge |
+| Rule 5 | The sibling revision row for Purge at `26d957a` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request |
 
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
@@ -646,7 +660,7 @@ dark Neutral's ink only.
 
 ## TK-10: A count on each option of a selector bar
 
-For: Programs tabs Apps / Components / Unnamed / Recent (plan step 3). State: Open. Missing at both revisions.
+For: Programs tabs Apps / Components / Unnamed / Recent (plan step 3). State: **Closed at `26d957a`** (toolkit PR #230).
 
 ### Why
 

@@ -6,7 +6,7 @@
 //! `footprint`'s.
 
 use crate::bars::Pane;
-use crate::tk::{tk10, tk19};
+use crate::tk::tk19;
 use mdshared_ui::check::{TICK, Tick};
 use mdshared_ui::controls::checkbox::State;
 use mdshared_ui::controls::display::{
@@ -17,7 +17,7 @@ use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, Severity};
-use mdshared_ui::segments::SEGMENT_H;
+use mdshared_ui::segments::{self, SEGMENT_H};
 use mdshared_ui::slider::{ProgressLook, draw_progress_with};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit};
 
@@ -398,14 +398,14 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
     let pal = ui.pal;
     let pr = &m.programs;
     let counts: Vec<u64> = Tab::ALL.iter().map(|t| pr.count(*t) as u64).collect();
-    let segs: Vec<tk10::Segment> = Tab::ALL
+    let segs: Vec<segments::Segment> = Tab::ALL
         .iter()
         .zip(&counts)
-        .map(|(t, c)| tk10::Segment::new(t.title()).with_count(*c))
+        .map(|(t, c)| segments::Segment::new(t.title()).with_count(*c))
         .collect();
-    let tw = tk10::bar_width_with(ui.p, &segs);
-    let views = [tk10::Segment::new("List"), tk10::Segment::new("Footprint")];
-    let vw = tk10::bar_width_with(ui.p, &views);
+    let tw = segments::bar_width_with(ui.p, &segs);
+    let views = [segments::Segment::new("List"), segments::Segment::new("Footprint")];
+    let vw = segments::bar_width_with(ui.p, &views);
     let field_w = if fit.narrow { 200.0 } else { 240.0 };
     let filter_label = pr.view.filter_text.clone();
     let fw = ui.button_w(&filter_label, Some(glyph::FILTER)) - 6.0;
@@ -426,7 +426,7 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
 
     let sy = y + (BUTTON_H - SEGMENT_H) / 2.0;
     let hovered = Tab::ALL.iter().position(|t| ui.hot(tab_id(*t)));
-    let rects = tk10::draw_selector_animated_with(
+    let rects = segments::draw_selector_animated_with(
         ui.p,
         &pal,
         ui.cx.anim(),
@@ -437,15 +437,15 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
         hovered,
     );
     for ((t, r), s) in Tab::ALL.iter().zip(&rects).zip(&segs) {
-        // The tab's name is the bare title; the count is its description (TK-10).
-        ui.reg(tab_id(*t), *r, Role::Tab(*t == pr.tab), t.title(), true);
-        let _ = s;
+        // The tab's name is the bare title (`Segment::label`); the count is its description
+        // (TK-10, `Segment::count_text`, set where the node is built).
+        ui.reg(tab_id(*t), *r, Role::Tab(*t == pr.tab), s.label(), true);
         ui.ring(tab_id(*t), *r, 4.0);
     }
     let vx = left + tw + 8.0;
     let hovered = (1..=2).position(|k| ui.hot(Id(VIEW_CHOICE, k)));
     let chosen = usize::from(v.footprint);
-    let vrects = tk10::draw_selector_animated_with(
+    let vrects = segments::draw_selector_animated_with(
         ui.p,
         &pal,
         ui.cx.anim(),
