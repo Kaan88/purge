@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use purge_model::FileTime;
 use purge_model::exec::session::{RetentionClass, SessionId, SessionState, SessionSummary};
-use purge_rpc::error::{ErrorData, Outcome};
+use purge_rpc::error::{ErrorData, ErrorObject, Outcome};
 use purge_rpc::methods::{
     ExpiringItem, ExpiringList, ExpiringParams, ExpiryId, HistoryIndex, PurgeResult, UndoResult,
 };
@@ -462,6 +462,35 @@ fn put_back_runs_undo_for_the_whole_session_and_reads_the_list_again() {
     assert!(model.action_error().is_none());
     assert_eq!(rig.reads, 2);
     assert!(!model.busy());
+}
+
+#[test]
+fn successful_put_back_closes_the_old_item_list_and_the_next_read_uses_a_new_broker() {
+    let mut rig = Rig::new(
+        git_index(),
+        vec![Broker::listing(held()), Broker::listing(held())],
+    );
+    let mut model = rig.loaded();
+    let session = sid(GIT_SESSION);
+    rig.act(&mut model, |m| m.show_items(&session));
+    assert_eq!(model.items_for(), Some(&session));
+
+    rig.act(&mut model, |m| m.restore(&session));
+
+    rig.brokers[0].expiring_error = Some(CallError::Rpc(ErrorObject::runtime(
+        "the broker is closing",
+    )));
+    assert!(rig.brokers[0].disposed);
+    assert!(model.items_for().is_none());
+    assert_eq!(rig.reads, 2);
+
+    rig.act(&mut model, |m| m.show_items(&session));
+
+    assert_eq!(rig.launches, 2);
+    assert_eq!(rig.brokers[0].expiring_calls, 1);
+    assert_eq!(rig.brokers[1].expiring_calls, 1);
+    assert_eq!(model.items_for(), Some(&session));
+    assert!(model.action_error().is_none());
 }
 
 #[test]
