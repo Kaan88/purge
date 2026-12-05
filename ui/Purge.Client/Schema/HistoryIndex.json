@@ -242,6 +242,16 @@
           ],
           "default": null
         },
+        "held": {
+          "description": "Classes of data still held for recovery. Older index entries did not record this.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RetentionClass"
+          }
+        },
         "id": {
           "description": "The session id.",
           "$ref": "#/$defs/SessionId"

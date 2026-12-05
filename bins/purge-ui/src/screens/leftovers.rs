@@ -1328,26 +1328,16 @@ fn footer(ui: &mut Ui, m: &Model, area: Rect, left: f32, right: f32) -> f32 {
         );
     }
     let (bx, bcy) = place(FootPart::DeleteAfter, box_w);
-    ui.tick(
+    let target = Rect::new(bx, bcy - 12.0, box_w, 24.0);
+    ui.labelled_tick(
         id("DeleteAfterBox"),
-        bx + 1.0,
+        target,
         bcy,
-        Some(foot.delete_after),
+        foot.delete_after,
         foot.delete_after_enabled,
         foot.delete_after_text,
     );
     ui.describe(foot.delete_after_help);
-    // The whole label is the box's target (audit 27): one more place for the same control.
-    let label_r = Rect::new(bx + 26.0, bcy - 12.0, box_w - 26.0, 24.0);
-    if foot.delete_after_enabled {
-        ui.reg(
-            id("DeleteAfterBox"),
-            label_r,
-            Role::Check(Some(foot.delete_after)),
-            foot.delete_after_text,
-            false,
-        );
-    }
     let label_ink = if foot.delete_after_enabled {
         pal.text
     } else {

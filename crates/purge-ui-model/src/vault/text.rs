@@ -80,8 +80,12 @@ pub const ALSO_BACKUPS_TEXT: &str =
     "Also delete its registry backups (its registry changes can then no longer be undone)";
 /// The "Delete now" choice's intro once the files are gone.
 pub const DELETE_NOW_INTRO_BACKUPS: &str = "This cleanup's files are already deleted. Its registry backups are what is left; tick the box to delete them too.";
+/// The choice for a cleanup that only holds backups.
+pub const DELETE_NOW_BACKUPS_ONLY: &str = "This cleanup holds registry or other undo backups. Tick the box to review deleting them for good.";
+/// The choice for a legacy index entry that does not record what is held.
+pub const DELETE_NOW_CHECK_HELD: &str = "Purge checks whether this cleanup still holds any files. Its security prompt names everything it offers to delete for good.";
 /// The "Delete now" choice's intro.
-pub const DELETE_NOW_INTRO: &str = "Deletes this cleanup's quarantined files for good, before their retention ends. Purge names every file in its security prompt first; nothing is deleted without it.";
+pub const DELETE_NOW_INTRO: &str = "Delete this cleanup’s quarantined files for good. The security prompt lists each file and asks you to approve the deletion.";
 /// The "Delete now" choice's button.
 pub const CONTINUE_TO_PROMPT: &str = "Continue to the security prompt…";
 
@@ -134,10 +138,36 @@ pub fn expired_title(n: usize) -> String {
 
 /// The kept note of a purge.
 pub fn kept(n: u32) -> String {
-    format!("{n} kept: you declined them, or they could not be deleted.")
+    if n == 1 {
+        "1 item kept. You declined it or Purge could not delete it.".into()
+    } else {
+        format!("{n} items kept. You declined them or Purge could not delete them.")
+    }
 }
 
 /// "N item(s)".
 pub fn items(n: u32) -> String {
-    format!("{n} {}", if n == 1 { "item" } else { "items" })
+    format!("{n} {}", item_word(n))
+}
+
+/// The noun used next to an item count.
+pub fn item_word(n: u32) -> &'static str {
+    if n == 1 { "item" } else { "items" }
+}
+
+/// "N day(s)".
+pub fn days(n: i32) -> String {
+    format!("{n} {}", if n == 1 { "day" } else { "days" })
+}
+
+/// Retention status for one kind of held data.
+pub(crate) fn retention(kind: &str, day: &str, days_left: i32) -> String {
+    if days_left == 0 {
+        format!("{kind} eligible for deletion since {day}")
+    } else {
+        format!(
+            "{kind} eligible for deletion on {day} (in {})",
+            days(days_left)
+        )
+    }
 }

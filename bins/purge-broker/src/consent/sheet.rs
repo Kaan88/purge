@@ -28,6 +28,13 @@ pub enum Block {
     AttentionHeading(String),
     /// An attention entry: never cut, never summarised.
     Attention(String),
+    /// One permanent delete with its original location and quarantine location.
+    Delete {
+        /// The action and original location.
+        action: String,
+        /// The quarantine location and irreversible warning.
+        quarantine: String,
+    },
     /// The heading of the other items.
     OthersHeading(String),
     /// One of the other items.
@@ -46,7 +53,22 @@ impl Block {
             | Block::OthersHeading(t)
             | Block::Other(t)
             | Block::More(t) => t,
+            Block::Delete { action, .. } => action,
         }
+    }
+
+    /// The block's authored text fields, without splitting a field.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        let second = match self {
+            Block::Delete { quarantine, .. } => Some(quarantine.as_str()),
+            _ => None,
+        };
+        std::iter::once(self.text()).chain(second)
+    }
+
+    /// Whether this entire block must be viewed before approval can arm.
+    pub fn requires_review(&self) -> bool {
+        matches!(self, Block::Attention(_) | Block::Delete { .. })
     }
 
     /// Whether the sheet added the line (a heading), as opposed to a line of the view.
@@ -90,11 +112,13 @@ pub fn sheet(view: &ConsentView) -> Sheet {
         blocks.push(Block::AttentionHeading(attention_heading(
             view.attention.len(),
         )));
-        blocks.extend(
-            view.attention
-                .iter()
-                .map(|e| Block::Attention(e.text.clone())),
-        );
+        blocks.extend(view.attention.iter().map(|e| match &e.quarantine {
+            Some(quarantine) => Block::Delete {
+                action: e.text.clone(),
+                quarantine: quarantine.clone(),
+            },
+            None => Block::Attention(e.text.clone()),
+        }));
     }
     if !view.others.is_empty() || view.others_more.is_some() {
         blocks.push(Block::OthersHeading(OTHERS_HEADING.to_owned()));
@@ -114,11 +138,16 @@ pub fn sheet(view: &ConsentView) -> Sheet {
 
 impl Block {
     /// The same kind of line with other words.
-    fn with_text(&self, text: String) -> Block {
+    fn map_lines(&self, mut map: impl FnMut(&str) -> String) -> Block {
+        let text = map(self.text());
         match self {
             Block::Summary(_) => Block::Summary(text),
             Block::AttentionHeading(_) => Block::AttentionHeading(text),
             Block::Attention(_) => Block::Attention(text),
+            Block::Delete { quarantine, .. } => Block::Delete {
+                action: text,
+                quarantine: map(quarantine),
+            },
             Block::OthersHeading(_) => Block::OthersHeading(text),
             Block::Other(_) => Block::Other(text),
             Block::More(_) => Block::More(text),
@@ -149,7 +178,7 @@ impl Sheet {
         has_glyph: &dyn Fn(char) -> bool,
         undrawn: &dyn Fn(&str) -> Vec<Range<usize>>,
     ) -> Option<Sheet> {
-        if !fixed_words_drawable(has_glyph) {
+        if !self.has_single_line_fields() || !fixed_words_drawable(has_glyph) {
             return None;
         }
         let mut rewrote = false;
@@ -162,11 +191,7 @@ impl Sheet {
             title: pass(&self.title),
             icon: self.icon,
             instruction: pass(&self.instruction),
-            blocks: self
-                .blocks
-                .iter()
-                .map(|b| b.with_text(pass(b.text())))
-                .collect(),
+            blocks: self.blocks.iter().map(|b| b.map_lines(&mut pass)).collect(),
             verification: self.verification.as_deref().map(&mut pass),
             approve: pass(&self.approve),
             footer: pass(&self.footer),
@@ -190,11 +215,18 @@ impl Sheet {
     /// Every line the sheet puts in front of the user, in reading order.
     pub fn lines(&self) -> Vec<&str> {
         let mut out: Vec<&str> = vec![&self.title, &self.instruction];
-        out.extend(self.blocks.iter().map(Block::text));
+        out.extend(self.blocks.iter().flat_map(Block::lines));
         out.extend(self.verification.as_deref());
         out.push(&self.footer);
         out.push(&self.approve);
         out
+    }
+
+    /// Reflow and line breaks come from structure, never from a display field.
+    pub(super) fn has_single_line_fields(&self) -> bool {
+        self.lines()
+            .iter()
+            .all(|line| !line.chars().any(char::is_control))
     }
 }
 
@@ -204,6 +236,37 @@ mod tests {
     use super::super::samples;
     use super::super::text::drawable;
     use super::*;
+
+    #[test]
+    fn a_literal_newline_is_visible_to_validation_in_either_delete_field() {
+        let mut sheet = sheet(
+            &samples::all()
+                .into_iter()
+                .find(|s| s.name == "delete-now")
+                .unwrap()
+                .view,
+        );
+        let block = sheet
+            .blocks
+            .iter_mut()
+            .find(|b| matches!(b, Block::Delete { .. }))
+            .unwrap();
+        let Block::Delete { action, quarantine } = block else {
+            unreachable!()
+        };
+        action.push_str("\nQuarantine location: forged");
+        quarantine.push_str("\nextra");
+        assert_eq!(
+            sheet
+                .lines()
+                .iter()
+                .filter(|line| line.contains('\n'))
+                .count(),
+            2
+        );
+        assert!(!sheet.has_single_line_fields());
+        assert!(sheet.drawable(&|_| true).is_none());
+    }
 
     #[test]
     fn the_sheet_requires_review_of_sanitized_holder_names() {
@@ -402,8 +465,12 @@ mod tests {
     /// The view's own lines, in the order the sheet must keep.
     fn view_lines(v: &ConsentView) -> Vec<&str> {
         let mut out: Vec<&str> = v.summary.iter().map(String::as_str).collect();
-        out.extend(v.attention.iter().map(|e| e.text.as_str()));
-        out.extend(v.others.iter().map(|e| e.text.as_str()));
+        out.extend(
+            v.attention
+                .iter()
+                .flat_map(super::super::view::Entry::lines),
+        );
+        out.extend(v.others.iter().flat_map(super::super::view::Entry::lines));
         out.extend(v.others_more.as_deref());
         out
     }
@@ -417,7 +484,7 @@ mod tests {
                 .blocks
                 .iter()
                 .filter(|b| !b.is_heading())
-                .map(Block::text)
+                .flat_map(Block::lines)
                 .collect();
             assert_eq!(kept, view_lines(v), "{}", s.name);
             let headings: Vec<&Block> = sh.blocks.iter().filter(|b| b.is_heading()).collect();

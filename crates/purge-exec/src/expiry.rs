@@ -712,6 +712,43 @@ fn backup_presence(session: &SessionDir, files: &[String]) -> Presence {
     presence
 }
 
+/// Data whose permanent delete was recorded but whose removal is still incomplete.
+/// An unavailable volume cannot prove deletion. Use the original charge until the data is gone.
+pub(crate) fn expired_residue<'a>(
+    session: &'a SessionDir,
+    state: &'a JournalState,
+) -> impl Iterator<Item = (RetentionClass, u64, u64)> + 'a {
+    state.ops().flat_map(|op| {
+        let file = op
+            .expired
+            .contains(&RetentionClass::Quarantine)
+            .then(|| QuarantineRecord::of(op))
+            .flatten()
+            .filter(|record| presence(session, record) != Presence::Gone)
+            .map(|record| {
+                (
+                    RetentionClass::Quarantine,
+                    record.stamp.identity.volume_serial,
+                    record.bytes,
+                )
+            });
+        let backup = op
+            .expired
+            .contains(&RetentionClass::Backup)
+            .then(|| backup_files(op))
+            .flatten()
+            .filter(|files| backup_presence(session, files) != Presence::Gone)
+            .map(|_| {
+                (
+                    RetentionClass::Backup,
+                    session.dir().volume_serial(),
+                    backup_bytes_of(op),
+                )
+            });
+        file.into_iter().chain(backup)
+    })
+}
+
 /// Adds one session's due items and classes to `listing`.
 fn list_session(
     session: &SessionDir,
@@ -1173,6 +1210,7 @@ struct SessionChange {
     session: SessionId,
     /// Bytes per volume serial whose expiry this call recorded.
     freed: BTreeMap<u64, u64>,
+    held: Vec<RetentionClass>,
     /// Every quarantined op of the session is expired and gone.
     quarantine_purged: bool,
     /// Every op of the session with backup files is expired and its files are gone.
@@ -1283,6 +1321,7 @@ fn purge_session(
         freed: BTreeMap::new(),
         quarantine_purged: false,
         backup_purged: false,
+        held: Vec::new(),
     };
     let mut touched = false;
     for id in wanted {
@@ -1339,7 +1378,8 @@ fn purge_session(
         .ops()
         .filter_map(|op| QuarantineRecord::of(op).map(|record| (op, record)))
         .peekable();
-    change.quarantine_purged = quarantined.peek().is_some()
+    let had_quarantine = quarantined.peek().is_some();
+    change.quarantine_purged = had_quarantine
         && quarantined.all(|(op, record)| {
             if op.expired.contains(&RetentionClass::Quarantine) {
                 presence(&session, &record) == Presence::Gone
@@ -1354,11 +1394,23 @@ fn purge_session(
         .ops()
         .filter_map(|op| backup_files(op).map(|files| (op, files)))
         .peekable();
-    change.backup_purged = with_backups.peek().is_some()
+    let had_backups = with_backups.peek().is_some();
+    change.backup_purged = had_backups
         && with_backups.all(|(op, files)| {
             op.expired.contains(&RetentionClass::Backup)
                 && backup_presence(&session, &files) == Presence::Gone
         });
+    // Keep an incompletely deleted class visible so expiry can offer its remaining data again.
+    change.held = [
+        (
+            had_quarantine && !change.quarantine_purged,
+            RetentionClass::Quarantine,
+        ),
+        (had_backups && !change.backup_purged, RetentionClass::Backup),
+    ]
+    .into_iter()
+    .filter_map(|(held, class)| held.then_some(class))
+    .collect();
     Some(change)
 }
 
@@ -1756,6 +1808,7 @@ fn apply_changes(index: &mut SessionIndex, changes: &[SessionChange]) {
                 usage.bytes = usage.bytes.saturating_sub(*bytes);
             }
         }
+        summary.held = Some(change.held.clone());
         if change.quarantine_purged && !summary.purged.contains(&RetentionClass::Quarantine) {
             summary.purged.push(RetentionClass::Quarantine);
         }

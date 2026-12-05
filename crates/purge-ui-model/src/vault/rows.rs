@@ -100,7 +100,11 @@ impl VaultModel {
             state: b.state,
             chip: b.chip(),
             ring: b.ring_percent,
-            days_text: b.days_left_shown.to_string(),
+            days_text: if b.retention_unknown() {
+                "—".into()
+            } else {
+                b.days_left_shown.to_string()
+            },
             days_caption: if b.days_left_shown == 1 {
                 "day"
             } else {
@@ -112,7 +116,7 @@ impl VaultModel {
                 text::PUT_BACK
             },
             delete_visible: b.can_delete_now(true),
-            choose_visible: !b.files_purged,
+            choose_visible: b.holds_files != Some(false),
             can_act: !self.busy(),
             accessible_name: format!("{}, {}, {}", b.name, b.when, b.state),
         })
@@ -143,7 +147,9 @@ impl VaultModel {
 
     /// "Review and delete…".
     pub fn review_button(&self) -> ReviewButton {
-        let enabled = !self.busy() && self.expired_batches().next().is_some();
+        let enabled = !self.busy()
+            && (self.expired_batches().next().is_some()
+                || self.batches().iter().any(|b| b.retention_unknown()));
         ReviewButton {
             enabled,
             tooltip: if enabled {

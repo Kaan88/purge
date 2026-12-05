@@ -394,6 +394,143 @@ fn history_end(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
     history_scroll(app, true);
 }
 
+fn delete_choice_fits(app: &PurgeApp) -> Result<String, String> {
+    let raw = app
+        .view
+        .delete_choice_rect
+        .ok_or("no uncut choice bounds")?;
+    let viewport = app.view.page_area;
+    want(
+        raw.y >= viewport.y - 0.1 && raw.bottom() <= viewport.bottom() + 0.1,
+        format!("whole choice {raw:?} fits inside {viewport:?}"),
+    )?;
+    let choice = app
+        .ctl(id("DeleteNowFlyout"))
+        .ok_or("no delete choice")?
+        .rect;
+    let widget = |name| app.ctl(id(name)).ok_or_else(|| format!("missing {name}"));
+    let go = widget("FlyoutContinue")?;
+    let cancel = widget("FlyoutCancel")?;
+    let check = widget("AlsoBackups")?;
+    let show = |r: mdshared_ui::gfx::Rect| a11y::clip(r, choice) == Some(r);
+    want(
+        go.label == purge_ui_model::vault::text::CONTINUE_TO_PROMPT
+            && cancel.label == "Cancel"
+            && go.rect.h >= crate::ui::BUTTON_H - 0.1
+            && (cancel.rect.h - crate::ui::BUTTON_H).abs() < 0.1
+            && show(go.rect)
+            && show(cancel.rect)
+            && a11y::clip(go.rect, cancel.rect).is_none(),
+        format!(
+            "both buttons fit in {choice:?}: {:?} and {:?}",
+            go.rect, cancel.rect
+        ),
+    )?;
+    want(
+        check.rect.w > 160.0
+            && check.rect.h >= 20.0
+            && check.focusable
+            && check.label == purge_ui_model::vault::text::ALSO_BACKUPS_TEXT
+            && show(check.rect)
+            && a11y::clip(check.rect, go.rect).is_none(),
+        format!("full label target in {choice:?}: {:?}", check.rect),
+    )?;
+    let sidebar = if look(app).rail_icons {
+        "collapsed"
+    } else {
+        "expanded"
+    };
+    Ok(format!(
+        "both buttons and the warning fit with the sidebar {sidebar}"
+    ))
+}
+
+fn toggle_delete_choice_sidebar(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.click(cx, crate::screens::NAV_COLLAPSE);
+}
+
+fn delete_choice_other_sidebar(app: &PurgeApp) -> Result<String, String> {
+    want(
+        look(app).rail_icons != starts_collapsed(app),
+        "the sidebar is in the opposite state from the walk's default",
+    )?;
+    delete_choice_fits(app)
+}
+
+fn restore_delete_choice_sidebar(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    toggle_delete_choice_sidebar(app, cx);
+    // The later shell walk starts with no saved sidebar choice.
+    app.model.prefs.sidebar_icons = None;
+}
+
+fn click_backup_label(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    if let Some(check) = app.ctl(id("AlsoBackups")) {
+        let x = check.rect.x + 65.0;
+        let y = check.rect.y + 10.0;
+        app.click_at(cx, x, y);
+    }
+}
+
+pub(crate) fn delete_outline_frame(app: &PurgeApp, p: &Painter) -> Option<Result<String, String>> {
+    let id = app.focus.focused()?;
+    if !matches!(id.0, "AlsoBackups" | "DeleteAfterBox") || !app.focus.ring_visible(id) {
+        return None;
+    }
+    let r = app.ctl(id)?.rect;
+    let ink = app.pal.accent;
+    let near = |x: f32, y: f32| {
+        let x = (x * p.scale).floor() as i32;
+        let y = (y * p.scale).floor() as i32;
+        (-1..=1).any(|dy| {
+            (-1..=1).any(|dx| {
+                let (x, y) = (x + dx, y + dy);
+                if x < 0 || y < 0 || x >= p.bmp.width as i32 || y >= p.bmp.height as i32 {
+                    return false;
+                }
+                let at = (y as usize * p.bmp.width as usize + x as usize) * 4;
+                p.bmp.pixels[at..at + 3] == [ink[2], ink[1], ink[0]]
+            })
+        })
+    };
+    // The toolkit ring is centred 2 DIP outside the target. Sample the label end and both
+    // horizontal edges, away from the box, text and rounded corners.
+    Some(
+        want(
+            near(r.right() + 2.0, r.cy())
+                && near(r.right() - 16.0, r.y - 2.0)
+                && near(r.right() - 16.0, r.bottom() + 2.0),
+            format!("the painted focus outline encloses the label in {r:?}"),
+        )
+        .map(|()| "the painted focus outline encloses the whole checkbox label".into()),
+    )
+}
+
+fn delete_outline_step(name: &'static str, checkbox: Id) -> Step {
+    // Each of these ids has one focus stop. Key use shows the ring without toggling the option.
+    let act: fn(&mut PurgeApp, &mut Cx<'_, ()>) = if checkbox == id("AlsoBackups") {
+        |app: &mut PurgeApp, _: &mut Cx<'_, ()>| {
+            app.focus.focus(id("AlsoBackups"));
+            app.focus.key_used();
+        }
+    } else {
+        |app: &mut PurgeApp, _: &mut Cx<'_, ()>| {
+            app.focus.focus(id("DeleteAfterBox"));
+            app.focus.key_used();
+        }
+    };
+    Step {
+        name,
+        act,
+        check: |app| {
+            app.delete_outline_check
+                .clone()
+                .ok_or("no painted checkbox focus outline")?
+        },
+        settle: 250,
+        early: false,
+    }
+}
+
 fn quarantine_review_inert(app: &PurgeApp) -> bool {
     app.ctl(id("BarReview")).is_some_and(|c| c.disabled)
         && app.model.page == Page::Quarantine
@@ -2624,7 +2761,8 @@ pub fn steps() -> Vec<Step> {
                 let bars = bar_texts(app);
                 want(
                     bars.iter().any(|b| {
-                        b.contains("eligible for deletion") && b.contains("can still be put back")
+                        b.contains("eligible for deletion")
+                            && b.contains("remain available for recovery")
                     }),
                     format!("the retention notice: {bars:?}"),
                 )?;
@@ -2664,8 +2802,8 @@ pub fn steps() -> Vec<Step> {
                 let s = h.selected().ok_or("none selected")?;
                 let files = label_of(app, "DFactFiles");
                 want(
-                    files == s.file_until() && !files.contains('\u{2026}'),
-                    format!("Files until says {files:?}"),
+                    files == format!("Eligible for deletion on {}", s.file_until()),
+                    format!("Files eligibility says {files:?}"),
                 )?;
                 let l = app.view.hist.layout.ok_or("no strip")?;
                 want(
@@ -3453,15 +3591,7 @@ pub fn steps() -> Vec<Step> {
             act: |app, cx| {
                 app.click(cx, id("HDeleteNow"));
             },
-            check: |app| {
-                want(
-                    app.model.quarantine.flyout.is_some(),
-                    "the choice is open under the cleanup's actions",
-                )?;
-                has(app, "FlyoutContinue")?;
-                has(app, "FlyoutCancel")?;
-                Ok("Delete now: the choice".to_string())
-            },
+            check: delete_choice_fits,
             settle: 600,
             early: false,
         },
@@ -3484,6 +3614,7 @@ pub fn steps() -> Vec<Step> {
             settle: 400,
             early: false,
         },
+        scroll_step("history-delete-actions-after-escape", history_end),
         Step {
             name: "history-delete-choice-reopen",
             act: |app, cx| {
@@ -3497,22 +3628,41 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "history-delete-choice-other-sidebar",
+            act: toggle_delete_choice_sidebar,
+            check: delete_choice_other_sidebar,
+            settle: 650,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-label",
+            act: click_backup_label,
+            check: |app| {
+                want(
+                    app.model
+                        .quarantine
+                        .flyout
+                        .as_ref()
+                        .is_some_and(|f| f.also_backups),
+                    "clicking the warning label ticks the checkbox",
+                )?;
+                delete_choice_fits(app)
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-restore-sidebar",
+            act: restore_delete_choice_sidebar,
+            check: delete_choice_fits,
+            settle: 650,
+            early: false,
+        },
+        delete_outline_step("history-delete-choice-focus-outline", id("AlsoBackups")),
+        Step {
             name: "history-end-with-delete-choice",
             act: history_end,
-            check: |app| {
-                let choice = app
-                    .ctl(id("DeleteNowFlyout"))
-                    .ok_or("no delete choice")?
-                    .rect;
-                let cancel = app.ctl(id("FlyoutCancel")).ok_or("no Cancel button")?.rect;
-                want(
-                    cancel.w > 0.0
-                        && cancel.h == crate::ui::BUTTON_H
-                        && a11y::clip(cancel, choice) == Some(cancel),
-                    format!("Cancel {cancel:?} must be fully inside the choice {choice:?}"),
-                )?;
-                Ok("Cancel fits inside the delete choice".into())
-            },
+            check: delete_choice_fits,
             settle: 300,
             early: false,
         },
@@ -3715,24 +3865,26 @@ pub fn steps() -> Vec<Step> {
             settle: 700,
             early: false,
         },
+        scroll_step("quarantine-delete-actions-into-view", history_top),
         Step {
             name: "quarantine-delete-choice",
             act: |app, cx| {
                 app.click(cx, id("VDeleteNow"));
             },
-            check: |app| {
-                want(app.model.quarantine.flyout.is_some(), "the choice is open")?;
-                has(app, "AlsoBackups")?;
-                Ok("Delete now: the choice".to_string())
-            },
+            check: delete_choice_fits,
             settle: 700,
             early: false,
         },
         Step {
+            name: "quarantine-delete-choice-other-sidebar",
+            act: toggle_delete_choice_sidebar,
+            check: delete_choice_other_sidebar,
+            settle: 650,
+            early: false,
+        },
+        Step {
             name: "quarantine-delete-also-backups",
-            act: |app, cx| {
-                app.click(cx, id("AlsoBackups"));
-            },
+            act: click_backup_label,
             check: |app| {
                 let f = app
                     .model
@@ -3748,6 +3900,14 @@ pub fn steps() -> Vec<Step> {
             settle: 700,
             early: false,
         },
+        Step {
+            name: "quarantine-delete-choice-restore-sidebar",
+            act: restore_delete_choice_sidebar,
+            check: delete_choice_fits,
+            settle: 650,
+            early: false,
+        },
+        delete_outline_step("quarantine-delete-choice-focus-outline", id("AlsoBackups")),
         Step {
             name: "quarantine-delete-refused",
             act: |app, cx| {
@@ -8153,6 +8313,10 @@ fn watch_steps() -> Vec<Step> {
                     traced.iter().all(|i| !i.checked),
                     "what the watch found starts unticked",
                 )?;
+                want(
+                    traced.iter().all(|i| i.never_preselected()),
+                    "the broker mark keeps trace-only rows out of group selection",
+                )?;
                 want(!incomplete_bar_shown(app), "no bar after a whole watch")?;
                 Ok(format!("{} leftovers, 2 from the watch", l.items().len()))
             },
@@ -10593,23 +10757,21 @@ fn footer_whole(app: &PurgeApp) -> Result<String, String> {
         }
     }
     // The box and its whole label (one target, audit 27) do not overlap the summary or the hint.
-    let boxes: Vec<_> = app
-        .ctls
-        .iter()
-        .filter(|c| c.id == id("DeleteAfterBox"))
-        .map(|c| c.rect)
-        .collect();
-    want(boxes.len() == 2, "the box and its label are one target")?;
-    for b in &boxes {
-        for i in [id("FooterCount"), id("FooterHint"), id("MoveButton")] {
-            if let Some(c) = app.ctl(i) {
-                let x = b.right().min(c.rect.right()) - b.x.max(c.rect.x);
-                let y = b.bottom().min(c.rect.bottom()) - b.y.max(c.rect.y);
-                want(
-                    x <= 0.5 || y <= 0.5,
-                    format!("the delete box overlaps {}", i.author()),
-                )?;
-            }
+    let mut targets = app.ctls.iter().filter(|c| c.id == id("DeleteAfterBox"));
+    let target = targets.next().ok_or("missing delete checkbox")?;
+    want(
+        targets.next().is_none() && target.focusable && target.rect.w > 160.0,
+        "the box and its label are one target",
+    )?;
+    let b = target.rect;
+    for i in [id("FooterCount"), id("FooterHint"), id("MoveButton")] {
+        if let Some(c) = app.ctl(i) {
+            let x = b.right().min(c.rect.right()) - b.x.max(c.rect.x);
+            let y = b.bottom().min(c.rect.bottom()) - b.y.max(c.rect.y);
+            want(
+                x <= 0.5 || y <= 0.5,
+                format!("the delete box overlaps {}", i.author()),
+            )?;
         }
     }
     Ok(format!(
@@ -10946,6 +11108,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
             settle: 500,
             early: false,
         },
+        delete_outline_step("u4-footer-focus-outline", id("DeleteAfterBox")),
         Step {
             name: "u4-tick-all-every-band",
             act: |app, cx| {

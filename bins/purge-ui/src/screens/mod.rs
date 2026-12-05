@@ -497,7 +497,7 @@ pub fn page_status(m: &Model, dest: Dest) -> String {
         }
         // UI-PAGES2.
         Dest::History => format!(
-            "{} in quarantine \u{b7} files 30 days, registry backups 180 days",
+            "{} held for recovery",
             purge_ui_model::leftovers::format_size(m.quarantine.total_bytes())
         ),
         Dest::Settings => settings::about_facts(m),

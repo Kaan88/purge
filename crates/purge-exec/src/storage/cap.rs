@@ -97,6 +97,7 @@ mod tests {
                 backup_bytes: bytes,
                 usage: vec![usage(serial, bytes)],
                 expires: Expiry::from_start(started),
+                held: None,
                 purged: Vec::new(),
                 pending_reboot: false,
                 journal: None,

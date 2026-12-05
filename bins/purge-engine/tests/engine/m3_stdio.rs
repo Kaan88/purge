@@ -534,6 +534,7 @@ fn history_index_reads_sessions_and_the_cap_per_volume() {
                 bytes,
             }],
             expires: Expiry::from_start(started),
+            held: (n == 1).then(|| vec![purge_model::exec::session::RetentionClass::Backup]),
             purged: Vec::new(),
             pending_reboot: false,
             journal: None,
@@ -560,6 +561,8 @@ fn history_index_reads_sessions_and_the_cap_per_volume() {
         .collect();
     // Newest first, though the index is ordered oldest first.
     assert_eq!(listed, ["app-1", "app-0"]);
+    assert_eq!(result["sessions"][0]["held"], json!(["Backup"]));
+    assert!(result["sessions"][1].get("held").is_none());
     let volume = &result["volumes"][0];
     assert_eq!(volume["serial"], 0xC0FF_EE00_1234_5678u64);
     assert_eq!(volume["used"], 3_000);

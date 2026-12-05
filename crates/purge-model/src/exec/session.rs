@@ -323,6 +323,9 @@ pub struct SessionSummary {
     pub usage: Vec<VolumeUsage>,
     /// When each class of the session's data expires.
     pub expires: Expiry,
+    /// Classes of data still held for recovery. Older index entries did not record this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Vec<RetentionClass>>,
     /// The classes whose data has already been deleted by a confirmed expiry.
     #[serde(default)]
     pub purged: Vec<RetentionClass>,
@@ -334,6 +337,30 @@ pub struct SessionSummary {
     /// at a line boundary is detected (review M7). `None` in entries written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<JournalMark>,
+}
+
+impl SessionSummary {
+    /// Whether a class is still held, when the index can tell. A legacy index can rule
+    /// out a purged class but cannot infer what was moved from the combined byte count.
+    pub fn holds(&self, class: RetentionClass) -> Option<bool> {
+        if self.purged.contains(&class) {
+            Some(false)
+        } else if let Some(held) = &self.held {
+            Some(held.contains(&class))
+        } else if self.backup_bytes > 0
+            && self.purged.iter().any(|other| {
+                matches!(
+                    (class, other),
+                    (RetentionClass::Backup, RetentionClass::Quarantine)
+                        | (RetentionClass::Quarantine, RetentionClass::Backup)
+                )
+            })
+        {
+            Some(true)
+        } else {
+            None
+        }
+    }
 }
 
 /// How far a session's journal reached when the index entry was written: its number of lines (the header

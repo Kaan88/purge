@@ -337,7 +337,7 @@ impl VaultModel {
             .fold(0u64, |sum, b| sum.saturating_add(b.bytes));
         let n = self.batches.len();
         self.totals = format!(
-            "{n} {} {} · files 30 days, registry backups 180 days",
+            "{n} {} {}",
             if n == 1 {
                 "cleanup holds"
             } else {

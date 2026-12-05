@@ -711,14 +711,37 @@ impl Ui<'_, '_, '_> {
     /// A tick box whose middle is at `cy`. `on` is `None` for a box some of whose group is
     /// ticked, which the toolkit's `Tick` cannot show: that state is drawn here.
     pub fn tick(&mut self, id: Id, x: f32, cy: f32, on: Option<bool>, enabled: bool, label: &str) {
-        let pal = self.pal;
         let r = Rect::new(x, cy - TICK / 2.0, TICK, TICK);
         if enabled {
             self.reg(id, grow(r, 5.0), Role::Check(on), label, true);
         } else {
             self.reg_disabled(id, grow(r, 5.0), Role::Check(on), label);
         }
-        let ringed = self.ringed(id);
+        self.tick_mark(id, r, on, enabled, self.ringed(id));
+    }
+
+    /// A checkbox and its caption share the supplied target and focus outline.
+    pub fn labelled_tick(
+        &mut self,
+        id: Id,
+        target: Rect,
+        cy: f32,
+        on: bool,
+        enabled: bool,
+        label: &str,
+    ) {
+        if enabled {
+            self.reg(id, target, Role::Check(Some(on)), label, true);
+        } else {
+            self.reg_disabled(id, target, Role::Check(Some(on)), label);
+        }
+        let mark = Rect::new(target.x + 1.0, cy - TICK / 2.0, TICK, TICK);
+        self.tick_mark(id, mark, Some(on), enabled, false);
+        self.ring(id, target, 4.0);
+    }
+
+    fn tick_mark(&mut self, id: Id, r: Rect, on: Option<bool>, enabled: bool, ringed: bool) {
+        let pal = self.pal;
         match on {
             Some(v) => {
                 let mut t = if enabled {

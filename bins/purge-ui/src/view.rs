@@ -425,6 +425,14 @@ pub struct View {
     /// list opens below the pane's actions, at 1080 x 700 below its bottom, and is scrolled to
     /// once, on the first frame that shows it (DESIGN_1_0: reveal before focusing or invoking).
     pub items_revealed: Option<purge_model::exec::session::SessionId>,
+    /// The delete choice already brought into view on the current page.
+    pub delete_revealed: Option<(
+        crate::model::Page,
+        purge_model::exec::session::SessionId,
+        bool,
+    )>,
+    /// The full card bounds before the scrolling viewport clips the controls.
+    pub delete_choice_rect: Option<Rect>,
     /// The Uninstall run's stamps and log feed.
     pub run: RunStamps,
     /// A question open over the Uninstall page.
@@ -574,6 +582,8 @@ impl View {
             reveal_program: None,
             page_scroll: SmoothScroll::new(),
             items_revealed: None,
+            delete_revealed: None,
+            delete_choice_rect: None,
             run: RunStamps::new(),
             ask: None,
             ev_scroll: SmoothScroll::new(),

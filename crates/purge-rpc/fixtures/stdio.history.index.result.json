@@ -17,6 +17,10 @@
         "quarantine": 134102673020000000
       },
       "finished": 134076753620000000,
+      "held": [
+        "Quarantine",
+        "Backup"
+      ],
       "id": "20251115T101502Z-9f3a6c1d2b7e4a50",
       "owner": null,
       "pending_reboot": false,

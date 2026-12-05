@@ -47,6 +47,51 @@ fn git_detail() -> HistoryDetail {
     .expect("the detail fixture")
 }
 
+#[test]
+fn registry_only_retention_uses_the_backup_date_in_both_pages() {
+    use purge_model::exec::session::RetentionClass;
+
+    let mut index = git_index();
+    let s = &mut index.sessions[0];
+    s.held = Some(vec![RetentionClass::Backup]);
+    s.expires.quarantine = Clock::add_days(clock().now, -20.0);
+    for (n, word) in [(0, "items"), (1, "item"), (2, "items")] {
+        s.counts.done = n;
+        s.expires.backups = Clock::add_days(clock().now, f64::from(n));
+        let history = HistorySession::from_summary(s, &clock());
+        let vault = crate::vault::VaultBatch::new(s, &clock());
+        assert!(history.detail.starts_with(&format!("{n} {word} moved")));
+        assert!(vault.summary.starts_with(&format!("{n} {word} ·")));
+        assert_eq!(
+            history.first_eligible(),
+            Some((clock().local(s.expires.backups).d_mmm().as_str(), n == 0))
+        );
+        assert_eq!(history.expiry(), vault.detail);
+        assert!(
+            vault
+                .detail
+                .starts_with("Undo backups eligible for deletion")
+        );
+        assert!(!history.restorable().contains("Files"));
+        assert!(!vault.can_delete_now(false));
+        assert!(vault.can_delete_now(true));
+        assert_eq!(vault.expired, n == 0);
+        assert_eq!(vault.expiring, n > 0);
+        if n > 0 {
+            let unit = if n == 1 { "day" } else { "days" };
+            assert!(history.expiry().ends_with(&format!("(in {n} {unit})")));
+        }
+    }
+    s.held = None;
+    let legacy = HistorySession::from_summary(s, &clock());
+    assert!(legacy.held);
+    assert!(legacy.first_eligible().is_none());
+    assert!(legacy.expiry().contains("Retention details unavailable"));
+    let legacy_vault = crate::vault::VaultBatch::new(s, &clock());
+    assert!(legacy_vault.retention_unknown());
+    assert!(!legacy_vault.expired && !legacy_vault.expiring);
+}
+
 fn empty_index() -> HistoryIndex {
     HistoryIndex {
         sessions: Vec::new(),
@@ -832,10 +877,10 @@ fn the_list_groups_by_day_and_the_timeline_runs_oldest_first() {
 
     let row = model.session_row(0).expect("a row");
     assert_eq!(row.initial, "H");
-    assert_eq!(row.mark_restorable, "Files 29 d · registry 179 d");
+    assert_eq!(row.mark_restorable, "Files 29 d · Backups 179 d");
     assert_eq!(
         row.mark_name,
-        "HKLM|64|Git_is1 09:00, Files 29 d · registry 179 d"
+        "HKLM|64|Git_is1 09:00, Files 29 d · Backups 179 d"
     );
 }
 
@@ -856,7 +901,7 @@ fn the_detail_pane_and_bars_say_what_the_page_does() {
     assert_eq!(pane.title, "HKLM|64|Git_is1 · 15 Nov 2025 10:15");
     assert_eq!(
         pane.expiry,
-        "Files restorable until 15 Dec 2025 (29 days), registry and task backups until 14 May 2026"
+        "Files eligible for deletion on 15 Dec 2025 (in 29 days) · Undo backups eligible for deletion on 14 May 2026 (in 179 days)"
     );
     assert!(pane.show_items_visible);
     assert_eq!(pane.restore_selected_text, "Put back 0 selected");

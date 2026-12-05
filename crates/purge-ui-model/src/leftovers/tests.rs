@@ -292,6 +292,31 @@ fn scan_result(forced: bool) -> ScanResult {
     scan
 }
 
+#[test]
+fn session_scan_sets_program_identity_and_rescan_preserves_it() {
+    let mut model = LeftoversModel::new(LeftoversOptions::default());
+    let program_id = program("HKLM|64|SessionApp");
+    let _ = model.scan_target(ScanTarget::Session(uninstall_session()), false);
+    assert_eq!(model.program_id(), None);
+    let mut scan = scan_result(false);
+    scan.program_id = Some(program_id.clone());
+    let _ = model.on_scan(Ok(scan));
+    assert_eq!(model.program_id(), Some(&program_id));
+    let _ = model.on_candidates(Ok(CandidatesPage {
+        total: 0,
+        offset: 0,
+        items: Vec::new(),
+    }));
+    assert!(matches!(
+        model.rescan().as_slice(),
+        [LeftoversCall::Scan(LeftoversScanParams::Session(_))]
+    ));
+    let mut scan = scan_result(false);
+    scan.program_id = None;
+    let _ = model.on_scan(Ok(scan));
+    assert_eq!(model.program_id(), Some(&program_id));
+}
+
 fn uninstall_session() -> UninstallSessionId {
     "u-0000000000000001".parse().expect("an uninstall session")
 }

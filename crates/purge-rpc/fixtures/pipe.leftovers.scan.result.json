@@ -9,6 +9,7 @@
     "weak": 2
   },
   "mode": "post",
+  "program_id": "HKLM|64|Git_is1",
   "scan_id": "s-0123456789abcdef",
   "timings": {
     "marks": [
