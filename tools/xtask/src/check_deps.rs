@@ -444,11 +444,11 @@ const TOOLKIT_FEATURES: [&str; 2] = ["a11y", "host"];
 /// The toolkit's repository: where every `mdshared-*` crate comes from.
 const TOOLKIT_REPO: &str = "https://github.com/Kaan88/markdown-shared-rs";
 /// The revision the workspace's manifest names for it (`rev = "…"`).
-const TOOLKIT_REV: &str = "8c864dcca05bcb284b1d5901882d13e888f5082a";
+const TOOLKIT_REV: &str = "1992c25c63be58936a0b77df07801c012e5d0f32";
 /// The commit that revision is locked to in `Cargo.lock`, in full: the toolkit code the elevated
 /// dialog is built from. A pin bump changes the two constants and is reviewed as what it is, a
 /// change of what runs elevated (review S9: any revision passed before).
-const TOOLKIT_COMMIT: &str = "8c864dcca05bcb284b1d5901882d13e888f5082a";
+const TOOLKIT_COMMIT: &str = "1992c25c63be58936a0b77df07801c012e5d0f32";
 
 /// The one directory of the broker's sources that may name the crates [`BROKER_FEATURE`] brings
 /// (rule 6), with its trailing `/`.
@@ -3538,7 +3538,7 @@ mod tests {
         assert_eq!(lock_violations(""), Vec::<String>::new());
         // Another commit behind the same short revision, and a toolkit crate from a path.
         let other = format!(
-            "source = \"git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}#8c864dccffffffffffffffffffffffffffffffff\"
+            "source = \"git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}#1992c25cffffffffffffffffffffffffffffffff\"
 "
         );
         let bad = format!(
@@ -3551,7 +3551,7 @@ mod tests {
             [
                 format!(
                     "Cargo.lock has mdshared-ui from git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}\
-                     #8c864dccffffffffffffffffffffffffffffffff; the toolkit is locked to \
+                     #1992c25cffffffffffffffffffffffffffffffff; the toolkit is locked to \
                      git+{TOOLKIT_REPO}?rev={TOOLKIT_REV}#{TOOLKIT_COMMIT}"
                 ),
                 format!(
@@ -3560,7 +3560,8 @@ mod tests {
                 ),
             ]
         );
-        assert!(TOOLKIT_COMMIT.starts_with(TOOLKIT_REV) && TOOLKIT_COMMIT.len() == 40);
+        assert_eq!(TOOLKIT_REV, TOOLKIT_COMMIT);
+        assert_eq!(TOOLKIT_COMMIT.len(), 40);
     }
 
     /// Rule 6, the sources: only `src/consent/toolkit` names the feature's crates, and of each only

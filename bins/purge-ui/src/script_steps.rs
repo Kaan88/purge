@@ -920,25 +920,104 @@ pub fn steps() -> Vec<Step> {
             settle: 700,
             early: false,
         },
-        // TK-5: the palette's rows and a drop-down's options are nodes a client chooses from.
         Step {
-            name: "palette-open-for-automation",
-            act: |app, _| app.open_palette(),
-            check: |app| {
-                want(app.view.palette.is_some(), "no palette")?;
-                Ok("the palette is open over History".to_string())
+            name: "search-program-actions",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('k'), CTRL);
+                app.type_text(cx, "firefox");
+                let search = &app.view.title_search.widget;
+                let first = search.current_index();
+                let last = search.results().len().checked_sub(1);
+                app.press_key(cx, KeyName::Up, NONE);
+                let wrapped = app.view.title_search.widget.current_index() == last;
+                app.press_key(cx, KeyName::Down, NONE);
+                let returned = app.view.title_search.widget.current_index() == first;
+                app.press_key(cx, KeyName::Tab, NONE);
+                app.note = format!("{wrapped} {returned}");
             },
-            settle: 400,
+            check: |app| {
+                let search = &app.view.title_search.widget;
+                want(app.note == "true true", "arrow navigation did not wrap")?;
+                let (id, action) = search.current().ok_or("no current search result")?;
+                let row = search
+                    .results()
+                    .iter()
+                    .find(|r| r.id == id)
+                    .ok_or("no Firefox row")?;
+                want(
+                    row.title.contains("Firefox") && row.group == 0,
+                    format!("wrong row: {}", row.title),
+                )?;
+                want(
+                    action == 1 && app.focus.is_focused(crate::search_bar::FIELD),
+                    "Tab did not reach the second action from the field",
+                )?;
+                Ok("arrows wrap and Tab reaches Scan leftovers".into())
+            },
+            settle: 300,
             early: false,
         },
         Step {
-            name: "palette-row-by-automation",
+            name: "search-open-for-automation",
             act: |app, cx| {
-                // The palette open (and drawn) over History: a rail tab behind it is refused,
-                // and its "Programs" row, invoked, runs as Enter on it does.
-                let settings = app.view.rail.a11y_node(crate::rail::LIST_AUTHOR, 3);
-                let row = a11y::item_id(a11y::id("CommandPaletteResults"), 0);
-                for node in [settings.unwrap_or(row), row] {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.press_key(cx, KeyName::Char('k'), CTRL);
+                app.type_text(cx, "programs");
+            },
+            check: |app| {
+                let search = &app.view.title_search.widget;
+                want(search.is_open(), "the search did not open")?;
+                want(
+                    search
+                        .results()
+                        .first()
+                        .is_some_and(|r| r.title == "Programs"),
+                    "no Programs result",
+                )?;
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let tree = tree.end(focus);
+                let node = |id| {
+                    tree.nodes
+                        .iter()
+                        .find(|(i, _)| *i == a11y::id(id))
+                        .map(|(_, n)| n)
+                };
+                want(
+                    focus == a11y::id("CommandField"),
+                    "the field lost UIA focus",
+                )?;
+                want(
+                    node("CommandField").is_some_and(|f| {
+                        f.role() == accesskit::Role::EditableComboBox
+                            && f.active_descendant()
+                                == search.current().map(|(id, _)| {
+                                    a11y::search_option_id(crate::search_bar::AUTHOR, id)
+                                })
+                    }),
+                    "the combo box is missing its active descendant",
+                )?;
+                want(
+                    node("CommandSearchResults")
+                        .is_some_and(|r| r.role() == accesskit::Role::ListBox),
+                    "no search list box",
+                )?;
+                want(
+                    node(crate::rail::LIST_AUTHOR).is_some_and(|n| !n.is_hidden()),
+                    "search hid the sidebar",
+                )?;
+                Ok("Programs is the first search result over History".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-row-by-automation",
+            act: |app, cx| {
+                if let Some(row) = app.view.title_search.widget.results().first() {
+                    let node = a11y::search_option_id(crate::search_bar::AUTHOR, row.id);
                     app.event(
                         cx,
                         Event::Action(accesskit::ActionRequest {
@@ -948,24 +1027,20 @@ pub fn steps() -> Vec<Step> {
                             data: None,
                         }),
                     );
-                    if node != row {
-                        app.note = format!("{:?}", app.model.page);
-                    }
                 }
             },
             check: |app| {
                 want(
-                    app.note == "History",
-                    format!("behind the palette: {}", app.note),
+                    !app.view.title_search.widget.is_open(),
+                    "the search is still open",
                 )?;
-                want(app.view.palette.is_none(), "the palette is still open")?;
                 want(
                     app.model.page == Page::Programs,
                     format!("the row went to {:?}", app.model.page),
                 )?;
-                Ok("the tab behind refused; the row ran".to_string())
+                Ok("invoking the search option opened Programs".into())
             },
-            settle: 700,
+            settle: 500,
             early: false,
         },
         Step {
@@ -1012,8 +1087,7 @@ pub fn steps() -> Vec<Step> {
             name: "popup-nodes-in-the-tree",
             act: |app, cx| {
                 // TK-5: an open menu is a menu node its button controls, with its lit row the
-                // focus; the open palette is a dialog with its results, and everything else is
-                // hidden behind it.
+                // focus.
                 let build = |app: &PurgeApp| {
                     let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
                     tree.begin();
@@ -1040,33 +1114,17 @@ pub fn steps() -> Vec<Step> {
                 app.press_key(cx, KeyName::Escape, NONE);
                 let closed =
                     app.view.menu.is_none() && app.focus.focused() == Some(crate::screens::MORE);
-                app.open_palette();
-                let u = build(app);
-                let palette = node(&u, a11y::id("CommandPalette"));
-                let results = node(&u, a11y::id("CommandPaletteResults"));
-                let rail_hidden =
-                    node(&u, a11y::id(crate::rail::LIST_AUTHOR)).is_some_and(|n| n.is_hidden());
-                app.view.palette = None;
                 app.note = format!(
-                    "{} {options} {controlled} {active} {closed} {} {} {rail_hidden} {:?}",
+                    "{} {options} {controlled} {active} {closed}",
                     list.is_some_and(|l| l.role() == accesskit::Role::Menu),
-                    palette.is_some_and(|p| p.role() == accesskit::Role::Dialog),
-                    results.is_some_and(|r| r.role() == accesskit::Role::ListBox),
-                    u.focus == a11y::id("CommandPaletteQuery"),
                 );
             },
             check: |app| {
                 // Three commands and the five sorts.
-                let want_note = format!(
-                    "true {} true true true true true true true",
-                    3 + SortKey::ALL.len()
-                );
+                let want_note = format!("true {} true true true", 3 + SortKey::ALL.len());
                 want(
                     app.note == want_note,
-                    format!(
-                        "menu, rows, controls, focus, Esc, palette, results, hidden, focus: {}",
-                        app.note
-                    ),
+                    format!("menu, rows, controls, focus, Esc: {}", app.note),
                 )?;
                 Ok("the popups are in the tree".to_string())
             },
@@ -1944,6 +2002,68 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("first group expanded: {}", g.expanded))
             },
             settle: 600,
+            early: false,
+        },
+        // UI step 6: an item of the open review is a search result; Show in review selects it
+        // and scrolls to it, and changes no tick.
+        Step {
+            name: "search-shows-a-leftover",
+            act: |app, cx| {
+                use crate::search_bar::Target;
+                let l = &app.model.flow.leftovers;
+                let Some(item) = l.items().last() else { return };
+                let (candidate, name) = (item.candidate_id, item.display_name.clone());
+                let query: String = name
+                    .chars()
+                    .rev()
+                    .take(14)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let ticks = format!("{:?}", ticked_leftovers(app));
+                app.search_frame_check = None;
+                app.press_key(cx, KeyName::Char('k'), CTRL);
+                app.type_text(cx, &query);
+                // To its row (the Programs group may come first), then Enter.
+                for _ in 0..app.view.title_search.widget.results().len() {
+                    let title = &app.view.title_search;
+                    let here = title.widget.current().and_then(|(id, _)| title.target(id));
+                    if here == Some(&Target::Leftover(candidate)) {
+                        break;
+                    }
+                    app.press_key(cx, KeyName::Down, NONE);
+                }
+                app.note = format!("{name}|{ticks}");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let (name, ticks) = app.note.split_once('|').ok_or("no leftover to find")?;
+                want(
+                    !app.view.title_search.widget.is_open(),
+                    "Show in review left the search open",
+                )?;
+                want(
+                    app.model.page == Page::Pipeline,
+                    format!("Show in review went to {:?}", app.model.page),
+                )?;
+                let n = app.model.flow.leftovers.items().len();
+                in_pane(app, n)?;
+                let row = app
+                    .ctl(Id("Item", n as u32))
+                    .ok_or("the item's row is not drawn")?
+                    .rect;
+                want(
+                    app.view.left_area.contains(row.cx(), row.cy()),
+                    format!("{name}'s row {row:?} is out of view"),
+                )?;
+                want(
+                    format!("{:?}", ticked_leftovers(app)) == ticks,
+                    "Show in review changed a tick",
+                )?;
+                Ok(format!("{name} is selected and in view, no tick changed"))
+            },
+            settle: 900,
             early: false,
         },
         // S1: another page's launch asks before it ends the review the session holds, and
@@ -3719,6 +3839,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(watch_steps());
     s.extend(assist_steps());
     s.extend(uninstall_step4_steps());
+    s.extend(search_steps());
     s
 }
 
@@ -5081,7 +5202,7 @@ fn shell_steps() -> Vec<Step> {
                 )?;
                 let w = app.view.drawn_size.0;
                 want(
-                    (f.rect.cx() - w / 2.0).abs() < 1.0 && f.rect.w == 460.0 && f.rect.h == 28.0,
+                    (f.rect.cx() - w / 2.0).abs() < 1.0 && f.rect.w == 460.0 && f.rect.h == 40.0,
                     format!("the field is at {:?}", f.rect),
                 )?;
                 selected_place(app, Dest::Programs)?;
@@ -5522,7 +5643,10 @@ fn shell_steps() -> Vec<Step> {
                 app.click(cx, id("CommandField"));
             },
             check: |app| {
-                want(app.view.palette.is_some(), "the field opens the search")?;
+                want(
+                    app.view.title_search.widget.is_open(),
+                    "the field opens the search",
+                )?;
                 want(app.view.shell.field_open, "the field is drawn open")?;
                 Ok("open".to_string())
             },
@@ -5542,7 +5666,7 @@ fn shell_steps() -> Vec<Step> {
                     "the field is a Tab stop",
                 )?;
                 want(
-                    app.view.palette.is_some(),
+                    app.view.title_search.widget.is_open(),
                     "Enter on the field opens the search",
                 )?;
                 Ok("open".to_string())
@@ -5554,14 +5678,14 @@ fn shell_steps() -> Vec<Step> {
             name: "shell-search-ctrl-f",
             act: |app, cx| {
                 app.press_key(cx, KeyName::Escape, NONE);
-                app.note = format!("{}", app.view.palette.is_some());
+                app.note = format!("{}", app.view.title_search.widget.is_open());
                 app.press_key(cx, KeyName::Char('3'), CTRL);
                 app.press_key(cx, KeyName::Char('f'), CTRL);
             },
             check: |app| {
                 want(app.note == "false", "Esc closed the search")?;
                 want(
-                    app.view.palette.is_some() && app.model.page == Page::History,
+                    app.view.title_search.widget.is_open() && app.model.page == Page::History,
                     "Ctrl+F opened the search on History",
                 )?;
                 Ok("Ctrl+F".to_string())
@@ -5570,94 +5694,95 @@ fn shell_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "palette-finds-an-alias",
+            name: "search-finds-an-alias",
             act: |app, cx| app.type_text(cx, "quar"),
             check: |app| {
-                let p = app.view.palette.as_ref().ok_or("the search closed")?;
+                let search = &app.view.title_search.widget;
                 want(
-                    p.query() == "quar",
-                    format!("the palette's query is {:?}", p.query()),
+                    search.is_open() && search.text() == "quar",
+                    format!("search query: {:?}", search.text()),
                 )?;
                 want(
-                    p.selected_id() == Some(7),
-                    format!("it found {:?}", p.selected_id()),
+                    search
+                        .results()
+                        .first()
+                        .is_some_and(|r| r.title == "Quarantine"),
+                    "no Quarantine alias",
                 )?;
-                Ok("Quarantine found".to_string())
+                Ok("Quarantine found".into())
             },
-            settle: 600,
+            settle: 300,
             early: false,
         },
-        // The palette's query box on the toolkit's pointer route (its whole field input).
         Step {
-            name: "palette-right-click-menu",
+            name: "search-right-click-menu",
             act: |app, cx| {
-                let Some(r) = app.view.palette.as_ref().map(|p| p.field_rect()) else {
-                    return;
-                };
-                press_at(app, cx, r.cx(), r.cy(), Button::Right);
+                if let Some(r) = app.view.title_search.area {
+                    press_at(app, cx, r.cx(), r.cy(), Button::Right);
+                }
             },
             check: |app| {
-                let p = app.view.palette.as_ref().ok_or("the palette closed")?;
-                want(p.edit_menu_open(), "a right click opened no edit menu")?;
-                Ok("the query box's edit menu is open".to_string())
+                want(
+                    app.view.title_search.input.menu_open(),
+                    "right click opened no edit menu",
+                )?;
+                Ok("the query edit menu is open".into())
             },
-            settle: 400,
+            settle: 300,
             early: false,
         },
         Step {
-            name: "palette-menu-takes-escape",
+            name: "search-menu-takes-escape",
             act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
             check: |app| {
-                let p = app
-                    .view
-                    .palette
-                    .as_ref()
-                    .ok_or("Escape closed the palette, not its menu")?;
-                want(!p.edit_menu_open(), "the menu is still open")?;
-                want(p.query() == "quar", format!("the query is {:?}", p.query()))?;
-                Ok("Escape closed the menu only".to_string())
+                let title = &app.view.title_search;
+                want(
+                    title.widget.is_open() && !title.input.menu_open(),
+                    "Escape did not close only the menu",
+                )?;
+                want(title.widget.text() == "quar", "the query changed")?;
+                Ok("Escape closed the edit menu and kept the query".into())
             },
             settle: 300,
             early: false,
         },
         Step {
-            name: "palette-press-lost",
+            name: "search-press-lost",
             act: |app, cx| {
-                // A press on the found row, lost (PressLost alone), then a release on the same
-                // row: a release after a lost press chooses nothing (Palette::cancel).
-                let Some(r) = app.view.palette.as_ref().map(|p| p.row_rect(0)) else {
-                    return;
-                };
-                let (x, y) = (r.cx(), r.cy());
-                press_at(app, cx, x, y, Button::Left);
-                app.event(
-                    cx,
-                    Event::PressLost {
-                        button: Button::Left,
-                    },
-                );
-                release_at(app, cx, x, y);
+                app.note.clear();
+                if let Some(r) = app.view.title_search.widget.row_rect(0) {
+                    let (x, y) = (r.cx(), r.cy());
+                    press_at(app, cx, x, y, Button::Left);
+                    app.event(
+                        cx,
+                        Event::PressLost {
+                            button: Button::Left,
+                        },
+                    );
+                    release_at(app, cx, x, y);
+                    app.note = "pressed row 0".into();
+                }
             },
             check: |app| {
-                let p = app
-                    .view
-                    .palette
-                    .as_ref()
-                    .ok_or("the release after a lost press chose a row")?;
                 want(
-                    p.selected_id() == Some(7),
-                    format!("the palette lost its row: {:?}", p.selected_id()),
+                    app.note == "pressed row 0",
+                    "the first result has no rectangle",
                 )?;
-                Ok("nothing chosen".to_string())
+                let search = &app.view.title_search.widget;
+                want(
+                    search.is_open() && search.current_index() == Some(0),
+                    "the lost press ran or moved the result",
+                )?;
+                Ok("the release after PressLost ran nothing".into())
             },
             settle: 300,
             early: false,
         },
         Step {
-            name: "palette-alias-runs",
+            name: "search-alias-runs",
             act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
             check: |app| {
-                want(app.view.palette.is_none(), "closed")?;
+                want(!app.view.title_search.widget.is_open(), "closed")?;
                 on(app, Page::Quarantine, ThemeChoice::Bold)?;
                 selected_place(app, Dest::History)?;
                 want(
@@ -5673,14 +5798,14 @@ fn shell_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "palette-leftovers-alias",
+            name: "search-leftovers-alias",
             act: |app, cx| {
                 app.press_key(cx, KeyName::Char('k'), CTRL);
                 app.type_text(cx, "leftovers");
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
-                want(app.view.palette.is_none(), "closed")?;
+                want(!app.view.title_search.widget.is_open(), "closed")?;
                 want(
                     app.model.page == Page::Pipeline,
                     format!("Leftovers opened {:?}", app.model.page),
@@ -5689,6 +5814,87 @@ fn shell_steps() -> Vec<Step> {
                 Ok("Uninstall".to_string())
             },
             settle: 800,
+            early: false,
+        },
+        Step {
+            name: "search-runs-a-command",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('k'), CTRL);
+                app.type_text(cx, "Filter the programs list");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    !app.view.title_search.widget.is_open(),
+                    "command left the search open",
+                )?;
+                want(
+                    app.model.page == Page::Programs && app.focus.is_focused(id("SearchBox")),
+                    "command did not focus the Programs filter",
+                )?;
+                Ok("the imported palette command focused the separate Programs filter".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "search-no-results",
+            act: |app, cx| {
+                app.type_text(cx, "zog");
+                app.press_key(cx, KeyName::Char('f'), CTRL);
+                app.type_text(cx, "photoshp");
+            },
+            check: |app| {
+                let search = &app.view.title_search.widget;
+                want(
+                    search.is_open() && search.results().is_empty() && search.text() == "photoshp",
+                    "the example query did not reach the empty state",
+                )?;
+                let empty = search.empty().ok_or("no empty message")?;
+                want(
+                    empty.text.contains("Nothing matches “photoshp”")
+                        && empty.buttons.len() == 2
+                        && search.button_rect(1).is_some(),
+                    "missing empty message or actions",
+                )?;
+                want(
+                    app.view.search.text() == "zog",
+                    "global search changed the Programs filter",
+                )?;
+                Ok("the query has scan and clear actions, and the Programs filter stays independent".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-escape-restores-focus",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                let first = !app.view.title_search.widget.is_open()
+                    && app.view.title_search.widget.text().is_empty()
+                    && app.focus.is_focused(crate::search_bar::FIELD);
+                app.press_key(cx, KeyName::Escape, NONE);
+                let back = app.focus.is_focused(id("SearchBox"));
+                // A third Escape is the Programs filter's own: it empties "zog" again, so the
+                // steps after this one see the whole list.
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.note = format!("{first} {back}");
+            },
+            check: |app| {
+                want(
+                    app.note == "true true",
+                    format!("Escape, Escape: {}", app.note),
+                )?;
+                want(
+                    app.view.search.text().is_empty(),
+                    "the Programs filter kept its text",
+                )?;
+                Ok(
+                    "Escape closes and clears, then gives the Programs filter the keyboard back"
+                        .into(),
+                )
+            },
+            settle: 300,
             early: false,
         },
         Step {
@@ -6187,6 +6393,27 @@ fn force_steps() -> Vec<Step> {
             },
             settle: 6000,
             early: true,
+        },
+        Step {
+            name: "search-scan-leftovers-opens-review",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                run_search_action(app, cx, "keepassxc", 0, "Scan leftovers");
+            },
+            check: |app| {
+                let review = &app.model.flow.leftovers;
+                want(app.model.page == Page::Pipeline, "the review did not open")?;
+                want(app.model.flow.force.is_none(), "a new scan was offered")?;
+                want(
+                    review.phase() == LeftoversPhase::Review
+                        && review.program_id() == "HKLM|64|KeePassXC".parse().ok().as_ref()
+                        && review.program_name() == "KeePassXC",
+                    "the review is not KeePassXC's",
+                )?;
+                Ok("opened the existing KeePassXC review".into())
+            },
+            settle: 400,
+            early: false,
         },
         // F2: a folder.
         page_step("force-back-to-programs", |app, cx| {
@@ -10870,4 +11097,1061 @@ fn find_leftovers_if_asked(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
     {
         app.click(cx, find);
     }
+}
+
+// ---- UI step 6: the title row's search (TK-23, docs/DESIGN_1_0.md "Search") -------------------
+
+/// The open search as the frame just drew it: the card inside the window and under the field,
+/// and every text of it whole, measured with the painter that drew it and laid out by the
+/// toolkit's rules (`search_draw.rs` at the pin: a lead puts the text 48 DIP in, it ends 12 DIP
+/// before the first shown action or the Enter keycap, the disabled reason within 40 % of the
+/// row, the footer's note within 45 % of it and its keys left of the note, the caps headings,
+/// the empty state's one line). Under a contrast theme the current row is outlined in the text
+/// colour. Run by `paint` while the search is open in a scripted run.
+pub(crate) fn search_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, String> {
+    let title = &app.view.title_search;
+    let s = &title.widget;
+    let field = title.area.ok_or("no search field")?;
+    let card = s.card();
+    let (w, h) = app.view.drawn_size;
+    want(card.w > 0.0, "the open search drew no card")?;
+    want(
+        card.x >= 0.0 && card.right() <= w + 0.5 && card.bottom() <= h + 0.5,
+        format!("the card {card:?} leaves the {w} x {h} window"),
+    )?;
+    want(
+        card.y >= field.bottom() || card.bottom() <= field.y,
+        format!("the card {card:?} covers the field {field:?}"),
+    )?;
+    let fits = |what: &str, text: &str, used: f32, room: f32| -> Result<(), String> {
+        want(
+            used <= room + 0.5,
+            format!("{what} \"{text}\" needs {used:.1} DIP, has {room:.1}"),
+        )
+    };
+    // The field's placeholder, left of the keycaps' room (the pill's icon and inset: 40 DIP).
+    let room = s.field().trailing_rect(field).ok_or("no keycap room")?;
+    if s.text().is_empty() {
+        let ph = crate::search_bar::PLACEHOLDER;
+        fits(
+            "the placeholder",
+            ph,
+            p.measure(Face::Ui, 13.0, ph),
+            room.x - field.x - 40.0,
+        )?;
+    }
+    // Rows: the right inset is 16 while the list scrolls, 8 otherwise.
+    let list = s.list_rect();
+    let n = s.results().len();
+    let scrolls = s.scroll() > 0.0
+        || n.checked_sub(1)
+            .and_then(|last| s.row_rect(last))
+            .is_some_and(|r| r.bottom() > list.bottom() + 0.5);
+    let inset = if scrolls { 16.0 } else { 8.0 };
+    let mut whole = 0;
+    for i in s.visible() {
+        let f = &s.results()[i];
+        let r = s.row_rect(i).ok_or("a visible row has no place")?;
+        if r.y < list.y - 0.5 || r.bottom() > list.bottom() + 0.5 {
+            // Part way in view: cut by the list's edge, which scrolls, not by its width.
+            continue;
+        }
+        let x = if f.lead.is_some() {
+            r.x + 48.0
+        } else {
+            r.x + 14.0
+        };
+        let mut right = r.right() - inset;
+        let shown = s.shown_actions(i);
+        if shown > 0 {
+            for (k, a) in f.actions.iter().enumerate().take(shown) {
+                let b = s.action_rect(i, k).ok_or("a shown action has no place")?;
+                let pad = if a.glyph.is_empty() { 20.0 } else { 38.0 };
+                fits(
+                    "an action",
+                    &a.label,
+                    p.measure(Face::Ui, 12.0, &a.label) + pad,
+                    b.w,
+                )?;
+                right = right.min(b.x);
+            }
+            if s.current_index() == Some(i)
+                && let Some(c) = s.keycap_rect()
+            {
+                right = right.min(c.x);
+            }
+        } else if let Some(reason) = &f.disabled {
+            let rw = p.measure(Face::Ui, 12.0, reason);
+            fits("the reason", reason, rw, (r.w * 0.4).max(60.0))?;
+            right -= rw;
+        }
+        let max = (right - 12.0 - x).max(0.0);
+        let marked: String = f
+            .title
+            .chars()
+            .enumerate()
+            .filter(|(k, _)| f.marks.contains(&(*k as u32)))
+            .map(|(_, c)| c)
+            .collect();
+        let tw = if f.mono {
+            p.measure(Face::Mono, 12.0, &f.title)
+        } else {
+            p.measure(Face::Ui, 13.5, &f.title) + p.measure(Face::Semibold, 13.5, &marked)
+                - p.measure(Face::Ui, 13.5, &marked)
+        };
+        fits("the title", &f.title, tw, max)?;
+        if !f.detail.is_empty() {
+            fits(
+                "the detail",
+                &f.detail,
+                p.measure(Face::Ui, 11.5, &f.detail),
+                max,
+            )?;
+        }
+        if let Some(hr) = s.heading_rect(i) {
+            let label = s.group_label(f.group).unwrap_or("");
+            let mut caps = 0.0;
+            for c in label.chars().flat_map(char::to_uppercase) {
+                caps += p.measure(Face::Semibold, 10.0, c.encode_utf8(&mut [0u8; 4])) + 0.8;
+            }
+            fits("the heading", label, caps, hr.w - 20.0)?;
+        }
+        whole += 1;
+    }
+    // The footer: the note at the right with its glyph, the keys left of it.
+    if let Some(f) = s.footer() {
+        let band = s.footer_rect();
+        let note_w = p.measure(Face::Ui, 11.5, &f.note);
+        fits("the footer's note", &f.note, note_w, band.w * 0.45)?;
+        let glyph = if f.note_glyph.is_empty() { 0.0 } else { 18.0 };
+        let note_x = band.right() - 12.0 - note_w - glyph;
+        let mut x = band.x + 12.0;
+        let mut words = Vec::new();
+        for (k, what) in &f.keys {
+            let mut caps = -4.0;
+            for part in mdshared_ui::overlay::key_parts(k) {
+                caps += (p.measure(Face::Ui, 12.0, part) + 14.0).max(24.0).round() + 4.0;
+            }
+            x += caps + 6.0 + p.measure(Face::Ui, 11.5, what) + 16.0;
+            words.push(what.as_str());
+        }
+        let keys = words.join(" ");
+        fits(
+            "the footer's keys",
+            &keys,
+            x - 16.0 - band.x,
+            note_x - 8.0 - band.x,
+        )?;
+    }
+    if s.showing_empty() {
+        let e = s.empty().ok_or("no empty state")?;
+        fits(
+            "the empty state",
+            &e.text,
+            p.measure(Face::Ui, 13.0, &e.text),
+            card.w - 32.0,
+        )?;
+        for (k, (_, label)) in e.buttons.iter().enumerate() {
+            let b = s
+                .button_rect(k)
+                .ok_or("an empty-state button has no place")?;
+            want(
+                b.x >= card.x && b.right() <= card.right(),
+                format!("the button \"{label}\" leaves the card"),
+            )?;
+        }
+    }
+    // Contrast: the current row's frame is the text colour (`Search::set_high_contrast`).
+    let current = s.current_index().and_then(|i| s.row_rect(i));
+    if app.hc
+        && let Some(r) = current
+    {
+        let px = (r.cx() * p.scale).floor() as usize;
+        let py = (r.y * p.scale).floor() as usize;
+        let at = (py * p.bmp.width as usize + px) * 4;
+        let ink = p.bmp.pixels.get(at..at + 3).map(|b| [b[2], b[1], b[0]]);
+        want(
+            ink == Some(app.pal.text),
+            format!("the current row's top edge is {ink:?}, not the text colour"),
+        )?;
+    }
+    Ok(format!(
+        "{whole} whole rows of {n}{}",
+        if app.hc && current.is_some() {
+            ", the current one outlined in the text colour"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// The last frame's reading of the open search (`search_frame`).
+fn search_drawn(app: &PurgeApp) -> Result<String, String> {
+    app.search_frame_check
+        .clone()
+        .ok_or("no frame of the open search")?
+}
+
+/// Types `query` into the empty title-row search: Escape if it is open, Ctrl+K, each key.
+fn search_for(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, query: &str) {
+    if app.view.title_search.widget.is_open() {
+        app.press_key(cx, KeyName::Escape, NONE);
+        if app.view.title_search.widget.is_open() {
+            app.press_key(cx, KeyName::Escape, NONE);
+        }
+    }
+    app.press_key(cx, KeyName::Char('k'), CTRL);
+    app.search_frame_check = None;
+    app.type_text(cx, query);
+}
+
+/// Uses the arrow keys to reach the result and its action, ready for Enter.
+fn focus_search_action(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+    query: &str,
+    group: u8,
+    action: &str,
+) -> bool {
+    search_for(app, cx, query);
+    let widget = &app.view.title_search.widget;
+    let Some((index, key)) = widget.results().iter().enumerate().find_map(|(i, row)| {
+        (row.group == group)
+            .then(|| row.actions.iter().position(|a| a.label == action))
+            .flatten()
+            .map(|key| (i, key))
+    }) else {
+        return false;
+    };
+    for _ in 0..widget.results().len() {
+        if app.view.title_search.widget.current_index() == Some(index) {
+            for _ in 0..key {
+                app.press_key(cx, KeyName::Right, NONE);
+            }
+            return app
+                .view
+                .title_search
+                .widget
+                .current()
+                .is_some_and(|(_, k)| k == key);
+        }
+        app.press_key(cx, KeyName::Down, NONE);
+    }
+    false
+}
+
+fn run_search_action(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+    query: &str,
+    group: u8,
+    action: &str,
+) {
+    if focus_search_action(app, cx, query, group, action) {
+        app.press_key(cx, KeyName::Enter, NONE);
+    }
+}
+
+/// The groups of the shown results, in order, each with its count.
+fn search_groups(app: &PurgeApp) -> Vec<(u8, usize)> {
+    let mut out: Vec<(u8, usize)> = Vec::new();
+    for r in app.view.title_search.widget.results() {
+        match out.last_mut() {
+            Some((g, n)) if *g == r.group => *n += 1,
+            _ => out.push((r.group, 1)),
+        }
+    }
+    out
+}
+
+/// The current result's row is inside the list's view.
+fn search_current_shown(app: &PurgeApp) -> Result<usize, String> {
+    let s = &app.view.title_search.widget;
+    let i = s.current_index().ok_or("no current result")?;
+    let r = s.row_rect(i).ok_or("the current result has no place")?;
+    let l = s.list_rect();
+    want(
+        r.y >= l.y - 0.5 && r.bottom() <= l.bottom() + 0.5,
+        format!("result {i} at {r:?} is outside the list {l:?}"),
+    )?;
+    Ok(i)
+}
+
+fn search_revealed_keepass(app: &PurgeApp) -> Result<(), String> {
+    let pr = &app.model.programs;
+    let current = pr.page.current().ok_or("no program selected")?;
+    want(
+        Some(current) == "HKLM|64|KeePassXC".parse().ok().as_ref(),
+        "KeePassXC is not selected",
+    )?;
+    let row = pr.row_of(current).ok_or("KeePassXC is filtered out")?;
+    let list = &app.view.list;
+    let rect = list.rows().rect(list.area, row);
+    want(
+        pr.sel.cursor() == Some(row)
+            && rect.y >= list.area.y - 0.5
+            && rect.bottom() <= list.area.bottom() + 0.5,
+        "KeePassXC's row is not selected and wholly in view",
+    )?;
+    let mut ticks: Vec<_> = pr.page.ticked().iter().map(ToString::to_string).collect();
+    ticks.sort_unstable();
+    want(
+        ticks.len() == 2 && ticks.join("\n") == app.note,
+        format!("Show in list changed the two ticks to {ticks:?}"),
+    )
+}
+
+/// The walk's search steps (UI step 6), at the end of the walk so that what they open and run
+/// changes nothing a later step relies on. The walk runs them at 1360 x 860 and at 1080 x 700;
+/// each frame of the open search is measured (`search_frame`): no text of it is cut.
+fn search_steps() -> Vec<Step> {
+    vec![
+        Step {
+            name: "search-opens-with-suggestions",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                app.search_frame_check = None;
+                app.click(cx, id("CommandField"));
+            },
+            check: |app| {
+                let s = &app.view.title_search.widget;
+                want(
+                    s.is_open() && s.text().is_empty(),
+                    "a click opened no empty search",
+                )?;
+                want(
+                    app.focus.is_focused(crate::search_bar::FIELD),
+                    "the field has no keyboard",
+                )?;
+                let recent = app.view.title_search.recent.len();
+                let mut groups = Vec::new();
+                if recent > 0 {
+                    groups.push((5, recent));
+                }
+                groups.push((6, 3));
+                want(
+                    search_groups(app) == groups,
+                    format!("groups {:?}, not {groups:?}", search_groups(app)),
+                )?;
+                let suggested: Vec<&str> = s
+                    .results()
+                    .iter()
+                    .filter(|r| r.group == 6)
+                    .map(|r| r.title.as_str())
+                    .collect();
+                want(
+                    suggested
+                        == [
+                            "Scan a folder…",
+                            "Review eligible items",
+                            "Check for interrupted cleanups",
+                        ],
+                    format!("suggested {suggested:?}"),
+                )?;
+                Ok(format!(
+                    "{recent} recent searches and 3 suggestions; {}",
+                    search_drawn(app)?
+                ))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-typing-groups",
+            act: |app, cx| search_for(app, cx, "o"),
+            check: |app| {
+                let groups = search_groups(app);
+                let order: Vec<u8> = groups.iter().map(|g| g.0).collect();
+                want(
+                    order.windows(2).all(|w| w[0] < w[1]) && order.len() >= 3,
+                    format!("groups out of order or too few: {groups:?}"),
+                )?;
+                want(
+                    groups.iter().all(|g| g.1 <= 4),
+                    format!("more than four rows in a group: {groups:?}"),
+                )?;
+                want(
+                    app.view.title_search.widget.current_index() == Some(0),
+                    "typing did not make the first result current",
+                )?;
+                Ok(format!("{groups:?}; {}", search_drawn(app)?))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-up-wraps-to-the-last",
+            act: |app, cx| {
+                app.search_frame_check = None;
+                app.press_key(cx, KeyName::Up, NONE);
+            },
+            check: |app| {
+                let n = app.view.title_search.widget.results().len();
+                let i = search_current_shown(app)?;
+                want(i + 1 == n, format!("Up from the first went to {i} of {n}"))?;
+                want(
+                    app.focus.is_focused(crate::search_bar::FIELD),
+                    "the field lost the keyboard",
+                )?;
+                Ok(format!("the last of {n}, in view; {}", search_drawn(app)?))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-down-wraps-to-the-first",
+            act: |app, cx| {
+                app.search_frame_check = None;
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::PageDown, NONE);
+                app.press_key(cx, KeyName::PageUp, NONE);
+            },
+            check: |app| {
+                let i = search_current_shown(app)?;
+                want(
+                    i == 0,
+                    format!("Down, Page Down, Page Up from the last ended on {i}"),
+                )?;
+                Ok(format!("the first, in view; {}", search_drawn(app)?))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-tab-walks-actions",
+            act: |app, cx| {
+                // A program still installed and with an uninstaller: its row has four actions.
+                let name = app
+                    .model
+                    .programs
+                    .all
+                    .iter()
+                    .find(|p| {
+                        !p.removed
+                            && p.name.is_ascii()
+                            && app.model.programs.page.no_uninstaller(&p.id).is_none()
+                    })
+                    .map(|p| p.name.to_lowercase())
+                    .unwrap_or_default();
+                search_for(app, cx, &name);
+                let at = |app: &PurgeApp| app.view.title_search.widget.current().map(|c| c.1);
+                let mut seen = vec![at(app)];
+                for (key, mods) in [
+                    (KeyName::Tab, NONE),
+                    (KeyName::Tab, NONE),
+                    (KeyName::Tab, SHIFT),
+                    (KeyName::Right, NONE),
+                    (KeyName::Left, NONE),
+                    (KeyName::Escape, NONE),
+                ] {
+                    app.press_key(cx, key, mods);
+                    seen.push(at(app));
+                }
+                app.note = format!("{name}|{seen:?}");
+            },
+            check: |app| {
+                let s = &app.view.title_search.widget;
+                let (name, seen) = app.note.split_once('|').ok_or("no note")?;
+                let want_seen = format!(
+                    "{:?}",
+                    [
+                        Some(0),
+                        Some(1),
+                        Some(2),
+                        Some(1),
+                        Some(2),
+                        Some(1),
+                        Some(0)
+                    ]
+                );
+                want(
+                    seen == want_seen,
+                    format!("actions {seen}, not {want_seen}"),
+                )?;
+                want(
+                    s.is_open() && s.text() == name,
+                    "Escape in the actions closed or cleared the search",
+                )?;
+                let row = s.results().first().ok_or("no result")?;
+                want(
+                    row.group == 0 && row.actions.len() == 4,
+                    format!(
+                        "the first result is {} with {} actions",
+                        row.title,
+                        row.actions.len()
+                    ),
+                )?;
+                Ok(format!(
+                    "Tab, Shift+Tab, Right and Left walk {}'s actions, Escape returns to the field; {}",
+                    row.title,
+                    search_drawn(app)?
+                ))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-press-outside-closes",
+            act: |app, cx| {
+                // The empty title row left of the field: the list closes and the press is used
+                // up (the window is not dragged).
+                let field = app.view.title_search.area.unwrap_or_default();
+                let x = (field.x - 40.0).max(110.0);
+                let y = 24.0;
+                app.event(cx, Event::PointerMove { x, y });
+                let used = app.title_search_event(
+                    cx,
+                    &Event::Press {
+                        x,
+                        y,
+                        button: Button::Left,
+                        clicks: 1,
+                    },
+                );
+                app.note = used.to_string();
+                release_at(app, cx, x, y);
+            },
+            check: |app| {
+                let s = &app.view.title_search.widget;
+                want(
+                    !s.is_open() && s.text().is_empty(),
+                    "a press outside left the search open",
+                )?;
+                want(app.note == "true", "the press was passed to the title row")?;
+                Ok("the press closed and cleared the search and was consumed".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-press-on-a-tab-runs-it",
+            act: |app, cx| {
+                // Settings, at the sidebar's foot: under the list at either size (at 1080 the
+                // list is 1000 wide and covers the collapsed sidebar's upper rows).
+                search_for(app, cx, "docker");
+                app.click(cx, crate::screens::nav_id(Dest::Settings));
+            },
+            check: |app| {
+                want(
+                    !app.view.title_search.widget.is_open(),
+                    "the search stayed open",
+                )?;
+                want(
+                    app.model.page == Page::Settings,
+                    format!("the press on Settings went to {:?}", app.model.page),
+                )?;
+                Ok("closed, and the press opened Settings".into())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "search-enter-runs-a-command",
+            act: |app, cx| {
+                app.note = format!("{:?}", app.model.prefs.theme);
+                search_for(app, cx, "theme: dark");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    !app.view.title_search.widget.is_open(),
+                    "the command left the search open",
+                )?;
+                want(
+                    app.model.prefs.theme == ThemeChoice::Dark && app.pal.dark,
+                    format!("Theme: dark left {:?}", app.model.prefs.theme),
+                )?;
+                want(
+                    app.view
+                        .title_search
+                        .recent
+                        .first()
+                        .is_some_and(|r| r == "theme: dark"),
+                    "the search was not remembered",
+                )?;
+                Ok(format!(
+                    "Theme: dark ran from the search (was {})",
+                    app.note
+                ))
+            },
+            settle: 700,
+            early: false,
+        },
+        Step {
+            name: "search-opens-a-settings-row",
+            act: |app, cx| {
+                app.set_theme(cx, ThemeChoice::Bold);
+                search_for(app, cx, "recent searches");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    app.model.page == Page::Settings,
+                    format!("the settings row opened {:?}", app.model.page),
+                )?;
+                let row = app
+                    .ctl(id("ClearRecentSearches"))
+                    .ok_or("no Clear recent searches on the page")?
+                    .rect;
+                want(
+                    app.view.page_area.contains(row.cx(), row.cy()),
+                    format!("Clear recent searches at {row:?} is not in view"),
+                )?;
+                Ok("Settings scrolled to Privacy's Recent searches".into())
+            },
+            settle: 900,
+            early: false,
+        },
+        Step {
+            name: "search-reaches-every-palette-command",
+            act: |app, cx| {
+                use crate::search_bar::Target;
+                use purge_ui_model::programs::strings;
+                app.press_key(cx, KeyName::Char('k'), CTRL);
+                let n = app.model.programs.page.ticked().len();
+                let filters = app.model.programs.view.filters;
+                let mark = |on| if on { " (on)" } else { "" };
+                // Every entry the command palette had (its pages, the old pages' names and its
+                // commands), by the title it had there.
+                let titles = [
+                    "Programs".to_string(),
+                    "Uninstall".into(),
+                    "History".into(),
+                    "Settings".into(),
+                    "Queue".into(),
+                    "Leftovers".into(),
+                    "History & undo".into(),
+                    "Quarantine".into(),
+                    format!("Uninstall the {n} selected…"),
+                    "Filter the programs list".into(),
+                    "Open install folder".into(),
+                    "Search the web".into(),
+                    "Refresh list".into(),
+                    format!(
+                        "Filter: {}{}",
+                        strings::FILTER_PER_USER,
+                        mark(filters.only_per_user)
+                    ),
+                    format!("Filter: {}{}", strings::FILTER_32, mark(filters.only_32)),
+                    "Review leftovers".into(),
+                    "Theme: light".into(),
+                    "Theme: dark".into(),
+                    "Theme: use Windows setting".into(),
+                    "Theme: bold".into(),
+                ];
+                let mut missing = Vec::new();
+                for t in &titles {
+                    let title = &mut app.view.title_search;
+                    title.widget.field_mut().field_mut().set_text(t);
+                    title.update(&app.model);
+                    let found = title.widget.results().iter().any(|r| {
+                        r.title == *t
+                            && matches!(
+                                title.target(r.id),
+                                Some(Target::Page(..) | Target::Command(_))
+                            )
+                    });
+                    if !found {
+                        missing.push(t.clone());
+                    }
+                }
+                let title = &mut app.view.title_search;
+                title.widget.field_mut().field_mut().set_text("");
+                title.update(&app.model);
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.note = format!("{} {missing:?}", titles.len());
+            },
+            check: |app| {
+                want(
+                    app.note == "20 []",
+                    format!("palette entries not found: {}", app.note),
+                )?;
+                Ok("all 20 entries of the palette are search results".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-empty-state",
+            act: |app, cx| search_for(app, cx, "photoshop elements 2025"),
+            check: |app| {
+                let s = &app.view.title_search.widget;
+                want(
+                    s.results().is_empty() && s.showing_empty(),
+                    "no empty state for a query that matches nothing",
+                )?;
+                let e = s.empty().ok_or("no empty state")?;
+                want(
+                    e.text
+                        .starts_with("Nothing matches “photoshop elements 2025”")
+                        && e.buttons.len() == 2,
+                    format!("the empty state says {:?}", e.text),
+                )?;
+                Ok(format!("{}; {}", e.text, search_drawn(app)?))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-empty-clear-button",
+            act: |app, cx| {
+                if let Some(b) = app.view.title_search.widget.button_rect(1) {
+                    app.click_at(cx, b.cx(), b.cy());
+                }
+            },
+            check: |app| {
+                let s = &app.view.title_search.widget;
+                want(
+                    s.is_open() && s.text().is_empty(),
+                    "Clear did not empty the search",
+                )?;
+                want(
+                    app.focus.is_focused(crate::search_bar::FIELD),
+                    "Clear took the keyboard from the field",
+                )?;
+                Ok("Clear emptied the field and kept the list open".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "search-escape-twice",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                let s = &app.view.title_search.widget;
+                let first = !s.is_open()
+                    && s.text().is_empty()
+                    && app.focus.is_focused(crate::search_bar::FIELD);
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.note = first.to_string();
+            },
+            check: |app| {
+                want(
+                    app.note == "true",
+                    "the first Escape did not close and clear with the field kept",
+                )?;
+                want(
+                    app.focus.focused() == Some(crate::screens::nav_id(Dest::Settings)),
+                    format!(
+                        "the second Escape gave the keyboard to {:?}, not Settings",
+                        app.focus.focused()
+                    ),
+                )?;
+                Ok("Escape closed and cleared, then gave the keyboard back".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-high-contrast",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+                search_for(app, cx, "o");
+            },
+            check: |app| {
+                want(app.hc, "the high-contrast palette is not in use")?;
+                want(
+                    app.view.title_search.widget.high_contrast(),
+                    "the search draws without its contrast frames",
+                )?;
+                search_drawn(app)
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-high-contrast-empty",
+            act: |app, cx| search_for(app, cx, "zzqx"),
+            check: |app| {
+                want(
+                    app.view.title_search.widget.showing_empty(),
+                    "no empty state in high contrast",
+                )?;
+                search_drawn(app)
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-contrast-off",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.hc_forced = None;
+                app.event(cx, Event::Contrast(false));
+            },
+            check: |app| {
+                want(!app.hc, "contrast still on")?;
+                want(
+                    !app.view.title_search.widget.is_open(),
+                    "the search is still open",
+                )?;
+                Ok("contrast off, the search closed".into())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "search-show-in-list-reveals-with-two-ticks",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                let pr = &mut app.model.programs;
+                let old: Vec<_> = pr.page.ticked().iter().cloned().collect();
+                for id in old {
+                    pr.untick(&id);
+                }
+                let ticks: Vec<_> = pr
+                    .all
+                    .iter()
+                    .filter(|p| {
+                        !p.removed
+                            && matches!(p.name.as_str(), "Docker Desktop" | "PowerToys (Preview)")
+                    })
+                    .map(|p| p.id.clone())
+                    .collect();
+                let requests = pr.page.on_selection_changed(&ticks, &[]);
+                pr.take(requests);
+                pr.set_tab(Tab::Components);
+                pr.set_query("docker");
+                app.view.search.set_text("docker");
+                let mut ids: Vec<_> = ticks.iter().map(ToString::to_string).collect();
+                ids.sort_unstable();
+                app.note = ids.join("\n");
+                run_search_action(app, cx, "keepassxc", 0, "Show in list");
+            },
+            check: |app| {
+                search_revealed_keepass(app)?;
+                want(
+                    app.model.programs.tab == Tab::Apps
+                        && app.model.programs.query.is_empty()
+                        && app.view.search.text().is_empty(),
+                    "the obstructing tab and filter are still active",
+                )?;
+                Ok("revealed KeePassXC on Apps, cleared the obstructing filter and kept both ticks".into())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "search-show-in-list-keeps-a-matching-filter",
+            act: |app, cx| {
+                retype_search(app, cx, "keepass");
+                run_search_action(app, cx, "keepassxc", 0, "Show in list");
+            },
+            check: |app| {
+                search_revealed_keepass(app)?;
+                want(
+                    app.model.programs.query == "keepass"
+                        && app.view.search.text() == "keepass"
+                        && !app.view.title_search.widget.is_open(),
+                    "the matching filter was changed or the action did not run",
+                )?;
+                Ok("revealed KeePassXC and kept the Programs filter and both ticks".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "search-open-folder-intent",
+            act: |app, cx| {
+                if let Some(link) = &mut app.link {
+                    link.opened_folder = None;
+                }
+                run_search_action(app, cx, "keepassxc", 0, "Open folder");
+            },
+            check: |app| {
+                let path = app
+                    .link
+                    .as_ref()
+                    .and_then(|link| link.opened_folder.as_deref());
+                want(
+                    path == Some(r"C:\Program Files\KeePassXC\"),
+                    format!("Open folder requested {path:?}"),
+                )?;
+                Ok(format!(
+                    "Open folder requested {}",
+                    path.unwrap_or_default()
+                ))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-uninstall-opens-a-single-program-confirmation",
+            act: |app, cx| run_search_action(app, cx, "docker desktop", 0, "Uninstall…"),
+            check: |app| {
+                let title = confirming(app, "Docker Desktop")?;
+                want(
+                    app.model.flow.page.queue().count() == 1,
+                    "search used the ticked batch",
+                )?;
+                Ok(title)
+            },
+            settle: 4500,
+            early: true,
+        },
+        Step {
+            name: "search-uninstall-cancelled",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    !app.model.flow.dialog_open() && !app.model.flow.page.is_busy(),
+                    "uninstall did not cancel",
+                )?;
+                Ok("closed the confirmation without starting the uninstaller".into())
+            },
+            settle: 500,
+            early: true,
+        },
+        Step {
+            name: "search-uninstall-reports-no-uninstaller",
+            act: |app, cx| run_search_action(app, cx, "{e7f8", 0, "Uninstall…"),
+            check: |app| {
+                let toast = app.view.toast.as_ref().ok_or("no reason was reported")?;
+                want(
+                    toast.text == "No uninstaller is registered.",
+                    toast.text.clone(),
+                )?;
+                want(
+                    app.model.page == Page::Programs && !app.model.flow.dialog_open(),
+                    "an uninstall opened",
+                )?;
+                Ok(toast.text.clone())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-scan-leftovers-offers-force-remove",
+            act: |app, cx| run_search_action(app, cx, "{e7f8", 0, "Scan leftovers"),
+            check: |app| {
+                let pr = &app.model.programs;
+                let row = pr
+                    .page
+                    .current()
+                    .and_then(|id| pr.page.row(id))
+                    .ok_or("no inspected program")?;
+                want(
+                    row.name().starts_with("{E7F8"),
+                    format!("inspected {:?}", row.name()),
+                )?;
+                force_open(
+                    app,
+                    &format!("Force remove {}?", row.name()),
+                    "DialogCloseButton",
+                )
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "search-forced-scan-cancelled",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    !app.model.flow.dialog_open() && !app.model.flow.page.is_busy(),
+                    "forced scan did not cancel",
+                )?;
+                Ok("closed the acknowledgement without scanning".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-put-back-asks-for-the-found-cleanup",
+            act: |app, cx| {
+                // Exercise the permission prompt and cancel before the restore reaches the broker.
+                app.model.flow.elevation.explained = false;
+                run_search_action(app, cx, "itunes", 2, "Put back…");
+            },
+            check: |app| {
+                let history = &app.model.history.page;
+                want(
+                    app.model.page == Page::History
+                        && history.selected().is_some_and(|s| s.name == "iTunes"),
+                    "the iTunes cleanup is not selected",
+                )?;
+                let elevation = &app.model.flow.elevation;
+                want(
+                    elevation.showing() == Some(crate::link::Owner::History)
+                        && !elevation.showing_read_only(),
+                    "no restore permission prompt",
+                )?;
+                has(app, "DialogCloseButton")?;
+                Ok("Put back all requested permission for the selected iTunes cleanup".into())
+            },
+            settle: 1000,
+            early: true,
+        },
+        Step {
+            name: "search-put-back-cancelled",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    !app.model.flow.dialog_open() && app.model.history.page.prompt_declined(),
+                    "restore permission was not declined",
+                )?;
+                Ok("closed the permission prompt without restoring".into())
+            },
+            settle: 300,
+            early: true,
+        },
+        Step {
+            name: "search-empty-scan-folder-opens-picker",
+            act: |app, cx| {
+                app.note.clear();
+                search_for(app, cx, "photoshp");
+                let search = &app.view.title_search.widget;
+                if search.empty().is_some_and(|empty| {
+                    empty
+                        .buttons
+                        .first()
+                        .is_some_and(|(_, label)| label == "Scan a folder…")
+                }) {
+                    app.press_key(cx, KeyName::Tab, NONE);
+                    app.press_key(cx, KeyName::Enter, NONE);
+                }
+            },
+            check: |app| {
+                want(
+                    app.note == "intake folder picker",
+                    "the search did not request the folder picker",
+                )?;
+                want(
+                    !app.view.title_search.widget.is_open() && app.view.pmodal.is_none(),
+                    "a search or intake sheet stayed open",
+                )?;
+                Ok("requested and cancelled the folder picker".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-enter-on-disabled-result-does-nothing",
+            act: |app, cx| {
+                search_for(app, cx, "export log");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let search = &app.view.title_search.widget;
+                want(
+                    search.is_open()
+                        && search.text() == "export log"
+                        && search.current_index() == Some(0)
+                        && search.results().first().is_some_and(|row| {
+                            row.title == "Export log…" && row.disabled.is_some()
+                        }),
+                    "Enter changed the search or the disabled result",
+                )?;
+                want(
+                    app.model.page == Page::History && !app.model.flow.dialog_open(),
+                    "Enter ran a disabled result",
+                )?;
+                Ok("Enter left the disabled Export log result on screen".into())
+            },
+            settle: 300,
+            early: false,
+        },
+    ]
 }

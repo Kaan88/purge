@@ -419,7 +419,58 @@ pub struct Store {
     window: Option<WindowState>,
 }
 
+pub(crate) const RECENT_SEARCH_LIMIT: usize = 4;
+const RECENT_SEARCH_CHARS: usize = 256;
+
+pub(crate) fn recent_search_text(text: &str) -> &str {
+    match text.char_indices().nth(RECENT_SEARCH_CHARS) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
 impl Store {
+    pub fn load_recent_searches(&self) -> Vec<String> {
+        self.path
+            .as_ref()
+            .and_then(|path| {
+                settings::read_patiently(&path.with_file_name("recent-searches.json"))
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .map(|mut searches| {
+                searches.truncate(RECENT_SEARCH_LIMIT);
+                for search in &mut searches {
+                    search.truncate(recent_search_text(search).len());
+                }
+                searches
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn save_recent_searches(&self, searches: &[String]) -> bool {
+        let Some(path) = self.writable_path() else {
+            return false;
+        };
+        let path = path.with_file_name("recent-searches.json");
+        let searches: Vec<&str> = searches
+            .iter()
+            .take(RECENT_SEARCH_LIMIT)
+            .map(|search| recent_search_text(search))
+            .collect();
+        match settings::read_patiently(&path).and_then(|_| {
+            let text = serde_json::to_string(&searches).map_err(std::io::Error::other)?;
+            settings::write_atomic(&path, &text)
+        }) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("Purge: {} could not be saved ({e})", path.display());
+                false
+            }
+        }
+    }
+
     pub fn load_assistant(&self) -> purge_ui_model::assist::AssistSettings {
         self.path
             .as_ref()
@@ -620,6 +671,56 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recent_search_store(test: &str) -> (Store, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("purge-ui-recent-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Store::at(dir.join("ui-settings.ini")), dir)
+    }
+
+    #[test]
+    fn recent_search_load_caps_count_and_unicode_length() {
+        let (store, dir) = recent_search_store("load");
+        let long = "💡".repeat(RECENT_SEARCH_CHARS + 1);
+        let legacy = ["git", &long, "docker", "history", "settings"];
+        std::fs::write(
+            dir.join("recent-searches.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let short = "💡".repeat(RECENT_SEARCH_CHARS);
+        assert_eq!(
+            store.load_recent_searches(),
+            ["git", &short, "docker", "history"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recent_search_save_replaces_and_clears_the_file() {
+        let (store, dir) = recent_search_store("save");
+        let path = dir.join("recent-searches.json");
+        let searches = ["git", "docker"].map(str::to_owned);
+        assert!(store.save_recent_searches(&searches));
+        assert_eq!(store.load_recent_searches(), searches);
+        assert!(store.save_recent_searches(&[]));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
+        assert!(store.load_recent_searches().is_empty());
+        assert!(!Store::none().save_recent_searches(&[]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_recent_search_file_loads_empty_and_can_be_replaced() {
+        let (store, dir) = recent_search_store("corrupt");
+        let path = dir.join("recent-searches.json");
+        std::fs::write(path, r#"["git", "#).unwrap();
+        assert!(store.load_recent_searches().is_empty());
+        assert!(store.save_recent_searches(&["history".into()]));
+        assert_eq!(store.load_recent_searches(), ["history"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn round_trip() {

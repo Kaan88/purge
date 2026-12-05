@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use mdshared_ui::dropdown::Dropdown;
 use mdshared_ui::gfx::{Gfx, Rect};
-use mdshared_ui::palette::Palette as CommandPalette;
 use mdshared_ui::rows::Rows;
 use mdshared_ui::scroll::SmoothScroll;
 use mdshared_ui::table::{Align, Column, Table};
@@ -413,6 +412,9 @@ pub struct View {
     pub left_scroll: SmoothScroll,
     pub left_area: Rect,
     pub left_content: f32,
+    pub reveal_leftover: Option<purge_rpc::methods::CandidateRef>,
+    /// A search result to reveal once the Programs list has its new layout.
+    pub reveal_program: Option<purge_model::ProgramId>,
     /// A page's own scroll (Settings, History's detail), by page.
     pub page_scroll: SmoothScroll,
     pub page_area: Rect,
@@ -492,8 +494,8 @@ pub struct View {
     /// A development run (a debug build, or `--script`): the launch markers' expander shows.
     pub dev: bool,
     pub toast: Option<Toast>,
-    /// D3's command palette, while open.
-    pub palette: Option<CommandPalette>,
+    pub title_search: crate::search_bar::TitleSearch,
+    pub search_read_history: bool,
     /// When the dialog over the page opened, to let it rise into place.
     pub dialog_opened: bool,
     /// The confirmation's body: its scroll, area and height, while it is open. (When it was
@@ -568,6 +570,8 @@ impl View {
             left_scroll: SmoothScroll::new(),
             left_area: Rect::default(),
             left_content: 0.0,
+            reveal_leftover: None,
+            reveal_program: None,
             page_scroll: SmoothScroll::new(),
             items_revealed: None,
             run: RunStamps::new(),
@@ -602,7 +606,8 @@ impl View {
             glass: crate::glass::Glass::default(),
             dev: cfg!(debug_assertions),
             toast: None,
-            palette: None,
+            title_search: crate::search_bar::TitleSearch::new(),
+            search_read_history: false,
             dialog_opened: false,
             confirm_scroll: SmoothScroll::new(),
             confirm_area: Rect::default(),

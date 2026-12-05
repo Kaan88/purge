@@ -697,6 +697,11 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     v.list.row_h = ROW_H;
     v.list.count = count;
     v.list.lead = lead;
+    if let Some(id) = v.reveal_program.take()
+        && let Some(row) = pr.row_of(&id)
+    {
+        v.list.jump_reveal(row);
+    }
     let content = lead + count as f32 * ROW_H + empty_h;
     let off = v
         .list
@@ -1196,7 +1201,7 @@ pub fn icon_tile(ui: &mut Ui, r: Rect, g: &Program, gone: bool) {
     if let Some(icon) = &g.icon
         && !ui.hc
         && !gone
-        && draw_icon(ui, r, icon)
+        && draw_program_icon(ui.p, &pal, r, icon)
     {
         return;
     }
@@ -1243,8 +1248,12 @@ fn rgba_of(icon: &AtlasIcon) -> Vec<u8> {
 }
 
 /// Draws the icon square with the toolkit's avatar; false when it has no usable picture.
-fn draw_icon(ui: &mut Ui, r: Rect, icon: &Rc<AtlasIcon>) -> bool {
-    let pal = ui.pal;
+pub fn draw_program_icon(
+    p: &mut mdshared_ui::gfx::Painter,
+    pal: &mdshared_ui::theme::Palette,
+    r: Rect,
+    icon: &Rc<AtlasIcon>,
+) -> bool {
     let key = (Rc::as_ptr(icon) as usize, r.w.min(r.h).to_bits());
     ICON_PICTURES.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -1259,8 +1268,8 @@ fn draw_icon(ui: &mut Ui, r: Rect, icon: &Rc<AtlasIcon>) -> bool {
         };
         // Square corners: the icon's own shape, as before.
         draw_avatar_with(
-            ui.p,
-            &pal,
+            p,
+            pal,
             r,
             Avatar::Picture(picture),
             AvatarLook::new().radius(Radius::Px(0.0)),

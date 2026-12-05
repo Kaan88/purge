@@ -41,7 +41,7 @@ mod pages2;
 
 use crate::icons::{self, Atlas};
 use crate::markers;
-use crate::model::{Mode, Model, Packs};
+use crate::model::{Mode, Model, Packs, Page};
 
 /// How the window starts.
 #[derive(Debug, Clone)]
@@ -313,6 +313,7 @@ enum Pending {
     List,
     Changes,
     Details(ProgramId),
+    ProgramFolder(ProgramId),
     Sizes(u64),
     Icons(u64),
     Forget,
@@ -359,6 +360,9 @@ pub struct Link {
     /// UI-PAGES2: the History and Quarantine pages' calls.
     pages: pages2::Pages,
     assist: assist::Work,
+    /// The walk records folder opens at the shell boundary.
+    pub(crate) scripted: bool,
+    pub(crate) opened_folder: Option<String>,
 }
 
 impl Link {
@@ -387,6 +391,8 @@ impl Link {
             flow: flow::Seen::default(),
             pages: pages2::Pages::default(),
             assist: assist::Work::new(wake),
+            scripted: false,
+            opened_folder: None,
         }
     }
 
@@ -613,6 +619,21 @@ impl Link {
             (Pending::Changes, _) => pr.page.on_changes(None),
             (Pending::Details(id), Ok(Answer::Program(d))) => pr.page.on_details(&id, Ok(d)),
             (Pending::Details(id), r) => pr.page.on_details(&id, Err(failure(r))),
+            (Pending::ProgramFolder(id), reply) => {
+                if model.page == Page::Programs
+                    && pr.page.current() == Some(&id)
+                    && pr.index_of(&id).is_some_and(|i| !pr.all[i].removed)
+                {
+                    let path = match reply {
+                        Ok(Answer::Program(Some(details))) if details.row.program_id == id => {
+                            details.install_location
+                        }
+                        _ => None,
+                    };
+                    self.open_install_folder(pr, path.as_deref());
+                }
+                vec![]
+            }
             (Pending::Sizes(g), Ok(_)) => pr.page.on_sizes_done(g, Ok(())),
             (Pending::Sizes(g), Err(e)) => pr.page.on_sizes_done(g, Err(call_error(e))),
             (Pending::Icons(g), r) => {
@@ -638,6 +659,25 @@ impl Link {
     }
 
     // ---- requests ----------------------------------------------------------------------------
+
+    /// Search can find a program before its install location has been read.
+    pub(crate) fn open_program_folder(&mut self, program_id: ProgramId) {
+        let call = StdioCall::ProgramsGet(ProgramParams {
+            program_id: program_id.clone(),
+        });
+        self.engine_call(call, Pending::ProgramFolder(program_id));
+    }
+
+    fn open_install_folder(&mut self, pr: &mut crate::model::Programs, path: Option<&str>) {
+        if self.scripted
+            && let Some(path) = path
+        {
+            self.opened_folder = Some(path.to_owned());
+        } else if !path.is_some_and(|path| open_folder(Path::new(path))) {
+            pr.page.folder_missing();
+            pr.sync();
+        }
+    }
 
     fn engine_call(&mut self, call: StdioCall, what: Pending) -> Option<CallId> {
         let engine = self.engine.as_ref()?;
@@ -710,10 +750,7 @@ impl Link {
                 let _ = model.open_force_folder();
             }
             ProgramsRequest::OpenFolder { path } => {
-                if !open_folder(Path::new(&path)) {
-                    pr.page.folder_missing();
-                    pr.sync();
-                }
+                self.open_install_folder(pr, Some(&path));
             }
             ProgramsRequest::OpenWeb { url } => {
                 let _ = open_url(&url);

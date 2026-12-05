@@ -341,8 +341,8 @@ pub struct Programs {
     pub query: String,
     pub sort: SortKey,
     pub descending: bool,
-    /// "Would leave leftovers", the Filter button's one switch (the other two filters are in the
-    /// command palette).
+    /// "Would leave leftovers", the Filter button's one switch (the other two filters are
+    /// commands of the title row's search).
     pub only_junk: bool,
     /// The list reply is in (from the engine or the sample).
     pub loaded: bool,
