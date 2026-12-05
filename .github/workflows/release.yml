@@ -31,8 +31,7 @@
 # is elevated), so the tests run on the owner's machine before main moves, and a release can only be
 # cut from main.
 #
-# Not run yet (the owner releases). v0.1.0 was published by hand on 2026-11-23, so the first release
-# this workflow cuts needs a version bump in Cargo.toml (and Cargo.lock). Hub reads only public releases.
+# The owner publishes releases. Hub reads only public releases.
 name: release
 
 on:
@@ -255,7 +254,7 @@ jobs:
           # The stage (alpha, beta; empty for a final release) only names a full release, whose version
           # stays X.Y.Z. One word in install/release-stage.txt. A pre-release's version names its stage.
           $stage = ''
-          if (Test-Path install/release-stage.txt) { $stage = (Get-Content install/release-stage.txt -TotalCount 1).Trim() }
+          if (Test-Path install/release-stage.txt) { $stage = Get-Content install/release-stage.txt -TotalCount 1 | ForEach-Object { $_.Trim() } }
           if ($stage -and $stage -notmatch '^[a-z]+$') { throw "bad stage '$stage' in install/release-stage.txt (one lower-case word)" }
           $isPre = $env:PURGE_PRERELEASE -eq 'true'
           $title = if ($isPre) { "Purge $v (pre-release)" } elseif ($stage) { "Purge $v ($stage)" } else { "Purge $v" }

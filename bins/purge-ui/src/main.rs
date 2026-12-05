@@ -245,9 +245,8 @@ fn main() {
                 }
             },
             "--sample" => source = Some(link::Source::Sample { bench_rows: 0 }),
-            // The command line only, for one run, and not a saved setting: until the toolkit
-            // dialog has passed its review and the VM test, the TaskDialog is what a start of
-            // Purge shows unless this run asked otherwise (M3_DESIGN 8.3).
+            // This command-line option applies to one run. The toolkit consent dialog is
+            // the release default.
             "--broker-consent" => match args.next().as_deref().and_then(ConsentUi::parse) {
                 Some(c) => broker_consent = c,
                 None => {
