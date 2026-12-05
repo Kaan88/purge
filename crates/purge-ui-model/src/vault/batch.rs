@@ -341,25 +341,24 @@ pub struct VaultItem {
     pub user_data: bool,
     /// Its retention has ended; deleting it is the ordinary purge, not a "Delete now".
     pub due: bool,
-    /// "2.0 KB · user data · can be put back for 20 more days".
+    /// Size, user data mark, and the date it becomes eligible for deletion.
     pub detail: String,
 }
 
 impl VaultItem {
     /// The row of one listed item.
     pub fn new(item: &ExpiringItem, clock: &Clock) -> Self {
-        let days = clock.days_left(valid(item.expired));
+        let expiry = valid(item.expired);
+        let date = clock.local(expiry).d_mmm_yyyy();
+        let days = clock.days_left(expiry);
         let mut parts = vec![format_size(item.bytes)];
         if item.user_data {
             parts.push("user data".into());
         }
         parts.push(if item.due || days == 0 {
-            "past its retention".into()
+            format!("Eligible for deletion since {date}")
         } else {
-            format!(
-                "can be put back for {days} more {}",
-                if days == 1 { "day" } else { "days" }
-            )
+            format!("Eligible for deletion on {date} (in {})", text::days(days))
         });
         Self {
             expiry_id: item.expiry_id,

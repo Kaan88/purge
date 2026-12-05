@@ -10686,23 +10686,21 @@ fn footer_whole(app: &PurgeApp) -> Result<String, String> {
         }
     }
     // The box and its whole label (one target, audit 27) do not overlap the summary or the hint.
-    let boxes: Vec<_> = app
-        .ctls
-        .iter()
-        .filter(|c| c.id == id("DeleteAfterBox"))
-        .map(|c| c.rect)
-        .collect();
-    want(boxes.len() == 2, "the box and its label are one target")?;
-    for b in &boxes {
-        for i in [id("FooterCount"), id("FooterHint"), id("MoveButton")] {
-            if let Some(c) = app.ctl(i) {
-                let x = b.right().min(c.rect.right()) - b.x.max(c.rect.x);
-                let y = b.bottom().min(c.rect.bottom()) - b.y.max(c.rect.y);
-                want(
-                    x <= 0.5 || y <= 0.5,
-                    format!("the delete box overlaps {}", i.author()),
-                )?;
-            }
+    let mut targets = app.ctls.iter().filter(|c| c.id == id("DeleteAfterBox"));
+    let target = targets.next().ok_or("missing delete checkbox")?;
+    want(
+        targets.next().is_none() && target.focusable && target.rect.w > 160.0,
+        "the box and its label are one target",
+    )?;
+    let b = target.rect;
+    for i in [id("FooterCount"), id("FooterHint"), id("MoveButton")] {
+        if let Some(c) = app.ctl(i) {
+            let x = b.right().min(c.rect.right()) - b.x.max(c.rect.x);
+            let y = b.bottom().min(c.rect.bottom()) - b.y.max(c.rect.y);
+            want(
+                x <= 0.5 || y <= 0.5,
+                format!("the delete box overlaps {}", i.author()),
+            )?;
         }
     }
     Ok(format!(

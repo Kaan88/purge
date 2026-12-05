@@ -874,10 +874,10 @@ fn the_list_groups_by_day_and_the_timeline_runs_oldest_first() {
 
     let row = model.session_row(0).expect("a row");
     assert_eq!(row.initial, "H");
-    assert_eq!(row.mark_restorable, "Files 29 d · registry 179 d");
+    assert_eq!(row.mark_restorable, "Files 29 d · Backups 179 d");
     assert_eq!(
         row.mark_name,
-        "HKLM|64|Git_is1 09:00, Files 29 d · registry 179 d"
+        "HKLM|64|Git_is1 09:00, Files 29 d · Backups 179 d"
     );
 }
 
@@ -898,7 +898,7 @@ fn the_detail_pane_and_bars_say_what_the_page_does() {
     assert_eq!(pane.title, "HKLM|64|Git_is1 · 15 Nov 2025 10:15");
     assert_eq!(
         pane.expiry,
-        "Files restorable until 15 Dec 2025 (29 days), registry and task backups until 14 May 2026"
+        "Files eligible for deletion on 15 Dec 2025 (in 29 days) · Undo backups eligible for deletion on 14 May 2026 (in 179 days)"
     );
     assert!(pane.show_items_visible);
     assert_eq!(pane.restore_selected_text, "Put back 0 selected");

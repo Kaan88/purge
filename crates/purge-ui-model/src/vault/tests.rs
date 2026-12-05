@@ -906,13 +906,14 @@ fn choose_items_lists_the_cleanups_items_and_deletes_one_by_its_id() {
     assert_eq!(ids, [eid(1), eid(2)]);
     assert_eq!(model.items()[0].path, r"C:\Program Files\Git");
     let size = format_size(2048);
+    let date = clock().local(days(20.0)).d_mmm_yyyy();
     assert_eq!(
         model.items()[0].detail,
-        format!("{size} · can be put back for 20 more days")
+        format!("{size} · Eligible for deletion on {date} (in 20 days)")
     );
     assert_eq!(
         model.items()[1].detail,
-        format!("{size} · user data · can be put back for 20 more days")
+        format!("{size} · user data · Eligible for deletion on {date} (in 20 days)")
     );
     assert_eq!(
         model.items()[0].delete_label(),
