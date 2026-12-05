@@ -11,6 +11,28 @@ fn check(value: serde_json::Value, task: &Task) -> Result<Answer, Failure> {
     check_answer(&value.to_string(), &sample_view(), task, "test-model")
 }
 
+#[test]
+fn parsed_and_normalized_answer_cannot_echo_the_key() {
+    let key = crate::Secret::new("synthetic-key").unwrap();
+    for text in [
+        r#"{"answer":"synthetic\u200b-key"}"#,
+        concat!("```json\n", r#"{"answer":"synthetic\u002dkey"}"#, "\n```"),
+    ] {
+        let result = checked_for_display(
+            text,
+            &sample_view(),
+            &Task::Ask {
+                question: "What stays?".into(),
+            },
+            "sample",
+            Some(&key),
+        );
+        assert!(
+            matches!(result, Err(Failure::BadAnswer(message)) if message == "the service echoed its API key")
+        );
+    }
+}
+
 fn whys(answer: &Answer) -> Vec<(&'static str, Option<usize>, DropWhy)> {
     answer
         .dropped

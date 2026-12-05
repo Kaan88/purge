@@ -412,6 +412,7 @@ pub fn window_of(text: &str) -> Option<WindowState> {
 }
 
 /// Where the settings live, and whether they may be written.
+#[derive(Clone)]
 pub struct Store {
     path: Option<PathBuf>,
     writable: bool,

@@ -303,6 +303,9 @@ pub enum Failure {
     /// The outbox could not be written, so nothing was sent.
     #[error("the outbox could not be written, so nothing was sent: {0}")]
     Outbox(String),
+    /// The attempt was made, but its outcome could not be saved in the outbox.
+    #[error("the request was attempted, but the outbox outcome could not be saved: {0}")]
+    OutboxOutcome(String),
     /// The CLI is not at the path the settings name.
     #[error("the program {path} was not found")]
     CliMissing {
@@ -346,6 +349,7 @@ impl Failure {
             Failure::Config(_)
             | Failure::BadView(_)
             | Failure::Outbox(_)
+            | Failure::OutboxOutcome(_)
             | Failure::CliMissing { .. }
             | Failure::CliRefused(_)
             | Failure::CodexFeatureOn(_)

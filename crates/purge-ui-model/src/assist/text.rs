@@ -140,6 +140,8 @@ pub const FAILED_REDIRECT: &str =
 pub const FAILED_CONFIG: &str = "Purge could not use this setup. Check the service address, model and whether the model runs on this PC.";
 pub const FAILED_VIEW: &str = "Purge could not prepare the leftover list for this request.";
 pub const FAILED_OUTBOX: &str = "Purge could not write to the outbox. Nothing was sent.";
+pub const FAILED_OUTBOX_OUTCOME: &str =
+    "Purge attempted the request but could not save the outcome to request history.";
 pub const FAILED_CLI_MISSING: &str = "Purge could not find the program at the path in Settings.";
 pub const FAILED_CLI_REFUSED: &str =
     "Purge could not verify that this program can run with its tools disabled.";
@@ -257,6 +259,27 @@ pub fn test_title(service: &str) -> String {
 }
 
 pub const TEST_PREVIEW: &str = "Purge will ask for the service's model list. The request body is empty (0 bytes). No leftover list or question is included.";
+/// The draft discovery job could not start because another request is active.
+pub const CATALOGUE_BUSY: &str = "Wait for the current assistant request to finish, then retry.";
+/// The discovery worker could not start.
+pub const CATALOGUE_START_FAILED: &str = "Purge could not start model discovery.";
+/// The editor has no active link.
+pub const CATALOGUE_NO_LINK: &str =
+    "The assistant is unavailable. Reopen the editor and try again.";
+/// A discovery job stopped before producing a list.
+pub const CATALOGUE_STOPPED: &str = "Model discovery stopped.";
+/// Report the destination of a model discovery timeout.
+pub fn catalogue_timeout(address: &str) -> String {
+    format!("Model discovery timed out at {address}. Retry or enter a model ID.")
+}
+/// An authenticated catalogue request discloses the header without showing its value.
+pub const CATALOGUE_KEY: &str = "An API key will be attached in an HTTP header.";
+/// An unauthenticated catalogue request has no credential header.
+pub const CATALOGUE_NO_KEY: &str = "No API key will be attached.";
+/// Commands used by the local Claude compatibility check.
+pub const CLAUDE_CHECK_PREVIEW: &str = "Purge runs Claude locally with --help to check compatibility. Sign-in and model access remain untested.";
+/// Commands used by the local Codex compatibility check.
+pub const CODEX_CHECK_PREVIEW: &str = "Purge runs Codex locally with exec --help and features list. It lists features again with the required features disabled to verify those settings. Sign-in and model access remain untested.";
 pub const COPY_TEXT: &str = "Copy text";
 pub const CLOSE: &str = "Close";
 pub const OUTBOX_TITLE: &str = "Request history";

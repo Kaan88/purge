@@ -79,7 +79,7 @@ fn anthropic(server: &Server, dir: &TempDir, model: &str) -> Assistant {
         ProviderConfig::Anthropic {
             endpoint: server.base().parse().unwrap(),
             model: model.into(),
-            key: Secret::new(KEY).unwrap(),
+            key: Some(Secret::new(KEY).unwrap()),
             effort: Effort::Medium,
         },
         Outbox::new(dir.0.join("outbox.jsonl")),
@@ -697,7 +697,7 @@ fn config_debug_hides_keys() {
     let config = ProviderConfig::Anthropic {
         endpoint: ANTHROPIC_BASE.parse().unwrap(),
         model: DEFAULT_ANTHROPIC_MODEL.into(),
-        key: Secret::new(KEY).unwrap(),
+        key: Some(Secret::new(KEY).unwrap()),
         effort: Effort::High,
     };
     let text = format!("{config:?}");

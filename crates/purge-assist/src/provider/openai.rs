@@ -168,6 +168,9 @@ impl OpenAi {
 }
 
 impl Provider for OpenAi {
+    fn key(&self) -> Option<&Secret> {
+        self.key.as_ref()
+    }
     fn service(&self) -> String {
         self.endpoint.address()
     }
@@ -236,13 +239,6 @@ impl Provider for OpenAi {
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
             .ok_or_else(|| Failure::BadAnswer("the answer has no content".into()))?;
-        if self
-            .key
-            .as_ref()
-            .is_some_and(|key| key.echoed_in_answer(content))
-        {
-            return Err(Failure::BadAnswer("the service echoed its API key".into()));
-        }
         Ok(content.to_owned())
     }
 
@@ -252,7 +248,7 @@ impl Provider for OpenAi {
             &Request {
                 method: Method::Get,
                 endpoint: &self.endpoint,
-                path: "/models",
+                path: crate::CatalogueRoute::OpenAi.path(),
                 headers: &headers,
                 body: &[],
             },

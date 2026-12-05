@@ -1326,6 +1326,15 @@ impl Broker for SampleBroker {
     }
 }
 
+/// Deterministic catalogue scenarios used by the sample editor and its hidden walk.
+pub(crate) fn model_catalogue(address: &str) -> Result<Vec<String>, purge_assist::Failure> {
+    match address {
+        "http://127.0.0.1:11435" => Err(purge_assist::Failure::TimedOut),
+        "http://127.0.0.1:11436" => Ok(Vec::new()),
+        _ => Ok(vec!["llama3".into(), "qwen2.5".into()]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

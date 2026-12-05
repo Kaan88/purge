@@ -453,6 +453,34 @@ pub fn check_answer(
     })
 }
 
+/// Apply the same parser, including fences, and inspect the normalized user-facing values.
+pub(crate) fn checked_for_display(
+    text: &str,
+    view: &AgentView,
+    task: &Task,
+    model: &str,
+    key: Option<&crate::Secret>,
+) -> Result<Answer, Failure> {
+    let answer = check_answer(text, view, task, model)?;
+    if let Some(key) = key {
+        let key = key.expose();
+        if answer
+            .out
+            .answer
+            .as_deref()
+            .is_some_and(|text| text.contains(key))
+            || answer
+                .out
+                .probes
+                .as_ref()
+                .is_some_and(|doc| doc.probes.iter().any(|probe| probe.render().contains(key)))
+        {
+            return Err(Failure::BadAnswer("the service echoed its API key".into()));
+        }
+    }
+    Ok(answer)
+}
+
 /// Enum members in lower case: structured output does not guarantee an enum value's case, and every
 /// enum of the answer form is lower case.
 fn fold_enum_case(element: &mut Value) {

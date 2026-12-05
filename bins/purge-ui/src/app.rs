@@ -275,6 +275,7 @@ impl PurgeApp {
         let mut model = Model::new(o.prefs, programs, sample);
         if !sample {
             model.assist.settings = o.store.load_assistant();
+            model.assist.persisted = Some(o.store.clone());
         }
         // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
         // steps keep the layout they were written for; its records steps show it again
@@ -301,10 +302,7 @@ impl PurgeApp {
                 .edit(screens::assist::ADDRESS)
                 .field
                 .set_text(&e.address);
-            view.assist
-                .edit(screens::assist::MODEL)
-                .field
-                .set_text(&e.model);
+            view.assist.model_combo.set_text(&e.model);
             view.assist
                 .edit(screens::assist::NAME)
                 .field
@@ -627,10 +625,7 @@ impl PurgeApp {
             Some(FORCE_PATH)
         } else if matches!(
             self.model.assist.dialog,
-            Some(
-                crate::link::assist::Dialog::ProviderPicker
-                    | crate::link::assist::Dialog::ModelPicker
-            )
+            Some(crate::link::assist::Dialog::ProviderPicker)
         ) && !self.model.flow.dialog_open()
         {
             Some(screens::assist::PICKER)
@@ -1108,6 +1103,7 @@ impl PurgeApp {
             page
         };
         if self.model.page != page {
+            let previous = self.model.page;
             self.model.page = page;
             self.close_title_search(true);
             self.close_dropdowns();
@@ -1123,8 +1119,9 @@ impl PurgeApp {
             self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.reveal_leftover = None;
             self.view.reveal_program = None;
-            self.view.assist.edit(screens::assist::KEY).field.clear();
-            self.invalidate_catalogue();
+            if previous == Page::Settings {
+                self.leave_assist_settings();
+            }
             self.model.assist.scroll_to_settings = false;
         }
     }
@@ -2434,7 +2431,7 @@ impl PurgeApp {
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
-        self.take_assist_executable(cx);
+        self.take_assist_jobs(cx);
         self.model.programs.commit_sel();
         let Some(link) = &mut self.link else {
             return;
@@ -2787,7 +2784,18 @@ impl PurgeApp {
                 top.push(list);
                 continue;
             }
-            let mut node = Self::node_of(c);
+            let mut node = if c.id == screens::assist::MODEL {
+                let combo = &self.view.assist.model_combo;
+                a11y::editable_combo_box(
+                    &c.label,
+                    &c.id.author(),
+                    c.rect,
+                    combo.text(),
+                    combo.is_open(),
+                )
+            } else {
+                Self::node_of(c)
+            };
             if c.id == id("OutboxList") {
                 node.set_role(accesskit::Role::List);
                 node.set_children(
@@ -3118,6 +3126,15 @@ impl PurgeApp {
             focus = n.active.unwrap_or(n.popup);
         }
         if !self.overlay()
+            && let Some(nodes) =
+                a11y::combo_list(tree, &self.view.assist.model_combo, "Models", ASSIST_MODELS)
+        {
+            let field = a11y::id(&screens::assist::MODEL.author());
+            a11y::set_controls(tree, field, nodes.popup);
+            a11y::set_active_descendant(tree, field, nodes.active);
+            top.push(nodes.popup);
+        }
+        if !self.overlay()
             && let Some(nodes) = a11y::search_list(
                 tree,
                 &self.view.title_search.widget,
@@ -3155,6 +3172,9 @@ impl PurgeApp {
         if self.view.force_input.menu().is_some() {
             out.push(EditMenu::Force);
         }
+        if self.view.assist.model_input.menu_open() {
+            out.push(EditMenu::AssistModel);
+        }
         for (i, e) in self.view.assist.edits.iter().enumerate() {
             if e.input.menu().is_some() {
                 out.push(EditMenu::Assist(i));
@@ -3168,6 +3188,7 @@ impl PurgeApp {
             EditMenu::TitleSearch => &self.view.title_search.input,
             EditMenu::Search => &self.view.search_input,
             EditMenu::Force => &self.view.force_input,
+            EditMenu::AssistModel => &self.view.assist.model_input,
             EditMenu::Assist(i) => &self.view.assist.edits[i].input,
         }
     }
@@ -3177,6 +3198,7 @@ impl PurgeApp {
             EditMenu::TitleSearch => &mut self.view.title_search.input,
             EditMenu::Search => &mut self.view.search_input,
             EditMenu::Force => &mut self.view.force_input,
+            EditMenu::AssistModel => &mut self.view.assist.model_input,
             EditMenu::Assist(i) => &mut self.view.assist.edits[i].input,
         }
     }
@@ -3187,6 +3209,21 @@ impl PurgeApp {
     fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
         let node = r.node();
         let click = matches!(r, a11y::Request::Click(_));
+        if let Some(menu) = self.view.assist.model_combo.menu_mut()
+            && let Some(row) = a11y::key_of(ASSIST_MODELS, menu.items.len(), node)
+        {
+            let lit = menu.highlight(row);
+            if click
+                && lit
+                && let Some(choice) = menu.chosen()
+            {
+                self.view.assist.model_combo.choose(choice);
+                self.focus.focus(screens::assist::MODEL);
+            }
+            self.view.page_dirty = true;
+            cx.request_redraw_all();
+            return true;
+        }
         // Programs step 3: the open menu's row is lit, then a Click chooses it.
         if let Some(pm) = &mut self.view.menu {
             let author = programs::menu_author(pm.kind);
@@ -4202,6 +4239,7 @@ fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScro
 
 /// What a text field's edit menu is called to a reader.
 const EDIT_MENU_LABEL: &str = "Edit";
+const ASSIST_MODELS: &str = "AssistModelList";
 
 /// The AutomationId of a drop-down's open list: its field's, with "List".
 fn dd_list_author(dd: Id) -> String {
@@ -4214,6 +4252,7 @@ enum EditMenu {
     TitleSearch,
     Search,
     Force,
+    AssistModel,
     Assist(usize),
 }
 
@@ -4224,6 +4263,7 @@ impl EditMenu {
             EditMenu::TitleSearch => "TitleSearchEditMenu".to_string(),
             EditMenu::Search => "SearchEditMenu".to_string(),
             EditMenu::Force => "ForcePathEditMenu".to_string(),
+            EditMenu::AssistModel => "AssistModelEditMenu".to_string(),
             EditMenu::Assist(i) => format!("AssistEditMenu{i}"),
         }
     }

@@ -11,11 +11,11 @@ use mdshared_ui::textfield::FieldOutcome;
 use purge_ui_model::assist::{AssistRequest, Reach, text};
 
 use super::PurgeApp;
-use crate::link::assist::{Catalogue, Dialog};
+use crate::link::assist::Dialog;
 use crate::model::Page;
 use crate::screens::assist::{
-    ADDRESS, CLOSE, ITEM_PROMPT, KEY, MODEL, PICKER, PRIMARY, PROMPT, PROVIDERS, picker_choice,
-    picker_matches,
+    ADDRESS, CLOSE, ITEM_PROMPT, KEY, MODEL, MODEL_TIMER, PICKER, PRIMARY, PROMPT, PROVIDERS,
+    picker_choice, picker_matches,
 };
 use crate::ui::{Id, Key, id};
 
@@ -28,13 +28,12 @@ impl PurgeApp {
     }
 
     fn assist_fields_live(&self) -> bool {
-        matches!(
-            self.model.assist.dialog,
-            Some(Dialog::ProviderPicker | Dialog::ModelPicker)
-        ) && !self.model.flow.dialog_open()
+        matches!(self.model.assist.dialog, Some(Dialog::ProviderPicker))
+            && !self.model.flow.dialog_open()
             || !self.overlay()
                 && self.view.dds.open().is_none()
                 && self.view.menu.is_none()
+                && !(self.model.page == Page::Settings && self.model.assist.saving)
                 && (matches!(self.model.page, Page::Settings | Page::Programs)
                     || self.assist_review_shown())
     }
@@ -44,6 +43,11 @@ impl PurgeApp {
         node: mdshared_ui::a11y::accesskit::NodeId,
         text: &str,
     ) {
+        if self.assist_fields_live() && node == mdshared_ui::a11y::id(&MODEL.author()) {
+            self.view.assist.model_combo.set_text(text);
+            self.view.page_dirty = true;
+            return;
+        }
         if self.assist_fields_live()
             && let Some(edit) = self
                 .view
@@ -64,12 +68,20 @@ impl PurgeApp {
         }
         if !self.assist_fields_live() {
             self.view.assist.cancel();
+        } else if !self.focus.is_focused(MODEL) {
+            self.view.assist.model_combo.focus_lost();
         }
     }
 
     pub(super) fn assist_field_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
         if !self.assist_fields_live() {
             return false;
+        }
+        if self.model.page == Page::Settings
+            && self.model.assist.dialog.is_none()
+            && self.assist_model_event(cx, event)
+        {
+            return true;
         }
         // Give the popup its events first; a press dismissing it never reaches another field.
         let active = self
@@ -91,8 +103,6 @@ impl PurgeApp {
                 continue;
             };
             let control = edit.id;
-            let previous =
-                matches!(control, ADDRESS | MODEL | PICKER).then(|| edit.field.text().to_owned());
             let focused = self.focus.is_focused(control);
             if focused
                 && let Event::Key(k) = event
@@ -147,13 +157,7 @@ impl PurgeApp {
             if matches!(result, FieldOutcome::Focus) {
                 self.focus.focus(control);
             }
-            if previous.as_deref().is_some_and(|p| p != edit.field.text())
-                || control == KEY
-                    && matches!(
-                        event,
-                        Event::Key(_) | Event::Text(_) | Event::Release { .. }
-                    )
-            {
+            if result == FieldOutcome::Edited {
                 self.assist_edit_changed(control);
             }
             self.view.page_dirty = true;
@@ -163,14 +167,64 @@ impl PurgeApp {
         false
     }
 
+    fn assist_model_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        use mdshared_ui::combo::InputOutcome;
+        let v = &mut self.view.assist;
+        let outcome = v.model_combo.on_event(
+            cx,
+            &mut v.model_input,
+            v.model_area,
+            self.focus.is_focused(MODEL),
+            event,
+        );
+        if !outcome.taken() {
+            return false;
+        }
+        match event {
+            Event::PointerMove { x, y } => self.pointer = (*x, *y),
+            Event::Press { x, y, .. } => {
+                self.pointer = (*x, *y);
+                self.focus.pointer_used();
+                self.pressed = None;
+            }
+            Event::Key(_) => self.focus.key_used(),
+            _ => {}
+        }
+        match outcome {
+            InputOutcome::Focus => {
+                self.focus.focus(MODEL);
+            }
+            InputOutcome::Entered => {
+                self.assist_action(cx, id("AssistUse"));
+            }
+            _ => {}
+        }
+        self.view.page_dirty = true;
+        cx.request_redraw_all();
+        true
+    }
+
     fn assist_edit_changed(&mut self, control: Id) {
         if control == PICKER {
             self.view.assist.modal.jump_to(0.0, 0.0, 0.0);
         }
-        if matches!(control, ADDRESS | MODEL | KEY) {
+        if control == ADDRESS {
+            self.view.assist.service_browse = None;
+            if let Some(editor) = &mut self.model.assist.editor {
+                let mut endpoint = editor.endpoint().clone();
+                endpoint.address = self.view.assist.text(ADDRESS).to_owned();
+                let destination = endpoint.consent_key();
+                if destination != editor.destination {
+                    editor.destination = destination;
+                    self.view.assist.edit(KEY).field.clear();
+                    editor.remove_key = false;
+                    self.invalidate_catalogue();
+                }
+            }
+        }
+        if control == KEY {
             self.invalidate_catalogue();
-            if control == KEY
-                && !self.view.assist.edit(KEY).field.text().is_empty()
+            if !self.view.assist.edit(KEY).field.text().is_empty()
                 && let Some(editor) = &mut self.model.assist.editor
             {
                 editor.remove_key = false;
@@ -180,6 +234,18 @@ impl PurgeApp {
 
     pub(super) fn assist_timer(&mut self, cx: &mut Cx<'_, ()>, name: &str) -> bool {
         let live = self.assist_fields_live();
+        if name == MODEL_TIMER {
+            let v = &mut self.view.assist;
+            if live
+                && v.model_combo
+                    .on_timer(cx, &mut v.model_input, v.model_area, name)
+                    .redraw()
+            {
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+            }
+            return true;
+        }
         let Some(edit) = self.view.assist.edits.iter_mut().find(|e| e.timer == name) else {
             return false;
         };
@@ -269,7 +335,12 @@ impl PurgeApp {
                     a.entry = None;
                     self.view.assist.reset_modal();
                 }
-                Id("AssistViewBody", _) if matches!(a.dialog, Some(Dialog::Preview { .. })) => {
+                Id("AssistViewBody", _)
+                    if matches!(
+                        a.dialog,
+                        Some(Dialog::Preview { .. } | Dialog::ShareScan { .. })
+                    ) =>
+                {
                     self.view.assist.show_exact = !self.view.assist.show_exact;
                 }
                 Id("AssistProvider", n) if matches!(a.dialog, Some(Dialog::ProviderPicker)) => {
@@ -279,29 +350,17 @@ impl PurgeApp {
                             &format!("{group} {label}"),
                         )
                     {
-                        self.choose_provider(*choice);
+                        self.choose_provider(cx, *choice);
                         if self.model.assist.editor.is_none() && self.model.assist.dialog.is_none()
                         {
                             self.focus.focus(id("AssistServiceBox"));
                         }
                     }
                 }
-                Id("AssistModelOption", n) if matches!(a.dialog, Some(Dialog::ModelPicker)) => {
-                    if let Catalogue::Loaded(models) = &a.catalogue
-                        && let Some(model) = models.get(n as usize)
-                        && picker_matches(self.view.assist.text(PICKER), model)
-                    {
-                        self.view.assist.edit(MODEL).field.set_text(model);
-                        a.dialog = None;
-                        self.invalidate_catalogue();
-                        self.close_scope();
-                        self.focus.focus(MODEL);
-                        self.focus.key_used();
-                    }
-                }
                 Id("AssistCopyBody", _) => {
                     let body = match &a.dialog {
                         Some(Dialog::Preview { body, .. }) => Some(body.as_str()),
+                        Some(Dialog::ShareScan { body, .. }) => Some(body.as_ref()),
                         Some(Dialog::Outbox) => a
                             .entry
                             .and_then(|i| a.entries.get(i))
@@ -350,7 +409,7 @@ impl PurgeApp {
                 _ => {}
             }
         } else if !overlay && review_shown {
-            if !self.assist_leftovers(control) {
+            if !self.assist_leftovers(cx, control) {
                 return false;
             }
         } else {
@@ -378,11 +437,11 @@ impl PurgeApp {
         self.view.assist.reset_modal();
         match a.dialog.take() {
             Some(Dialog::Consent(_) | Dialog::OutsideConsent(_)) => {
-                self.finish_service_consent(allow);
+                self.finish_service_consent(cx, allow);
             }
-            Some(Dialog::LoadModels(_)) if allow => self.assist_load_models(true),
+            Some(Dialog::LoadModels { request, .. }) if allow => self.dispatch_catalogue(request),
             Some(Dialog::RemoveService { endpoint, .. }) if allow => {
-                self.remove_service(&endpoint);
+                self.remove_service(cx, &endpoint);
             }
             Some(Dialog::ShareScan { .. }) => {
                 if let Some(link) = &mut self.link {
@@ -411,30 +470,25 @@ impl PurgeApp {
                     self.focus.key_used();
                 }
             }
-            Some(Dialog::Test { ready, .. }) if allow => {
+            Some(Dialog::Test {
+                ready, generation, ..
+            }) if allow => {
                 if let Some(link) = &mut self.link {
-                    link.start_assist_test(a, ready);
+                    link.start_assist_test(a, ready, generation);
                 }
             }
-            Some(Dialog::ClearOutbox) => {
-                let failed = allow
-                    && a.outbox
-                        .as_ref()
-                        .is_none_or(|outbox| outbox.clear().is_err());
-                a.show_outbox();
-                if failed {
-                    self.toast(cx, text::OUTBOX_CLEAR_FAILED);
-                }
-            }
+            Some(Dialog::ClearOutbox) => self.show_assist_history(cx, allow),
             Some(Dialog::Outbox) => {
                 a.entries.clear();
                 a.entry = None;
+                a.history_job = None;
+                a.history_loading = false;
             }
             _ => {}
         }
     }
 
-    fn assist_leftovers(&mut self, control: Id) -> bool {
+    fn assist_leftovers(&mut self, cx: &mut Cx<'_, ()>, control: Id) -> bool {
         let key = self.key_of(control);
         let a = &mut self.model.assist;
         if !a.pane.toggle_visible(&a.settings) {
@@ -532,9 +586,8 @@ impl PurgeApp {
                 Vec::new()
             }
             "AssistOutboxLink" => {
-                a.show_outbox();
-                self.view.assist.reset_modal();
-                Vec::new()
+                self.show_assist_history(cx, false);
+                return true;
             }
             _ => return false,
         };

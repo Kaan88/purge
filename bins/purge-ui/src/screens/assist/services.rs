@@ -579,18 +579,61 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         Catalogue::ExecutableChecked => "Load models",
     };
     let load_w = ui.button_w(load, Some(glyph::RELOAD));
-    y = field_row(
+    let model_label = if is_cli {
+        "Model override (optional)"
+    } else {
+        "Model ID"
+    };
+    paragraph(
         ui,
-        v,
-        MODEL,
-        if is_cli {
-            "Model override (optional)"
-        } else {
-            "Model ID"
-        },
+        Id("AssistFieldLabel", control_index(MODEL)),
+        x,
         y,
-        if is_cli { w } else { w - load_w - 8.0 },
+        w,
+        model_label,
     );
+    let model_field = Rect::new(
+        x,
+        y + 21.0,
+        if is_cli { w } else { w - load_w - 8.0 },
+        BUTTON_H,
+    );
+    let models = match &a.catalogue {
+        Catalogue::Loaded(models) => models.as_slice(),
+        _ => &[],
+    };
+    let combo = &mut v.assist.model_combo;
+    if combo.suggestions() != models {
+        combo.set_suggestions(models.iter().cloned());
+    }
+    combo.set_high_contrast(ui.hc);
+    let focused = ui.focus.is_focused(MODEL) && ui.cx.focused();
+    ui.reg(
+        MODEL,
+        model_field,
+        crate::ui::Role::Edit(combo.text().to_owned()),
+        model_label,
+        !a.saving,
+    );
+    v.assist.model_area = within(model_field, viewport);
+    combo.set_field(model_field);
+    let hovered_arrow = ui.hot(MODEL);
+    mdshared_ui::combo::draw_combo_blinking(
+        ui.p,
+        &ui.pal,
+        ui.cx.anim(),
+        MODEL,
+        v.blink,
+        model_field,
+        combo,
+        mdshared_ui::combo::Look {
+            focused,
+            disabled: a.saving,
+            hovered_arrow,
+            high_contrast: ui.hc,
+        },
+    );
+    y += 61.0;
     if !is_cli {
         action(
             ui,
@@ -603,20 +646,6 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             !matches!(a.catalogue, Catalogue::Loading),
         );
         y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a));
-        if let Catalogue::Loaded(models) = &a.catalogue
-            && !models.is_empty()
-        {
-            action(
-                ui,
-                id("AssistChooseModel"),
-                x,
-                y,
-                "Choose a loaded model…",
-                Style::Subtle,
-                glyph::DOWN,
-                true,
-            );
-        }
         y += ROW;
     } else if !matches!(a.catalogue, Catalogue::Idle) {
         y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a));
@@ -682,24 +711,12 @@ pub fn picker_choice(a: &AssistantUi, query: &str) -> Option<Id> {
             .iter()
             .position(|(group, label, _)| picker_matches(query, &format!("{group} {label}")))
             .map(|i| Id("AssistProvider", i as u32)),
-        Some(Dialog::ModelPicker) => match &a.catalogue {
-            Catalogue::Loaded(models) => models
-                .iter()
-                .position(|model| picker_matches(query, model))
-                .map(|i| Id("AssistModelOption", i as u32)),
-            _ => None,
-        },
         _ => None,
     }
 }
 
-pub fn picker(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView, body: Rect) {
-    let providers = matches!(a.dialog, Some(Dialog::ProviderPicker));
-    let hint = if providers {
-        "Search providers"
-    } else {
-        "Filter models"
-    };
+pub fn picker(ui: &mut Ui, v: &mut AssistView, body: Rect) {
+    let hint = "Search providers";
     field(
         ui,
         v.edit(PICKER),
@@ -711,25 +728,15 @@ pub fn picker(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView, body: Rect) {
     let query = v.text(PICKER);
     let matches = |name: &str| picker_matches(query, name);
     let mut rows = Vec::new();
-    if providers {
-        let mut heading = "";
-        for (i, (group, label, _)) in PROVIDERS.iter().enumerate() {
-            if matches(&format!("{group} {label}")) {
-                if heading != *group {
-                    heading = group;
-                    rows.push((None, *group));
-                }
-                rows.push((Some(Id("AssistProvider", i as u32)), *label));
+    let mut heading = "";
+    for (i, (group, label, _)) in PROVIDERS.iter().enumerate() {
+        if matches(&format!("{group} {label}")) {
+            if heading != *group {
+                heading = group;
+                rows.push((None, *group));
             }
+            rows.push((Some(Id("AssistProvider", i as u32)), *label));
         }
-    } else if let Catalogue::Loaded(models) = &a.catalogue {
-        rows.extend(
-            models
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| matches(name))
-                .map(|(i, name)| (Some(Id("AssistModelOption", i as u32)), name.as_str())),
-        );
     }
     let view = Rect::new(
         body.x,
@@ -754,11 +761,7 @@ pub fn picker(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView, body: Rect) {
             view.x,
             y,
             view.w,
-            if providers {
-                "No matching providers."
-            } else {
-                "No matching models."
-            },
+            "No matching providers.",
         );
     }
     for (i, (control, label)) in rows.into_iter().enumerate() {

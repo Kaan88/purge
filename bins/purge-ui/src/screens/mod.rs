@@ -153,6 +153,7 @@ fn covered_outside_dialogs_rearm_on_the_next_draw() {
         Dialog::OutsideConsent(Default::default()),
         Dialog::ShareScan {
             app: "Sample".into(),
+            body: "{}".into(),
             opened: Default::default(),
         },
     ] {
@@ -233,6 +234,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
             edit.area = None;
         }
         v.assist.cards_area = Rect::default();
+        v.assist.model_area = Rect::default();
         let first = ui.ctls.len();
         page(ui, m, v, content);
         if running {
@@ -343,6 +345,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         v.search_input.draw_menu(ui.p, &pal, window);
     }
     if !v.title_search.widget.is_open() && v.dds.open().is_none() && v.menu.is_none() {
+        if !v.dialog_opened && v.assist.model_area.w > 0.0 {
+            mdshared_ui::combo::draw_combo_menu(ui.p, &pal, &mut v.assist.model_combo, window);
+            v.assist.model_input.draw_menu(ui.p, &pal, window);
+        }
         for edit in &mut v.assist.edits {
             if edit.area.is_some()
                 && (!v.dialog_opened || edit.id == assist::PICKER && !m.flow.dialog_open())

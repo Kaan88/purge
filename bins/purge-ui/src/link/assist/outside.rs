@@ -26,6 +26,21 @@ const BUSY: &str = "Purge is working on this scan. Try again when it finishes.";
 const PROMPT_INTERVAL: Duration = Duration::from_secs(30);
 const LIST_INTERVAL: Duration = Duration::from_secs(1);
 const HOST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+// A selector for the currently available scan. The broker's identity is disclosed after approval.
+const AVAILABLE_SCAN: ScanId = ScanId::from_bits(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShareScope {
+    connection: u64,
+    scan: (ScanId, u64),
+    rev: u32,
+}
+
+struct ShareDraft {
+    scope: ShareScope,
+    payload: serde_json::Value,
+    body: std::sync::Arc<str>,
+}
 
 #[derive(Default)]
 pub(super) struct Outside {
@@ -37,7 +52,8 @@ pub(super) struct Outside {
     last_prompt: Option<Instant>,
     last_list: Option<Instant>,
     declined: bool,
-    shared_rev: Option<u32>,
+    grant: Option<ShareScope>,
+    preview: Option<ShareDraft>,
 }
 
 fn ready(a: &AssistantUi) -> bool {
@@ -74,6 +90,7 @@ impl Outside {
 
     fn finish(&mut self, body: Reply) {
         self.annotation = None;
+        self.preview = None;
         if let Some(request) = self.pending.take() {
             request.respond(body);
         }
@@ -98,7 +115,7 @@ impl Outside {
 
     pub(super) fn reset(&mut self, a: &mut AssistantUi) {
         self.declined = false;
-        self.shared_rev = None;
+        self.grant = None;
         self.finish(Err(ErrorObject::runtime(SCAN_GONE)));
         if matches!(a.dialog, Some(Dialog::ShareScan { .. })) {
             a.dialog = None;
@@ -108,7 +125,7 @@ impl Outside {
     fn settle(&mut self, a: &mut AssistantUi, connection: Option<u64>, now: Instant) -> bool {
         if self.connection != connection {
             self.connection = connection;
-            self.shared_rev = None;
+            self.grant = None;
         }
         if self.pending.as_ref().is_some_and(|request| {
             Some(request.connection) != connection || !request.current_at(now)
@@ -125,7 +142,7 @@ impl Outside {
     fn may_ask(&self, now: Instant) -> Result<(), &'static str> {
         if self.declined {
             Err(DECLINED)
-        } else if self.shared_rev.is_none()
+        } else if self.grant.is_none()
             && self
                 .last_prompt
                 .is_some_and(|at| now.saturating_duration_since(at) < PROMPT_INTERVAL)
@@ -136,10 +153,10 @@ impl Outside {
         }
     }
 
-    fn check_proposal(&self, rev: u32, view_rev: Option<u32>) -> Result<(), &'static str> {
-        match self.shared_rev {
+    fn check_proposal(&self, scope: ShareScope, view_rev: Option<u32>) -> Result<(), &'static str> {
+        match self.grant {
             None => Err(CONSENT),
-            Some(shared) if shared != rev || view_rev != Some(rev) => Err(STALE),
+            Some(shared) if shared != scope || view_rev != Some(scope.rev) => Err(STALE),
             Some(_) => Ok(()),
         }
     }
@@ -304,7 +321,7 @@ impl Link {
             }
             *last = Some(now);
         }
-        let Some((scan_id, _)) = self.assist.scan else {
+        let Some(scan @ (scan_id, _)) = self.assist.scan else {
             let reply = if matches!(request.call, BridgeCall::BridgeScans(_)) {
                 logged(a, "bridge.scans", BridgeScans { scans: Vec::new() })
             } else {
@@ -313,7 +330,12 @@ impl Link {
             request.respond(reply);
             return;
         };
-        if matches!(&request.call, BridgeCall::BridgeView(p) if p.scan_id == scan_id)
+        if matches!(request.call, BridgeCall::BridgeScans(_)) && self.assist.outside.grant.is_none()
+        {
+            request.respond(availability(a));
+            return;
+        }
+        if matches!(&request.call, BridgeCall::BridgeView(p) if p.scan_id == scan_id || p.scan_id == AVAILABLE_SCAN)
             && let Err(message) = self.assist.outside.may_ask(Instant::now())
         {
             request.respond(Err(ErrorObject::runtime(message)));
@@ -325,7 +347,7 @@ impl Link {
         }
         let call = match &request.call {
             BridgeCall::BridgeScans(_) => return self.fetch_outside_view(request, scan_id),
-            BridgeCall::BridgeView(p) if p.scan_id == scan_id => {
+            BridgeCall::BridgeView(p) if p.scan_id == scan_id || p.scan_id == AVAILABLE_SCAN => {
                 if a.dialog.is_some() || model.flow.dialog_open() {
                     request.respond(Err(ErrorObject::runtime(BUSY)));
                 } else {
@@ -345,7 +367,14 @@ impl Link {
         let view = a.pane.view();
         if call.0 != scan_id {
             request.respond(Err(ErrorObject::runtime(SCAN_GONE)));
-        } else if let Err(message) = outside.check_proposal(call.1, view.map(|v| v.view.rev)) {
+        } else if let Err(message) = outside.check_proposal(
+            ShareScope {
+                connection: request.connection,
+                scan,
+                rev: call.1,
+            },
+            view.map(|v| v.view.rev),
+        ) {
             request.respond(Err(ErrorObject::runtime(message)));
         } else if let Some(view) = view {
             if let Err(error) = record_proposal(a, &request.call) {
@@ -392,7 +421,9 @@ impl Link {
                 _ => return,
             }
             let flag_refs = (!out.flags.is_empty()).then(|| view.refs.clone());
+            let first = a.pane.cards().len();
             let requests = a.pane.on_outside(&a.settings, &out);
+            a.label_results(first, "Outside client");
             if let Some(refs) = flag_refs {
                 let mut unticked = Vec::new();
                 for operation in requests {
@@ -456,7 +487,8 @@ impl Link {
             outside.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
             return;
         }
-        let (Some((scan_id, _)), Ok(Answer::AgentView(view))) = (self.assist.scan, result) else {
+        let (Some(scan @ (scan_id, _)), Ok(Answer::AgentView(view))) = (self.assist.scan, result)
+        else {
             outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
             return;
         };
@@ -464,7 +496,16 @@ impl Link {
             outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
             return;
         }
+        let scope = ShareScope {
+            connection: request.connection,
+            scan,
+            rev: view.view.rev,
+        };
         if matches!(request.call, BridgeCall::BridgeScans(_)) {
+            if outside.grant != Some(scope) {
+                outside.finish(availability(a));
+                return;
+            }
             let scan = BridgeScan {
                 scan_id,
                 rev: view.view.rev,
@@ -474,16 +515,37 @@ impl Link {
             outside.finish(logged(a, "bridge.scans", BridgeScans { scans: vec![scan] }));
         } else {
             let app = view.view.app.name.text.clone();
+            let Ok(payload) = encoded(&view.view) else {
+                outside.finish(Err(ErrorObject::protocol(
+                    INTERNAL_ERROR,
+                    "Could not encode the shared scan",
+                )));
+                return;
+            };
+            let body: std::sync::Arc<str> = payload.to_string().into();
             if !a.pane.set_outside_view(view) {
                 outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
-            } else if outside.shared_rev.is_some() {
-                outside.share(a, true);
+            } else if outside.grant == Some(scope) {
+                outside.share(
+                    a,
+                    ShareDraft {
+                        scope,
+                        payload,
+                        body,
+                    },
+                );
             } else if let Err(message) = outside.may_ask(Instant::now()) {
                 outside.finish(Err(ErrorObject::runtime(message)));
             } else if a.dialog.is_none() && !model.flow.dialog_open() {
                 outside.last_prompt = Some(Instant::now());
+                outside.preview = Some(ShareDraft {
+                    scope,
+                    payload,
+                    body: body.clone(),
+                });
                 a.dialog = Some(Dialog::ShareScan {
                     app,
+                    body,
                     opened: Default::default(),
                 });
             } else {
@@ -505,36 +567,64 @@ impl Link {
         outside.answer_consent(
             &model.assist,
             allow,
-            current && scan.is_some() && self.assist.scan == scan,
+            current && self.assist.scan == scan,
+            scan,
         );
     }
 }
 
 impl Outside {
-    fn answer_consent(&mut self, a: &AssistantUi, allow: bool, current: bool) {
+    fn answer_consent(
+        &mut self,
+        a: &AssistantUi,
+        allow: bool,
+        current: bool,
+        scan: Option<(ScanId, u64)>,
+    ) {
         if current && !allow {
             self.declined = true;
             self.finish(Err(ErrorObject::runtime(DECLINED)));
+        } else if let Some(draft) = self.preview.take()
+            && current
+            && allow
+            && ready(a)
+            && scan == Some(draft.scope.scan)
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|r| r.connection == draft.scope.connection)
+            && a.pane.view().is_some_and(|v| {
+                v.view.rev == draft.scope.rev && v.view.scan_id == draft.scope.scan.0.to_string()
+            })
+        {
+            self.share(a, draft);
         } else {
-            self.share(a, current);
+            self.finish(Err(ErrorObject::runtime(CONSENT)));
         }
     }
 
-    fn share(&mut self, a: &AssistantUi, current: bool) {
-        if !current || !ready(a) || self.pending.is_none() {
-            self.finish(Err(ErrorObject::runtime(CONSENT)));
-            return;
-        }
-        let Some(view) = a.pane.view() else {
-            self.finish(Err(ErrorObject::runtime(SCAN_GONE)));
-            return;
-        };
-        let body = logged(a, "bridge.view", &view.view);
+    fn share(&mut self, a: &AssistantUi, draft: ShareDraft) {
+        let body = audit_text(a, "bridge.view", draft.body.to_string()).map(|()| draft.payload);
         if body.is_ok() {
-            self.shared_rev = Some(view.view.rev);
+            self.grant = Some(draft.scope);
         }
         self.finish(body);
     }
+}
+
+fn availability(a: &AssistantUi) -> Reply {
+    logged(
+        a,
+        "bridge.scans",
+        BridgeScans {
+            scans: vec![BridgeScan {
+                scan_id: AVAILABLE_SCAN,
+                rev: 0,
+                app: purge_model::agent::UntrustedString::unscrubbed("Approval required"),
+                items: 0,
+            }],
+        },
+    )
 }
 
 fn logged(a: &AssistantUi, kind: &str, value: impl Serialize) -> Reply {
@@ -565,9 +655,13 @@ fn record_outcome(a: &AssistantUi, kind: &str, mut result: serde_json::Value) ->
 }
 
 fn audit(a: &AssistantUi, kind: &str, value: &serde_json::Value) -> Result<(), ErrorObject> {
+    audit_text(a, kind, value.to_string())
+}
+
+fn audit_text(a: &AssistantUi, kind: &str, body: String) -> Result<(), ErrorObject> {
     a.outbox
         .as_ref()
-        .filter(|outbox| outbox.record_outside(kind, value.to_string()).is_ok())
+        .filter(|outbox| outbox.record_outside(kind, body.clone()).is_ok())
         .map(|_| ())
         .ok_or_else(|| ErrorObject::runtime(purge_ui_model::assist::text::FAILED_OUTBOX))
 }
@@ -612,9 +706,17 @@ mod tests {
         .unwrap();
         let scan_id = view.view.scan_id.parse().unwrap();
         a.pane.show_scan(scan_id);
+        let scope = ShareScope {
+            scan: (scan_id, 1),
+            connection: CONNECTION,
+            rev: view.view.rev,
+        };
+        let payload = encoded(&view.view).unwrap();
+        let body: std::sync::Arc<str> = payload.to_string().into();
         assert!(a.pane.set_outside_view(view));
         a.dialog = Some(Dialog::ShareScan {
             app: "Git".into(),
+            body: body.clone(),
             opened: Default::default(),
         });
         let (request, replies) = Request::for_test(
@@ -626,6 +728,11 @@ mod tests {
             connection: Some(CONNECTION),
             pending: Some(request),
             last_prompt: Some(now),
+            preview: Some(ShareDraft {
+                scope,
+                payload,
+                body,
+            }),
             ..Outside::default()
         };
         (outside, a, replies)
@@ -641,17 +748,120 @@ mod tests {
     #[test]
     fn allow_grants_only_the_shared_revision_and_records_the_exact_view() {
         let (mut outside, mut a, replies) = sharing(Instant::now(), Duration::from_secs(50));
-        let rev = a.pane.view().unwrap().view.rev;
-        assert_eq!(outside.check_proposal(rev, Some(rev)), Err(CONSENT));
-        a.dialog = None;
-        outside.answer_consent(&a, true, true);
+        let scope = outside.preview.as_ref().unwrap().scope;
+        let Some(Dialog::ShareScan { body, .. }) = a.dialog.take() else {
+            panic!("a fresh share must have a preview");
+        };
+        let rev = scope.rev;
+        assert_eq!(outside.check_proposal(scope, Some(rev)), Err(CONSENT));
+        outside.answer_consent(&a, true, true, Some(scope.scan));
         let received = replies.try_recv().unwrap().unwrap();
+        assert_eq!(received.to_string(), *body);
         let entries = a.outbox.as_ref().unwrap().entries().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].body, received.to_string());
-        assert_eq!(outside.check_proposal(rev, Some(rev)), Ok(()));
-        assert_eq!(outside.check_proposal(rev + 1, Some(rev + 1)), Err(STALE));
-        assert_eq!(outside.check_proposal(rev, Some(rev + 1)), Err(STALE));
+        assert_eq!(outside.check_proposal(scope, Some(rev)), Ok(()));
+        assert_eq!(
+            outside.check_proposal(
+                ShareScope {
+                    rev: rev + 1,
+                    ..scope
+                },
+                Some(rev + 1)
+            ),
+            Err(STALE)
+        );
+        assert_eq!(outside.check_proposal(scope, Some(rev + 1)), Err(STALE));
+    }
+
+    #[test]
+    fn a_new_revision_or_broker_session_requires_a_fresh_preview() {
+        for change_revision in [true, false] {
+            let now = Instant::now();
+            let (mut outside, mut assistant, initial_reply) = sharing(now, WAIT);
+            let scope = outside.preview.as_ref().unwrap().scope;
+            assistant.dialog.take();
+            outside.answer_consent(&assistant, true, true, Some(scope.scan));
+            initial_reply.try_recv().unwrap().unwrap();
+            outside.last_prompt = Some(now - PROMPT_INTERVAL);
+
+            let mut view = assistant.pane.view().unwrap().clone();
+            let mut scan = scope.scan;
+            if change_revision {
+                view.view.rev += 1;
+            } else {
+                scan.1 += 1;
+            }
+            let profile = Profile::new();
+            let host = profile.host();
+            let mut mcp = McpSession::start(&profile);
+            mcp.tool(
+                1,
+                "get_leftovers",
+                serde_json::json!({"scan_id": AVAILABLE_SCAN}),
+            );
+            let request = host.requests.recv_timeout(WAIT).unwrap();
+            outside.grant.as_mut().unwrap().connection = request.connection;
+            outside.connection = Some(request.connection);
+            outside.host = Some(host);
+            outside.pending = Some(request);
+            let mut model = model();
+            model.assist = assistant;
+            let mut link = Link::new(|| {});
+            link.assist.scan = Some(scan);
+            link.assist.outside = outside;
+            link.outside_view_reply(&mut model, Ok(Answer::AgentView(view)));
+
+            assert!(matches!(
+                model.assist.dialog,
+                Some(Dialog::ShareScan { .. })
+            ));
+            assert!(link.assist.outside.pending.is_some());
+            assert_eq!(
+                model
+                    .assist
+                    .outbox
+                    .as_ref()
+                    .unwrap()
+                    .entries()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn listings_offer_only_an_opaque_selector_before_approval_and_after_decline() {
+        let now = Instant::now();
+        let (outside, assistant, _) = sharing(now, WAIT);
+        let scan = outside.preview.as_ref().unwrap().scope.scan;
+        let mut model = model();
+        let mut link = Link::new(|| {});
+        model.assist = assistant;
+        link.assist.scan = Some(scan);
+        link.assist.outside = outside;
+        for declined in [false, true] {
+            if declined {
+                model.assist.dialog.take();
+                link.assist
+                    .outside
+                    .answer_consent(&model.assist, false, true, Some(scan));
+            }
+            link.assist.outside.last_list = None;
+            let (request, reply) = Request::for_test(
+                BridgeCall::BridgeScans(purge_rpc::methods::NoParams {}),
+                CONNECTION,
+                now + WAIT,
+            );
+            link.outside_request(&mut model, request);
+            let result: BridgeScans =
+                serde_json::from_value(reply.try_recv().unwrap().unwrap()).unwrap();
+            assert_eq!(result.scans.len(), 1);
+            let item = &result.scans[0];
+            assert_eq!((item.scan_id, item.rev, item.items), (AVAILABLE_SCAN, 0, 0));
+            assert_eq!(item.app.text, "Approval required");
+        }
     }
 
     #[test]
@@ -660,7 +870,7 @@ mod tests {
         let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
         // Both the Not now button and Escape call the same consent callback with allow = false.
         a.dialog.take();
-        outside.answer_consent(&a, false, true);
+        outside.answer_consent(&a, false, true, None);
         refusal(&replies, DECLINED);
         assert_eq!(
             outside.may_ask(now + Duration::from_secs(60)),
@@ -697,15 +907,16 @@ mod tests {
         let now = Instant::now();
         for reconnect in [false, true] {
             let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
-            let rev = a.pane.view().unwrap().view.rev;
-            outside.answer_consent(&a, true, true);
+            let scope = outside.preview.as_ref().unwrap().scope;
+            let rev = scope.rev;
+            outside.answer_consent(&a, true, true, Some(scope.scan));
             replies.try_recv().unwrap().unwrap();
             if reconnect {
                 outside.settle(&mut a, Some(CONNECTION + 1), now);
             } else {
                 outside.reset(&mut a);
             }
-            assert_eq!(outside.check_proposal(rev, Some(rev)), Err(CONSENT));
+            assert_eq!(outside.check_proposal(scope, Some(rev)), Err(CONSENT));
             assert!(outside.may_ask(now).is_err());
             assert_eq!(outside.may_ask(now + PROMPT_INTERVAL), Ok(()));
         }
@@ -772,7 +983,7 @@ mod tests {
         outside.connection = Some(old_connection);
         outside.pending = Some(view_request);
         assistant.dialog.take();
-        outside.answer_consent(&assistant, false, true);
+        outside.answer_consent(&assistant, false, true, None);
         let first = mcp.reply();
         assert_eq!(first["id"], 1);
         assert_eq!(first["result"]["content"][0]["text"], DECLINED);
@@ -838,7 +1049,7 @@ mod tests {
         let view = assistant.pane.view().unwrap();
         let scan_id: ScanId = view.view.scan_id.parse().unwrap();
         let rev = view.view.rev;
-        outside.answer_consent(&assistant, true, true);
+        outside.answer_consent(&assistant, true, true, Some((scan_id, 1)));
         replies.try_recv().unwrap().unwrap();
         assistant.dialog.take();
         let mut model = model();
@@ -881,15 +1092,16 @@ mod tests {
     #[test]
     fn an_outbox_failure_shares_nothing_and_does_not_grant_access() {
         let (mut outside, mut a, replies) = sharing(Instant::now(), Duration::from_secs(50));
-        let rev = a.pane.view().unwrap().view.rev;
+        let scope = outside.preview.as_ref().unwrap().scope;
+        let rev = scope.rev;
         let old = a.outbox.take().unwrap();
         a.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::with_cap(
             old.path(),
             1,
         )));
-        outside.answer_consent(&a, true, true);
+        outside.answer_consent(&a, true, true, Some(scope.scan));
         refusal(&replies, purge_ui_model::assist::text::FAILED_OUTBOX);
         assert!(old.entries().unwrap().is_empty());
-        assert_eq!(outside.check_proposal(rev, Some(rev)), Err(CONSENT));
+        assert_eq!(outside.check_proposal(scope, Some(rev)), Err(CONSENT));
     }
 }

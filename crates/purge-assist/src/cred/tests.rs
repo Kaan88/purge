@@ -108,14 +108,6 @@ fn a_secret_shows_nothing_of_itself() {
 }
 
 #[test]
-fn an_escaped_key_in_a_provider_answer_is_detected() {
-    let key = Secret::new("sample-key").unwrap();
-    assert!(key.echoed_in_answer(r#"{"answer":"sample\u002dkey"}"#));
-    assert!(key.echoed_in_answer(r#"{"places":[{"rest":["folder-sample-key"]}]}"#));
-    assert!(!key.echoed_in_answer(r#"{"answer":"Different text"}"#));
-}
-
-#[test]
 fn unusable_keys_and_names_are_refused() {
     assert_eq!(Secret::new("  ").unwrap_err(), CredError::BadKey("empty"));
     assert!(Secret::new("sk with space").is_err());

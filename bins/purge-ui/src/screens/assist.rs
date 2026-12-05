@@ -32,9 +32,11 @@ pub const KEY: Id = id("AssistKeyField");
 pub const NAME: Id = id("AssistServiceNameField");
 pub const PICKER: Id = id("AssistPickerQuery");
 pub const ITEM_PROMPT: Id = id("AssistItemQuestion");
+pub const MODEL_TIMER: &str = "assist-model-combo";
 pub const PRIMARY: Id = id("DialogPrimaryButton");
 pub const CLOSE: Id = id("DialogCloseButton");
 pub const BODY: Id = id("AssistPreviewText");
+pub type ExeReply = Result<Option<std::path::PathBuf>, &'static str>;
 
 pub struct Edit {
     pub id: Id,
@@ -45,7 +47,7 @@ pub struct Edit {
 }
 
 pub struct AssistView {
-    pub edits: [Edit; 7],
+    pub edits: [Edit; 6],
     pub cards: SmoothScroll,
     pub cards_area: Rect,
     pub cards_height: f32,
@@ -54,7 +56,10 @@ pub struct AssistView {
     pub modal_height: f32,
     pub reveal_settings: bool,
     pub show_exact: bool,
-    pub service_browse: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
+    pub service_browse: Option<std::sync::mpsc::Receiver<ExeReply>>,
+    pub model_combo: mdshared_ui::combo::ComboBox,
+    pub model_input: FieldInput,
+    pub model_area: Rect,
     body: SelectableText,
     body_source: String,
     long: LongText,
@@ -65,7 +70,6 @@ impl Default for AssistView {
         let edits = [
             (PROMPT, "assist-prompt"),
             (ADDRESS, "assist-address"),
-            (MODEL, "assist-model"),
             (KEY, "assist-key"),
             (NAME, "assist-name"),
             (PICKER, "assist-picker"),
@@ -93,6 +97,12 @@ impl Default for AssistView {
             reveal_settings: false,
             show_exact: false,
             service_browse: None,
+            model_combo: mdshared_ui::combo::ComboBox::new(Vec::<String>::new())
+                .with_placeholder("Model ID"),
+            model_input: FieldInput::new()
+                .labels(EDIT_LABELS)
+                .timer_name(MODEL_TIMER),
+            model_area: Rect::default(),
             body: SelectableText::new().with_wrap(Wrap::Anywhere),
             body_source: String::new(),
             long: LongText::new(),
@@ -104,11 +114,10 @@ impl AssistView {
     fn edit_index(id: Id) -> usize {
         match id {
             ADDRESS => 1,
-            MODEL => 2,
-            KEY => 3,
-            NAME => 4,
-            PICKER => 5,
-            ITEM_PROMPT => 6,
+            KEY => 2,
+            NAME => 3,
+            PICKER => 4,
+            ITEM_PROMPT => 5,
             _ => 0,
         }
     }
@@ -118,11 +127,14 @@ impl AssistView {
     }
 
     pub fn text(&self, id: Id) -> &str {
+        if id == MODEL {
+            return self.model_combo.text();
+        }
         self.edits[Self::edit_index(id)].field.text()
     }
 
     pub fn cancel(&mut self) -> bool {
-        let mut ended = false;
+        let mut ended = self.model_combo.focus_lost() | self.model_input.cancel();
         for edit in &mut self.edits {
             ended |= edit.input.is_dragging() | edit.input.cancel();
         }
@@ -594,6 +606,10 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             (Card::Suggestion { place, .. }, Some(line)) => text::suggestion(place, line),
             _ => card.text(),
         };
+        let text = a
+            .result_sources
+            .get(&i)
+            .map_or(text.clone(), |source| format!("{source}\n{text}"));
         let mut links = Vec::new();
         if let Card::Opinion {
             windows,
@@ -755,10 +771,11 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         Some(Dialog::OutsideConsent(_)) => text::consent_title("the outside client"),
         Some(Dialog::ShareScan { app, .. }) => text::client_consent_title(app),
         Some(Dialog::Preview { destination, .. }) => text::preview_title(&destination.name),
-        Some(Dialog::LoadModels(destination)) => format!("Load models from {}?", destination.name),
+        Some(Dialog::LoadModels { destination, .. }) => {
+            format!("Load models from {}?", destination.name)
+        }
         Some(Dialog::RemoveService { endpoint, .. }) => format!("Remove {}?", endpoint.name),
         Some(Dialog::ProviderPicker) => "Choose a provider".into(),
-        Some(Dialog::ModelPicker) => "Choose a model".into(),
         Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
         Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
@@ -772,12 +789,10 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     };
     let cw = (ui.size.0 - 130.0).clamp(320.0, 760.0);
     let max_h = match dialog {
-        Dialog::Preview { .. } | Dialog::Outbox | Dialog::ProviderPicker | Dialog::ModelPicker => {
-            595.0
-        }
+        Dialog::Preview { .. } | Dialog::Outbox | Dialog::ProviderPicker => 595.0,
         Dialog::Consent(_) | Dialog::OutsideConsent(_) => 480.0,
-        Dialog::ShareScan { .. } => 340.0,
-        Dialog::Test { .. } | Dialog::LoadModels(_) => 370.0,
+        Dialog::ShareScan { .. } => 595.0,
+        Dialog::Test { .. } | Dialog::LoadModels { .. } => 370.0,
         Dialog::ClearOutbox | Dialog::RemoveService { .. } => 340.0,
     };
     let h = (ui.size.1 - 100.0).clamp(260.0, max_h);
@@ -824,7 +839,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     let send_label;
     v.modal_area = Rect::default();
     match dialog {
-        Dialog::Consent(_) | Dialog::OutsideConsent(_) | Dialog::ShareScan { .. } => {
+        Dialog::Consent(_) | Dialog::OutsideConsent(_) => {
             let (sent, terms) = if matches!(dialog, Dialog::Consent(_)) {
                 (text::CONSENT_SENT, text::CONSENT_TERMS)
             } else {
@@ -834,6 +849,40 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             header.push((id("DialogText"), &body_text));
             dialog_text(ui, v, body, &header, None);
             buttons.push((PRIMARY, text::CONSENT_ALLOW, Style::Accent, None, armed));
+            close = text::CONSENT_NOT_NOW;
+        }
+        Dialog::ShareScan { body: exact, .. } => {
+            let size = text::preview_size(exact.len());
+            header.push((id("DialogText"), text::MCP_SENT));
+            header.push((id("AssistFields"), text::CONSENT_REDACTION));
+            header.push((id("AssistRetention"), text::MCP_TERMS));
+            header.push((id("AssistPreviewSize"), &size));
+            dialog_text(ui, v, body, &header, v.show_exact.then_some(exact));
+            buttons.push((
+                id("AssistViewBody"),
+                if v.show_exact {
+                    "Hide exact request"
+                } else {
+                    "View exact request"
+                },
+                Style::Subtle,
+                None,
+                true,
+            ));
+            buttons.push((
+                id("AssistCopyBody"),
+                "Copy exact request",
+                Style::Subtle,
+                Some(glyph::COPY),
+                true,
+            ));
+            buttons.push((
+                PRIMARY,
+                "Share this scan",
+                Style::Accent,
+                Some(glyph::SEND),
+                armed,
+            ));
             close = text::CONSENT_NOT_NOW;
         }
         Dialog::Preview {
@@ -891,9 +940,17 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             ));
             close = "Back to edit";
         }
-        Dialog::ProviderPicker | Dialog::ModelPicker => services::picker(ui, a, v, body),
-        Dialog::LoadModels(_) => {
+        Dialog::ProviderPicker => services::picker(ui, v, body),
+        Dialog::LoadModels { destination, .. } => {
             header.push((id("AssistTestPreview"), text::TEST_PREVIEW));
+            header.push((
+                id("AssistCatalogueKey"),
+                if destination.has_key {
+                    text::CATALOGUE_KEY
+                } else {
+                    text::CATALOGUE_NO_KEY
+                },
+            ));
             dialog_text(ui, v, body, &header, None);
             buttons.push((
                 PRIMARY,
@@ -929,10 +986,28 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             ));
             close = "Cancel";
         }
-        Dialog::Test { .. } => {
-            let detail = if destination.is_some_and(|d| d.cli_model.is_some()) {
-                "Purge will run this executable locally with --version. This checks compatibility. Your sign-in and model access are untested."
+        Dialog::Test {
+            destination, ready, ..
+        } => {
+            let detail = if destination.cli_model.is_some() {
+                if ready
+                    .endpoint
+                    .as_ref()
+                    .is_some_and(|e| e.kind == purge_ui_model::assist::ProviderKind::CodexCli)
+                {
+                    text::CODEX_CHECK_PREVIEW
+                } else {
+                    text::CLAUDE_CHECK_PREVIEW
+                }
             } else {
+                header.push((
+                    id("AssistCatalogueKey"),
+                    if destination.has_key {
+                        text::CATALOGUE_KEY
+                    } else {
+                        text::CATALOGUE_NO_KEY
+                    },
+                ));
                 text::TEST_PREVIEW
             };
             header.push((id("AssistTestPreview"), detail));
@@ -972,7 +1047,11 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                         ui,
                         id("OutboxEmpty"),
                         Rect::new(body.x, body.y, body.w, 24.0),
-                        a.message.as_deref().unwrap_or(text::OUTBOX_EMPTY),
+                        if a.history_loading {
+                            "Loading request history…"
+                        } else {
+                            a.history_message.unwrap_or(text::OUTBOX_EMPTY)
+                        },
                     );
                 } else {
                     v.modal_area = body;
@@ -1081,8 +1160,18 @@ fn request_line(entry: &purge_assist::OutboxEntry) -> String {
     } else {
         format!(" · {model}")
     };
+    use purge_assist::Delivery;
+    let outcome = match entry.outcome {
+        Some(Delivery::Answered) => "Answered",
+        Some(Delivery::Offline) => "Offline",
+        Some(Delivery::TimedOut) => "Timed out",
+        Some(Delivery::Cancelled) => "Stopped",
+        Some(Delivery::Failed) => "Failed",
+        Some(Delivery::Shared) => "Handed to outside client",
+        None => "Outcome unavailable",
+    };
     format!(
-        "{task} · Attempt recorded\n{local} · {}{model} · {} bytes",
+        "{task} · {outcome}\n{local} · {}{model} · {} bytes",
         entry.service,
         entry.body.len()
     )

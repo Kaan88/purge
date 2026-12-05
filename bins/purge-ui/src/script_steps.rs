@@ -8248,17 +8248,33 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "assist-models-loaded",
+            name: "assist-local-model-approval",
             act: |app, cx| {
                 app.click(cx, id("AssistLoadModels"));
             },
+            check: |app| {
+                want(
+                    label_of(app, "AssistDestination").contains("127.0.0.1:11434/api/tags")
+                        && label_of(app, "AssistTestPreview").contains("empty (0 bytes)")
+                        && label_of(app, "AssistCatalogueKey")
+                            == purge_ui_model::assist::text::CATALOGUE_NO_KEY,
+                    "the loopback catalogue discloses its destination, empty body and no key",
+                )?;
+                Ok("loopback discovery awaits approval".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-models-loaded",
+            act: assist_click::<4>,
             check: |app| {
                 use crate::link::assist::Catalogue;
                 want(
                     matches!(&app.model.assist.catalogue, Catalogue::Loaded(models) if models.len() == 2),
                     "two canned models returned",
                 )?;
-                has(app, "AssistChooseModel")?;
+                has(app, "AssistModelBox")?;
                 Ok("draft catalogue loaded with no network".into())
             },
             settle: 650,
@@ -8267,12 +8283,16 @@ fn assist_steps() -> Vec<Step> {
         Step {
             name: "assist-model-picker",
             act: |app, cx| {
-                app.click(cx, id("AssistChooseModel"));
+                app.click(cx, id("AssistModelBox"));
+                app.press_key(cx, KeyName::Down, NONE);
             },
             check: |app| {
-                focus_is(app, id("AssistPickerQuery"))?;
-                has_id(app, Id("AssistModelOption", 0))?;
-                has_id(app, Id("AssistModelOption", 1))?;
+                focus_is(app, id("AssistModelBox"))?;
+                want(
+                    app.view.assist.model_combo.is_open()
+                        && app.view.assist.model_combo.shown() == [0, 1],
+                    "the toolkit combo has both models",
+                )?;
                 Ok("model catalogue is keyboard reachable".into())
             },
             settle: 350,
@@ -8285,10 +8305,9 @@ fn assist_steps() -> Vec<Step> {
             },
             check: |app| {
                 want(
-                    app.ctl(Id("AssistModelOption", 0)).is_none(),
+                    app.view.assist.model_combo.shown() == [1],
                     "filter removes llama3",
                 )?;
-                has_id(app, Id("AssistModelOption", 1))?;
                 Ok("one matching model".into())
             },
             settle: 250,
@@ -8297,7 +8316,7 @@ fn assist_steps() -> Vec<Step> {
         Step {
             name: "assist-choose-loaded-model",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Tab, NONE);
+                app.press_key(cx, KeyName::Down, NONE);
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
@@ -8305,17 +8324,34 @@ fn assist_steps() -> Vec<Step> {
                     app.view.assist.text(crate::screens::assist::MODEL) == "qwen2.5",
                     "filtered model chosen",
                 )?;
+                want(
+                    matches!(&app.model.assist.catalogue, crate::link::assist::Catalogue::Loaded(models) if models.len() == 2),
+                    "choosing a model preserves the catalogue",
+                )?;
                 Ok("qwen2.5 selected in the draft".into())
             },
             settle: 300,
             early: false,
         },
         Step {
-            name: "assist-models-failed",
+            name: "assist-timeout-approval",
             act: |app, cx| {
                 address(app, cx, "http://127.0.0.1:11435");
                 app.click(cx, id("AssistLoadModels"));
             },
+            check: |app| {
+                want(
+                    label_of(app, "AssistDestination").contains("127.0.0.1:11435"),
+                    "the edited destination is shown",
+                )?;
+                Ok("timeout scenario awaits approval".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-models-failed",
+            act: assist_click::<4>,
             check: |app| {
                 use crate::link::assist::Catalogue;
                 want(
@@ -8328,11 +8364,24 @@ fn assist_steps() -> Vec<Step> {
             early: true,
         },
         Step {
-            name: "assist-models-empty",
+            name: "assist-empty-approval",
             act: |app, cx| {
                 address(app, cx, "http://127.0.0.1:11436");
                 app.click(cx, id("AssistLoadModels"));
             },
+            check: |app| {
+                want(
+                    label_of(app, "AssistDestination").contains("127.0.0.1:11436"),
+                    "the edited destination is shown",
+                )?;
+                Ok("empty-list scenario awaits approval".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-models-empty",
+            act: assist_click::<4>,
             check: |app| {
                 use crate::link::assist::Catalogue;
                 want(
@@ -8801,17 +8850,30 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "assist-preview-not-armed",
+            name: "assist-open-unarmed-preview",
             act: |app, cx| {
                 app.click(cx, id("AssistPromptField"));
                 app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: preview,
+            settle: 100,
+            early: false,
+        },
+        Step {
+            name: "assist-preview-not-armed",
+            act: |app, cx| {
+                if !app
+                    .ctl(id("DialogPrimaryButton"))
+                    .is_some_and(|button| button.disabled)
+                {
+                    app.note = "approval was already armed or missing".into();
+                }
                 app.activate(cx, id("DialogPrimaryButton"));
             },
             check: |app| {
                 preview(app)?;
                 want(
-                    app.ctl(id("DialogPrimaryButton"))
-                        .is_some_and(|c| c.disabled)
+                    app.note != "approval was already armed or missing"
                         && outbox_count(app) == 2
                         && question_field(app)? == QUESTION,
                     "an early Send leaves the question and outbox as they were",
@@ -8861,6 +8923,15 @@ fn assist_steps() -> Vec<Step> {
                 want(
                     app.model.assist.entries.len() == 3,
                     "three attempted requests recorded",
+                )?;
+                let outcomes = app.model.assist.entries.iter().map(|entry| entry.outcome);
+                want(
+                    outcomes.eq([
+                        Some(purge_assist::Delivery::Offline),
+                        Some(purge_assist::Delivery::Answered),
+                        Some(purge_assist::Delivery::Answered),
+                    ]),
+                    "the request history keeps each attempt's outcome",
                 )?;
                 Ok("three entries".into())
             },

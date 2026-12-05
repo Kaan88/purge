@@ -46,6 +46,50 @@ pub struct OutboxEntry {
     pub kind: String,
     /// The exact text sent.
     pub body: String,
+    /// Connects the request record to its later outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    /// What happened after the record was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Delivery>,
+}
+
+/// A recorded attempt's known outcome. An interrupted or older record can have no outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// A valid response was returned.
+    Answered,
+    /// Delivery failed because the destination was unavailable.
+    Offline,
+    /// The deadline expired.
+    TimedOut,
+    /// The caller stopped waiting.
+    Cancelled,
+    /// The service or the response failed.
+    Failed,
+    /// Handed to the outside-client bridge.
+    Shared,
+}
+
+impl Delivery {
+    pub(crate) fn of<T>(result: &Result<T, crate::Failure>) -> Self {
+        use crate::Failure;
+        match result {
+            Ok(_) => Self::Answered,
+            Err(Failure::Offline { .. }) => Self::Offline,
+            Err(Failure::TimedOut) => Self::TimedOut,
+            Err(Failure::Cancelled) => Self::Cancelled,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutcomeRecord {
+    completion_of: String,
+    outcome: Delivery,
 }
 
 /// The outbox file.
@@ -92,6 +136,8 @@ impl Outbox {
             model: String::new(),
             kind: kind.into(),
             body,
+            attempt: None,
+            outcome: matches!(kind, "bridge.view" | "bridge.scans").then_some(Delivery::Shared),
         })
     }
 
@@ -103,8 +149,39 @@ impl Outbox {
     /// Appends `entry`, dropping the oldest lines first when the file would pass its cap, and flushes
     /// it to disk. Only when this returns `Ok` may the request be sent.
     pub(crate) fn record(&self, entry: &OutboxEntry) -> Result<(), OutboxError> {
+        self.append(entry)
+    }
+
+    pub(crate) fn begin(&self, mut entry: OutboxEntry) -> Result<String, OutboxError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let ticks = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        let id = format!(
+            "{}-{ticks}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        entry.attempt = Some(id.clone());
+        self.record(&entry)?;
+        Ok(id)
+    }
+
+    pub(crate) fn complete(
+        &self,
+        completion_of: String,
+        outcome: Delivery,
+    ) -> Result<(), OutboxError> {
+        self.append(&OutcomeRecord {
+            completion_of,
+            outcome,
+        })
+    }
+
+    fn append(&self, value: &impl Serialize) -> Result<(), OutboxError> {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut line = serde_json::to_string(entry).map_err(|e| OutboxError::Io {
+        let mut line = serde_json::to_string(value).map_err(|e| OutboxError::Io {
             what: "writing",
             path: self.path.display().to_string(),
             source: std::io::Error::other(e),
@@ -174,11 +251,20 @@ impl Outbox {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Self::io("reading", &self.path)(e)),
         };
-        let mut out: Vec<OutboxEntry> = text
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
-        out.reverse();
+        let mut out = Vec::new();
+        let mut outcomes = std::collections::HashMap::new();
+        for line in text.lines().rev() {
+            if let Ok(mut entry) = serde_json::from_str::<OutboxEntry>(line) {
+                if let Some(id) = &entry.attempt {
+                    entry.outcome = outcomes.remove(id).or(entry.outcome);
+                }
+                out.push(entry);
+            } else if let Ok(record) = serde_json::from_str::<OutcomeRecord>(line) {
+                outcomes
+                    .entry(record.completion_of)
+                    .or_insert(record.outcome);
+            }
+        }
         Ok(out)
     }
 
@@ -238,7 +324,26 @@ mod tests {
             model: format!("m{n}"),
             kind: "review".into(),
             body: body.into(),
+            attempt: None,
+            outcome: None,
         }
+    }
+
+    #[test]
+    fn outcomes_follow_the_attempt_with_identical_bodies_and_out_of_order_completion() {
+        let dir = temp_dir("outcomes");
+        let path = dir.join("outbox.jsonl");
+        let outbox = Outbox::new(path.clone());
+        let older = outbox.begin(entry(1, "same body")).unwrap();
+        let newer = outbox.begin(entry(1, "same body")).unwrap();
+        outbox.complete(newer, Delivery::Offline).unwrap();
+        outbox.complete(older, Delivery::Answered).unwrap();
+        let entries = Outbox::new(path).entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].outcome, Some(Delivery::Offline));
+        assert_eq!(entries[1].outcome, Some(Delivery::Answered));
+        assert_eq!(entries[1].body, "same body");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
