@@ -312,6 +312,12 @@ The real Claude and Codex executables each answered one short question through P
    the broker adds a `row_mark` for trace-only candidates (an RPC change), the box treats such a row like
    any other selectable one.
 
+## Future (unlikely races, deferred by user 2026-12-05)
+
+- Guard against an external process restoring settings in the same directory during Reset or credential cleanup. Consider moving the verified file to its backup name, publishing defaults without replacement, and denying writes and deletion while checking live credentials.
+- At the bridge pipe, recheck revocation, deadline, shutdown, and connection state after validating the disk epoch.
+- Pin the MCP client's descriptor directory identity and refuse reconnection after a junction retarget.
+
 ## From 0.2.1 (2026-12-03)
 
 1. **The "leftovers done" result looks lost in a corner.** The result card ("Moved 16 items to
