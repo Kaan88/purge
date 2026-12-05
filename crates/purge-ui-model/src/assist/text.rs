@@ -78,7 +78,9 @@ pub const SAVE_LOCK_BUSY: &str =
 pub const SETTINGS_UNREADABLE: &str =
     "Assistant settings could not be read. Reset them to set up the Assistant again.";
 pub const SETTINGS_DIRECTORY_UNAVAILABLE: &str =
-    "Purge could not access the Assistant settings folder. Reopen Purge after restoring access.";
+    "Purge could not access the Assistant settings folder. Restore access and try again.";
+pub const SETTINGS_DIRECTORY_REPLACED: &str =
+    "The Assistant settings folder was replaced while Purge was running. Restart Purge to use it.";
 pub const RESET_SETTINGS_CHANGED: &str =
     "The unreadable Assistant settings changed. Open Reset again to review the current file.";
 pub const RESET_SETTINGS: &str = "Reset Assistant settings";

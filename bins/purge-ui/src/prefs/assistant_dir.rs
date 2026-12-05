@@ -347,8 +347,7 @@ impl Directory {
                     )
                 };
                 if let Ok(name) = String::from_utf16(name)
-                    && name.starts_with("assistant-settings-")
-                    && name.ends_with(".tmp")
+                    && is_settings_temp(&name)
                 {
                     names.push(name);
                 }
@@ -360,6 +359,17 @@ impl Directory {
         }
         Ok(names)
     }
+}
+
+fn is_settings_temp(name: &str) -> bool {
+    name.strip_prefix("assistant-settings-")
+        .and_then(|name| name.strip_suffix(".tmp"))
+        .is_some_and(|nonce| {
+            nonce.len() == 16
+                && nonce
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 fn binding_for(volume: u64, id: [u8; 16], path: impl IntoIterator<Item = u16>) -> String {

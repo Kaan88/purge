@@ -73,7 +73,7 @@ enum ReplyKind {
 enum AuditError {
     Busy,
     Changed(Box<DiskSettings>),
-    Settings(std::io::ErrorKind),
+    Settings(std::io::Error),
     Storage,
 }
 
@@ -135,7 +135,7 @@ fn verify_generation(
         if error.kind() == std::io::ErrorKind::TimedOut {
             AuditError::Busy
         } else {
-            AuditError::Settings(error.kind())
+            AuditError::Settings(error)
         }
     })?;
     if disk.settings.mode() != purge_ui_model::assist::AssistMode::OutsideClient
@@ -243,7 +243,7 @@ impl Outside {
     }
 
     fn maintain_host(&mut self, a: &mut AssistantUi, now: Instant) -> bool {
-        let epoch = (ready(a) && !a.settings_unreadable && !a.settings_unavailable)
+        let epoch = (ready(a) && !a.settings_unreadable && a.settings_unavailable.is_none())
             .then(|| a.settings.outside_epoch());
         let mut changed = self.generation != epoch;
         if changed {
@@ -270,8 +270,8 @@ impl Outside {
                     self.stop(a);
                     return true;
                 }
-                Err(AuditError::Settings(kind)) => {
-                    a.note_settings_failure(kind);
+                Err(AuditError::Settings(error)) => {
+                    a.note_settings_failure(&error);
                     self.stop(a);
                     return true;
                 }
@@ -489,8 +489,8 @@ impl Outside {
                 self.stop(a);
                 return Some(AuditResume::Finished);
             }
-            Err(AuditError::Settings(kind)) => {
-                a.note_settings_failure(kind);
+            Err(AuditError::Settings(error)) => {
+                a.note_settings_failure(&error);
                 self.stop(a);
                 return Some(AuditResume::Finished);
             }

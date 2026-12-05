@@ -348,15 +348,11 @@ impl PurgeApp {
         let mut model = Model::new(o.prefs, programs, sample);
         if !sample {
             if let Ok(root) = o.store.assistant_directory() {
-                model.assist.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::with_files(
-                    "outbox.jsonl",
-                    purge_assist::MAX_OUTBOX_BYTES,
-                    root,
-                )));
+                model.assist.use_assistant_folder(root);
             }
             match o.store.read_assistant() {
                 Ok(settings) => model.assist.settings = settings,
-                Err(error) => model.assist.note_settings_failure(error.kind()),
+                Err(error) => model.assist.note_settings_failure(&error),
             }
             model.assist.persisted = Some(o.store.clone());
             Self::reconcile_assistant_at_start(o.store.clone());

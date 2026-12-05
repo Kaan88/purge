@@ -182,7 +182,7 @@ impl From<AssistSettings> for SavedServices {
 pub enum ServiceSaveError {
     Stale(Box<AssistSettings>),
     FailedAfterPublish(&'static str, Box<AssistSettings>),
-    Unreadable,
+    Unreadable(crate::prefs::ResetTarget, &'static str),
     Failed(&'static str),
 }
 
@@ -207,7 +207,8 @@ pub enum Catalogue {
 pub struct AssistantUi {
     pub settings: AssistSettings,
     pub settings_unreadable: bool,
-    pub settings_unavailable: bool,
+    pub settings_unavailable: Option<&'static str>,
+    pub reset_target: Option<crate::prefs::ResetTarget>,
     pub settings_reloaded: bool,
     pub pane: AssistPane,
     pub open: bool,
@@ -256,7 +257,8 @@ impl AssistantUi {
         Self {
             settings: AssistSettings::new(),
             settings_unreadable: false,
-            settings_unavailable: false,
+            settings_unavailable: None,
+            reset_target: None,
             settings_reloaded: false,
             pane: AssistPane::new(),
             open: false,
@@ -348,17 +350,56 @@ fn settings_check_failure(error: &std::io::Error) -> Failure {
 }
 
 impl AssistantUi {
-    pub(crate) fn note_settings_failure(&mut self, kind: std::io::ErrorKind) {
-        self.settings_unreadable = kind == std::io::ErrorKind::InvalidData;
-        self.settings_unavailable = !self.settings_unreadable;
-        if self.settings_unavailable {
-            self.message = Some(text::SETTINGS_DIRECTORY_UNAVAILABLE.into());
+    pub(crate) fn note_settings_failure(&mut self, error: &std::io::Error) {
+        if let Some(target) = crate::prefs::ResetTarget::from_error(error) {
+            self.note_unreadable_settings(target.clone());
+        } else {
+            let message = crate::prefs::AssistantFolderUnavailable::from_error(error).map_or(
+                text::SETTINGS_DIRECTORY_UNAVAILABLE,
+                crate::prefs::AssistantFolderUnavailable::message,
+            );
+            self.note_folder_failure(message);
         }
     }
 
-    fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+    pub(crate) fn note_unreadable_settings(&mut self, target: crate::prefs::ResetTarget) {
+        self.settings_unreadable = true;
+        self.settings_unavailable = None;
+        self.reset_target = Some(target);
+        self.message = None;
+    }
+
+    pub(crate) fn note_folder_failure(&mut self, message: &'static str) {
         self.settings_unreadable = false;
-        self.settings_unavailable = false;
+        self.settings_unavailable = Some(message);
+        self.reset_target = None;
+        self.message = Some(message.into());
+    }
+
+    pub(crate) fn clear_settings_failure(&mut self) {
+        self.settings_unreadable = false;
+        self.settings_unavailable = None;
+        self.reset_target = None;
+    }
+
+    pub(crate) fn open_reset_dialog(&mut self) -> bool {
+        let Some(target) = self.reset_target.clone() else {
+            return false;
+        };
+        self.dialog = Some(Dialog::ResetSettings(target, Default::default()));
+        true
+    }
+
+    pub(crate) fn use_assistant_folder(&mut self, root: Arc<crate::prefs::AssistantRoot>) {
+        self.outbox = Some(Arc::new(Outbox::with_files(
+            "outbox.jsonl",
+            purge_assist::MAX_OUTBOX_BYTES,
+            root,
+        )));
+    }
+
+    fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+        self.clear_settings_failure();
         if !self.settings.same_revision(settings) {
             self.settings = settings.clone();
             self.settings_reloaded = true;
@@ -374,7 +415,7 @@ impl AssistantUi {
 struct Verified<T> {
     result: Result<T, Failure>,
     disk: Option<DiskSettings>,
-    settings_error: Option<std::io::ErrorKind>,
+    settings_error: Option<std::io::Error>,
 }
 
 impl<T> Verified<T> {
@@ -391,8 +432,8 @@ impl<T> Verified<T> {
         a: &mut AssistantUi,
         approval: Option<SavedApproval<'_>>,
     ) -> (Result<T, Failure>, Option<DiskSettings>) {
-        if let Some(kind) = self.settings_error {
-            a.note_settings_failure(kind);
+        if let Some(error) = self.settings_error {
+            a.note_settings_failure(&error);
         }
         let matches = match (&self.disk, approval) {
             (Some(disk), Some(approval)) => {
@@ -463,8 +504,7 @@ impl SavedApproval<'_> {
             Err(error) => Verified {
                 result: Err(settings_check_failure(&error)),
                 disk: None,
-                settings_error: (error.kind() != std::io::ErrorKind::TimedOut)
-                    .then_some(error.kind()),
+                settings_error: (error.kind() != std::io::ErrorKind::TimedOut).then_some(error),
             },
         }
     }
@@ -740,6 +780,9 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
         Failure::ApprovalChanged => FailReason::Setup(text::FAILED_DRAFT_CHANGED.into()),
         Failure::SettingsBusy => FailReason::Setup(text::SETTINGS_READ_BUSY.into()),
         Failure::BadView(_) => FailReason::Setup(text::FAILED_VIEW.into()),
+        Failure::Outbox(message) if message.ends_with(text::SETTINGS_DIRECTORY_REPLACED) => {
+            FailReason::Setup(text::SETTINGS_DIRECTORY_REPLACED.into())
+        }
         Failure::Outbox(message) if message.ends_with(text::SETTINGS_DIRECTORY_UNAVAILABLE) => {
             FailReason::Setup(text::SETTINGS_DIRECTORY_UNAVAILABLE.into())
         }

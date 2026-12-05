@@ -24,7 +24,7 @@ mod assistant_dir;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -426,7 +426,7 @@ pub fn window_of(text: &str) -> Option<WindowState> {
 #[derive(Clone)]
 pub struct Store {
     path: Option<PathBuf>,
-    assistant: Arc<OnceLock<io::Result<Arc<AssistantRoot>>>>,
+    assistant: Arc<Mutex<Option<Arc<AssistantRoot>>>>,
     writable: bool,
     /// The window's place, as read and as last saved: written with every save.
     window: Option<WindowState>,
@@ -452,7 +452,7 @@ pub struct AssistantRoot {
     binding: String,
     work: assistant_dir::Directory,
     work_binding: String,
-    unavailable: AtomicBool,
+    replaced: AtomicBool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,11 +462,32 @@ pub struct ResetTarget {
 }
 
 #[derive(Debug)]
-pub struct AssistantFolderUnavailable;
+pub enum AssistantFolderUnavailable {
+    Access,
+    Replaced,
+}
+
+impl AssistantFolderUnavailable {
+    pub fn message(&self) -> &'static str {
+        use purge_ui_model::assist::text;
+        match self {
+            Self::Access => text::SETTINGS_DIRECTORY_UNAVAILABLE,
+            Self::Replaced => text::SETTINGS_DIRECTORY_REPLACED,
+        }
+    }
+
+    pub fn from_error(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    fn error(self) -> io::Error {
+        io::Error::other(self)
+    }
+}
 
 impl std::fmt::Display for AssistantFolderUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(purge_ui_model::assist::text::SETTINGS_DIRECTORY_UNAVAILABLE)
+        f.write_str(self.message())
     }
 }
 
@@ -504,7 +525,7 @@ impl AssistantRoot {
             binding,
             work,
             work_binding,
-            unavailable: AtomicBool::new(false),
+            replaced: AtomicBool::new(false),
         })
     }
 
@@ -515,16 +536,24 @@ impl AssistantRoot {
     /// Resolve the configured path to detect a retarget. All actual file I/O uses the pinned
     /// handle so a later rename cannot direct it into a different profile.
     pub fn check_current(&self) -> io::Result<()> {
-        let matches = || -> io::Result<bool> {
+        if self.replaced.load(Ordering::Acquire) {
+            return Err(AssistantFolderUnavailable::Replaced.error());
+        }
+        let matches = (|| -> io::Result<bool> {
             let resolved = assistant_dir::Directory::open(&self.configured)?;
             Ok(resolved.binding()? == self.binding
                 && resolved.child(false)?.binding()? == self.work_binding)
-        };
-        if self.unavailable.load(Ordering::Acquire) || !matches().unwrap_or(false) {
-            self.unavailable.store(true, Ordering::Release);
-            return Err(io::Error::other(AssistantFolderUnavailable));
+        })();
+        if matches!(matches, Ok(false)) {
+            self.replaced.store(true, Ordering::Release);
         }
-        Ok(())
+        if self.replaced.load(Ordering::Acquire) {
+            Err(AssistantFolderUnavailable::Replaced.error())
+        } else {
+            matches
+                .map(|_| ())
+                .map_err(|_| AssistantFolderUnavailable::Access.error())
+        }
     }
 
     pub fn read(&self) -> io::Result<AssistSettings> {
@@ -640,14 +669,11 @@ impl AssistantRoot {
         result
     }
 
+    #[cfg(test)]
     pub fn reset_target(&self) -> io::Result<Option<ResetTarget>> {
-        self.check_current()?;
         match self.read_saved() {
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                let target = error
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<InvalidAssistantSettings>());
-                Ok(target.map(|error| error.target.clone()))
+                Ok(ResetTarget::from_error(&error).cloned())
             }
             Err(error) => Err(error),
             Ok(_) => Ok(None),
@@ -684,6 +710,17 @@ impl AssistantRoot {
             binding: self.binding.clone(),
             digest: Sha256::digest(bytes).into(),
         }
+    }
+}
+
+impl ResetTarget {
+    pub fn from_error(error: &io::Error) -> Option<&Self> {
+        Some(
+            &error
+                .get_ref()?
+                .downcast_ref::<InvalidAssistantSettings>()?
+                .target,
+        )
     }
 }
 
@@ -791,25 +828,41 @@ impl Store {
     }
 
     pub fn assistant_directory(&self) -> io::Result<Arc<AssistantRoot>> {
-        let directory = self.assistant.get_or_init(|| {
+        let mut pinned = self
+            .assistant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(root) = pinned.as_ref() {
+            return Ok(root.clone());
+        }
+        let opened = (|| {
             let path = self
                 .path
                 .as_deref()
                 .and_then(Path::parent)
                 .filter(|_| self.writable)
-                .ok_or_else(|| io::Error::other(AssistantFolderUnavailable))?;
+                .ok_or_else(|| AssistantFolderUnavailable::Access.error())?;
             std::fs::create_dir_all(path)?;
-            let root = AssistantRoot::open(path)?;
-            root.check_current()?;
-            Ok(Arc::new(root))
-        });
-        match directory {
-            Ok(root) => Ok(root.clone()),
+            AssistantRoot::open(path)
+        })();
+        match opened {
+            Ok(root) => {
+                let root = Arc::new(root);
+                *pinned = Some(root.clone());
+                Ok(root)
+            }
             Err(error) => {
                 eprintln!("Purge: could not open the Assistant data directory ({error})");
-                Err(io::Error::other(AssistantFolderUnavailable))
+                Err(AssistantFolderUnavailable::Access.error())
             }
         }
+    }
+
+    pub fn pinned_assistant_directory(&self) -> Option<Arc<AssistantRoot>> {
+        self.assistant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn assistant_lock(&self, exclusive: bool) -> io::Result<AssistantLease> {

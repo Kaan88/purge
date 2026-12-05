@@ -340,8 +340,14 @@ impl PurgeApp {
             match result {
                 Ok(saved) => {
                     a.settings = saved.settings;
-                    a.settings_unreadable = false;
-                    a.settings_unavailable = false;
+                    a.clear_settings_failure();
+                    if !a.sample
+                        && a.outbox.is_none()
+                        && let Some(root) = self.store.pinned_assistant_directory()
+                    {
+                        a.use_assistant_folder(root);
+                        Self::reconcile_assistant_at_start(self.store.clone());
+                    }
                     if close {
                         self.close_service_editor();
                         self.focus.focus(id("AssistServiceBox"));
@@ -365,22 +371,22 @@ impl PurgeApp {
                 }
                 Err(ServiceSaveError::Stale(settings)) => {
                     a.settings = *settings;
-                    a.settings_unreadable = false;
-                    a.settings_unavailable = false;
+                    a.clear_settings_failure();
                     self.close_service_editor();
                     self.model.assist.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
                     self.toast(cx, text::SETTINGS_CHANGED_ELSEWHERE);
                     self.hold_shutdown_notice(cx);
                 }
-                Err(ServiceSaveError::Unreadable) => {
-                    a.note_settings_failure(std::io::ErrorKind::InvalidData);
+                Err(ServiceSaveError::Unreadable(target, message)) => {
+                    a.note_unreadable_settings(target);
                     self.close_service_editor();
-                    self.toast(cx, text::SETTINGS_UNREADABLE);
+                    self.model.assist.message = Some(message.into());
+                    self.toast(cx, message);
                     self.hold_shutdown_notice(cx);
                 }
                 Err(ServiceSaveError::Failed(message)) => {
-                    if message == text::SETTINGS_DIRECTORY_UNAVAILABLE {
-                        a.note_settings_failure(std::io::ErrorKind::Other);
+                    if is_folder_message(message) {
+                        a.note_folder_failure(message);
                         self.close_service_editor();
                     }
                     self.model.assist.message = Some(message.into());
@@ -391,8 +397,8 @@ impl PurgeApp {
                 }
                 Err(ServiceSaveError::FailedAfterPublish(message, settings)) => {
                     a.settings = *settings;
-                    if message == text::SETTINGS_DIRECTORY_UNAVAILABLE {
-                        a.note_settings_failure(std::io::ErrorKind::Other);
+                    if is_folder_message(message) {
+                        a.note_folder_failure(message);
                     }
                     self.close_service_editor();
                     self.model.assist.message = Some(message.into());
@@ -551,25 +557,21 @@ impl PurgeApp {
             return true;
         }
         match control.0 {
-            "AssistResetSettings" if a.settings_unreadable => {
-                match self
-                    .store
-                    .assistant_directory()
-                    .and_then(|root| root.reset_target())
-                {
-                    Ok(Some(target)) => {
-                        a.dialog = Some(Dialog::ResetSettings(target, Default::default()));
-                        self.focus.focus(CLOSE);
-                    }
-                    Ok(None) => {
-                        if let Ok(settings) = self.store.read_assistant() {
-                            a.settings = settings;
-                            a.settings_unreadable = false;
-                            a.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
-                        }
-                    }
-                    Err(error) => a.note_settings_failure(error.kind()),
+            "AssistResetSettings" => {
+                if a.open_reset_dialog() {
+                    self.focus.focus(CLOSE);
                 }
+            }
+            "AssistRetryFolder"
+                if a.settings_unavailable == Some(text::SETTINGS_DIRECTORY_UNAVAILABLE) =>
+            {
+                let store = self.store.clone();
+                self.start_service_save(cx, false, move || {
+                    store
+                        .read_assistant()
+                        .map(SavedServices::from)
+                        .map_err(|error| read_settings_failure(&error, text::SETTINGS_UNREADABLE))
+                });
             }
             "AssistModeOff" => {
                 let mut next = a.settings.clone();
@@ -714,7 +716,7 @@ fn write_lock(
         ServiceSaveError::Failed(if error.kind() == std::io::ErrorKind::TimedOut {
             text::SAVE_LOCK_BUSY
         } else {
-            text::SETTINGS_DIRECTORY_UNAVAILABLE
+            folder_failure(&error, text::SETTINGS_DIRECTORY_UNAVAILABLE)
         })
     })
 }
@@ -729,21 +731,25 @@ fn reset_saved(
     match root.read() {
         Ok(current) => return Err(ServiceSaveError::Stale(Box::new(current))),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
-        Err(_) => {
-            return Err(ServiceSaveError::Failed(
-                text::SETTINGS_DIRECTORY_UNAVAILABLE,
-            ));
+        Err(error) => {
+            return Err(read_settings_failure(&error, text::RESET_SETTINGS_CHANGED));
         }
     }
-    let old_profile = root
-        .backup_bad_assistant_settings(target)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData {
-                ServiceSaveError::Failed(text::RESET_SETTINGS_CHANGED)
-            } else {
-                ServiceSaveError::Failed(folder_failure(&error, text::RESET_SETTINGS_FAILED))
-            }
-        })?;
+    let old_profile = match root.backup_bad_assistant_settings(target) {
+        Ok(profile) => profile,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            return Err(match root.read() {
+                Ok(settings) => ServiceSaveError::Stale(Box::new(settings)),
+                Err(error) => read_settings_failure(&error, text::RESET_SETTINGS_CHANGED),
+            });
+        }
+        Err(error) => {
+            return Err(ServiceSaveError::Failed(folder_failure(
+                &error,
+                text::RESET_SETTINGS_FAILED,
+            )));
+        }
+    };
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos() as u64);
@@ -758,9 +764,9 @@ fn reset_saved(
         ServiceSaveError::Failed(folder_failure(&error, text::RESET_SETTINGS_FAILED))
     })?;
     let cleanup_pending = !clean_credentials(&root, credentials, &fresh, profile);
-    if root.check_current().is_err() {
+    if let Err(error) = root.check_current() {
         return Err(ServiceSaveError::FailedAfterPublish(
-            text::SETTINGS_DIRECTORY_UNAVAILABLE,
+            folder_failure(&error, text::SETTINGS_DIRECTORY_UNAVAILABLE),
             Box::new(fresh),
         ));
     }
@@ -777,13 +783,9 @@ fn commit_saved<S: ServiceStorage>(
     credentials: &S,
 ) -> Result<SavedServices, ServiceSaveError> {
     let root = write_lock(store)?;
-    let mut current = root.read().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::InvalidData {
-            ServiceSaveError::Unreadable
-        } else {
-            ServiceSaveError::Failed(text::SETTINGS_DIRECTORY_UNAVAILABLE)
-        }
-    })?;
+    let mut current = root
+        .read()
+        .map_err(|error| read_settings_failure(&error, text::SETTINGS_UNREADABLE))?;
     if !current.same_revision(&next) {
         return Err(ServiceSaveError::Stale(Box::new(current)));
     }
@@ -812,7 +814,7 @@ fn commit_saved<S: ServiceStorage>(
         key,
         || {
             root.check_current()
-                .map_err(|_| text::SETTINGS_DIRECTORY_UNAVAILABLE)
+                .map_err(|error| folder_failure(&error, text::SETTINGS_DIRECTORY_UNAVAILABLE))
         },
         |settings| {
             root.save(settings)
@@ -827,9 +829,9 @@ fn commit_saved<S: ServiceStorage>(
         }
     })?;
     let cleanup_pending = !clean_credentials(&root, credentials, &next, profile);
-    if root.check_current().is_err() {
+    if let Err(error) = root.check_current() {
         return Err(ServiceSaveError::FailedAfterPublish(
-            text::SETTINGS_DIRECTORY_UNAVAILABLE,
+            folder_failure(&error, text::SETTINGS_DIRECTORY_UNAVAILABLE),
             Box::new(next),
         ));
     }
@@ -919,14 +921,23 @@ fn startup_reconcile(store: &crate::prefs::Store, credentials: &impl ServiceStor
 }
 
 fn folder_failure(error: &std::io::Error, fallback: &'static str) -> &'static str {
-    if error
-        .get_ref()
-        .is_some_and(|error| error.is::<crate::prefs::AssistantFolderUnavailable>())
-    {
-        text::SETTINGS_DIRECTORY_UNAVAILABLE
+    crate::prefs::AssistantFolderUnavailable::from_error(error)
+        .map_or(fallback, crate::prefs::AssistantFolderUnavailable::message)
+}
+
+fn read_settings_failure(error: &std::io::Error, unreadable: &'static str) -> ServiceSaveError {
+    if let Some(target) = crate::prefs::ResetTarget::from_error(error) {
+        ServiceSaveError::Unreadable(target.clone(), unreadable)
     } else {
-        fallback
+        ServiceSaveError::Failed(folder_failure(error, text::SETTINGS_DIRECTORY_UNAVAILABLE))
     }
+}
+
+fn is_folder_message(message: &str) -> bool {
+    matches!(
+        message,
+        text::SETTINGS_DIRECTORY_UNAVAILABLE | text::SETTINGS_DIRECTORY_REPLACED
+    )
 }
 
 fn history_failure(error: purge_assist::OutboxError, fallback: &'static str) -> &'static str {
@@ -1170,7 +1181,7 @@ mod tests {
         assert!(matches!(
             commit_saved(&store, draft, Some((id, &"key")), &credentials),
             Err(ServiceSaveError::FailedAfterPublish(
-                text::SETTINGS_DIRECTORY_UNAVAILABLE,
+                text::SETTINGS_DIRECTORY_REPLACED,
                 _
             ))
         ));
@@ -1226,9 +1237,7 @@ mod tests {
         let credentials = MemoryStore::default();
         assert!(matches!(
             commit_saved(&store.clone(), draft, Some((id, &"test key")), &credentials),
-            Err(ServiceSaveError::Failed(
-                text::SETTINGS_DIRECTORY_UNAVAILABLE
-            ))
+            Err(ServiceSaveError::Failed(text::SETTINGS_DIRECTORY_REPLACED))
         ));
         assert!(credentials.keys.borrow().is_empty());
         assert_eq!(credentials.enumerations.get(), 0);
@@ -1242,7 +1251,7 @@ mod tests {
         assert!(outbox.entries().is_err());
         assert_eq!(
             history_failure(outbox.clear().unwrap_err(), "fallback"),
-            text::SETTINGS_DIRECTORY_UNAVAILABLE
+            text::SETTINGS_DIRECTORY_REPLACED
         );
         assert!(crate::mcp_bridge::Host::start(root, std::sync::Arc::new(|| {})).is_err());
 
@@ -1262,10 +1271,13 @@ mod tests {
         assert!(a.join("assistant/outbox.jsonl").exists());
         std::fs::remove_dir(&alias).unwrap();
         junction(&alias, &a);
-        assert!(
-            store.read_assistant().is_err(),
-            "the process stays disabled after a retarget"
+        let mut assistant = crate::link::assist::AssistantUi::new(false);
+        assistant.note_settings_failure(&store.read_assistant().unwrap_err());
+        assert_eq!(
+            assistant.settings_unavailable,
+            Some(text::SETTINGS_DIRECTORY_REPLACED)
         );
+        assert!(assistant.reset_target.is_none());
         assert!(
             crate::prefs::Store::at(alias.join("ui-settings.ini"))
                 .read_assistant()
@@ -1291,20 +1303,25 @@ mod tests {
         let store = crate::prefs::Store::at(alias.join("ui-settings.ini"));
         let root = store.assistant_directory().unwrap();
         let target = root.reset_target().unwrap().unwrap();
+        let mut assistant = crate::link::assist::AssistantUi::new(false);
+        assistant.note_settings_failure(&store.read_assistant().unwrap_err());
         std::fs::write(&a_settings, b"new broken A").unwrap();
+        assert!(assistant.open_reset_dialog());
+        assert!(
+            matches!(assistant.dialog, Some(Dialog::ResetSettings(ref captured, _)) if *captured == target)
+        );
         let credentials = MemoryStore::default();
         assert!(matches!(
             reset_saved(&store, 0, &target, &credentials),
-            Err(ServiceSaveError::Failed(text::RESET_SETTINGS_CHANGED))
+            Err(ServiceSaveError::Unreadable(updated, text::RESET_SETTINGS_CHANGED))
+                if updated != target
         ));
         let target = root.reset_target().unwrap().unwrap();
         std::fs::remove_dir(&alias).unwrap();
         junction(&alias, &b);
         assert!(matches!(
             reset_saved(&store, 0, &target, &credentials),
-            Err(ServiceSaveError::Failed(
-                text::SETTINGS_DIRECTORY_UNAVAILABLE
-            ))
+            Err(ServiceSaveError::Failed(text::SETTINGS_DIRECTORY_REPLACED))
         ));
         for dir in [&a, &b] {
             assert!(!std::fs::read_dir(dir).unwrap().any(|file| {
@@ -1323,6 +1340,31 @@ mod tests {
     }
 
     #[test]
+    fn a_temporarily_missing_alias_preserves_the_existing_directory_pin() {
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let parent = fixture.outbox().parent().unwrap().to_owned();
+        let original = parent.join("original");
+        let alias = parent.join("redirect");
+        std::fs::create_dir_all(&original).unwrap();
+        junction(&alias, &original);
+        let store = crate::prefs::Store::at(alias.join("ui-settings.ini"));
+        let snapshot = store.read_assistant().unwrap();
+        let pinned = store.assistant_directory().unwrap();
+        std::fs::remove_dir(&alias).unwrap();
+        assert_eq!(
+            folder_failure(&store.read_assistant().unwrap_err(), "other"),
+            text::SETTINGS_DIRECTORY_UNAVAILABLE
+        );
+        junction(&alias, &original);
+        assert!(std::sync::Arc::ptr_eq(
+            &pinned,
+            &store.assistant_directory().unwrap()
+        ));
+        assert!(snapshot.same_revision(&store.read_assistant().unwrap()));
+        std::fs::remove_dir(alias).unwrap();
+    }
+
+    #[test]
     fn startup_clears_only_stale_settings_temps_under_the_lock() {
         let fixture = crate::mcp_bridge::tests::Profile::new();
         let store = fixture.store();
@@ -1334,14 +1376,22 @@ mod tests {
             .unwrap()
             .to_owned();
         let root = store.assistant_directory().unwrap();
-        let stale = parent.join("assistant-settings-abcdef.tmp");
-        let unrelated = parent.join("other.tmp");
+        let stale = parent.join("assistant-settings-0123456789abcdef.tmp");
+        let unrelated = [
+            "other.tmp",
+            "assistant-settings-abcdef.tmp",
+            "assistant-settings-0123456789abcdeg.tmp",
+            "assistant-settings-1123456789ABcdef.tmp",
+        ]
+        .map(|name| parent.join(name));
         std::fs::write(&stale, b"partial").unwrap();
-        std::fs::write(&unrelated, b"keep").unwrap();
+        for path in &unrelated {
+            std::fs::write(path, b"keep").unwrap();
+        }
         startup_reconcile(&store, &MemoryStore::default());
         assert!(root.check_current().is_ok());
         assert!(!stale.exists());
-        assert!(unrelated.exists());
+        assert!(unrelated.iter().all(|path| path.exists()));
     }
 
     #[test]
@@ -1374,12 +1424,20 @@ mod tests {
         let store = crate::prefs::Store::at(root.join("ui-settings.ini"));
         let error = store.read_assistant().unwrap_err();
         let mut assistant = crate::link::assist::AssistantUi::new(false);
-        assistant.note_settings_failure(error.kind());
-        assert!(assistant.settings_unavailable);
+        assistant.note_settings_failure(&error);
+        assert_eq!(
+            assistant.settings_unavailable,
+            Some(text::SETTINGS_DIRECTORY_UNAVAILABLE)
+        );
         assert!(!assistant.settings_unreadable);
         assert_eq!(
             assistant.message.as_deref(),
             Some(text::SETTINGS_DIRECTORY_UNAVAILABLE)
+        );
+        std::fs::remove_file(&root).unwrap();
+        assert!(
+            store.clone().read_assistant().is_ok(),
+            "the first successful open can pin the folder"
         );
     }
 
@@ -1474,7 +1532,7 @@ mod tests {
         std::fs::write(path.with_file_name("assistant-settings.json"), &bad).unwrap();
         assert!(matches!(
             commit_saved(&store, AssistSettings::new(), None, &credentials),
-            Err(ServiceSaveError::Unreadable)
+            Err(ServiceSaveError::Unreadable(_, text::SETTINGS_UNREADABLE))
         ));
         let target = store
             .assistant_directory()
