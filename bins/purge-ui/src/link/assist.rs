@@ -54,7 +54,7 @@ pub enum Dialog {
     },
     Outbox,
     ClearOutbox,
-    ResetSettings(Opened),
+    ResetSettings(crate::prefs::ResetTarget, Opened),
     Shutdown(Opened),
 }
 
@@ -126,7 +126,7 @@ impl Dialog {
         match self {
             Self::OutsideConsent(opened)
             | Self::ShareScan { opened, .. }
-            | Self::ResetSettings(opened)
+            | Self::ResetSettings(_, opened)
             | Self::Shutdown(opened) => Some(opened),
             _ => self.destination().map(|destination| &destination.opened),
         }
@@ -252,13 +252,7 @@ impl AssistantUi {
         }
     }
     pub fn new(sample: bool) -> Self {
-        let outbox = if sample {
-            Some(Outbox::memory())
-        } else {
-            std::env::var_os("LOCALAPPDATA")
-                .filter(|path| !path.is_empty())
-                .map(|path| Outbox::new(Outbox::default_path(&PathBuf::from(path))))
-        };
+        let outbox = sample.then(Outbox::memory);
         Self {
             settings: AssistSettings::new(),
             settings_unreadable: false,
@@ -746,6 +740,9 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
         Failure::ApprovalChanged => FailReason::Setup(text::FAILED_DRAFT_CHANGED.into()),
         Failure::SettingsBusy => FailReason::Setup(text::SETTINGS_READ_BUSY.into()),
         Failure::BadView(_) => FailReason::Setup(text::FAILED_VIEW.into()),
+        Failure::Outbox(message) if message.ends_with(text::SETTINGS_DIRECTORY_UNAVAILABLE) => {
+            FailReason::Setup(text::SETTINGS_DIRECTORY_UNAVAILABLE.into())
+        }
         Failure::Outbox(_) => FailReason::Setup(text::FAILED_OUTBOX.into()),
         Failure::OutboxOutcome(_) => FailReason::Setup(text::FAILED_OUTBOX_OUTCOME.into()),
         Failure::CliMissing { .. } => FailReason::Setup(text::FAILED_CLI_MISSING.into()),

@@ -347,6 +347,13 @@ impl PurgeApp {
         }
         let mut model = Model::new(o.prefs, programs, sample);
         if !sample {
+            if let Ok(root) = o.store.assistant_directory() {
+                model.assist.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::with_files(
+                    "outbox.jsonl",
+                    purge_assist::MAX_OUTBOX_BYTES,
+                    root,
+                )));
+            }
             match o.store.read_assistant() {
                 Ok(settings) => model.assist.settings = settings,
                 Err(error) => model.assist.note_settings_failure(error.kind()),

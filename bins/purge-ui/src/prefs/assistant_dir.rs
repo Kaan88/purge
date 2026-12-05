@@ -9,12 +9,17 @@ use std::path::Path;
 use std::ptr::{self, null_mut};
 
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    ERROR_NO_MORE_FILES, GENERIC_READ, GENERIC_WRITE, HANDLE, UNICODE_STRING,
+};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
+    DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    FileDispositionInfo, FileDispositionInfoEx, FileIdBothDirectoryInfo,
+    FileIdBothDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -25,6 +30,7 @@ const CASE_INSENSITIVE: u32 = 0x40;
 const DONT_REPARSE: u32 = 0x1000;
 const SYNCHRONOUS: u32 = 0x20;
 const NON_DIRECTORY: u32 = 0x40;
+const DIRECTORY: u32 = 1;
 const RENAME_INFORMATION: i32 = 10;
 
 #[repr(C)]
@@ -87,12 +93,13 @@ fn result(status: i32) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 pub(super) struct Directory(File);
 
 impl Directory {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
             .share_mode(SHARE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?;
@@ -165,10 +172,61 @@ impl Directory {
         self.file(name, GENERIC_WRITE | DELETE, CREATE, SHARE)
     }
 
+    pub(super) fn append(&self, name: &str) -> io::Result<File> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = self.file(name, GENERIC_WRITE, OPEN_OR_CREATE, SHARE)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(file)
+    }
+
+    pub(super) fn bridge_lock(&self) -> io::Result<File> {
+        self.file("bridge.lock", GENERIC_WRITE, OPEN_OR_CREATE, 0)
+    }
+
+    pub(super) fn create_private(&self, name: &str) -> io::Result<File> {
+        purge_win::secure::with_private_file_security(|security| {
+            self.open_relative(
+                name,
+                GENERIC_WRITE | DELETE,
+                CREATE,
+                0,
+                NON_DIRECTORY,
+                security,
+            )
+        })
+    }
+
+    pub(super) fn child(&self, create: bool) -> io::Result<Self> {
+        let disposition = if create { OPEN_OR_CREATE } else { OPEN };
+        self.open_relative(
+            "assistant",
+            FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+            disposition,
+            SHARE,
+            DIRECTORY,
+            ptr::null(),
+        )
+        .map(Self)
+    }
+
     fn file(&self, name: &str, access: u32, disposition: u32, share: u32) -> io::Result<File> {
-        debug_assert!(!name.contains(['\\', '/', ':', '\0']));
+        self.open_relative(name, access, disposition, share, NON_DIRECTORY, ptr::null())
+    }
+
+    fn open_relative(
+        &self,
+        name: &str,
+        access: u32,
+        disposition: u32,
+        share: u32,
+        kind: u32,
+        security: *const core::ffi::c_void,
+    ) -> io::Result<File> {
+        if name.is_empty() || matches!(name, "." | "..") || name.contains(['\\', '/', ':', '\0']) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let mut wide: Vec<u16> = name.encode_utf16().collect();
-        let len = (wide.len() * 2) as u16;
+        let len = u16::try_from(wide.len() * 2).map_err(|_| io::ErrorKind::InvalidInput)?;
         let name = UNICODE_STRING {
             Length: len,
             MaximumLength: len,
@@ -179,7 +237,7 @@ impl Directory {
             root: self.0.as_raw_handle(),
             name: &name,
             flags: CASE_INSENSITIVE | DONT_REPARSE,
-            security: ptr::null(),
+            security,
             quality: ptr::null(),
         };
         let mut file = null_mut();
@@ -194,7 +252,7 @@ impl Directory {
                 FILE_ATTRIBUTE_NORMAL,
                 share,
                 disposition,
-                SYNCHRONOUS | NON_DIRECTORY,
+                SYNCHRONOUS | kind,
                 ptr::null(),
                 0,
             )
@@ -234,6 +292,74 @@ impl Directory {
             Err(error) => Err(error),
         }
     }
+
+    pub(super) fn settings_temps(&self) -> io::Result<Vec<String>> {
+        let mut class = FileIdBothDirectoryRestartInfo;
+        let mut names = Vec::new();
+        let mut buffer = [0u64; 512];
+        let bytes = size_of::<[u64; 512]>();
+        let header = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+        loop {
+            // SAFETY: the directory and aligned writable buffer are live for the query.
+            if unsafe {
+                GetFileInformationByHandleEx(
+                    self.0.as_raw_handle(),
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    bytes as u32,
+                )
+            } == 0
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    break;
+                }
+                return Err(error);
+            }
+            class = FileIdBothDirectoryInfo;
+            let mut offset = 0;
+            loop {
+                if offset + size_of::<FILE_ID_BOTH_DIR_INFO>() > bytes {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                // SAFETY: the record fits in the initialized buffer, and the struct accepts all bit patterns.
+                let entry = unsafe {
+                    buffer
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(offset)
+                        .cast::<FILE_ID_BOTH_DIR_INFO>()
+                        .read_unaligned()
+                };
+                let len = entry.FileNameLength as usize;
+                if len % 2 != 0 || offset + header + len > bytes {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                // SAFETY: the name is UTF-16 data in the initialized buffer at an even offset.
+                let name = unsafe {
+                    std::slice::from_raw_parts(
+                        buffer
+                            .as_ptr()
+                            .cast::<u8>()
+                            .add(offset + header)
+                            .cast::<u16>(),
+                        len / 2,
+                    )
+                };
+                if let Ok(name) = String::from_utf16(name)
+                    && name.starts_with("assistant-settings-")
+                    && name.ends_with(".tmp")
+                {
+                    names.push(name);
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                offset += entry.NextEntryOffset as usize;
+            }
+        }
+        Ok(names)
+    }
 }
 
 fn binding_for(volume: u64, id: [u8; 16], path: impl IntoIterator<Item = u16>) -> String {
@@ -247,6 +373,25 @@ fn binding_for(volume: u64, id: [u8; 16], path: impl IntoIterator<Item = u16>) -
 }
 
 pub(super) fn delete(file: &File) -> io::Result<()> {
+    let posix = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: the handle and disposition buffer are live and correctly sized.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            ptr::from_ref(&posix).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    } != 0
+    {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if !matches!(error.raw_os_error(), Some(1 | 50 | 87)) {
+        return Err(error);
+    }
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the handle and disposition buffer are live and correctly sized.
     if unsafe {

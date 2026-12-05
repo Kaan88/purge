@@ -5,8 +5,10 @@
 //! No key: a key travels in a header, which the outbox does not record. The file is capped at
 //! [`MAX_OUTBOX_BYTES`], the oldest lines dropped first.
 
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -102,8 +104,63 @@ pub struct Outbox {
 
 #[derive(Debug)]
 enum Storage {
-    Disk(PathBuf),
+    Disk(PathBuf, Arc<dyn OutboxFiles>),
     Memory(std::sync::Mutex<String>),
+}
+
+/// File operations for a durable outbox. The UI supplies its pinned Assistant directory.
+pub trait OutboxFiles: std::fmt::Debug + Send + Sync {
+    /// Checks that the outbox may still be written.
+    fn check_current(&self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Opens or creates the permanent sidecar.
+    fn open_lock(&self, path: &Path) -> io::Result<File>;
+    /// Opens an existing outbox for reading.
+    fn open_read(&self, path: &Path) -> io::Result<File>;
+    /// Opens or creates the outbox, with writes at the end.
+    fn open_append(&self, path: &Path) -> io::Result<File>;
+    /// Publishes new contents through the temporary file.
+    fn replace(&self, tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Removes a file if it exists.
+    fn remove(&self, path: &Path) -> io::Result<()>;
+}
+
+#[derive(Debug)]
+struct PathFiles;
+
+impl OutboxFiles for PathFiles {
+    fn open_lock(&self, path: &Path) -> io::Result<File> {
+        if let Some(dir) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+
+    fn open_append(&self, path: &Path) -> io::Result<File> {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
+
+    fn replace(&self, tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        std::fs::write(tmp, bytes)?;
+        std::fs::rename(tmp, path)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
 }
 
 impl Outbox {
@@ -114,8 +171,13 @@ impl Outbox {
 
     /// The outbox at `path` with another cap (tests).
     pub fn with_cap(path: impl Into<PathBuf>, cap: u64) -> Self {
+        Self::with_files(path, cap, Arc::new(PathFiles))
+    }
+
+    /// An outbox using a caller-owned file backend and a path for its file names and diagnostics.
+    pub fn with_files(path: impl Into<PathBuf>, cap: u64, files: Arc<dyn OutboxFiles>) -> Self {
         Self {
-            storage: Storage::Disk(path.into()),
+            storage: Storage::Disk(path.into(), files),
             cap,
         }
     }
@@ -139,7 +201,7 @@ impl Outbox {
     /// The file, for a durable outbox.
     pub fn path(&self) -> Option<&Path> {
         match &self.storage {
-            Storage::Disk(path) => Some(path),
+            Storage::Disk(path, _) => Some(path),
             Storage::Memory(_) => None,
         }
     }
@@ -213,8 +275,8 @@ impl Outbox {
         if len > self.cap {
             return Err(OutboxError::TooLarge);
         }
-        let path = match &self.storage {
-            Storage::Disk(path) => path,
+        let (path, files) = match &self.storage {
+            Storage::Disk(path, files) => (path, files.as_ref()),
             Storage::Memory(history) => {
                 let mut history = history
                     .lock()
@@ -227,20 +289,17 @@ impl Outbox {
                 return Ok(());
             }
         };
-        let _guard = Self::lock(path, true)?;
-        let size = match std::fs::metadata(path) {
+        let _guard = Self::lock(files, path, true)?;
+        let size = match files.open_read(path).and_then(|file| file.metadata()) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(Self::io("reading", path)(e)),
         };
         if size + len > self.cap {
-            Self::trim(path, self.cap - len)?;
+            Self::trim(files, path, self.cap - len)?;
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(Self::io("opening", path))?;
+        let mut file = files.open_append(path).map_err(Self::io("opening", path))?;
+        files.check_current().map_err(Self::io("writing", path))?;
         file.write_all(line.as_bytes())
             .map_err(Self::io("writing", path))?;
         file.sync_data().map_err(Self::io("flushing", path))?;
@@ -248,18 +307,9 @@ impl Outbox {
     }
 
     // The data file can be renamed or unlinked under this lock. The sidecar stays in place.
-    fn lock(path: &Path, exclusive: bool) -> Result<std::fs::File, OutboxError> {
-        if let Some(dir) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(Self::io("creating", dir))?;
-        }
+    fn lock(files: &dyn OutboxFiles, path: &Path, exclusive: bool) -> Result<File, OutboxError> {
         let path = path.with_extension("jsonl.lock");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(Self::io("opening", &path))?;
+        let file = files.open_lock(&path).map_err(Self::io("opening", &path))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let result = if exclusive {
@@ -268,7 +318,10 @@ impl Outbox {
                 file.try_lock_shared()
             };
             match result {
-                Ok(()) => return Ok(file),
+                Ok(()) => {
+                    files.check_current().map_err(Self::io("locking", &path))?;
+                    return Ok(file);
+                }
                 Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -285,12 +338,16 @@ impl Outbox {
     }
 
     /// Keeps the newest whole lines that fit in `room` bytes.
-    fn trim(path: &Path, room: u64) -> Result<(), OutboxError> {
-        let text = std::fs::read(path).map_err(Self::io("reading", path))?;
+    fn trim(files: &dyn OutboxFiles, path: &Path, room: u64) -> Result<(), OutboxError> {
+        let mut text = Vec::new();
+        files
+            .open_read(path)
+            .and_then(|mut file| file.read_to_end(&mut text))
+            .map_err(Self::io("reading", path))?;
         let tmp = path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, &text[retained_suffix(&text, room)..])
-            .map_err(Self::io("writing", &tmp))?;
-        std::fs::rename(&tmp, path).map_err(Self::io("replacing", path))?;
+        files
+            .replace(&tmp, path, &text[retained_suffix(&text, room)..])
+            .map_err(Self::io("replacing", path))?;
         Ok(())
     }
 
@@ -308,9 +365,13 @@ impl Outbox {
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 ));
             }
-            Storage::Disk(path) => {
-                let _guard = Self::lock(path, false)?;
-                match std::fs::read_to_string(path) {
+            Storage::Disk(path, files) => {
+                let _guard = Self::lock(files.as_ref(), path, false)?;
+                match files.open_read(path).and_then(|mut file| {
+                    let mut text = String::new();
+                    file.read_to_string(&mut text)?;
+                    Ok(text)
+                }) {
                     Ok(t) => t,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                     Err(e) => return Err(Self::io("reading", path)(e)),
@@ -344,8 +405,8 @@ impl Outbox {
     ///
     /// The file exists and cannot be removed.
     pub fn clear(&self) -> Result<(), OutboxError> {
-        let path = match &self.storage {
-            Storage::Disk(path) => path,
+        let (path, files) = match &self.storage {
+            Storage::Disk(path, files) => (path, files.as_ref()),
             Storage::Memory(history) => {
                 history
                     .lock()
@@ -354,13 +415,9 @@ impl Outbox {
                 return Ok(());
             }
         };
-        let _guard = Self::lock(path, true)?;
+        let _guard = Self::lock(files, path, true)?;
         for path in [path.with_extension("jsonl.tmp"), path.clone()] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Self::io("removing", &path)(e)),
-            }
+            files.remove(&path).map_err(Self::io("removing", &path))?;
         }
         Ok(())
     }
@@ -449,7 +506,7 @@ mod tests {
         let first = Outbox::new(path.clone());
         let other = Outbox::new(path.clone());
         first.record(&entry(1, "old")).unwrap();
-        let lock = Outbox::lock(&path, true).unwrap();
+        let lock = Outbox::lock(&PathFiles, &path, true).unwrap();
         let same = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

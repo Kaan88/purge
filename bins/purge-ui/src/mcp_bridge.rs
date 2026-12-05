@@ -2,8 +2,6 @@
 
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use purge_client::Wake;
 use purge_rpc::assist::{
-    BRIDGE_FILE, BRIDGE_OFF, BRIDGE_PROTOCOL, BRIDGE_REQUEST_BYTES, BRIDGE_RESPONSE_BYTES,
-    BridgeHello, bridge_hex, bridge_proof, probe_answer_delay,
+    BRIDGE_OFF, BRIDGE_PROTOCOL, BRIDGE_REQUEST_BYTES, BRIDGE_RESPONSE_BYTES, BridgeHello,
+    bridge_hex, bridge_proof, probe_answer_delay,
 };
 use purge_rpc::error::ErrorObject;
 use purge_rpc::frame::{FrameReader, FrameWriter, RequestId, Response};
@@ -39,9 +37,25 @@ impl TransportAudit {
 }
 
 pub(crate) struct AuthorizedReply {
-    pub lease: Option<crate::prefs::AssistantLease>,
+    pub lease: Option<Arc<AuthorizedEpoch>>,
     pub audit: Option<TransportAudit>,
     pub valid: Arc<AtomicBool>,
+}
+
+pub(crate) struct AuthorizedEpoch {
+    pub lease: crate::prefs::AssistantLease,
+    pub expected: purge_ui_model::assist::settings::OutsideEpoch,
+}
+
+impl AuthorizedEpoch {
+    fn current(&self) -> bool {
+        self.lease.read().is_ok_and(|settings| {
+            settings.mode() == purge_ui_model::assist::AssistMode::OutsideClient
+                && settings.ready().is_some()
+                && settings.outside_epoch() == self.expected
+                && self.lease.check_current().is_ok()
+        })
+    }
 }
 
 impl AuthorizedReply {
@@ -130,62 +144,37 @@ pub struct Host {
 
 /// An exclusive share-mode lease keeps startup cleanup from removing a live window's descriptor.
 struct Announcement {
-    path: PathBuf,
+    dir: Arc<crate::prefs::AssistantRoot>,
     _lease: fs::File,
 }
 
 impl Announcement {
-    fn claim(dir: &Path) -> io::Result<Self> {
-        let lease = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(dir.join("bridge.lock"))?;
-        let path = dir.join(BRIDGE_FILE);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        Ok(Self {
-            path,
-            _lease: lease,
-        })
+    fn claim(dir: Arc<crate::prefs::AssistantRoot>) -> io::Result<Self> {
+        let lease = dir.bridge_lock()?;
+        dir.check_current()?;
+        dir.remove_bridge()?;
+        Ok(Self { dir, _lease: lease })
     }
 
-    fn publish(&self, staging: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut file = purge_win::secure::create_private_file(staging)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let published = written.and_then(|()| fs::rename(staging, &self.path));
-        if published.is_err() {
-            let _ = fs::remove_file(staging);
-        }
-        published
+    fn publish(&self, staging: &str, bytes: &[u8]) -> io::Result<()> {
+        self.dir.publish_bridge(staging, bytes)
     }
 }
 
 impl Drop for Announcement {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.dir.remove_bridge();
     }
 }
 
-pub fn clear_stale_at_start() {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
-        let outbox = purge_assist::Outbox::default_path(Path::new(&local));
-        if let Some(dir) = outbox
-            .parent()
-            .filter(|dir| dir.join(BRIDGE_FILE).is_file())
-        {
-            let _ = Announcement::claim(dir);
-        }
+pub fn clear_stale_at_start(dir: Arc<crate::prefs::AssistantRoot>) {
+    if dir.check_current().is_ok() && dir.has_bridge() {
+        let _ = Announcement::claim(dir);
     }
 }
 
 impl Host {
-    pub fn start(dir: &Path, wake: Wake) -> io::Result<Self> {
+    pub fn start(dir: Arc<crate::prefs::AssistantRoot>, wake: Wake) -> io::Result<Self> {
         let name = format!(
             "{:016x}{:016x}",
             purge_win::os::random_u64()?,
@@ -196,7 +185,6 @@ impl Host {
         for block in secret.chunks_exact_mut(8) {
             block.copy_from_slice(&purge_win::os::random_u64()?.to_le_bytes());
         }
-        fs::create_dir_all(dir)?;
         let announcement = Announcement::claim(dir)?;
         let pipe = PipeServer::create_assist(
             &name,
@@ -208,7 +196,7 @@ impl Host {
         )?;
         let descriptor =
             serde_json::to_vec(&json!({"pipe": pipe.path(), "secret": bridge_hex(&secret)}))?;
-        let staging = dir.join(format!("bridge-{name}.tmp"));
+        let staging = format!("bridge-{name}.tmp");
         announcement.publish(&staging, &descriptor)?;
         let (tx, requests) = mpsc::channel();
         let host = Self {
@@ -291,7 +279,14 @@ impl Read for PipeReader<'_> {
 struct PipeWriter<'a> {
     pipe: &'a PipeServer,
     stop: &'a AtomicBool,
-    gate: Option<(Arc<AtomicBool>, Instant)>,
+    gate: Option<WriteGate>,
+    blocked: bool,
+}
+
+struct WriteGate {
+    valid: Arc<AtomicBool>,
+    deadline: Instant,
+    epoch: Option<Arc<AuthorizedEpoch>>,
 }
 
 impl PipeWriter<'_> {
@@ -306,11 +301,11 @@ impl PipeWriter<'_> {
 impl Write for PipeWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         // FrameWriter encodes the response before calling this write.
-        if self
-            .gate
-            .as_ref()
-            .is_some_and(|(valid, deadline)| !self.permits(valid, *deadline))
-        {
+        if self.gate.as_ref().is_some_and(|gate| {
+            !self.permits(&gate.valid, gate.deadline)
+                || gate.epoch.as_ref().is_some_and(|epoch| !epoch.current())
+        }) {
+            self.blocked = true;
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.pipe
@@ -343,6 +338,7 @@ fn serve(
             pipe,
             stop,
             gate: None,
+            blocked: false,
         },
         BRIDGE_RESPONSE_BYTES,
     );
@@ -396,20 +392,27 @@ fn serve(
         }
         let writer_pipe = writer.get_mut();
         writer_pipe.gate = None;
+        writer_pipe.blocked = false;
         if let Some((authority, deadline)) = &delivery {
             if let Some(authority) = authority
                 && writer_pipe.permits(&authority.valid, *deadline)
-                && authority
-                    .lease
-                    .as_ref()
-                    .is_none_or(|lease| lease.check_current().is_ok())
             {
-                writer_pipe.gate = Some((authority.valid.clone(), *deadline));
+                writer_pipe.gate = Some(WriteGate {
+                    valid: authority.valid.clone(),
+                    deadline: *deadline,
+                    epoch: authority.lease.clone(),
+                });
             } else if authority.is_some() || response.body.is_ok() {
                 response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
             }
         }
         let written = writer.send(&response).is_ok();
+        let blocked = writer.get_mut().blocked;
+        writer.get_mut().gate = None;
+        if blocked {
+            response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
+            let _ = writer.send(&response);
+        }
         if let Some((Some(authority), _)) = delivery {
             authority.complete(written && response.body.is_ok());
         }
@@ -488,10 +491,12 @@ pub fn config() -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use purge_rpc::assist::bridge_unhex;
+    use purge_rpc::assist::{BRIDGE_FILE, bridge_unhex};
     use purge_rpc::frame::{RequestLine, ServerMessage, parse_server_line};
     use std::fs::OpenOptions;
     use std::io::BufRead;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
 
     pub(crate) const WAIT: Duration = Duration::from_secs(5);
 
@@ -512,7 +517,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn host(&self) -> Host {
-            Host::start(self.outbox().parent().unwrap(), Arc::new(|| {})).unwrap()
+            Host::start(self.store().assistant_directory().unwrap(), Arc::new(|| {})).unwrap()
+        }
+
+        pub(crate) fn store(&self) -> crate::prefs::Store {
+            crate::prefs::Store::at(self.0.join("Purge").join("ui-settings.ini"))
         }
 
         pub(crate) fn replace_secret(&self) {
@@ -618,12 +627,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_same_directory_restore_to_off_blocks_an_authorized_reply_at_the_pipe_write() {
+        use purge_ui_model::assist::{AssistMode, AssistSettings};
+
+        let profile = Profile::new();
+        let store = profile.store();
+        let mut on = AssistSettings::new();
+        on.set_mode(AssistMode::OutsideClient);
+        on.on_consent(true);
+        store.save_assistant(&on).unwrap();
+        let host = profile.host();
+        let mut mcp = McpSession::start(&profile);
+        mcp.tool(1, "list_scans", json!({}));
+        let request = host.requests.recv_timeout(WAIT).unwrap();
+        let lease = store.assistant_lock(false).unwrap();
+        let expected = lease.read().unwrap().outside_epoch();
+        let restore = profile
+            .outbox()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("assistant-settings.json");
+        fs::write(restore, br#"{"mode":"Off"}"#).unwrap();
+        request.respond_audited(
+            Ok(json!({"scans": [{"rev": 42}]})),
+            Some(AuthorizedReply {
+                lease: Some(Arc::new(AuthorizedEpoch { lease, expected })),
+                audit: None,
+                valid: Arc::new(AtomicBool::new(true)),
+            }),
+        );
+        let reply = mcp.reply();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+        assert!(reply["result"]["structuredContent"].is_null());
+    }
+
+    #[test]
     fn local_pipe_routes_a_view_to_the_window_and_delivers_its_refusal() {
         let dir = std::env::temp_dir().join(format!(
             "purge-mcp-bridge-test-{:016x}",
             purge_win::os::random_u64().unwrap()
         ));
-        let host = Host::start(&dir, Arc::new(|| {})).unwrap();
+        let root = crate::prefs::Store::at(dir.join("ui-settings.ini"))
+            .assistant_directory()
+            .unwrap();
+        let host = Host::start(root.clone(), Arc::new(|| {})).unwrap();
+        let dir = dir.join("assistant");
         let path: Value =
             serde_json::from_slice(&fs::read(dir.join(BRIDGE_FILE)).unwrap()).unwrap();
         let secret = bridge_unhex(path["secret"].as_str().unwrap()).unwrap();
@@ -638,7 +689,7 @@ pub(crate) mod tests {
         assert!(sd.aces()[0].is_allow());
         assert_eq!(sd.aces()[0].sid.as_deref(), Some(sid.as_str()));
         assert!(
-            Announcement::claim(&dir).is_err(),
+            Announcement::claim(root.clone()).is_err(),
             "startup respects the live lease"
         );
         let file = OpenOptions::new()
@@ -721,7 +772,7 @@ pub(crate) mod tests {
         }
         assert!(!dir.join(BRIDGE_FILE).exists());
         fs::write(dir.join(BRIDGE_FILE), "stale").unwrap();
-        drop(Announcement::claim(&dir).unwrap());
+        drop(Announcement::claim(root).unwrap());
         assert!(!dir.join(BRIDGE_FILE).exists());
         fs::remove_file(dir.join("bridge.lock")).unwrap();
         fs::remove_dir(dir).unwrap();

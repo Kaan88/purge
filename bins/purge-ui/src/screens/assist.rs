@@ -784,7 +784,7 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         }
         Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
         Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
-        Some(Dialog::ResetSettings(_)) => text::RESET_SETTINGS_TITLE.into(),
+        Some(Dialog::ResetSettings(..)) => text::RESET_SETTINGS_TITLE.into(),
         Some(Dialog::Shutdown(_)) => text::SHUTDOWN_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
         None => String::new(),
@@ -803,7 +803,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         Dialog::Test { .. } | Dialog::LoadModels { .. } => 370.0,
         Dialog::ClearOutbox
         | Dialog::RemoveService { .. }
-        | Dialog::ResetSettings(_)
+        | Dialog::ResetSettings(..)
         | Dialog::Shutdown(_) => 340.0,
     };
     let h = (ui.size.1 - 100.0).clamp(260.0, max_h);
@@ -1140,7 +1140,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             buttons.push((PRIMARY, text::CLEAR_OUTBOX, Style::Accent, None, true));
             close = text::CONSENT_NOT_NOW;
         }
-        Dialog::ResetSettings(_) => {
+        Dialog::ResetSettings(..) => {
             dialog_text(
                 ui,
                 v,

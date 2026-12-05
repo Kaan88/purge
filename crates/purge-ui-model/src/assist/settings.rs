@@ -425,6 +425,7 @@ pub struct OutsideEpoch {
     profile: Option<u64>,
     binding: Option<String>,
     directory: Option<String>,
+    ownerless_digest: Option<[u8; 32]>,
 }
 
 impl Default for AssistSettings {
@@ -480,6 +481,11 @@ impl AssistSettings {
             profile: self.credential_profile,
             binding: self.credential_binding.clone(),
             directory: self.directory_binding.clone(),
+            ownerless_digest: self
+                .credential_profile
+                .is_none()
+                .then_some(self.disk_digest)
+                .flatten(),
         }
     }
 
@@ -497,6 +503,11 @@ impl AssistSettings {
         self.disk_digest = Some(digest);
         self.directory_binding = Some(directory.to_owned());
         self.restrict_credential_slots(directory);
+    }
+
+    /// Records the directory checked when there was no settings file yet.
+    pub fn mark_absent(&mut self, directory: &str) {
+        self.directory_binding = Some(directory.to_owned());
     }
 
     /// The owner can only use or reconcile slots at the root that published it.

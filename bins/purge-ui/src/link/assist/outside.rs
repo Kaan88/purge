@@ -21,7 +21,7 @@ use super::{
     Answer, AssistRequest, AssistantUi, BrokerWork, ClientError, Dialog, DiskSettings, Link, Model,
     Reach, Wake,
 };
-use crate::mcp_bridge::{AuthorizedReply, Host, Reply, Request, TransportAudit};
+use crate::mcp_bridge::{AuthorizedEpoch, AuthorizedReply, Host, Reply, Request, TransportAudit};
 use purge_assist::Delivery;
 
 const SCAN_GONE: &str = "This scan is no longer open for review.";
@@ -78,7 +78,7 @@ enum AuditError {
 }
 
 struct AuthorizedAudit {
-    lease: Option<crate::prefs::AssistantLease>,
+    lease: Option<Arc<AuthorizedEpoch>>,
     generation: OutsideEpoch,
     receipt: Option<TransportAudit>,
 }
@@ -187,7 +187,7 @@ impl Outside {
 
     fn authority(
         &mut self,
-        lease: Option<crate::prefs::AssistantLease>,
+        lease: Option<Arc<AuthorizedEpoch>>,
         audit: Option<TransportAudit>,
     ) -> AuthorizedReply {
         let valid = self
@@ -283,19 +283,17 @@ impl Outside {
         }
         if !a.sample && self.host.is_none() && self.retry_at.is_none_or(|at| at <= now) {
             let store = a.persisted.clone();
-            let folder = a
-                .outbox
-                .as_ref()
-                .and_then(|outbox| outbox.path()?.parent().map(std::path::Path::to_owned));
             let wake = self.wake.clone();
             let (send, result) = channel();
             let _worker = std::thread::Builder::new()
                 .name("purge-bridge-start".into())
                 .spawn(move || {
                     let started = verify_generation(store.as_ref(), &generation).map(|disk| {
-                        let host = folder
+                        let host = disk
+                            .as_ref()
+                            .map(|disk| disk.lease.directory())
                             .zip(wake.as_ref())
-                            .and_then(|(folder, wake)| Host::start(&folder, wake.clone()).ok());
+                            .and_then(|(folder, wake)| Host::start(folder, wake.clone()).ok());
                         (host, disk)
                     });
                     let _ = send.send(started);
@@ -413,7 +411,12 @@ impl Outside {
                         Some(TransportAudit { outbox, attempt })
                     });
                     AuthorizedAudit {
-                        lease: disk.map(|disk| disk.lease),
+                        lease: disk.map(|disk| {
+                            Arc::new(AuthorizedEpoch {
+                                lease: disk.lease,
+                                expected: generation.clone(),
+                            })
+                        }),
                         generation,
                         receipt,
                     }
@@ -1216,6 +1219,7 @@ mod tests {
         model.assist.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::new(
             profile.outbox(),
         )));
+        persisted(profile, &mut model.assist);
         model
     }
 
@@ -1285,12 +1289,18 @@ mod tests {
 
     fn drain_audit(link: &mut Link, model: &mut Model) {
         while link.assist.outside.audit.is_some() {
-            if let AuditResume::Apply(scope, receipt) = wait_audit(
+            match wait_audit(
                 &mut link.assist.outside,
                 &mut model.assist,
                 link.assist.scan,
             ) {
-                link.apply_outside_proposal(model, scope, receipt);
+                AuditResume::Apply(scope, receipt) => {
+                    link.apply_outside_proposal(model, scope, receipt)
+                }
+                AuditResume::Route(request, authority) => {
+                    link.route_outside_request(model, request, Some(authority))
+                }
+                _ => {}
             }
         }
     }
@@ -1354,7 +1364,7 @@ mod tests {
     }
 
     fn persisted(profile: &Profile, a: &mut AssistantUi) -> crate::prefs::Store {
-        let store = crate::prefs::Store::at(profile.outbox().with_file_name("ui-settings.ini"));
+        let store = profile.store();
         store.save_assistant(&a.settings).unwrap();
         a.settings = store.read_assistant().unwrap();
         a.persisted = Some(store.clone());
@@ -1401,6 +1411,52 @@ mod tests {
             assert!(outside.grant.is_none());
             assert!(outside.connection.is_none());
         }
+    }
+
+    #[test]
+    fn restoring_different_ownerless_settings_revokes_a_legacy_grant() {
+        let profile = Profile::new();
+        let (mut outside, mut a, replies) = sharing(Instant::now(), WAIT);
+        let scope = outside.preview.as_ref().unwrap().scope;
+        let store = profile.store();
+        let path = profile
+            .outbox()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("assistant-settings.json");
+        store.assistant_directory().unwrap();
+        std::fs::write(&path, br#"{"mode":"OutsideClient","client_consent":true}"#).unwrap();
+        a.settings = store.read_assistant().unwrap();
+        a.persisted = Some(store.clone());
+        outside.answer_consent(&a, true, true, Some(scope.scan), None);
+        wait_audit(&mut outside, &mut a, Some(scope.scan));
+        replies.try_recv().unwrap().unwrap();
+        assert_eq!(outside.grant, Some(scope));
+
+        std::fs::write(
+            &path,
+            br#"{"mode":"OutsideClient","client_consent":true,"next_id":42}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            a.settings.outside_generation(),
+            store.read_assistant().unwrap().outside_generation()
+        );
+        let (request, reply) = Request::for_test(
+            BridgeCall::BridgeView(BridgeViewParams {
+                scan_id: scope.scan.0,
+            }),
+            CONNECTION,
+            Instant::now() + WAIT,
+        );
+        outside.pending = Some(request);
+        outside.start_check(&a, AuditNext::Route, None);
+        wait_audit(&mut outside, &mut a, Some(scope.scan));
+        refusal(&reply, BRIDGE_OFF);
+        assert!(outside.grant.is_none());
+        assert!(outside.connection.is_none());
     }
 
     #[test]
@@ -1738,7 +1794,7 @@ mod tests {
         let profile = Profile::new();
         let (wake, events) = std::sync::mpsc::channel();
         let host = Host::start(
-            profile.outbox().parent().unwrap(),
+            profile.store().assistant_directory().unwrap(),
             std::sync::Arc::new(move || {
                 let _ = wake.send(());
             }),

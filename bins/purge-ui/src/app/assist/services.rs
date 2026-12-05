@@ -246,16 +246,27 @@ impl PurgeApp {
         }
     }
 
-    pub(super) fn reset_assist_settings(&mut self, cx: &mut Cx<'_, ()>) {
+    pub(super) fn reset_assist_settings(
+        &mut self,
+        cx: &mut Cx<'_, ()>,
+        target: crate::prefs::ResetTarget,
+    ) {
         let store = self.store.clone();
         let prior = self.model.assist.settings.revision();
-        self.start_service_save(cx, true, move || reset_saved(&store, prior, &store));
+        self.start_service_save(cx, true, move || {
+            reset_saved(&store, prior, &target, &store)
+        });
     }
 
     pub(in crate::app) fn reconcile_assistant_at_start(store: crate::prefs::Store) {
         let worker = std::thread::Builder::new()
             .name("purge-credential-reconcile".into())
-            .spawn(move || startup_reconcile(&store, &store));
+            .spawn(move || {
+                if let Ok(root) = store.assistant_directory() {
+                    crate::mcp_bridge::clear_stale_at_start(root);
+                }
+                startup_reconcile(&store, &store);
+            });
         if let Err(error) = worker {
             eprintln!("Purge: assistant credential reconciliation could not start ({error})");
         }
@@ -291,9 +302,13 @@ impl PurgeApp {
                 text::OUTBOX_READ_FAILED
             })?;
             if clear {
-                outbox.clear().map_err(|_| text::OUTBOX_CLEAR_FAILED)?;
+                outbox
+                    .clear()
+                    .map_err(|error| history_failure(error, text::OUTBOX_CLEAR_FAILED))?;
             }
-            outbox.entries().map_err(|_| text::OUTBOX_READ_FAILED)
+            outbox
+                .entries()
+                .map_err(|error| history_failure(error, text::OUTBOX_READ_FAILED))
         }) {
             Ok(result) => {
                 a.history_loading = true;
@@ -376,6 +391,9 @@ impl PurgeApp {
                 }
                 Err(ServiceSaveError::FailedAfterPublish(message, settings)) => {
                     a.settings = *settings;
+                    if message == text::SETTINGS_DIRECTORY_UNAVAILABLE {
+                        a.note_settings_failure(std::io::ErrorKind::Other);
+                    }
                     self.close_service_editor();
                     self.model.assist.message = Some(message.into());
                     self.toast(cx, message);
@@ -534,8 +552,24 @@ impl PurgeApp {
         }
         match control.0 {
             "AssistResetSettings" if a.settings_unreadable => {
-                a.dialog = Some(Dialog::ResetSettings(Default::default()));
-                self.focus.focus(CLOSE);
+                match self
+                    .store
+                    .assistant_directory()
+                    .and_then(|root| root.reset_target())
+                {
+                    Ok(Some(target)) => {
+                        a.dialog = Some(Dialog::ResetSettings(target, Default::default()));
+                        self.focus.focus(CLOSE);
+                    }
+                    Ok(None) => {
+                        if let Ok(settings) = self.store.read_assistant() {
+                            a.settings = settings;
+                            a.settings_unreadable = false;
+                            a.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
+                        }
+                    }
+                    Err(error) => a.note_settings_failure(error.kind()),
+                }
             }
             "AssistModeOff" => {
                 let mut next = a.settings.clone();
@@ -688,6 +722,7 @@ fn write_lock(
 fn reset_saved(
     store: &crate::prefs::Store,
     prior: u64,
+    target: &crate::prefs::ResetTarget,
     credentials: &impl ServiceStorage,
 ) -> Result<SavedServices, ServiceSaveError> {
     let root = write_lock(store)?;
@@ -700,8 +735,15 @@ fn reset_saved(
             ));
         }
     }
-    let failed = |_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED);
-    let old_profile = root.backup_bad_assistant_settings().map_err(failed)?;
+    let old_profile = root
+        .backup_bad_assistant_settings(target)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                ServiceSaveError::Failed(text::RESET_SETTINGS_CHANGED)
+            } else {
+                ServiceSaveError::Failed(folder_failure(&error, text::RESET_SETTINGS_FAILED))
+            }
+        })?;
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos() as u64);
@@ -712,9 +754,16 @@ fn reset_saved(
             .map_err(|_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED))?,
     };
     fresh.set_credential_profile(profile, root.binding().to_owned());
-    root.save(&mut fresh)
-        .map_err(|_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED))?;
+    root.save(&mut fresh).map_err(|error| {
+        ServiceSaveError::Failed(folder_failure(&error, text::RESET_SETTINGS_FAILED))
+    })?;
     let cleanup_pending = !clean_credentials(&root, credentials, &fresh, profile);
+    if root.check_current().is_err() {
+        return Err(ServiceSaveError::FailedAfterPublish(
+            text::SETTINGS_DIRECTORY_UNAVAILABLE,
+            Box::new(fresh),
+        ));
+    }
     Ok(SavedServices {
         settings: fresh,
         cleanup_pending,
@@ -747,8 +796,9 @@ fn commit_saved<S: ServiceStorage>(
             // Publish the owner before staging the first key so startup can reclaim it after a crash.
             current.set_credential_profile(profile, binding.to_owned());
             current.advance_revision();
-            root.save(&mut current)
-                .map_err(|_| ServiceSaveError::Failed(text::SAVE_SETTINGS_FAILED))?;
+            root.save(&mut current).map_err(|error| {
+                ServiceSaveError::Failed(folder_failure(&error, text::SAVE_SETTINGS_FAILED))
+            })?;
             next.advance_revision();
             (profile, true)
         }
@@ -762,9 +812,12 @@ fn commit_saved<S: ServiceStorage>(
         key,
         || {
             root.check_current()
-                .map_err(|_| text::SETTINGS_DIRECTORY_CHANGED)
+                .map_err(|_| text::SETTINGS_DIRECTORY_UNAVAILABLE)
         },
-        |settings| root.save(settings).map_err(|_| text::SAVE_SETTINGS_FAILED),
+        |settings| {
+            root.save(settings)
+                .map_err(|error| folder_failure(&error, text::SAVE_SETTINGS_FAILED))
+        },
     )
     .map_err(|message| {
         if published {
@@ -774,6 +827,12 @@ fn commit_saved<S: ServiceStorage>(
         }
     })?;
     let cleanup_pending = !clean_credentials(&root, credentials, &next, profile);
+    if root.check_current().is_err() {
+        return Err(ServiceSaveError::FailedAfterPublish(
+            text::SETTINGS_DIRECTORY_UNAVAILABLE,
+            Box::new(next),
+        ));
+    }
     Ok(SavedServices {
         settings: next,
         cleanup_pending,
@@ -843,6 +902,9 @@ fn startup_reconcile(store: &crate::prefs::Store, credentials: &impl ServiceStor
             return;
         }
     };
+    if let Err(error) = root.clean_settings_temps() {
+        eprintln!("Purge: stale Assistant settings files could not be cleared ({error})");
+    }
     match root.read_saved() {
         Ok(Some(settings)) => {
             if let Some(profile) = settings.credential_profile(root.binding()) {
@@ -853,6 +915,24 @@ fn startup_reconcile(store: &crate::prefs::Store, credentials: &impl ServiceStor
         }
         Ok(None) => {}
         Err(error) => eprintln!("Purge: assistant credential reconciliation deferred ({error})"),
+    }
+}
+
+fn folder_failure(error: &std::io::Error, fallback: &'static str) -> &'static str {
+    if error
+        .get_ref()
+        .is_some_and(|error| error.is::<crate::prefs::AssistantFolderUnavailable>())
+    {
+        text::SETTINGS_DIRECTORY_UNAVAILABLE
+    } else {
+        fallback
+    }
+}
+
+fn history_failure(error: purge_assist::OutboxError, fallback: &'static str) -> &'static str {
+    match error {
+        purge_assist::OutboxError::Io { source, .. } => folder_failure(&source, fallback),
+        purge_assist::OutboxError::TooLarge => fallback,
     }
 }
 
@@ -1075,7 +1155,7 @@ mod tests {
         std::fs::create_dir_all(&replacement).unwrap();
         junction(&alias, &original);
         let store = crate::prefs::Store::at(alias.join("ui-settings.ini"));
-        let mut draft = AssistSettings::new();
+        let mut draft = store.load_assistant();
         let id = draft.add_custom("New", "http://localhost:1234/v1", "model");
         draft.on_key_stored(id);
         let replace_alias = alias.clone();
@@ -1090,7 +1170,7 @@ mod tests {
         assert!(matches!(
             commit_saved(&store, draft, Some((id, &"key")), &credentials),
             Err(ServiceSaveError::FailedAfterPublish(
-                text::SETTINGS_DIRECTORY_CHANGED,
+                text::SETTINGS_DIRECTORY_UNAVAILABLE,
                 _
             ))
         ));
@@ -1100,6 +1180,168 @@ mod tests {
         assert!(!replacement.join("assistant-settings.json").exists());
         assert!(!replacement.join("assistant-settings.lock").exists());
         std::fs::remove_dir(alias).unwrap();
+    }
+
+    #[test]
+    fn retargeting_after_first_editor_open_cannot_redirect_history_save_or_bridge_cleanup() {
+        use std::time::{Duration, Instant};
+
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let parent = fixture.outbox().parent().unwrap().to_owned();
+        let a = parent.join("a");
+        let b = parent.join("b");
+        let alias = parent.join("redirect");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(b.join("assistant")).unwrap();
+        junction(&alias, &a);
+
+        let store = crate::prefs::Store::at(alias.join("ui-settings.ini"));
+        let mut draft = store.read_assistant().unwrap();
+        let id = draft.add_custom("Draft", "http://localhost:1234/v1", "model");
+        draft.on_key_stored(id);
+        let root = store.assistant_directory().unwrap();
+        let outbox = purge_assist::Outbox::with_files("outbox.jsonl", 640, root.clone());
+        for n in 0..9 {
+            outbox
+                .begin_outside("bridge.test", format!("{n} request"))
+                .unwrap();
+        }
+        assert!(
+            outbox.entries().unwrap().len() < 9,
+            "the pinned outbox trimmed its history"
+        );
+        let host =
+            crate::mcp_bridge::Host::start(root.clone(), std::sync::Arc::new(|| {})).unwrap();
+        let a_descriptor = a.join("assistant").join(purge_rpc::assist::BRIDGE_FILE);
+        let b_descriptor = b.join("assistant").join(purge_rpc::assist::BRIDGE_FILE);
+        let b_history = b.join("assistant/outbox.jsonl");
+        let b_tmp = b.join("assistant/outbox.jsonl.tmp");
+        for file in [&b_descriptor, &b_history, &b_tmp] {
+            std::fs::write(file, b"belongs to B").unwrap();
+        }
+        assert!(a_descriptor.exists());
+        std::fs::remove_dir(&alias).unwrap();
+        junction(&alias, &b);
+
+        let credentials = MemoryStore::default();
+        assert!(matches!(
+            commit_saved(&store.clone(), draft, Some((id, &"test key")), &credentials),
+            Err(ServiceSaveError::Failed(
+                text::SETTINGS_DIRECTORY_UNAVAILABLE
+            ))
+        ));
+        assert!(credentials.keys.borrow().is_empty());
+        assert_eq!(credentials.enumerations.get(), 0);
+        assert!(!b.join("assistant-settings.json").exists());
+        assert!(!b.join("assistant-settings.lock").exists());
+        assert!(
+            outbox
+                .begin_outside("bridge.test", "after retarget".into())
+                .is_err()
+        );
+        assert!(outbox.entries().is_err());
+        assert_eq!(
+            history_failure(outbox.clear().unwrap_err(), "fallback"),
+            text::SETTINGS_DIRECTORY_UNAVAILABLE
+        );
+        assert!(crate::mcp_bridge::Host::start(root, std::sync::Arc::new(|| {})).is_err());
+
+        drop(host);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while a_descriptor.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the original descriptor was not removed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for file in [b_descriptor, b_history, b_tmp] {
+            assert_eq!(std::fs::read(file).unwrap(), b"belongs to B");
+        }
+        assert!(!b.join("assistant/bridge.lock").exists());
+        assert!(a.join("assistant/outbox.jsonl").exists());
+        std::fs::remove_dir(&alias).unwrap();
+        junction(&alias, &a);
+        assert!(
+            store.read_assistant().is_err(),
+            "the process stays disabled after a retarget"
+        );
+        assert!(
+            crate::prefs::Store::at(alias.join("ui-settings.ini"))
+                .read_assistant()
+                .is_ok()
+        );
+        std::fs::remove_dir(alias).unwrap();
+    }
+
+    #[test]
+    fn reset_requires_the_same_directory_and_the_same_unreadable_bytes() {
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let parent = fixture.outbox().parent().unwrap().to_owned();
+        let a = parent.join("a");
+        let b = parent.join("b");
+        let alias = parent.join("redirect");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let a_settings = a.join("assistant-settings.json");
+        let b_settings = b.join("assistant-settings.json");
+        std::fs::write(&a_settings, b"broken A").unwrap();
+        std::fs::write(&b_settings, b"new broken A").unwrap();
+        junction(&alias, &a);
+        let store = crate::prefs::Store::at(alias.join("ui-settings.ini"));
+        let root = store.assistant_directory().unwrap();
+        let target = root.reset_target().unwrap().unwrap();
+        std::fs::write(&a_settings, b"new broken A").unwrap();
+        let credentials = MemoryStore::default();
+        assert!(matches!(
+            reset_saved(&store, 0, &target, &credentials),
+            Err(ServiceSaveError::Failed(text::RESET_SETTINGS_CHANGED))
+        ));
+        let target = root.reset_target().unwrap().unwrap();
+        std::fs::remove_dir(&alias).unwrap();
+        junction(&alias, &b);
+        assert!(matches!(
+            reset_saved(&store, 0, &target, &credentials),
+            Err(ServiceSaveError::Failed(
+                text::SETTINGS_DIRECTORY_UNAVAILABLE
+            ))
+        ));
+        for dir in [&a, &b] {
+            assert!(!std::fs::read_dir(dir).unwrap().any(|file| {
+                file.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("assistant-settings.invalid-")
+            }));
+            assert_eq!(
+                std::fs::read(dir.join("assistant-settings.json")).unwrap(),
+                b"new broken A"
+            );
+        }
+        assert_eq!(credentials.enumerations.get(), 0);
+        std::fs::remove_dir(alias).unwrap();
+    }
+
+    #[test]
+    fn startup_clears_only_stale_settings_temps_under_the_lock() {
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let store = fixture.store();
+        let parent = fixture
+            .outbox()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let root = store.assistant_directory().unwrap();
+        let stale = parent.join("assistant-settings-abcdef.tmp");
+        let unrelated = parent.join("other.tmp");
+        std::fs::write(&stale, b"partial").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+        startup_reconcile(&store, &MemoryStore::default());
+        assert!(root.check_current().is_ok());
+        assert!(!stale.exists());
+        assert!(unrelated.exists());
     }
 
     #[test]
@@ -1234,7 +1476,13 @@ mod tests {
             commit_saved(&store, AssistSettings::new(), None, &credentials),
             Err(ServiceSaveError::Unreadable)
         ));
-        let Ok(fresh) = reset_saved(&store, 10, &credentials) else {
+        let target = store
+            .assistant_directory()
+            .unwrap()
+            .reset_target()
+            .unwrap()
+            .unwrap();
+        let Ok(fresh) = reset_saved(&store, 10, &target, &credentials) else {
             panic!("the bad settings should be recoverable");
         };
         assert_eq!(fresh.settings.mode(), AssistMode::Off);
@@ -1324,10 +1572,10 @@ mod tests {
         let first = crate::prefs::Store::at(first.outbox().with_file_name("ui-settings.ini"));
         let second = crate::prefs::Store::at(second.outbox().with_file_name("ui-settings.ini"));
         let credentials = MemoryStore::default();
-        let Ok(a) = commit_saved(&first, AssistSettings::new(), None, &credentials) else {
+        let Ok(a) = commit_saved(&first, first.load_assistant(), None, &credentials) else {
             panic!("first settings save failed");
         };
-        let Ok(b) = commit_saved(&second, AssistSettings::new(), None, &credentials) else {
+        let Ok(b) = commit_saved(&second, second.load_assistant(), None, &credentials) else {
             panic!("second settings save failed");
         };
         let a_binding = first.assistant_binding().unwrap();
@@ -1356,7 +1604,7 @@ mod tests {
         let original = crate::prefs::Store::at(original_path.clone());
         let copy = crate::prefs::Store::at(copy_path.clone());
         let credentials = MemoryStore::default();
-        let mut draft = AssistSettings::new();
+        let mut draft = original.load_assistant();
         let id = draft.add_custom("Original", "http://localhost:1234/v1", "model");
         let legacy = draft.add_custom("Legacy", "http://localhost:1235/v1", "model");
         draft.select(id);
@@ -1437,18 +1685,21 @@ mod tests {
         let store = crate::prefs::Store::at(original.join("ui-settings.ini"));
         let moved_store = crate::prefs::Store::at(moved.join("ui-settings.ini"));
         let credentials = MemoryStore::default();
-        let mut draft = AssistSettings::new();
+        let mut draft = store.load_assistant();
         let id = draft.add_custom("Original", "http://localhost:1234/v1", "model");
         draft.on_key_stored(id);
         let Ok(saved) = commit_saved(&store, draft, Some((id, &"original")), &credentials) else {
             panic!("could not save the original directory profile");
         };
         let slot = credential(saved.settings.endpoint(id).unwrap());
+        drop(store);
         std::fs::rename(&original, &moved).unwrap();
         let moved_snapshot = moved_store.read_assistant().unwrap();
         assert!(!moved_snapshot.endpoint(id).unwrap().has_key);
         assert!(commit_saved(&moved_store, moved_snapshot, None, &credentials).is_ok());
+        drop(moved_store);
         std::fs::rename(&moved, &original).unwrap();
+        let store = crate::prefs::Store::at(original.join("ui-settings.ini"));
         startup_reconcile(&store, &credentials);
         assert!(
             !store
@@ -1489,7 +1740,7 @@ mod tests {
     fn the_owner_publication_advances_revision_before_the_first_key_write() {
         let root = crate::mcp_bridge::tests::Profile::new();
         let store = crate::prefs::Store::at(root.outbox().with_file_name("ui-settings.ini"));
-        let mut draft = AssistSettings::new();
+        let mut draft = store.load_assistant();
         let id = draft.add_custom("Draft", "http://localhost:1234/v1", "model");
         draft.on_key_stored(id);
         let credentials = MemoryStore {

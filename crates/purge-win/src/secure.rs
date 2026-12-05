@@ -253,10 +253,11 @@ impl Drop for LocalMem {
     }
 }
 
-/// Creates a new file with a protected user-only DACL and a medium no-read-up/no-write-up label.
-pub fn create_private_file(path: &Path) -> Result<std::fs::File, Win32Error> {
-    let mut path = extended_units(path)?;
-    path.push(0);
+/// Supplies a protected user-only file descriptor with a medium no-read-up/no-write-up label.
+/// The descriptor stays live for the callback, including a handle-relative file creation.
+pub fn with_private_file_security<T, E: From<Win32Error>>(
+    create: impl FnOnce(*const core::ffi::c_void) -> Result<T, E>,
+) -> Result<T, E> {
     let sid = crate::sid::current_user_sid()?;
     let sddl = crate::os::wide(format!("O:{sid}D:P(A;;FA;;;{sid})S:(ML;;NRNW;;;ME)"));
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -270,31 +271,40 @@ pub fn create_private_file(path: &Path) -> Result<std::fs::File, Win32Error> {
         )
     } == 0
     {
-        return Err(Win32Error::last());
+        return Err(Win32Error::last().into());
     }
     let sd = LocalMem(sd);
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.0,
-        bInheritHandle: 0,
-    };
-    // SAFETY: path and attributes are live. CREATE_NEW cannot open an existing file.
-    let handle = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            FILE_GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            0,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(Win32Error::last());
-    }
-    // SAFETY: the successful call returned an owned handle for a new file.
-    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    create(sd.0.cast_const())
+}
+
+/// Creates a new file with a protected user-only DACL and a medium no-read-up/no-write-up label.
+pub fn create_private_file(path: &Path) -> Result<std::fs::File, Win32Error> {
+    let mut path = extended_units(path)?;
+    path.push(0);
+    with_private_file_security(|sd| {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.cast_mut(),
+            bInheritHandle: 0,
+        };
+        // SAFETY: path and attributes are live. CREATE_NEW cannot open an existing file.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                FILE_GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(Win32Error::last());
+        }
+        // SAFETY: the successful call returned an owned handle for a new file.
+        Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    })
 }
 
 /// Reads the SID at `psid`.

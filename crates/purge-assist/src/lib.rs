@@ -75,7 +75,7 @@ impl CatalogueRoute {
         }
     }
 }
-pub use outbox::{Delivery, MAX_OUTBOX_BYTES, Outbox, OutboxEntry, OutboxError};
+pub use outbox::{Delivery, MAX_OUTBOX_BYTES, Outbox, OutboxEntry, OutboxError, OutboxFiles};
 pub use prompt::PROMPT_VERSION;
 pub use provider::{
     ANTHROPIC_BASE, ANTHROPIC_VERSION, AnswerForm, CliKind, DEFAULT_ANTHROPIC_MODEL, Effort,
