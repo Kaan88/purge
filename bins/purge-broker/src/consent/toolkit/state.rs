@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use mdshared_ui::keys::{KeyName, Mods};
 use purge_win::taskdialog::Outcome;
 
-use super::super::sheet::{Block, Sheet};
+use super::super::sheet::Sheet;
 
 /// How long the button that approves stays disabled after the dialog is first on screen, and after
 /// the end of its list is: the TaskDialog's delay (review M3-R1 S6), so that a click aimed at
@@ -152,7 +152,7 @@ impl Prompt {
             .blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| matches!(b, Block::Attention(_)))
+            .filter(|(_, b)| b.requires_review())
             .map(|(line, _)| Unread {
                 line,
                 seen: Coverage::default(),

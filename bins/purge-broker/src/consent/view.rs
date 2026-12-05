@@ -44,6 +44,10 @@ use super::text::{
 pub const PAGE_ENTRIES: usize = 40;
 /// Characters on one page of the attention list: a page closes early rather than grow beyond this.
 pub const PAGE_CHARS: usize = 12_000;
+// The fallback has no review scrollbar. A delete item starts on two separate lines, each
+// of which Windows can wrap. Keep those pages short and leave room for the summary and buttons.
+const DELETE_PAGE_ENTRIES: usize = 8;
+const DELETE_PAGE_CHARS: usize = 1_600;
 const MAX_CLOSURE_ROWS: usize = 96;
 const MAX_CLOSURE_CHARS: usize = 4 * PAGE_CHARS;
 pub(crate) const CLOSURE_LIST_LIMIT: &str = "The security prompt cannot show the complete holder list. Locked files will use the restart fallback.";
@@ -294,8 +298,17 @@ pub struct Entry {
     pub id: String,
     /// The line.
     pub text: String,
+    /// The second display line of a quarantined file or folder's permanent delete.
+    pub quarantine: Option<String>,
     /// Why it needs attention; empty for the other items.
     pub reasons: Vec<Reason>,
+}
+
+impl Entry {
+    /// The entry's authored display fields in reading order.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.text.as_str()).chain(self.quarantine.as_deref())
+    }
 }
 
 /// The icon of the dialog.
@@ -391,12 +404,20 @@ impl ConsentView {
     /// The attention entries in pages: at most [`PAGE_ENTRIES`] each and at most [`PAGE_CHARS`]
     /// characters (an entry always fits a page alone). No entry is left out.
     pub fn attention_pages(&self) -> Vec<&[Entry]> {
+        let (entry_limit, char_limit) = if self.attention.iter().any(|e| e.quarantine.is_some()) {
+            (DELETE_PAGE_ENTRIES, DELETE_PAGE_CHARS)
+        } else {
+            (PAGE_ENTRIES, PAGE_CHARS)
+        };
         let mut pages = Vec::new();
         let mut start = 0;
         let mut chars = 0;
         for (i, e) in self.attention.iter().enumerate() {
-            let len = e.text.chars().count() + 1;
-            if i > start && (i - start >= PAGE_ENTRIES || chars + len > PAGE_CHARS) {
+            let len = e
+                .lines()
+                .map(|line| line.encode_utf16().count() + 1)
+                .sum::<usize>();
+            if i > start && (i - start >= entry_limit || chars + len > char_limit) {
                 pages.push(&self.attention[start..i]);
                 start = i;
                 chars = 0;
@@ -756,6 +777,7 @@ fn child_row(child: &Candidate, rules: Rules) -> (Option<Entry>, Flags) {
     };
     let entry = (!reasons.is_empty()).then(|| Entry {
         id: child.id.0.clone(),
+        quarantine: None,
         text: line(
             MARK,
             verb,
@@ -872,6 +894,7 @@ fn build_rows(
         let inside = below.len() + nested_extra.len();
         let plain = Entry {
             id: id.clone(),
+            quarantine: None,
             text: line(
                 BULLET,
                 verb,
@@ -885,6 +908,7 @@ fn build_rows(
         };
         let attention = (!reasons.is_empty()).then(|| Entry {
             id,
+            quarantine: None,
             text: line(
                 MARK,
                 verb,
@@ -1480,9 +1504,8 @@ fn purge_entries(units: &[PurgeUnit<'_>]) -> Result<(Vec<Entry>, Counts, Flags),
                 counts.bytes += item.bytes;
                 entries.push(Entry {
                     id: id.clone(),
-                    text: format!(
-                        "{MARK} Original location: {}\nQuarantine location: {}{SEP}{}{SEP}{}{SEP}{}",
-                        was.text,
+                    quarantine: Some(format!(
+                        "Quarantine location: {}{SEP}{}{SEP}{}{SEP}{}",
                         now.text,
                         if item.is_dir { "folder" } else { "file" },
                         size(item.bytes),
@@ -1491,7 +1514,8 @@ fn purge_entries(units: &[PurgeUnit<'_>]) -> Result<(Vec<Entry>, Counts, Flags),
                             .map(|r| r.label())
                             .collect::<Vec<_>>()
                             .join("; "),
-                    ),
+                    )),
+                    text: format!("{MARK} Delete for good: quarantined item from {}", was.text,),
                     reasons,
                 });
             }
@@ -1511,6 +1535,7 @@ fn purge_entries(units: &[PurgeUnit<'_>]) -> Result<(Vec<Entry>, Counts, Flags),
                     counts.files += 1;
                     entries.push(Entry {
                         id: id.clone(),
+                        quarantine: None,
                         text: format!(
                             "{MARK} Delete backup file: {}{SEP}of {shown_id}{SEP}{}",
                             q.text,
@@ -1798,6 +1823,7 @@ fn delete_backups_now_view(
             counts.files += 1;
             entries.push(Entry {
                 id: id.clone(),
+                quarantine: None,
                 text: format!(
                     "{MARK} Delete the backup of: {}{SEP}backup file {}{SEP}{}",
                     target.text,
@@ -1950,6 +1976,7 @@ pub fn view_uninstall(facts: &UninstallFacts) -> Result<ConsentView, ViewError> 
             name_reasons(text.flags, &mut reasons);
             attention.push(Entry {
                 id: id.to_owned(),
+                quarantine: None,
                 text: line(MARK, label, &text.text, None, None, 0, &reasons),
                 reasons,
             });

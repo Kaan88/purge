@@ -110,7 +110,7 @@ pub fn build(
         Some(lay.body),
         sheet.blocks.iter().enumerate().map(|(i, block)| Item {
             key: i,
-            label: block.text().to_owned(),
+            label: block.lines().collect::<Vec<_>>().join(" · "),
             author: line_id(i),
             bounds: lay.row_in_view(m, i),
         }),
@@ -245,7 +245,8 @@ mod tests {
         assert_eq!(list.children().len(), sh.blocks.len());
         for (i, block) in sh.blocks.iter().enumerate() {
             let line = b.line(i);
-            assert_eq!(line.label(), Some(block.text()), "line {i}");
+            let label = block.lines().collect::<Vec<_>>().join(" · ");
+            assert_eq!(line.label(), Some(label.as_str()), "line {i}");
             assert_eq!(line.author_id(), Some(line_id(i).as_str()));
             assert!(!line.supports_action(Action::Click), "a line takes nothing");
         }

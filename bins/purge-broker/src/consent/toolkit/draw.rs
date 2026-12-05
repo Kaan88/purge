@@ -100,7 +100,7 @@ fn block_style(block: &Block, inner: f32) -> (f32, Face, f32, f32, f32) {
     match block {
         Block::Summary(_) => (inner, Face::Ui, 13.0, 0.0, 8.0),
         Block::AttentionHeading(_) => (inner, Face::Semibold, 13.0, 8.0, 8.0),
-        Block::Attention(_) => (inner - 27.0, Face::Ui, 13.0, 8.0, 14.0),
+        Block::Attention(_) | Block::Delete { .. } => (inner - 27.0, Face::Ui, 13.0, 8.0, 14.0),
         Block::OthersHeading(_) => (inner, Face::Semibold, 13.0, 10.0, 6.0),
         Block::Other(_) | Block::More(_) => (inner - 12.0, Face::Ui, 12.0, 0.0, 6.0),
     }
@@ -122,7 +122,10 @@ pub fn measure(p: &mut Painter, sheet: &Sheet, width: f32, scale: f32) -> Metric
     let mut top = BODY_TOP;
     for block in &sheet.blocks {
         let (w, face, size, above, below) = block_style(block, inner);
-        let text = p.paragraph_height_wrapped(face, size, w, block.text(), Wrap::Anywhere);
+        let text: f32 = block
+            .lines()
+            .map(|text| p.paragraph_height_wrapped(face, size, w, text, Wrap::Anywhere))
+            .sum();
         let h = above + text.max(size) + below;
         rows.push(Row { top, h });
         top += h;
@@ -406,7 +409,7 @@ fn draw_row(p: &mut Painter, look: &Look, block: &Block, r: Rect) {
         Block::AttentionHeading(text) => {
             p.paragraph_wrapped(face, size, r.x, y, w, text, pal.text, Wrap::Anywhere);
         }
-        Block::Attention(text) => {
+        Block::Attention(_) | Block::Delete { .. } => {
             // A card of its own, with a bar of the warning colour on its left.
             let card = Rect::new(r.x, r.y, r.w, r.h - 6.0);
             if look.contrast {
@@ -417,7 +420,19 @@ fn draw_row(p: &mut Painter, look: &Look, block: &Block, r: Rect) {
                 p.rbox(card, 6.0, pal.warn);
                 p.restore(old);
             }
-            p.paragraph_wrapped(face, size, r.x + 15.0, y, w, text, pal.text, Wrap::Anywhere);
+            let mut y = y;
+            for text in block.lines() {
+                y += p.paragraph_wrapped(
+                    face,
+                    size,
+                    r.x + 15.0,
+                    y,
+                    w,
+                    text,
+                    pal.text,
+                    Wrap::Anywhere,
+                );
+            }
         }
         Block::OthersHeading(text) => {
             p.paragraph_wrapped(face, size, r.x, y, w, text, pal.muted, Wrap::Anywhere);

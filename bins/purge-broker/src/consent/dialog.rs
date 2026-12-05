@@ -85,8 +85,10 @@ pub fn pages(view: &ConsentView) -> Vec<Page> {
                 ));
             }
             for entry in *chunk {
-                content.push('\n');
-                content.push_str(&entry.text);
+                for line in entry.lines() {
+                    content.push('\n');
+                    content.push_str(line);
+                }
             }
             from += chunk.len();
         }
@@ -112,7 +114,11 @@ pub fn pages(view: &ConsentView) -> Vec<Page> {
                 page.gated_button = Some(PRIMARY);
             }
             if !view.others.is_empty() {
-                let mut expanded: Vec<&str> = view.others.iter().map(|e| e.text.as_str()).collect();
+                let mut expanded: Vec<&str> = view
+                    .others
+                    .iter()
+                    .flat_map(super::view::Entry::lines)
+                    .collect();
                 if let Some(more) = &view.others_more {
                     expanded.push(more);
                 }
@@ -132,5 +138,9 @@ pub fn pages(view: &ConsentView) -> Vec<Page> {
 /// The consent the broker was wired with shows either the pages (the TaskDialog) or the sheet (the
 /// toolkit window, `super::toolkit`); both are made here from the one view.
 pub fn ask<H: Handler>(ctx: &Ctx<'_, H>, view: &ConsentView) -> Outcome {
-    ctx.consent_sheet(&sheet(view), &pages(view), PRIMARY, view.code)
+    let sheet = sheet(view);
+    if !sheet.has_single_line_fields() {
+        return Outcome::Declined;
+    }
+    ctx.consent_sheet(&sheet, &pages(view), PRIMARY, view.code)
 }

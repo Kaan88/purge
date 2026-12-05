@@ -240,16 +240,12 @@ fn user_data_plan(n: usize) -> BoundPlan {
 fn every_line(v: &ConsentView) -> Vec<&str> {
     let mut out: Vec<&str> = vec![&v.instruction, &v.button, &v.footer];
     out.extend(v.summary.iter().map(String::as_str));
-    let original_prefix = format!("{MARK} Original location: ");
-    for entry in v.attention.iter().chain(&v.others) {
-        if entry.text.starts_with(&original_prefix)
-            && let Some((original, quarantine)) = entry.text.split_once("\nQuarantine location: ")
-        {
-            out.extend([original, quarantine]);
-        } else {
-            out.push(&entry.text);
-        }
-    }
+    out.extend(
+        v.attention
+            .iter()
+            .chain(&v.others)
+            .flat_map(super::view::Entry::lines),
+    );
     out.extend(v.others_more.as_deref());
     out.extend(v.verification.as_deref());
     out
@@ -768,6 +764,7 @@ fn a_page_closes_early_when_its_text_would_grow_too_large() {
     v.attention = (0..100)
         .map(|i| super::view::Entry {
             id: format!("e{i}"),
+            quarantine: None,
             text: format!("{i}{long}"),
             reasons: vec![Reason::UserData],
         })
@@ -1358,12 +1355,18 @@ fn purge_names_every_item_and_every_file_in_pages_never_cut() {
     for (op, entry) in (1..=90).zip(&v.attention) {
         assert!(
             entry.text.starts_with(&format!(
-                r#"{MARK} Original location: "C:\Program Files\Vendor\part{op}""#
+                r#"{MARK} Delete for good: quarantined item from "C:\Program Files\Vendor\part{op}""#
             )),
             "{}",
             entry.text
         );
-        assert!(entry.text.contains(&format!("{SESSION}\\{op}\\item")));
+        assert!(
+            entry
+                .quarantine
+                .as_ref()
+                .unwrap()
+                .contains(&format!("{SESSION}\\{op}\\item"))
+        );
         assert!(entry.reasons.contains(&Reason::Irreversible));
     }
     let files: Vec<&str> = v.attention[90..].iter().map(|e| e.text.as_str()).collect();
@@ -1375,10 +1378,11 @@ fn purge_names_every_item_and_every_file_in_pages_never_cut() {
     assert!(files[1].contains(r#""reg\000091.regbackup.1.json""#));
     assert!(files[2].contains(r#""pkg\000092.definition.json""#));
     let pages = dialog::pages(&v);
-    assert_eq!(page_counts(&v), [40, 40, 13]);
-    assert_eq!(pages.len(), 3);
+    assert!(page_counts(&v).iter().all(|&n| n <= 8));
+    assert!(pages.len() > 3);
     taskdialog::check(&pages, PRIMARY).unwrap();
-    assert!(pages[2].verification.is_some() && pages[2].buttons[0].id == PRIMARY);
+    let last = pages.last().unwrap();
+    assert!(last.verification.is_some() && last.buttons[0].id == PRIMARY);
     assert!(pages[0].buttons.is_empty());
     assert!(v.summary[0].starts_with("92 expired items and 3 backup files"));
     let want = {
@@ -1416,8 +1420,8 @@ fn user_data_gets_a_dialog_of_its_own() {
     assert_eq!(v.attention.len(), 1);
     assert!(v.attention[0].reasons.contains(&Reason::UserData));
     assert!(
-        v.attention[0].text.contains(
-            "Original location: \"C:\\Users\\u\\Documents\\Vendor\"\nQuarantine location:"
+        dialog::pages(&v)[0].content.contains(
+            "Delete for good: quarantined item from \"C:\\Users\\u\\Documents\\Vendor\"\nQuarantine location:"
         )
     );
     assert!(dialog::pages(&v)[0].content.contains(&v.attention[0].text));
@@ -1459,7 +1463,7 @@ fn purge_names_cannot_mislead_either() {
             .text
             .contains(r"evil\u{202e}gpj.exe\u{a}Safe")
     );
-    assert_eq!(v.attention[0].text.matches('\n').count(), 1);
+    assert_eq!(v.attention[0].lines().count(), 2);
     assert!(v.attention[1].text.contains(r"a\u{200b}b\u{a}.json"));
     assert!(v.summary.iter().any(|l| l.contains("look-alike")));
 }
@@ -1890,7 +1894,7 @@ fn delete_now_names_every_item_and_says_what_is_given_up() {
     for (op, entry) in (1..=45).zip(&v.attention) {
         assert!(
             entry.text.starts_with(&format!(
-                r#"{MARK} Original location: "C:\Program Files\Vendor\part{op}""#
+                r#"{MARK} Delete for good: quarantined item from "C:\Program Files\Vendor\part{op}""#
             )),
             "{}",
             entry.text
@@ -1902,9 +1906,11 @@ fn delete_now_names_every_item_and_says_what_is_given_up() {
         Some("I reviewed the items marked \u{26A0}")
     );
     let pages = dialog::pages(&v);
-    assert_eq!(page_counts(&v), [40, 5]);
+    assert!(page_counts(&v).iter().all(|&n| n <= 8));
+    assert!(pages.len() >= 6);
     taskdialog::check(&pages, PRIMARY).unwrap();
-    assert!(pages[1].verification.is_some() && pages[1].buttons[0].id == PRIMARY);
+    let last = pages.last().unwrap();
+    assert!(last.verification.is_some() && last.buttons[0].id == PRIMARY);
     assert!(pages[0].buttons.is_empty());
 
     // Never the code of the purge dialog over the same units.
