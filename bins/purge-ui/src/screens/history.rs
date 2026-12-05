@@ -13,12 +13,11 @@ use mdshared_ui::controls::display::{
     STATUS_BADGE_H, StatusBadge, StatusTone, draw_status_badge, status_badge_width,
 };
 use mdshared_ui::controls::stackbar;
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Rect};
 use mdshared_ui::glyph;
-use mdshared_ui::infobar::{InfoFill, Severity as InfoSeverity, severity_colors_with};
+use mdshared_ui::infobar::InfoFill;
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::segments;
-use mdshared_ui::theme::Palette;
 use mdshared_ui::timeline::{self, Hit as TlHit, Layout, Parts, Point, Timeline};
 use purge_model::exec::session::SessionId;
 use purge_rpc::methods::ItemKind;
@@ -156,57 +155,26 @@ fn chip_icon(s: &HistorySession) -> &'static str {
     }
 }
 
-fn history_badge(s: &HistorySession) -> (StatusBadge<'_>, &'static str) {
-    let icon = chip_icon(s);
-    (
-        StatusBadge::new(chip_word(s), chip_tone(s.chip)).glyph(icon),
-        icon,
-    )
-}
-
-pub(crate) fn draw_history_badge(
-    p: &mut Painter,
-    pal: &Palette,
-    rect: Rect,
-    badge: StatusBadge<'_>,
-    icon: Option<&str>,
-    high_contrast: bool,
-) {
-    if badge.tone() != StatusTone::Info || high_contrast {
-        draw_status_badge(p, pal, rect, badge, high_contrast);
-        return;
+pub(crate) fn history_badge(s: &HistorySession, with_glyph: bool) -> StatusBadge<'_> {
+    let tone = chip_tone(s.chip);
+    let mut badge = StatusBadge::new(chip_word(s), tone);
+    if tone == StatusTone::Info {
+        badge = badge.info_fill(InfoFill::Fixed);
     }
-
-    // Keep the fixed Information token until StatusBadge accepts InfoFill.
-    let colours = severity_colors_with(InfoSeverity::Info, pal, false, InfoFill::Fixed);
-    p.frame(rect, rect.h / 2.0, colours.fill, colours.line);
-    let old = p.clip(rect);
-    let mut x = rect.x + 8.0;
-    if let Some(icon) = icon {
-        p.icon(icon, 12.0, x + 6.0, rect.cy(), colours.ink);
-        x += 16.0;
+    if with_glyph {
+        badge.glyph(chip_icon(s))
+    } else {
+        badge
     }
-    p.text(
-        Face::Ui,
-        11.5,
-        x,
-        rect.cy(),
-        badge.label(),
-        colours.ink,
-        (rect.right() - 8.0 - x).max(0.0),
-    );
-    p.restore(old);
 }
 
 /// A chip with its glyph and words, centred in `room` (the timeline's chip row), or the words
 /// alone when the glyph does not fit.
 fn state_chip(ui: &mut Ui, room: Rect, s: &HistorySession) {
-    let (mut badge, icon) = history_badge(s);
-    let mut icon = Some(icon);
+    let mut badge = history_badge(s, true);
     let mut width = status_badge_width(ui.p, badge);
     if width > room.w {
-        badge = StatusBadge::new(badge.label(), badge.tone());
-        icon = None;
+        badge = history_badge(s, false);
         width = status_badge_width(ui.p, badge).min(room.w);
     }
     let rect = Rect::new(
@@ -215,7 +183,7 @@ fn state_chip(ui: &mut Ui, room: Rect, s: &HistorySession) {
         width,
         STATUS_BADGE_H,
     );
-    draw_history_badge(ui.p, &ui.pal, rect, badge, icon, ui.hc);
+    draw_status_badge(ui.p, &ui.pal, rect, badge, ui.hc);
 }
 
 /// "1 cleanup", "6 cleanups".
@@ -1048,11 +1016,11 @@ fn list_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, order: &[usize]) -> 
         };
         let uw =
             ui.p.text_right(Face::Ui, 12.0, row.right() - 10.0, cy, &until, pal.muted);
-        let (badge, icon) = history_badge(s);
+        let badge = history_badge(s, true);
         let cw = status_badge_width(ui.p, badge);
         let chip_x = row.right() - 10.0 - uw.max(190.0) - 10.0 - cw;
         let chip = Rect::new(chip_x, cy - STATUS_BADGE_H / 2.0, cw, STATUS_BADGE_H);
-        draw_history_badge(ui.p, &pal, chip, badge, Some(icon), ui.hc);
+        draw_status_badge(ui.p, &pal, chip, badge, ui.hc);
         let tx = row.x + 48.0;
         let tw = (chip_x - 12.0 - tx).max(0.0);
         let name = ui.p.elide(Face::Ui, 13.5, &s.name, tw);
@@ -1335,10 +1303,10 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> (f32, Option<Rect>) {
     y += (16.0 + name_h).max(40.0) + 10.0;
 
     // Its state, as a chip with its glyph (and the alert mark when a reconcile found one).
-    let (badge, icon) = history_badge(s);
+    let badge = history_badge(s, true);
     let cw = status_badge_width(ui.p, badge);
     let chip = Rect::new(x, y, cw, STATUS_BADGE_H);
-    draw_history_badge(ui.p, &pal, chip, badge, Some(icon), ui.hc);
+    draw_status_badge(ui.p, &pal, chip, badge, ui.hc);
     ui.reg(id("DState"), chip, Role::Text, s.state, false);
     if s.has_alert {
         let ink = if ui.hc { pal.text } else { pal.warn };

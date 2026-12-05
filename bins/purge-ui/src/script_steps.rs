@@ -3,9 +3,8 @@
 use std::collections::HashSet;
 
 use mdshared_ui::a11y::{self, accesskit};
-use mdshared_ui::controls::display::{STATUS_BADGE_H, StatusBadge, StatusTone, status_badge_width};
+use mdshared_ui::controls::display::{STATUS_BADGE_H, draw_status_badge, status_badge_width};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, rgb};
-use mdshared_ui::glyph;
 use mdshared_ui::host::{App, Button, Cx, Event, WHEEL_LINE};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::timeline;
@@ -295,7 +294,12 @@ pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<
     let point = l.parts(i);
     let bar = app.ctl(Id("StorageBar", 1)).ok_or("no storage bar")?.rect;
     let viewport = app.view.page_area;
-    let badge = StatusBadge::new("Available", StatusTone::Info).glyph(glyph::UNDO);
+    let session = app.model.history.page.selected().ok_or("no cleanup")?;
+    let badge = crate::screens::history::history_badge(session, true);
+    want(
+        badge.label() == "Available",
+        "the sample cleanup is available",
+    )?;
     let chip_w = status_badge_width(p, badge);
     let pixel = |x: f32, y: f32| -> Option<Rgb> {
         if !viewport.contains(x, y) {
@@ -357,14 +361,7 @@ pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<
         (mdshared_ui::theme::DARK, 0x1b2a33),
     ] {
         pal.accent = rgb(0x8764b8);
-        crate::screens::history::draw_history_badge(
-            &mut probe,
-            &pal,
-            rect,
-            badge,
-            Some(glyph::UNDO),
-            false,
-        );
+        draw_status_badge(&mut probe, &pal, rect, badge, false);
         let pixel = &probe.bmp.pixels[at..at + 3];
         want(
             [pixel[2], pixel[1], pixel[0]] == rgb(expected),
@@ -537,6 +534,51 @@ fn quarantine_review_inert(app: &PurgeApp) -> bool {
         && app.model.history.page.busy()
         && !app.model.quarantine.page.busy()
         && !app.model.flow.dialog_open()
+}
+
+pub(crate) fn quarantine_review_bounds(
+    app: &PurgeApp,
+    p: &mut Painter,
+) -> Option<Result<(), String>> {
+    use mdshared_ui::infobar::{InfoBar, OVERFLOW_ID, Severity};
+    use purge_ui_model::vault::VaultBarAction;
+
+    let review = app.ctl(id("BarReview")).filter(|ctl| ctl.disabled)?;
+    let (i, model) = app
+        .model
+        .quarantine
+        .page
+        .bars()
+        .into_iter()
+        .enumerate()
+        .find(|(_, bar)| bar.action == Some(VaultBarAction::Review))?;
+    let rect = app.ctl(Id("InfoBarHost", i as u32))?.rect;
+    let mut bar = InfoBar::new(Severity::Warning, &model.title, &model.message)
+        .action(0, VaultBarAction::Review.text());
+    bar.set_action_enabled(0, false);
+    let review_rect = bar
+        .action_rect(p, rect, 0)
+        .map(|r| crate::ui::within(r, rect));
+    if review_rect != Some(review.rect) || bar.action_rect(p, rect, OVERFLOW_ID).is_some() {
+        return Some(Err(
+            "the single disabled Review action has unexpected bounds".into(),
+        ));
+    }
+
+    // Add an overflowed copy of Review to exercise the disabled overflow button's bounds.
+    let mut overflow = bar
+        .action(1, VaultBarAction::Review.text())
+        .overflow_after(1);
+    overflow.set_action_enabled(1, false);
+    let overflow_rect = overflow
+        .action_rect(p, rect, OVERFLOW_ID)
+        .map(|r| crate::ui::within(r, rect));
+    Some(want(
+        overflow_rect.is_some_and(|r| r.w > 0.0 && r.h > 0.0)
+            && overflow.action_rect(p, rect, 1).is_none()
+            && !overflow.action_enabled(OVERFLOW_ID),
+        "a disabled overflow button has visible bounds and its hidden action has none",
+    ))
 }
 
 /// The header button's centre hits the raw timeline layout, where the page clips it away.
@@ -3447,33 +3489,81 @@ pub fn steps() -> Vec<Step> {
                             precise: false,
                         },
                     );
-                    let intermediate = app.view.hist.tl.scroll_area().offset().0;
-                    app.note = format!("{}|{intermediate}", l.offset);
+                    let hist = &app.view.hist;
+                    let target = hist.tl.scroll_area().offset().0;
+                    app.note = format!("{}|{target}|{}", l.offset, hist.wheel_deadline.is_none());
                 }
             },
             check: |app| {
-                let (before, intermediate) = app.note.split_once('|').ok_or("no wheel movement")?;
+                let (offsets, no_deadline) = app.note.rsplit_once('|').ok_or("no wheel event")?;
+                let (before, target) = offsets.split_once('|').ok_or("no wheel movement")?;
                 let before: f32 = before.parse().map_err(|_| "no starting offset")?;
-                let intermediate: f32 = intermediate.parse().map_err(|_| "no free offset")?;
+                let target: f32 = target.parse().map_err(|_| "no snapped target")?;
                 let l = app.view.hist.layout.ok_or("no strip")?;
                 want(
-                    ((intermediate - before).abs() - WHEEL_LINE).abs() < 0.01,
-                    "one wheel notch scrolled freely before the deadline",
+                    no_deadline == "true" && ((target - before).abs() - l.column_w).abs() < 0.01,
+                    format!("one notch from {before} immediately targeted {target}"),
                 )?;
                 want(
-                    ((l.offset - before).abs() - l.column_w).abs() < 0.01
-                        && (l.offset - before).signum() == (intermediate - before).signum(),
+                    (l.offset - target).abs() < 0.01,
                     format!(
-                        "one notch from {before} via {intermediate} settled at {}",
+                        "one notch from {before} to {target} settled at {}",
                         l.offset
                     ),
                 )?;
-                want(
-                    app.view.hist.wheel_deadline.is_none(),
-                    "the wheel deadline was consumed",
-                )?;
                 history_whole_columns(app)?;
                 Ok(format!("offset {before} to {}, one column", l.offset))
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-touchpad-idle-snaps",
+            act: |app, cx| {
+                if let Some(l) = app.view.hist.layout {
+                    let (x, y) = (l.strip.cx(), l.strip.cy());
+                    app.event(cx, Event::PointerMove { x, y });
+                    let dy = if l.can_later { -WHEEL_LINE } else { WHEEL_LINE };
+                    app.event(
+                        cx,
+                        Event::Wheel {
+                            dx: 0.0,
+                            dy,
+                            precise: true,
+                        },
+                    );
+                    let hist = &app.view.hist;
+                    let free = hist.tl.scroll_area().offset().0;
+                    let waiting = hist.wheel_deadline
+                        == Some(cx.now() + std::time::Duration::from_millis(120));
+                    app.note = format!("{}|{free}|{waiting}", l.offset);
+                }
+            },
+            check: |app| {
+                let (offsets, waiting) = app.note.rsplit_once('|').ok_or("no touchpad event")?;
+                let (before, free) = offsets.split_once('|').ok_or("no touchpad movement")?;
+                let before: f32 = before.parse().map_err(|_| "no starting offset")?;
+                let free: f32 = free.parse().map_err(|_| "no free offset")?;
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                want(
+                    waiting == "true" && ((free - before).abs() - WHEEL_LINE).abs() < 0.01,
+                    format!(
+                        "the touchpad moved freely from {before} to {free} and armed the deadline"
+                    ),
+                )?;
+                let target = before + l.column_w.copysign(free - before);
+                want(
+                    app.view.hist.wheel_deadline.is_none() && (l.offset - target).abs() < 0.01,
+                    format!(
+                        "the touchpad settled at {} after idle, expected {target}",
+                        l.offset
+                    ),
+                )?;
+                history_whole_columns(app)?;
+                Ok(format!(
+                    "offset {before} via {free} to {}, after idle",
+                    l.offset
+                ))
             },
             settle: 500,
             early: false,
@@ -3769,6 +3859,9 @@ pub fn steps() -> Vec<Step> {
                 let ctl = app
                     .ctl(id("BarReview"))
                     .ok_or("Review disappeared while busy")?;
+                app.review_bounds_check
+                    .clone()
+                    .ok_or("no disabled Review geometry")??;
                 want(
                     ctl.role == Role::Button
                         && ctl.disabled
