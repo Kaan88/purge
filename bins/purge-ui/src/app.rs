@@ -225,6 +225,7 @@ pub struct PurgeApp {
     /// on the first frame.
     pub paint_check: Option<Result<usize, String>>,
     pub history_contrast_check: Option<Result<String, String>>,
+    pub review_bounds_check: Option<Result<(), String>>,
     /// Painted focus geometry for the scripted delete-checkbox checks.
     pub delete_outline_check: Option<Result<String, String>>,
     /// For the walk: the last frame's reading of the open title-row search (every text whole,
@@ -366,6 +367,7 @@ impl PurgeApp {
             idle_draws: Vec::new(),
             paint_check: None,
             history_contrast_check: None,
+            review_bounds_check: None,
             delete_outline_check: None,
             search_frame_check: None,
             // UI-FULLFROST.
@@ -1796,7 +1798,7 @@ impl PurgeApp {
         }
     }
 
-    fn wheel(&mut self, cx: &mut Cx<'_, ()>, dx: f32, dy: f32) {
+    fn wheel(&mut self, cx: &mut Cx<'_, ()>, dx: f32, dy: f32, precise: bool) {
         let (x, y) = self.pointer;
         self.focus.pointer_used();
         if let Some(open) = self.view.dds.open() {
@@ -1841,11 +1843,21 @@ impl PurgeApp {
         let on_strip = self.model.page == Page::History
             && v.page_area.contains(x, y)
             && v.hist.layout.is_some_and(|l| l.strip.contains(x, y));
-        let timeline_moved = on_strip && v.hist.tl.wheel(f64::from(dx), f64::from(dy));
-        if on_strip && (timeline_moved || v.hist.wheel_deadline.is_some()) {
-            // The host forwards deltas from the wheel and touchpad without a gesture phase.
-            v.hist.wheel_deadline = Some(cx.now() + Duration::from_millis(120));
-        }
+        let timeline_moved = if on_strip {
+            let moved = v.hist.tl.wheel(f64::from(dx), f64::from(dy));
+            if precise {
+                // The host forwards touchpad deltas without a gesture-end event.
+                if moved || v.hist.wheel_deadline.is_some() {
+                    v.hist.wheel_deadline = Some(cx.now() + Duration::from_millis(120));
+                }
+                moved
+            } else {
+                v.hist.wheel_deadline = None;
+                v.hist.tl.finish_wheel() || moved
+            }
+        } else {
+            false
+        };
         let moved = if timeline_moved {
             true
         } else if self.model.page == Page::Programs && v.list.area.contains(x, y) {
@@ -3735,6 +3747,10 @@ impl PurgeApp {
                     return false;
                 }
                 let hit = tl.press(&layout, x, y);
+                if tl.take_scrolled() {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
                 if hit == Hit::Nothing {
                     return false;
                 }
@@ -3913,7 +3929,7 @@ impl App for PurgeApp {
                 y,
                 button: Button::Left,
             } => self.release(cx, x, y),
-            Event::Wheel { dx, dy, .. } => self.wheel(cx, dx, dy),
+            Event::Wheel { dx, dy, precise } => self.wheel(cx, dx, dy, precise),
             Event::Key(k) => self.key(cx, k),
             // winit sends no release when the window loses the mouse in the middle of a press
             // (Alt+Tab, a dialog): everything that holds one lets go where it is. The host follows
@@ -4013,6 +4029,9 @@ impl App for PurgeApp {
         if self.script.is_some() && self.hc && self.model.page == Page::History {
             self.history_contrast_check =
                 Some(crate::script_steps::history_contrast_frame(self, p));
+        }
+        if self.script.is_some() && self.model.page == Page::Quarantine {
+            self.review_bounds_check = crate::script_steps::quarantine_review_bounds(self, p);
         }
         if self.script.is_some() {
             self.delete_outline_check = crate::script_steps::delete_outline_frame(self, p);

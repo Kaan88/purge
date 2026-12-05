@@ -5,8 +5,12 @@
 //! its quarantined items, each with its own "Delete now…". The header also has "Empty
 //! quarantine…" (docs/M4_PLAN.md F7): everything held, in one request the broker asks about.
 
+use mdshared_ui::controls::display::{
+    STATUS_BADGE_H, StatusBadge, StatusTone, draw_status_badge, status_badge_width,
+};
 use mdshared_ui::gfx::{Face, Rect, Rgb};
 use mdshared_ui::glyph;
+use mdshared_ui::infobar::InfoFill;
 use mdshared_ui::link::LINK_H;
 use mdshared_ui::pane::draw_row_fill;
 use purge_ui_model::leftovers::format_size;
@@ -477,9 +481,26 @@ fn batch_row(ui: &mut Ui, m: &Model, hit: Rect, row: Rect, i: usize, on: bool) {
     let f = (view.ring / 100.0) as f32;
     ui.ring_gauge(row.x + 32.0, cy, 18.0, f, &view.days_text, ink);
 
-    let cw = ui.chip_w(view.state);
-    let chip_x = row.right() - 14.0 - cw;
-    ui.chip(chip_x, cy - 9.0, view.state, chip_tone(view.chip));
+    let cw = if view.chip == VaultChip::Ok {
+        let badge = StatusBadge::new(view.state, StatusTone::Info).info_fill(InfoFill::Fixed);
+        let width = status_badge_width(ui.p, badge);
+        let rect = Rect::new(
+            row.right() - 14.0 - width,
+            cy - 9.0 - STATUS_BADGE_H / 2.0,
+            width,
+            STATUS_BADGE_H,
+        );
+        draw_status_badge(ui.p, &pal, rect, badge, ui.hc);
+        width
+    } else {
+        let width = ui.chip_w(view.state);
+        ui.chip(
+            row.right() - 14.0 - width,
+            cy - 9.0,
+            view.state,
+            chip_tone(view.chip),
+        )
+    };
     let urgent = b.expired || b.expiring;
     let when_ink = if urgent && !ui.hc {
         bad_ink(&pal)
