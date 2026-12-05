@@ -1,125 +1,629 @@
-//! TK-23 seam: the search field in the title row (docs/TOOLKIT_REQUESTS.md TK-23,
-//! docs/DESIGN_1_0.md "Search"). Replace this module with the toolkit's `search` when the pin has
-//! it.
-//!
-//! Until then (plan step 2) the field is drawn as 1.0 draws it, centred in the title row, and it
-//! opens the toolkit's command palette (`palette::Palette`, `app::PurgeApp::open_palette`) on a
-//! click, Ctrl+K or Ctrl+F: typing, the grouped results with their actions and the footer come
-//! with the toolkit's search in plan step 6. The palette's outcomes are read through
-//! [`outcome`], in the shape of the toolkit's `Outcome`.
-//!
-//! The field is a registered control, so a press on it never drags the window (`app::press`
-//! drags only where no control is): the drag exclusion TK-23 asks the host for.
+//! Application data and presentation for the toolkit's title-row search.
 
+use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{Face, Rect, mix};
-use mdshared_ui::palette::Outcome as PaletteOutcome;
+use mdshared_ui::glyph;
+use mdshared_ui::search::{self, Action, Empty, Footer, Found, Lead, Search};
+use mdshared_ui::textfield::FieldInput;
+use purge_model::ProgramId;
+use purge_model::exec::session::SessionId;
+use purge_rpc::casefold::{eq_ignore_case, fold, to_upper_invariant};
+use purge_rpc::methods::CandidateRef;
+use purge_ui_model::leftovers::{LeftoversPhase, format_size};
+use purge_ui_model::programs::row::initial_of;
 
+use crate::model::{Dest, Model, Page, SELECT_FIRST, STILL_RUNNING};
 use crate::ui::{Id, Role, Ui, id};
 
-/// The field's automation id (the command field's, which the rig and the walk press).
 pub const FIELD: Id = id("CommandField");
+pub const AUTHOR: &str = "CommandSearch";
+pub const PLACEHOLDER: &str = "Search programs, history, settings…";
+pub const TIMER: &str = "title-search-input";
+pub const SCAN_FOLDER: u32 = 1;
+pub const CLEAR: u32 = 2;
+const LIMIT: usize = 4;
+/// The list's width, when the window has room for it.
+const WIDTH: f32 = 1000.0;
 
-/// The field's placeholder (DESIGN_1_0 "Wording").
-pub const PLACEHOLDER: &str = "Search programs, history, settings\u{2026}";
-
-/// The field's measures: 28 high, fully round, between 220 and 460 wide.
-const H: f32 = 28.0;
-const MIN_W: f32 = 220.0;
-const MAX_W: f32 = 460.0;
-
-/// What the search reports, as the toolkit's `search::Outcome` will: a result's action to run,
-/// the list closed, or nothing for the caller (but a redraw).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Outcome {
-    /// Run `action` of result `result` (the palette: its one action, 0).
-    Run {
-        result: u32,
-        action: u32,
-    },
-    Closed,
-    /// It changed itself (its text, the current row): draw again. (The toolkit's
-    /// `Outcome::Query(text)` stands here; the palette filters its entries itself.)
-    Changed,
-    None,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Program(ProgramId),
+    Leftover(CandidateRef),
+    History(SessionId),
+    Page(Page, u8),
+    Setting(crate::screens::Anchor),
+    Command(u32),
+    Recent(String),
 }
 
-/// The palette's outcome as the search's.
-pub fn outcome(o: PaletteOutcome) -> Outcome {
-    match o {
-        PaletteOutcome::Chosen(c) => Outcome::Run {
-            result: c,
-            action: 0,
-        },
-        PaletteOutcome::Closed => Outcome::Closed,
-        PaletteOutcome::None | PaletteOutcome::Unused => Outcome::None,
-        _ => Outcome::Changed,
+pub struct TitleSearch {
+    pub widget: Search,
+    pub input: FieldInput,
+    pub area: Option<Rect>,
+    pub previous_focus: Option<Id>,
+    pub recent: Vec<String>,
+    targets: Vec<(u32, Target)>,
+    next: u32,
+}
+
+impl TitleSearch {
+    pub fn new() -> Self {
+        let field = FramedField::new()
+            .with_icon(glyph::SEARCH)
+            .with_placeholder(PLACEHOLDER)
+            .with_round_ends()
+            .with_trailing_room(64.0);
+        // Mockup rev 4 caps the list at 780 DIP. There the current program row, with its four
+        // actions and the Enter keycap, leaves about 230 DIP of text, and the toolkit cuts a
+        // longer title or detail short (one line each, no way to read the rest: TOOLKIT_REQUESTS
+        // TK-23c). At 1000 DIP (the window less 12 DIP a side at 1080) the sample's longest
+        // names and details stay whole (DECISIONS, UI step 6).
+        let mut widget = Search::new(field).with_caps_headings().with_width(WIDTH);
+        widget.set_groups(
+            [
+                "Programs",
+                "Leftovers · open review",
+                "History",
+                "Pages and settings",
+                "Commands",
+                "Recent searches",
+                "Suggested",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| (i as u8, label.into()))
+            .collect(),
+        );
+        widget.set_footer(Some(
+            Footer::new()
+                // "↑+↓": the toolkit's keycaps split at "+", so the arrows are two caps (the mockup's
+                // `<kbd>↑</kbd><kbd>↓</kbd>`).
+                .key("↑+↓", "move")
+                .key("Enter", "run")
+                .key("Tab", "other actions")
+                .key("Esc", "close")
+                .note("Every action still asks you to confirm")
+                .note_glyph(glyph::SHIELD)
+                .shaded(),
+        ));
+        Self {
+            widget,
+            input: FieldInput::new()
+                .labels(crate::view::EDIT_LABELS)
+                .timer_name(TIMER),
+            area: None,
+            previous_focus: None,
+            recent: Vec::new(),
+            targets: Vec::new(),
+            next: 1,
+        }
+    }
+
+    pub fn target(&self, found: u32) -> Option<&Target> {
+        self.targets
+            .iter()
+            .find(|(id, _)| *id == found)
+            .map(|(_, target)| target)
+    }
+
+    pub fn remember(&mut self) -> bool {
+        let query = self.widget.text().trim();
+        if query.is_empty() || self.recent.first().is_some_and(|s| s == query) {
+            return false;
+        }
+        self.recent.retain(|s| !eq_ignore_case(s, query));
+        self.recent.insert(0, query.to_owned());
+        self.recent.truncate(LIMIT);
+        true
+    }
+
+    pub fn update(&mut self, model: &Model) {
+        let query = self.widget.text().trim();
+        let candidates = results(model, &self.recent, query);
+        let empty = candidates.is_empty().then(|| {
+            let (message, scan) = if query.chars().count() <= 24 {
+                (
+                    format!("Nothing matches “{query}”"),
+                    format!("Scan a folder named “{query}”…"),
+                )
+            } else {
+                (
+                    "Nothing matches your search".into(),
+                    "Scan a folder…".into(),
+                )
+            };
+            Empty::new(format!(
+                "{message}. Searched programs, leftovers, History, pages, settings and commands."
+            ))
+            .button(SCAN_FOLDER, scan)
+            .button(CLEAR, "Clear")
+        });
+        if self.widget.empty() != empty.as_ref() {
+            self.widget.set_empty(empty);
+        }
+        let mut found = Vec::with_capacity(candidates.len());
+        let mut targets = Vec::with_capacity(candidates.len());
+        for (mut row, target) in candidates {
+            let id = self
+                .targets
+                .iter()
+                .find(|(_, old)| *old == target)
+                .map(|(id, _)| *id);
+            row.id = id.unwrap_or_else(|| {
+                let id = self.next;
+                self.next += 1;
+                id
+            });
+            targets.push((row.id, target));
+            found.push(row);
+        }
+        if self.widget.results() != found {
+            self.widget.set_results(found);
+        }
+        self.targets = targets;
     }
 }
 
-/// Where the field goes in a title row `w` wide: centred, as wide as the row's middle column
-/// (`1fr minmax(220px, 460px) 1fr`), never over the brand (which ends at `after`) or the
-/// caption buttons (which start at `before`). `None` when even 220 does not fit.
-pub fn rect(w: f32, title_h: f32, after: f32, before: f32) -> Option<Rect> {
-    // Each side column is as wide as the wider of the two sides' contents.
-    let side = after.max(w - before);
-    let fw = (w - 2.0 * side).min(MAX_W);
-    if fw < MIN_W {
+fn action(id: u32, label: &str, icon: &'static str) -> Action {
+    Action::new(id, label).glyph(icon)
+}
+
+/// The title's match in semibold: the first place the query is in it, ignoring case (the
+/// mockup's `hl`); none when the row matched by its detail.
+fn marked(row: Found, query: &str) -> Found {
+    let marks = substring_marks(&row.title, query).unwrap_or_default();
+    row.marks(marks)
+}
+
+/// The char indices of the first place `query` is in `title`, ignoring case. Folding keeps one
+/// character per character (`casefold::fold`), so indices in the folded text are the title's.
+fn substring_marks(title: &str, query: &str) -> Option<Vec<u32>> {
+    let hay: Vec<char> = title.chars().map(fold).collect();
+    let needle: Vec<char> = query.chars().map(fold).collect();
+    if needle.is_empty() || needle.len() > hay.len() {
         return None;
     }
-    let x = ((w - fw) / 2.0).round();
-    Some(Rect::new(x, ((title_h - H) / 2.0).round(), fw.round(), H))
+    let at = hay
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())?;
+    Some((at..at + needle.len()).map(|i| i as u32).collect())
 }
 
-/// Draws the field at `r` and declares it. `open`: the search (the palette) is open: the edge
-/// turns the accent with a ring of it, and the keycaps say Esc.
-pub fn draw(ui: &mut Ui, r: Rect, open: bool) {
-    let pal = ui.pal;
-    // A Tab stop, first in the window as the mockup's input is: Enter or Space opens the
-    // search, as Ctrl+K does.
-    ui.reg(FIELD, r, Role::Button, PLACEHOLDER, true);
-    let edge = if open { pal.accent } else { pal.line };
-    if open {
-        // The edge reads as 2 DIP of the accent: 1 of border and 1 of ring outside it.
-        ui.p.rbox(crate::ui::grow(r, 1.0), H / 2.0 + 1.0, pal.accent);
+pub fn flow_reason(m: &Model) -> Option<&str> {
+    m.mode.refusal().or_else(|| {
+        (m.flow.page.is_busy() || m.flow.leftovers.is_changing() || m.programs.page.check_running())
+            .then_some(STILL_RUNNING)
+    })
+}
+
+fn results(m: &Model, recent: &[String], query: &str) -> Vec<(Found, Target)> {
+    let mut rows = Vec::new();
+    if query.is_empty() {
+        rows.extend(recent.iter().map(|text| {
+            (
+                Found::new(0, 5, text)
+                    .lead(Lead::Glyph(glyph::RECENT))
+                    .action(Action::new(0, "Search")),
+                Target::Recent(text.clone()),
+            )
+        }));
+        rows.extend(commands(m, "", true));
+        return rows;
     }
-    crate::paint::frame(ui.p, r, H / 2.0, pal.field, edge);
-    ui.p.icon(
-        mdshared_ui::glyph::SEARCH,
-        14.0,
-        r.x + 19.0,
-        r.cy(),
-        pal.muted,
-    );
-    let keys: &[&str] = if open { &["Esc"] } else { &["Ctrl", "K"] };
-    let caps_w = keycaps(ui, r, keys);
-    ui.p.text(
-        Face::Ui,
-        13.0,
-        r.x + 34.0,
-        r.cy(),
-        PLACEHOLDER,
-        pal.muted,
-        (r.w - 34.0 - caps_w - 14.0).max(0.0),
-    );
-    ui.ring(FIELD, r, H / 2.0);
-}
-
-/// The shortcut as small keycaps inside the field's right end (the mockup's `kbd`: 11 px text,
-/// 18 high with its border, a `popup_line` edge, the dialog button's fill, `muted` text, 8 apart,
-/// 6 from the end). Returns how wide they are together.
-fn keycaps(ui: &mut Ui, field: Rect, keys: &[&str]) -> f32 {
-    let h = 18.0;
-    let end = field.right() - 6.0;
-    let mut x = end;
-    let y = (field.cy() - h / 2.0).round();
-    for (i, key) in keys.iter().rev().enumerate() {
-        if i > 0 {
-            x -= 8.0;
+    let folded = to_upper_invariant(query);
+    let matches = |text: &str| to_upper_invariant(text).contains(&folded);
+    for (index, program) in m
+        .programs
+        .all
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.removed && (matches(&p.name) || matches(&p.publisher)))
+        .take(LIMIT)
+    {
+        let text = initial_of(&program.name);
+        let color = crate::ui::tile_colour(&program.publisher);
+        let lead = if program.icon.is_some() {
+            Lead::Picture {
+                key: index as u64,
+                initial: text,
+                fill: color,
+            }
+        } else {
+            Lead::Tile { text, fill: color }
+        };
+        let mut row = Found::new(0, 0, &program.name)
+            .detail(format!(
+                "{} · {} · Leftovers: {}",
+                program.publisher,
+                if program.size.is_empty() {
+                    "Size unknown"
+                } else {
+                    &program.size
+                },
+                program.chip.text
+            ))
+            .lead(lead)
+            .action(action(0, "Uninstall…", glyph::DELETE))
+            .action(action(1, "Scan leftovers", glyph::SEARCH))
+            .action(action(2, "Open folder", glyph::FOLDER_OPEN))
+            .action(action(3, "Show in list", glyph::OUTLINE));
+        if let Some(reason) = flow_reason(m).or_else(|| m.programs.page.no_uninstaller(&program.id))
+        {
+            row = row.disabled(reason);
         }
-        x -= keycap_w(ui, key);
-        keycap(ui, x, y, key);
+        rows.push((marked(row, query), Target::Program(program.id.clone())));
     }
-    end - x
+    let review = &m.flow.leftovers;
+    if review.phase() == LeftoversPhase::Review {
+        rows.extend(
+            review
+                .items()
+                .iter()
+                .filter(|item| matches(&item.display_name) || matches(&item.why()))
+                .take(LIMIT)
+                .map(|item| {
+                    (
+                        marked(
+                            Found::new(0, 1, &item.display_name)
+                                .mono_title()
+                                .lead(Lead::Glyph(glyph::FOLDER))
+                                .detail(format!(
+                                    "Leftovers of {} · {} · {}",
+                                    review.program_name(),
+                                    item.look.word(),
+                                    item.size_bytes
+                                        .map_or_else(|| "Size unknown".into(), format_size)
+                                ))
+                                .action(Action::new(0, "Show in review")),
+                            query,
+                        ),
+                        Target::Leftover(item.candidate_id),
+                    )
+                }),
+        );
+    }
+    for session in m
+        .history
+        .page
+        .sessions()
+        .iter()
+        .filter(|s| matches(&s.name))
+        .take(LIMIT)
+    {
+        let (title, default) = if session.held && !session.interrupted {
+            (
+                format!("Put back the {} cleanup…", session.name),
+                action(0, "Put back…", glyph::UNDO),
+            )
+        } else {
+            (
+                session.name.clone(),
+                action(1, "Open in History", glyph::RECENT),
+            )
+        };
+        let mut row = Found::new(0, 2, title)
+            .lead(Lead::Glyph(glyph::UNDO))
+            .detail(format!(
+                "{} · {} · {}",
+                session.local.d_mmm(),
+                session.detail,
+                if session.held {
+                    format!("Files until {}", session.file_until())
+                } else {
+                    session.state.into()
+                }
+            ))
+            .action(default);
+        if session.held && !session.interrupted {
+            row = row.action(action(1, "Open in History", glyph::RECENT));
+            if !m.pages_idle() {
+                row = row.disabled("The quarantine store is busy.");
+            }
+        }
+        rows.push((marked(row, query), Target::History(session.id.clone())));
+    }
+    let pages = [
+        ("Queue", "Uninstall", Page::Pipeline),
+        ("Leftovers", "Uninstall", Page::Leftovers),
+        ("History & undo", "History", Page::History),
+        ("Quarantine", "History", Page::Quarantine),
+    ];
+    let page_rows = Dest::ALL
+        .into_iter()
+        .filter(|d| matches(d.title()))
+        .map(|d| {
+            (
+                Found::new(0, 3, d.title())
+                    .lead(Lead::Glyph(page_icon(d)))
+                    .detail(format!("Page · {}", d.shortcut()))
+                    .action(Action::new(0, "Go")),
+                Target::Page(d.page(), 0),
+            )
+        });
+    let aliases = pages
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (alias, _, _))| matches(alias))
+        .map(|(i, (alias, place, page))| {
+            (
+                Found::new(0, 3, alias)
+                    .lead(Lead::Glyph(page_icon(page.dest())))
+                    .detail(place)
+                    .action(Action::new(0, "Go")),
+                Target::Page(page, i as u8 + 1),
+            )
+        });
+    let settings = crate::screens::search_settings(m)
+        .into_iter()
+        .filter(|(_, title, section)| matches(title) || matches(section))
+        .map(|(anchor, title, section)| {
+            (
+                Found::new(0, 3, title)
+                    .lead(Lead::Glyph(glyph::GEAR))
+                    .detail(format!("Settings · {section}"))
+                    .action(Action::new(0, "Open")),
+                Target::Setting(anchor),
+            )
+        });
+    rows.extend(
+        page_rows
+            .chain(aliases)
+            .chain(settings)
+            .take(LIMIT)
+            .map(|(row, target)| (marked(row, query), target)),
+    );
+    rows.extend(commands(m, query, false));
+    rows
+}
+
+fn page_icon(dest: Dest) -> &'static str {
+    match dest {
+        Dest::Programs => glyph::OUTLINE,
+        Dest::Uninstall => glyph::DELETE,
+        Dest::History => glyph::RECENT,
+        Dest::Settings => glyph::GEAR,
+    }
+}
+
+fn commands(m: &Model, query: &str, suggested: bool) -> Vec<(Found, Target)> {
+    use purge_ui_model::programs::strings;
+    let c = &m.programs.view.commands;
+    let filters = m.programs.view.filters;
+    let mark = |on| if on { " (on)" } else { "" };
+    let n = m.programs.page.ticked().len();
+    let store = (!m.pages_idle()).then_some("The quarantine store is busy.");
+    let start = flow_reason(m);
+    let list = [
+        (
+            32,
+            "Scan a folder…".into(),
+            "Look for leftovers of a folder, program or shortcut",
+            glyph::DOWNLOAD,
+            start,
+        ),
+        (
+            33,
+            "Review eligible items".into(),
+            "Quarantine items past their retention",
+            glyph::CLOCK,
+            store,
+        ),
+        (
+            34,
+            "Check for interrupted cleanups".into(),
+            "History",
+            glyph::RELOAD,
+            store,
+        ),
+        (
+            35,
+            "Force remove a folder…".into(),
+            "Skip the vendor uninstaller",
+            glyph::FOLDER,
+            start,
+        ),
+        (
+            36,
+            "Empty quarantine…".into(),
+            "History",
+            glyph::DELETE,
+            store
+                .or((!m.quarantine.page.can_empty())
+                    .then_some("Quarantine has no items to delete.")),
+        ),
+        (
+            37,
+            "Export log…".into(),
+            "History",
+            glyph::SAVE,
+            Some("Cleanup log export is unavailable."),
+        ),
+        (
+            38,
+            "Record installed programs now".into(),
+            "Programs",
+            glyph::SAVE,
+            (!m.records.page.can_record()).then_some("Recording is unavailable right now."),
+        ),
+        (
+            20,
+            format!("Uninstall the {n} selected…"),
+            "Programs · Del",
+            glyph::DELETE,
+            start.or((n == 0).then_some(SELECT_FIRST)),
+        ),
+        (
+            21,
+            "Filter the programs list".into(),
+            "Programs",
+            glyph::OUTLINE,
+            None,
+        ),
+        (
+            22,
+            "Review leftovers".into(),
+            "Uninstall",
+            glyph::SEARCH,
+            (m.flow.leftovers.phase() != LeftoversPhase::Review)
+                .then_some("No leftovers review is open."),
+        ),
+        (23, "Theme: light".into(), "Appearance", glyph::GEAR, None),
+        (24, "Theme: dark".into(), "Appearance", glyph::GEAR, None),
+        (
+            25,
+            "Theme: use Windows setting".into(),
+            "Appearance",
+            glyph::GEAR,
+            None,
+        ),
+        (
+            26,
+            "Open install folder".into(),
+            "Programs",
+            glyph::FOLDER_OPEN,
+            (!c.open_folder_enabled)
+                .then_some("No install folder is available for the inspected program."),
+        ),
+        (
+            27,
+            "Search the web".into(),
+            "Programs",
+            glyph::SEARCH,
+            (!c.web_enabled).then_some(SELECT_FIRST),
+        ),
+        (28, "Refresh list".into(), "Programs", glyph::RELOAD, None),
+        (
+            29,
+            format!(
+                "Filter: {}{}",
+                strings::FILTER_PER_USER,
+                mark(filters.only_per_user)
+            ),
+            "Programs",
+            glyph::OUTLINE,
+            None,
+        ),
+        (
+            30,
+            format!("Filter: {}{}", strings::FILTER_32, mark(filters.only_32)),
+            "Programs",
+            glyph::OUTLINE,
+            None,
+        ),
+        (31, "Theme: bold".into(), "Appearance", glyph::GEAR, None),
+    ];
+    let folded = to_upper_invariant(query);
+    let group = if suggested { 6 } else { 4 };
+    let make = |(id, title, detail, glyph, reason)| {
+        let mut row = Found::new(0, group, title)
+            .detail(detail)
+            .lead(Lead::Glyph(glyph))
+            .action(Action::new(0, "Run"));
+        if let Some(reason) = reason {
+            row = row.disabled(reason);
+        }
+        (marked(row, query), Target::Command(id))
+    };
+    if suggested {
+        return list.into_iter().take(3).map(make).collect();
+    }
+    // As every other group, and as mockup rev 4's `has`: the text in the title or the detail,
+    // ignoring case; titles first. (A fuzzy subsequence matched "git" to "Review eligible
+    // items".)
+    let (titled, rest): (Vec<_>, Vec<_>) = list
+        .into_iter()
+        .partition(|(_, title, _, _, _)| to_upper_invariant(title).contains(&folded));
+    let related = rest
+        .into_iter()
+        .filter(|(_, _, detail, _, _)| to_upper_invariant(detail).contains(&folded));
+    titled
+        .into_iter()
+        .chain(related)
+        .take(LIMIT)
+        .map(make)
+        .collect()
+}
+
+pub fn rect(w: f32, title_h: f32, after: f32, before: f32, h: f32) -> Option<Rect> {
+    let room = 2.0 * (w / 2.0 - after).min(before - w / 2.0);
+    let width = room.min(460.0).round();
+    (width >= 220.0).then(|| {
+        Rect::new(
+            ((w - width) / 2.0).round(),
+            ((title_h - h) / 2.0).round(),
+            width,
+            h,
+        )
+    })
+}
+
+pub fn draw_field(
+    ui: &mut Ui,
+    title: &mut TitleSearch,
+    r: Rect,
+    blink: Option<std::time::Duration>,
+) {
+    let focused = ui.focus.is_focused(FIELD);
+    title.widget.set_high_contrast(ui.hc);
+    ui.reg(
+        FIELD,
+        r,
+        Role::Edit(title.widget.text().to_owned()),
+        PLACEHOLDER,
+        true,
+    );
+    field::draw_blinking(
+        ui.p,
+        &ui.pal,
+        ui.cx.anim(),
+        FIELD,
+        blink,
+        r,
+        title.widget.field_mut(),
+        field::Look {
+            focused,
+            high_contrast: ui.hc,
+            ..field::Look::default()
+        },
+    );
+    // The mockup's hint in the field: `<kbd>Ctrl</kbd><kbd>K</kbd>`, `<kbd>Esc</kbd>` while open,
+    // in the room the pill keeps at its right end (TK-23b `trailing_rect`), right-aligned.
+    let keys: &[&str] = if title.widget.is_open() {
+        &["Esc"]
+    } else {
+        &["Ctrl", "K"]
+    };
+    if let Some(room) = title.widget.field().trailing_rect(r) {
+        let w: f32 =
+            keys.iter().map(|k| keycap_w(ui, k)).sum::<f32>() + 4.0 * (keys.len() - 1) as f32;
+        let mut x = (room.right() - w).round();
+        let y = (room.cy() - 9.0).round();
+        for k in keys {
+            x += keycap(ui, x, y, k) + 4.0;
+        }
+    }
+}
+
+pub fn draw_list(ui: &mut Ui, title: &mut TitleSearch, model: &Model, window: Rect) {
+    let Some(r) = title.area else { return };
+    let pal = ui.pal;
+    let hc = ui.hc;
+    search::draw_search_list(
+        ui.p,
+        &pal,
+        &mut title.widget,
+        r,
+        window,
+        &mut |p, r, key| {
+            !hc && model
+                .programs
+                .all
+                .get(key as usize)
+                .and_then(|p| p.icon.as_ref())
+                .is_some_and(|icon| crate::screens::draw_program_icon(p, &pal, r, icon))
+        },
+    );
+    title.input.draw_menu(ui.p, &ui.pal, window);
 }
 
 /// A keycap's width (the mockup's `kbd`: 11 px words, padding 0 5).
@@ -149,36 +653,4 @@ pub(crate) fn keycap(ui: &mut Ui, x: f32, y: f32, key: &str) -> f32 {
         tw + 2.0,
     );
     w
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_field_is_centred_between_220_and_460() {
-        // 1360 wide: the brand ends near 90, the captions start at 1360 - 150.
-        let r = rect(1360.0, 48.0, 90.0, 1210.0).unwrap();
-        assert_eq!((r.w, r.h, r.y), (460.0, 28.0, 10.0));
-        assert_eq!(r.x + r.w / 2.0, 680.0, "centred");
-        // At the smallest window, 1080: still 460.
-        assert_eq!(rect(1080.0, 48.0, 90.0, 930.0).unwrap().w, 460.0);
-        // Narrower: the middle column shrinks to 220, then the field goes.
-        let r = rect(560.0, 48.0, 90.0, 410.0).unwrap();
-        assert_eq!(r.w, 260.0);
-        assert!(rect(500.0, 48.0, 90.0, 350.0).is_none());
-    }
-
-    #[test]
-    fn the_palettes_outcomes_read_as_the_searchs() {
-        assert_eq!(
-            outcome(PaletteOutcome::Chosen(7)),
-            Outcome::Run {
-                result: 7,
-                action: 0
-            }
-        );
-        assert_eq!(outcome(PaletteOutcome::Closed), Outcome::Closed);
-        assert_eq!(outcome(PaletteOutcome::None), Outcome::None);
-    }
 }

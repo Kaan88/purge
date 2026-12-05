@@ -420,6 +420,31 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn load_recent_searches(&self) -> Vec<String> {
+        self.path
+            .as_ref()
+            .and_then(|path| {
+                settings::read_patiently(&path.with_file_name("recent-searches.json"))
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_recent_searches(&self, searches: &[String]) {
+        if let Some(path) = self.writable_path() {
+            let path = path.with_file_name("recent-searches.json");
+            match settings::read_patiently(&path).and_then(|_| {
+                let text = serde_json::to_string(searches).map_err(std::io::Error::other)?;
+                settings::write_atomic(&path, &text)
+            }) {
+                Ok(()) => {}
+                Err(e) => eprintln!("Purge: {} could not be saved ({e})", path.display()),
+            }
+        }
+    }
+
     pub fn load_assistant(&self) -> purge_ui_model::assist::AssistSettings {
         self.path
             .as_ref()
