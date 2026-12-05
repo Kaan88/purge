@@ -184,10 +184,13 @@ fn main() {
             let _ = std::io::stdin().read_to_end(&mut input);
             let _ = std::fs::write(dir.join("model-stdin.txt"), input);
             assert_ne!(std::env::var_os("CODEX_HOME"), None);
-            if mode == "codex-models-bad" {
-                let _ = writeln!(out, r#"{{"unexpected": []}}"#);
-            } else {
-                let _ = out.write_all(
+            let output: &[u8] = match mode {
+                "codex-models-bad" => br#"{"unexpected": []}"#,
+                "codex-models-bad-entry" => {
+                    br#"{"models":[{"id":"fixture-small", "visibility":"list"}]}"#
+                }
+                "codex-models-not-json" => b"catalogue unavailable",
+                _ => {
                     br#"{
                     "models": [
                         {"slug":"fixture-large", "visibility":"list"},
@@ -196,8 +199,13 @@ fn main() {
                         {"slug":"fixture-hidden", "visibility":"hide"},
                         {"slug":"-invalid", "visibility":"list"}
                     ]
-                }"#,
-                );
+                }"#
+                }
+            };
+            let _ = out.write_all(output);
+            if mode == "codex-models-exit" {
+                let _ = out.flush();
+                std::process::exit(7);
             }
             return;
         }

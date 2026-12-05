@@ -1518,8 +1518,10 @@ impl Link {
                         let assistant =
                             provider(&endpoint, endpoint.reach(), sample, outbox, true, source)?;
                         drop(scope);
+                        // CLI discovery can start several processes for compatibility and model checks.
+                        let seconds = if endpoint.kind.is_cli() { 45 } else { 12 };
                         assistant
-                            .with_time_limit(std::time::Duration::from_secs(12))
+                            .with_time_limit(std::time::Duration::from_secs(seconds))
                             .models_guarded(&stop, || approval.lock(store.as_ref()))
                     })();
                     approval.complete(store.as_ref(), result)

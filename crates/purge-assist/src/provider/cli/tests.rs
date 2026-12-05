@@ -142,13 +142,27 @@ fn older_codex_and_claude_offer_documented_names_without_a_model_turn() {
 }
 
 #[test]
-fn codex_catalogue_with_an_unexpected_schema_reports_a_failure() {
-    let (dir, exe) = install(CliKind::Codex, "codex-models-bad");
-    let a = assistant(CliKind::Codex, &exe, &dir);
-    assert!(matches!(
-        a.models(&Cancel::new()),
-        Err(Failure::BadAnswer(_))
-    ));
+fn unavailable_codex_catalogues_fall_back_after_the_help_checks() {
+    for mode in [
+        "codex-models-exit",
+        "codex-models-not-json",
+        "codex-models-bad",
+        "codex-models-bad-entry",
+    ] {
+        let (dir, exe) = install(CliKind::Codex, mode);
+        let a = assistant(CliKind::Codex, &exe, &dir);
+        assert_eq!(
+            a.models(&Cancel::new()).unwrap(),
+            ["gpt-6.1-sol", "gpt-6.2-sol"],
+            "{mode}"
+        );
+        assert_eq!(
+            &calls(&dir).last().unwrap().0[..3],
+            ["debug", "models", "--bundled"]
+        );
+        let history = Outbox::new(dir.0.join("outbox.jsonl")).entries().unwrap();
+        assert_eq!(history[0].outcome, Some(crate::Delivery::Answered));
+    }
 }
 
 #[test]

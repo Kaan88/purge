@@ -211,7 +211,7 @@ const CODEX_ITEMS_ALLOWED: [&str; 4] = ["agent_message", "reasoning", "todo_list
 
 /// The time a version check may take.
 const CHECK_LIMIT: Duration = Duration::from_secs(60);
-// Documented --model values for releases without a safe machine-readable catalogue.
+// Documented --model values to suggest when discovery cannot provide a catalogue.
 const CLAUDE_ALIASES: &[&str] = &["fable", "haiku", "opus", "sonnet"];
 const CODEX_MODEL_EXAMPLES: &[&str] = &["gpt-6.1-sol", "gpt-6.2-sol"];
 /// Most bytes of standard error kept.
@@ -344,6 +344,7 @@ impl Cli {
         self.capture_owned(&owned, run)
     }
 
+    /// Captures stdout with no input or environment overrides beyond the shared launcher defaults.
     fn capture_owned(&self, args: &[String], run: &Run<'_>) -> Result<String, Failure> {
         self.capture_with_env(args, &[], run)
     }
@@ -372,6 +373,18 @@ impl Cli {
     }
 
     fn codex_models(&self, checked: &Checked, run: &Run<'_>) -> Result<Vec<String>, Failure> {
+        #[derive(serde::Deserialize)]
+        struct Catalogue {
+            models: Vec<Model>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Model {
+            slug: String,
+            visibility: String,
+        }
+
+        let fallback = || model_list(CODEX_MODEL_EXAMPLES.iter().map(|id| (*id).into()));
         // The debug command lacks exec's --ignore-user-config. Give it an empty configuration
         // folder, and use only --bundled, which skips the remote refresh.
         let work = WorkDir::new()?;
@@ -391,9 +404,7 @@ impl Cli {
             || !has_command(&help(&["debug", "--help"])?, "models")
             || !help(&["debug", "models", "--help"])?.contains("--bundled")
         {
-            return Ok(model_list(
-                CODEX_MODEL_EXAMPLES.iter().map(|id| (*id).into()),
-            ));
+            return Ok(fallback());
         }
 
         let mut args = vec!["debug".into(), "models".into(), "--bundled".into()];
@@ -402,17 +413,29 @@ impl Cli {
         for name in &checked.disable {
             args.extend(["--disable".into(), name.clone()]);
         }
-        let output = self.capture_with_env(&args, &env, run)?;
-        let json: Value = serde_json::from_str(&output)
-            .map_err(|_| Failure::BadAnswer("Codex returned an invalid model catalogue".into()))?;
-        let models = json["models"].as_array().ok_or_else(|| {
-            Failure::BadAnswer("the Codex model catalogue has no models array".into())
-        })?;
-        Ok(model_list(models.iter().filter_map(|model| {
-            (model["visibility"] == "list")
-                .then(|| model["slug"].as_str().map(str::to_owned))
-                .flatten()
-        })))
+        let out = spawn_and_wait(&self.exe, &args, &env, None, run, &mut |_| Ok(()))?;
+        if let Some(stopped) = out.stopped {
+            return Err(stopped);
+        }
+        match out.code {
+            Some(0) => {}
+            Some(_) => return Ok(fallback()),
+            None => {
+                return Err(Failure::CliFailed(
+                    "`codex debug models` ended with no exit code".into(),
+                ));
+            }
+        }
+        let Ok(catalogue) = serde_json::from_str::<Catalogue>(&out.stdout.join("\n")) else {
+            return Ok(fallback());
+        };
+        Ok(model_list(
+            catalogue
+                .models
+                .into_iter()
+                .filter(|model| model.visibility == "list")
+                .map(|model| model.slug),
+        ))
     }
 }
 
