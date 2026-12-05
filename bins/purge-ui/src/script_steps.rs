@@ -9658,6 +9658,67 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-long-request",
+            act: |app, _| {
+                if let Some(crate::link::assist::Dialog::Preview { body, .. }) =
+                    &mut app.model.assist.dialog
+                {
+                    let record = r#"{"kind":"file","location":"Example App\\Cache","reason":"Sample wrapped request text"}"#;
+                    let records = vec![record; 360].join(",");
+                    let fixture =
+                        format!(r#"{{"schema":"purge.agent-view/1","items":[{records}]}}"#);
+                    app.note = std::mem::replace(body, fixture);
+                }
+            },
+            check: |app| {
+                preview(app)?;
+                let shown = label_of(app, "AssistPreviewText");
+                want(
+                    shown.len() > 16 * 1024 && !shown.contains('\n'),
+                    "the exact request is a single line above the windowed-wrap threshold",
+                )?;
+                Ok("the long fixture is shown byte for byte".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-long-request-scrolled",
+            act: |app, cx| {
+                let v = &app.view.assist;
+                let (area, height) = (v.modal_area, v.modal_height);
+                app.view.assist.modal.jump_to(480.0, height, area.h);
+                cx.request_redraw_all();
+            },
+            check: |app| {
+                let v = &app.view.assist;
+                want(v.modal.target() > 400.0, "the long request cannot scroll")?;
+                let shown = app.ctl(id("AssistPreviewText")).ok_or("no request text")?;
+                want(
+                    shown.rect.h + 1.0 >= v.modal_area.h && shown.label.len() > 16 * 1024,
+                    "the long line does not fill the scrolled viewport",
+                )?;
+                Ok("the long request wraps through the scrolled viewport".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-restore-request-preview",
+            act: |app, cx| {
+                if let Some(crate::link::assist::Dialog::Preview { body, .. }) =
+                    &mut app.model.assist.dialog
+                {
+                    *body = std::mem::take(&mut app.note);
+                }
+                app.view.assist.modal.jump_to(0.0, 0.0, 0.0);
+                cx.request_redraw_all();
+            },
+            check: preview,
+            settle: 500,
+            early: false,
+        },
+        Step {
             name: "assist-review-send",
             act: |app, cx| {
                 if let Some(crate::link::assist::Dialog::Preview { body, .. }) =
@@ -12866,10 +12927,9 @@ fn find_leftovers_if_asked(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
 
 /// The open search as the frame just drew it: the card inside the window and under the field,
 /// and every text of it whole, measured with the painter that drew it and laid out by the
-/// toolkit's rules (`search_draw.rs` at the pin: a lead puts the text 48 DIP in, it ends 12 DIP
-/// before the first shown action or the Enter keycap, the disabled reason within 40 % of the
-/// row, the footer's note within 45 % of it and its keys left of the note, the caps headings,
-/// the empty state's one line). Under a contrast theme the current row is outlined in the text
+/// toolkit's layout: primary actions share a right edge, extra actions extend left, and cut
+/// result text is recorded in full. The footer, headings and empty-state controls fit their
+/// allotted space. Under a contrast theme the current row is outlined in the text
 /// colour. Run by `paint` while the search is open in a scripted run.
 pub(crate) fn search_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, String> {
     let title = &app.view.title_search;
@@ -12877,7 +12937,10 @@ pub(crate) fn search_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, St
     let field = title.area.ok_or("no search field")?;
     let card = s.card();
     let (w, h) = app.view.drawn_size;
-    want(card.w > 0.0, "the open search drew no card")?;
+    want(
+        (card.w - 780.0).abs() <= 0.5,
+        format!("search card width is {} DIP", card.w),
+    )?;
     want(
         card.x >= 0.0 && card.right() <= w + 0.5 && card.bottom() <= h + 0.5,
         format!("the card {card:?} leaves the {w} x {h} window"),
@@ -12903,15 +12966,20 @@ pub(crate) fn search_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, St
             room.x - field.x - 40.0,
         )?;
     }
-    // Rows: the right inset is 16 while the list scrolls, 8 otherwise.
     let list = s.list_rect();
     let n = s.results().len();
-    let scrolls = s.scroll() > 0.0
-        || n.checked_sub(1)
-            .and_then(|last| s.row_rect(last))
-            .is_some_and(|r| r.bottom() > list.bottom() + 0.5);
-    let inset = if scrolls { 16.0 } else { 8.0 };
+    let mut primary_edge = None;
+    for i in 0..n {
+        if let Some(primary) = s.action_rect_any(i, 0) {
+            let edge = primary_edge.get_or_insert(primary.right());
+            want(
+                (primary.right() - *edge).abs() <= 0.5,
+                "primary actions do not align",
+            )?;
+        }
+    }
     let mut whole = 0;
+    let mut cuts = 0;
     for i in s.visible() {
         let f = &s.results()[i];
         let r = s.row_rect(i).ok_or("a visible row has no place")?;
@@ -12919,12 +12987,7 @@ pub(crate) fn search_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, St
             // Part way in view: cut by the list's edge, which scrolls, not by its width.
             continue;
         }
-        let x = if f.lead.is_some() {
-            r.x + 48.0
-        } else {
-            r.x + 14.0
-        };
-        let mut right = r.right() - inset;
+        let mut right = r.right();
         let shown = s.shown_actions(i);
         if shown > 0 {
             for (k, a) in f.actions.iter().enumerate().take(shown) {
@@ -12936,40 +12999,30 @@ pub(crate) fn search_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, St
                     p.measure(Face::Ui, 12.0, &a.label) + pad,
                     b.w,
                 )?;
-                right = right.min(b.x);
+                want(
+                    b.right() <= right + 0.5,
+                    "extra search actions must extend to the left",
+                )?;
+                right = b.x;
             }
             if s.current_index() == Some(i)
-                && let Some(c) = s.keycap_rect()
+                && let (Some(c), Some(edge)) = (s.keycap_rect(), primary_edge)
             {
-                right = right.min(c.x);
+                want(
+                    edge < c.x && c.right() <= r.right(),
+                    "no reserved space for Enter",
+                )?;
             }
         } else if let Some(reason) = &f.disabled {
             let rw = p.measure(Face::Ui, 12.0, reason);
             fits("the reason", reason, rw, (r.w * 0.4).max(60.0))?;
-            right -= rw;
         }
-        let max = (right - 12.0 - x).max(0.0);
-        let marked: String = f
-            .title
-            .chars()
-            .enumerate()
-            .filter(|(k, _)| f.marks.contains(&(*k as u32)))
-            .map(|(_, c)| c)
-            .collect();
-        let tw = if f.mono {
-            p.measure(Face::Mono, 12.0, &f.title)
-        } else {
-            p.measure(Face::Ui, 13.5, &f.title) + p.measure(Face::Semibold, 13.5, &marked)
-                - p.measure(Face::Ui, 13.5, &marked)
-        };
-        fits("the title", &f.title, tw, max)?;
-        if !f.detail.is_empty() {
-            fits(
-                "the detail",
-                &f.detail,
-                p.measure(Face::Ui, 11.5, &f.detail),
-                max,
+        if let Some((cut, title, detail)) = s.cut(i) {
+            want(
+                title == f.title && detail == f.detail,
+                "a cut lost its original text",
             )?;
+            cuts += usize::from(cut.title || cut.detail);
         }
         if let Some(hr) = s.heading_rect(i) {
             let label = s.group_label(f.group).unwrap_or("");
@@ -13039,7 +13092,7 @@ pub(crate) fn search_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, St
         )?;
     }
     Ok(format!(
-        "{whole} whole rows of {n}{}",
+        "{whole} visible rows of {n}, {cuts} with cut text{}",
         if app.hc && current.is_some() {
             ", the current one outlined in the text colour"
         } else {
@@ -13068,7 +13121,7 @@ fn search_for(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, query: &str) {
     app.type_text(cx, query);
 }
 
-/// Uses the arrow keys to reach the result and its action, ready for Enter.
+/// Uses Down and Tab to reach the result and its action, ready for Enter.
 fn focus_search_action(
     app: &mut PurgeApp,
     cx: &mut Cx<'_, ()>,
@@ -13089,7 +13142,7 @@ fn focus_search_action(
     for _ in 0..widget.results().len() {
         if app.view.title_search.widget.current_index() == Some(index) {
             for _ in 0..key {
-                app.press_key(cx, KeyName::Right, NONE);
+                app.press_key(cx, KeyName::Tab, NONE);
             }
             return app
                 .view
@@ -13166,7 +13219,7 @@ fn search_revealed_keepass(app: &PurgeApp) -> Result<(), String> {
 
 /// The walk's search steps (UI step 6), at the end of the walk so that what they open and run
 /// changes nothing a later step relies on. The walk runs them at 1360 x 860 and at 1080 x 700;
-/// each frame of the open search is measured (`search_frame`): no text of it is cut.
+/// each open search frame is checked for alignment, fit and recoverable cut text.
 fn search_steps() -> Vec<Step> {
     vec![
         Step {
@@ -13322,7 +13375,7 @@ fn search_steps() -> Vec<Step> {
                         Some(1),
                         Some(2),
                         Some(1),
-                        Some(2),
+                        Some(0),
                         Some(1),
                         Some(0)
                     ]
@@ -13354,6 +13407,52 @@ fn search_steps() -> Vec<Step> {
             early: true,
         },
         Step {
+            name: "search-cut-result",
+            act: |app, cx| search_for(app, cx, "{e7f8"),
+            check: |app| {
+                let s = &app.view.title_search.widget;
+                want(
+                    s.cut(0).is_some_and(|(cut, _, _)| cut.title || cut.detail),
+                    "sample result fits without a cut",
+                )?;
+                search_drawn(app)
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "search-cut-tooltip",
+            act: |app, cx| {
+                if let Some(row) = app.view.title_search.widget.row_rect(0) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: row.x + 50.0,
+                            y: row.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                let title = &app.view.title_search;
+                let want_tip = title
+                    .widget
+                    .cut_tooltip()
+                    .ok_or("no hover tooltip candidate")?;
+                let shown = title.cut_tip.shown().ok_or("the tooltip never opened")?;
+                let (_, full_title, full_detail) =
+                    title.widget.cut(0).ok_or("the row has no cut")?;
+                want(
+                    shown.key == want_tip.key
+                        && shown.text == format!("{full_title}\n{full_detail}"),
+                    "the tooltip lost the result's full text",
+                )?;
+                Ok("tooltip shows the complete title and detail".into())
+            },
+            settle: 900,
+            early: false,
+        },
+        Step {
             name: "search-press-outside-closes",
             act: |app, cx| {
                 // The empty title row left of the field: the list closes and the press is used
@@ -13381,6 +13480,10 @@ fn search_steps() -> Vec<Step> {
                     "a press outside left the search open",
                 )?;
                 want(app.note == "true", "the press was passed to the title row")?;
+                want(
+                    app.view.title_search.cut_tip.shown().is_none(),
+                    "the tooltip survived closing the search",
+                )?;
                 Ok("the press closed and cleared the search and was consumed".into())
             },
             settle: 300,
@@ -13389,8 +13492,7 @@ fn search_steps() -> Vec<Step> {
         Step {
             name: "search-press-on-a-tab-runs-it",
             act: |app, cx| {
-                // Settings, at the sidebar's foot: under the list at either size (at 1080 the
-                // list is 1000 wide and covers the collapsed sidebar's upper rows).
+                // Settings is at the sidebar's foot, outside the search at either size.
                 search_for(app, cx, "docker");
                 app.click(cx, crate::screens::nav_id(Dest::Settings));
             },

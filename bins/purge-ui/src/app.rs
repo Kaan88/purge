@@ -4181,7 +4181,7 @@ impl App for PurgeApp {
         if name == MCP_BRIDGE_RETRY_TIMER {
             return self.pump(cx);
         }
-        if name == search_bar::TIMER {
+        if matches!(name, search_bar::TIMER | search_bar::TIP_TIMER) {
             return self.title_search_timer(cx, name);
         }
         if self.bar_timer(cx, name) {
