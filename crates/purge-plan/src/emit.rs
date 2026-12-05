@@ -192,6 +192,7 @@ pub fn apply_keep_rules(
             band: Band::Blocked,
             preselected: false,
             score: item.decision.as_ref().map_or(0, |decision| decision.score),
+            preselection_reasons: Vec::new(),
             explanation: purge_policy::explain::render_joined(item, Band::Blocked, &[]),
         });
         changed = true;
@@ -622,6 +623,7 @@ mod tests {
             band: Band::Likely,
             preselected: true,
             score: 5,
+            preselection_reasons: Vec::new(),
             explanation: String::new(),
         });
         let plan = to_plan0("app", ScanMode::External, &[undecided, changed, odd]);

@@ -398,7 +398,7 @@ pub fn blocker_line(blocker: &Blocker) -> String {
         ReversibilityNone => s("Removing it cannot be undone"),
         InUse => s("Currently in use"),
         MsiPackageUnreadable => {
-            s("An installed product's package could not be read to rule it out")
+            s("Purge could not finish checking whether a Windows Installer product owns this item")
         }
         ChangedSinceScan => s("Changed since the scan"),
         Driver => s("Kept: it is a driver"),

@@ -120,6 +120,7 @@ impl Spec {
                 band: self.band,
                 preselected: self.preselected,
                 score: 9,
+                preselection_reasons: Vec::new(),
                 explanation: "sample".into(),
             }),
         }

@@ -420,6 +420,7 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
             preselected: false,
             score: total,
             explanation: explain::render_joined(c, Band::Blocked, &[]),
+            preselection_reasons: explain::render(c, Band::Blocked, &[]),
         };
     }
 
@@ -674,11 +675,46 @@ pub fn decide(candidate: &Candidate, ctx: &PolicyCtx) -> Decision {
         notes.push(Note::AgentProposed);
     }
 
+    let mut preselection_reasons = Vec::new();
+    if !preselected {
+        preselection_reasons.extend(c.blockers.iter().map(explain::blocker_line));
+        for note in notes.iter().filter(|&&note| note != Note::DeclaredSegment) {
+            let reason = explain::note_line(*note);
+            if !preselection_reasons.iter().any(|line| line == reason) {
+                preselection_reasons.push(reason.to_owned());
+            }
+        }
+        if !supported && !any_tier_a {
+            preselection_reasons
+                .push("Purge found no strong record tying this item to the program.".into());
+        }
+        if safe_score < SAFE_MIN {
+            preselection_reasons.push(format!(
+                "The evidence scores {safe_score} for automatic selection. It needs at least {SAFE_MIN}."
+            ));
+        }
+        let mode_reason = if ctx.mode == ScanMode::Forced {
+            Some(Note::ForcedMode)
+        } else if !ctx.verify_gone.is_passed() {
+            Some(Note::NotVerifiedGone)
+        } else {
+            None
+        };
+        if let Some(note) = mode_reason.filter(|note| !notes.contains(note)) {
+            preselection_reasons.push(explain::note_line(note).to_owned());
+        }
+        if preselection_reasons.is_empty() {
+            preselection_reasons
+                .push("The available evidence falls short of the Safe rating.".into());
+        }
+    }
+
     Decision {
         band,
         preselected,
         score: total,
         explanation: explain::render_joined(c, band, &notes),
+        preselection_reasons,
     }
 }
 

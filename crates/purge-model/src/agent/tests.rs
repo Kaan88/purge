@@ -45,6 +45,7 @@ fn cand(
             band,
             preselected,
             score: 1,
+            preselection_reasons: Vec::new(),
             explanation: "because".into(),
         }),
         item_fp: None,

@@ -68,6 +68,7 @@ pub(crate) fn candidate(
             band,
             preselected,
             score: 9,
+            preselection_reasons: Vec::new(),
             explanation: "test".into(),
         }),
     }

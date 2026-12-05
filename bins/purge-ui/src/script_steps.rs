@@ -2159,6 +2159,43 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "leftovers-unticked-reason",
+            act: |app, _| {
+                let l = &mut app.model.flow.leftovers;
+                if let Some(item) = l
+                    .items()
+                    .iter()
+                    .find(|item| item.is_user_data() && !item.checked)
+                {
+                    let id = item.candidate_id;
+                    let calls = l.select(id);
+                    app.model.flow.ltake(calls);
+                    app.view.reveal_leftover = Some(id);
+                }
+            },
+            check: check_unticked_reason,
+            settle: 650,
+            early: false,
+        },
+        Step {
+            name: "leftovers-unticked-reason-contrast",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+            },
+            check: |app| {
+                want(app.hc, "the review uses the high-contrast palette")?;
+                check_unticked_reason(app)
+            },
+            settle: 650,
+            early: false,
+        },
+        page_step("leftovers-restore-contrast", |app, cx| {
+            app.hc_forced = None;
+            app.event(cx, Event::Contrast(false));
+            leftovers_scroll(app, false);
+        }),
+        Step {
             name: "leftovers-tick-and-evidence",
             act: |app, cx| {
                 let l = &app.model.flow.leftovers;
@@ -4365,6 +4402,46 @@ fn click_leftover(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, n: usize) {
 
 /// Unticks every leftover, so a step starts from nothing picked (as `click_row` empties the
 /// Programs selection).
+fn check_unticked_reason(app: &PurgeApp) -> Result<String, String> {
+    let l = &app.model.flow.leftovers;
+    let (index, item) = l
+        .items()
+        .iter()
+        .enumerate()
+        .find(|(_, item)| l.selected() == Some(&item.candidate_id))
+        .ok_or("no inspected leftover")?;
+    want(!item.checked, "inspecting the item did not tick it")?;
+    let reason = l
+        .unticked_reasons(item)
+        .first()
+        .copied()
+        .ok_or("no reason")?;
+    let row = app
+        .ctl(Id("ItemTickReason", index as u32 + 1))
+        .ok_or("no reason on the row")?;
+    let detail = app
+        .ctl(Id("DUntickedReason", 1))
+        .ok_or("no reason in the detail")?;
+    want(
+        row.label == reason && detail.label == reason,
+        "the list and detail give the same complete reason",
+    )?;
+    want(
+        row.rect.h > 20.0
+            && detail.rect.h > 20.0
+            && row.rect.y > app.view.left_area.y
+            && row.rect.bottom() < app.view.left_area.bottom()
+            && detail.rect.y > app.view.ev_area.y
+            && detail.rect.bottom() < app.view.ev_area.bottom(),
+        "the long reason wraps and fits in the list and detail",
+    )?;
+    want(
+        label_of(app, "AssistantTickPolicy") == ltext::ASSISTANT_TICK_POLICY,
+        "the review explains the Assistant's role",
+    )?;
+    Ok("wrapped reason in the list and detail, with the Assistant selection policy".into())
+}
+
 fn untick_leftovers(app: &mut PurgeApp) {
     let l = &mut app.model.flow.leftovers;
     let ticked: Vec<_> = l
@@ -4724,6 +4801,25 @@ fn leftovers_m4_steps() -> Vec<Step> {
         },
         // Step 4: "Always keep" asks first (mockup rev 4: "Always keep this item?"), with the
         // keyboard on Cancel.
+        Step {
+            name: "leftovers-reveal-keep-action",
+            act: |app, _| {
+                let v = &mut app.view;
+                v.ev_scroll.jump_to(v.ev_content, v.ev_content, v.ev_area.h);
+            },
+            check: |app| {
+                let button = app
+                    .ctl(id("KeepAlwaysButton"))
+                    .ok_or("no Always keep action")?;
+                want(
+                    button.rect.h >= 25.0 && button.rect.bottom() <= app.view.ev_area.bottom(),
+                    "Always keep is fully in view",
+                )?;
+                Ok("Always keep is in view".into())
+            },
+            settle: 400,
+            early: false,
+        },
         Step {
             name: "leftovers-always-keep-asks",
             act: |app, cx| {
@@ -8859,6 +8955,41 @@ fn assist_steps() -> Vec<Step> {
                 Ok("review settled; exact request saved; one warning unticked".into())
             },
             settle: 3200,
+            early: false,
+        },
+        Step {
+            name: "assist-reveal-tick-again",
+            act: |app, _| {
+                let warning = app.model.assist.pane.cards().iter().position(|card| {
+                    matches!(
+                        card,
+                        Card::Warning {
+                            state: WarningState::Unticked,
+                            ..
+                        }
+                    )
+                });
+                if let Some(card) = warning.and_then(|i| app.ctl(Id("AssistCard", i as u32 + 1))) {
+                    let bottom = card.rect.bottom();
+                    let v = &mut app.view.assist;
+                    let scroll = (bottom - v.cards_area.bottom()).max(0.0);
+                    v.cards
+                        .jump_to(v.cards.target() + scroll, v.cards_height, v.cards_area.h);
+                }
+            },
+            check: |app| {
+                let area = app.view.assist.cards_area;
+                want(
+                    app.ctls.iter().any(|c| {
+                        c.id.0 == "AssistRetick"
+                            && c.rect.y >= area.y
+                            && c.rect.bottom() <= area.bottom()
+                    }),
+                    "the return action fits inside the Assistant's scroll area",
+                )?;
+                Ok("Tick again is in view".into())
+            },
+            settle: 400,
             early: false,
         },
         Step {

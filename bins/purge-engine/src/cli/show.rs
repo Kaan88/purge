@@ -228,6 +228,7 @@ mod tests {
                 band,
                 preselected: band == Band::Safe,
                 score: 0,
+                preselection_reasons: Vec::new(),
                 explanation: explanation.into(),
             }),
             item_fp: None,

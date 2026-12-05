@@ -672,6 +672,12 @@ fn row_warnings(candidate: &Candidate) -> Vec<Warning> {
                 .to_owned(),
         });
     }
+    if let Some(decision) = &candidate.decision {
+        warnings.extend(decision.preselection_reasons.iter().map(|reason| Warning {
+            code: row_mark::PRESELECTION_REASON.to_owned(),
+            message: reason.clone(),
+        }));
+    }
     warnings
 }
 
@@ -767,6 +773,7 @@ mod tests {
                 band: Band::Likely,
                 preselected: false,
                 score: 6,
+                preselection_reasons: Vec::new(),
                 explanation: "test".into(),
             }),
         }
@@ -830,6 +837,7 @@ mod tests {
             band: Band::Safe,
             preselected: false,
             score: 10,
+            preselection_reasons: Vec::new(),
             explanation: "test".into(),
         });
         let mut ticked = candidate(Action::DeleteValue);
@@ -837,6 +845,7 @@ mod tests {
             band: Band::Likely,
             preselected: true,
             score: 6,
+            preselection_reasons: Vec::new(),
             explanation: "test".into(),
         });
         for bad in [safe, ticked] {

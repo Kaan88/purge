@@ -645,6 +645,7 @@ fn rig_candidates(doc: TargetsDoc) -> Result<Vec<Candidate>, String> {
                 band: Band::Safe,
                 preselected: !package,
                 score: 9,
+                preselection_reasons: Vec::new(),
                 explanation:
                     "rig target (plan from-targets, a test tool of the VM rig); not decided \
                               by the policy"

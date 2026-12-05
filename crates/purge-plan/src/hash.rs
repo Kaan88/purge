@@ -134,6 +134,7 @@ mod tests {
             band,
             preselected,
             score: 9,
+            preselection_reasons: Vec::new(),
             explanation: "because".into(),
         });
         c

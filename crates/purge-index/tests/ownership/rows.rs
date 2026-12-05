@@ -564,11 +564,13 @@ fn msi_only_products_own_their_rows() {
     unreadable.sort();
     assert_eq!(unreadable, vec![P2, P3]);
     assert!(
-        ix.stats()
-            .errors
-            .iter()
-            .any(|e| e.contains("whose user is not known")),
+        ix.stats().errors.iter().any(|e| e.contains(P3)
+            && e.contains("UserManaged")
+            && e.contains("user SID is unavailable")),
         "{:?}",
         ix.stats().errors
     );
+    assert!(ix.stats().errors.iter().any(|e| e.contains(P2)
+        && e.contains("Machine")
+        && e.contains("LocalPackage read failed: not found")));
 }

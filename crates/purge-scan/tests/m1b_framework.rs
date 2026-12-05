@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use purge_guard::canon::GuardEnv;
 use purge_index::baseline::Baseline;
 use purge_index::baseline_view::BaselineView;
-use purge_index::ownership::{MACHINE_SID, OwnershipLimits, USERDATA, pack_guid};
+use purge_index::ownership::{
+    MACHINE_SID, OwnershipIndex, OwnershipInput, OwnershipLimits, USERDATA, pack_guid,
+};
 use purge_index::sysobj::{ProgramRef, ServiceFacts, SysObjectIndex};
 use purge_model::{
     Action, Anchors, AppRef, Blocker, Candidate, Category, Evidence, EvidenceKind, ExeFile,
@@ -1226,7 +1228,9 @@ fn msi_blockers_whole_key_row_blocks_descendant_value() {
 #[test]
 fn msi_blockers_unreadable_is_soft() {
     // `OTHER`'s package is not in the fixture: unreadable.
-    let world = World::new(machine()).with_ext(&[msi_entry(OTHER, LP_OTHER)]);
+    let mut installed = msi_entry(OTHER, LP_OTHER);
+    installed.display_name = "7-Zip Companion".into();
+    let world = World::new(machine()).with_ext(&[installed]);
     assert!(!world.ext.ownership.unreadable().is_empty());
     let ctx = world.ctx();
     // R2a S11: an unreadable package hides its registry rows only; under Classes that is said.
@@ -1255,6 +1259,104 @@ fn msi_blockers_unreadable_is_soft() {
     ] {
         assert!(ctx.msi_blockers(&target).is_empty(), "{target:?}");
     }
+}
+
+#[test]
+fn classes_hold_follows_the_unreadable_products_identity() {
+    let mut installed = msi_entry(OTHER, LP_OTHER);
+    installed.display_name = "Example Photo Editor".into();
+    let world = World::new(machine()).with_ext(&[installed.clone()]);
+    let named = Target::RegKey {
+        path: r"HKLM\SOFTWARE\Classes\7-Zip.Archive".into(),
+    };
+    let unscoped = Target::RegKey {
+        path: r"HKLM\SOFTWARE\Classes\CLSID\{11111111-1111-1111-1111-111111111111}".into(),
+    };
+    assert!(world.ctx().msi_blockers(&named).is_empty());
+    assert_eq!(
+        world.ctx().msi_blockers(&unscoped),
+        vec![Blocker::MsiPackageUnreadable]
+    );
+
+    installed.display_name = "7-Zip Companion".into();
+    let world = World::new(machine()).with_ext(&[installed]);
+    assert_eq!(
+        world.ctx().msi_blockers(&named),
+        vec![Blocker::MsiPackageUnreadable]
+    );
+}
+
+#[test]
+fn budget_limited_product_still_holds_its_namespace() {
+    let mut world = World::new(machine());
+    world
+        .fixture
+        .set_msi_tables(LP_OTHER, registry_tables(Vec::new()));
+    let mut entry = msi_entry(OTHER, LP_OTHER);
+    entry.display_name = "7-Zip Companion".into();
+    let index = OwnershipIndex::build_with_limits(
+        &OwnershipInput {
+            reg: &world.fixture,
+            fs: &world.fixture,
+            sys: &world.fixture,
+            products: &[entry],
+            msi_only: &[],
+            threads: 1,
+            cache: None,
+        },
+        OwnershipLimits {
+            max_rows: 0,
+            ..OwnershipLimits::default()
+        },
+    );
+    assert!(index.stats().capped);
+    world.ext = ScanExt::new(index, Default::default());
+    assert_eq!(
+        world.ctx().msi_blockers(&Target::RegKey {
+            path: r"HKLM\SOFTWARE\Classes\7-Zip.Archive".into(),
+        }),
+        vec![Blocker::MsiPackageUnreadable]
+    );
+}
+
+#[test]
+fn advertised_without_a_package_can_still_have_associations() {
+    let mut fx = machine();
+    fx.set_msi_state(OTHER, MsiContext::Machine, MsiProductState::Advertised);
+    let mut entry = msi_entry(OTHER, LP_OTHER);
+    entry.display_name.clear();
+    entry.msi.as_mut().unwrap().local_package = None;
+    let world = World::new(fx).with_ext(&[entry]);
+    let ctx = world.ctx();
+    assert_eq!(
+        ctx.msi_blockers(&Target::RegKey {
+            path: r"HKLM\SOFTWARE\Classes\.7z".into(),
+        }),
+        vec![Blocker::MsiPackageUnreadable]
+    );
+    assert!(
+        ctx.msi_blockers(&Target::RegValue {
+            path: format!(
+                r"HKU\{SID}_Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"
+            ),
+            name: format!(r"{ROOT}\7zFM.exe.FriendlyAppName"),
+        })
+        .is_empty()
+    );
+    assert!(
+        ctx.msi_blockers(&Target::RegKey {
+            path: r"HKLM\SOFTWARE\Classes\WOW6432Node\AppID\{11111111-1111-1111-1111-111111111111}"
+                .into(),
+        })
+        .is_empty()
+    );
+    assert!(world.ext.ownership.stats().errors.iter().any(|error| {
+        error.contains("Unnamed MSI product")
+            && error.contains(OTHER)
+            && error.contains("Machine")
+            && error.contains("advertised only (state 1)")
+            && error.contains("no LocalPackage")
+    }));
 }
 
 /// R2a S1: a SharedDLLs count is explained only by the app's own components whose live clients still

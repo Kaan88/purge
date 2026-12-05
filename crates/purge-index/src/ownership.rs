@@ -52,7 +52,7 @@ use purge_source::filesystem::FileSystemSource;
 use purge_source::registry::RegistrySource;
 use purge_source::sysobj::MsiTables;
 use purge_source::system::SystemSource;
-use purge_source::types::{REG_DWORD, RegValue, SourceError};
+use purge_source::types::{MsiProductState, REG_DWORD, RegValue, SourceError};
 
 use msi_rows::{ANY_USER, ResolvedRow, RowContext, RowValue};
 
@@ -300,6 +300,7 @@ pub struct OwnershipIndex {
     products: Vec<ProductRef>,
     product_by_packed: HashMap<String, u32>,
     unreadable: Vec<ProductRef>,
+    advertised_without_package: HashSet<String>,
     components: Vec<Component>,
     component_by_id: HashMap<String, u32>,
     /// Folded file key path -> (component, key path entry).
@@ -1057,22 +1058,37 @@ impl OwnershipIndex {
             // user, as a code-only match gives): its per-user rows could not be placed in any hive and
             // would be dropped one by one. Its rows are unknown, said once here (R2a S8).
             if input.context != MsiContext::Machine && input.user_sid.is_none() {
-                self.stats.errors.push(format!(
-                    "{}: a per-user product whose user is not known; its rows are unknown",
-                    self.products[p as usize].product_code
-                ));
-                self.unreadable.push(self.products[p as usize].clone());
+                self.mark_package_unknown(
+                    self.products[p as usize].clone(),
+                    "Windows Installer's user SID is unavailable",
+                );
                 unknown.push(p);
                 continue;
             }
             match input.local_package.map(str::trim) {
                 Some(lp) if !lp.is_empty() => todo.push((p, lp.to_owned())),
                 _ => {
-                    self.stats.errors.push(format!(
-                        "{}: no LocalPackage; its rows are unknown",
-                        self.products[p as usize].product_code
-                    ));
-                    self.unreadable.push(self.products[p as usize].clone());
+                    let product = self.products[p as usize].clone();
+                    // The source's state query is for the calling user and the machine. Never use it
+                    // to infer the state of another user's product with the same ProductCode.
+                    let advertised = product.context == MsiContext::Machine
+                        && inp
+                            .sys
+                            .msi_product_state_all(&product.product_code)
+                            .is_ok_and(|states| {
+                                states.iter().any(|state| {
+                                    state.context == MsiContext::Machine
+                                        && state.state == MsiProductState::Advertised
+                                })
+                            });
+                    let reason = if advertised {
+                        self.advertised_without_package
+                            .insert(product.packed_code.clone());
+                        "Windows Installer reports advertised only (state 1), with no LocalPackage"
+                    } else {
+                        "no LocalPackage"
+                    };
+                    self.mark_package_unknown(product, reason);
                     unknown.push(p);
                 }
             }
@@ -1096,14 +1112,10 @@ impl OwnershipIndex {
 
         let mut held = 0usize;
         let mut capped = false;
-        for ((p, lp), read) in todo.iter().zip(reads) {
+        for ((p, _), read) in todo.iter().zip(reads) {
             let product = self.products[*p as usize].clone();
             let tables = match read {
-                _ if capped => None,
-                TablesRead::Skipped => {
-                    capped = true;
-                    None
-                }
+                TablesRead::Skipped => None,
                 TablesRead::Read(t) => {
                     self.stats.packages_read += 1;
                     Some(t)
@@ -1113,29 +1125,42 @@ impl OwnershipIndex {
                     Some(t)
                 }
                 TablesRead::Unreadable(why) => {
-                    self.stats
-                        .errors
-                        .push(format!("{} ({lp}): {why}", product.product_code));
-                    self.unreadable.push(product);
+                    self.mark_package_unknown(product, &format!("LocalPackage read failed: {why}"));
                     continue;
                 }
             };
             let Some(tables) = tables else {
-                self.unreadable.push(product);
+                capped = true;
+                self.mark_package_unknown(
+                    product,
+                    &format!(
+                        "package skipped at the {} total MSI row budget",
+                        limits.max_rows
+                    ),
+                );
                 continue;
             };
             if tables.truncated {
-                self.stats.errors.push(format!(
-                    "{} ({lp}): tables truncated; its rows are unknown",
-                    product.product_code
-                ));
-                self.unreadable.push(product);
+                self.mark_package_unknown(
+                    product,
+                    &format!(
+                        "LocalPackage tables were truncated (limits: {} rows per table and {} bytes per cell)",
+                        purge_source::sysobj::MAX_TABLE_ROWS,
+                        purge_source::sysobj::MAX_CELL_BYTES
+                    ),
+                );
                 continue;
             }
             let n = tables.row_count();
-            if held + n > limits.max_rows {
+            if capped || n > limits.max_rows.saturating_sub(held) {
                 capped = true;
-                self.unreadable.push(product);
+                self.mark_package_unknown(
+                    product,
+                    &format!(
+                        "package has {n} MSI rows, with {held} already accepted at the {} total MSI row budget",
+                        limits.max_rows
+                    ),
+                );
                 continue;
             }
             held += n;
@@ -1164,6 +1189,27 @@ impl OwnershipIndex {
                 ),
             );
         }
+    }
+
+    fn mark_package_unknown(&mut self, product: ProductRef, reason: &str) {
+        let user = product.user_sid.as_deref().unwrap_or_else(|| {
+            if product.context == MsiContext::Machine {
+                "machine-wide"
+            } else {
+                "unknown user"
+            }
+        });
+        let name = product.name.trim();
+        let name = if name.is_empty() || name == product.product_code {
+            "Unnamed MSI product"
+        } else {
+            name
+        };
+        self.stats.errors.push(format!(
+            "MSI rows unknown for {name} ({}, {:?}, {user}): {reason}",
+            product.product_code, product.context
+        ));
+        self.unreadable.push(product);
     }
 
     fn add_row(&mut self, product: u32, row: ResolvedRow) {
@@ -1399,6 +1445,15 @@ impl OwnershipIndex {
     /// of the memory limit.
     pub fn unreadable(&self) -> &[ProductRef] {
         &self.unreadable
+    }
+
+    /// Windows Installer explicitly reports this machine product as advertised only.
+    /// Advertisements can register associations and COM activation info without a cached package.
+    pub fn advertised_without_package(&self, product: &ProductRef) -> bool {
+        product.context == MsiContext::Machine
+            && self
+                .advertised_without_package
+                .contains(&product.packed_code)
     }
 
     /// The SharedDLLs count of a file (canonical), summed over both views; `None` when it is not listed;

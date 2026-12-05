@@ -3205,9 +3205,7 @@ fn run_scan_threads<'scope, 'env>(
     let unknown = ext.unknown_ownership_items();
     if unknown > 0 {
         warnings.push(format!(
-            "scan: {unknown} item(s) under a Classes key kept from Safe (MsiPackageUnreadable): \
-             the MSI rows of {} product(s) are unknown",
-            ext.ownership.unreadable().len()
+            "scan: incomplete MSI ownership applies to {unknown} Classes target(s) (MsiPackageUnreadable)",
         ));
     }
     candidates.extend(in_other_profiles);
@@ -3451,7 +3449,7 @@ fn ext_warnings(ext: &ScanExt) -> Vec<String> {
     let unreadable = ext.ownership.unreadable();
     if !unreadable.is_empty() {
         out.push(format!(
-            "scan: {} MSI package(s) could not be read; what they own is unknown",
+            "scan: MSI rows of {} product(s) could not be read completely",
             unreadable.len()
         ));
     }

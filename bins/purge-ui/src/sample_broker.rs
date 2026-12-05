@@ -1076,6 +1076,14 @@ impl SampleBroker {
                 } else {
                     (*kind, fixed.to_string())
                 };
+                let warnings = if *category == "UserData" {
+                    json!([{
+                        "code": purge_rpc::methods::row_mark::PRESELECTION_REASON,
+                        "message": "This file may contain settings or other data you want to keep. Purge leaves personal files unticked so you can decide whether to move them.",
+                    }])
+                } else {
+                    json!([])
+                };
                 json!({
                     "candidate_id": format!("c-5a5a{:012x}", i + 1),
                     "band": band,
@@ -1084,7 +1092,7 @@ impl SampleBroker {
                     "display_name": display,
                     "owner_program": name,
                     "size_bytes": size,
-                    "warnings": [],
+                    "warnings": warnings,
                     "preselected": pre,
                 })
             })

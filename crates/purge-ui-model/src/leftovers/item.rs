@@ -124,6 +124,51 @@ pub struct LeftoverItem {
 }
 
 impl LeftoverItem {
+    /// The engine's reasons for the initial selection, or a summary for an older or sample scan.
+    pub fn unticked_reasons(&self) -> Vec<&str> {
+        if self.checked {
+            return Vec::new();
+        }
+        if self.contains_kept {
+            return vec![text::WHY_CONTAINS_KEPT];
+        }
+        if self.kept {
+            return vec![text::WHY_KEPT];
+        }
+        if self.refused {
+            return vec![if self.refusal_reason.is_empty() {
+                text::CANNOT_BE_QUARANTINED
+            } else {
+                &self.refusal_reason
+            }];
+        }
+        if self.preselected {
+            return vec![text::INITIALLY_TICKED];
+        }
+        let reasons: Vec<_> = self
+            .warnings
+            .iter()
+            .filter(|warning| warning.code == row_mark::PRESELECTION_REASON)
+            .map(|warning| warning.message.as_str())
+            .collect();
+        if !reasons.is_empty() {
+            return reasons;
+        }
+        let fallback = self
+            .warnings
+            .iter()
+            .find(|warning| warning.code != row_mark::REMOVE_IF_EMPTY);
+        vec![fallback.map_or_else(
+            || match self.wire_band {
+                Band::Safe => text::SAFE_UNTICKED,
+                Band::Likely => text::LIKELY_UNTICKED,
+                Band::Weak => text::WEAK_UNTICKED,
+                Band::Blocked => text::UNTICKABLE_PROTECTED,
+            },
+            |warning| warning.message.as_str(),
+        )]
+    }
+
     /// A row of `scan.candidates`, ticked as Purge preselected it.
     pub fn from_row(
         row: CandidateRow,
@@ -697,7 +742,14 @@ fn sample_item(
         kind,
         owner_program: None,
         size_bytes: (bytes != 0).then_some(bytes),
-        warnings: Vec::new(),
+        warnings: if category == Category::UserData {
+            vec![Warning {
+                code: row_mark::PRESELECTION_REASON.into(),
+                message: "This folder may contain your browser profile, settings and browsing history. Purge leaves it unticked so you can decide what to keep.".into(),
+            }]
+        } else {
+            Vec::new()
+        },
         preselected,
         checked: false,
         refused: false,

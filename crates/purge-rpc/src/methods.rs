@@ -1346,6 +1346,8 @@ pub struct ScanResult {
 /// The codes of the row marks a broker puts on [`CandidateRow::warnings`] (M4, docs/M4_PLAN.md
 /// §3.1), beside the blocker names it puts there. A client matches them as written.
 pub mod row_mark {
+    /// A plain-language reason for withholding the initial tick.
+    pub const PRESELECTION_REASON: &str = "PreselectionReason";
     /// This container is removed only when empty.
     pub const REMOVE_IF_EMPTY: &str = "RemoveIfEmpty";
     /// The candidate's action is report-only: it is shown and never put in a plan.

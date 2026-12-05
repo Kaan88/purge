@@ -2623,6 +2623,7 @@ mod tests {
             band: Band::Safe,
             preselected: true,
             score: 99,
+            preselection_reasons: Vec::new(),
             explanation: String::new(),
         });
         let c = one(c, &ctx);
