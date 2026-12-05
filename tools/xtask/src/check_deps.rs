@@ -444,11 +444,11 @@ const TOOLKIT_FEATURES: [&str; 2] = ["a11y", "host"];
 /// The toolkit's repository: where every `mdshared-*` crate comes from.
 const TOOLKIT_REPO: &str = "https://github.com/Kaan88/markdown-shared-rs";
 /// The revision the workspace's manifest names for it (`rev = "…"`).
-const TOOLKIT_REV: &str = "34a3da20310d285471a35f874f15eca9e5f55621";
+const TOOLKIT_REV: &str = "53e40095b4ebbe358f9e5c76c116d58345fef189";
 /// The commit that revision is locked to in `Cargo.lock`, in full: the toolkit code the elevated
 /// dialog is built from. A pin bump changes the two constants and is reviewed as what it is, a
 /// change of what runs elevated (review S9: any revision passed before).
-const TOOLKIT_COMMIT: &str = "34a3da20310d285471a35f874f15eca9e5f55621";
+const TOOLKIT_COMMIT: &str = "53e40095b4ebbe358f9e5c76c116d58345fef189";
 
 /// The one directory of the broker's sources that may name the crates [`BROKER_FEATURE`] brings
 /// (rule 6), with its trailing `/`.
