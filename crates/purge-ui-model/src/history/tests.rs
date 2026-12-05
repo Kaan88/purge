@@ -220,16 +220,21 @@ impl Rig {
                         .push((p.session, p.item_ids.map(|ops| ops.into_vec())));
                     let answer = (self.undo)();
                     self.draining = answer.is_ok();
+                    if matches!(answer, Err(CallError::Link { .. })) {
+                        model.on_broker_ended();
+                    }
                     model.on_undone(answer)
                 }
                 HistoryCall::Resume(p) => {
                     self.recover_calls.push((p.session, false));
                     let answer = (self.recover)();
+                    self.draining = answer.is_ok();
                     model.on_recovered(answer)
                 }
                 HistoryCall::Rollback(p) => {
                     self.recover_calls.push((p.session, true));
                     let answer = (self.recover)();
+                    self.draining = answer.is_ok();
                     model.on_recovered(answer)
                 }
                 HistoryCall::Pending => {
@@ -443,6 +448,27 @@ fn successful_undo_drops_the_draining_broker_and_shows_items_on_request() {
     assert_eq!(rig.get_calls, [sid(GIT_SESSION), sid(GIT_SESSION)]);
     assert!(model.items().is_some());
     assert!(model.action_error().is_none());
+}
+
+#[test]
+fn losing_the_link_mid_undo_clears_the_items_and_refreshes_the_index() {
+    let mut rig = Rig::git();
+    rig.undo = Box::new(|| Err(CallError::link("pipe closed", false)));
+    let mut model = rig.loaded();
+    rig.act(&mut model, HistoryModel::show_items);
+    model.set_checked(OpId(1), true);
+
+    rig.act(&mut model, |m| m.restore(false));
+
+    assert_eq!(rig.undo_calls, [(sid(GIT_SESSION), Some(vec![OpId(1)]))]);
+    assert_eq!(rig.drops, 1);
+    assert_eq!(rig.reads, 2);
+    assert_eq!(model.action_error(), Some(text::ENDED_WHILE_PUTTING_BACK));
+    assert!(model.detail(&clock()).unwrap().show_items_visible);
+
+    rig.act(&mut model, HistoryModel::show_items);
+    assert_eq!(rig.launches, 2);
+    assert!(model.items().is_some());
 }
 
 #[test]
@@ -666,6 +692,36 @@ fn an_interrupted_session_offers_recovery_and_shows_its_alerts_and_interrupted_c
             "Closure of Git app (PID 42) was interrupted before Purge could confirm it closed."
         ]
     );
+}
+
+#[test]
+fn successful_recovery_drops_the_draining_broker_and_clears_the_items() {
+    for (rollback, title) in [(false, text::FINISHED), (true, text::ROLLED_BACK)] {
+        let mut rig = Rig::git();
+        let mut interrupted = git_index();
+        interrupted.sessions[0].state = SessionState::Open;
+        let mut first_index = Some(interrupted);
+        rig.index = Box::new(move || Ok(first_index.take().unwrap_or_else(git_index)));
+        let mut model = rig.loaded();
+        rig.act(&mut model, HistoryModel::show_items);
+        assert!(model.items().is_some());
+
+        rig.act(&mut model, |m| m.recover(rollback));
+
+        assert_eq!(rig.recover_calls, [(sid(GIT_SESSION), rollback)]);
+        assert_eq!(rig.drops, 1);
+        assert_eq!(rig.launches, 1);
+        assert_eq!(rig.reads, 2);
+        assert_eq!(model.restore_title(), Some(title));
+        assert!(!model.selected().unwrap().interrupted);
+        assert!(model.detail(&clock()).unwrap().show_items_visible);
+
+        rig.act(&mut model, HistoryModel::show_items);
+        assert_eq!(rig.launches, 2);
+        assert_eq!(rig.get_calls, [sid(GIT_SESSION), sid(GIT_SESSION)]);
+        assert!(model.items().is_some());
+        assert!(model.action_error().is_none());
+    }
 }
 
 #[test]

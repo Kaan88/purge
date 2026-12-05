@@ -432,9 +432,7 @@ impl HistoryModel {
             Err(e) if e.kind() == Some("gone") => self.action_error = Some(text::GONE.into()),
             Err(e) if broker_link::never_reached_a_broker(&e) || e.is_link() => {
                 calls.extend(self.drop_broker());
-                if self.selected.as_ref() == Some(&session) {
-                    self.items = None;
-                }
+                self.clear_items_for(&session);
                 self.action_error = Some(text::ENDED_BEFORE_ANSWER.into());
             }
             Err(CallError::Cancelled) => {}
@@ -494,9 +492,6 @@ impl HistoryModel {
                 changed = true;
                 // A successful undo can put the broker into drain before its link closes.
                 calls.extend(self.drop_broker());
-                if self.selected.as_ref() == Some(&session) {
-                    self.items = None;
-                }
                 self.restore_lines
                     .extend(undo.conflicts.iter().map(broker_link::conflict_text));
                 self.restore_lines
@@ -543,6 +538,7 @@ impl HistoryModel {
         }
         self.end();
         if changed {
+            self.clear_items_for(&session);
             calls.extend(self.reload_after(None));
         }
         calls
@@ -578,6 +574,9 @@ impl HistoryModel {
         match answer {
             Ok(result) => {
                 changed = true;
+                // A successful resume or rollback can drain the broker just like undo.
+                calls.extend(self.drop_broker());
+                self.clear_items_for(&session);
                 self.found.retain(|p| p.session != session);
                 self.restore_lines
                     .extend(result.alerts.iter().map(broker_link::alert_text));
@@ -793,6 +792,12 @@ impl HistoryModel {
             None
         } else {
             self.selected.clone()
+        }
+    }
+
+    fn clear_items_for(&mut self, session: &SessionId) {
+        if self.selected.as_ref() == Some(session) {
+            self.items = None;
         }
     }
 
