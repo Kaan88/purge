@@ -31,6 +31,9 @@ pub const KEY_LABEL: &str = "API key";
 pub const KEY_SAVE: &str = "Save";
 pub const KEY_REMOVE: &str = "Remove";
 pub const KEY_SAVED: &str = "A key is saved in Windows Credential Manager.";
+pub const KEY_REENTER_PROFILE: &str = "Enter the API key again for this Purge profile.";
+pub const KEY_FORGET_PROFILE: &str = "Forget key for this profile";
+pub const KEY_LEGACY_GUIDANCE: &str = "Forgetting leaves the stored credential in place. To remove it, open Credential Manager > Windows Credentials and look for its entry starting with Purge/assistant/.";
 pub const KEY_NONE: &str = "No key saved.";
 pub const TEST_BUTTON: &str = "Test";
 pub const PREVIEW_SWITCH: &str = "Show me what will be sent, every time";
@@ -78,8 +81,8 @@ pub const RESET_SETTINGS: &str = "Reset Assistant settings";
 pub const RESET_SETTINGS_TITLE: &str = "Reset Assistant settings?";
 pub const RESET_SETTINGS_DETAIL: &str = "Purge will back up the unreadable settings file and start with the Assistant off. If Purge can identify this profile, Reset deletes its saved Assistant keys. The backup cannot restore deleted keys.";
 pub const RESET_SETTINGS_FAILED: &str = "Purge could not back up and reset the Assistant settings.";
-pub const RESET_SETTINGS_DONE: &str =
-    "Assistant settings reset. The backup is beside the settings file.";
+pub const RESET_SETTINGS_DONE: &str = "Assistant settings reset. The backup is beside the settings file. Old keys may remain. To remove them manually, open Credential Manager > Windows Credentials and look for the old entries starting with Purge/assistant/.";
+pub const RESET_KEY_REMOVAL_PENDING: &str = "Assistant settings reset. Purge will retry removing its old keys. To remove remaining keys manually, open Credential Manager > Windows Credentials and look for the old entries starting with Purge/assistant/.";
 pub const KEY_REMOVAL_PENDING: &str =
     "Assistant settings saved. Removing saved keys is pending and will retry later.";
 pub const SETTINGS_CHANGED_ELSEWHERE: &str =

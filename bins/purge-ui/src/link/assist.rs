@@ -310,10 +310,7 @@ impl AssistantUi {
 /// Credential names bind the saved id to its destination, even across concurrent windows.
 pub fn credential(endpoint: &Endpoint) -> String {
     if let Some(id) = &endpoint.credential_id {
-        if id.starts_with("profile-") {
-            return purge_assist::key_name(id);
-        }
-        return purge_assist::key_name(&format!("slot-{id}"));
+        return purge_assist::key_name(id);
     }
     let address = format!("{:?}:{}", endpoint.kind, endpoint.consent_key());
     purge_assist::key_name(&format!("{}-{:x}", endpoint.id.0, Sha256::digest(address)))
@@ -355,7 +352,7 @@ fn settings_check_failure(error: &std::io::Error) -> Failure {
 impl AssistantUi {
     fn accept_disk_settings(&mut self, settings: &AssistSettings) {
         self.settings_unreadable = false;
-        if self.settings.revision() != settings.revision() {
+        if !self.settings.same_revision(settings) {
             self.settings = settings.clone();
             self.settings_reloaded = true;
             self.editor = None;

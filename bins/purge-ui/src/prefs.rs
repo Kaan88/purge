@@ -497,7 +497,25 @@ impl Store {
         if let Some(fields) = value.as_object_mut() {
             fields.remove("preview");
         }
-        Ok(Some(serde_json::from_value(value)?))
+        let mut assistant: purge_ui_model::assist::AssistSettings = serde_json::from_value(value)?;
+        assistant.restrict_credential_slots(&self.assistant_binding()?);
+        Ok(Some(assistant))
+    }
+
+    /// Hash the canonical Windows directory, leaving the path out of saved settings.
+    pub fn assistant_binding(&self) -> std::io::Result<String> {
+        use sha2::{Digest, Sha256};
+
+        let root = self
+            .path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| std::io::Error::other("Assistant settings directory is unavailable"))?
+            .canonicalize()?;
+        let root = root.to_str().ok_or_else(|| {
+            std::io::Error::other("Assistant settings directory has an invalid name")
+        })?;
+        Ok(format!("{:x}", Sha256::digest(root.to_lowercase())))
     }
 
     /// Locks a permanent sidecar. Every credential/settings transaction takes it exclusively.
@@ -563,7 +581,7 @@ impl Store {
     }
 
     /// Called under the exclusive assistant lock after the user confirms a reset.
-    pub fn backup_bad_assistant_settings(&self) -> std::io::Result<Option<u64>> {
+    pub fn backup_bad_assistant_settings(&self, binding: &str) -> std::io::Result<Option<u64>> {
         let path = self.assistant_write_path("assistant-settings.json")?;
         let nonce = purge_win::os::random_u64().map_err(std::io::Error::other)?;
         let backup = path.with_file_name(format!("assistant-settings.invalid-{nonce:016x}.json"));
@@ -577,9 +595,11 @@ impl Store {
         drop(target);
         let saved = std::fs::File::open(backup)?;
         let value: Result<serde_json::Value, _> = serde_json::from_reader(saved);
-        Ok(value
-            .ok()
-            .and_then(|value| value.get("credential_profile")?.as_u64()))
+        Ok(value.ok().and_then(|value| {
+            (value.get("credential_binding")?.as_str()? == binding)
+                .then(|| value.get("credential_profile")?.as_u64())
+                .flatten()
+        }))
     }
 
     pub fn save_assistant(

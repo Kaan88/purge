@@ -561,25 +561,33 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         let mut draft_endpoint = e.clone();
         draft_endpoint.address = v.assist.text(ADDRESS).trim().to_owned();
         let saved = e.has_key && e.consent_key() == draft_endpoint.consent_key();
-        let state = if removed {
+        let legacy = !a.sample && saved && e.credential_id.is_none();
+        let state = if removed && legacy {
+            "This profile will forget the key on save."
+        } else if removed {
             "Key will be removed on save."
         } else if saved {
             text::KEY_SAVED
+        } else if !e.has_key && e.credential_id.is_some() {
+            text::KEY_REENTER_PROFILE
         } else {
             text::KEY_NONE
         };
-        paragraph(ui, id("AssistKeyState"), x, y + 6.0, w, state);
+        let mut state_w = w;
         if saved {
             let label = if removed {
                 "Keep saved key"
+            } else if legacy {
+                text::KEY_FORGET_PROFILE
             } else {
                 "Remove saved key"
             };
-            let bx = x + w - ui.button_w(label, Some(glyph::KEY));
+            let button_w = ui.button_w(label, Some(glyph::KEY));
+            state_w -= button_w + 12.0;
             action(
                 ui,
                 id("AssistKeyRemove"),
-                bx,
+                x + w - button_w,
                 y,
                 label,
                 Style::Subtle,
@@ -587,7 +595,17 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
                 true,
             );
         }
-        y += ROW;
+        y += ROW.max(paragraph(ui, id("AssistKeyState"), x, y + 6.0, state_w, state) + 12.0);
+        if legacy {
+            y += paragraph(
+                ui,
+                id("AssistLegacyKey"),
+                x,
+                y,
+                w,
+                text::KEY_LEGACY_GUIDANCE,
+            ) + 8.0;
+        }
     }
     let load = match a.catalogue {
         Catalogue::Idle => "Load models",
@@ -672,10 +690,17 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         y += paragraph(ui, id("AssistTestText"), x, y, w, message);
     }
     let name = v.assist.text(NAME).trim();
-    let label = format!(
-        "Save and use {}",
-        if name.is_empty() { "service" } else { name }
-    );
+    let label = if e.kind == ProviderKind::Anthropic
+        && a.editor.as_ref().is_some_and(|editor| editor.remove_key)
+        && v.assist.text(KEY).trim().is_empty()
+    {
+        "Save changes".into()
+    } else {
+        format!(
+            "Save and use {}",
+            if name.is_empty() { "service" } else { name }
+        )
+    };
     let cancel = ui.button_w("Cancel", Some(glyph::CLOSE));
     action(
         ui,

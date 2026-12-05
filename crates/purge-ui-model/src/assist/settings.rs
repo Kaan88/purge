@@ -402,6 +402,8 @@ pub struct AssistSettings {
     outside_generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_profile: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_binding: Option<String>,
     mode: AssistMode,
     endpoints: Vec<Endpoint>,
     active: Option<EndpointId>,
@@ -418,6 +420,11 @@ impl Default for AssistSettings {
     }
 }
 
+/// The scoped slot name below the Credential Manager Assistant prefix.
+pub fn credential_slot_prefix(profile: u64) -> String {
+    format!("profile-{profile:016x}/slot-")
+}
+
 impl AssistSettings {
     /// Off, with no service saved.
     pub fn new() -> Self {
@@ -425,6 +432,7 @@ impl AssistSettings {
             revision: 0,
             outside_generation: 0,
             credential_profile: None,
+            credential_binding: None,
             mode: AssistMode::Off,
             endpoints: Vec::new(),
             active: None,
@@ -450,14 +458,38 @@ impl AssistSettings {
         self.outside_generation
     }
 
-    /// Stable owner of the credential slots published by this settings file.
-    pub fn credential_profile(&self) -> Option<u64> {
+    /// The disk identity required for an edit to remain current.
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.credential_profile == other.credential_profile
+            && self.credential_binding == other.credential_binding
+    }
+
+    /// The owner can only use or reconcile slots at the root that published it.
+    pub fn credential_profile(&self, binding: &str) -> Option<u64> {
         self.credential_profile
+            .filter(|_| self.credential_binding.as_deref() == Some(binding))
     }
 
     /// Carries the same owner through settings changes, including Reset.
-    pub fn set_credential_profile(&mut self, id: u64) {
+    pub fn set_credential_profile(&mut self, id: u64, binding: String) {
         self.credential_profile = Some(id);
+        self.credential_binding = Some(binding);
+    }
+
+    /// Keep the slot reference so the editor can explain why the key needs re-entry.
+    /// Services with the original unscoped credential name remain readable.
+    pub fn restrict_credential_slots(&mut self, binding: &str) {
+        let prefix = self.credential_profile(binding).map(credential_slot_prefix);
+        for endpoint in &mut self.endpoints {
+            if endpoint.credential_id.as_ref().is_some_and(|slot| {
+                prefix
+                    .as_ref()
+                    .is_none_or(|prefix| !slot.starts_with(prefix))
+            }) {
+                endpoint.has_key = false;
+            }
+        }
     }
 
     /// A reset starts a fresh settings and bridge epoch.
