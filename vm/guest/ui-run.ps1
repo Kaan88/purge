@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('provider', 'review', 'assistant', 'select', 'cancel-default', 'cancelled',
-        'quarantine', 'history-open', 'history', 'restore-start', 'restored', 'close')][string]$Phase,
-    [ValidateSet('7zip', 'npp')][string]$App = 'npp'
+        'quarantine', 'quarantine-items', 'history-open', 'history', 'restore-start', 'restored', 'close',
+        'seed-setting', 'seed-record', 'seed-check')][string]$Phase,
+    [ValidateSet('7zip', 'npp', '7zip-seed')][string]$App = 'npp'
 )
 $ErrorActionPreference = 'Stop'
 . C:\cr\guest\riglib.ps1
@@ -9,7 +10,9 @@ $ErrorActionPreference = 'Stop'
 Initialize-E2eUia
 $out = 'C:\cr\out\ui-run'
 $m3out = "C:\cr\out\m3-e2e\$App"
-$selectionPath = Join-Path $out 'selection.json'
+$selectionPath = Join-Path $out "$App-selection.json"
+$seedPath = Join-Path $out 'upgrade-seed.json'
+$themePath = Join-Path $env:LOCALAPPDATA 'Purge\ui-settings.ini'
 $answer = 'Purge VM rig fake provider answered this request.'
 $record = [ordered]@{ app = $App; phase = $Phase; time = (NowIso); ok = $false }
 
@@ -78,6 +81,20 @@ function Get-UiQuarantineEntries {
     $listing.entries | Sort-Object { $_.path }
 }
 
+function Get-UiSavedSetting([string]$Name) {
+    if (Test-Path -LiteralPath $themePath) {
+        $line = Get-Content -LiteralPath $themePath | Where-Object { $_.StartsWith("$Name=") } | Select-Object -Last 1
+        if ($line) { $line.Substring($Name.Length + 1).Trim() }
+    }
+}
+
+function Find-UiVaultBatch([string]$Name) {
+    $rows = @($win.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { $_.Current.AutomationId -match '^Batch_\d+$' -and
+            $_.Current.Name.StartsWith("$Name, ", [StringComparison]::OrdinalIgnoreCase) })
+    if ($rows.Count -eq 1) { $rows[0] }
+}
+
 function Wait-UiHistoryAction([string]$Next) {
     $promptReady = (Get-Date).AddSeconds(4)
     $watch = Watch-E2eWindow $win {
@@ -88,6 +105,7 @@ function Wait-UiHistoryAction([string]$Next) {
         }
         if (Get-Process -Name consent -ErrorAction SilentlyContinue) { return 'uac' }
         if ($Next -eq 'items' -and (Find-E2eById $win 'DItemTick_1')) { return 'items' }
+        if ($Next -eq 'vault-items' -and (Find-E2eById $win 'ItemDelete_1')) { return 'vault-items' }
         if ($Next -eq 'prompt' -and (Get-Date) -ge $promptReady -and
             ((Get-E2eTexts $win) | Where-Object { $_ -like '*Confirm*Purge security prompt*' })) { return 'prompt' }
         $null
@@ -112,18 +130,90 @@ try {
         for ($i = 0; $i -lt 20 -and -not (Test-Path -LiteralPath $ready) -and -not $proc.HasExited; $i++) { Start-Sleep -Milliseconds 500 }
         if (-not (Test-Path -LiteralPath $ready)) { throw 'Loopback fake provider did not start' }
         $record.endpoint = $endpoint
-    } else {
+    } elseif ($Phase -ne 'seed-check') {
         $state = Read-UiJson (Join-Path $m3out 'state.json')
         $win = Get-E2eWindow ([int]$state.ui_pid) 20
         if (-not $win) { throw 'Installed Purge window not found' }
-        if ($Phase -in 'cancelled', 'quarantine', 'history', 'restored') { $selection = Read-UiJson $selectionPath }
+        if ($Phase -in 'cancelled', 'quarantine', 'quarantine-items', 'history', 'restored', 'seed-record') { $selection = Read-UiJson $selectionPath }
     }
     switch ($Phase) {
+        'seed-setting' {
+            $record.before = Get-UiSavedSetting 'design'
+            if ($record.before -eq 'standard') { throw 'The seed design was already Standard' }
+            Invoke-UiControl 'NavSettings'
+            # The new UI migrates the old Standard design with its System theme to Use Windows setting.
+            $standard = (Wait-E2eElement { Find-E2eById $win 'LookChoice_1' } 20 -Enabled).el
+            if ((Get-E2eName $standard) -ne 'Standard' -or -not (Invoke-E2eElement $standard)) {
+                throw 'Could not select Standard in the released UI'
+            }
+            $deadline = (Get-Date).AddSeconds(15)
+            do {
+                $record.after = Get-UiSavedSetting 'design'
+                $record.theme = Get-UiSavedSetting 'theme'
+                if ($record.after -eq 'standard' -and $record.theme -eq 'system') { break }
+                Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            if ($record.after -ne 'standard' -or $record.theme -ne 'system') {
+                throw 'Released UI did not save Standard with the System theme'
+            }
+        }
+        'seed-record' {
+            $sessions = @(Get-M2Sessions | Where-Object { $_ -notin @($selection.sessions) })
+            if ($sessions.Count -ne 1 -or (Test-Path -LiteralPath $selection.path)) {
+                throw 'The released UI did not create the seed cleanup'
+            }
+            $record.session = $sessions[0]
+            $record.program = $state.program.name
+            $dir = Get-M2SessionDir $record.session
+            $reportPath = Join-Path $dir 'report.json'
+            $report = Read-UiJson $reportPath
+            $journal = @(Get-Content -LiteralPath (Join-Path $dir 'journal.jsonl') -Encoding UTF8 | ForEach-Object { ConvertFrom-Json $_ })
+            $header = $journal | Where-Object rec -eq 'header' | Select-Object -First 1
+            $intent = @($journal | Where-Object rec -eq 'intent')
+            if ($header.engine_version -ne '0.2.2' -or $report.state -ne 'Committed' -or
+                @($report.items).Count -ne 1 -or $report.items[0].outcome.kind -ne 'Done' -or
+                $intent.Count -ne 1 -or $intent[0].inverse.original_path -ne $selection.path -or
+                $intent[0].inverse.kind -ne 'MoveBack' -or $selection.files.Count -ne 1) {
+                throw 'Expected one committed quarantine move made by the released 0.2.2 engine'
+            }
+            $record.report_sha256 = (Get-FileHash -LiteralPath $reportPath).Hash
+            $record.quarantine_path = $intent[0].inverse.quarantine_path
+            $record.quarantine_sha256 = (Get-FileHash -LiteralPath $record.quarantine_path).Hash
+            $record.theme = Get-UiSavedSetting 'theme'
+            $record.design = Get-UiSavedSetting 'design'
+            if ($record.quarantine_sha256 -ne $selection.files[0].sha256 -or $record.theme -ne 'system' -or $record.design -ne 'standard') {
+                throw 'Seed quarantine content or changed design is missing'
+            }
+            $null = Copy-M2Session $record.session $out 'seed'
+        }
+        'seed-check' {
+            $seed = Read-UiJson $seedPath
+            $record.session = $seed.session
+            if (-not $seed.ok -or $seed.session -notin @(Get-M2Sessions)) { throw 'The seed History entry is missing after setup' }
+            $record.theme = Get-UiSavedSetting 'theme'
+            $record.design = Get-UiSavedSetting 'design'
+            $record.report_sha256 = (Get-FileHash -LiteralPath (Join-Path (Get-M2SessionDir $seed.session) 'report.json')).Hash
+            $record.quarantine_sha256 = (Get-FileHash -LiteralPath $seed.quarantine_path).Hash
+            if ($record.theme -ne $seed.theme -or $record.design -ne $seed.design -or
+                $record.report_sha256 -ne $seed.report_sha256 -or
+                $record.quarantine_sha256 -ne $seed.quarantine_sha256) { throw 'The seeded setting, History report or quarantine payload changed during setup' }
+
+            $launch = LaunchMedium -Exe 'C:\Program Files\Purge\Purge.exe' -Arguments '--page settings' -TaskName 'PurgeRigUpgradeTheme'
+            try {
+                $win = Get-E2eWindow ([int]$launch.pid) 25
+                $system = (Wait-E2eElement { Find-E2eById $win 'ThemeChoice_1' } 20 -Enabled).el
+                $pattern = $null
+                if ((Get-E2eName $system) -ne 'Use Windows setting' -or
+                    -not $system.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern) -or
+                    -not $pattern.Current.IsSelected) { throw 'The installed UI did not migrate the Standard appearance to Use Windows setting' }
+                $record.displayed_theme = Get-E2eName $system
+            } finally { $null = Stop-Launch $launch }
+        }
         'review' {
             $scan = Read-UiJson (Join-Path $m3out 'step-ui-wait-scan.json')
             $record.entry = $state.program
             $record.uninstallers = @($scan.uninstallers)
-            $expected = if ($App -eq '7zip') { '^msiexec\.exe$' } else { '^(uninstall|au_|un_a)\.exe$' }
+            $expected = if ($App -like '7zip*') { '^msiexec\.exe$' } else { '^(uninstall|au_|un_a)\.exe$' }
             if (-not @($record.uninstallers | Where-Object { $_.name -match $expected }).Count -or
                 @(UninstallEntries | Where-Object { $_.key -eq $state.program.key -or $_.name -match $state.match }).Count -or
                 (Test-Path -LiteralPath $state.main_exe)) { throw 'Could not verify the vendor uninstaller, removed entry and removed executable' }
@@ -154,7 +244,11 @@ try {
                 $record.evidence = Get-E2eName (Find-E2eById $win 'DEvidence')
                 $record.path = Get-E2eName (Find-E2eById $win 'DPath')
             }
-            if ($App -eq 'npp' -and (-not $record.reason -or -not $record.evidence)) { throw 'Unticked reason or evidence pane is missing' }
+            if ($App -eq 'npp' -and
+                ($record.reason -notmatch 'strong record|not (?:ticked|selected)|preselect|cannot be undone|left alone|protected|user data|manual|shared' -or
+                 $record.evidence -notmatch 'uninstall|installed|registry|path|file|program|owner|vendor|trace|match|reference|prefetch')) {
+                throw 'Expected a concrete unticked reason and evidence about the item'
+            }
         }
         'assistant' {
             $question = 'What does this Notepad++ leftovers review show?'
@@ -201,9 +295,11 @@ try {
             if ($active) { Invoke-UiControl 'AssistantToggle' }
             $appData = Join-Path $env:APPDATA 'Notepad++'
             $prefetch = Join-Path $env:WINDIR 'Prefetch'
-            $prefetchPattern = '^' + [regex]::Escape("$prefetch\NOTEPAD++.EXE-") + '[0-9a-f]{8}\.pf$'
+            $image = if ($App -eq '7zip-seed') { '7ZFM.EXE' } else { 'NOTEPAD++.EXE' }
+            $prefetchPattern = '^' + [regex]::Escape("$prefetch\$image-") + '[0-9a-f]{8}\.pf$'
+            $rowPattern = if ($App -eq '7zip-seed') { [regex]::Escape($image) } else { 'Notepad\+\+' }
             $choice = $null
-            $rows = @(Read-UiTicks 'ItemTick' | Where-Object { $_.enabled -and $_.name -match 'Notepad\+\+' })
+            $rows = @(Read-UiTicks 'ItemTick' | Where-Object { $_.enabled -and $_.name -match $rowPattern })
             # Prefer application data. The quiet NSIS build may leave only the application's Windows prefetch file.
             foreach ($row in $rows | Sort-Object { $_.name -match 'Prefetch\\' }) {
                 Show-UiLeftover $row
@@ -213,11 +309,11 @@ try {
                 if ($owned -or $p -match $prefetchPattern) {
                     $choice = $row
                     $record.path = $p
-                    $record.source = if ($owned) { 'Notepad++ AppData' } else { 'Notepad++ prefetch' }
+                    $record.source = if ($owned) { 'Notepad++ AppData' } else { "$image prefetch" }
                     break
                 }
             }
-            if (-not $choice) { throw 'No movable Notepad++ AppData item or app-specific prefetch file was found' }
+            if (-not $choice) { throw "No movable app-specific item was found for $App" }
             foreach ($tick in @(Read-UiTicks 'ItemTick')) {
                 if (($tick.state -eq 'On') -ne ($tick.id -eq $choice.id)) {
                     Invoke-UiControl $tick.id
@@ -233,8 +329,8 @@ try {
         'cancel-default' {
             $dialog = Read-UiJson (Join-Path $m3out 'dialog-plan.json')
             $record.dialog = $dialog
-            if ($dialog.flavour -ne 'toolkit' -or -not $dialog.foreground -or $dialog.focused_id -ne 'ConsentCancel') {
-                throw 'Expected the toolkit consent dialog in front with Cancel focused'
+            if ($dialog.flavour -notin 'toolkit', 'taskdialog' -or -not $dialog.foreground -or -not $dialog.cancel_focused) {
+                throw 'Expected a recognized consent dialog in front with Cancel focused'
             }
         }
         'cancelled' {
@@ -260,16 +356,36 @@ try {
             $null = Copy-M2Session $record.session $out 'cleanup'
             $report = Read-UiJson (Join-Path (Get-M2SessionDir $record.session) 'report.json')
             $record.items = @($report.items)
-            if ($record.items.Count -ne 1 -or "$($record.items[0].target.path)".TrimEnd('\') -ne $selection.path.TrimEnd('\')) {
+            if ($report.state -ne 'Committed' -or $record.items.Count -ne 1 -or $record.items[0].outcome.kind -ne 'Done' -or
+                "$($record.items[0].target.path)".TrimEnd('\') -ne $selection.path.TrimEnd('\')) {
                 throw 'Cleanup report differs from the one selected file-system target'
             }
             Invoke-UiControl 'OpenHistory'
             Invoke-UiControl 'OpenStorage'
-            $batches = (Wait-E2eElement { Find-E2eById $win 'Batches' } 25).el
-            if (-not $batches) { throw 'Quarantine did not show its cleanup batches' }
-            $record.texts = @(Get-E2eTexts $win)
+            $batch = (Wait-E2eElement { Find-UiVaultBatch $state.program.name } 25 -Enabled).el
+            if (-not $batch) { throw 'Quarantine has no unique batch for the new cleanup' }
+            $record.batch = Get-E2eName $batch
+            $seed = Read-UiJson $seedPath
+            $seedBatch = Find-UiVaultBatch $seed.program
+            if (-not $seedBatch) { throw 'Quarantine does not show the batch preserved from 0.2.2' }
+            $record.seed_batch = Get-E2eName $seedBatch
+            $null = Invoke-E2eElement $batch
+            Invoke-UiControl 'VChooseItems'
+            Wait-UiHistoryAction 'vault-items'
+        }
+        'quarantine-items' {
+            $batch = Find-UiVaultBatch $state.program.name
+            $item = (Wait-E2eElement { Find-E2eById $win 'ItemDelete_1' } 25).el
+            $record.batch = Get-E2eName $batch
+            $record.item = Get-E2eName $item
+            $record.list = Get-E2eName (Find-E2eById $win 'ItemsListTitle')
+            if (-not $batch -or $record.list -ne "In quarantine from $($state.program.name)" -or
+                $record.item -ne "Delete $($selection.path) now" -or (Find-E2eById $win 'ItemDelete_2')) {
+                throw 'Quarantine did not list exactly the selected path in the new cleanup'
+            }
         }
         'history-open' {
+            Invoke-UiControl 'ItemsClose'
             Invoke-UiControl 'VDetails'
             if (-not (Find-E2eById $win 'DItemTick_1')) { Invoke-UiControl 'ShowItems' }
             Wait-UiHistoryAction 'items'
@@ -286,11 +402,33 @@ try {
             Wait-UiHistoryAction 'prompt'
         }
         'restored' {
-            for ($i = 0; $i -lt 30 -and -not (Test-Path -LiteralPath $selection.path); $i++) { Start-Sleep -Seconds 1 }
-            $record.files = @(Assert-UiContents $selection)
             $cleanup = Read-UiJson (Join-Path $out 'npp-quarantine.json')
-            $null = Copy-M2Session $cleanup.session $out 'restored'
-            $record.texts = @(Get-E2eTexts $win)
+            $errorPattern = "^(?:Couldn't|Could not|Error|Failed)\b|^Put back, with conflicts\b|^Partly put back\b|^The session was not recorded completely\b|^Nothing was put back:"
+            $readySince = $null
+            $finished = $false
+            $deadline = (Get-Date).AddSeconds(45)
+            try {
+                do {
+                    $record.texts = @(Get-E2eTexts $win)
+                    $errors = @($record.texts | Where-Object { $_ -match $errorPattern })
+                    if ($errors.Count) { throw "History reported an error after Put back: $($errors -join ' | ')" }
+                    # The success title can appear before the automatic History reread finishes.
+                    $idle = Find-E2eById $win 'CheckInterrupted'
+                    if ($idle -and $idle.Current.IsEnabled -and
+                        $record.texts -contains 'Put back What you chose is back where it was.') {
+                        if (-not $readySince) { $readySince = Get-Date }
+                        if (((Get-Date) - $readySince).TotalSeconds -ge 2) { $finished = $true; break }
+                    } else { $readySince = $null }
+                    Start-Sleep -Milliseconds 500
+                } while ((Get-Date) -lt $deadline)
+                if (-not $finished) { throw 'History did not settle on the Put back success result' }
+                $record.files = @(Assert-UiContents $selection)
+                $record.texts = @(Get-E2eTexts $win)
+                $errors = @($record.texts | Where-Object { $_ -match $errorPattern })
+                if ($errors.Count) { throw "History reported an error after Put back: $($errors -join ' | ')" }
+            } finally {
+                $null = Copy-M2Session $cleanup.session $out 'restored'
+            }
         }
         'close' {
             $proc = Get-Process -Id ([int]$state.ui_pid)
@@ -306,6 +444,6 @@ try {
     if ($win) { $record.visible = @(Get-E2eTexts $win) }
     throw
 } finally {
-    $file = if ($Phase -eq 'select' -and $record.ok) { $selectionPath } else { Join-Path $out "$App-$Phase.json" }
+    $file = if ($Phase -eq 'select') { $selectionPath } elseif ($Phase -eq 'seed-record') { $seedPath } else { Join-Path $out "$App-$Phase.json" }
     Write-JsonFile $record $file 12
 }

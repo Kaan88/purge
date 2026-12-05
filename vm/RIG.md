@@ -2858,23 +2858,28 @@ $env:RIG_CACHE_DIR = '<verified laptop installer cache>'
 .\vm\rig-m3.ps1 -Mode ui-run -RunName dry-preview -DryRun -Setup 'C:\path\Purge-Setup-0.2.2.exe'
 ```
 
-The cache uses `npp.exe` and its official Notepad++ x64 NSIS asset record in `cache-sources.json`.
-It also needs `7zip.msi` from [7-Zip](https://www.7-zip.org/a/7z2408-x64.msi).
-The rig pins its SHA-256 after matching the vendor download against the
-[upstream 24.08 release asset](https://github.com/ip7z/7zip/releases/tag/24.08). It rechecks both package
-hashes inside the guest. On the laptop, the verified pair is staged in `C:\purge-build\purge-ui-run\cache`.
+The rig pins the official [Notepad++ 8.9.9.1 x64 NSIS installer](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) as
+`npp.exe` and the official [7-Zip 24.08 x64 MSI](https://www.7-zip.org/a/7z2408-x64.msi) as `7zip.msi`.
+It verifies both SHA-256 digests on the host and inside the guest. On the laptop, the verified pair is in
+`C:\purge-build\purge-ui-run\cache`.
 
-The release mode requires version 1.0.0 and Inno Setup 6.7.1. The preview mode can exercise the
-0.2.2-to-0.2.2 in-place install with a different UI binary. A run passes when it verifies the single
-Installed apps entry and the installed payload, both vendor uninstalls, the review ticks and an
-unticked reason with evidence, the toolkit dialog's default Cancel and absence of cleanup, approval of
-one selected Notepad++ item (AppData or the app's prefetch file), the Quarantine and History views, restored paths and
-content hashes, and one response from the guest's loopback fake Assistant provider. The fake provider
+The release mode requires version 1.0.0 and Inno Setup 6.7.1. Preview mode exercises a 0.2.2-to-0.2.2
+in-place install with a different UI binary. Before setup, the driver verifies the installed UI against
+the official snapshot-prep hash. It uses the released 0.2.2 UI to uninstall 7-Zip, quarantine one app
+file, and switch the appearance to Standard during the run. After setup it checks the migrated theme, committed
+History report, and quarantined file digest, and verifies the seed batch is still listed in Quarantine.
+
+A run passes when it verifies the single Installed apps entry and installed payload, both vendor
+uninstalls, the review ticks and an unticked reason with evidence, the shipped consent renderer's
+default Cancel with no cleanup, and the exact new batch and item in Quarantine. History must finish
+Put back with a success title and no error before the rig hashes restored content. The Assistant
+must display one response from the guest's loopback fake provider. The fake provider
 uses the disposable guest user's profile and requires no credentials. The host checks free space at boot and UI
 checkpoints and requires both drives to finish above 5 GiB.
 
 Use a fresh run name for each attempt. Its evidence directory is `E:\purge-evidence\ui-run-<name>`.
 There are phase logs, screenshots, installed-file hashes, copied guest records and journals,
 `summary.json` with the run type and free-space samples, and `SHA256SUMS.txt`. On a failure, inspect
-the failed step's log and any partial evidence. Budget 12–20 minutes on the laptop for the release
-run, plus time to inspect the evidence.
+the failed step's log and any partial evidence. The driver validates screenshot size and pixel variation.
+It attempts ACPI shutdown, uses VirtualBox poweroff if needed, and restores the offline snapshot in
+either case. Budget about 16–25 minutes on the laptop for the release run, plus evidence review.

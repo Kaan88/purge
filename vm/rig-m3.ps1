@@ -873,7 +873,7 @@ function Save-M3E2eShot([string]$Name) {
         Start-Sleep -Seconds 2
     }
     if ($ok) { Write-RigLog "  screenshot $Name.png ($((Get-Item $f).Length) bytes)" } else { Write-RigLog "  !! screenshot $Name failed: $($r.out -join ' ')" }
-    [void]$script:E2eShots.Add([ordered]@{ name = $Name; file = $(if ($ok) { "$Name.png" }); bytes = $(if ($ok) { (Get-Item $f).Length } else { 0 }); t = (Get-Date).ToString('o') })
+    [void]$script:E2eShots.Add([ordered]@{ name = $Name; file = $(if ($ok) { "$Name.png" }); path = $f; bytes = $(if ($ok) { (Get-Item $f).Length } else { 0 }); t = (Get-Date).ToString('o') })
 }
 
 # The UAC prompt on the secure desktop, when one is up: screenshot, Alt+Y (Left+Enter only while it is still up),
@@ -1582,7 +1582,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 if ($M3.mode -eq 'ui-run') {
     . (Join-Path $PSScriptRoot 'rig-ui-run.ps1')
     try { Invoke-UiReleaseRun -Setup $Setup -DryRun:$DryRun; exit 0 }
-    catch { Write-RigLog "!! $($_.Exception.Message)"; exit 1 }
+    catch { Write-Host "!! $($_.Exception.Message)"; exit 1 }
 }
 
 # m3-e2e-ambient: host only (no VM, no lock, no evidence directory).

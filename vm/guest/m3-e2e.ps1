@@ -80,7 +80,7 @@ New-Item -ItemType Directory -Force $Out, $AD, $W, $Bin | Out-Null
 Set-RunLog (Join-Path $AD $(if ($Phase -eq 'watch-uninstallers') { 'watch.log' } else { 'e2e.log' }))
 
 # The app kinds (the scorer's expectations name the same ids, vm\truth\m3-e2e-expect.json).
-$E2eRealApps = @('vscode', 'vscode-user', 'git', 'firefox-tb', 'npp', '7zip')
+$E2eRealApps = @('vscode', 'vscode-user', 'git', 'firefox-tb', 'npp', '7zip', '7zip-seed')
 $E2eFixtures = [ordered]@{
     execapp = [ordered]@{ kind = 'fixture'; name = 'PurgeExecApp'; key = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PurgeExecApp'; label = 'e2e-execapp'
                           variants = @('svc-full', 'task-simple') }
@@ -519,18 +519,19 @@ if ($AmbientSha -and ($NullRun -or $Phase -ne 'setup' -or $AmbientSha -cnotmatch
 switch ($Phase) {
     'release-prepare' {
         $ErrorActionPreference = 'Stop'
-        if ($App -notin '7zip', 'npp') { throw 'Unexpected release-run app' }
-        if (-not (Build-E2eConsentHelper)) { throw 'Could not compile the consent helper' }
-        $installer = Read-Json "C:\cr\ui-run\$App.json"
+        if ($App -notin '7zip', 'npp', '7zip-seed') { throw 'Unexpected release-run app' }
+        if (-not (Test-Path -LiteralPath $Exe -PathType Leaf) -and -not (Build-E2eConsentHelper)) { throw 'Could not compile the consent helper' }
+        $package = if ($App -eq '7zip-seed') { '7zip' } else { $App }
+        $installer = Read-Json "C:\cr\ui-run\$package.json"
         if (-not $installer -or $installer.sha256 -notmatch '^[0-9a-f]{64}$') { throw "Missing verified installer record for $App" }
-        $a = Get-App $App
+        $a = Get-App $package
         $before = @(UninstallEntries)
         if (@($before | Where-Object { $_.name -match $a.match }).Count) { throw "$App is already installed" }
         $install = Install-E2eApp $a $installer
         Write-JsonFile $install (Join-Path $AD 'install.json')
         if ($install.exit -ne 0 -or $install.timed_out) { throw "$App install failed" }
         $main = Find-MainEntry $a $before @(UninstallEntries)
-        if (-not $main -or (($App -eq '7zip') -ne [bool]$main.msi)) { throw "$App installed entry has the wrong type or is missing" }
+        if (-not $main -or (($package -eq '7zip') -ne [bool]$main.msi)) { throw "$App installed entry has the wrong type or is missing" }
         $launch = Invoke-E2eLaunch $a $main
         if (-not $launch.found) { throw "$App did not launch" }
         Save-State ([pscustomobject]@{ app = $App; label = $App; match = $a.match; program = $main; main_exe = $launch.exe })

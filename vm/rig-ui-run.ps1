@@ -20,12 +20,8 @@ function Get-UiInstaller([string]$App) {
         $sha = '98330E7E6DB3507B444D576DC437A9AC4D82333A88A6BB6EF36A91FE3D85FA92'
     } else {
         $file = 'npp.exe'
-        $manifest = Read-M3Json (Join-Path $script:CacheDir 'cache-sources.json')
-        $entry = $manifest.'npp.exe'
-        $url = "$($entry.url)"
-        $sha = "$($entry.sha256)"
-        if ($url -cnotmatch '^https://github\.com/notepad-plus-plus/notepad-plus-plus/releases/download/v[0-9.]+/npp\.[0-9.]+\.Installer\.x64\.exe$' -or
-            $sha -notmatch '^[0-9a-f]{64}$') { throw 'Notepad++ requires the official x64 installer in the verified rig cache' }
+        $url = 'https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.Installer.x64.exe'
+        $sha = 'CE3267F5C4E7E42F847E00F4B20234DA6150647203033CDDE34A69593EFC3152'
     }
     $local = Join-Path $script:CacheDir $file
     if ((Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash -ne $sha) { throw "Cache hash mismatch for $file" }
@@ -59,6 +55,40 @@ function Wait-UiPoweroff {
     throw 'ACPI shutdown did not reach poweroff'
 }
 
+function Stop-UiVm {
+    try {
+        if ((Get-VmState) -eq 'poweroff') { return }
+        $r = Invoke-VBox @('controlvm', $M3Vm, 'acpipowerbutton')
+        if ($r.code -ne 0) { throw ($r.out -join ' ') }
+        Wait-UiPoweroff
+    } catch {
+        Write-RigLog "  ACPI shutdown failed; powering off ${M3Vm}: $($_.Exception.Message)"
+        $r = Invoke-VBox @('controlvm', $M3Vm, 'poweroff')
+        if ($r.code -ne 0 -and (Get-VmState) -ne 'poweroff') { throw ($r.out -join ' ') }
+        Wait-UiPoweroff
+    }
+}
+
+function Assert-UiScreenshots {
+    Add-Type -AssemblyName System.Drawing
+    foreach ($shot in $script:E2eShots) {
+        if ($shot.bytes -lt 4096 -or -not (Test-Path -LiteralPath $shot.path -PathType Leaf)) {
+            throw "Missing or unusually small screenshot: $($shot.name)"
+        }
+        $bitmap = [Drawing.Bitmap]::new($shot.path)
+        try {
+            if ($bitmap.Width -lt 320 -or $bitmap.Height -lt 200) { throw "Unusually small screenshot: $($shot.name)" }
+            $colours = New-Object 'Collections.Generic.HashSet[int]'
+            for ($y = 1; $y -lt 16; $y++) {
+                for ($x = 1; $x -lt 16; $x++) {
+                    [void]$colours.Add($bitmap.GetPixel([int]($bitmap.Width * $x / 16), [int]($bitmap.Height * $y / 16)).ToArgb())
+                }
+            }
+            if ($colours.Count -lt 4) { throw "Blank screenshot: $($shot.name)" }
+        } finally { $bitmap.Dispose() }
+    }
+}
+
 function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
     if (-not $Setup) { throw '-Setup is required' }
     $setupFile = Get-Item -LiteralPath $Setup
@@ -72,7 +102,8 @@ function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
     if (Test-Path -LiteralPath $uiEvidence) { throw "Evidence directory already exists: $uiEvidence" }
     $uiSummary = [ordered]@{ mode = $(if ($DryRun) { 'dry-run' } else { 'release' }); snapshot = $UiSnapshot
                               vm = $M3Vm; setup_sha256 = $sha; version = $version; started = (Get-Date).ToString('o')
-                              disk = (New-Object System.Collections.ArrayList); installers = [ordered]@{}; checks = [ordered]@{}; result = 'failed' }
+                              disk = (New-Object System.Collections.ArrayList); installers = [ordered]@{}; checks = [ordered]@{}
+                              consent = (New-Object System.Collections.ArrayList); result = 'failed' }
     $script:E2eShots = New-Object System.Collections.ArrayList
     $script:E2eLines = New-Object System.Collections.ArrayList
     $script:E2eNull = $false
@@ -83,7 +114,14 @@ function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
         if ($uiSummary.disk[0].E -lt 8GB) { throw 'Need 8 GiB free on E: before boot to leave room for guest writes' }
         foreach ($app in '7zip', 'npp') { $uiSummary.installers[$app] = Get-UiInstaller $app }
         if ((Get-VmState) -ne 'poweroff') { throw 'Inbound must be powered off before restore' }
+        $prepPath = 'E:\purge-evidence\ui-run-snapshot-prep\setup.json'
+        $prep = Read-M3Json $prepPath
+        $baseSha = $prep.files.'Purge.exe'.sha256
+        if (-not $prep.ok -or $prep.upgrade -or $prep.version -ne '0.2.2' -or
+            $prep.sha256 -ne '8F1010A748AE81CE51E4CA9EE4F88E5B2EF9B748993F696F7DF69B4F4672A753' -or
+            $baseSha -notmatch '^[0-9a-f]{64}$') { throw 'Missing or invalid official snapshot-prep evidence' }
         $null = New-Item -ItemType Directory $uiEvidence
+        Copy-Item -LiteralPath $prepPath -Destination (Join-Path $uiEvidence 'snapshot-prep-setup.json')
         $script:RigLogFile = Join-Path $uiEvidence 'host.log'
         $ownedBoot = $true
         Restore-Base -Snapshot $UiSnapshot -No3D -DiagDir $uiEvidence
@@ -104,10 +142,16 @@ function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
             $r = Invoke-Guest @('copyto', $manifestPath, "C:\cr\ui-run\$app.json")
             if ($r.code -ne 0) { throw ($r.out -join ' ') }
         }
-        $job = Invoke-GuestJob -Text "& 'C:\cr\guest\ui-run-setup.ps1' -Version '$version' -Sha256 '$sha' -Upgrade" -Name 'ui-setup' -TimeoutSec 650 `
+        $job = Invoke-GuestJob -Text "& 'C:\cr\guest\ui-run-setup.ps1' -Version '0.2.2' -Sha256 '$sha' -ExpectedBaseSha '$baseSha' -VerifyBase" -Name 'ui-base' -TimeoutSec 60 `
+            -LogCopy (Join-Path $uiEvidence 'base.log')
+        if (-not $job.done -or $job.log -notmatch '(?m)^UIRUN OK base\s*$') { throw 'Snapshot baseline verification failed' }
+        Invoke-UiSeed
+        $job = Invoke-GuestJob -Text "& 'C:\cr\guest\ui-run-setup.ps1' -Version '$version' -Sha256 '$sha' -ExpectedBaseSha '$baseSha' -Upgrade" -Name 'ui-setup' -TimeoutSec 650 `
             -LogCopy (Join-Path $uiEvidence 'setup.log')
         if (-not $job.done -or $job.log -notmatch '(?m)^UIRUN OK setup\s*$') { throw 'Upgrade verification failed' }
         $uiSummary.checks.upgrade = $true
+        Invoke-UiGuest 'seed-check' '7zip-seed'
+        $uiSummary.checks.state_survived = $true
         foreach ($app in '7zip', 'npp') {
             Assert-UiDisk
             $script:E2eDir = Join-Path $uiEvidence $app
@@ -120,11 +164,11 @@ function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
             Invoke-UiAppFlow $app
             $uiSummary.checks[$app] = $true
         }
-        if (@($script:E2eShots | Where-Object { -not $_.bytes }).Count) { throw 'A required screenshot failed' }
         Assert-UiDisk
         $uiSummary.result = 'passed'
     } catch {
         $uiSummary.error = $_.Exception.Message
+        Write-RigLog "!! $($uiSummary.error)"
         if ($ownedBoot -and (Get-VmState) -eq 'running') {
             $script:E2eDir = $uiEvidence
             Save-M3E2eShot 'failure'
@@ -132,25 +176,26 @@ function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
         throw
     } finally {
         try {
-            if ($ownedBoot -and (Get-VmState) -eq 'running') {
+            if ($ownedBoot) {
                 try {
-                    Save-UiGuestEvidence 'upgrade and release checks' 'ui-run' -Required:($uiSummary.result -eq 'passed')
-                    Save-UiGuestEvidence 'M3 phases' 'm3-e2e' -Required:($uiSummary.result -eq 'passed')
+                    try {
+                        if ((Get-VmState) -eq 'running') {
+                            Save-UiGuestEvidence 'upgrade and release checks' 'ui-run' -Required:($uiSummary.result -eq 'passed')
+                            Save-UiGuestEvidence 'M3 phases' 'm3-e2e' -Required:($uiSummary.result -eq 'passed')
+                        }
+                    } finally { Stop-UiVm }
                 } finally {
-                    $r = Invoke-VBox @('controlvm', $M3Vm, 'acpipowerbutton')
-                    if ($r.code -ne 0) { throw ($r.out -join ' ') }
+                    $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', $UiSnapshot)
+                    if ($r.code -ne 0) { throw "Could not restore ${UiSnapshot}: $($r.out -join ' ')" }
                     Wait-UiPoweroff
+                    Assert-UiDisk
                 }
             }
-            if ($ownedBoot) {
-                $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', $UiSnapshot)
-                if ($r.code -ne 0) { throw "Could not restore ${UiSnapshot}: $($r.out -join ' ')" }
-                Wait-UiPoweroff
-                Assert-UiDisk
-            }
+            if ($script:E2eShots.Count) { Assert-UiScreenshots }
         } catch {
             $uiSummary.result = 'failed'
             $uiSummary.finalization_error = $_.Exception.Message
+            Write-RigLog "!! $($uiSummary.finalization_error)"
             throw
         } finally {
             Remove-PwTemp
@@ -168,7 +213,31 @@ function Invoke-UiReleaseRun([string]$Setup, [switch]$DryRun) {
     }
 }
 
-function Invoke-UiAppFlow([string]$App) {
+function Wait-UiConsent([string]$App, [string]$Step, [string]$Shot) {
+    $line = Invoke-M3E2eStep 'consent-wait' $App $Step -WaitSec 45 -TimeoutSec 110 -Shot $Shot
+    $renderer = Get-M3E2eField $line 'renderer'
+    [void]$uiSummary.consent.Add([ordered]@{ app = $App; step = $Step; screenshot = $Shot; renderer = $renderer })
+    if ($renderer -notin 'toolkit', 'taskdialog') { throw "Unrecognized consent renderer for $App/$Step" }
+}
+
+function Invoke-UiSeed {
+    $app = '7zip-seed'
+    $script:E2eDir = Join-Path $uiEvidence $app
+    $null = New-Item -ItemType Directory $script:E2eDir
+    $null = Invoke-M3E2eStep 'release-prepare' $app -TimeoutSec 450
+    Invoke-UiUninstall $app
+    Invoke-UiGuest 'select' $app '08-selection'
+    $null = Invoke-M3E2eStep 'ui-move' $app -WaitSec 90 -TimeoutSec 140
+    $null = Invoke-M3E2eUac '09-plan-uac' $app 'plan'
+    Wait-UiConsent $app 'plan' '13-approve'
+    $null = Invoke-M3E2eStep 'consent-approve' $app 'plan' -TimeoutSec 100
+    $null = Invoke-M3E2eStep 'ui-wait-result' $app -WaitSec 90 -TimeoutSec 130 -Shot '14-result'
+    Invoke-UiGuest 'seed-setting' $app '15-settings'
+    Invoke-UiGuest 'seed-record' $app
+    Invoke-UiGuest 'close' $app
+}
+
+function Invoke-UiUninstall([string]$App) {
     Assert-UiDisk
     $null = Invoke-M3E2eStep 'ui-start' $App -TimeoutSec 270 -Shot '01-program'
     $line = Invoke-M3E2eStep 'ui-uninstall' $App -TimeoutSec 320 -Shot '02-uninstall'
@@ -179,8 +248,7 @@ function Invoke-UiAppFlow([string]$App) {
     if ((Get-M3E2eField $line 'quiet') -ne 'On') { throw "$App did not use the vendor's quiet uninstaller" }
     switch (Get-M3E2eField $line 'route') {
         'broker' {
-            $consent = Invoke-M3E2eStep 'consent-wait' $App 'run' -WaitSec 45 -TimeoutSec 110 -Shot '05-run-consent'
-            if ((Get-M3E2eField $consent 'renderer') -ne 'toolkit') { throw "$App uninstall did not display the toolkit consent renderer" }
+            Wait-UiConsent $App 'run' '05-run-consent'
             $null = Invoke-M3E2eStep 'consent-approve' $App 'run' -TimeoutSec 100
         }
         'medium' {}
@@ -189,25 +257,30 @@ function Invoke-UiAppFlow([string]$App) {
     $scan = Invoke-M3E2ePhase 'ui-wait-scan' $App -WaitSec 240 -TimeoutSec 300
     if ((Get-M3E2eField $scan 'state') -notin 'review', 'empty') { throw "$App scan failed: $scan" }
     Invoke-UiGuest 'review' $App '06-review'
+}
+
+function Invoke-UiAppFlow([string]$App) {
+    Invoke-UiUninstall $App
     if ($App -eq 'npp') {
         Invoke-UiGuest 'assistant' $App '07-fake-assistant'
         Invoke-UiGuest 'select' $App '08-selection'
         $null = Invoke-M3E2eStep 'ui-move' $App -WaitSec 90 -TimeoutSec 140
         $null = Invoke-M3E2eUac '09-plan-uac' $App 'plan'
-        $null = Invoke-M3E2eStep 'consent-wait' $App 'plan' -WaitSec 45 -TimeoutSec 110 -Shot '10-default-cancel'
+        Wait-UiConsent $App 'plan' '10-default-cancel'
         Invoke-UiGuest 'cancel-default' $App
         if (-not (Send-M3Keys 'enter')) { throw 'Could not send Enter to the focused Cancel button' }
         Invoke-UiGuest 'cancelled' $App '11-cancelled'
         $null = Invoke-M3E2eStep 'ui-move' $App -WaitSec 90 -TimeoutSec 140
         $null = Invoke-M3E2eUac '12-plan-uac' $App 'plan'
-        $null = Invoke-M3E2eStep 'consent-wait' $App 'plan' -WaitSec 45 -TimeoutSec 110 -Shot '13-approve'
+        Wait-UiConsent $App 'plan' '13-approve'
         $null = Invoke-M3E2eStep 'consent-approve' $App 'plan' -TimeoutSec 100
         $null = Invoke-M3E2eStep 'ui-wait-result' $App -WaitSec 90 -TimeoutSec 130 -Shot '14-result'
-        Invoke-UiGuest 'quarantine' $App '15-quarantine'
+        Invoke-UiHistoryUac 'quarantine' $App '15-quarantine-uac'
+        Invoke-UiGuest 'quarantine-items' $App '15-quarantine'
         Invoke-UiHistoryUac 'history-open' $App '16-history-uac'
         Invoke-UiGuest 'history' $App '16-history-selected'
         Invoke-UiHistoryUac 'restore-start' $App '17-restore-uac'
-        $null = Invoke-M3E2eStep 'consent-wait' $App 'undo' -WaitSec 45 -TimeoutSec 110 -Shot '18-restore-consent'
+        Wait-UiConsent $App 'undo' '18-restore-consent'
         $null = Invoke-M3E2eStep 'consent-approve' $App 'undo' -TimeoutSec 100
         Invoke-UiGuest 'restored' $App '19-restored'
     }

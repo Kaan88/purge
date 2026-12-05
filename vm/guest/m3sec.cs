@@ -93,6 +93,12 @@ static partial class M3Sec {
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct GuiThreadInfo {
+        public int size, flags;
+        public IntPtr active, focus, capture, menuOwner, moveSize, caret;
+        public RECT caretRect;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [StructLayout(LayoutKind.Sequential)] struct CloseProbeMessage {
         public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public POINT pt; public uint reserved;
     }
@@ -305,10 +311,14 @@ static partial class M3Sec {
         }, IntPtr.Zero);
         return found != IntPtr.Zero ? found : other;
     }
-    // Which renderer drew the dialog: "taskdialog" or "toolkit".
+    // Winit supplies "Window Class" for the toolkit consent window.
     static string Flavour(IntPtr h) {
         var cls = new StringBuilder(64); GetClassName(h, cls, 64);
-        return cls.ToString() == TaskDialogClass ? "taskdialog" : "toolkit";
+        switch (cls.ToString()) {
+            case TaskDialogClass: return "taskdialog";
+            case "Window Class": return "toolkit";
+            default: return "unknown";
+        }
     }
     static bool Toolkit(IntPtr h) { return h != IntPtr.Zero && Flavour(h) == "toolkit"; }
     // A part of the toolkit dialog by its UI Automation id; null when it is not there or UI Automation gives nothing.
@@ -600,6 +610,11 @@ static partial class M3Sec {
         var kids = Children(hwnd);
         d["children"] = kids;
         IntPtr primary = Child(hwnd, ID_PRIMARY), next = Child(hwnd, ID_NEXT), back = Child(hwnd, ID_BACK), cancel = Child(hwnd, ID_CANCEL);
+        var gui = new GuiThreadInfo { size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+        d["cancel_focused"] = (bool)d["foreground"] && (toolkit
+            ? (string)d["focused_id"] == IdCancel
+            : (string)d["flavour"] == "taskdialog" && cancel != IntPtr.Zero &&
+                GetGUIThreadInfo(ownerThread, ref gui) && gui.focus == cancel);
         d["has_primary"] = primary != IntPtr.Zero; d["primary_enabled"] = primary != IntPtr.Zero && IsWindowEnabled(primary);
         d["has_next"] = next != IntPtr.Zero; d["has_back"] = back != IntPtr.Zero; d["has_cancel"] = cancel != IntPtr.Zero;
         var rects = new Dictionary<string, object>();
