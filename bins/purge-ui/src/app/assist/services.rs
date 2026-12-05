@@ -996,6 +996,11 @@ mod tests {
         settings.set_credential_id(id, "profile-0000000000000001/slot-previous".into());
     }
 
+    fn create_fixture_binding(store: &crate::prefs::Store) -> String {
+        let _lock = store.assistant_lock(true).unwrap();
+        store.assistant_binding().unwrap()
+    }
+
     #[test]
     fn a_key_write_failure_keeps_the_working_service() {
         let (result, store, name, _) = attempt(true, false, false);
@@ -1062,7 +1067,7 @@ mod tests {
         let profile = crate::mcp_bridge::tests::Profile::new();
         let path = profile.outbox().with_file_name("ui-settings.ini");
         let store = crate::prefs::Store::at(path.clone());
-        let binding = store.assistant_binding().unwrap();
+        let binding = create_fixture_binding(&store);
         let bad = format!(
             r#"{{"unknown_field":true,"credential_profile":1,"credential_binding":"{binding}"}}"#
         );
@@ -1110,7 +1115,7 @@ mod tests {
         let path = profile.outbox().with_file_name("ui-settings.ini");
         let store = crate::prefs::Store::at(path.clone());
         let mut current = AssistSettings::new();
-        current.set_credential_profile(1, store.assistant_binding().unwrap());
+        current.set_credential_profile(1, create_fixture_binding(&store));
         let id = current.add_custom("Existing", "http://localhost:1234/v1", "model");
         current.on_key_stored(id);
         own_test_slot(&mut current, id);
@@ -1216,7 +1221,7 @@ mod tests {
             panic!("could not save original profile");
         };
         let original_binding = original.assistant_binding().unwrap();
-        let copy_binding = copy.assistant_binding().unwrap();
+        let copy_binding = create_fixture_binding(&copy);
         let original_id = original_saved
             .settings
             .credential_profile(&original_binding)
@@ -1280,7 +1285,7 @@ mod tests {
     fn an_editor_with_the_same_revision_but_a_different_profile_cannot_write_a_key() {
         let root = crate::mcp_bridge::tests::Profile::new();
         let store = crate::prefs::Store::at(root.outbox().with_file_name("ui-settings.ini"));
-        let binding = store.assistant_binding().unwrap();
+        let binding = create_fixture_binding(&store);
         let credentials = MemoryStore::default();
         let mut disk = AssistSettings::new();
         disk.set_credential_profile(1, binding.clone());
@@ -1367,7 +1372,7 @@ mod tests {
         let profile = crate::mcp_bridge::tests::Profile::new();
         let store = crate::prefs::Store::at(profile.outbox().with_file_name("ui-settings.ini"));
         let mut next = AssistSettings::new();
-        next.set_credential_profile(1, store.assistant_binding().unwrap());
+        next.set_credential_profile(1, create_fixture_binding(&store));
         let id = next.add_custom("Existing", "http://localhost:1234/v1", "model");
         next.on_key_stored(id);
         own_test_slot(&mut next, id);
