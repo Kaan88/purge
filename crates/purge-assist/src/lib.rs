@@ -50,7 +50,8 @@ use purge_model::agent::AgentView;
 
 pub use check::{Answer, DropWhy, Dropped, check_answer};
 pub use cred::{
-    CredError, KEY_PREFIX, MAX_KEY_CHARS, Secret, key_name, read_key, remove_key, save_key,
+    CredError, KEY_PREFIX, MAX_KEY_CHARS, Secret, key_name, key_names, read_key, remove_key,
+    save_key,
 };
 pub use http::{Endpoint, EndpointError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 

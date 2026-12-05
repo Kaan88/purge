@@ -62,6 +62,14 @@ pub const CLI_NOT_ON_PATH: &str = "Purge did not find the program on PATH.";
 pub const SAVE_SETTINGS_FAILED: &str = "Purge could not save the assistant settings.";
 pub const SAVING_SETTINGS: &str = "Saving assistant settings…";
 pub const SAVING_BEFORE_CLOSE: &str = "Finishing Assistant changes before closing…";
+pub const SHUTDOWN_TITLE: &str = "Close Purge?";
+pub const STILL_SAVING_SETTINGS: &str = "Still saving assistant settings…";
+pub const STILL_CLEARING_HISTORY: &str = "Still clearing request history…";
+pub const STILL_SAVING_AND_CLEARING: &str =
+    "Still saving assistant settings and clearing request history…";
+pub const SHUTDOWN_CHANGES_FINISHED: &str = "Assistant changes have finished.";
+pub const CLOSE_ANYWAY: &str = "Close anyway";
+pub const KEEP_OPEN: &str = "Keep open";
 pub const SAVE_LOCK_BUSY: &str =
     "An assistant request is running in another Purge window. Try saving again when it finishes.";
 pub const SETTINGS_UNREADABLE: &str =
@@ -181,6 +189,8 @@ pub const FAILED_SCAN_VIEW: &str =
 pub const FAILED_REFRESH: &str =
     "Purge could not refresh the leftover list. Check again to see the current list.";
 pub const FAILED_DRAFT_CHANGED: &str = "The request changed. Open a fresh preview.";
+pub const SETTINGS_READ_BUSY: &str =
+    "Another Purge window is updating Assistant settings. Try again in a moment.";
 
 pub const CLAUDE_TOOLS_NOT_LISTED: &str = "Claude did not list its tools at startup.";
 pub const CLAUDE_MCP_NOT_LISTED: &str = "Claude did not list its MCP servers at startup.";

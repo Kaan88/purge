@@ -326,7 +326,7 @@ impl PurgeApp {
                 |d| crate::screens::assist::matching_scan(&self.model, &d.program_id),
             );
         let a = &mut self.model.assist;
-        if a.dialog.is_some() && !self.model.flow.dialog_open() {
+        if a.dialog.is_some() && (!self.model.flow.dialog_open() || a.shutdown_prompt()) {
             match control {
                 PRIMARY => self.assist_close_dialog(cx, true),
                 CLOSE => self.assist_close_dialog(cx, false),
@@ -486,6 +486,7 @@ impl PurgeApp {
             }
             Some(Dialog::ClearOutbox) => self.show_assist_history(cx, allow),
             Some(Dialog::ResetSettings(_)) if allow => self.reset_assist_settings(cx),
+            Some(Dialog::Shutdown(_)) => self.choose_close_anyway(cx, allow),
             Some(Dialog::Outbox) => {
                 a.entries.clear();
                 a.entry = None;

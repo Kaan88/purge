@@ -300,6 +300,9 @@ pub enum Failure {
     /// The saved configuration or credential changed after the user saw the preview.
     #[error("the approved assistant configuration changed")]
     ApprovalChanged,
+    /// Another window holds the assistant settings lock.
+    #[error("assistant settings could not be checked while another window is updating them")]
+    SettingsBusy,
     /// The view cannot be sent (it breaks its own caps or forms).
     #[error("the scan's description cannot be sent: {0}")]
     BadView(String),
@@ -351,6 +354,7 @@ impl Failure {
             Failure::TooLarge => FailState::TooLarge,
             Failure::Config(_)
             | Failure::ApprovalChanged
+            | Failure::SettingsBusy
             | Failure::BadView(_)
             | Failure::Outbox(_)
             | Failure::OutboxOutcome(_)

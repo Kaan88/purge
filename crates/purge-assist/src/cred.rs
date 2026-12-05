@@ -5,14 +5,15 @@
 //! memory it is a [`Secret`]: no `Display`, no `Serialize`, a `Debug` that prints nothing of it, and
 //! its bytes are overwritten when it is dropped.
 //!
-//! One of the crate's two `unsafe` modules (with `http`): `CredWriteW`, `CredReadW`, `CredDeleteW`.
+//! Credential Manager is accessed here through the Windows API.
 
 use std::fmt;
 
 use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, FILETIME};
 use windows_sys::Win32::Security::Credentials::{
     CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
-    CREDENTIAL_ATTRIBUTEW, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+    CREDENTIAL_ATTRIBUTEW, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree, CredReadW,
+    CredWriteW,
 };
 
 /// The prefix of every credential Purge's assistant stores.
@@ -123,6 +124,56 @@ pub(crate) fn wipe_wide(units: &mut [u16]) {
 /// endpoint has its own key.
 pub fn key_name(service_id: &str) -> String {
     format!("{KEY_PREFIX}{service_id}")
+}
+
+/// Names of the current user's generic Purge Assistant credentials.
+pub fn key_names() -> Result<Vec<String>, CredError> {
+    let filter = wide_name(&format!("{KEY_PREFIX}*"))?;
+    let mut count = 0;
+    let mut entries: *mut *mut CREDENTIALW = std::ptr::null_mut();
+    // SAFETY: the filter is NUL-terminated and both output pointers are writable.
+    let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut entries) };
+    if ok == 0 {
+        let code = last_error();
+        if code == ERROR_NOT_FOUND as i32 {
+            return Ok(Vec::new());
+        }
+        return Err(CredError::Win32 {
+            op: "CredEnumerateW",
+            code,
+        });
+    }
+    // SAFETY: on success Windows owns the array, records, NUL-terminated names and
+    // blobs in one allocation. Copy names only, wipe the blobs in place and free it once.
+    let names = unsafe {
+        let mut names = Vec::new();
+        if !entries.is_null() {
+            for &entry in std::slice::from_raw_parts(entries, count as usize) {
+                let record = &*entry.cast::<CredRecord>();
+                if !record.blob.is_null() && record.blob_size != 0 {
+                    wipe(std::slice::from_raw_parts_mut(
+                        record.blob,
+                        record.blob_size as usize,
+                    ));
+                }
+                if record.kind == CRED_TYPE_GENERIC && !record.name.is_null() {
+                    let len = (0..MAX_NAME_CHARS * 2 + 1).find(|&i| *record.name.add(i) == 0);
+                    if let Some(len) = len
+                        && let Ok(name) =
+                            String::from_utf16(std::slice::from_raw_parts(record.name, len))
+                        && name
+                            .get(..KEY_PREFIX.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(KEY_PREFIX))
+                    {
+                        names.push(name);
+                    }
+                }
+            }
+            CredFree(entries.cast());
+        }
+        names
+    };
+    Ok(names)
 }
 
 fn wide_name(name: &str) -> Result<Vec<u16>, CredError> {

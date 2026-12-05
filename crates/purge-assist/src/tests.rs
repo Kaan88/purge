@@ -583,7 +583,7 @@ fn an_answer_survives_failure_to_write_its_outcome() {
     let answer = assistant
         .send_guarded(&request, &Cancel::new(), || {
             // Replace the journal after the intent write. The final append will fail.
-            let journal = assistant.outbox().path();
+            let journal = assistant.outbox().path().unwrap();
             std::fs::remove_file(journal).unwrap();
             std::fs::create_dir(journal).unwrap();
             Ok(())

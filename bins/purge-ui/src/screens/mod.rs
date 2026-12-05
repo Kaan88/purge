@@ -270,7 +270,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     page_tip(ui, v);
     watch_count_tip(ui, m);
 
-    if m.flow.confirm.is_some() {
+    if m.assist.shutdown_prompt() {
+        assist::dialog(ui, &m.assist, &mut v.assist);
+    } else if m.flow.confirm.is_some() {
         confirm(ui, m, v);
     } else {
         v.confirm_scroll = mdshared_ui::scroll::SmoothScroll::new();
@@ -293,7 +295,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
             ask(ui, a);
         }
     }
-    if m.flow.dialog_open() {
+    if m.flow.dialog_open() && !m.assist.shutdown_prompt() {
         reset_covered_assistant(m.assist.dialog.as_ref());
     }
     // A force-remove dialog another dialog covers waits its ARM_DELAY again when it shows.

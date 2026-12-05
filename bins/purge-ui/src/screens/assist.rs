@@ -785,6 +785,7 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
         Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
         Some(Dialog::ResetSettings(_)) => text::RESET_SETTINGS_TITLE.into(),
+        Some(Dialog::Shutdown(_)) => text::SHUTDOWN_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
         None => String::new(),
     }
@@ -800,7 +801,10 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         Dialog::Consent(_) | Dialog::OutsideConsent(_) => 480.0,
         Dialog::ShareScan { .. } => 595.0,
         Dialog::Test { .. } | Dialog::LoadModels { .. } => 370.0,
-        Dialog::ClearOutbox | Dialog::RemoveService { .. } | Dialog::ResetSettings(_) => 340.0,
+        Dialog::ClearOutbox
+        | Dialog::RemoveService { .. }
+        | Dialog::ResetSettings(_)
+        | Dialog::Shutdown(_) => 340.0,
     };
     let h = (ui.size.1 - 100.0).clamp(260.0, max_h);
     let destination = dialog.destination();
@@ -1146,6 +1150,22 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             );
             buttons.push((PRIMARY, text::RESET_SETTINGS, Style::Accent, None, armed));
             close = text::CONSENT_NOT_NOW;
+        }
+        Dialog::Shutdown(_) => {
+            let detail = match (a.saving, a.history_clear.is_some()) {
+                (true, true) => text::STILL_SAVING_AND_CLEARING,
+                (true, false) => text::STILL_SAVING_SETTINGS,
+                (false, true) => text::STILL_CLEARING_HISTORY,
+                (false, false) => text::SHUTDOWN_CHANGES_FINISHED,
+            };
+            dialog_text(ui, v, body, &[(id("DialogText"), detail)], None);
+            let label = if a.saving || a.history_clear.is_some() {
+                text::CLOSE_ANYWAY
+            } else {
+                text::CLOSE
+            };
+            buttons.push((PRIMARY, label, Style::Accent, None, armed));
+            close = text::KEEP_OPEN;
         }
     }
     buttons.insert(0, (CLOSE, close, Style::Standard, None, true));

@@ -55,6 +55,7 @@ pub enum Dialog {
     Outbox,
     ClearOutbox,
     ResetSettings(Opened),
+    Shutdown(Opened),
 }
 
 pub struct PreviewSummary {
@@ -125,7 +126,8 @@ impl Dialog {
         match self {
             Self::OutsideConsent(opened)
             | Self::ShareScan { opened, .. }
-            | Self::ResetSettings(opened) => Some(opened),
+            | Self::ResetSettings(opened)
+            | Self::Shutdown(opened) => Some(opened),
             _ => self.destination().map(|destination| &destination.opened),
         }
     }
@@ -147,6 +149,8 @@ pub struct ServiceEditor {
     pub remove_key: bool,
     pub destination: String,
 }
+
+pub type DraftKey = (EndpointId, Secret);
 
 pub struct CatalogueRequest {
     pub endpoint: Endpoint,
@@ -195,7 +199,7 @@ pub struct AssistantUi {
     pub dialog: Option<Dialog>,
     pub editor: Option<ServiceEditor>,
     pub catalogue: Catalogue,
-    pub pending_settings: Option<(AssistSettings, Option<Secret>)>,
+    pub pending_settings: Option<(AssistSettings, Option<DraftKey>)>,
     pub editor_generation: u64,
     pub saving: bool,
     pub history_loading: bool,
@@ -232,22 +236,12 @@ impl AssistantUi {
         }
     }
     pub fn new(sample: bool) -> Self {
-        let path = if sample {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-            let time = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |time| time.as_millis());
-            let name = format!(
-                "Purge-assistant-sample-{}-{time}-{nonce}.jsonl",
-                std::process::id()
-            );
-            Some(std::env::temp_dir().join(name))
+        let outbox = if sample {
+            Some(Outbox::memory())
         } else {
             std::env::var_os("LOCALAPPDATA")
                 .filter(|path| !path.is_empty())
-                .map(|path| Outbox::default_path(&PathBuf::from(path)))
+                .map(|path| Outbox::new(Outbox::default_path(&PathBuf::from(path))))
         };
         Self {
             settings: AssistSettings::new(),
@@ -283,7 +277,7 @@ impl AssistantUi {
             entry: None,
             probe_lines: HashMap::new(),
             scroll_to_settings: false,
-            outbox: path.map(|path| Arc::new(Outbox::new(path))),
+            outbox: outbox.map(Arc::new),
             sample,
             mcp_connected: false,
             mcp_unavailable: false,
@@ -293,20 +287,9 @@ impl AssistantUi {
     pub fn ready(&self) -> Option<Ready> {
         self.settings.ready()
     }
-}
 
-impl Drop for AssistantUi {
-    fn drop(&mut self) {
-        if self.sample
-            && let Some(outbox) = &self.outbox
-        {
-            let outbox = outbox.clone();
-            let _worker = std::thread::Builder::new()
-                .name("purge-sample-cleanup".into())
-                .spawn(move || {
-                    let _ = outbox.clear();
-                });
-        }
+    pub fn shutdown_prompt(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Shutdown(_)))
     }
 }
 
@@ -341,6 +324,14 @@ impl DiskSettings {
         let lease = store.assistant_lock(false)?;
         let settings = store.read_assistant()?;
         Ok(Self { lease, settings })
+    }
+}
+
+fn settings_check_failure(error: &std::io::Error) -> Failure {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        Failure::SettingsBusy
+    } else {
+        Failure::ApprovalChanged
     }
 }
 
@@ -403,7 +394,7 @@ impl<T> Verified<T> {
 impl SavedApproval<'_> {
     fn lock(&self, store: Option<&crate::prefs::Store>) -> Result<Option<std::fs::File>, Failure> {
         let Some(store) = store else { return Ok(None) };
-        let disk = DiskSettings::read(store).map_err(|_| Failure::ApprovalChanged)?;
+        let disk = DiskSettings::read(store).map_err(|error| settings_check_failure(&error))?;
         if !self.matches(&disk.settings) {
             return Err(Failure::ApprovalChanged);
         }
@@ -446,7 +437,7 @@ impl SavedApproval<'_> {
                 }
             }
             Err(error) => Verified {
-                result: Err(Failure::ApprovalChanged),
+                result: Err(settings_check_failure(&error)),
                 disk: None,
                 unreadable: error.kind() != std::io::ErrorKind::TimedOut,
             },
@@ -722,6 +713,7 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
         },
         Failure::Config(_) => FailReason::Setup(text::FAILED_CONFIG.into()),
         Failure::ApprovalChanged => FailReason::Setup(text::FAILED_DRAFT_CHANGED.into()),
+        Failure::SettingsBusy => FailReason::Setup(text::SETTINGS_READ_BUSY.into()),
         Failure::BadView(_) => FailReason::Setup(text::FAILED_VIEW.into()),
         Failure::Outbox(_) => FailReason::Setup(text::FAILED_OUTBOX.into()),
         Failure::OutboxOutcome(_) => FailReason::Setup(text::FAILED_OUTBOX_OUTCOME.into()),

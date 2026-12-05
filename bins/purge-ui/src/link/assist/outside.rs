@@ -49,6 +49,9 @@ struct ShareDraft {
 }
 
 enum AuditNext {
+    Route,
+    View(Box<Result<Answer, ClientError>>),
+    Consent(bool),
     Apply(ShareScope),
     Reply {
         value: serde_json::Value,
@@ -65,7 +68,7 @@ enum ReplyKind {
 }
 
 enum AuditError {
-    Disabled,
+    Busy,
     Changed(Box<DiskSettings>),
     Unreadable,
     Storage,
@@ -84,6 +87,9 @@ struct AuditFlight {
 
 enum AuditResume {
     Finished,
+    Route(Request, Option<std::fs::File>),
+    View(Box<Result<Answer, ClientError>>, Option<std::fs::File>),
+    Consent(bool, Option<std::fs::File>),
     Apply(ShareScope, AuthorizedAudit),
 }
 
@@ -102,6 +108,7 @@ pub(super) struct Outside {
     host: Option<Host>,
     retry_at: Option<Instant>,
     pending: Option<Request>,
+    awaiting_view: bool,
     annotation: Option<Reply>,
     connection: Option<u64>,
     last_prompt: Option<Instant>,
@@ -123,7 +130,7 @@ fn verify_generation(
     let Some(store) = store else { return Ok(None) };
     let disk = DiskSettings::read(store).map_err(|error| {
         if error.kind() == std::io::ErrorKind::TimedOut {
-            AuditError::Disabled
+            AuditError::Busy
         } else {
             AuditError::Unreadable
         }
@@ -178,6 +185,7 @@ impl Outside {
     fn finish_audited(&mut self, body: Reply, authority: Option<AuthorizedReply>) {
         self.complete_intent(Delivery::Cancelled);
         self.audit = None;
+        self.awaiting_view = false;
         self.annotation = None;
         self.preview = None;
         self.proposal = None;
@@ -258,7 +266,7 @@ impl Outside {
             let folder = a
                 .outbox
                 .as_ref()
-                .and_then(|outbox| outbox.path().parent().map(std::path::Path::to_owned));
+                .and_then(|outbox| outbox.path()?.parent().map(std::path::Path::to_owned));
             let wake = self.wake.clone();
             let (send, result) = channel();
             let _worker = std::thread::Builder::new()
@@ -358,11 +366,20 @@ impl Outside {
     }
 
     fn start_audit(&mut self, a: &AssistantUi, kind: &'static str, body: String, next: AuditNext) {
+        self.start_check(a, next, Some((kind, body)));
+    }
+
+    fn start_check(
+        &mut self,
+        a: &AssistantUi,
+        next: AuditNext,
+        record: Option<(&'static str, String)>,
+    ) {
         let store = a.persisted.clone();
         let outbox = a.outbox.clone();
         let wake = self.wake.clone();
         let generation = a.settings.outside_generation();
-        let intent = self.intent.take();
+        let intent = record.as_ref().and_then(|_| self.intent.take());
         let (send, result) = channel();
         let _worker = std::thread::Builder::new()
             .name("purge-bridge-audit".into())
@@ -371,7 +388,7 @@ impl Outside {
                     intent.complete(Delivery::Processed);
                 }
                 let result = verify_generation(store.as_ref(), generation).map(|disk| {
-                    let receipt = outbox.and_then(|outbox| {
+                    let receipt = outbox.zip(record).and_then(|(outbox, (kind, body))| {
                         let attempt = outbox.begin_outside(kind, body).ok()?;
                         Some(TransportAudit { outbox, attempt })
                     });
@@ -479,6 +496,16 @@ impl Outside {
                 })
         };
         match step {
+            AuditNext::Route => {
+                return self
+                    .pending
+                    .take()
+                    .map(|request| AuditResume::Route(request, authorization.lease));
+            }
+            AuditNext::View(view) => return Some(AuditResume::View(view, authorization.lease)),
+            AuditNext::Consent(allow) => {
+                return Some(AuditResume::Consent(allow, authorization.lease));
+            }
             AuditNext::Apply(scope) if self.grant == Some(scope) && exact(scope) => {
                 if authorization.receipt.is_some() {
                     return Some(AuditResume::Apply(scope, authorization));
@@ -628,6 +655,9 @@ impl Link {
         let a = &mut model.assist;
         let outside = &mut self.assist.outside;
         let unavailable = a.mcp_unavailable;
+        if a.settings_reloaded && outside.preview.is_some() {
+            outside.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
+        }
         let mut changed = outside.maintain_host(a, now);
         let request = outside.host.as_ref().map(|host| host.requests.try_recv());
         if matches!(request, Some(Err(TryRecvError::Disconnected))) {
@@ -642,13 +672,19 @@ impl Link {
         changed |= outside.settle(a, connection, now);
         outside.on_revision(a.pane.view().map(|view| view.view.rev));
         if let Some(resume) = outside.poll_audit(a, self.assist.scan) {
-            if let AuditResume::Apply(scope, receipt) = resume {
-                self.apply_outside_proposal(model, scope, receipt);
+            match resume {
+                AuditResume::Route(request, _lease) => self.route_outside_request(model, request),
+                AuditResume::View(view, _lease) => self.route_outside_view(model, *view),
+                AuditResume::Consent(allow, _lease) => self.route_outside_consent(model, allow),
+                AuditResume::Apply(scope, receipt) => {
+                    self.apply_outside_proposal(model, scope, receipt)
+                }
+                AuditResume::Finished => {}
             }
             changed = true;
         }
         if let Some(Ok(request)) = request {
-            if Some(request.connection) == connection && request.current() {
+            if self.assist.outside.current(&request) {
                 self.outside_request(model, request);
                 changed = true;
             }
@@ -657,6 +693,19 @@ impl Link {
     }
 
     fn outside_request(&mut self, model: &mut Model, request: Request) {
+        let a = &model.assist;
+        if a.persisted.is_none() {
+            self.route_outside_request(model, request);
+        } else if !ready(a) || self.assist.outside.pending.is_some() {
+            request.respond(Err(ErrorObject::runtime(BRIDGE_OFF)));
+        } else {
+            let outside = &mut self.assist.outside;
+            outside.pending = Some(request);
+            outside.start_check(a, AuditNext::Route, None);
+        }
+    }
+
+    fn route_outside_request(&mut self, model: &mut Model, request: Request) {
         let a = &mut model.assist;
         if !ready(a) {
             request.respond(Err(ErrorObject::runtime(BRIDGE_OFF)));
@@ -854,6 +903,7 @@ impl Link {
             BrokerWork::OutsideView,
         ) {
             self.assist.outside.pending = Some(request);
+            self.assist.outside.awaiting_view = true;
         } else {
             request.respond(Err(ErrorObject::runtime(BUSY)));
         }
@@ -864,6 +914,19 @@ impl Link {
         model: &mut Model,
         result: Result<Answer, ClientError>,
     ) {
+        if !std::mem::take(&mut self.assist.outside.awaiting_view) {
+            return;
+        }
+        if model.assist.persisted.is_some() {
+            self.assist
+                .outside
+                .start_check(&model.assist, AuditNext::View(Box::new(result)), None);
+        } else {
+            self.route_outside_view(model, result);
+        }
+    }
+
+    fn route_outside_view(&mut self, model: &mut Model, result: Result<Answer, ClientError>) {
         let a = &mut model.assist;
         let outside = &mut self.assist.outside;
         let Some(request) = outside.pending.as_ref() else {
@@ -950,6 +1013,16 @@ impl Link {
     }
 
     pub(crate) fn outside_consent(&mut self, model: &mut Model, allow: bool) {
+        if model.assist.persisted.is_some() {
+            self.assist
+                .outside
+                .start_check(&model.assist, AuditNext::Consent(allow), None);
+        } else {
+            self.route_outside_consent(model, allow);
+        }
+    }
+
+    fn route_outside_consent(&mut self, model: &mut Model, allow: bool) {
         let scan = model
             .flow
             .leftovers
@@ -1035,7 +1108,8 @@ fn proposal_intent(call: &BridgeCall) -> Option<(&'static str, String)> {
 
 fn audit_error(error: AuditError) -> ErrorObject {
     ErrorObject::runtime(match error {
-        AuditError::Disabled | AuditError::Changed(_) | AuditError::Unreadable => BRIDGE_OFF,
+        AuditError::Changed(_) | AuditError::Unreadable => BRIDGE_OFF,
+        AuditError::Busy => purge_ui_model::assist::text::SETTINGS_READ_BUSY,
         AuditError::Storage => purge_ui_model::assist::text::FAILED_OUTBOX,
     })
 }
@@ -1259,6 +1333,60 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_host_replies_uniformly_before_inspecting_the_scan() {
+        for has_scan in [false, true] {
+            let profile = Profile::new();
+            let mut model = outside_model(&profile);
+            let store = persisted(&profile, &mut model.assist);
+            let mut link = Link::new(|| {});
+            link.pump_outside(&mut model);
+            wait_start(&mut link, &mut model, Instant::now());
+            assert!(link.assist.outside.host.is_some());
+            link.assist.scan = has_scan.then_some((ScanId::from_bits(42), 1));
+            let mut mcp = McpSession::start(&profile);
+            {
+                let _writer = store.assistant_lock(true).unwrap();
+                let mut off = store.read_assistant().unwrap();
+                off.set_mode(AssistMode::Off);
+                off.advance_revision();
+                store.save_assistant(&off).unwrap();
+            }
+            mcp.tool(
+                1,
+                "get_leftovers",
+                serde_json::json!({"scan_id": AVAILABLE_SCAN}),
+            );
+            let deadline = Instant::now() + WAIT;
+            while link.assist.outside.host.is_some() {
+                assert!(Instant::now() < deadline, "stale host was not stopped");
+                link.pump_outside(&mut model);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let reply = mcp.reply();
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+            assert!(model.assist.dialog.is_none());
+            assert_eq!(model.assist.settings.mode(), AssistMode::Off);
+        }
+    }
+
+    #[test]
+    fn reloading_settings_answers_an_open_share_prompt() {
+        let (outside, mut a, reply) = sharing(Instant::now(), WAIT);
+        let mut changed = a.settings.clone();
+        changed.advance_revision();
+        a.accept_disk_settings(&changed);
+        let mut link = Link::new(|| {});
+        link.assist.outside = outside;
+        let mut model = model();
+        model.assist = a;
+        link.pump_outside(&mut model);
+        refusal(&reply, BRIDGE_OFF);
+        assert!(link.assist.outside.preview.is_none());
+        assert!(model.assist.dialog.is_none());
+    }
+
+    #[test]
     fn timed_exit_releases_a_queued_audit_lease_before_waiting_for_persistence() {
         let profile = Profile::new();
         let (mut outside, mut a, reply) = sharing(Instant::now(), WAIT);
@@ -1324,6 +1452,7 @@ mod tests {
             outside.connection = Some(request.connection);
             outside.host = Some(host);
             outside.pending = Some(request);
+            outside.awaiting_view = true;
             let mut model = model();
             model.assist = assistant;
             let mut link = Link::new(|| {});
@@ -1654,8 +1783,9 @@ mod tests {
         let scope = outside.preview.as_ref().unwrap().scope;
         let rev = scope.rev;
         let old = a.outbox.take().unwrap();
+        let profile = Profile::new();
         a.outbox = Some(std::sync::Arc::new(purge_assist::Outbox::with_cap(
-            old.path(),
+            profile.outbox(),
             1,
         )));
         outside.answer_consent(&a, true, true, Some(scope.scan));

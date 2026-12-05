@@ -546,18 +546,14 @@ impl Store {
             .with_file_name(name))
     }
 
-    // The journal contains only managed slot names, written before changing Credential Manager.
-    pub fn assistant_retirements(&self) -> std::io::Result<Vec<String>> {
-        let path = self.assistant_write_path("assistant-credential-retirements.json")?;
-        match settings::read_patiently(&path)? {
-            Some(text) => Ok(serde_json::from_str(&text)?),
-            None => Ok(Vec::new()),
+    pub fn remove_legacy_credential_journal(&self) -> std::io::Result<()> {
+        match std::fs::remove_file(
+            self.assistant_write_path("assistant-credential-retirements.json")?,
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
-    }
-
-    pub fn save_assistant_retirements(&self, names: &[String]) -> std::io::Result<()> {
-        let path = self.assistant_write_path("assistant-credential-retirements.json")?;
-        settings::write_atomic(&path, &serde_json::to_string(names)?)
     }
 
     /// Called under the exclusive assistant lock after the user confirms a reset.

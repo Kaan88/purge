@@ -192,7 +192,7 @@ pub struct PurgeApp {
     /// Whether the window's place is remembered, and from the start on, its placer.
     remember_place: bool,
     place: Option<Placer>,
-    shutdown_deadline: Option<Instant>,
+    shutdown: Option<Shutdown>,
     shutdown_notice_until: Option<Instant>,
     assist_settings_active: bool,
     bench_exit: bool,
@@ -248,6 +248,53 @@ pub struct PurgeApp {
     pub relaunch_asked: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shutdown {
+    Waiting(Instant),
+    Confirm,
+    Exit,
+}
+
+impl Shutdown {
+    fn advance(self, now: Instant, pending: bool, notice: Option<Instant>) -> Self {
+        match self {
+            Self::Waiting(deadline) if pending && now >= deadline => Self::Confirm,
+            Self::Waiting(deadline)
+                if !pending && (now >= deadline || notice.is_none_or(|until| now >= until)) =>
+            {
+                Self::Exit
+            }
+            state => state,
+        }
+    }
+
+    fn choose(close: bool) -> Option<Self> {
+        close.then_some(Self::Exit)
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn close_waits_for_save_or_clear_and_only_explicit_confirmation_can_exit_at_the_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(8);
+        let waiting = Shutdown::Waiting(deadline);
+        assert_eq!(waiting.advance(now, true, None), waiting);
+        let prompt = waiting.advance(deadline, true, None);
+        assert_eq!(prompt, Shutdown::Confirm);
+        assert_eq!(
+            prompt.advance(deadline + Duration::from_secs(1), true, None),
+            prompt
+        );
+        assert_eq!(Shutdown::choose(false), None);
+        assert_eq!(Shutdown::choose(true), Some(Shutdown::Exit));
+        assert_eq!(waiting.advance(now, false, None), Shutdown::Exit);
+    }
+}
+
 /// The folder field of a forced removal (M4 F2).
 const FORCE_PATH: Id = screens::FORCE_PATH;
 
@@ -282,6 +329,7 @@ impl PurgeApp {
                 Err(_) => model.assist.settings_unreadable = true,
             }
             model.assist.persisted = Some(o.store.clone());
+            Self::reconcile_assistant_at_start(o.store.clone());
         }
         // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
         // steps keep the layout they were written for; its records steps show it again
@@ -350,7 +398,7 @@ impl PurgeApp {
             saved: o.saved,
             remember_place: o.remember_place,
             place: None,
-            shutdown_deadline: None,
+            shutdown: None,
             shutdown_notice_until: None,
             assist_settings_active: o.page == Page::Settings,
             bench_exit: o.bench_exit,
@@ -623,7 +671,9 @@ impl PurgeApp {
         let open = self.focus.scope() == Some(SCOPE);
         // Whether what is open is the dropped-target sheet, whose scope is its `Sheet`'s (TK-14).
         let mut sheet = false;
-        let start = if self.model.flow.confirm.is_some() {
+        let start = if self.model.assist.shutdown_prompt() {
+            Some(screens::assist::CLOSE)
+        } else if self.model.flow.confirm.is_some() {
             Some(id("ConfirmNotNowButton"))
         } else if self.model.flow.elevation.showing().is_some() {
             Some(id("DialogPrimaryButton"))
@@ -1928,7 +1978,9 @@ impl PurgeApp {
 
         match name {
             KeyName::Escape => {
-                if self.model.flow.confirm.is_some() {
+                if self.model.assist.shutdown_prompt() {
+                    self.assist_close_dialog(cx, false);
+                } else if self.model.flow.confirm.is_some() {
                     self.close_dropdowns();
                     self.model
                         .flow_confirm(purge_ui_model::pipeline::page::ConfirmButton::NotNow);
@@ -2330,8 +2382,9 @@ impl PurgeApp {
     /// Asks for the earliest of the times still to come: the host gives one wake-up.
     /// The window closes: its place is saved first.
     fn close(&mut self, cx: &mut Cx<'_, ()>) {
-        if self.shutdown_deadline.is_none() {
-            self.shutdown_deadline = Some(cx.now() + Duration::from_secs(8));
+        if self.shutdown.is_none() {
+            self.shutdown = Some(Shutdown::Waiting(cx.now() + Duration::from_secs(8)));
+            self.until = None;
             if let Some(link) = &mut self.link {
                 link.quiesce_assist(&mut self.model.assist);
             }
@@ -2348,24 +2401,46 @@ impl PurgeApp {
     }
 
     fn finish_close(&mut self, cx: &mut Cx<'_, ()>) {
-        let Some(deadline) = self.shutdown_deadline else {
+        let Some(current) = self.shutdown else {
             return;
         };
-        let now = cx.now();
-        if now < deadline
-            && (self.assist_has_persistence()
-                || self.shutdown_notice_until.is_some_and(|until| now < until))
-        {
-            return;
+        let next = current.advance(
+            cx.now(),
+            self.assist_has_persistence(),
+            self.shutdown_notice_until,
+        );
+        self.shutdown = Some(next);
+        match next {
+            Shutdown::Waiting(_) => return,
+            Shutdown::Confirm => {
+                if matches!(current, Shutdown::Waiting(_)) {
+                    self.model.assist.dialog =
+                        Some(crate::link::assist::Dialog::Shutdown(Default::default()));
+                    self.view.assist.reset_modal();
+                    self.close_dropdowns();
+                    self.view.menu = None;
+                    self.focus.focus(screens::assist::CLOSE);
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+                return;
+            }
+            Shutdown::Exit => {}
         }
-        if let Some(state) = self.place.as_mut().and_then(|p| p.close(cx)) {
+        if let Some(state) = self.place.take().and_then(|mut p| p.close(cx)) {
             self.store.save_window(&self.saved, state);
         }
         cx.exit();
     }
 
+    fn choose_close_anyway(&mut self, cx: &mut Cx<'_, ()>, close: bool) {
+        self.shutdown = Shutdown::choose(close);
+        self.shutdown_notice_until = None;
+        self.finish_close(cx);
+    }
+
     fn timers(&mut self, cx: &mut Cx<'_, ()>) {
-        if let Some(deadline) = self.shutdown_deadline {
+        if let Some(Shutdown::Waiting(deadline)) = self.shutdown {
             cx.wake_at(
                 self.shutdown_notice_until
                     .map_or(deadline, |until| until.min(deadline)),
@@ -2387,7 +2462,7 @@ impl PurgeApp {
     }
 
     fn wake(&mut self, cx: &mut Cx<'_, ()>, now: Instant) {
-        if self.shutdown_deadline.is_some() {
+        if self.shutdown.is_some() {
             return;
         }
         if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now)) {
@@ -2477,7 +2552,7 @@ impl PurgeApp {
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
         self.sync_assist_page();
         self.take_assist_jobs(cx);
-        if self.shutdown_deadline.is_some() {
+        if self.shutdown.is_some() {
             self.finish_close(cx);
             return;
         }
@@ -3070,7 +3145,9 @@ impl PurgeApp {
         // TK-5: what is open over the page, as nodes a reader reads and a client chooses from.
         focus = self.popup_tree(tree, &mut top, &mut inside, focus);
         if !inside.is_empty() {
-            let what = if let Some(c) = &self.model.flow.confirm {
+            let what = if self.model.assist.shutdown_prompt() {
+                screens::assist::dialog_title(&self.model.assist)
+            } else if let Some(c) = &self.model.flow.confirm {
                 c.dialog.title.clone()
             } else if self.model.flow.elevation.showing().is_some() {
                 screens::ELEVATION_TITLE.to_string()
@@ -3944,7 +4021,7 @@ impl App for PurgeApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, ()>, event: Event) {
-        if self.shutdown_deadline.is_some() {
+        if matches!(self.shutdown, Some(Shutdown::Waiting(_) | Shutdown::Exit)) {
             self.pump(cx);
             self.timers(cx);
             return;
