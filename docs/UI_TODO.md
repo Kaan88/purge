@@ -73,10 +73,21 @@ It will hold after a wheel or drag gesture once the toolkit supports settling on
 Open items for History
 
 - Snap to whole columns after a drag or wheel gesture (TOOLKIT_REQUESTS “Follow-ups at `8c864dc`”).
-- Distinguish registry-only cleanups in the retention wording. The History index needs model data
-  that distinguishes held files from held registry backups and identifies the applicable expiry.
-- Export log… needs an engine call to write the JSONL.
+- Export log… is deferred from step 8. See the batch outcome below.
 - Delete now… for one item is available through “Quarantined items…” in the storage card.
+
+**Step 8 · Review, History and recovery**
+
+| Item | Outcome | Commit |
+|---|---|---|
+| #5 and History registry-only retention | Resolved. `history.index` carries the classes still held alongside their existing expiry dates. The list, timeline, History notice and Vault use the applicable dates. Older entries without a known class show that retention detail is unavailable. A class stays visible for retry after a partial delete. | `3e1351c2`, `beee828a`, `b75c747d` |
+| #7 | Resolved. History and Vault use count-aware item and day summaries. A model test covers 0, 1 and 2 and the backup-only case. | `3e1351c2`, `b75c747d` |
+| #16 and K1 | Resolved. History and Quarantine reveal the delete choice on open. The buttons and warnings wrap using measured heights. The compact walk checks both sidebar states on both pages. | `3e1351c2`, `beee828a` |
+| #27 | Resolved. Both delete choices and the Leftovers delete-after option use one checkbox target and focus outline covering the visible label. The walk clicks the warning text in both choices. | `3e1351c2`, `b75c747d` |
+| K2 | Resolved. The broker returns the fingerprint's program ID for a session scan. The model keeps it through paging and a rescan. | `3e1351c2` |
+| #18 | Resolved. The original location appears first on its own labelled line in both consent renderers. The full quarantine location, type, size and irreversible warning follow. | `3aae47b6`, `1532a01f` |
+| 0.2.2 #2 | Already resolved in production. The broker's `NewScanner` row mark covers trace-only candidates and the model excludes marked rows from group ticks before explanation loads. The sample now emits the same mark. | `c73a5551`, `c3c41ca4`, `3e1351c2` |
+| History export log | Skipped. The medium engine can read the index. Session journals use an administrator-only ACL and contain the events this export needs. Export requires a broker read surface for recorded events, a scope preview and a user-selected JSONL destination. | Deferred |
 
 **Acceptance for step 7 (Assistant).**
 
@@ -301,12 +312,8 @@ The real Claude and Codex executables each answered one short question through P
    every selectable row of the group, and a second click unticks them. It should still never tick
    Other-users, report-only, Tidy-up or kept rows (Package 16 test). This reverses 9.4, so record a
    DECISIONS row when it's done.
-2. **Traced rows need a broker row mark (RPC).** Step 4 (fix round 2): the group box should leave a
-   row found only by the watch of the uninstaller to its own tick, like a new scanner's or a knowledge
-   pack's, but `CandidateRow` carries no mark for it; the trace line is in `candidate.explain`'s
-   evidence, loaded only when the row is inspected, and eligibility must not change on inspection. Until
-   the broker adds a `row_mark` for trace-only candidates (an RPC change), the box treats such a row like
-   any other selectable one.
+2. **Trace-only rows keep their own tick.** Verified in step 8. The broker puts `NewScanner` on
+   trace-only rows and the group box excludes them before inspection. See the batch outcome above.
 
 ## From 0.2.1 (2026-12-03)
 
