@@ -216,7 +216,11 @@ impl PurgeApp {
                 let destination = endpoint.consent_key();
                 if destination != editor.destination {
                     editor.destination = destination;
-                    self.view.assist.edit(KEY).field.clear();
+                    let key = &mut self.view.assist.edit(KEY).field;
+                    if !key.text().is_empty() {
+                        self.model.assist.message = Some(text::DRAFT_KEY_CLEARED.into());
+                        key.clear();
+                    }
                     editor.remove_key = false;
                     self.invalidate_catalogue();
                 }
@@ -228,6 +232,9 @@ impl PurgeApp {
                 && let Some(editor) = &mut self.model.assist.editor
             {
                 editor.remove_key = false;
+                if self.model.assist.message.as_deref() == Some(text::DRAFT_KEY_CLEARED) {
+                    self.model.assist.message = None;
+                }
             }
         }
     }

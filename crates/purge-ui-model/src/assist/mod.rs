@@ -617,6 +617,11 @@ impl AssistPane {
         }
     }
 
+    /// Shows a local warning alongside the accepted result.
+    pub fn report_notice(&mut self, message: &'static str) {
+        self.cards.push(Card::Notice(message));
+    }
+
     fn take_advice(
         &mut self,
         scan: ScanId,

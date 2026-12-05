@@ -297,6 +297,9 @@ pub enum Failure {
     /// The settings cannot be used (a model name, an address, a request for another view).
     #[error("the assistant's settings cannot be used: {0}")]
     Config(String),
+    /// The saved configuration or credential changed after the user saw the preview.
+    #[error("the approved assistant configuration changed")]
+    ApprovalChanged,
     /// The view cannot be sent (it breaks its own caps or forms).
     #[error("the scan's description cannot be sent: {0}")]
     BadView(String),
@@ -347,6 +350,7 @@ impl Failure {
             Failure::Busy { .. } => FailState::Busy,
             Failure::TooLarge => FailState::TooLarge,
             Failure::Config(_)
+            | Failure::ApprovalChanged
             | Failure::BadView(_)
             | Failure::Outbox(_)
             | Failure::OutboxOutcome(_)

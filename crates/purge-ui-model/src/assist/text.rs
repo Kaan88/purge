@@ -60,9 +60,22 @@ pub const KEY_REMOVE_FAILED: &str =
 pub const CONFIRM_CLI_PATH: &str = "Confirm the program path by saving this service.";
 pub const CLI_NOT_ON_PATH: &str = "Purge did not find the program on PATH.";
 pub const SAVE_SETTINGS_FAILED: &str = "Purge could not save the assistant settings.";
+pub const SAVING_SETTINGS: &str = "Saving assistant settings…";
+pub const SAVING_BEFORE_CLOSE: &str = "Finishing the assistant settings save before closing…";
+pub const SETTINGS_CHANGED_ELSEWHERE: &str =
+    "Assistant settings changed in another Purge window. Try again with the latest settings.";
+pub const DRAFT_KEY_CLEARED: &str = "The address changed. Enter the API key for this address.";
 
 pub fn test_answered(millis: u64) -> String {
     format!("Answered in {}.{} s", millis / 1000, (millis % 1000) / 100)
+}
+
+pub fn executable_checked(millis: u64) -> String {
+    format!(
+        "Executable check passed in {}.{} s",
+        millis / 1000,
+        (millis % 1000) / 100
+    )
 }
 
 // Address checks.
@@ -142,6 +155,10 @@ pub const FAILED_VIEW: &str = "Purge could not prepare the leftover list for thi
 pub const FAILED_OUTBOX: &str = "Purge could not write to the outbox. Nothing was sent.";
 pub const FAILED_OUTBOX_OUTCOME: &str =
     "Purge attempted the request but could not save the outcome to request history.";
+pub const ANSWER_HISTORY_WARNING: &str =
+    "The answer arrived. Purge could not save its outcome to request history.";
+pub const PROPOSAL_AUDIT_FAILED: &str =
+    "Purge processed the proposal but could not save its outcome to request history.";
 pub const FAILED_CLI_MISSING: &str = "Purge could not find the program at the path in Settings.";
 pub const FAILED_CLI_REFUSED: &str =
     "Purge could not verify that this program can run with its tools disabled.";

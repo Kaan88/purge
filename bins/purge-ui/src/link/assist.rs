@@ -154,7 +154,23 @@ pub struct CatalogueRequest {
 pub struct ServiceSave {
     pub generation: u64,
     pub close_editor: bool,
-    pub result: Receiver<Result<AssistSettings, &'static str>>,
+    pub result: Receiver<Result<AssistSettings, ServiceSaveError>>,
+}
+
+pub enum ServiceSaveError {
+    Stale(AssistSettings),
+    Failed(&'static str),
+}
+
+impl Drop for ServiceSave {
+    fn drop(&mut self) {
+        // A normal process exit must let the transaction commit or finish its rollback.
+        // The UI consumes the result before dropping the receiver on ordinary completion.
+        if std::thread::panicking() {
+            return;
+        }
+        let _ = self.result.recv();
+    }
 }
 
 impl ServiceEditor {
@@ -299,6 +315,38 @@ enum KeySource {
     Preview,
     Saved,
     Draft(Secret),
+}
+
+enum SavedApproval<'a> {
+    Request(&'a Ready),
+    Test(&'a Ready),
+    Catalogue(&'a Endpoint),
+}
+
+impl SavedApproval<'_> {
+    fn lock(&self, store: Option<&crate::prefs::Store>) -> Result<Option<std::fs::File>, Failure> {
+        let Some(store) = store else { return Ok(None) };
+        let lock = store
+            .assistant_lock(false)
+            .map_err(|_| Failure::ApprovalChanged)?;
+        let settings = store
+            .read_assistant()
+            .map_err(|_| Failure::ApprovalChanged)?;
+        let same = match self {
+            Self::Request(ready) => settings.ready().as_ref() == Some(*ready),
+            Self::Test(ready) => test_ready(&settings).as_ref() == Some(*ready),
+            Self::Catalogue(draft) => settings.endpoint(draft.id).is_some_and(|saved| {
+                saved.has_key
+                    && saved.key_generation == draft.key_generation
+                    && saved.kind == draft.kind
+                    && saved.consent_key() == draft.consent_key()
+            }),
+        };
+        if !same {
+            return Err(Failure::ApprovalChanged);
+        }
+        Ok(Some(lock))
+    }
 }
 
 fn provider(
@@ -465,8 +513,8 @@ impl Work {
             catalogue: None,
             tx,
             rx,
+            outside: outside::Outside::with_wake(wake.clone()),
             wake,
-            outside: outside::Outside::default(),
             queued_probes: None,
         }
     }
@@ -567,6 +615,7 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
             message: plain_text(&message, 200).0,
         },
         Failure::Config(_) => FailReason::Setup(text::FAILED_CONFIG.into()),
+        Failure::ApprovalChanged => FailReason::Setup(text::FAILED_DRAFT_CHANGED.into()),
         Failure::BadView(_) => FailReason::Setup(text::FAILED_VIEW.into()),
         Failure::Outbox(_) => FailReason::Setup(text::FAILED_OUTBOX.into()),
         Failure::OutboxOutcome(_) => FailReason::Setup(text::FAILED_OUTBOX_OUTCOME.into()),
@@ -692,6 +741,9 @@ impl Link {
                         let first = a.pane.cards().len();
                         a.requests.extend(a.pane.on_outcome(Ok(answer.out)));
                         a.pane.report_dropped(answer.dropped.len());
+                        if answer.history_warning {
+                            a.pane.report_notice(text::ANSWER_HISTORY_WARNING);
+                        }
                         if let Some(endpoint) = flight.ready.endpoint {
                             let model = if endpoint.model.is_empty() {
                                 text::DEFAULT_MODEL
@@ -710,7 +762,12 @@ impl Link {
                     }
                     match result {
                         Ok((millis, _)) => {
-                            a.message = Some(text::test_answered(millis));
+                            a.message =
+                                Some(if flight.ready.endpoint.is_some_and(|e| e.kind.is_cli()) {
+                                    text::executable_checked(millis)
+                                } else {
+                                    text::test_answered(millis)
+                                });
                         }
                         Err(error) => {
                             a.message = pane_failure(error, &flight.service).map(|e| e.text())
@@ -900,13 +957,8 @@ impl Link {
                         self.assist
                             .spawn(draft.ready, service.clone(), None, move |cancel| {
                                 Completed::Answer((|| {
-                                    if store.is_some_and(|store| {
-                                        store.load_assistant().ready().as_ref() != Some(&ready)
-                                    }) {
-                                        return Err(Failure::Config(
-                                            text::FAILED_DRAFT_CHANGED.into(),
-                                        ));
-                                    }
+                                    let approval = SavedApproval::Request(&ready);
+                                    let scope = approval.lock(store.as_ref())?;
                                     let endpoint =
                                         ready.endpoint.as_ref().ok_or(Failure::KeyMissing)?;
                                     let assistant = provider(
@@ -917,7 +969,13 @@ impl Link {
                                         false,
                                         KeySource::Saved,
                                     )?;
-                                    assistant.send(&draft.prepared, cancel)
+                                    drop(scope);
+                                    let result =
+                                        assistant.send_guarded(&draft.prepared, cancel, || {
+                                            approval.lock(store.as_ref())
+                                        });
+                                    approval.lock(store.as_ref())?;
+                                    result
                                 })())
                             })
                     {
@@ -1082,7 +1140,7 @@ impl Link {
                         return None;
                     }
                     a.pane.on_probes(Err(text::FAILED_SCAN_VIEW.into()));
-                    self.assist.outside.finish_annotation();
+                    self.assist.outside.finish_annotation(a);
                 }
                 true
             }
@@ -1170,7 +1228,7 @@ impl Link {
     fn fail_queued_probes(&mut self, a: &mut AssistantUi) {
         if self.assist.queued_probes.take().is_some() {
             a.pane.on_probes(Err(text::FAILED_SCAN_VIEW.into()));
-            self.assist.outside.finish_annotation();
+            self.assist.outside.finish_annotation(a);
         }
     }
 
@@ -1249,20 +1307,29 @@ impl Link {
         let address = endpoint.address.clone();
         let cli = endpoint.kind.is_cli();
         let sample = a.sample || self.scripted;
+        let store = a
+            .persisted
+            .clone()
+            .filter(|_| endpoint.has_key && key.is_none());
         let thread = std::thread::Builder::new()
             .name("purge-model-catalogue".into())
             .spawn(move || {
                 let models = if sample {
                     crate::sample_broker::model_catalogue(&endpoint.address)
                 } else {
-                    let source = key.map_or(KeySource::Saved, KeySource::Draft);
-                    provider(&endpoint, endpoint.reach(), false, outbox, true, source).and_then(
-                        |assistant| {
-                            assistant
-                                .with_time_limit(std::time::Duration::from_secs(12))
-                                .models(&stop)
-                        },
-                    )
+                    (|| {
+                        let approval = SavedApproval::Catalogue(&endpoint);
+                        let scope = approval.lock(store.as_ref())?;
+                        let source = key.map_or(KeySource::Saved, KeySource::Draft);
+                        let assistant =
+                            provider(&endpoint, endpoint.reach(), false, outbox, true, source)?;
+                        drop(scope);
+                        let result = assistant
+                            .with_time_limit(std::time::Duration::from_secs(12))
+                            .models_guarded(&stop, || approval.lock(store.as_ref()));
+                        approval.lock(store.as_ref())?;
+                        result
+                    })()
                 };
                 let _ = tx.send(models);
                 wake();
@@ -1311,15 +1378,22 @@ impl Link {
         let address = endpoint.address.clone();
         let sample = a.sample || self.scripted;
         let reach = ready.reach;
+        let store = a.persisted.clone();
+        let expected = ready.clone();
         let start = self
             .assist
             .spawn(ready, address.clone(), Some(generation), move |cancel| {
                 let started = std::time::Instant::now();
-                Completed::Test(
-                    provider(&endpoint, reach, sample, outbox, true, KeySource::Saved)
-                        .and_then(|assistant| assistant.models(cancel))
-                        .map(|models| (started.elapsed().as_millis() as u64, models)),
-                )
+                Completed::Test((|| {
+                    let approval = SavedApproval::Test(&expected);
+                    let scope = approval.lock(store.as_ref())?;
+                    let assistant =
+                        provider(&endpoint, reach, sample, outbox, true, KeySource::Saved)?;
+                    drop(scope);
+                    let result = assistant.models_guarded(cancel, || approval.lock(store.as_ref()));
+                    approval.lock(store.as_ref())?;
+                    result.map(|models| (started.elapsed().as_millis() as u64, models))
+                })())
             });
         match start {
             Ok(()) => {
@@ -1334,6 +1408,41 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_key_invalidates_approved_send_and_catalogues() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let store = crate::prefs::Store::at(profile.outbox().with_file_name("ui-settings.ini"));
+        let mut settings = AssistSettings::new();
+        let id = settings.add_custom("Local", "http://localhost:1234/v1", "model");
+        settings.on_key_stored(id);
+        settings.select(id);
+        {
+            let _writer = store.assistant_lock(true).unwrap();
+            store.save_assistant(&settings).unwrap();
+        }
+        let ready = settings.ready().unwrap();
+        let endpoint = ready.endpoint.as_ref().unwrap();
+        let send = SavedApproval::Request(&ready);
+        let catalogue = SavedApproval::Catalogue(endpoint);
+        assert!(send.lock(Some(&store)).is_ok());
+        assert!(catalogue.lock(Some(&store)).is_ok());
+
+        settings.on_key_stored(id);
+        assert!(settings.endpoint(id).unwrap().has_key);
+        {
+            let _writer = store.assistant_lock(true).unwrap();
+            store.save_assistant(&settings).unwrap();
+        }
+        assert!(matches!(
+            send.lock(Some(&store)),
+            Err(Failure::ApprovalChanged)
+        ));
+        assert!(matches!(
+            catalogue.lock(Some(&store)),
+            Err(Failure::ApprovalChanged)
+        ));
+    }
 
     #[test]
     fn outside_probes_follow_annotation_at_the_new_revision() {

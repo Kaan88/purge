@@ -192,6 +192,8 @@ pub struct PurgeApp {
     /// Whether the window's place is remembered, and from the start on, its placer.
     remember_place: bool,
     place: Option<Placer>,
+    close_after_assist_save: bool,
+    assist_settings_active: bool,
     bench_exit: bool,
     bench_until: BenchUntil,
     /// The first frame was drawn and `presented` is still to be marked.
@@ -344,6 +346,8 @@ impl PurgeApp {
             saved: o.saved,
             remember_place: o.remember_place,
             place: None,
+            close_after_assist_save: false,
+            assist_settings_active: o.page == Page::Settings,
             bench_exit: o.bench_exit,
             bench_until: o.bench_until,
             presented_due: false,
@@ -1103,8 +1107,8 @@ impl PurgeApp {
             page
         };
         if self.model.page != page {
-            let previous = self.model.page;
             self.model.page = page;
+            self.sync_assist_page();
             self.close_title_search(true);
             self.close_dropdowns();
             self.close_menu(false);
@@ -1119,9 +1123,6 @@ impl PurgeApp {
             self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.reveal_leftover = None;
             self.view.reveal_program = None;
-            if previous == Page::Settings {
-                self.leave_assist_settings();
-            }
             self.model.assist.scroll_to_settings = false;
         }
     }
@@ -2324,6 +2325,11 @@ impl PurgeApp {
     /// Asks for the earliest of the times still to come: the host gives one wake-up.
     /// The window closes: its place is saved first.
     fn close(&mut self, cx: &mut Cx<'_, ()>) {
+        if self.model.assist.saving {
+            self.close_after_assist_save = true;
+            self.toast(cx, purge_ui_model::assist::text::SAVING_BEFORE_CLOSE);
+            return;
+        }
         if let Some(state) = self.place.as_mut().and_then(|p| p.close(cx)) {
             self.store.save_window(&self.saved, state);
         }
@@ -2431,18 +2437,22 @@ impl PurgeApp {
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
+        self.sync_assist_page();
         self.take_assist_jobs(cx);
         self.model.programs.commit_sel();
         let Some(link) = &mut self.link else {
             return;
         };
         let had_assist_dialog = self.model.assist.dialog.is_some();
-        if link.pump(&mut self.model) {
+        let changed = link.pump(&mut self.model);
+        let outside_retry_at = link.outside_retry_at();
+        self.sync_assist_page();
+        if changed {
             screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
             cx.request_redraw_all();
         }
-        if let Some(at) = link.outside_retry_at() {
+        if let Some(at) = outside_retry_at {
             cx.timer_at(MCP_BRIDGE_RETRY_TIMER, at);
         } else {
             cx.cancel_timer(MCP_BRIDGE_RETRY_TIMER);
@@ -2459,6 +2469,14 @@ impl PurgeApp {
             && let Some(row) = self.model.programs.row_of(&id)
         {
             self.view.list.reveal(row);
+        }
+    }
+
+    /// Navigation can come from the UI, a model action, or the broker pump.
+    fn sync_assist_page(&mut self) {
+        let in_settings = self.model.page == Page::Settings;
+        if std::mem::replace(&mut self.assist_settings_active, in_settings) && !in_settings {
+            self.leave_assist_settings();
         }
     }
 

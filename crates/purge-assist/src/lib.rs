@@ -220,6 +220,17 @@ impl Assistant {
     /// check of the answer against the view it was prepared from. `cancel` stops it ("Stop"); the time
     /// limit stops it too. Use a new [`Cancel`] for each request.
     pub fn send(&self, prepared: &Prepared, cancel: &Cancel) -> Outcome {
+        self.send_guarded(prepared, cancel, || Ok(()))
+    }
+
+    /// Like `send`, acquiring a caller's configuration guard after the history write.
+    /// The guard remains held until transport returns.
+    pub fn send_guarded<G>(
+        &self,
+        prepared: &Prepared,
+        cancel: &Cancel,
+        guard: impl FnOnce() -> Result<G, Failure>,
+    ) -> Outcome {
         if prepared.service != self.provider.service() || prepared.model != self.provider.model() {
             return Err(Failure::Config(
                 "the request was prepared for another service or model".into(),
@@ -241,8 +252,14 @@ impl Assistant {
             })
             .map_err(|e| Failure::Outbox(e.to_string()))?;
         let started = Instant::now();
-        let result = self
-            .with_limit(cancel, |run| self.provider.send(&prepared.text, run))
+        let mut result = self
+            .with_limit(cancel, |run| {
+                let _approval = guard()?;
+                if let Some(stopped) = cancel.failure() {
+                    return Err(stopped);
+                }
+                self.provider.send(&prepared.text, run)
+            })
             .and_then(|text| {
                 check::checked_for_display(
                     &text,
@@ -256,9 +273,14 @@ impl Assistant {
                 answer.elapsed = started.elapsed();
                 answer
             });
-        self.outbox
+        if self
+            .outbox
             .complete(attempt, Delivery::of(&result))
-            .map_err(|e| Failure::OutboxOutcome(e.to_string()))?;
+            .is_err()
+            && let Ok(answer) = &mut result
+        {
+            answer.history_warning = true;
+        }
         result
     }
 
@@ -275,6 +297,15 @@ impl Assistant {
     ///
     /// As for [`Assistant::send`].
     pub fn models(&self, cancel: &Cancel) -> Result<Vec<String>, Failure> {
+        self.models_guarded(cancel, || Ok(()))
+    }
+
+    /// Like `models`, acquiring a caller's configuration guard immediately before transport.
+    pub fn models_guarded<G>(
+        &self,
+        cancel: &Cancel,
+        guard: impl FnOnce() -> Result<G, Failure>,
+    ) -> Result<Vec<String>, Failure> {
         if let Some(stopped) = cancel.failure() {
             return Err(stopped);
         }
@@ -290,7 +321,13 @@ impl Assistant {
                 outcome: None,
             })
             .map_err(|e| Failure::Outbox(e.to_string()))?;
-        let result = self.with_limit(cancel, |run| self.provider.models(run));
+        let result = self.with_limit(cancel, |run| {
+            let _approval = guard()?;
+            if let Some(stopped) = cancel.failure() {
+                return Err(stopped);
+            }
+            self.provider.models(run)
+        });
         self.outbox
             .complete(attempt, Delivery::of(&result))
             .map_err(|e| Failure::OutboxOutcome(e.to_string()))?;

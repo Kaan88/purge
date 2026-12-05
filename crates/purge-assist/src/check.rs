@@ -93,6 +93,8 @@ pub struct Answer {
     pub dropped: Vec<Dropped>,
     /// How long the request took (zero when checked on its own).
     pub elapsed: Duration,
+    /// The answer arrived, but its terminal outcome could not be written to history.
+    pub history_warning: bool,
 }
 
 #[derive(Deserialize)]
@@ -162,13 +164,15 @@ fn model_name(model: &str) -> String {
 
 /// The answer text as the pane shows it: control and direction characters removed (line breaks kept,
 /// tabs made spaces), trimmed, cut to [`MAX_ANSWER_CHARS`]; `None` when nothing is left.
-pub(crate) fn clean_answer(text: &str) -> (Option<String>, bool) {
-    let cleaned: String = text
-        .replace("\r\n", "\n")
+fn normalise_answer(text: &str) -> String {
+    text.replace("\r\n", "\n")
         .chars()
         .map(|c| if c == '\t' || c == '\r' { ' ' } else { c })
         .filter(|c| *c == '\n' || !is_hidden_char(*c))
-        .collect();
+        .collect()
+}
+
+fn bounded_answer(cleaned: &str) -> (Option<String>, bool) {
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         return (None, false);
@@ -206,6 +210,18 @@ pub fn check_answer(
     task: &Task,
     model: &str,
 ) -> Result<Answer, Failure> {
+    checked_for_display(text, view, task, model, None)
+}
+
+/// Apply the same parser, including fences, and inspect normalized display values.
+pub(crate) fn checked_for_display(
+    text: &str,
+    view: &AgentView,
+    task: &Task,
+    model: &str,
+    key: Option<&crate::Secret>,
+) -> Result<Answer, Failure> {
+    let key = key.map(crate::Secret::expose);
     if text.len() > MAX_RESPONSE_BYTES {
         return Err(Failure::BadAnswer("the answer is too large".into()));
     }
@@ -248,7 +264,11 @@ pub fn check_answer(
             match value {
                 Value::Null => {}
                 Value::String(s) if asked(kind, part) => {
-                    let (text, cut) = clean_answer(&s);
+                    let cleaned = normalise_answer(&s);
+                    if key.is_some_and(|key| cleaned.contains(key)) {
+                        return Err(key_echo());
+                    }
+                    let (text, cut) = bounded_answer(&cleaned);
                     answer = text;
                     if cut {
                         dropped.push(Dropped {
@@ -446,39 +466,24 @@ pub fn check_answer(
     // The last guard: whatever was built here passes the contract's own check.
     out.validate()
         .map_err(|_| Failure::BadAnswer("the checked answer breaks the contract's rules".into()))?;
+    if let Some(key) = key
+        && out
+            .probes
+            .as_ref()
+            .is_some_and(|doc| doc.probes.iter().any(|probe| probe.render().contains(key)))
+    {
+        return Err(key_echo());
+    }
     Ok(Answer {
         out,
         dropped,
         elapsed: Duration::ZERO,
+        history_warning: false,
     })
 }
 
-/// Apply the same parser, including fences, and inspect the normalized user-facing values.
-pub(crate) fn checked_for_display(
-    text: &str,
-    view: &AgentView,
-    task: &Task,
-    model: &str,
-    key: Option<&crate::Secret>,
-) -> Result<Answer, Failure> {
-    let answer = check_answer(text, view, task, model)?;
-    if let Some(key) = key {
-        let key = key.expose();
-        if answer
-            .out
-            .answer
-            .as_deref()
-            .is_some_and(|text| text.contains(key))
-            || answer
-                .out
-                .probes
-                .as_ref()
-                .is_some_and(|doc| doc.probes.iter().any(|probe| probe.render().contains(key)))
-        {
-            return Err(Failure::BadAnswer("the service echoed its API key".into()));
-        }
-    }
-    Ok(answer)
+fn key_echo() -> Failure {
+    Failure::BadAnswer("the service echoed its API key".into())
 }
 
 /// Enum members in lower case: structured output does not guarantee an enum value's case, and every

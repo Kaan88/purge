@@ -27,11 +27,35 @@ const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub type Reply = Result<Value, ErrorObject>;
 
+pub(crate) struct TransportAudit {
+    pub outbox: Arc<purge_assist::Outbox>,
+    pub attempt: String,
+    pub settings: Option<fs::File>,
+}
+
+impl TransportAudit {
+    fn complete(self, handed_off: bool) {
+        drop(self.settings);
+        let _ = self.outbox.complete_outside(self.attempt, handed_off);
+    }
+}
+
+struct ReplyEnvelope {
+    body: Reply,
+    audit: Option<TransportAudit>,
+}
+
+enum ReplySender {
+    Bridge(Sender<ReplyEnvelope>),
+    #[cfg(test)]
+    Test(Sender<Reply>),
+}
+
 pub struct Request {
     pub call: BridgeCall,
     pub connection: u64,
     deadline: Instant,
-    reply: Sender<Reply>,
+    reply: ReplySender,
 }
 
 impl Request {
@@ -44,7 +68,22 @@ impl Request {
     }
 
     pub fn respond(self, reply: Reply) {
-        let _ = self.reply.send(reply);
+        self.respond_audited(reply, None);
+    }
+
+    pub fn respond_audited(self, body: Reply, audit: Option<TransportAudit>) {
+        match self.reply {
+            ReplySender::Bridge(reply) => {
+                let _ = reply.send(ReplyEnvelope { body, audit });
+            }
+            #[cfg(test)]
+            ReplySender::Test(reply) => {
+                if let Some(audit) = audit {
+                    audit.complete(body.is_ok());
+                }
+                let _ = reply.send(body);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -59,7 +98,7 @@ impl Request {
                 call,
                 connection,
                 deadline,
-                reply,
+                reply: ReplySender::Test(reply),
             },
             rx,
         )
@@ -270,7 +309,7 @@ fn serve(
             break;
         };
         let started = Instant::now();
-        let (response, probe) = match route::<BridgeCall>(line) {
+        let (mut response, probe, delivery) = match route::<BridgeCall>(line) {
             Routed::Call {
                 id,
                 call: BridgeCall::BridgeHello(params),
@@ -283,32 +322,46 @@ fn serve(
                 })
                 .map_err(|_| ErrorObject::runtime(BRIDGE_OFF));
                 challenged = body.is_ok();
-                (Response { id: Some(id), body }, false)
+                (Response { id: Some(id), body }, false, None)
             }
             Routed::Call { id, call } => {
                 let probe = matches!(call, BridgeCall::BridgeProbesSubmit(_));
-                let response = if challenged {
+                let (response, delivery) = if challenged {
                     dispatch(id, call, stop, connection, tx, wake, pipe)
                 } else {
-                    Response {
-                        id: Some(id),
-                        body: Err(ErrorObject::runtime(BRIDGE_OFF)),
-                    }
+                    (
+                        Response {
+                            id: Some(id),
+                            body: Err(ErrorObject::runtime(BRIDGE_OFF)),
+                        },
+                        None,
+                    )
                 };
-                (response, probe)
+                (response, probe, delivery)
             }
             Routed::Reply(reply) => {
                 let probes = serde_json::from_slice::<Value>(line).is_ok_and(|v| {
                     v.get("method").and_then(Value::as_str) == Some("bridge.probes_submit")
                 });
-                (reply, probes)
+                (reply, probes, None)
             }
             _ => continue,
         };
         if probe {
             std::thread::sleep(probe_answer_delay(started.elapsed()));
         }
-        if writer.send(&response).is_err() {
+        if let Some((_, deadline)) = &delivery
+            && (Instant::now() >= *deadline
+                || stop.load(Ordering::Acquire)
+                || !pipe.client_connected())
+        {
+            response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
+        }
+        let written = writer.send(&response).is_ok();
+        if let Some((audit, _)) = delivery {
+            audit.complete(written && response.body.is_ok());
+        }
+        if !written {
             break;
         }
     }
@@ -322,41 +375,49 @@ fn dispatch(
     tx: &Sender<Request>,
     wake: &Wake,
     pipe: &PipeServer,
-) -> Response {
+) -> (Response, Option<(TransportAudit, Instant)>) {
     let deadline = Instant::now() + REPLY_TIMEOUT;
     let (reply, rx) = mpsc::channel();
-    let body = if tx
+    let failure = |message| ReplyEnvelope {
+        body: Err(ErrorObject::runtime(message)),
+        audit: None,
+    };
+    let envelope = if tx
         .send(Request {
             call,
             connection,
             deadline,
-            reply,
+            reply: ReplySender::Bridge(reply),
         })
         .is_ok()
     {
         wake();
         loop {
             if stop.load(Ordering::Acquire) || !pipe.client_connected() {
-                break Err(ErrorObject::runtime(BRIDGE_OFF));
+                break failure(BRIDGE_OFF);
             }
             if Instant::now() >= deadline {
-                break Err(ErrorObject::runtime(
-                    "Purge timed out waiting for the scan or consent.",
-                ));
+                break failure("Purge timed out waiting for the scan or consent.");
             }
             match rx.recv_timeout(POLL) {
                 Ok(body) => break body,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break Err(ErrorObject::runtime(BRIDGE_OFF));
+                    break failure(BRIDGE_OFF);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
     } else {
-        Err(ErrorObject::runtime(BRIDGE_OFF))
+        failure(BRIDGE_OFF)
     };
     wake();
-    Response { id: Some(id), body }
+    (
+        Response {
+            id: Some(id),
+            body: envelope.body,
+        },
+        envelope.audit.map(|audit| (audit, deadline)),
+    )
 }
 
 pub fn config() -> Option<String> {

@@ -10,13 +10,13 @@ use purge_rpc::error::{ErrorObject, INTERNAL_ERROR};
 use purge_rpc::methods::{BridgeCall, CandidateRef, PipeCall, ScanId};
 use purge_rpc::table::CallSet;
 use serde::Serialize;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use super::{
-    Answer, AssistRequest, AssistantUi, BrokerWork, ClientError, Dialog, Link, Model, Reach,
+    Answer, AssistRequest, AssistantUi, BrokerWork, ClientError, Dialog, Link, Model, Reach, Wake,
 };
-use crate::mcp_bridge::{Host, Reply, Request};
+use crate::mcp_bridge::{Host, Reply, Request, TransportAudit};
 
 const SCAN_GONE: &str = "This scan is no longer open for review.";
 const CONSENT: &str = "Ask for the leftover list and wait for the user to allow it.";
@@ -42,8 +42,42 @@ struct ShareDraft {
     body: std::sync::Arc<str>,
 }
 
+enum AuditNext {
+    Apply(ShareScope),
+    Reply {
+        value: serde_json::Value,
+        scope: Option<ShareScope>,
+        kind: ReplyKind,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+enum ReplyKind {
+    Share,
+    List,
+    Applied,
+}
+
+enum AuditError {
+    Disabled,
+    Storage,
+}
+
+struct AuditFlight {
+    next: AuditNext,
+    result: Receiver<Result<TransportAudit, AuditError>>,
+}
+
+enum AuditResume {
+    Finished,
+    Apply(ShareScope, TransportAudit),
+}
+
 #[derive(Default)]
 pub(super) struct Outside {
+    wake: Option<Wake>,
+    audit: Option<AuditFlight>,
+    proposal: Option<ShareScope>,
     host: Option<Host>,
     retry_at: Option<Instant>,
     pending: Option<Request>,
@@ -73,6 +107,13 @@ fn view_id(refs: &[CandidateRef], candidate: &CandidateRef) -> Option<ViewId> {
 }
 
 impl Outside {
+    pub(super) fn with_wake(wake: Wake) -> Self {
+        Self {
+            wake: Some(wake),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn submission_connection(&self) -> Option<u64> {
         self.pending.as_ref().map(|request| request.connection)
     }
@@ -89,16 +130,22 @@ impl Outside {
     }
 
     fn finish(&mut self, body: Reply) {
+        self.finish_audited(body, None);
+    }
+
+    fn finish_audited(&mut self, body: Reply, audit: Option<TransportAudit>) {
+        self.audit = None;
         self.annotation = None;
         self.preview = None;
+        self.proposal = None;
         if let Some(request) = self.pending.take() {
-            request.respond(body);
+            request.respond_audited(body, audit);
         }
     }
 
-    pub(super) fn finish_annotation(&mut self) {
+    pub(super) fn finish_annotation(&mut self, a: &AssistantUi) {
         if let Some(reply) = self.annotation.take() {
-            self.finish(reply);
+            self.outcome(a, reply);
         }
     }
 
@@ -161,6 +208,143 @@ impl Outside {
         }
     }
 
+    fn start_audit(&mut self, a: &AssistantUi, kind: &'static str, body: String, next: AuditNext) {
+        let store = a.persisted.clone();
+        let outbox = a.outbox.clone();
+        let wake = self.wake.clone();
+        let (send, result) = channel();
+        let _worker = std::thread::Builder::new()
+            .name("purge-bridge-audit".into())
+            .spawn(move || {
+                let result = (|| {
+                    let settings = if let Some(store) = store {
+                        let lock = store
+                            .assistant_lock(false)
+                            .map_err(|_| AuditError::Disabled)?;
+                        let enabled = store
+                            .read_assistant()
+                            .ok()
+                            .and_then(|settings| settings.ready())
+                            .is_some_and(|ready| ready.reach == Reach::OutsideClient);
+                        if !enabled {
+                            return Err(AuditError::Disabled);
+                        }
+                        Some(lock)
+                    } else {
+                        None
+                    };
+                    let outbox = outbox.ok_or(AuditError::Storage)?;
+                    let attempt = outbox
+                        .begin_outside(kind, body)
+                        .map_err(|_| AuditError::Storage)?;
+                    Ok(TransportAudit {
+                        outbox,
+                        attempt,
+                        settings,
+                    })
+                })();
+                let _ = send.send(result);
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        self.audit = Some(AuditFlight { next, result });
+    }
+
+    fn send_reply(
+        &mut self,
+        a: &AssistantUi,
+        reply: Reply,
+        scope: Option<ShareScope>,
+        kind: ReplyKind,
+    ) {
+        let value = match reply {
+            Ok(value) => value,
+            Err(_) => {
+                self.finish(reply);
+                return;
+            }
+        };
+        let Some(request) = &self.pending else { return };
+        self.start_audit(
+            a,
+            request.call.method().name(),
+            value.to_string(),
+            AuditNext::Reply { value, scope, kind },
+        );
+    }
+
+    fn outcome(&mut self, a: &AssistantUi, reply: Reply) {
+        match reply {
+            Ok(value) => self.send_reply(a, Ok(value), self.proposal, ReplyKind::Applied),
+            Err(_) => self.finish(reply),
+        }
+    }
+
+    fn poll_audit(&mut self, a: &AssistantUi, scan: Option<(ScanId, u64)>) -> Option<AuditResume> {
+        let job = self.audit.as_ref()?;
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(AuditError::Storage),
+        };
+        let step = self.audit.take()?.next;
+        let Some(request) = &self.pending else {
+            return Some(AuditResume::Finished);
+        };
+        if !ready(a)
+            || !request.current()
+            || self.connection != Some(request.connection)
+            || self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.connection() != Some(request.connection))
+        {
+            self.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
+            return Some(AuditResume::Finished);
+        }
+        let exact = |scope: ShareScope| {
+            scan == Some(scope.scan)
+                && request.connection == scope.connection
+                && a.pane.view().is_some_and(|v| {
+                    v.view.rev == scope.rev && v.view.scan_id == scope.scan.0.to_string()
+                })
+        };
+        match step {
+            AuditNext::Apply(scope) if self.grant == Some(scope) && exact(scope) => match result {
+                Ok(receipt) => return Some(AuditResume::Apply(scope, receipt)),
+                Err(error) => self.finish(Err(audit_error(error))),
+            },
+            AuditNext::Reply {
+                mut value,
+                scope,
+                kind,
+            } if scope.is_none_or(|scope| match kind {
+                ReplyKind::List => self.grant == Some(scope) && exact(scope),
+                ReplyKind::Share => exact(scope),
+                ReplyKind::Applied => self.grant == Some(scope) && scan == Some(scope.scan),
+            }) =>
+            {
+                match result {
+                    Ok(receipt) => {
+                        if kind == ReplyKind::Share {
+                            self.grant = scope;
+                        }
+                        self.finish_audited(Ok(value), Some(receipt));
+                    }
+                    Err(AuditError::Storage) if kind == ReplyKind::Applied => {
+                        value["audit_warning"] =
+                            purge_ui_model::assist::text::PROPOSAL_AUDIT_FAILED.into();
+                        self.finish(Ok(value));
+                    }
+                    Err(error) => self.finish(Err(audit_error(error))),
+                }
+            }
+            _ => self.finish(Err(ErrorObject::runtime(STALE))),
+        }
+        Some(AuditResume::Finished)
+    }
+
     pub(super) fn proposal_reply(
         &mut self,
         a: &AssistantUi,
@@ -177,7 +361,7 @@ impl Outside {
             return;
         }
         if matches!(work, BrokerWork::Probes { .. }) && self.annotation.is_some() {
-            self.finish_annotation();
+            self.finish_annotation(a);
             return;
         }
         let reply = match (self.pending.as_ref().map(|r| &r.call), work, result) {
@@ -243,16 +427,10 @@ impl Outside {
             }
             _ => return,
         };
-        let reply = match &self.pending {
-            Some(request) => {
-                reply.map(|value| record_outcome(a, request.call.method().name(), value))
-            }
-            None => reply,
-        };
         if queued && reply.is_ok() {
             self.annotation = Some(reply);
         } else {
-            self.finish(reply);
+            self.outcome(a, reply);
         }
     }
 }
@@ -295,6 +473,12 @@ impl Link {
         let mut changed = a.mcp_connected != connected || unavailable != a.mcp_unavailable;
         a.mcp_connected = connected;
         changed |= outside.settle(a, connection, now);
+        if let Some(resume) = outside.poll_audit(a, self.assist.scan) {
+            if let AuditResume::Apply(scope, receipt) = resume {
+                self.apply_outside_proposal(model, scope, receipt);
+            }
+            changed = true;
+        }
         if let Some(Ok(request)) = request {
             if Some(request.connection) == connection && request.current() {
                 self.outside_request(model, request);
@@ -321,28 +505,36 @@ impl Link {
             }
             *last = Some(now);
         }
+        if self.assist.broker.is_some() || self.assist.outside.pending.is_some() {
+            request.respond(Err(ErrorObject::runtime(BUSY)));
+            return;
+        }
         let Some(scan @ (scan_id, _)) = self.assist.scan else {
-            let reply = if matches!(request.call, BridgeCall::BridgeScans(_)) {
-                logged(a, "bridge.scans", BridgeScans { scans: Vec::new() })
+            if matches!(request.call, BridgeCall::BridgeScans(_)) {
+                let outside = &mut self.assist.outside;
+                outside.pending = Some(request);
+                outside.send_reply(
+                    a,
+                    encoded(BridgeScans { scans: Vec::new() }),
+                    None,
+                    ReplyKind::List,
+                );
             } else {
-                Err(ErrorObject::runtime(SCAN_GONE))
-            };
-            request.respond(reply);
+                request.respond(Err(ErrorObject::runtime(SCAN_GONE)));
+            }
             return;
         };
         if matches!(request.call, BridgeCall::BridgeScans(_)) && self.assist.outside.grant.is_none()
         {
-            request.respond(availability(a));
+            let outside = &mut self.assist.outside;
+            outside.pending = Some(request);
+            outside.send_reply(a, availability(), None, ReplyKind::List);
             return;
         }
         if matches!(&request.call, BridgeCall::BridgeView(p) if p.scan_id == scan_id || p.scan_id == AVAILABLE_SCAN)
             && let Err(message) = self.assist.outside.may_ask(Instant::now())
         {
             request.respond(Err(ErrorObject::runtime(message)));
-            return;
-        }
-        if self.assist.broker.is_some() || self.assist.outside.pending.is_some() {
-            request.respond(Err(ErrorObject::runtime(BUSY)));
             return;
         }
         let call = match &request.call {
@@ -376,11 +568,37 @@ impl Link {
             view.map(|v| v.view.rev),
         ) {
             request.respond(Err(ErrorObject::runtime(message)));
-        } else if let Some(view) = view {
-            if let Err(error) = record_proposal(a, &request.call) {
-                request.respond(Err(error));
+        } else {
+            let Some((kind, body)) = proposal_intent(&request.call) else {
+                request.respond(Err(ErrorObject::runtime(CONSENT)));
                 return;
-            }
+            };
+            let scope = ShareScope {
+                connection: request.connection,
+                scan,
+                rev: call.1,
+            };
+            let outside = &mut self.assist.outside;
+            outside.pending = Some(request);
+            outside.start_audit(a, kind, body, AuditNext::Apply(scope));
+        }
+    }
+
+    fn apply_outside_proposal(
+        &mut self,
+        model: &mut Model,
+        scope: ShareScope,
+        _receipt: TransportAudit,
+    ) {
+        let a = &mut model.assist;
+        let scan_id = scope.scan.0;
+        let outside = &mut self.assist.outside;
+        let (Some(view), Some(request)) = (a.pane.view(), outside.pending.as_ref()) else {
+            outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            return;
+        };
+        outside.proposal = Some(scope);
+        {
             let mut out = AssistOut {
                 schema: AssistOutSchema,
                 advice: None,
@@ -443,20 +661,19 @@ impl Link {
                         (!seen.insert(flag.id) || !unticked.contains(&flag.id)).then_some(flag.id)
                     })
                     .collect();
-                request.respond(
+                outside.outcome(
+                    a,
                     encoded(FlagResult {
                         unticked,
                         ignored,
                         audit_warning: None,
-                    })
-                    .map(|value| record_outcome(a, "bridge.flag", value)),
+                    }),
                 );
             } else if requests.is_empty() {
-                request.respond(Err(ErrorObject::runtime(
+                outside.finish(Err(ErrorObject::runtime(
                     "Purge did not accept a proposal for this leftover list.",
                 )));
             } else {
-                self.assist.outside.pending = Some(request);
                 a.requests.extend(requests);
             }
         }
@@ -503,16 +720,25 @@ impl Link {
         };
         if matches!(request.call, BridgeCall::BridgeScans(_)) {
             if outside.grant != Some(scope) {
-                outside.finish(availability(a));
+                outside.send_reply(a, availability(), None, ReplyKind::List);
                 return;
             }
             let scan = BridgeScan {
                 scan_id,
                 rev: view.view.rev,
-                app: view.view.app.name,
+                app: view.view.app.name.clone(),
                 items: (view.view.items.len() + view.view.kept.len()) as u32,
             };
-            outside.finish(logged(a, "bridge.scans", BridgeScans { scans: vec![scan] }));
+            if a.pane.set_outside_view(view) {
+                outside.send_reply(
+                    a,
+                    encoded(BridgeScans { scans: vec![scan] }),
+                    Some(scope),
+                    ReplyKind::List,
+                );
+            } else {
+                outside.finish(Err(ErrorObject::runtime(STALE)));
+            }
         } else {
             let app = view.view.app.name.text.clone();
             let Ok(payload) = encoded(&view.view) else {
@@ -604,66 +830,45 @@ impl Outside {
     }
 
     fn share(&mut self, a: &AssistantUi, draft: ShareDraft) {
-        let body = audit_text(a, "bridge.view", draft.body.to_string()).map(|()| draft.payload);
-        if body.is_ok() {
-            self.grant = Some(draft.scope);
-        }
-        self.finish(body);
+        self.start_audit(
+            a,
+            "bridge.view",
+            draft.body.to_string(),
+            AuditNext::Reply {
+                value: draft.payload,
+                scope: Some(draft.scope),
+                kind: ReplyKind::Share,
+            },
+        );
     }
 }
 
-fn availability(a: &AssistantUi) -> Reply {
-    logged(
-        a,
-        "bridge.scans",
-        BridgeScans {
-            scans: vec![BridgeScan {
-                scan_id: AVAILABLE_SCAN,
-                rev: 0,
-                app: purge_model::agent::UntrustedString::unscrubbed("Approval required"),
-                items: 0,
-            }],
-        },
-    )
+fn availability() -> Reply {
+    encoded(BridgeScans {
+        scans: vec![BridgeScan {
+            scan_id: AVAILABLE_SCAN,
+            rev: 0,
+            app: purge_model::agent::UntrustedString::unscrubbed("Approval required"),
+            items: 0,
+        }],
+    })
 }
 
-fn logged(a: &AssistantUi, kind: &str, value: impl Serialize) -> Reply {
-    record(a, kind, encoded(value)?)
-}
-
-fn record_proposal(a: &AssistantUi, call: &BridgeCall) -> Result<(), ErrorObject> {
+fn proposal_intent(call: &BridgeCall) -> Option<(&'static str, String)> {
     let (kind, args) = match call {
-        BridgeCall::BridgeAnnotate(args) => ("bridge.annotate.request", encoded(args)?),
-        BridgeCall::BridgeProbesSubmit(args) => ("bridge.probes_submit.request", encoded(args)?),
-        BridgeCall::BridgeFlag(args) => ("bridge.flag.request", encoded(args)?),
-        _ => unreachable!("only proposals reach the outbox preflight"),
+        BridgeCall::BridgeAnnotate(args) => ("bridge.annotate.request", encoded(args)),
+        BridgeCall::BridgeProbesSubmit(args) => ("bridge.probes_submit.request", encoded(args)),
+        BridgeCall::BridgeFlag(args) => ("bridge.flag.request", encoded(args)),
+        _ => return None,
     };
-    audit(a, kind, &args)
+    Some((kind, args.ok()?.to_string()))
 }
 
-fn record(a: &AssistantUi, kind: &str, result: serde_json::Value) -> Reply {
-    audit(a, kind, &result)?;
-    Ok(result)
-}
-
-fn record_outcome(a: &AssistantUi, kind: &str, mut result: serde_json::Value) -> serde_json::Value {
-    if audit(a, kind, &result).is_err() {
-        result["audit_warning"] =
-            "Purge processed the proposal but could not save its outcome to the outbox.".into();
-    }
-    result
-}
-
-fn audit(a: &AssistantUi, kind: &str, value: &serde_json::Value) -> Result<(), ErrorObject> {
-    audit_text(a, kind, value.to_string())
-}
-
-fn audit_text(a: &AssistantUi, kind: &str, body: String) -> Result<(), ErrorObject> {
-    a.outbox
-        .as_ref()
-        .filter(|outbox| outbox.record_outside(kind, body.clone()).is_ok())
-        .map(|_| ())
-        .ok_or_else(|| ErrorObject::runtime(purge_ui_model::assist::text::FAILED_OUTBOX))
+fn audit_error(error: AuditError) -> ErrorObject {
+    ErrorObject::runtime(match error {
+        AuditError::Disabled => BRIDGE_OFF,
+        AuditError::Storage => purge_ui_model::assist::text::FAILED_OUTBOX,
+    })
 }
 
 #[cfg(test)]
@@ -745,6 +950,31 @@ mod tests {
         );
     }
 
+    fn wait_audit(
+        outside: &mut Outside,
+        a: &AssistantUi,
+        scan: Option<(ScanId, u64)>,
+    ) -> AuditResume {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(next) = outside.poll_audit(a, scan) {
+                return next;
+            }
+            assert!(Instant::now() < deadline, "audit did not complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn drain_audit(link: &mut Link, model: &mut Model) {
+        while link.assist.outside.audit.is_some() {
+            if let AuditResume::Apply(scope, receipt) =
+                wait_audit(&mut link.assist.outside, &model.assist, link.assist.scan)
+            {
+                link.apply_outside_proposal(model, scope, receipt);
+            }
+        }
+    }
+
     #[test]
     fn allow_grants_only_the_shared_revision_and_records_the_exact_view() {
         let (mut outside, mut a, replies) = sharing(Instant::now(), Duration::from_secs(50));
@@ -755,11 +985,14 @@ mod tests {
         let rev = scope.rev;
         assert_eq!(outside.check_proposal(scope, Some(rev)), Err(CONSENT));
         outside.answer_consent(&a, true, true, Some(scope.scan));
+        assert!(matches!(replies.try_recv(), Err(TryRecvError::Empty)));
+        wait_audit(&mut outside, &a, Some(scope.scan));
         let received = replies.try_recv().unwrap().unwrap();
         assert_eq!(received.to_string(), *body);
         let entries = a.outbox.as_ref().unwrap().entries().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].body, received.to_string());
+        assert_eq!(entries[0].outcome, Some(purge_assist::Delivery::Shared));
         assert_eq!(outside.check_proposal(scope, Some(rev)), Ok(()));
         assert_eq!(
             outside.check_proposal(
@@ -775,6 +1008,23 @@ mod tests {
     }
 
     #[test]
+    fn a_share_audited_for_an_obsolete_revision_stays_undelivered() {
+        let (mut outside, mut a, replies) = sharing(Instant::now(), WAIT);
+        let scope = outside.preview.as_ref().unwrap().scope;
+        outside.answer_consent(&a, true, true, Some(scope.scan));
+        let mut newer = a.pane.view().unwrap().clone();
+        newer.view.rev += 1;
+        assert!(a.pane.set_outside_view(newer));
+        wait_audit(&mut outside, &a, Some(scope.scan));
+        refusal(&replies, STALE);
+        assert!(outside.grant.is_none());
+        assert_eq!(
+            a.outbox.as_ref().unwrap().entries().unwrap()[0].outcome,
+            None
+        );
+    }
+
+    #[test]
     fn a_new_revision_or_broker_session_requires_a_fresh_preview() {
         for change_revision in [true, false] {
             let now = Instant::now();
@@ -782,6 +1032,7 @@ mod tests {
             let scope = outside.preview.as_ref().unwrap().scope;
             assistant.dialog.take();
             outside.answer_consent(&assistant, true, true, Some(scope.scan));
+            wait_audit(&mut outside, &assistant, Some(scope.scan));
             initial_reply.try_recv().unwrap().unwrap();
             outside.last_prompt = Some(now - PROMPT_INTERVAL);
 
@@ -834,27 +1085,27 @@ mod tests {
     #[test]
     fn listings_offer_only_an_opaque_selector_before_approval_and_after_decline() {
         let now = Instant::now();
-        let (outside, assistant, _) = sharing(now, WAIT);
-        let scan = outside.preview.as_ref().unwrap().scope.scan;
-        let mut model = model();
-        let mut link = Link::new(|| {});
-        model.assist = assistant;
-        link.assist.scan = Some(scan);
-        link.assist.outside = outside;
         for declined in [false, true] {
+            let (mut outside, assistant, _) = sharing(now, WAIT);
+            let scan = outside.preview.as_ref().unwrap().scope.scan;
+            let mut model = model();
+            let mut link = Link::new(|| {});
+            model.assist = assistant;
+            link.assist.scan = Some(scan);
             if declined {
                 model.assist.dialog.take();
-                link.assist
-                    .outside
-                    .answer_consent(&model.assist, false, true, Some(scan));
+                outside.answer_consent(&model.assist, false, true, Some(scan));
+            } else {
+                outside.pending = None;
             }
-            link.assist.outside.last_list = None;
+            link.assist.outside = outside;
             let (request, reply) = Request::for_test(
                 BridgeCall::BridgeScans(purge_rpc::methods::NoParams {}),
                 CONNECTION,
                 now + WAIT,
             );
             link.outside_request(&mut model, request);
+            drain_audit(&mut link, &mut model);
             let result: BridgeScans =
                 serde_json::from_value(reply.try_recv().unwrap().unwrap()).unwrap();
             assert_eq!(result.scans.len(), 1);
@@ -910,6 +1161,7 @@ mod tests {
             let scope = outside.preview.as_ref().unwrap().scope;
             let rev = scope.rev;
             outside.answer_consent(&a, true, true, Some(scope.scan));
+            wait_audit(&mut outside, &a, Some(scope.scan));
             replies.try_recv().unwrap().unwrap();
             if reconnect {
                 outside.settle(&mut a, Some(CONNECTION + 1), now);
@@ -933,8 +1185,10 @@ mod tests {
         let mut mcp = McpSession::start(&profile);
         mcp.tool(1, "list_scans", serde_json::json!({}));
         let request = host.requests.recv_timeout(WAIT).unwrap();
+        link.assist.outside.connection = Some(request.connection);
         link.assist.outside.host = Some(host);
         link.outside_request(&mut model, request);
+        drain_audit(&mut link, &mut model);
 
         let reply = mcp.reply();
         let scans = serde_json::json!({"scans": []});
@@ -942,6 +1196,15 @@ mod tests {
         assert_eq!(reply["result"]["structuredContent"], scans);
         let entries = model.assist.outbox.as_ref().unwrap().entries().unwrap();
         assert_eq!(entries[0].body, scans.to_string());
+        let deadline = Instant::now() + WAIT;
+        let outbox = model.assist.outbox.as_ref().unwrap();
+        while outbox.entries().unwrap()[0].outcome != Some(purge_assist::Delivery::Shared) {
+            assert!(
+                Instant::now() < deadline,
+                "a pipe write did not record handoff"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1050,6 +1313,7 @@ mod tests {
         let scan_id: ScanId = view.view.scan_id.parse().unwrap();
         let rev = view.view.rev;
         outside.answer_consent(&assistant, true, true, Some((scan_id, 1)));
+        wait_audit(&mut outside, &assistant, Some((scan_id, 1)));
         replies.try_recv().unwrap().unwrap();
         assistant.dialog.take();
         let mut model = model();
@@ -1067,13 +1331,16 @@ mod tests {
         let outbox = model.assist.outbox.take().unwrap();
         let (request, refused) = Request::for_test(flag.clone(), CONNECTION, Instant::now() + WAIT);
         link.outside_request(&mut model, request);
+        drain_audit(&mut link, &mut model);
         refusal(&refused, purge_ui_model::assist::text::FAILED_OUTBOX);
         assert!(model.assist.requests.is_empty());
         assert_eq!(outbox.entries().unwrap().len(), 1);
 
         model.assist.outbox = Some(outbox.clone());
-        let (request, accepted) = Request::for_test(flag, CONNECTION, Instant::now() + WAIT);
+        let (request, accepted) =
+            Request::for_test(flag.clone(), CONNECTION, Instant::now() + WAIT);
         link.outside_request(&mut model, request);
+        drain_audit(&mut link, &mut model);
         let outcome = accepted.try_recv().unwrap().unwrap();
         let entries = outbox.entries().unwrap();
         assert_eq!(entries[0].kind, "bridge.flag");
@@ -1082,9 +1349,17 @@ mod tests {
         assert_eq!(entries[2].kind, "bridge.view");
 
         model.assist.outbox = None;
+        let (request, late) = Request::for_test(flag, CONNECTION, Instant::now() + WAIT);
+        link.assist.outside.pending = Some(request);
+        link.assist.outside.proposal = Some(ShareScope {
+            connection: CONNECTION,
+            scan: (scan_id, 1),
+            rev,
+        });
         let applied = serde_json::json!({"unticked": ["i1"], "ignored": []});
-        let result: FlagResult =
-            serde_json::from_value(record_outcome(&model.assist, "bridge.flag", applied)).unwrap();
+        link.assist.outside.outcome(&model.assist, Ok(applied));
+        drain_audit(&mut link, &mut model);
+        let result: FlagResult = serde_json::from_value(late.try_recv().unwrap().unwrap()).unwrap();
         assert_eq!(result.unticked, vec![ViewId::new(1).unwrap()]);
         assert!(result.audit_warning.is_some());
     }
@@ -1100,6 +1375,7 @@ mod tests {
             1,
         )));
         outside.answer_consent(&a, true, true, Some(scope.scan));
+        wait_audit(&mut outside, &a, Some(scope.scan));
         refusal(&replies, purge_ui_model::assist::text::FAILED_OUTBOX);
         assert!(old.entries().unwrap().is_empty());
         assert_eq!(outside.check_proposal(scope, Some(rev)), Err(CONSENT));

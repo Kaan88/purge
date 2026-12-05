@@ -9039,6 +9039,67 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-address-clears-draft-key",
+            act: |app, cx| {
+                app.click(cx, id("AssistKeyField"));
+                app.type_text(cx, "sample-key-fixture");
+                app.click(cx, id("AssistAddressField"));
+                app.press_key(cx, KeyName::End, NONE);
+                app.type_text(cx, "/alternate");
+            },
+            check: |app| {
+                want(
+                    app.view.assist.text(crate::screens::assist::KEY).is_empty()
+                        && app.model.assist.message.as_deref()
+                            == Some(purge_ui_model::assist::text::DRAFT_KEY_CLEARED),
+                    "changing the address clears the key and explains why",
+                )?;
+                Ok("draft key cleared".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-address-undo-keeps-key-cleared",
+            act: |app, cx| app.press_key(cx, KeyName::Char('z'), CTRL),
+            check: |app| {
+                want(
+                    app.view.assist.text(crate::screens::assist::ADDRESS)
+                        == "https://api.openai.com/v1"
+                        && app.view.assist.text(crate::screens::assist::KEY).is_empty(),
+                    "undo restores the address and leaves the key empty",
+                )?;
+                Ok("address restored by Undo".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-model-driven-settings-exit-clears-key",
+            act: |app, cx| {
+                app.click(cx, id("AssistKeyField"));
+                app.type_text(cx, "sample-key-fixture");
+                if !app.view.assist.text(crate::screens::assist::KEY).is_empty() {
+                    app.note = "typed draft key".into();
+                }
+                app.model.page = Page::Programs;
+                app.pump(cx);
+                app.go(Page::Settings);
+                app.model.assist.scroll_to_settings = true;
+                app.view.assist.reveal_settings = false;
+            },
+            check: |app| {
+                want(
+                    app.note == "typed draft key"
+                        && app.view.assist.text(crate::screens::assist::KEY).is_empty(),
+                    "model navigation clears a typed key before Settings returns",
+                )?;
+                Ok("draft key cleared on model navigation".into())
+            },
+            settle: 420,
+            early: false,
+        },
+        Step {
             name: "assist-discovery-consent",
             act: |app, cx| app.activate(cx, id("AssistLoadModels")),
             check: |app| {

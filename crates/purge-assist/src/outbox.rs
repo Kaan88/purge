@@ -7,7 +7,6 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -97,7 +96,6 @@ struct OutcomeRecord {
 pub struct Outbox {
     path: PathBuf,
     cap: u64,
-    lock: Mutex<()>,
 }
 
 impl Outbox {
@@ -111,7 +109,6 @@ impl Outbox {
         Self {
             path: path.into(),
             cap,
-            lock: Mutex::new(()),
         }
     }
 
@@ -128,17 +125,29 @@ impl Outbox {
         &self.path
     }
 
-    /// Records the exact redacted JSON before the UI hands it to the outside client.
-    pub fn record_outside(&self, kind: &str, body: String) -> Result<(), OutboxError> {
-        self.record(&OutboxEntry {
+    /// Records the exact redacted JSON before any handoff to the outside client.
+    pub fn begin_outside(&self, kind: &str, body: String) -> Result<String, OutboxError> {
+        self.begin(OutboxEntry {
             time: utc_now(),
             service: "Outside client".into(),
             model: String::new(),
             kind: kind.into(),
             body,
             attempt: None,
-            outcome: matches!(kind, "bridge.view" | "bridge.scans").then_some(Delivery::Shared),
+            outcome: None,
         })
+    }
+
+    /// Records the bridge transport's confirmed result.
+    pub fn complete_outside(&self, attempt: String, handed_off: bool) -> Result<(), OutboxError> {
+        self.complete(
+            attempt,
+            if handed_off {
+                Delivery::Shared
+            } else {
+                Delivery::Failed
+            },
+        )
     }
 
     fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> OutboxError {
@@ -180,7 +189,6 @@ impl Outbox {
     }
 
     fn append(&self, value: &impl Serialize) -> Result<(), OutboxError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut line = serde_json::to_string(value).map_err(|e| OutboxError::Io {
             what: "writing",
             path: self.path.display().to_string(),
@@ -191,9 +199,7 @@ impl Outbox {
         if len > self.cap {
             return Err(OutboxError::TooLarge);
         }
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(Self::io("creating", dir))?;
-        }
+        let _guard = self.lock()?;
         let size = match std::fs::metadata(&self.path) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -211,6 +217,27 @@ impl Outbox {
             .map_err(Self::io("writing", &self.path))?;
         file.sync_data().map_err(Self::io("flushing", &self.path))?;
         Ok(())
+    }
+
+    // The data file can be renamed or unlinked under this lock. The sidecar stays in place.
+    fn lock(&self) -> Result<std::fs::File, OutboxError> {
+        if let Some(dir) = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(dir).map_err(Self::io("creating", dir))?;
+        }
+        let path = self.path.with_extension("jsonl.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(Self::io("opening", &path))?;
+        file.lock().map_err(Self::io("locking", &path))?;
+        Ok(file)
     }
 
     /// Keeps the newest whole lines that fit in `room` bytes.
@@ -245,7 +272,7 @@ impl Outbox {
     ///
     /// The file exists and cannot be read.
     pub fn entries(&self) -> Result<Vec<OutboxEntry>, OutboxError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.lock()?;
         let text = match std::fs::read_to_string(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -274,7 +301,7 @@ impl Outbox {
     ///
     /// The file exists and cannot be removed.
     pub fn clear(&self) -> Result<(), OutboxError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _guard = self.lock()?;
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -327,6 +354,31 @@ mod tests {
             attempt: None,
             outcome: None,
         }
+    }
+
+    #[test]
+    fn separate_outboxes_share_a_lock_that_survives_clearing() {
+        let dir = temp_dir("sidecar");
+        let path = dir.join("outbox.jsonl");
+        let first = Outbox::new(path.clone());
+        let other = Outbox::new(path.clone());
+        first.record(&entry(1, "old")).unwrap();
+        let lock = first.lock().unwrap();
+        let same = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.with_extension("jsonl.lock"))
+            .unwrap();
+        assert!(matches!(
+            same.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(lock);
+        other.clear().unwrap();
+        assert!(first.entries().unwrap().is_empty());
+        assert!(same.try_lock().is_ok());
+        drop(same);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -473,20 +473,49 @@ impl Store {
     }
 
     pub fn load_assistant(&self) -> purge_ui_model::assist::AssistSettings {
-        self.path
+        self.read_assistant().unwrap_or_default()
+    }
+
+    pub fn read_assistant(&self) -> std::io::Result<purge_ui_model::assist::AssistSettings> {
+        let path = self
+            .path
             .as_ref()
-            .and_then(|p| {
-                settings::read_patiently(&p.with_file_name("assistant-settings.json"))
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|text| {
-                let mut settings: serde_json::Value = serde_json::from_str(&text).ok()?;
-                // M6's first settings writer saved a preview flag. Preview is now unconditional.
-                settings.as_object_mut()?.remove("preview");
-                serde_json::from_value(settings).ok()
-            })
-            .unwrap_or_default()
+            .ok_or_else(|| std::io::Error::other("Settings are unavailable"))?;
+        let Some(text) = settings::read_patiently(&path.with_file_name("assistant-settings.json"))?
+        else {
+            return Ok(Default::default());
+        };
+        let mut value: serde_json::Value = serde_json::from_str(&text)?;
+        // M6's first settings writer saved a preview flag. Preview is now unconditional.
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("preview");
+        }
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Locks a permanent sidecar. Every credential/settings transaction takes it exclusively.
+    /// A request holds a shared lock from its final verification through transport.
+    pub fn assistant_lock(&self, exclusive: bool) -> std::io::Result<std::fs::File> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Settings are unavailable"))?;
+        let lock = path.with_file_name("assistant-settings.lock");
+        if let Some(parent) = lock.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)?;
+        if exclusive {
+            file.lock()?;
+        } else {
+            file.lock_shared()?;
+        }
+        Ok(file)
     }
 
     pub fn save_assistant(
@@ -497,8 +526,6 @@ impl Store {
             .writable_path()
             .ok_or("Assistant settings storage is unavailable")?
             .with_file_name("assistant-settings.json");
-        // As with the rest of Settings, do not replace an unreadable file.
-        settings::read_patiently(&path).map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(assistant).map_err(|e| e.to_string())?;
         settings::write_atomic(&path, &text).map_err(|e| e.to_string())?;
         Ok(())

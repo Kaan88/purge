@@ -9,8 +9,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use super::PurgeApp;
 use crate::link::assist::{
-    Catalogue, CatalogueRequest, Destination, Dialog, ServiceEditor, ServiceSave, credential,
-    test_ready,
+    Catalogue, CatalogueRequest, Destination, Dialog, ServiceEditor, ServiceSave, ServiceSaveError,
+    credential, test_ready,
 };
 use crate::model::Page;
 use crate::screens::assist::{ADDRESS, CLOSE, KEY, MODEL, NAME, PICKER, ProviderChoice};
@@ -209,6 +209,7 @@ impl PurgeApp {
     ) {
         let a = &mut self.model.assist;
         if a.saving {
+            self.toast(cx, text::SAVING_SETTINGS);
             return;
         }
         let generation = a.editor_generation;
@@ -216,14 +217,15 @@ impl PurgeApp {
         let sample = a.sample;
         let store = self.store.clone();
         match job(cx, "purge-service-save", move || {
-            if !sample {
-                persist(&store, &next, old.as_ref(), updated.as_ref(), key.as_ref())?;
+            if sample {
+                Ok(next)
+            } else {
+                commit_saved(&store, next, old.as_ref(), updated.as_ref(), key.as_ref())
             }
-            Ok(next)
         }) {
             Ok(result) => {
                 a.saving = true;
-                a.message = Some("Saving assistant settings…".into());
+                a.message = Some(text::SAVING_SETTINGS.into());
                 a.service_save = Some(ServiceSave {
                     generation,
                     close_editor,
@@ -268,13 +270,17 @@ impl PurgeApp {
         self.take_assist_executable(cx);
         let a = &mut self.model.assist;
         if let Some(save) = &a.service_save
-            && let Some(result) = take(&save.result, text::SAVE_SETTINGS_FAILED)
+            && let Some(result) = take(
+                &save.result,
+                ServiceSaveError::Failed(text::SAVE_SETTINGS_FAILED),
+            )
         {
             let current =
                 self.model.page == Page::Settings && a.editor_generation == save.generation;
             let close = current && save.close_editor;
             a.service_save = None;
             a.saving = false;
+            let close_window = std::mem::take(&mut self.close_after_assist_save);
             match result {
                 Ok(settings) => {
                     a.settings = settings;
@@ -286,9 +292,23 @@ impl PurgeApp {
                         // A draft left open on navigation cannot overwrite the completed save.
                         self.model.assist.editor = None;
                     }
+                    if close_window {
+                        self.close(cx);
+                        return;
+                    }
                 }
-                Err(message) if current => a.message = Some(message.into()),
-                Err(_) => a.message = None,
+                Err(ServiceSaveError::Stale(settings)) => {
+                    a.settings = settings;
+                    self.close_service_editor();
+                    self.model.assist.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
+                    self.toast(cx, text::SETTINGS_CHANGED_ELSEWHERE);
+                }
+                Err(ServiceSaveError::Failed(message)) => {
+                    a.message = Some(message.into());
+                    if !current || close_window {
+                        self.toast(cx, message);
+                    }
+                }
             }
             self.view.page_dirty = true;
             cx.request_redraw_all();
@@ -413,6 +433,7 @@ impl PurgeApp {
     pub(super) fn assist_setting(&mut self, cx: &mut Cx<'_, ()>, control: Id) -> bool {
         let a = &mut self.model.assist;
         if a.saving && control.0.starts_with("Assist") {
+            self.toast(cx, text::SAVING_SETTINGS);
             return true;
         }
         match control.0 {
@@ -532,15 +553,13 @@ fn job<T: Send + 'static>(
         .name(name.into())
         .spawn(move || {
             let _ = sender.send(run());
+            drop(sender);
             proxy.send(());
         })?;
     Ok(receiver)
 }
 
-fn take<T>(
-    receiver: &Receiver<Result<T, &'static str>>,
-    stopped: &'static str,
-) -> Option<Result<T, &'static str>> {
+fn take<T, E>(receiver: &Receiver<Result<T, E>>, stopped: E) -> Option<Result<T, E>> {
     match receiver.try_recv() {
         Ok(value) => Some(value),
         Err(TryRecvError::Empty) => None,
@@ -550,6 +569,24 @@ fn take<T>(
 
 const RESTORE_FAILED: &str =
     "Credential Manager could not restore a key. Check the saved service before using it.";
+
+fn commit_saved(
+    store: &crate::prefs::Store,
+    mut next: AssistSettings,
+    old: Option<&Endpoint>,
+    updated: Option<&Endpoint>,
+    key: Option<&Secret>,
+) -> Result<AssistSettings, ServiceSaveError> {
+    let failed = |_| ServiceSaveError::Failed(text::SAVE_SETTINGS_FAILED);
+    let _lock = store.assistant_lock(true).map_err(failed)?;
+    let current = store.read_assistant().map_err(failed)?;
+    if current.revision() != next.revision() {
+        return Err(ServiceSaveError::Stale(current));
+    }
+    next.advance_revision();
+    persist(store, &next, old, updated, key).map_err(ServiceSaveError::Failed)?;
+    Ok(next)
+}
 
 trait ServiceStorage {
     type Key;
@@ -626,6 +663,27 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn a_second_window_cannot_restore_stale_outside_client_settings() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        let first = crate::prefs::Store::at(path.clone());
+        let other = crate::prefs::Store::at(path);
+        let mut online = first.load_assistant();
+        online.set_mode(AssistMode::OutsideClient);
+        online.on_consent(true);
+        assert!(commit_saved(&first, online, None, None, None).is_ok());
+        let stale = other.load_assistant();
+        let mut off = first.load_assistant();
+        off.set_mode(AssistMode::Off);
+        assert!(commit_saved(&first, off, None, None, None).is_ok());
+        assert!(matches!(
+            commit_saved(&other, stale, None, None, None),
+            Err(ServiceSaveError::Stale(latest)) if latest.mode() == AssistMode::Off
+        ));
+        assert_eq!(first.load_assistant().mode(), AssistMode::Off);
+    }
 
     struct MemoryStore {
         settings: RefCell<AssistSettings>,

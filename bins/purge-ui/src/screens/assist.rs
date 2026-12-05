@@ -78,6 +78,7 @@ impl Default for AssistView {
         .map(|(id, timer)| {
             let mut field = TextField::new();
             field.set_secret(id == KEY);
+            field.set_undo(id == ADDRESS);
             Edit {
                 id,
                 timer,
@@ -776,6 +777,9 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         }
         Some(Dialog::RemoveService { endpoint, .. }) => format!("Remove {}?", endpoint.name),
         Some(Dialog::ProviderPicker) => "Choose a provider".into(),
+        Some(Dialog::Test { destination, .. }) if destination.cli_model.is_some() => {
+            format!("Check {} on this PC?", destination.name)
+        }
         Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
         Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),

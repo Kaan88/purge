@@ -190,6 +190,9 @@ pub struct Endpoint {
     pub model: String,
     /// Whether a key is saved for it in Credential Manager.
     pub has_key: bool,
+    /// The saved key version. Older settings with a saved key start at zero.
+    #[serde(default)]
+    pub key_generation: u64,
 }
 
 impl Endpoint {
@@ -392,6 +395,7 @@ struct PendingConsent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AssistSettings {
+    revision: u64,
     mode: AssistMode,
     endpoints: Vec<Endpoint>,
     active: Option<EndpointId>,
@@ -412,6 +416,7 @@ impl AssistSettings {
     /// Off, with no service saved.
     pub fn new() -> Self {
         Self {
+            revision: 0,
             mode: AssistMode::Off,
             endpoints: Vec::new(),
             active: None,
@@ -420,6 +425,16 @@ impl AssistSettings {
             next_id: 1,
             pending: None,
         }
+    }
+
+    /// The on-disk revision this snapshot was read from.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Advances this snapshot for an atomic write.
+    pub fn advance_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// The mode.
@@ -486,6 +501,7 @@ impl AssistSettings {
             address: preset.address().into(),
             model: String::new(),
             has_key: false,
+            key_generation: 0,
         })
     }
 
@@ -500,6 +516,7 @@ impl AssistSettings {
             address: ANTHROPIC_ADDRESS.into(),
             model: DEFAULT_ANTHROPIC_MODEL.into(),
             has_key: false,
+            key_generation: 0,
         })
     }
 
@@ -514,6 +531,7 @@ impl AssistSettings {
             address: clip(address),
             model: clip(model),
             has_key: false,
+            key_generation: 0,
         })
     }
 
@@ -535,6 +553,7 @@ impl AssistSettings {
             address: String::new(),
             model: String::new(),
             has_key: false,
+            key_generation: 0,
         }))
     }
 
@@ -569,6 +588,7 @@ impl AssistSettings {
         *e = changed;
         if e.has_key {
             e.has_key = false;
+            e.key_generation = e.key_generation.wrapping_add(1);
             out.push(SettingsEffect::RemoveKey(id));
         }
         if in_use {
@@ -615,6 +635,7 @@ impl AssistSettings {
     pub fn on_key_stored(&mut self, id: EndpointId) {
         if let Some(e) = self.endpoints.iter_mut().find(|e| e.id == id) {
             e.has_key = true;
+            e.key_generation = e.key_generation.wrapping_add(1);
         }
     }
 
@@ -623,6 +644,7 @@ impl AssistSettings {
         match self.endpoints.iter_mut().find(|e| e.id == id) {
             Some(e) if e.has_key => {
                 e.has_key = false;
+                e.key_generation = e.key_generation.wrapping_add(1);
                 vec![SettingsEffect::RemoveKey(id), SettingsEffect::Save]
             }
             _ => Vec::new(),
