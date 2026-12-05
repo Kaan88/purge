@@ -102,8 +102,12 @@ pub struct LeftoverItem {
     pub size_bytes: Option<u64>,
     /// The broker's warnings about it.
     pub warnings: Vec<Warning>,
-    /// Whether Purge preselected it.
+    /// The engine's proposed initial tick, before the page's guards.
     pub preselected: bool,
+    /// Whether the page applied the initial tick after checking its own guards.
+    pub(super) initially_ticked: bool,
+    /// The rescan restored review selections instead of applying this row's default tick.
+    pub(super) default_tick_withheld_on_rescan: bool,
     /// The user's (or Purge's) tick; only selectable rows may hold one.
     pub checked: bool,
     /// `plan.create` would not bind it; shown as "cannot be quarantined", unticked.
@@ -124,6 +128,54 @@ pub struct LeftoverItem {
 }
 
 impl LeftoverItem {
+    /// The engine's reasons for the initial selection, or a summary for an older or sample scan.
+    pub fn unticked_reasons(&self) -> Vec<&str> {
+        if self.checked {
+            return Vec::new();
+        }
+        if self.contains_kept {
+            return vec![text::WHY_CONTAINS_KEPT];
+        }
+        if self.kept {
+            return vec![text::WHY_KEPT];
+        }
+        if self.refused {
+            return vec![if self.refusal_reason.is_empty() {
+                text::CANNOT_BE_QUARANTINED
+            } else {
+                &self.refusal_reason
+            }];
+        }
+        if self.initially_ticked {
+            return vec![text::INITIALLY_TICKED];
+        }
+        if self.default_tick_withheld_on_rescan {
+            return Vec::new();
+        }
+        let reasons: Vec<_> = self
+            .warnings
+            .iter()
+            .filter(|warning| warning.code == row_mark::PRESELECTION_REASON)
+            .map(|warning| warning.message.as_str())
+            .collect();
+        if !reasons.is_empty() {
+            return reasons;
+        }
+        let fallback = self
+            .warnings
+            .iter()
+            .find(|warning| warning.code != row_mark::REMOVE_IF_EMPTY);
+        vec![fallback.map_or_else(
+            || match self.wire_band {
+                Band::Safe => text::SAFE_UNTICKED,
+                Band::Likely => text::LIKELY_UNTICKED,
+                Band::Weak => text::WEAK_UNTICKED,
+                Band::Blocked => text::UNTICKABLE_PROTECTED,
+            },
+            |warning| warning.message.as_str(),
+        )]
+    }
+
     /// A row of `scan.candidates`, ticked as Purge preselected it.
     pub fn from_row(
         row: CandidateRow,
@@ -142,6 +194,8 @@ impl LeftoverItem {
             size_bytes: row.size_bytes,
             warnings: row.warnings,
             preselected: row.preselected,
+            initially_ticked: false,
+            default_tick_withheld_on_rescan: false,
             checked: row.preselected,
             candidate_id: row.candidate_id,
             display_name: row.display_name,
@@ -266,7 +320,11 @@ impl LeftoverItem {
             Cow::Borrowed(text::WHY_TIDY_UP)
         } else if let Some(blocker) = self.blockers.first() {
             Cow::Borrowed(blocker)
-        } else if let Some(warning) = self.warnings.first() {
+        } else if let Some(warning) = self
+            .warnings
+            .iter()
+            .find(|warning| !self.checked || warning.code != row_mark::PRESELECTION_REASON)
+        {
             Cow::Borrowed(&warning.message)
         } else if self.refused && !self.refusal_reason.is_empty() {
             Cow::Borrowed(&self.refusal_reason)
@@ -697,8 +755,17 @@ fn sample_item(
         kind,
         owner_program: None,
         size_bytes: (bytes != 0).then_some(bytes),
-        warnings: Vec::new(),
+        warnings: if category == Category::UserData {
+            vec![Warning {
+                code: row_mark::PRESELECTION_REASON.into(),
+                message: "This folder may contain your browser profile, settings and browsing history. Purge leaves it unticked so you can decide what to keep.".into(),
+            }]
+        } else {
+            Vec::new()
+        },
         preselected,
+        initially_ticked: false,
+        default_tick_withheld_on_rescan: false,
         checked: false,
         refused: false,
         refusal_reason: String::new(),

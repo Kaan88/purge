@@ -839,6 +839,7 @@ fn candidate(n: u64, target: Target, action: Action) -> Candidate {
             band: Band::Safe,
             preselected: true,
             score: 9,
+            preselection_reasons: Vec::new(),
             explanation: "test".into(),
         }),
     }

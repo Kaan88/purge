@@ -718,6 +718,7 @@ fn rescan_reapplies_ticks_by_candidate_id() {
         safe(2, true),
         safe(3, false),
         safe(5, false),
+        safe(6, true),
     ]);
     let mut model = scanned_default(&mut broker);
     assert!(checked(&model, 2));
@@ -725,7 +726,7 @@ fn rescan_reapplies_ticks_by_candidate_id() {
     model.set_checked(&id(3), true);
     model.set_checked(&id(5), true);
 
-    broker.rows = vec![safe(1, true), safe(3, false), safe(4, true)];
+    broker.rows = vec![safe(1, true), safe(3, true), safe(4, true), safe(6, false)];
     let calls = model.rescan();
     broker.run(&mut model, calls);
 
@@ -740,6 +741,22 @@ fn rescan_reapplies_ticks_by_candidate_id() {
     assert!(message.contains("2 gone (1 of them ticked)"), "{message}");
     assert_eq!(model.phase(), LeftoversPhase::Review);
     assert_eq!(broker.scan_calls, 2);
+
+    assert!(checked(&model, 6));
+    model.set_checked(&id(6), false);
+    assert_eq!(
+        model.unticked_reasons(model.item(&id(6)).expect("restored default tick")),
+        [text::INITIALLY_TICKED]
+    );
+    model.set_checked(&id(3), false);
+    for n in [1, 3, 4] {
+        assert!(
+            model
+                .unticked_reasons(model.item(&id(n)).expect("rescanned row"))
+                .is_empty(),
+            "row {n} kept its review selection instead of taking a default tick"
+        );
+    }
 }
 
 #[test]
@@ -2464,7 +2481,9 @@ fn new_scanner_and_pack_rows_are_never_ticked_for_you_and_say_why() {
     assert!(!checked(&model, 2));
     assert!(checked(&model, 3));
     let _ = model.select(id(2));
-    let notes = model.detail().expect("pane").notes;
+    let detail = model.detail().expect("pane");
+    assert_eq!(detail.unticked_reasons, ["Not ticked: new"]);
+    let notes = detail.notes;
     assert_eq!(
         notes,
         [
@@ -2475,6 +2494,12 @@ fn new_scanner_and_pack_rows_are_never_ticked_for_you_and_say_why() {
     // The user may still tick them.
     let _ = model.click_row(id(1));
     assert!(checked(&model, 1));
+    let _ = model.click_row(id(3));
+    assert!(!checked(&model, 3));
+    assert_eq!(
+        model.detail().expect("pane").unticked_reasons,
+        [text::INITIALLY_TICKED]
+    );
 }
 
 /// M4 F5: other users' rows are one section, by user, with no box, and the pane names the user.

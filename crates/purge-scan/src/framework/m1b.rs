@@ -40,6 +40,7 @@ use purge_guard::canon::{CanonKey, GuardEnv, canon_key, canon_path};
 use purge_guard::containers::value_container;
 use purge_guard::deny::{DenyList, ObjectGuardFacts};
 use purge_guard::prefix::{self, Relation};
+use purge_identity::tokenizer::full_name_key;
 use purge_index::ownership::{
     OwnershipIndex, OwnershipInput, OwnershipLimits, SHARED_DLL_UNKNOWN, TableCache, area,
     pack_guid, unpack_guid,
@@ -583,13 +584,6 @@ impl ScanExt {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
-    }
-
-    /// Whether the MSI rows of some product are unknown: its package could not be read (or it has
-    /// none), or the rows were not read completely. Concerns registry targets: rows write keys and
-    /// values. Unknown is never "none".
-    fn rows_unknown(&self) -> bool {
-        !self.ownership.unreadable().is_empty() || !self.ownership.stats().complete(area::ROWS)
     }
 
     /// Whether the component clients or the SharedDLLs counts were not read completely. Concerns paths:
@@ -1186,9 +1180,8 @@ impl<'a> ScanCtx<'a> {
     ///
     /// A client or row of one of the app's own products that Windows still lists as installed gives
     /// `MsiProductStillRegistered` instead. While some ownership is unknown, the soft
-    /// `MsiPackageUnreadable` goes to what it can hide: a registry target under a `SOFTWARE\Classes`
-    /// root while some product's rows are unknown (an unreadable or missing package, an incomplete row
-    /// read; the number of such targets is in [`ScanExt::unknown_ownership_items`]), and a path under a
+    /// `MsiPackageUnreadable` goes to Classes targets a product with unknown rows could plausibly
+    /// own, including targets whose namespace cannot be scoped, and to paths under a
     /// Program Files directory while the component clients or the SharedDLLs counts were not read
     /// completely. An unreadable package alone does not touch paths: the clients of a file are in the
     /// registry, not in the package.
@@ -1209,7 +1202,7 @@ impl<'a> ScanCtx<'a> {
                 out.push(blocker);
             }
         };
-        let mut in_classes = false;
+        let mut classes_unknown = false;
         let mut in_program_files = false;
         match target {
             Target::Path { path } => {
@@ -1257,7 +1250,7 @@ impl<'a> ScanCtx<'a> {
             | Target::RegValueChanged { path, name, .. }
             | Target::RegMultiSzSegment { path, name, .. } => {
                 if let Some(key) = self.canonical_key(path) {
-                    in_classes = in_classes_root(&key);
+                    classes_unknown = self.classes_rows_unknown(&key, Some(name));
                     for row in ix.reg_owners(&key.key_path(), Some(name)) {
                         push(self.row_blocker(&row));
                     }
@@ -1265,7 +1258,7 @@ impl<'a> ScanCtx<'a> {
             }
             Target::RegKey { path } => {
                 if let Some(key) = self.canonical_key(path) {
-                    in_classes = in_classes_root(&key);
+                    classes_unknown = self.classes_rows_unknown(&key, None);
                     for row in ix.key_owners(&key.key_path()) {
                         push(self.row_blocker(&row));
                     }
@@ -1283,10 +1276,9 @@ impl<'a> ScanCtx<'a> {
         // Unknown ownership, scoped to what it can hide (R2a S11): the rows of an unreadable package can
         // only write registry keys and values; the owners of a path come from the component clients and
         // the SharedDLLs counts, which the registry holds whatever the packages.
-        let unknown = (in_classes && self.ext.rows_unknown())
-            || (in_program_files && self.ext.file_ownership_unknown());
+        let unknown = classes_unknown || (in_program_files && self.ext.file_ownership_unknown());
         if unknown {
-            if in_classes {
+            if classes_unknown {
                 self.ext
                     .unknown_ownership
                     .lock()
@@ -1296,6 +1288,113 @@ impl<'a> ScanCtx<'a> {
             push(Blocker::MsiPackageUnreadable);
         }
         out
+    }
+
+    fn classes_rows_unknown(&self, key: &CanonKey, value_name: Option<&str>) -> bool {
+        let ix = &self.ext.ownership;
+        if ix.unreadable().is_empty() {
+            return in_classes_root(key) && !ix.stats().complete(area::ROWS);
+        }
+        let Some(path) = classes_relative(key) else {
+            return false;
+        };
+
+        let mut segments = prefix::segments(path);
+        let first = segments.next().unwrap_or_default();
+        let second = segments.next().unwrap_or_default();
+        let anchors = &self.fp.anchors;
+        let anchored = |list: &[String], name: &str| {
+            !name.is_empty() && list.iter().any(|item| prefix::eq_ci(item, name))
+        };
+        let named = |name: &str| {
+            let name = full_name_key(name);
+            !name.is_empty()
+                && self.fp.identity.names.iter().any(|alias| {
+                    let alias = full_name_key(alias);
+                    !alias.is_empty()
+                        && (name == alias
+                            || name
+                                .strip_prefix(&alias)
+                                .is_some_and(|rest| rest.starts_with(' ')))
+                })
+        };
+        let progid = |id: &str| {
+            anchored(&anchors.progids, id)
+                || id
+                    .split_once('.')
+                    .is_some_and(|(stem, _)| !stem.is_empty() && named(stem))
+        };
+        let scoped = match first.to_ascii_lowercase().as_str() {
+            "clsid" => anchored(&anchors.clsids, second),
+            "appid" => anchored(&anchors.appids, second),
+            "typelib" => anchored(&anchors.typelibs, second),
+            "*"
+            | "allfilesystemobjects"
+            | "directory"
+            | "drive"
+            | "folder"
+            | "installer"
+            | "local settings"
+            | "systemfileassociations" => false,
+            "applications" => self.fp.exes.iter().any(|exe| {
+                prefix::segments(&exe.path)
+                    .next_back()
+                    .is_some_and(|name| prefix::eq_ci(name, second))
+            }),
+            _ if first.starts_with('.') => {
+                prefix::eq_ci(second, "OpenWithProgids")
+                    && segments.next().is_none()
+                    && value_name.is_some_and(progid)
+            }
+            _ => progid(first),
+        };
+        // Advertise actions publish COM activation and associations. They don't write AppID,
+        // TypeLib or the shell's runtime MuiCache values, which require installed components or
+        // a launched executable. Missing package rows remain unknown for other namespaces.
+        let outside_advertisement =
+            matches!(first.to_ascii_lowercase().as_str(), "appid" | "typelib")
+                && !second.is_empty()
+                || value_name.is_some_and(|name| !name.is_empty())
+                    && prefix::eq_ci(
+                        path,
+                        r"Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+                    );
+
+        ix.unreadable().iter().any(|product| {
+            if self.own_msi(&product.packed_code).is_some() {
+                return true;
+            }
+            let advertised = ix.advertised_without_package(product);
+            if advertised && outside_advertisement {
+                return false;
+            }
+            if !scoped {
+                return true;
+            }
+            let name = full_name_key(&product.name);
+            let id = if first.starts_with('.') {
+                value_name.unwrap_or_default()
+            } else if prefix::eq_ci(first, "Applications") {
+                second
+            } else {
+                first
+            };
+            let namespace = full_name_key(id.split('.').next().unwrap_or_default());
+            (name.is_empty() || product.name == product.product_code)
+                || named(&product.name)
+                || name.split_whitespace().any(|word| {
+                    self.fp.identity.tokens.iter().any(|token| token == word)
+                        || namespace.split_whitespace().any(|part| part == word)
+                })
+                || self.fp.identity.vendors.iter().any(|vendor| {
+                    let vendor = full_name_key(vendor);
+                    !vendor.is_empty()
+                        && (name == vendor
+                            || name
+                                .strip_prefix(&vendor)
+                                .is_some_and(|rest| rest.starts_with(' ')))
+                })
+        })
     }
 
     /// Whether SharedDLLs counts `file` (canonical) more often than the app accounts for (C-SCANEXT, R2a
@@ -1610,15 +1709,23 @@ impl<'a> ScanCtx<'a> {
 /// Whether a canonical key lies under a `SOFTWARE\Classes` root (the machine's, either view, or a
 /// user's Classes hive).
 fn in_classes_root(key: &CanonKey) -> bool {
+    classes_relative(key).is_some()
+}
+
+fn classes_relative(key: &CanonKey) -> Option<&str> {
     match &key.hive {
-        Hive::HkuClasses(_) => true,
-        Hive::Hku(_) => false,
+        Hive::HkuClasses(_) => Some(&key.path),
+        Hive::Hku(_) => None,
         Hive::Hklm => {
-            let mut segments = prefix::segments(&key.path);
-            segments
-                .next()
-                .is_some_and(|s| prefix::eq_ci(s, "SOFTWARE"))
-                && segments.next().is_some_and(|s| prefix::eq_ci(s, "Classes"))
+            const ROOT: &str = r"SOFTWARE\Classes";
+            let head = key.path.get(..ROOT.len())?;
+            if !prefix::eq_ci(head, ROOT) {
+                return None;
+            }
+            match &key.path[ROOT.len()..] {
+                "" => Some(""),
+                tail => tail.strip_prefix('\\'),
+            }
         }
     }
 }

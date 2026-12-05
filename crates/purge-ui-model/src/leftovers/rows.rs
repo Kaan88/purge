@@ -171,6 +171,8 @@ pub struct DetailPane {
     pub user_data: bool,
     /// Ticked, not ticked, never removed, cannot be quarantined.
     pub preselect: &'static str,
+    /// Full reasons shown next to the current tick state.
+    pub unticked_reasons: Vec<String>,
     /// "Cannot be quarantined: …" for a refused item.
     pub refused: Option<String>,
     /// Blockers, then evidence; a band line when there is neither.
@@ -340,6 +342,15 @@ impl LeftoversAction {
 }
 
 impl LeftoversModel {
+    /// Reasons for a row and its evidence pane, including a warning that cleared its tick.
+    pub fn unticked_reasons<'a>(&self, item: &'a LeftoverItem) -> Vec<&'a str> {
+        let mut reasons = item.unticked_reasons();
+        if self.assist_can_retick(&item.candidate_id) {
+            reasons.insert(0, text::ASSISTANT_UNTICKED);
+        }
+        reasons
+    }
+
     /// The list's rows: every visible group's header, then its visible rows when it is expanded.
     pub fn rows(&self) -> Vec<LeftoversRow> {
         let mut rows = Vec::new();
@@ -501,6 +512,7 @@ impl LeftoversModel {
     /// The detail pane of the selected candidate.
     pub fn detail(&self) -> Option<DetailPane> {
         let item = self.item(self.selected.as_ref()?)?;
+        let reasons = self.unticked_reasons(item);
         let mut evidence: Vec<EvidenceLine> = item
             .blockers
             .iter()
@@ -519,6 +531,7 @@ impl LeftoversModel {
                 _ => line(EvidenceGlyph::Explicit, &why),
             });
         }
+        evidence.retain(|line| !reasons.contains(&line.text.as_str()));
         let mut notes = Vec::new();
         if item.is_other_profile() {
             notes.push(text::note_other_user(&item.other_user()));
@@ -558,6 +571,7 @@ impl LeftoversModel {
                 text::NOT_TICKED
             },
             refused: item.refused.then(|| refusal.clone()),
+            unticked_reasons: reasons.into_iter().map(str::to_owned).collect(),
             evidence,
             contents: if size.is_empty() {
                 text::NO_CONTENTS.into()

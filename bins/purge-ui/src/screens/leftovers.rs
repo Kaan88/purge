@@ -1084,10 +1084,16 @@ fn ready_card(ui: &mut Ui, m: &Model, r: Rect) -> f32 {
         .collect();
     let caption = bands.whole_text();
     let x = r.x + 16.0;
-    let left_w =
-        ui.p.measure(Face::Semibold, 18.0, &foot.verdict)
-            .max(ui.p.measure(Face::Semibold, 11.0, "READY TO MOVE"))
-            + 4.0;
+    let policy = text::ASSISTANT_TICK_POLICY;
+    let left_w = (ui
+        .p
+        .measure(Face::Semibold, 18.0, &foot.verdict)
+        .max(ui.p.measure(Face::Semibold, 11.0, "READY TO MOVE"))
+        .max(ui.p.measure(Face::Ui, 12.5, policy))
+        + 4.0)
+        .min((r.w - 176.0).max(1.0));
+    let policy_height = ui.p.paragraph_height(Face::Ui, 12.5, left_w, policy);
+    let summary_height = 35.0 + policy_height;
     let bar_x = x + left_w + 24.0;
     let bar_w = (r.right() - 16.0 - bar_x).max(120.0);
     let legend = stackbar::legend(
@@ -1096,16 +1102,16 @@ fn ready_card(ui: &mut Ui, m: &Model, r: Rect) -> f32 {
         Some(&caption),
         &parts,
     );
-    let inner_h = (8.0 + 6.0 + legend.height).max(44.0);
+    let inner_h = (8.0 + 6.0 + legend.height).max(summary_height);
     let h = inner_h + 20.0;
     let card = Rect::new(r.x, r.y, r.w, h);
     ui.card(card);
-    let cy = card.cy();
+    let summary_y = card.y + (card.h - summary_height) / 2.0;
     ui.p.text(
         Face::Semibold,
         11.0,
         x,
-        cy - 11.0,
+        summary_y + 6.0,
         "READY TO MOVE",
         pal.muted,
         left_w,
@@ -1115,12 +1121,21 @@ fn ready_card(ui: &mut Ui, m: &Model, r: Rect) -> f32 {
         Face::Semibold,
         18.0,
         x,
-        cy + 9.0,
+        summary_y + 23.0,
         &foot.verdict,
         pal.text,
         left_w,
     );
     ui.say_whole(&foot.verdict);
+    let policy_y = summary_y + 35.0;
+    ui.para(Face::Ui, 12.5, x, policy_y, left_w, policy, pal.text);
+    ui.reg(
+        id("AssistantTickPolicy"),
+        Rect::new(x, policy_y, left_w, policy_height),
+        Role::Text,
+        policy,
+        false,
+    );
     let top = card.y + (h - (8.0 + 6.0 + legend.height)) / 2.0;
     let bar = Rect::new(bar_x, top, bar_w, 8.0);
     let look = stackbar::StackLook::default()
@@ -1154,8 +1169,7 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
     let right = area.right() - lk.margin;
     let w = right - left;
     let fy = footer(ui, m, area, left, right);
-    let mut y = area.y;
-    y += ready_card(ui, m, Rect::new(left, y, w, 0.0)) + GRID_GAP;
+    let y = area.y + ready_card(ui, m, Rect::new(left, area.y, w, 0.0)) + GRID_GAP;
     let bottom = fy - 12.0;
     let assist_on = m.assist.open && m.assist.pane.toggle_visible(&m.assist.settings);
     let assist_w = if assist_on {
@@ -1165,7 +1179,7 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
     };
     // Below 1160 of body the assistant takes the pane's place (Evidence / Assistant).
     let shared = assist_on && w < 1160.0;
-    let show_details = !assist_on || !shared;
+    let show_details = !shared;
     let list_and_detail = w - if assist_on { assist_w + GRID_GAP } else { 0.0 };
     let single = list_and_detail <= 640.0;
     let pane_w = if !show_details {
@@ -1198,15 +1212,17 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
     }
     if assist_on {
         let x = right - assist_w;
-        if shared {
+        let pane_y = if shared {
             super::assist::tabs(
                 ui,
                 Rect::new(x, y, assist_w, BUTTON_H),
                 m.assist.evidence_tab,
             );
-            y += BUTTON_H + 6.0;
-        }
-        let pane = Rect::new(x, y, assist_w, bottom - y);
+            y + BUTTON_H + 6.0
+        } else {
+            y
+        };
+        let pane = Rect::new(x, pane_y, assist_w, bottom - pane_y);
         if shared && m.assist.evidence_tab {
             evidence(ui, m, v, pane);
         } else {
@@ -1441,6 +1457,10 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let l = &m.flow.leftovers;
     ui.card(r);
     let view = Rect::new(r.x + 6.0, r.y + 6.0, r.w - 12.0, r.h - 12.0);
+    let row_w = view.w - 10.0;
+    let text_inset = 8.0 + COL + CELL_GAP + COL + CELL_GAP + KIND_W + CELL_GAP;
+    // Keep the Assistant badge's room free even while it appears or disappears.
+    let reason_w = (row_w - text_inset - 104.0).max(1.0);
     let mut rows: Vec<ListRow> = Vec::new();
     let model_rows = l.rows();
     for (k, row) in model_rows.iter().enumerate() {
@@ -1463,17 +1483,29 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             }
         }
     }
-    let height = |row: &ListRow| match row {
-        ListRow::Model(LeftoversRow::Group { .. }) => HEAD_H,
-        ListRow::Model(LeftoversRow::Item(_)) => ROW_H,
-        ListRow::Weak { .. } => WEAK_H,
-    };
-    let content: f32 = rows.iter().map(height).sum();
+    let layout: Vec<_> = rows
+        .iter()
+        .map(|row| match *row {
+            ListRow::Model(LeftoversRow::Group { .. }) => (HEAD_H, None),
+            ListRow::Model(LeftoversRow::Item(index)) => {
+                let reason = l
+                    .items()
+                    .get(index)
+                    .and_then(|item| l.unticked_reasons(item).into_iter().next());
+                let h = reason.map_or(0.0, |text| {
+                    ui.p.paragraph_height_wrapped(Face::Ui, 11.5, reason_w, text, Wrap::Anywhere)
+                });
+                (ROW_H.max(26.0 + h + 5.0), reason)
+            }
+            ListRow::Weak { .. } => (WEAK_H, None),
+        })
+        .collect();
+    let content: f32 = layout.iter().map(|(height, _)| height).sum();
     v.left_area = view;
     v.left_content = content;
     if let Some(id) = v.reveal_leftover.take() {
         let mut y = 0.0;
-        for row in &rows {
+        for (row, (height, _)) in rows.iter().zip(&layout) {
             if let ListRow::Model(LeftoversRow::Item(index)) = *row
                 && l.items()
                     .get(index)
@@ -1482,7 +1514,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 v.left_scroll.jump_to(y, content, view.h);
                 break;
             }
-            y += height(row);
+            y += height;
         }
     }
     let off = v
@@ -1490,13 +1522,11 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         .offset(ui.cx.anim(), "leftovers-scroll", content, view.h);
 
     let old = ui.clip(view);
-    let row_w = view.w - 10.0;
     let selected = l.selected().copied();
     let whole = l.scan_bands().bytes;
     let mut y = view.y - off;
     let mut weak_n = 0;
-    for row in &rows {
-        let h = height(row);
+    for (row, (h, reason)) in rows.iter().zip(layout) {
         let rr = Rect::new(view.x, y, row_w, h);
         y += h;
         if rr.bottom() < view.y || rr.y > view.bottom() {
@@ -1654,7 +1684,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     true,
                 );
                 ui.key(rid, Key::Candidate(item.candidate_id));
-                ui.describe(&item.title);
+                ui.describe(reason.unwrap_or(&item.title));
                 let fill = Rect::new(rr.x, rr.y + 1.0, rr.w, rr.h - 2.0);
                 if is_sel {
                     let sel = super::programs::rowsel(ui);
@@ -1675,9 +1705,9 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 if ui.ringed(rid) {
                     mdshared_ui::focus::draw_ring(ui.p, &pal, fill.inset(2.0), 4.0);
                 }
-                let cy = rr.cy();
+                let cy = rr.y + ROW_H / 2.0;
                 let tick_x = rr.x + 8.0 + COL + CELL_GAP;
-                if hit.h >= ROW_H * 0.5 {
+                if cy > view.y && cy < view.bottom() {
                     let tid = Id("ItemTick", n);
                     let label = format!("Move {}", item.title);
                     if item.check_visible {
@@ -1723,11 +1753,16 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 } else {
                     item.size_text.clone()
                 };
+                let title_y = cy - 8.0;
                 ui.p.text_right(
                     Face::Ui,
                     12.0,
                     rr.right() - 8.0,
-                    if badge { cy - 8.0 } else { cy },
+                    if badge || reason.is_some() {
+                        title_y
+                    } else {
+                        cy
+                    },
                     &size,
                     pal.muted,
                 );
@@ -1740,7 +1775,12 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 };
                 let cw = ui.chip_w(chip);
                 let chip_x = rr.right() - 8.0 - SIZE_W - CELL_GAP - cw;
-                ui.chip(chip_x, cy, chip, tone);
+                ui.chip(
+                    chip_x,
+                    if reason.is_some() { title_y } else { cy },
+                    chip,
+                    tone,
+                );
                 let tx = ix + KIND_W + CELL_GAP;
                 let tw = chip_x - 8.0 - tx;
                 // The path in mono 600 12/17, elided, whole in the tip and the name.
@@ -1750,7 +1790,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 } else {
                     pal.text
                 };
-                ui.p.text(Face::Mono, 12.0, tx, cy - 8.0, &title, ink, tw);
+                ui.p.text(Face::Mono, 12.0, tx, title_y, &title, ink, tw);
                 let mut why = if item.refused {
                     item.refusal_text.clone()
                 } else if item.user_data {
@@ -1778,12 +1818,33 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                         label,
                         false,
                     );
-                    if suggested {
+                    if suggested && reason.is_none() {
                         why.push_str(" · suggested");
                     }
                 }
-                let why = ui.p.elide(Face::Ui, 11.5, &why, tw);
-                ui.p.text(Face::Ui, 11.5, tx, cy + 10.0, &why, pal.muted, tw);
+                if let Some(reason) = reason {
+                    let top = rr.y + 26.0;
+                    let height = ui.p.paragraph_wrapped(
+                        Face::Ui,
+                        11.5,
+                        tx,
+                        top,
+                        reason_w,
+                        reason,
+                        pal.text,
+                        Wrap::Anywhere,
+                    );
+                    ui.reg(
+                        Id("ItemTickReason", n),
+                        within(Rect::new(tx, top, reason_w, height), view),
+                        Role::Text,
+                        reason,
+                        false,
+                    );
+                } else {
+                    let why = ui.p.elide(Face::Ui, 11.5, &why, tw);
+                    ui.p.text(Face::Ui, 11.5, tx, cy + 10.0, &why, pal.muted, tw);
+                }
             }
         }
     }
@@ -1954,6 +2015,18 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         y += h + 10.0;
     }
+    for (index, reason) in d.unticked_reasons.iter().enumerate() {
+        let height =
+            ui.p.paragraph_wrapped(Face::Ui, 12.5, x, y, w, reason, pal.text, Wrap::Anywhere);
+        ui.reg(
+            Id("DUntickedReason", index as u32 + 1),
+            Rect::new(x, y, w, height),
+            Role::Text,
+            reason,
+            false,
+        );
+        y += height + 6.0;
+    }
     // M4: why Purge does not tick it, and what can be done elsewhere about a report-only row,
     // beside the preselection it explains (above the evidence, so its link is in reach).
     for (k, note) in d.notes.iter().enumerate() {
@@ -1983,37 +2056,39 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
     }
     // Evidence: one line each, a 7 DIP dot in its colour (mockup `.evi`).
-    ui.p.text(Face::Semibold, 14.0, x, y + 10.0, "Evidence", pal.text, w);
-    y += 22.0 + 6.0;
-    let top = y;
-    let mut all = Vec::new();
-    for (k, line) in d.evidence.iter().enumerate() {
-        let dot = match line.glyph {
-            purge_ui_model::leftovers::EvidenceGlyph::Explicit => ok_ink(&pal),
-            purge_ui_model::leftovers::EvidenceGlyph::Note => pal.accent,
-            purge_ui_model::leftovers::EvidenceGlyph::Warning => pal.warn,
-        };
-        let dot = if ui.hc { pal.text } else { dot };
-        ui.p.rbox(Rect::new(x + 3.5, y + 5.0, 7.0, 7.0), 3.5, dot);
-        let h =
-            ui.p.paragraph(Face::Ui, 12.5, x + 18.0, y, w - 18.0, &line.text, pal.text);
+    if !d.evidence.is_empty() {
+        ui.p.text(Face::Semibold, 14.0, x, y + 10.0, "Evidence", pal.text, w);
+        y += 22.0 + 6.0;
+        let top = y;
+        let mut all = Vec::new();
+        for (k, line) in d.evidence.iter().enumerate() {
+            let dot = match line.glyph {
+                purge_ui_model::leftovers::EvidenceGlyph::Explicit => ok_ink(&pal),
+                purge_ui_model::leftovers::EvidenceGlyph::Note => pal.accent,
+                purge_ui_model::leftovers::EvidenceGlyph::Warning => pal.warn,
+            };
+            let dot = if ui.hc { pal.text } else { dot };
+            ui.p.rbox(Rect::new(x + 3.5, y + 5.0, 7.0, 7.0), 3.5, dot);
+            let h =
+                ui.p.paragraph(Face::Ui, 12.5, x + 18.0, y, w - 18.0, &line.text, pal.text);
+            ui.reg(
+                Id("DEvidenceLine", k as u32 + 1),
+                Rect::new(x, y, w, h),
+                Role::Entry("EvidenceList"),
+                &line.text,
+                false,
+            );
+            y += h + 7.0;
+            all.push(line.text.as_str());
+        }
         ui.reg(
-            Id("DEvidenceLine", k as u32 + 1),
-            Rect::new(x, y, w, h),
-            Role::Entry("EvidenceList"),
-            &line.text,
+            id("DEvidence"),
+            Rect::new(x, top, w, (y - top).max(1.0)),
+            Role::Text,
+            &all.join(" "),
             false,
         );
-        y += h + 7.0;
-        all.push(line.text.as_str());
     }
-    ui.reg(
-        id("DEvidence"),
-        Rect::new(x, top, w, (y - top).max(1.0)),
-        Role::Text,
-        &all.join(" "),
-        false,
-    );
     y += 4.0;
     ui.divider(x, y, w);
     y += 12.0;

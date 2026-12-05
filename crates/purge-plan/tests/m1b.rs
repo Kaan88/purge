@@ -1108,11 +1108,19 @@ fn plan_hash_golden_unchanged() {
     for m1b in [M1bDecide::default(), open] {
         let built = build("vendor-app", m1a_shapes(), &with_m1b(&deny, m1b));
         assert_eq!(POLICY_VERSION, "m6.3");
+        // The review reasons are optional presentation metadata. Compare the previously
+        // captured scan JSON with that field removed and every other field intact.
+        let mut scan = built.scan;
+        for item in scan.items.iter_mut().chain(&mut scan.absorbed) {
+            if let Some(decision) = &mut item.decision {
+                decision.preselection_reasons.clear();
+            }
+        }
         assert_eq!(
             (
-                built.scan.plan_hash.as_str(),
+                scan.plan_hash.as_str(),
                 sha256(&serde_json::to_string(&built.plan).unwrap()).as_str(),
-                sha256(&serde_json::to_string(&built.scan).unwrap()).as_str(),
+                sha256(&serde_json::to_string(&scan).unwrap()).as_str(),
             ),
             (GOLDEN_PLAN_HASH, GOLDEN_PLAN_JSON, GOLDEN_SCAN_JSON)
         );

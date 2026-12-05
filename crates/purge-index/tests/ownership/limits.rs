@@ -64,6 +64,14 @@ fn memory_cap_marks_rest_unreadable() {
         .map(|p| p.product_code.as_str())
         .collect();
     assert_eq!(unreadable, vec![P2, P3]);
+    for product in ix.unreadable() {
+        assert!(ix.stats().errors.iter().any(|warning| {
+            warning.contains(&product.name)
+                && warning.contains(&product.product_code)
+                && warning.contains("Machine")
+                && warning.contains("20 total MSI row budget")
+        }));
+    }
     assert_eq!(ix.key_owners(r"HKLM\SOFTWARE\P0").len(), 10);
     assert!(ix.key_owners(r"HKLM\SOFTWARE\P1").is_empty());
 

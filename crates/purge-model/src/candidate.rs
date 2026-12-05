@@ -152,6 +152,9 @@ pub struct Decision {
     pub score: i32,
     /// The explanation, rendered from fixed templates (§5.8.6).
     pub explanation: String,
+    /// Why the initial tick was withheld. Older saved scans have no separate reason list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preselection_reasons: Vec<String>,
 }
 
 /// The identity a file or directory had when the scan read it (ENGINE_PLAN.md §5.10 G1: "`FileIdInfo` must

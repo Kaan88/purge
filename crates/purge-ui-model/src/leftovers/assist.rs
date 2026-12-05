@@ -5,9 +5,9 @@
 
 use std::collections::HashMap;
 
-use purge_rpc::methods::{CandidateRef, CandidateRow};
+use purge_rpc::methods::{CandidateRef, CandidateRow, Warning, row_mark};
 
-use super::{LeftoverItem, LeftoversModel, LeftoversPhase};
+use super::{LeftoverItem, LeftoversModel, LeftoversPhase, text};
 use crate::assist::AssistMark;
 
 impl LeftoversModel {
@@ -43,6 +43,15 @@ impl LeftoversModel {
                     row.band = purge_model::Band::Likely;
                 }
                 row.preselected = false;
+                if row.band == purge_model::Band::Likely {
+                    row.warnings.insert(
+                        0,
+                        Warning {
+                            code: row_mark::PRESELECTION_REASON.into(),
+                            message: text::ASSISTANT_SUGGESTION_UNTICKED.into(),
+                        },
+                    );
+                }
             }
             let mut item = LeftoverItem::from_row(
                 row,
@@ -52,6 +61,9 @@ impl LeftoversModel {
             item.apply_keep(&self.options.keep);
             item.checked = false;
             if let Some(previous) = previous {
+                item.initially_ticked = previous.initially_ticked;
+                item.default_tick_withheld_on_rescan =
+                    previous.default_tick_withheld_on_rescan && item.preselected;
                 item.refused = previous.refused;
                 item.refusal_reason.clone_from(&previous.refusal_reason);
                 let lost_default_tick = previous.preselected && !item.preselected;
@@ -242,6 +254,12 @@ mod tests {
         let unmarked = model.item(&id(10)).unwrap();
         assert_eq!(unmarked.wire_band, Band::Likely);
         assert!(!unmarked.checked);
+        for item in [suggested, unmarked] {
+            assert_eq!(
+                model.unticked_reasons(item),
+                [super::text::ASSISTANT_SUGGESTION_UNTICKED]
+            );
+        }
         assert!(model.assist_can_retick(&id(1)));
     }
 

@@ -3,6 +3,13 @@
 The user's UI findings, kept as to-dos (user, 2026-12-03: "don't start ui workers … these are todos").
 Nothing here is being worked on until the user says so. Newest first.
 
+## Tick reasons review (2026-12-05)
+
+- F2. An advertised-only remnant may still have AppID or TypeLib entries from an earlier install.
+  The advertised-only exemption releases those entries from the MSI ownership hold.
+- F6. MuiCache values still get the MSI ownership hold when the unreadable product is not
+  advertised-only.
+
 ## User findings 2026-12-04
 
 The owner tried a preview build (`--sample`) and reported three things; branch `ui/user-fixes-1`

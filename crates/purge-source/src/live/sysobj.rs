@@ -108,7 +108,11 @@ fn map_msi_error(
             },
             mapped => mapped,
         },
-        msi_db::WinError::Table { error, .. } => map_code(error.code()),
+        msi_db::WinError::Table { table, step, error } => SourceError::MsiTable {
+            table,
+            step,
+            code: error.code(),
+        },
     }
 }
 
@@ -296,15 +300,12 @@ mod tests {
             step: "MsiViewFetch",
             error: Win32Error(code),
         };
-        assert_eq!(
-            map_msi_error(PKG, table(5), never),
-            SourceError::AccessDenied
-        );
-        assert_eq!(map_msi_error(PKG, table(2), never), SourceError::NotFound);
-        assert_eq!(
-            map_msi_error(PKG, table(1627), never),
-            SourceError::Other(1627)
-        );
+        for code in [2, 5, 1627] {
+            assert_eq!(
+                map_msi_error(PKG, table(code), never).to_string(),
+                format!("cannot read MSI table Registry (MsiViewFetch, Windows error {code})")
+            );
+        }
         assert_eq!(
             map_msi_error(
                 "a.msi",

@@ -20,7 +20,7 @@ pub mod text;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use purge_model::{ProgramId, ScanMode};
 use purge_rpc::error::{ErrorData, Outcome};
@@ -241,7 +241,7 @@ pub struct LeftoversModel {
     target: Option<ScanTarget>,
     forced: bool,
     rescan_ticks: Option<HashSet<CandidateRef>>,
-    rescan_ids: Option<HashSet<CandidateRef>>,
+    rescan_before: Option<HashMap<CandidateRef, bool>>,
     asked: usize,
     restore_point: RestorePoint,
     selected: Option<CandidateRef>,
@@ -307,7 +307,7 @@ impl LeftoversModel {
             target: None,
             forced: false,
             rescan_ticks: None,
-            rescan_ids: None,
+            rescan_before: None,
             asked: 0,
             restore_point: RestorePoint::HighRisk,
             selected: None,
@@ -723,7 +723,7 @@ impl LeftoversModel {
         self.prompt_up = false;
         self.rescan_message = None;
         self.rescan_ticks = None;
-        self.rescan_ids = None;
+        self.rescan_before = None;
         self.items.clear();
         self.groups.clear();
         self.attention.clear();
@@ -1070,7 +1070,7 @@ impl LeftoversModel {
         self.target = target;
         self.forced = mode == ScanMode::Forced;
         self.rescan_ticks = None;
-        self.rescan_ids = None;
+        self.rescan_before = None;
         // A scan shown afresh starts as a new one: weak matches hidden (the caller applies the
         // setting), no group revealed, delete-after off.
         self.show_weak = false;
@@ -1106,14 +1106,19 @@ impl LeftoversModel {
         self.forced = forced;
         if rescan {
             self.rescan_ticks = Some(self.chosen().map(|i| i.candidate_id).collect());
-            self.rescan_ids = Some(self.items.iter().map(|i| i.candidate_id).collect());
+            self.rescan_before = Some(
+                self.items
+                    .iter()
+                    .map(|item| (item.candidate_id, item.initially_ticked))
+                    .collect(),
+            );
         } else {
             self.program_id = match &target {
                 ScanTarget::Stored(id) => Some(id.clone()),
                 ScanTarget::Session(_) => None,
             };
             self.rescan_ticks = None;
-            self.rescan_ids = None;
+            self.rescan_before = None;
         }
         self.start_loading(text::STARTING_SCAN);
         let params = match &target {
@@ -1225,7 +1230,7 @@ impl LeftoversModel {
         if rescan {
             self.describe_rescan(ticks.as_ref());
         }
-        self.rescan_ids = None;
+        self.rescan_before = None;
         self.phase = LeftoversPhase::Review;
         self.scan_progress.clear();
         Vec::new()
@@ -1336,35 +1341,44 @@ impl LeftoversModel {
             item.refusal_reason.clear();
             // Before the tick: a kept row is not selectable.
             item.apply_keep(keep);
+            // New scanners, packs and Tidy-up (I5, I6) never get a default tick.
+            let default_tick =
+                preselects && item.preselected && !item.never_preselected() && item.selectable();
             item.checked = match ticks {
-                // Nor does it tick what a new scanner, a pack or Tidy-up found (I5, I6), or what
-                // the user keeps, whatever the broker preselected.
-                None => {
-                    preselects && item.preselected && !item.never_preselected() && item.selectable()
-                }
+                None => default_tick,
                 Some(ticks) => ticks.contains(&item.candidate_id) && item.selectable(),
             };
+            item.initially_ticked = if let Some(before) = &self.rescan_before {
+                before.get(&item.candidate_id).copied().unwrap_or(false)
+            } else {
+                item.checked
+            };
+            item.default_tick_withheld_on_rescan = ticks.is_some() && default_tick;
         }
         // A row that is a weak match now (a rescan can make one) is not ticked while weak
         // matches are hidden: nothing hidden is ever ticked.
         if !self.show_weak {
             for item in self.items.iter_mut().filter(|i| i.is_weak()) {
                 item.checked = false;
+                if ticks.is_none() {
+                    item.initially_ticked = false;
+                }
+                item.default_tick_withheld_on_rescan = false;
             }
         }
     }
 
     fn describe_rescan(&mut self, ticks: Option<&HashSet<CandidateRef>>) {
-        let (Some(ticks), Some(before)) = (ticks, self.rescan_ids.as_ref()) else {
+        let (Some(ticks), Some(before)) = (ticks, self.rescan_before.as_ref()) else {
             return;
         };
         let ids: HashSet<CandidateRef> = self.items.iter().map(|i| i.candidate_id).collect();
         let new_items = self
             .items
             .iter()
-            .filter(|i| !before.contains(&i.candidate_id))
+            .filter(|i| !before.contains_key(&i.candidate_id))
             .count();
-        let gone = before.iter().filter(|id| !ids.contains(id)).count();
+        let gone = before.keys().filter(|id| !ids.contains(id)).count();
         let gone_ticked = ticks.iter().filter(|id| !ids.contains(id)).count();
         self.rescan_message = Some(if new_items == 0 && gone == 0 {
             text::RESCAN_UNCHANGED.into()

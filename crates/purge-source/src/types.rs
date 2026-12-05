@@ -45,6 +45,16 @@ pub enum SourceError {
     /// The path is not in a form this source accepts.
     #[error("invalid path: {0}")]
     InvalidPath(String),
+    /// A table in an open MSI database could not be read.
+    #[error("cannot read MSI table {table} ({step}, Windows error {code})")]
+    MsiTable {
+        /// The table being read.
+        table: &'static str,
+        /// The Windows Installer operation that failed.
+        step: &'static str,
+        /// The Win32 error code.
+        code: u32,
+    },
     /// Any other operating-system error, by its Win32 code.
     #[error("os error {0}")]
     Other(u32),

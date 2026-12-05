@@ -687,12 +687,16 @@ const BL_CONTEXT_LINE: &str = "baseline_trust: purge_model::BaselineTrust::Exact
 /// The scan's observed path kind is absent from the golden table's synthetic candidate.
 const PATH_KIND_LINE: &str = "        path_kind: None,";
 
+/// The deliberately stale decision carries no presentation metadata.
+const PRESELECTION_REASONS_LINE: &str = "            preselection_reasons: Vec::new(),";
+
 #[test]
 fn m1a_band_table_unchanged() {
     // The rows of the M1a golden table (and its property checks) are not edited for m1b.1 or bl.1: only
     // the version key moved, and bl.1 gave the two contexts their new field. Later bumps through
     // m6.3 moved the version key only. The candidate model also gained an optional observation
-    // field. `golden_table` still runs and passes in tests/golden.rs.
+    // field and the stale decision gained a presentation field. `golden_table` still runs and
+    // passes in tests/golden.rs.
     let golden = include_str!("golden.rs");
     let version_lines: Vec<&str> = golden
         .lines()
@@ -720,12 +724,20 @@ fn m1a_band_table_unchanged() {
             .count(),
         1
     );
+    assert_eq!(
+        golden
+            .lines()
+            .filter(|line| *line == PRESELECTION_REASONS_LINE)
+            .count(),
+        1
+    );
     let rows: String = golden
         .lines()
         .filter(|l| {
             !l.starts_with("const GOLDEN_VERSION")
                 && l.trim() != BL_CONTEXT_LINE
                 && *l != PATH_KIND_LINE
+                && *l != PRESELECTION_REASONS_LINE
         })
         .map(|l| format!("{l}\n"))
         .collect();

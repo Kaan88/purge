@@ -83,7 +83,10 @@ impl WarningKind {
             Self::Elevation
         } else if message.contains("scanner fault:") {
             Self::ScannerFault
-        } else if message.contains("MsiPackageUnreadable") || message.contains("MSI rows of") {
+        } else if message.contains("MsiPackageUnreadable")
+            || message.contains("MSI rows of")
+            || message.starts_with("scan: ownership: MSI rows unknown for ")
+        {
             Self::MsiOwnership
         } else if message.contains("candidate(s) whose id") {
             Self::CandidateIdCollision
@@ -208,6 +211,10 @@ mod tests {
             (
                 "scan: 3 item(s) under a Classes key kept from Safe (MsiPackageUnreadable): the MSI rows of \
                  1 product(s) are unknown",
+                WarningKind::MsiOwnership,
+            ),
+            (
+                "scan: ownership: MSI rows unknown for Test App ({00000000-0000-0000-0000-000000000000}, Machine, machine-wide): no LocalPackage",
                 WarningKind::MsiOwnership,
             ),
             (

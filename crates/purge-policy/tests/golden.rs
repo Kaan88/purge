@@ -1472,6 +1472,7 @@ fn golden_table() {
             band: Band::Safe,
             preselected: true,
             score: 99,
+            preselection_reasons: Vec::new(),
             explanation: "stale".into(),
         });
         assert_eq!(decide(&again, &c.ctx), d, "{}", c.name);
