@@ -1481,9 +1481,9 @@ fn purge_entries(units: &[PurgeUnit<'_>]) -> Result<(Vec<Entry>, Counts, Flags),
                 entries.push(Entry {
                     id: id.clone(),
                     text: format!(
-                        "{MARK} Delete for good: {}{SEP}was {}{SEP}{}{SEP}{}{SEP}{}",
-                        now.text,
+                        "{MARK} Original location: {}\nQuarantine location: {}{SEP}{}{SEP}{}{SEP}{}",
                         was.text,
+                        now.text,
                         if item.is_dir { "folder" } else { "file" },
                         size(item.bytes),
                         reasons

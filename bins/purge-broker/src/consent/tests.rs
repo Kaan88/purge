@@ -16,7 +16,7 @@ use purge_rpc::methods::{ConfirmCode, RestorePoint};
 use purge_win::taskdialog::{self, Icon as DialogIcon};
 
 use super::dialog::{self, PRIMARY};
-use super::text::{LINE_COST, Stamp};
+use super::text::{LINE_COST, MARK, Stamp};
 use super::view::{
     ConflictKind, ConsentView, DELETE_AFTER_NOTE, DELETE_BACKUPS_NOW_WARNING,
     DELETE_BACKUPS_NOW_WARNING_ONE, DELETE_NOW_WARNING, DELETE_NOW_WARNING_ONE, Facts, OTHER_SHOWN,
@@ -1349,9 +1349,9 @@ fn purge_names_every_item_and_every_file_in_pages_never_cut() {
     assert!(v.verification.is_some());
     for (op, entry) in (1..=90).zip(&v.attention) {
         assert!(
-            entry
-                .text
-                .contains(&format!(r#"was "C:\Program Files\Vendor\part{op}""#)),
+            entry.text.starts_with(&format!(
+                r#"{MARK} Original location: "C:\Program Files\Vendor\part{op}""#
+            )),
             "{}",
             entry.text
         );
@@ -1408,10 +1408,11 @@ fn user_data_gets_a_dialog_of_its_own() {
     assert_eq!(v.attention.len(), 1);
     assert!(v.attention[0].reasons.contains(&Reason::UserData));
     assert!(
-        v.attention[0]
-            .text
-            .contains(r#"was "C:\Users\u\Documents\Vendor""#)
+        v.attention[0].text.contains(
+            "Original location: \"C:\\Users\\u\\Documents\\Vendor\"\nQuarantine location:"
+        )
     );
+    assert!(dialog::pages(&v)[0].content.contains(&v.attention[0].text));
     assert_eq!(
         v.verification.as_deref(),
         Some("I reviewed the item marked \u{26A0}")

@@ -811,7 +811,8 @@ pub const NO_GLYPH_NOTE: &str =
 /// three marks. [`drawable`] never rewrites them; [`fixed_words_drawable`] is the check that it
 /// need not.
 fn fixed(c: char) -> bool {
-    (' '..='~').contains(&c) || [MARK, BULLET, SEP].iter().any(|m| m.contains(c))
+    // View-authored line breaks are layout. Path text has already been escaped by `shown`.
+    c == '\n' || (' '..='~').contains(&c) || [MARK, BULLET, SEP].iter().any(|m| m.contains(c))
 }
 
 /// Whether a renderer can draw the dialog's own words and every escape: it has a glyph for each
