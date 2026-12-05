@@ -577,6 +577,14 @@ impl Outside {
                 }
                 if kind == ReplyKind::Share {
                     self.grant = scope;
+                    if let (Some(scope), Some(view)) = (scope, a.pane.view()) {
+                        a.mcp_last_share = Some(format!(
+                            "Last approved · {} · revision {} · {}",
+                            view.view.app.name,
+                            scope.rev,
+                            crate::clock::now().today().d_mmm_yyyy_hh_mm()
+                        ));
+                    }
                 }
                 let authority = self.authority(authorization.lease, authorization.receipt);
                 self.finish_audited(Ok(value), Some(authority));
@@ -913,7 +921,17 @@ impl Link {
             let flag_refs = (!out.flags.is_empty()).then(|| view.refs.clone());
             let first = a.pane.cards().len();
             let requests = a.pane.on_outside(&a.settings, &out);
-            a.label_results(first, "Outside client");
+            let task = match &request.call {
+                BridgeCall::BridgeAnnotate(_) => "Review uncertain items",
+                BridgeCall::BridgeProbesSubmit(_) => "Suggest places to check",
+                BridgeCall::BridgeFlag(_) => "Review warnings",
+                _ => unreachable!(),
+            };
+            a.outside_result(
+                first,
+                task,
+                outside.intent.as_ref().map(|audit| audit.attempt.clone()),
+            );
             if let Some(refs) = flag_refs {
                 let mut unticked = Vec::new();
                 for operation in requests {

@@ -1828,7 +1828,7 @@ fn ask_entry(
             .map_or_else(String::new, |time| format!(" · review opened {time}"));
         format!("Open scan of {program}{opened} · shares this scan after you approve")
     } else {
-        "An opinion needs a leftover scan. Uninstall this program or start a forced scan.".into()
+        "Without a scan, you can review Purge’s forecast above. An Assistant question needs a leftover scan. The scan removes nothing.".into()
     };
     let w = r.w - 20.0;
     ui.p.icon(glyph::SPARK, 14.0, r.x + 17.0, r.y + 16.0, ui.pal.text);
@@ -1874,7 +1874,7 @@ fn ask_entry(
         let (control, label, icon) = if matching {
             ("AskWriteButton", "Write a question", glyph::EDIT)
         } else {
-            ("AssistProgramScan", "Review forced scan…", glyph::SEARCH)
+            ("AssistProgramScan", "Scan for leftovers…", glyph::SEARCH)
         };
         let bw = ui.button_w(label, Some(icon));
         ui.button(
@@ -1906,14 +1906,26 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
     let cw = 480.0;
     let now = ui.cx.now();
     let opened = d.drawn(now);
+    let assistant_scan = v.assist.program_scan_review && !d.is_folder();
     if !d.armed(now) {
         ui.cx.anim().wake_at(opened + super::ARM_DELAY);
     }
-    let title = d.title();
+    let title = if assistant_scan
+        && let purge_ui_model::pipeline::force::ForceDialogKind::Program { target, .. } = d.kind()
+    {
+        format!("Scan for leftovers from {}?", target.program_name)
+    } else {
+        d.title()
+    };
+    let detail = if assistant_scan {
+        "Purge lists program files and possible leftovers for review. The scan runs no uninstaller and removes nothing. To remove anything, tick the items you choose in the review and confirm the cleanup."
+    } else {
+        d.text()
+    };
     let th =
         ui.p.paragraph_height(Face::Semibold, 20.0, cw, &title)
             .max(24.0);
-    let text_h = ui.p.paragraph_height(Face::Ui, 14.0, cw, d.text());
+    let text_h = ui.p.paragraph_height(Face::Ui, 14.0, cw, detail);
     let box_w = cw - TICK - 12.0;
     let tick_h =
         ui.p.paragraph_height(Face::Ui, 13.0, box_w, s::FORCE_UNDERSTAND)
@@ -1947,12 +1959,12 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
         false,
     );
     y += th + 16.0;
-    let a = ui.p.paragraph(Face::Ui, 14.0, x, y, cw, d.text(), pal.text);
+    let a = ui.p.paragraph(Face::Ui, 14.0, x, y, cw, detail, pal.text);
     ui.reg(
         id("DialogText"),
         Rect::new(x, y, cw, a),
         Role::Text,
-        d.text(),
+        detail,
         false,
     );
     y += a + 16.0;
@@ -2031,7 +2043,11 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
         ),
         (
             id("DialogPrimaryButton"),
-            s::FORCE_PRIMARY,
+            if assistant_scan {
+                "Start scan"
+            } else {
+                s::FORCE_PRIMARY
+            },
             Style::Accent,
             None,
             d.primary_enabled(now),

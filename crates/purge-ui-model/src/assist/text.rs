@@ -400,8 +400,10 @@ pub const SUGGESTION_FORM: &str = "Refused: Purge does not look at places writte
 pub const SUGGESTION_NOT_CHECKED: &str = "Not checked: Purge could not take the suggestions";
 
 pub fn suggestion(place: &str, verdict: &str) -> String {
-    format!("The assistant suggested:\n{place}\n{verdict}")
+    format!("{verdict}\n{place}")
 }
+
+pub const ANSWER_LIMIT: &str = "Purge kept the first 2,000 characters of this answer.";
 
 pub fn suggestion_other_app(app: &str) -> String {
     format!("Refused: still used by {app}")
@@ -446,7 +448,7 @@ pub fn flag_reason(reason: FlagReason) -> &'static str {
 
 pub const TICK_AGAIN: &str = "Tick again";
 pub const TICKED_AGAIN: &str = "Ticked again";
-pub const ANSWER_LABEL: &str = "The assistant's words. Purge has not checked them.";
+pub const ANSWER_LABEL: &str = "Assistant answer · unchecked by Purge";
 pub const LIMIT_REACHED: &str =
     "Purge has taken as many suggestions for this scan as it takes. Scan again to ask for more.";
 

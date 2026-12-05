@@ -55,6 +55,7 @@ pub struct AssistView {
     pub modal_area: Rect,
     pub modal_height: f32,
     pub reveal_settings: bool,
+    pub program_scan_review: bool,
     pub show_exact: bool,
     pub service_browse: Option<std::sync::mpsc::Receiver<ExeReply>>,
     pub model_combo: mdshared_ui::combo::ComboBox,
@@ -98,6 +99,7 @@ impl Default for AssistView {
             modal_area: Rect::default(),
             modal_height: 0.0,
             reveal_settings: false,
+            program_scan_review: false,
             show_exact: false,
             service_browse: None,
             model_combo: mdshared_ui::combo::ComboBox::new(Vec::<String>::new())
@@ -268,6 +270,14 @@ fn busy(a: &AssistantUi) -> bool {
         )
 }
 
+fn question_capacity(used: usize) -> String {
+    if let Some(left) = MAX_QUESTION_CHARS.checked_sub(used) {
+        format!("{left} characters left")
+    } else {
+        format!("Shorten by {} characters", used - MAX_QUESTION_CHARS)
+    }
+}
+
 pub fn matching_scan(m: &Model, program: &purge_model::ProgramId) -> bool {
     let l = &m.flow.leftovers;
     l.program_id() == Some(program)
@@ -300,7 +310,7 @@ pub fn program_question(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, viewport:
         ui,
         id("AssistProgramCapacity"),
         Rect::new(r.x, y, r.w, 0.0),
-        &format!("{used} of {MAX_QUESTION_CHARS} characters"),
+        &question_capacity(used),
         12.0,
         ui.pal.muted,
     );
@@ -413,7 +423,10 @@ pub fn ask_item(ui: &mut Ui, m: &Model, v: &mut View, area: Rect, viewport: Rect
         ui,
         id("AssistItemCapacity"),
         Rect::new(x, y, w, 0.0),
-        &format!("{used} of {cap} characters · leave blank for an explanation"),
+        &format!(
+            "{} · leave blank for an explanation",
+            question_capacity(used)
+        ),
         12.0,
         ui.pal.muted,
     );
@@ -546,7 +559,11 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             id("AssistStopButton"),
             x,
             y,
-            text::STOP_BUTTON,
+            if a.can_stop_probe {
+                "Stop checks"
+            } else {
+                text::STOP_BUTTON
+            },
             false,
             true,
         );
@@ -580,156 +597,44 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         y += 33.0;
     }
-    let add_height = |ui: &mut Ui, text: &str| {
-        ui.p.paragraph_height_wrapped(Face::Ui, 13.0, w - 24.0, text, Wrap::Anywhere)
-    };
     let status = if outside {
-        if a.mcp_unavailable {
+        let connection = if a.mcp_unavailable {
             text::MCP_UNAVAILABLE
         } else if a.mcp_connected {
             text::CLIENT_CONNECTED
         } else {
             text::NO_CLIENT
-        }
-        .to_owned()
-    } else if a.refreshing {
-        text::WAITING_ENGINE.to_owned()
-    } else if state == PaneState::Done {
-        "Response available".into()
-    } else {
+        };
+        let permission = a
+            .mcp_last_share
+            .as_deref()
+            .unwrap_or("Waiting for scan permission");
+        let message = a.message.as_deref().filter(|m| {
+            [
+                text::MCP_COPIED,
+                text::MCP_COPY_FAILED,
+                text::MCP_EXE_MISSING,
+            ]
+            .contains(m)
+        });
+        format!(
+            "{connection}\nPaste the configuration into your client’s MCP settings and reconnect. You approve each scan revision. The client controls onward sharing.\n{permission}{}",
+            message.map_or_else(String::new, |line| format!("\n{line}"))
+        )
+    } else if a.results.is_empty() {
         a.pane.state_text(&a.settings)
+    } else {
+        String::new()
     };
-    let status_h =
-        ui.p.paragraph_height_wrapped(Face::Ui, 12.0, w - 12.0, &status, Wrap::Anywhere);
     let foot = r.bottom() - if outside { 14.0 } else { 77.0 };
     let cards = Rect::new(x, y, w, (foot - y - 6.0).max(0.0));
-    let mut rendered = Vec::new();
-    for (i, card) in a.pane.cards().iter().enumerate() {
-        let text = match (card, a.probe_lines.get(&i)) {
-            (Card::Suggestion { place, .. }, Some(line)) => text::suggestion(place, line),
-            _ => card.text(),
-        };
-        let text = a
-            .result_sources
-            .get(&i)
-            .map_or(text.clone(), |source| format!("{source}\n{text}"));
-        let mut links = Vec::new();
-        if let Card::Opinion {
-            windows,
-            app,
-            other_app,
-            unsure,
-            ..
-        } = card
-        {
-            links.extend(
-                windows
-                    .iter()
-                    .chain(app)
-                    .chain(other_app)
-                    .chain(unsure)
-                    .copied(),
-            );
-        }
-        let tick = matches!(card, Card::Warning { id, .. } if card.can_tick_again() && m.flow.leftovers.assist_can_retick(id));
-        let h = add_height(ui, &text) + 18.0 + (links.len() + usize::from(tick)) as f32 * BUTTON_H;
-        rendered.push((text, links, tick, h));
-    }
-    let total = status_h + 7.0 + rendered.iter().map(|r| r.3 + 6.0).sum::<f32>();
-    v.assist.cards_area = cards;
-    v.assist.cards_height = total;
-    let off = v
-        .assist
-        .cards
-        .offset(ui.cx.anim(), "assist-cards", total, cards.h);
-    let old = ui.clip(cards);
-    let mut cy = cards.y - off;
-    ui.p.paragraph_wrapped(
-        Face::Ui,
-        12.0,
-        x,
-        cy,
-        w - 12.0,
-        &status,
-        ui.pal.text,
-        Wrap::Anywhere,
-    );
-    ui.reg(
-        id("AssistStateText"),
-        crate::ui::within(Rect::new(x, cy, w - 12.0, status_h), cards),
-        Role::Live,
-        &status,
-        false,
-    );
-    cy += status_h + 7.0;
-    let mut link_id = 0;
-    let first = ui.ctls.len();
-    for (i, (text, links, tick, h)) in rendered.into_iter().enumerate().rev() {
-        let card = Rect::new(x, cy, w - 8.0, h);
-        {
-            ui.card(card);
-            let tx = x + 8.0;
-            let th = ui.p.paragraph_wrapped(
-                Face::Ui,
-                13.0,
-                tx,
-                cy + 8.0,
-                w - 24.0,
-                &text,
-                ui.pal.text,
-                Wrap::Anywhere,
-            );
-            ui.reg(
-                Id("AssistCard", i as u32 + 1),
-                card,
-                Role::Text,
-                &text,
-                false,
-            );
-            let mut by = cy + th + 10.0;
-            if tick {
-                button(
-                    ui,
-                    Id("AssistRetick", i as u32 + 1),
-                    tx,
-                    by,
-                    text::TICK_AGAIN,
-                    false,
-                    true,
-                );
-            }
-            by += usize::from(tick) as f32 * BUTTON_H;
-            for (j, candidate) in links.iter().enumerate() {
-                if let Some(item) = m.flow.leftovers.item(candidate) {
-                    let control = Id("AssistOpinionItem", link_id + j as u32 + 1);
-                    ui.button(
-                        control,
-                        Rect::new(tx, by, w - 24.0, BUTTON_H),
-                        &item.display_name,
-                        Style::Subtle,
-                        None,
-                        true,
-                    );
-                    ui.key(control, Key::Candidate(*candidate));
-                }
-                by += BUTTON_H;
-            }
-        }
-        link_id += links.len() as u32;
-        cy += h + 6.0;
-    }
-    ui.p.restore(old);
-    super::reveal_ringed(ui, first, cards, off, &mut v.assist.cards, total);
-    for c in &mut ui.ctls[first..] {
-        c.rect = crate::ui::within(c.rect, cards);
-    }
-    bar(ui, Pane::AssistCards, cards, total, off);
+    request_results(ui, m, &mut v.assist, cards, &status);
     if outside {
         ui.p.restore(clip);
         return;
     }
     let used = v.assist.text(PROMPT).chars().count();
-    let room = format!("This scan · {used} of {MAX_QUESTION_CHARS} characters");
+    let room = format!("This scan · {}", question_capacity(used));
     wrapped(
         ui,
         id("AssistQuestionScope"),
@@ -762,6 +667,397 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     ui.p.restore(clip);
 }
 
+struct ResultPart {
+    index: usize,
+    label: String,
+    height: f32,
+    links: Vec<purge_rpc::methods::CandidateRef>,
+    tick: bool,
+    answer: bool,
+}
+
+fn result_part(ui: &mut Ui, m: &Model, index: usize, width: f32) -> ResultPart {
+    let a = &m.assist;
+    let card = &a.pane.cards()[index];
+    let links = match card {
+        Card::Opinion {
+            windows,
+            app,
+            other_app,
+            unsure,
+            ..
+        } => windows
+            .iter()
+            .chain(app)
+            .chain(other_app)
+            .chain(unsure)
+            .copied()
+            .collect(),
+        Card::Warning { id, .. } => vec![*id],
+        Card::Suggestion { .. } => a.suggested_items.get(&index).copied().into_iter().collect(),
+        _ => Vec::new(),
+    };
+    let label = match card {
+        Card::Suggestion { place, .. } if a.probe_lines.contains_key(&index) => {
+            text::suggestion(place, &a.probe_lines[&index])
+        }
+        Card::Answer { lines, truncated } => {
+            let answer = lines.join("\n");
+            let excerpt: String = answer.chars().take(180).collect();
+            let more = if excerpt.len() < answer.len() {
+                "…"
+            } else {
+                ""
+            };
+            let limit = if *truncated { text::ANSWER_LIMIT } else { "" };
+            format!("{}\n{excerpt}{more}\n{limit}", text::ANSWER_LABEL)
+                .trim_end()
+                .to_owned()
+        }
+        _ => card.text(),
+    };
+    let tick = matches!(card, Card::Warning { id, .. } if card.can_tick_again()
+        && m.flow.leftovers.assist_can_retick(id));
+    let answer = matches!(card, Card::Answer { .. });
+    let height = result_text_height(ui, width, &label)
+        + (links.len() + usize::from(tick) + usize::from(answer)) as f32 * (BUTTON_H + 4.0)
+        + 8.0;
+    ResultPart {
+        index,
+        label,
+        height,
+        links,
+        tick,
+        answer,
+    }
+}
+
+fn result_text_height(ui: &mut Ui, width: f32, label: &str) -> f32 {
+    ui.p.paragraph_height_wrapped(Face::Ui, 13.0, width, label, Wrap::Anywhere)
+}
+
+fn request_stage(result: &crate::link::assist::RequestResult, cards: &[Card]) -> String {
+    use crate::link::assist::RequestStage;
+    use purge_ui_model::assist::SuggestionVerdict;
+    match &result.stage {
+        RequestStage::Preparing => "Preparing request".into(),
+        RequestStage::Waiting => format!("Waiting for {}", result.service),
+        RequestStage::Stopped if result.attempt.get().is_some() => {
+            "Stopped · the service may have received the request. Purge applied no changes.".into()
+        }
+        RequestStage::Stopped => "Stopped · no results were applied.".into(),
+        RequestStage::Failed(reason) => reason.text(),
+        RequestStage::Answered => {
+            let cards = &cards[result.cards.clone()];
+            if cards.iter().any(|card| {
+                matches!(
+                    card,
+                    Card::Suggestion {
+                        verdict: SuggestionVerdict::Checking,
+                        ..
+                    } | Card::Opinion { settled: false, .. }
+                )
+            }) {
+                return "Response received · Purge is checking suggested places and opinions"
+                    .into();
+            }
+            let unticked = cards
+                .iter()
+                .filter(|card| {
+                    matches!(
+                        card,
+                        Card::Warning {
+                            state: purge_ui_model::assist::WarningState::Unticked,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let added = cards
+                .iter()
+                .filter(|card| {
+                    matches!(
+                        card,
+                        Card::Suggestion {
+                            verdict: SuggestionVerdict::Added,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let refused = cards
+                .iter()
+                .filter(|card| {
+                    matches!(
+                        card,
+                        Card::Suggestion {
+                            verdict: SuggestionVerdict::Refused,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let mut effects = Vec::new();
+            if unticked > 0 {
+                effects.push(format!("{unticked} unticked"));
+            }
+            if added > 0 {
+                effects.push(format!("{added} added unchecked"));
+            }
+            if refused > 0 {
+                effects.push(format!("{refused} refused"));
+            }
+            if cards.iter().any(|card| {
+                matches!(
+                    card,
+                    Card::Suggestion {
+                        verdict: SuggestionVerdict::Stopped,
+                        ..
+                    }
+                )
+            }) {
+                effects.push("Checks stopped".into());
+            }
+            if effects.is_empty() {
+                if cards.iter().any(|card| matches!(card, Card::Answer { .. })) {
+                    return "Answer only · selection unchanged".into();
+                }
+                return "Response available · selection unchanged".into();
+            }
+            format!("Response available · {}", effects.join(" · "))
+        }
+    }
+}
+
+fn request_results(ui: &mut Ui, m: &Model, v: &mut AssistView, area: Rect, status: &str) {
+    use crate::link::assist::RequestStage;
+    let a = &m.assist;
+    let width = (area.w - 28.0).max(1.0);
+    let cards = a.pane.cards();
+    let status_height = if status.is_empty() {
+        0.0
+    } else {
+        result_text_height(ui, width, status) + 10.0
+    };
+    let mut total = status_height;
+    let groups: Vec<_> = a
+        .results
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, result)| {
+            let title = if let Some(question) = &result.question {
+                format!("{}\n{}", result.task, question)
+            } else {
+                result.task.clone()
+            };
+            let mut route = vec![
+                result.service.as_str(),
+                result.model.as_str(),
+                result.time.as_str(),
+            ];
+            route.retain(|part| !part.is_empty());
+            let mut route = route.join(" · ");
+            if !result.destination.is_empty() && !a.sample {
+                route.push('\n');
+                route.push_str(&result.destination);
+            }
+            let stage = request_stage(result, cards);
+            let parts: Vec<_> = result
+                .cards
+                .clone()
+                .map(|i| result_part(ui, m, i, width))
+                .collect();
+            let retry = result.retry.is_some()
+                && matches!(
+                    result.stage,
+                    RequestStage::Failed(_) | RequestStage::Stopped
+                )
+                && a.ready().is_some_and(|r| r.reach != Reach::OutsideClient)
+                && !a.refreshing
+                && !a.testing
+                && !a.pane.broker_busy()
+                && !matches!(
+                    a.pane.state(&a.settings),
+                    PaneState::Waiting | PaneState::Preview
+                );
+            let history = result.attempt.get().is_some();
+            let settings = matches!(result.stage, RequestStage::Failed(_));
+            let height = [&title, &route, &stage]
+                .into_iter()
+                .map(|line| result_text_height(ui, width, line) + 5.0)
+                .sum::<f32>()
+                + parts.iter().map(|part| part.height).sum::<f32>()
+                + (usize::from(retry) + usize::from(history) + usize::from(settings)) as f32
+                    * (BUTTON_H + 4.0)
+                + 16.0;
+            total += height + 6.0;
+            (
+                index, title, route, stage, parts, retry, history, settings, height,
+            )
+        })
+        .collect();
+    let orphaned: Vec<_> = (0..cards.len())
+        .rev()
+        .filter(|i| !a.results.iter().any(|group| group.cards.contains(i)))
+        .map(|i| result_part(ui, m, i, width))
+        .collect();
+    total += orphaned.iter().map(|part| part.height).sum::<f32>();
+    v.cards_area = area;
+    v.cards_height = total;
+    let off = v.cards.offset(ui.cx.anim(), "assist-cards", total, area.h);
+    let old = ui.clip(area);
+    let viewport = id("AssistCardsViewport");
+    let list = format!("Assistant requests for {}", m.flow.leftovers.program_name());
+    ui.reg(
+        viewport,
+        area,
+        Role::Text,
+        &list,
+        total > area.h && area.h > 0.0,
+    );
+    ui.ring(viewport, area, 4.0);
+    let first = ui.ctls.len();
+    let mut y = area.y - off;
+    if !status.is_empty() {
+        result_text(
+            ui,
+            id("AssistStateText"),
+            area.x,
+            y,
+            width,
+            status,
+            Role::Live,
+        );
+        y += status_height;
+    }
+    let x = area.x + 10.0;
+    for part in orphaned {
+        paint_result_part(ui, m, x, y, width, &part);
+        y += part.height;
+    }
+    for (index, title, route, stage, parts, retry, history, settings, height) in groups {
+        let row = Rect::new(area.x, y, area.w - 8.0, height);
+        ui.card(row);
+        let n = index as u32 + 1;
+        let mut cy = y + 8.0;
+        cy += result_text(
+            ui,
+            Id("AssistRequestTitle", n),
+            x,
+            cy,
+            width,
+            &title,
+            Role::Text,
+        ) + 5.0;
+        cy += result_text(
+            ui,
+            Id("AssistRequestRoute", n),
+            x,
+            cy,
+            width,
+            &route,
+            Role::Text,
+        ) + 5.0;
+        cy += result_text(
+            ui,
+            Id("AssistRequestStage", n),
+            x,
+            cy,
+            width,
+            &stage,
+            if index + 1 == a.results.len() {
+                Role::Live
+            } else {
+                Role::Text
+            },
+        ) + 5.0;
+        for part in &parts {
+            paint_result_part(ui, m, x, cy, width, part);
+            cy += part.height;
+        }
+        for (show, control, label) in [
+            (
+                retry,
+                Id("AssistRetry", n),
+                if a.results[index].question.is_some() {
+                    "Edit and retry"
+                } else {
+                    "Review again…"
+                },
+            ),
+            (
+                settings,
+                Id("AssistFailureSettings", n),
+                "Open assistant settings",
+            ),
+            (
+                history,
+                Id("AssistResultHistory", n),
+                "View request history entry",
+            ),
+        ] {
+            if show {
+                button(ui, control, x, cy, label, false, true);
+                cy += BUTTON_H + 4.0;
+            }
+        }
+        y += height + 6.0;
+    }
+    ui.p.restore(old);
+    super::reveal_ringed(ui, first, area, off, &mut v.cards, total);
+    for c in &mut ui.ctls[first..] {
+        c.rect = crate::ui::within(c.rect, area);
+    }
+    bar(ui, Pane::AssistCards, area, total, off);
+}
+
+fn result_text(ui: &mut Ui, control: Id, x: f32, y: f32, w: f32, text: &str, role: Role) -> f32 {
+    let h =
+        ui.p.paragraph_wrapped(Face::Ui, 13.0, x, y, w, text, ui.pal.text, Wrap::Anywhere);
+    ui.reg(control, Rect::new(x, y, w, h), role, text, false);
+    h
+}
+
+fn paint_result_part(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32, part: &ResultPart) {
+    let n = part.index as u32 + 1;
+    let mut by = y + result_text(ui, Id("AssistCard", n), x, y, w, &part.label, Role::Text);
+    if part.tick {
+        button(
+            ui,
+            Id("AssistRetick", n),
+            x,
+            by,
+            text::TICK_AGAIN,
+            false,
+            true,
+        );
+        by += BUTTON_H + 4.0;
+    }
+    for (i, candidate) in part.links.iter().enumerate() {
+        if let Some(item) = m.flow.leftovers.item(candidate) {
+            let control = Id("AssistOpinionItem", n * 1024 + i as u32);
+            let label = format!("View evidence · {}", item.display_name);
+            let shown = ui.p.elide(Face::Ui, 14.0, &label, w - 12.0);
+            ui.link(control, x, by, &shown);
+            ui.say_whole(&label);
+            ui.key(control, Key::Candidate(*candidate));
+        }
+        by += BUTTON_H + 4.0;
+    }
+    if part.answer {
+        button(
+            ui,
+            Id("AssistReadAnswer", n),
+            x,
+            by,
+            "Read full answer…",
+            false,
+            true,
+        );
+    }
+}
+
 /// The assistant's cards' or dialog's scrollbar, drawn wide (TK-4: its thumb drags and its
 /// track pages).
 fn bar(ui: &mut Ui, pane: Pane, area: Rect, total: f32, off: f32) {
@@ -787,6 +1083,7 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         Some(Dialog::ResetSettings(..)) => text::RESET_SETTINGS_TITLE.into(),
         Some(Dialog::Shutdown(_)) => text::SHUTDOWN_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
+        Some(Dialog::Answer(_)) => "Full assistant answer".into(),
         None => String::new(),
     }
 }
@@ -797,7 +1094,9 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     };
     let cw = (ui.size.0 - 130.0).clamp(320.0, 760.0);
     let max_h = match dialog {
-        Dialog::Preview { .. } | Dialog::Outbox | Dialog::ProviderPicker => 595.0,
+        Dialog::Preview { .. } | Dialog::Outbox | Dialog::ProviderPicker | Dialog::Answer(_) => {
+            595.0
+        }
         Dialog::Consent(_) | Dialog::OutsideConsent(_) => 480.0,
         Dialog::ShareScan { .. } => 595.0,
         Dialog::Test { .. } | Dialog::LoadModels { .. } => 370.0,
@@ -1040,6 +1339,31 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, armed));
             close = text::PREVIEW_DONT_SEND;
         }
+        Dialog::Answer(index) => {
+            if let Some(Card::Answer { lines, .. }) = a.pane.cards().get(*index) {
+                let answer = lines.join("\n");
+                header.push((id("AssistAnswerLabel"), text::ANSWER_LABEL));
+                if let Some(request) = a.results.iter().find(|r| r.cards.contains(index)) {
+                    let source = format!("{} · {}", request.service, request.model);
+                    header.push((id("AssistAnswerService"), &source));
+                    if let Some(question) = &request.question {
+                        header.push((id("AssistAnswerQuestion"), question));
+                    }
+                    header.push((id("AssistFullAnswer"), &answer));
+                    dialog_text(ui, v, body, &header, None);
+                } else {
+                    header.push((id("AssistFullAnswer"), &answer));
+                    dialog_text(ui, v, body, &header, None);
+                }
+                buttons.push((
+                    id("AssistCopyAnswer"),
+                    "Copy answer",
+                    Style::Standard,
+                    None,
+                    true,
+                ));
+            }
+        }
         Dialog::Outbox => {
             if let Some(entry) = a.entry.and_then(|i| a.entries.get(i)) {
                 let label = request_line(entry);
@@ -1215,12 +1539,15 @@ fn request_line(entry: &purge_assist::OutboxEntry) -> String {
     use purge_assist::Delivery;
     let outcome = match entry.outcome {
         Some(Delivery::Answered) => "Answered",
-        Some(Delivery::Offline) => "Offline",
-        Some(Delivery::TimedOut) => "Timed out",
-        Some(Delivery::Cancelled) => "Stopped",
-        Some(Delivery::Failed) => "Failed",
+        Some(Delivery::Offline) => "Offline · delivery unconfirmed",
+        Some(Delivery::TimedOut) => "Timed out · possible delivery",
+        Some(Delivery::NotSent) => "Stopped before sending",
+        Some(Delivery::Sent) => "Sent · service refused or response failed",
+        Some(Delivery::Cancelled) => "Stopped · possible delivery",
+        Some(Delivery::Failed) => "Failed · delivery unknown",
         Some(Delivery::Shared) => "Handed to outside client",
         Some(Delivery::Processed) => "Processed by Purge",
+        None if entry.attempt.is_some() => "Attempt recorded · outcome unavailable",
         None => "Outcome unavailable",
     };
     format!(

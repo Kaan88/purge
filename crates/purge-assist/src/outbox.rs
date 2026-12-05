@@ -65,6 +65,10 @@ pub enum Delivery {
     Offline,
     /// The deadline expired.
     TimedOut,
+    /// A local check prevented delivery.
+    NotSent,
+    /// The service responded or a CLI runtime refused after dispatch.
+    Sent,
     /// The caller stopped waiting.
     Cancelled,
     /// The service or the response failed.
@@ -83,6 +87,23 @@ impl Delivery {
             Err(Failure::Offline { .. }) => Self::Offline,
             Err(Failure::TimedOut) => Self::TimedOut,
             Err(Failure::Cancelled) => Self::Cancelled,
+            Err(
+                Failure::ApprovalChanged
+                | Failure::SettingsBusy
+                | Failure::CliMissing { .. }
+                | Failure::CliRefused(_)
+                | Failure::CodexFeatureOn(_)
+                | Failure::CodexFeatureUnverified(_),
+            ) => Self::NotSent,
+            Err(
+                Failure::KeyRefused
+                | Failure::Declined
+                | Failure::Busy { .. }
+                | Failure::Redirected { .. }
+                | Failure::Service { .. }
+                | Failure::ToolUse(_)
+                | Failure::CodexItem(_),
+            ) => Self::Sent,
             Err(_) => Self::Failed,
         }
     }

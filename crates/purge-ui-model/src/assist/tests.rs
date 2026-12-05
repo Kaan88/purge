@@ -645,10 +645,7 @@ fn suggestions_show_the_engines_verdict() {
     assert_eq!(params.probes.as_slice().len(), 4);
     assert_eq!(
         pane.cards()[0].text(),
-        format!(
-            "The assistant suggested:\n%APPDATA%\\A\n{}",
-            text::SUGGESTION_CHECKING
-        )
+        format!("{}\n%APPDATA%\\A", text::SUGGESTION_CHECKING)
     );
     pane.on_probes(Ok((
         1,
@@ -759,10 +756,10 @@ fn an_answer_is_plain_text_under_its_label() {
     let Card::Answer { lines, truncated } = card else {
         panic!("{card:?}");
     };
-    assert!(*truncated);
+    assert!(!*truncated);
     assert_eq!(lines[0], "Purge has checked this.gnp.exe");
     assert_eq!(lines[1], "Line two");
-    assert_eq!(lines[2].chars().count(), cards::MAX_ANSWER_LINE_CHARS);
+    assert_eq!(lines[2].chars().count(), 1000);
     assert!(card.text().starts_with(text::ANSWER_LABEL));
 }
 

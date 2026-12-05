@@ -277,6 +277,14 @@ impl AssistPane {
         }
     }
 
+    /// A request whose shareable view is being fetched.
+    pub fn preparing_task(&self) -> Option<&Task> {
+        match &self.pending {
+            Some(Pending::View(task)) => Some(task),
+            _ => None,
+        }
+    }
+
     /// The head line and chip.
     pub fn head(settings: &AssistSettings) -> (&'static str, Option<&'static str>) {
         (text::PANE_HEAD, settings.ready().map(|r| r.reach.chip()))
