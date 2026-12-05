@@ -89,6 +89,15 @@ Open items for History
 | 0.2.2 #2 | Already resolved in production. The broker's `NewScanner` row mark covers trace-only candidates and the model excludes marked rows from group ticks before explanation loads. The sample now emits the same mark. | `c73a5551`, `c3c41ca4`, `3e1351c2` |
 | History export log | Skipped. The medium engine can read the index. Session journals use an administrator-only ACL and contain the events this export needs. Export requires a broker read surface for recorded events, a scope preview and a user-selected JSONL destination. | Deferred |
 
+**Step 8 · Fable follow-up**
+
+| Finding | Resolution | Commit |
+|---|---|---|
+| M1 · Consent line boundaries | The action and quarantine location are separate display fields in one required-review item. The renderers lay out the break, and the field validation rejects stray control characters. The file-delete fallback uses smaller pages. A hidden native probe measured 39 pages, up to 600×662 device pixels. | `69157f3c` |
+| M2 · Partial delete after an unrelated put-back | The index refresh preserves the held class and charge while the checked store still contains the residue of an earlier delete. The regression runs an early delete interrupted by a locked child, then refreshes after a different op is undone. | `2931fcd2` |
+| M3 · Legacy index dates | **Refresh retention and recovery** uses the broker’s existing recovery check. It backfills missing classes in one index write under the writer lock from the journals it already reads. The medium History read stays unelevated. Until refresh, an unknown class supplies no expiry date or past-retention count. | `2931fcd2` |
+| Delete choice and focus | The choice is revealed after the sidebar reaches its settled width. The whole card fits inside the compact viewport. Buttons retain their natural widths and can use separate rows. The walk checks the full card bounds and samples the painted checkbox outline. The status strip reports the amount held for recovery. | `8c687a6d` |
+
 **Acceptance for step 7 (Assistant).**
 
 7. The pane's checked places (`C:\Program Files\7Zip`, `HKLM\SOFTWARE\Classes\7Zip.Document`)
