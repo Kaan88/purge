@@ -13,6 +13,7 @@ use purge_ui_model::leftovers::{LeftoversPhase, format_size};
 use purge_ui_model::programs::row::initial_of;
 
 use crate::model::{Dest, Model, Page, SELECT_FIRST, STILL_RUNNING};
+use crate::prefs::{RECENT_SEARCH_LIMIT, recent_search_text};
 use crate::ui::{Id, Role, Ui, id};
 
 pub const FIELD: Id = id("CommandField");
@@ -107,13 +108,13 @@ impl TitleSearch {
     }
 
     pub fn remember(&mut self) -> bool {
-        let query = self.widget.text().trim();
+        let query = recent_search_text(self.widget.text().trim()).trim_end();
         if query.is_empty() || self.recent.first().is_some_and(|s| s == query) {
             return false;
         }
         self.recent.retain(|s| !eq_ignore_case(s, query));
         self.recent.insert(0, query.to_owned());
-        self.recent.truncate(LIMIT);
+        self.recent.truncate(RECENT_SEARCH_LIMIT);
         true
     }
 
@@ -121,21 +122,15 @@ impl TitleSearch {
         let query = self.widget.text().trim();
         let candidates = results(model, &self.recent, query);
         let empty = candidates.is_empty().then(|| {
-            let (message, scan) = if query.chars().count() <= 24 {
-                (
-                    format!("Nothing matches “{query}”"),
-                    format!("Scan a folder named “{query}”…"),
-                )
+            let message = if query.chars().count() <= 24 {
+                format!("Nothing matches “{query}”")
             } else {
-                (
-                    "Nothing matches your search".into(),
-                    "Scan a folder…".into(),
-                )
+                "Nothing matches your search".into()
             };
             Empty::new(format!(
                 "{message}. Searched programs, leftovers, History, pages, settings and commands."
             ))
-            .button(SCAN_FOLDER, scan)
+            .button(SCAN_FOLDER, "Scan a folder…")
             .button(CLEAR, "Clear")
         });
         if self.widget.empty() != empty.as_ref() {
@@ -247,8 +242,7 @@ fn results(m: &Model, recent: &[String], query: &str) -> Vec<(Found, Target)> {
             .action(action(1, "Scan leftovers", glyph::SEARCH))
             .action(action(2, "Open folder", glyph::FOLDER_OPEN))
             .action(action(3, "Show in list", glyph::OUTLINE));
-        if let Some(reason) = flow_reason(m).or_else(|| m.programs.page.no_uninstaller(&program.id))
-        {
+        if let Some(reason) = flow_reason(m) {
             row = row.disabled(reason);
         }
         rows.push((marked(row, query), Target::Program(program.id.clone())));

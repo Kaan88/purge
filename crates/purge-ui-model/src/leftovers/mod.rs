@@ -253,6 +253,7 @@ pub struct LeftoversModel {
     plan: Option<PlanCreated>,
     result: Option<ExecResult>,
     undo: Option<UndoResult>,
+    program_id: Option<ProgramId>,
     program_name: String,
     /// The empty panel's text after [`EmptyReason::Ended`]: it names the program.
     ended_text: String,
@@ -317,6 +318,7 @@ impl LeftoversModel {
             plan: None,
             result: None,
             undo: None,
+            program_id: None,
             program_name: String::new(),
             ended_text: String::new(),
             is_sample: false,
@@ -389,6 +391,11 @@ impl LeftoversModel {
     /// The program the page is about.
     pub fn program_name(&self) -> &str {
         &self.program_name
+    }
+
+    /// The program from the pipeline or stored fingerprint, when known.
+    pub fn program_id(&self) -> Option<&ProgramId> {
+        self.program_id.as_ref()
     }
 
     /// True for the sample rows of `--sample`: there is no broker, so nothing can be moved.
@@ -1037,9 +1044,10 @@ impl LeftoversModel {
         self.restore_point = restore_point;
         let target = Some(match session_id {
             Some(session) => ScanTarget::Session(session),
-            None => ScanTarget::Stored(program_id),
+            None => ScanTarget::Stored(program_id.clone()),
         });
         let calls = self.show_scan(scan_id, mode, program_name, target);
+        self.program_id = Some(program_id);
         Ok(Shown { broker, calls })
     }
 
@@ -1056,6 +1064,10 @@ impl LeftoversModel {
             return Vec::new();
         }
         self.program_name = program_name.into();
+        self.program_id = match &target {
+            Some(ScanTarget::Stored(id)) => Some(id.clone()),
+            _ => None,
+        };
         self.target = target;
         self.forced = mode == ScanMode::Forced;
         self.rescan_ticks = None;
@@ -1097,6 +1109,10 @@ impl LeftoversModel {
             self.rescan_ticks = Some(self.chosen().map(|i| i.candidate_id).collect());
             self.rescan_ids = Some(self.items.iter().map(|i| i.candidate_id).collect());
         } else {
+            self.program_id = match &target {
+                ScanTarget::Stored(id) => Some(id.clone()),
+                ScanTarget::Session(_) => None,
+            };
             self.rescan_ticks = None;
             self.rescan_ids = None;
         }
@@ -2099,6 +2115,7 @@ impl LeftoversModel {
     /// Sample rows for `--sample` and the Settings preview; `count` above zero loads the bench's
     /// fixture of that many items instead (the launch bench's S3 timer).
     pub fn load_sample(&mut self, name: &str, count: usize) {
+        self.program_id = None;
         self.program_name = name.into();
         self.is_sample = true;
         let label = self.options.describe_label;

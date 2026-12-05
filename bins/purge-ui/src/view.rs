@@ -413,6 +413,8 @@ pub struct View {
     pub left_area: Rect,
     pub left_content: f32,
     pub reveal_leftover: Option<purge_rpc::methods::CandidateRef>,
+    /// A search result to reveal once the Programs list has its new layout.
+    pub reveal_program: Option<purge_model::ProgramId>,
     /// A page's own scroll (Settings, History's detail), by page.
     pub page_scroll: SmoothScroll,
     pub page_area: Rect,
@@ -569,6 +571,7 @@ impl View {
             left_area: Rect::default(),
             left_content: 0.0,
             reveal_leftover: None,
+            reveal_program: None,
             page_scroll: SmoothScroll::new(),
             items_revealed: None,
             run: RunStamps::new(),

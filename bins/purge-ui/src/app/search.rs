@@ -1,7 +1,6 @@
 use super::*;
 use crate::search_bar::{AUTHOR, CLEAR, FIELD, SCAN_FOLDER, Target};
 use mdshared_ui::search::{Found, Outcome};
-use purge_rpc::casefold::eq_ignore_case;
 use purge_ui_model::leftovers::LeftoversPhase;
 
 pub(super) fn describe(row: &Found) -> String {
@@ -100,7 +99,7 @@ impl PurgeApp {
         }
     }
 
-    pub(super) fn title_search_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+    pub(crate) fn title_search_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
         let Some(area) = self
             .view
             .title_search
@@ -224,9 +223,12 @@ impl PurgeApp {
     }
 
     pub(super) fn clear_recent_searches(&mut self, cx: &mut Cx<'_, ()>) {
-        self.view.title_search.recent.clear();
-        self.store.save_recent_searches(&[]);
-        self.toast(cx, "Recent searches cleared.");
+        if self.store.save_recent_searches(&[]) {
+            self.view.title_search.recent.clear();
+            self.toast(cx, "Recent searches cleared.");
+        } else {
+            self.toast(cx, "Could not clear recent searches.");
+        }
     }
 
     fn run_search_result(&mut self, cx: &mut Cx<'_, ()>, found: u32, action: u32) {
@@ -263,33 +265,41 @@ impl PurgeApp {
                 self.focus.focus(nav_id(Dest::Settings));
             }
             Target::Program(program) => {
-                self.go(Page::Programs);
-                if action == 3 {
-                    self.view.footprint = false;
-                    let requests = self.model.programs.page.reveal(&program);
-                    self.model.programs.take(requests);
-                    let query = &self.model.programs.query;
-                    self.view.search.set_text(query);
-                    if let Some(row) = self.model.programs.row_of(&program) {
-                        self.view.list.jump_reveal(row);
-                    }
-                    self.focus.focus(LIST);
-                }
-                self.model.programs.inspect(&program);
                 // "Scan leftovers": the open review when it is this program's (mockup rev 4
                 // `go|Uninstall|Leftovers review`), otherwise the forced scan behind its
                 // acknowledgement ("Force remove…", `needScan`), which ticks nothing.
                 let reviewed = self.model.flow.leftovers.phase() == LeftoversPhase::Review
-                    && self.model.programs.all.iter().any(|p| {
-                        p.id == program
-                            && eq_ignore_case(&p.name, self.model.flow.leftovers.program_name())
-                    });
-                match action {
-                    0 => self.ask_uninstall_shown(cx),
-                    1 if reviewed => self.go(Page::Leftovers),
-                    1 => self.ask_force(cx, false),
-                    2 => self.activate(cx, id("DFolderButton")),
-                    _ => {}
+                    && self.model.flow.leftovers.program_id() == Some(&program);
+                if action == 1 && reviewed {
+                    self.go(Page::Leftovers);
+                } else {
+                    self.go(Page::Programs);
+                    let programs = &mut self.model.programs;
+                    if action == 3 {
+                        self.view.footprint = false;
+                        programs.commit_sel();
+                        let was_filtered = !programs.query.is_empty();
+                        let requests = programs.page.make_visible(&program);
+                        programs.take(requests);
+                        if was_filtered && programs.query.is_empty() {
+                            self.view.search.clear();
+                        }
+                        self.view.reveal_program = Some(program.clone());
+                        self.focus.focus(LIST);
+                    }
+                    programs.inspect(&program);
+                    if programs.page.current() == Some(&program) {
+                        match action {
+                            0 => self.ask_uninstall_shown(cx),
+                            1 => self.ask_force(cx, false),
+                            2 => {
+                                if let Some(link) = &mut self.link {
+                                    link.open_program_folder(program);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Target::Leftover(candidate) => {

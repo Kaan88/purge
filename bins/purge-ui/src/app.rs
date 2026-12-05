@@ -931,6 +931,17 @@ impl PurgeApp {
     /// "Browse…" of the folder dialog: the Windows folder dialog, off the UI thread; its answer
     /// comes back through [`Self::take_picked_folder`].
     fn browse_folder(&mut self, cx: &mut Cx<'_, ()>) {
+        if self.scripted {
+            self.note = if self.picking_for_intake {
+                "intake folder picker"
+            } else {
+                "force folder picker"
+            }
+            .into();
+            // The walk cancels the picker without opening a native window.
+            self.picking_for_intake = false;
+            return;
+        }
         let proxy = cx.proxy();
         let slot = self.picked_folder.clone();
         let started = platform::pick_folder_async(None, move |picked| {
@@ -1103,6 +1114,7 @@ impl PurgeApp {
             // UI-PAGES2: History's and Quarantine's lists scroll with it too.
             self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.reveal_leftover = None;
+            self.view.reveal_program = None;
             self.view.assist.edit(screens::assist::KEY).field.clear();
             self.model.assist.scroll_to_settings = false;
         }
@@ -1116,7 +1128,10 @@ impl PurgeApp {
 
     /// The details pane's Uninstall: the program the pane shows, not the ticked set.
     fn ask_uninstall_shown(&mut self, cx: &mut Cx<'_, ()>) {
-        if let Err(said) = self.model.ask_uninstall(true) {
+        let page = &self.model.programs.page;
+        if let Some(reason) = page.current().and_then(|id| page.no_uninstaller(id)) {
+            self.toast(cx, reason);
+        } else if let Err(said) = self.model.ask_uninstall(true) {
             self.toast(cx, &said);
         }
     }
@@ -3756,6 +3771,7 @@ impl App for PurgeApp {
             proxy.send(());
         });
         link.broker.consent = self.broker_consent;
+        link.scripted = self.scripted;
         link.start(&self.source);
         self.link = Some(link);
         self.view.blink = platform::caret_blink_time();

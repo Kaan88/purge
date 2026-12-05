@@ -697,6 +697,11 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     v.list.row_h = ROW_H;
     v.list.count = count;
     v.list.lead = lead;
+    if let Some(id) = v.reveal_program.take()
+        && let Some(row) = pr.row_of(&id)
+    {
+        v.list.jump_reveal(row);
+    }
     let content = lead + count as f32 * ROW_H + empty_h;
     let off = v
         .list

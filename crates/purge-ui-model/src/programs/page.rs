@@ -117,10 +117,16 @@ impl Filters {
     }
 
     fn passes(self, r: &ProgramRow) -> bool {
-        (!self.only_leftovers
-            || matches!(r.verdict(), ForecastVerdict::Some | ForecastVerdict::Large))
-            && (!self.only_per_user || r.entry().entry.scope == InstallScope::User)
-            && (!self.only_32 || r.entry().entry.view == View::K32)
+        self == self.for_row(r)
+    }
+
+    fn for_row(self, r: &ProgramRow) -> Self {
+        Self {
+            only_leftovers: self.only_leftovers
+                && matches!(r.verdict(), ForecastVerdict::Some | ForecastVerdict::Large),
+            only_per_user: self.only_per_user && r.entry().entry.scope == InstallScope::User,
+            only_32: self.only_32 && r.entry().entry.view == View::K32,
+        }
     }
 }
 
@@ -1296,6 +1302,33 @@ impl ProgramsModel {
         self.filters = Filters::default();
         self.query.clear();
         self.tab = ProgramTab::Apps;
+        self.refresh();
+        self.take()
+    }
+
+    /// Makes a program visible in the list, keeping every filter it passes.
+    pub fn make_visible(&mut self, id: &ProgramId) -> Vec<ProgramsRequest> {
+        if self.shown.contains(id) {
+            return vec![];
+        }
+        let Some(row) = self.row(id) else {
+            return vec![];
+        };
+        let tab = if row.in_tab(self.tab) {
+            self.tab
+        } else if row.is_app() {
+            ProgramTab::Apps
+        } else if row.is_component() {
+            ProgramTab::Components
+        } else {
+            ProgramTab::Unnamed
+        };
+        let clear_query = !row.matches(&self.query);
+        self.filters = self.filters.for_row(row);
+        self.tab = tab;
+        if clear_query {
+            self.query.clear();
+        }
         self.refresh();
         self.take()
     }
