@@ -19,7 +19,18 @@
 //! This file is the user's to write, so nothing in it is more than a start value of a choice the
 //! window offers anyway, and it reaches the broker only through the typed request fields.
 
-use std::path::PathBuf;
+mod assistant_dir;
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use purge_ui_model::assist::AssistSettings;
+use sha2::{Digest, Sha256};
 
 use mdshared_app::settings;
 use mdshared_ui::window_state::WindowState;
@@ -412,8 +423,10 @@ pub fn window_of(text: &str) -> Option<WindowState> {
 }
 
 /// Where the settings live, and whether they may be written.
+#[derive(Clone)]
 pub struct Store {
     path: Option<PathBuf>,
+    assistant: Arc<Mutex<Option<Arc<AssistantRoot>>>>,
     writable: bool,
     /// The window's place, as read and as last saved: written with every save.
     window: Option<WindowState>,
@@ -428,6 +441,340 @@ pub(crate) fn recent_search_text(text: &str) -> &str {
         None => text,
     }
 }
+
+const ASSISTANT_FILE: &str = "assistant-settings.json";
+
+/// The directory pinned for an Assistant settings transaction.
+#[derive(Debug)]
+pub struct AssistantRoot {
+    configured: PathBuf,
+    dir: assistant_dir::Directory,
+    binding: String,
+    work: assistant_dir::Directory,
+    work_binding: String,
+    replaced: AtomicBool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetTarget {
+    binding: String,
+    digest: [u8; 32],
+}
+
+#[derive(Debug)]
+pub enum AssistantFolderUnavailable {
+    Access,
+    Replaced,
+}
+
+impl AssistantFolderUnavailable {
+    pub fn message(&self) -> &'static str {
+        use purge_ui_model::assist::text;
+        match self {
+            Self::Access => text::SETTINGS_DIRECTORY_UNAVAILABLE,
+            Self::Replaced => text::SETTINGS_DIRECTORY_REPLACED,
+        }
+    }
+
+    pub fn from_error(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    fn error(self) -> io::Error {
+        io::Error::other(self)
+    }
+}
+
+impl std::fmt::Display for AssistantFolderUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for AssistantFolderUnavailable {}
+
+/// The permanent sidecar lock and directory handle share the transaction's lifetime.
+pub struct AssistantLease {
+    root: Arc<AssistantRoot>,
+    _lock: std::fs::File,
+}
+
+impl std::ops::Deref for AssistantLease {
+    type Target = AssistantRoot;
+
+    fn deref(&self) -> &AssistantRoot {
+        &self.root
+    }
+}
+
+impl AssistantLease {
+    pub fn directory(&self) -> Arc<AssistantRoot> {
+        self.root.clone()
+    }
+}
+
+impl AssistantRoot {
+    fn open(path: &Path) -> io::Result<Self> {
+        let dir = assistant_dir::Directory::open(path)?;
+        let binding = dir.binding()?;
+        let work = dir.child(true)?;
+        let work_binding = work.binding()?;
+        Ok(Self {
+            configured: path.to_owned(),
+            dir,
+            binding,
+            work,
+            work_binding,
+            replaced: AtomicBool::new(false),
+        })
+    }
+
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    /// Resolve the configured path to detect a retarget. All actual file I/O uses the pinned
+    /// handle so a later rename cannot direct it into a different profile.
+    pub fn check_current(&self) -> io::Result<()> {
+        if self.replaced.load(Ordering::Acquire) {
+            return Err(AssistantFolderUnavailable::Replaced.error());
+        }
+        let matches = (|| -> io::Result<bool> {
+            let resolved = assistant_dir::Directory::open(&self.configured)?;
+            Ok(resolved.binding()? == self.binding
+                && resolved.child(false)?.binding()? == self.work_binding)
+        })();
+        if matches!(matches, Ok(false)) {
+            self.replaced.store(true, Ordering::Release);
+        }
+        if self.replaced.load(Ordering::Acquire) {
+            Err(AssistantFolderUnavailable::Replaced.error())
+        } else {
+            matches
+                .map(|_| ())
+                .map_err(|_| AssistantFolderUnavailable::Access.error())
+        }
+    }
+
+    pub fn read(&self) -> io::Result<AssistSettings> {
+        Ok(self.read_saved()?.unwrap_or_else(|| {
+            let mut absent = AssistSettings::default();
+            absent.mark_absent(self.binding());
+            absent
+        }))
+    }
+
+    pub fn read_saved(&self) -> io::Result<Option<AssistSettings>> {
+        self.check_current()?;
+        let mut file = match self.dir.read(ASSISTANT_FILE) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let invalid = |source| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                InvalidAssistantSettings {
+                    source,
+                    target: self.reset_identity(&bytes),
+                },
+            )
+        };
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("preview");
+        }
+        let mut assistant: AssistSettings = serde_json::from_value(value).map_err(invalid)?;
+        assistant.mark_persisted(Sha256::digest(&bytes).into(), self.binding());
+        Ok(Some(assistant))
+    }
+
+    pub fn save(&self, assistant: &mut AssistSettings) -> io::Result<()> {
+        self.check_current()?;
+        let bytes = serde_json::to_vec_pretty(assistant)?;
+        let nonce = purge_win::os::random_u64().map_err(io::Error::other)?;
+        let mut file = self
+            .dir
+            .create(&format!("assistant-settings-{nonce:016x}.tmp"))?;
+        let write = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                self.check_current()?;
+                match self.dir.replace(&file, ASSISTANT_FILE) {
+                    Err(error)
+                        if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    result => return result,
+                }
+            }
+        })();
+        if write.is_err() {
+            let _ = assistant_dir::delete(&file);
+        }
+        write?;
+        assistant.mark_persisted(Sha256::digest(&bytes).into(), self.binding());
+        Ok(())
+    }
+
+    pub fn remove_legacy_credential_journal(&self) -> io::Result<()> {
+        self.check_current()?;
+        self.dir.remove("assistant-credential-retirements.json")
+    }
+
+    pub fn clean_settings_temps(&self) -> io::Result<()> {
+        self.check_current()?;
+        for name in self.dir.settings_temps()? {
+            self.check_current()?;
+            self.dir.remove(&name)?;
+        }
+        Ok(())
+    }
+
+    pub fn bridge_lock(&self) -> io::Result<std::fs::File> {
+        self.check_current()?;
+        self.work.bridge_lock()
+    }
+
+    pub fn has_bridge(&self) -> bool {
+        self.work.read(purge_rpc::assist::BRIDGE_FILE).is_ok()
+    }
+
+    pub fn publish_bridge(&self, staging: &str, bytes: &[u8]) -> io::Result<()> {
+        self.check_current()?;
+        let file = self.work.create_private(staging)?;
+        self.publish_work(file, purge_rpc::assist::BRIDGE_FILE, bytes)
+    }
+
+    pub fn remove_bridge(&self) -> io::Result<()> {
+        // The lease owner can clear its own descriptor even if the configured alias moved.
+        self.work.remove(purge_rpc::assist::BRIDGE_FILE)
+    }
+
+    fn publish_work(&self, mut file: std::fs::File, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let result = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| self.check_current())
+            .and_then(|()| self.work.replace(&file, name));
+        if result.is_err() {
+            let _ = assistant_dir::delete(&file);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub fn reset_target(&self) -> io::Result<Option<ResetTarget>> {
+        match self.read_saved() {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                Ok(ResetTarget::from_error(&error).cloned())
+            }
+            Err(error) => Err(error),
+            Ok(_) => Ok(None),
+        }
+    }
+
+    pub fn backup_bad_assistant_settings(&self, expected: &ResetTarget) -> io::Result<Option<u64>> {
+        self.check_current()?;
+        let nonce = purge_win::os::random_u64().map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        self.dir.read(ASSISTANT_FILE)?.read_to_end(&mut bytes)?;
+        let actual = self.reset_identity(&bytes);
+        if &actual != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.check_current()?;
+        let mut target = self
+            .dir
+            .create(&format!("assistant-settings.invalid-{nonce:016x}.json"))?;
+        target.write_all(&bytes)?;
+        target.sync_all()?;
+        let value: Result<serde_json::Value, _> = serde_json::from_slice(&bytes);
+        Ok(value.ok().and_then(|value| {
+            if value.get("credential_binding")?.as_str()? == self.binding() {
+                value.get("credential_profile")?.as_u64()
+            } else {
+                None
+            }
+        }))
+    }
+
+    fn reset_identity(&self, bytes: &[u8]) -> ResetTarget {
+        ResetTarget {
+            binding: self.binding.clone(),
+            digest: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
+impl ResetTarget {
+    pub fn from_error(error: &io::Error) -> Option<&Self> {
+        Some(
+            &error
+                .get_ref()?
+                .downcast_ref::<InvalidAssistantSettings>()?
+                .target,
+        )
+    }
+}
+
+fn file_name(path: &Path) -> io::Result<&str> {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+impl purge_assist::OutboxFiles for AssistantRoot {
+    fn check_current(&self) -> io::Result<()> {
+        AssistantRoot::check_current(self)
+    }
+
+    fn open_lock(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.check_current()?;
+        self.work.lock_file(file_name(path)?)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.check_current()?;
+        self.work.read(file_name(path)?)
+    }
+
+    fn open_append(&self, path: &Path) -> io::Result<std::fs::File> {
+        self.check_current()?;
+        self.work.append(file_name(path)?)
+    }
+
+    fn replace(&self, tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.remove(tmp)?;
+        let staged = self.work.create(file_name(tmp)?)?;
+        self.publish_work(staged, file_name(path)?, bytes)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.check_current()?;
+        self.work.remove(file_name(path)?)
+    }
+}
+
+#[derive(Debug)]
+struct InvalidAssistantSettings {
+    source: serde_json::Error,
+    target: ResetTarget,
+}
+
+impl std::fmt::Display for InvalidAssistantSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for InvalidAssistantSettings {}
 
 impl Store {
     pub fn load_recent_searches(&self) -> Vec<String> {
@@ -471,40 +818,103 @@ impl Store {
         }
     }
 
-    pub fn load_assistant(&self) -> purge_ui_model::assist::AssistSettings {
-        self.path
-            .as_ref()
-            .and_then(|p| {
-                settings::read_patiently(&p.with_file_name("assistant-settings.json"))
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|text| {
-                let mut settings: serde_json::Value = serde_json::from_str(&text).ok()?;
-                // M6's first settings writer saved a preview flag. Preview is now unconditional.
-                settings.as_object_mut()?.remove("preview");
-                serde_json::from_value(settings).ok()
-            })
-            .unwrap_or_default()
+    #[cfg(test)]
+    pub fn load_assistant(&self) -> AssistSettings {
+        self.read_assistant().unwrap_or_default()
     }
 
-    pub fn save_assistant(
-        &self,
-        assistant: &purge_ui_model::assist::AssistSettings,
-    ) -> Result<(), String> {
-        if let Some(path) = self.writable_path() {
-            let path = path.with_file_name("assistant-settings.json");
-            // As with the rest of Settings, do not replace an unreadable file.
-            settings::read_patiently(&path).map_err(|e| e.to_string())?;
-            let text = serde_json::to_string_pretty(assistant).map_err(|e| e.to_string())?;
-            settings::write_atomic(&path, &text).map_err(|e| e.to_string())?;
-        }
-        Ok(())
+    pub fn read_assistant(&self) -> io::Result<AssistSettings> {
+        self.assistant_directory()?.read()
     }
+
+    pub fn assistant_directory(&self) -> io::Result<Arc<AssistantRoot>> {
+        let mut pinned = self
+            .assistant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(root) = pinned.as_ref() {
+            return Ok(root.clone());
+        }
+        let opened = (|| {
+            let path = self
+                .path
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|_| self.writable)
+                .ok_or_else(|| AssistantFolderUnavailable::Access.error())?;
+            std::fs::create_dir_all(path)?;
+            AssistantRoot::open(path)
+        })();
+        match opened {
+            Ok(root) => {
+                let root = Arc::new(root);
+                *pinned = Some(root.clone());
+                Ok(root)
+            }
+            Err(error) => {
+                eprintln!("Purge: could not open the Assistant data directory ({error})");
+                Err(AssistantFolderUnavailable::Access.error())
+            }
+        }
+    }
+
+    pub fn pinned_assistant_directory(&self) -> Option<Arc<AssistantRoot>> {
+        self.assistant
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn assistant_lock(&self, exclusive: bool) -> io::Result<AssistantLease> {
+        self.assistant_lock_for(exclusive, Duration::from_secs(2))
+    }
+
+    pub fn assistant_lock_for(
+        &self,
+        exclusive: bool,
+        timeout: Duration,
+    ) -> io::Result<AssistantLease> {
+        let root = self.assistant_directory()?;
+        root.check_current()?;
+        let lock = root.dir.lock_file("assistant-settings.lock")?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let result = if exclusive {
+                lock.try_lock()
+            } else {
+                lock.try_lock_shared()
+            };
+            match result {
+                Ok(()) => {
+                    root.check_current()?;
+                    return Ok(AssistantLease { root, _lock: lock });
+                }
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn assistant_binding(&self) -> io::Result<String> {
+        Ok(self.assistant_directory()?.binding.clone())
+    }
+
+    #[cfg(test)]
+    pub fn save_assistant(&self, assistant: &AssistSettings) -> io::Result<()> {
+        self.assistant_directory()?.save(&mut assistant.clone())
+    }
+
     /// `%LOCALAPPDATA%\Purge\ui-settings.ini`.
     pub fn user() -> Store {
         Store {
             path: settings::data_dir("Purge").map(|d| d.join("ui-settings.ini")),
+            assistant: Arc::default(),
             writable: true,
             window: None,
         }
@@ -514,6 +924,7 @@ impl Store {
     pub fn none() -> Store {
         Store {
             path: None,
+            assistant: Arc::default(),
             writable: false,
             window: None,
         }
@@ -524,6 +935,7 @@ impl Store {
     pub fn at(path: PathBuf) -> Store {
         Store {
             path: Some(path),
+            assistant: Arc::default(),
             writable: true,
             window: None,
         }

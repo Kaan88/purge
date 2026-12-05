@@ -31,10 +31,13 @@ pub const KEY_LABEL: &str = "API key";
 pub const KEY_SAVE: &str = "Save";
 pub const KEY_REMOVE: &str = "Remove";
 pub const KEY_SAVED: &str = "A key is saved in Windows Credential Manager.";
+pub const KEY_REENTER_PROFILE: &str = "Enter the API key again for this Purge profile.";
+pub const KEY_FORGET_PROFILE: &str = "Forget key for this profile";
+pub const KEY_LEGACY_GUIDANCE: &str = "Forgetting leaves the stored credential in place. To remove it, open Credential Manager > Windows Credentials and look for its entry starting with Purge/assistant/.";
 pub const KEY_NONE: &str = "No key saved.";
 pub const TEST_BUTTON: &str = "Test";
 pub const PREVIEW_SWITCH: &str = "Show me what will be sent, every time";
-pub const OPEN_OUTBOX: &str = "See what was sent";
+pub const OPEN_OUTBOX: &str = "Request history";
 pub const COPY_MCP_CONFIG: &str = "Copy MCP config";
 pub const NO_CLIENT: &str = "No client connected";
 pub const CLIENT_CONNECTED: &str = "A client is connected";
@@ -60,9 +63,48 @@ pub const KEY_REMOVE_FAILED: &str =
 pub const CONFIRM_CLI_PATH: &str = "Confirm the program path by saving this service.";
 pub const CLI_NOT_ON_PATH: &str = "Purge did not find the program on PATH.";
 pub const SAVE_SETTINGS_FAILED: &str = "Purge could not save the assistant settings.";
+pub const SAVING_SETTINGS: &str = "Saving assistant settings…";
+pub const SAVING_BEFORE_CLOSE: &str = "Finishing Assistant changes before closing…";
+pub const SHUTDOWN_TITLE: &str = "Close Purge?";
+pub const STILL_SAVING_SETTINGS: &str = "Still saving assistant settings…";
+pub const STILL_CLEARING_HISTORY: &str = "Still clearing request history…";
+pub const STILL_SAVING_AND_CLEARING: &str =
+    "Still saving assistant settings and clearing request history…";
+pub const SHUTDOWN_CHANGES_FINISHED: &str = "Assistant changes have finished.";
+pub const CLOSE_ANYWAY: &str = "Close anyway";
+pub const KEEP_OPEN: &str = "Keep open";
+pub const SAVE_LOCK_BUSY: &str =
+    "An assistant request is running in another Purge window. Try saving again when it finishes.";
+pub const SETTINGS_UNREADABLE: &str =
+    "Assistant settings could not be read. Reset them to set up the Assistant again.";
+pub const SETTINGS_DIRECTORY_UNAVAILABLE: &str =
+    "Purge could not access the Assistant settings folder. Restore access and try again.";
+pub const SETTINGS_DIRECTORY_REPLACED: &str =
+    "The Assistant settings folder was replaced while Purge was running. Restart Purge to use it.";
+pub const RESET_SETTINGS_CHANGED: &str =
+    "The unreadable Assistant settings changed. Open Reset again to review the current file.";
+pub const RESET_SETTINGS: &str = "Reset Assistant settings";
+pub const RESET_SETTINGS_TITLE: &str = "Reset Assistant settings?";
+pub const RESET_SETTINGS_DETAIL: &str = "Purge will back up the unreadable settings file and start with the Assistant off. If Purge can identify this profile, Reset deletes its saved Assistant keys. The backup cannot restore deleted keys.";
+pub const RESET_SETTINGS_FAILED: &str = "Purge could not back up and reset the Assistant settings.";
+pub const RESET_SETTINGS_DONE: &str = "Assistant settings reset. The backup is beside the settings file. Old keys may remain. To remove them manually, open Credential Manager > Windows Credentials and look for the old entries starting with Purge/assistant/.";
+pub const RESET_KEY_REMOVAL_PENDING: &str = "Assistant settings reset. Purge will retry removing its old keys. To remove remaining keys manually, open Credential Manager > Windows Credentials and look for the old entries starting with Purge/assistant/.";
+pub const KEY_REMOVAL_PENDING: &str =
+    "Assistant settings saved. Removing saved keys is pending and will retry later.";
+pub const SETTINGS_CHANGED_ELSEWHERE: &str =
+    "Assistant settings changed in another Purge window. Try again with the latest settings.";
+pub const DRAFT_KEY_CLEARED: &str = "The address changed. Enter the API key for this address.";
 
 pub fn test_answered(millis: u64) -> String {
     format!("Answered in {}.{} s", millis / 1000, (millis % 1000) / 100)
+}
+
+pub fn executable_checked(millis: u64) -> String {
+    format!(
+        "Executable check passed in {}.{} s",
+        millis / 1000,
+        (millis % 1000) / 100
+    )
 }
 
 // Address checks.
@@ -140,6 +182,12 @@ pub const FAILED_REDIRECT: &str =
 pub const FAILED_CONFIG: &str = "Purge could not use this setup. Check the service address, model and whether the model runs on this PC.";
 pub const FAILED_VIEW: &str = "Purge could not prepare the leftover list for this request.";
 pub const FAILED_OUTBOX: &str = "Purge could not write to the outbox. Nothing was sent.";
+pub const FAILED_OUTBOX_OUTCOME: &str =
+    "Purge attempted the request but could not save the outcome to request history.";
+pub const ANSWER_HISTORY_WARNING: &str =
+    "The answer arrived. Purge could not save its outcome to request history.";
+pub const PROPOSAL_AUDIT_FAILED: &str =
+    "Purge processed the proposal but could not save its outcome to request history.";
 pub const FAILED_CLI_MISSING: &str = "Purge could not find the program at the path in Settings.";
 pub const FAILED_CLI_REFUSED: &str =
     "Purge could not verify that this program can run with its tools disabled.";
@@ -151,6 +199,8 @@ pub const FAILED_SCAN_VIEW: &str =
 pub const FAILED_REFRESH: &str =
     "Purge could not refresh the leftover list. Check again to see the current list.";
 pub const FAILED_DRAFT_CHANGED: &str = "The request changed. Open a fresh preview.";
+pub const SETTINGS_READ_BUSY: &str =
+    "Another Purge window is updating Assistant settings. Try again in a moment.";
 
 pub const CLAUDE_TOOLS_NOT_LISTED: &str = "Claude did not list its tools at startup.";
 pub const CLAUDE_MCP_NOT_LISTED: &str = "Claude did not list its MCP servers at startup.";
@@ -257,15 +307,37 @@ pub fn test_title(service: &str) -> String {
 }
 
 pub const TEST_PREVIEW: &str = "Purge will ask for the service's model list. The request body is empty (0 bytes). No leftover list or question is included.";
+/// The draft discovery job could not start because another request is active.
+pub const CATALOGUE_BUSY: &str = "Wait for the current assistant request to finish, then retry.";
+/// The discovery worker could not start.
+pub const CATALOGUE_START_FAILED: &str = "Purge could not start model discovery.";
+/// The editor has no active link.
+pub const CATALOGUE_NO_LINK: &str =
+    "The assistant is unavailable. Reopen the editor and try again.";
+/// A discovery job stopped before producing a list.
+pub const CATALOGUE_STOPPED: &str = "Model discovery stopped.";
+/// Report the destination of a model discovery timeout.
+pub fn catalogue_timeout(address: &str) -> String {
+    format!("Model discovery timed out at {address}. Retry or enter a model ID.")
+}
+/// An authenticated catalogue request discloses the header without showing its value.
+pub const CATALOGUE_KEY: &str = "An API key will be attached in an HTTP header.";
+/// An unauthenticated catalogue request has no credential header.
+pub const CATALOGUE_NO_KEY: &str = "No API key will be attached.";
+/// Commands used by the local Claude compatibility check.
+pub const CLAUDE_CHECK_PREVIEW: &str = "Purge runs Claude locally with --help to check compatibility. Sign-in and model access remain untested.";
+/// Commands used by the local Codex compatibility check.
+pub const CODEX_CHECK_PREVIEW: &str = "Purge runs Codex locally with exec --help and features list. It lists features again with the required features disabled to verify those settings. Sign-in and model access remain untested.";
 pub const COPY_TEXT: &str = "Copy text";
 pub const CLOSE: &str = "Close";
-pub const OUTBOX_TITLE: &str = "Assistant outbox";
+pub const OUTBOX_TITLE: &str = "Request history";
 pub const OUTBOX_LIST: &str = "Assistant requests, newest first";
 pub const OUTBOX_EMPTY: &str = "There are no requests in the outbox.";
 pub const BACK_TO_REQUESTS: &str = "Back to requests";
-pub const CLEAR_OUTBOX: &str = "Clear outbox";
-pub const CLEAR_OUTBOX_TITLE: &str = "Clear the assistant outbox?";
-pub const CLEAR_OUTBOX_DETAIL: &str = "This removes Purge's local copies of the requests.";
+pub const CLEAR_OUTBOX: &str = "Clear local history";
+pub const CLEAR_OUTBOX_TITLE: &str = "Clear local request history?";
+pub const CLEAR_OUTBOX_DETAIL: &str =
+    "This removes Purge's local copies of the requests. A service can keep its own copies.";
 pub const OUTBOX_READ_FAILED: &str = "Purge could not read the assistant outbox.";
 pub const OUTBOX_CLEAR_FAILED: &str = "Purge could not clear the assistant outbox.";
 

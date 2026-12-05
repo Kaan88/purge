@@ -7,7 +7,7 @@ use mdshared_ui::gfx::Rect;
 use mdshared_ui::infobar::{self, Hit, InfoBar, InfoFill, Severity, draw_infobar_with};
 use purge_ui_model::info_bar::{InfoBar as ModelBar, Severity as ModelSeverity};
 
-use crate::ui::{Id, Role, Ui};
+use crate::ui::{Id, Role, Ui, within};
 
 /// The toolkit's severity for the model's.
 fn severity(s: ModelSeverity) -> Severity {
@@ -41,46 +41,50 @@ pub fn bar<A>(
     )
     .info_fill(InfoFill::Fixed)
     .closable(model.closable && close.is_some());
-    for (k, (_, label, _)) in actions.iter().enumerate() {
-        bar = bar.action(k as u32, *label);
+    for (k, (_, label, disabled_reason)) in actions.iter().enumerate() {
+        let k = k as u32;
+        bar = bar.action(k, *label);
+        bar.set_action_enabled(k, disabled_reason.is_none());
     }
     let h = bar.height(ui.p, w);
     let r = Rect::new(x, y, w, h);
     let label = format!("{} {}", model.title, model.message);
     ui.reg(host, r, Role::Text, label.trim(), false);
-    // The toolkit exposes only enabled button rectangles. Use their stable layout to
-    // register disabled buttons for accessibility before applying their drawing state.
-    let parts = bar.parts(ui.p, r);
     let mut look = infobar::Look {
         high_contrast: ui.hc,
         ..infobar::Look::default()
     };
-    for (k, ar) in &parts.actions {
-        let Some((aid, label, disabled_reason)) = actions.get(*k as usize) else {
+    for (k, (aid, label, disabled_reason)) in actions.iter().enumerate() {
+        let k = k as u32;
+        let Some(ar) = bar.action_rect(ui.p, r, k).map(|rect| within(rect, r)) else {
             continue;
         };
+        if ar.w <= 0.0 || ar.h <= 0.0 {
+            continue;
+        }
         if let Some(reason) = disabled_reason {
-            bar.set_action_enabled(*k, false);
             // Keep existing focus on this button so Enter cannot land on a neighbour.
             // Tab still passes it over while it is disabled.
             if ui.focus.is_focused(*aid) {
                 ui.focus.add_with(*aid, FocusOptions::no_tab_stop());
             }
-            ui.reg_disabled(*aid, *ar, Role::Button, &format!("{label}, {reason}"));
+            ui.reg_disabled(*aid, ar, Role::Button, &format!("{label}, {reason}"));
             continue;
         }
-        ui.reg(*aid, *ar, Role::Button, label, true);
+        ui.reg(*aid, ar, Role::Button, label, true);
         if ui.hot(*aid) {
-            look.hover = Some(Hit::Action(*k));
+            look.hover = Some(Hit::Action(k));
         }
         if ui.down(*aid) {
-            look.pressed = Some(Hit::Action(*k));
+            look.pressed = Some(Hit::Action(k));
         }
         if ui.ringed(*aid) {
-            look.focused = Some(Hit::Action(*k));
+            look.focused = Some(Hit::Action(k));
         }
     }
-    if let (Some(cid), Some(cr)) = (close, parts.close) {
+    if let Some(cid) = close
+        && let Some(cr) = bar.parts(ui.p, r).close
+    {
         ui.reg(cid, cr, Role::Button, "Close", true);
         if ui.hot(cid) {
             look.hover = Some(Hit::Close);

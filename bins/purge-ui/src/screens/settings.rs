@@ -160,18 +160,15 @@ fn quarantine_rows() -> Vec<Row> {
 }
 
 /// The request history's row: what it keeps, and the button that opens the same list as the
-/// assistant's "See what was sent".
+/// assistant's "Request history".
 fn request_history_rows() -> Vec<Row> {
     let cap = purge_assist::MAX_OUTBOX_BYTES / (1024 * 1024);
     vec![Row {
         title: "Request history",
         detail: format!(
-            "Purge's local copies of every request the assistant sent, kept up to {cap} MiB, the oldest dropped first."
+            "Purge records requests before attempting delivery. It keeps up to {cap} MiB of local history."
         ),
-        control: Control::Button(
-            id("RequestHistoryButton"),
-            purge_ui_model::assist::text::OPEN_OUTBOX,
-        ),
+        control: Control::Button(id("RequestHistoryButton"), "View requests"),
     }]
 }
 
@@ -183,10 +180,9 @@ fn privacy_rows() -> Vec<Row> {
             control: Control::Button(id("ClearRecentSearches"), "Clear recent searches"),
         },
         Row {
-            title: "Send nothing",
-            detail: "Purge has no telemetry. The optional assistant asks before sending a request."
-                .into(),
-            control: Control::Locked(id("SendNothing"), true),
+            title: "Purge sends no telemetry",
+            detail: "You review each assistant request before sending.".into(),
+            control: Control::Facts(&[]),
         },
     ]
 }
@@ -554,7 +550,7 @@ fn part_h(ui: &mut Ui, m: &Model, v: &View, part: &Part, w: f32) -> f32 {
         Part::Rows(rows, _) => rows.iter().map(|r| row_h(ui, r, w)).sum(),
         Part::Records => records_height(ui, m, w),
         Part::Leftovers => keep_height(ui, m, w) + GAP + packs_height(ui, m, w),
-        Part::Assistant => super::assist::settings_height(&m.assist),
+        Part::Assistant => super::assist::settings_height(ui, m, v, w),
         Part::Keyboard => SHORTCUTS.len() as f32 * SHORTCUT_H + 12.0,
         Part::About => {
             let baseline = m.settings.facts.baseline.as_deref();

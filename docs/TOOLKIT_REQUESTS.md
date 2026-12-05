@@ -29,9 +29,13 @@ own and the section here gets the revision that closed it.
 | TK-19 | A rounded-square picture cell with an initial as fallback | Program icons in every list and header (plan steps 3 to 6) | **Merged** (PR #233), taken at `8c864dc`: every program tile is `display::draw_avatar_with` (`AvatarLook`, `Radius::Share(0.23)`, `initial`); an icon is a toolkit `Picture` per icon and drawn size, turned from BGRA once (`screens/programs.rs`) |
 | TK-20 | Stepper | Uninstall, the run (plan step 4) | **Merged at `d94c7f2`** (toolkit PR #237), **wired at `26d957a`** by step 4: the run's six stages are `stepper::layout` / `draw_animated` with `Words::ENGLISH`, `item_label` and `status_text` (as `a11y::live_text`); Purge declares the list and its items itself (AutomationIds `StepperHost`, `Step_1`…) rather than `stepper::accessibility`, which numbers its items from 0 |
 | TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | **Merged** (PR #244), taken at `8c864dc`: the review's "Whole scan by evidence band" draws with `controls::stackbar` directly |
-| TK-22 | Timeline strip | History, Timeline (plan step 5) | **Taken at `8c864dc`** (toolkit PR #245). Column snapping taken at `34a3da2` (PR #272) |
+| TK-22 | Timeline strip | History, Timeline (plan step 5) | **Taken at `8c864dc`** (toolkit PR #245). Column snapping taken at `34a3da2` (PR #272) and finalized at `53e4009` (PRs #279, #284 and #286) |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | **Closed at `1992c25`** (TK-23 and its looks TK-23b): the title row's search is `search::Search` with `FramedField::with_round_ends` / `with_trailing_room`, `with_caps_headings` and a `Footer::shaded`; the command palette is gone (`bins/purge-ui/src/search_bar.rs`, `app/search.rs`). What it left open is under "Follow-ups at `1992c25`" (TK-23c to TK-23h) |
 | TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
+| TK-26 | Wipe a secret field's released text | Assistant service editor (plan step 7) | **Open at `1992c25`** |
+| TK-27 | Windowed layout of a single long line in `LongText` | Exact assistant and outside-client request previews | **Open at `1992c25`** |
+| TK-28 | A clipped input area for bounded multiline prompts | Inline Program and Leftovers composers | **Open at `1992c25`** |
+| TK-29 | Group headings in a hosted searchable combo | Assistant provider picker | **Open at `1992c25`**. Model selection uses the existing flat `ComboBox` |
 
 ### Follow-ups at `56dbab1`
 
@@ -117,11 +121,18 @@ something to live with the gap, the row says what (DECISIONS, UI step 6).
 
 | For | What | Why |
 |---|---|---|
-| TK-9, TK-25 | **Fixed Information fill on status badges.** Add an `InfoFill` option to `StatusBadge` so `draw_status_badge` can use the same fixed Information palette as `InfoBar`. Keep the accent fill as the default | History's Available badge draws its fixed fill, border, text and glyph with `severity_colors_with(.., InfoFill::Fixed)` in normal contrast, matching Quarantine's Restorable chip. It uses the toolkit for measuring and for high-contrast drawing |
-| TK-22 | **Settle after an input supersedes a wheel gesture.** Selection changes, handled navigation keys and point-count changes can clear the pending wheel start. If the new selection is already visible or no reveal is needed, `finish_wheel()` then returns false and the strip can stay between columns. Snap when superseding a wheel gesture, or expose a public `snap()` that settles without a pending wheel start | Purge uses the toolkit's wheel deadline and snapping API |
-| InfoBar | **Rectangles for disabled actions.** Expose the drawn action rectangles, including disabled actions, for accessibility bounds. Keep `parts` and hit targets limited to enabled actions | Purge reads the stable action rectangles before setting the disabled state so its screen-reader nodes keep their bounds |
+| TK-9, TK-25 | **Done at `53e4009`** (PRs #282 and #288). History's Available and Quarantine's Restorable use `StatusBadge::info_fill(InfoFill::Fixed)` | The History walk checks the fixed blue in light and dark with a custom accent |
+| TK-22 | **Done at `53e4009`** (PRs #279, #284 and #286). The toolkit settles superseded wheel gestures and preserves glide timing. Purge finishes each wheel notch immediately and touchpad gestures after 120 ms idle. `take_scrolled()` reports movement from toolkit calls only while snapping is enabled | The walks check the discrete target before the next frame and the precision target after idle at both sizes |
+| InfoBar | **Done at `53e4009`** (PR #283 and `09276e2`). `InfoBar::action_rect` gives the layout bounds for enabled and disabled actions, including `OVERFLOW_ID` when present. Purge intersects the result with the bar when registering its controls | The walk checks that disabled Review keeps its visible bounds and accessible busy reason |
 
-TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
+### Follow-ups at `53e4009`
+
+| For | What | Why |
+|---|---|---|
+| InfoBar | **Fable low R1.** Draw a keyboard focus ring on an action that becomes disabled while focused. The toolkit's disabled-action branch skips focus drawing | Quarantine's Review retains keyboard and accessible focus while busy and stays out of the Tab order. Its focus ring disappears until the action is enabled again |
+| Rule 5 | Update Purge's sibling revision in the toolkit's `docs/CATALOGUE.md` after the pin lands in `ui/rust` | Coordinator handoff for the catalogue pull request |
+
+TK-2 to TK-23 cover the shell and themes, Programs, Uninstall, History and search in plan order (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"). The Assistant's step 7 follow-ups are TK-26 to TK-29. TK-2 to TK-23 were checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later). File and line are at the pin unless a second number is given for main. Paths are under `crates/mdshared-ui/src/`.
 
 ## TK-1: draw with a fixed list of font files (review B1 of BROKER-CONSENT-UI)
 
@@ -954,7 +965,7 @@ In `controls::display` or a module `partsbar`: `Part { weight, fill, hatch: bool
 
 ## TK-22: Timeline strip
 
-For: History, Timeline (plan step 5). State: Taken at `8c864dc` (PR #245), with column snapping taken at `34a3da2` (PR #272).
+For: History, Timeline (plan step 5). State: Taken at `8c864dc` (PR #245), with column snapping taken at `34a3da2` (PR #272) and finalized at `53e4009` (PRs #279, #284 and #286).
 
 ### Why
 
@@ -1068,5 +1079,43 @@ Additive, either of:
 Toolkit PR #240, merged at `16a1a69` and in Purge's pin from `26d957a`. Taken: the builder `InfoBar::info_fill(InfoFill::Fixed)`
 on every bar Purge builds (a builder, not a field of `Look`: the toolkit's notes give why), and
 `severity_colors_with(severity, pal, hc, InfoFill::Fixed)` for Purge's own Information chips and the scan intake's
-notice. Not taken: nothing. A toolkit `StatusBadge` with `StatusTone::Info` keeps the tint (`status_colors` has no
-choice); Purge draws none, listed under "Follow-ups at `26d957a`".
+notice. At `53e4009`, History's Available and Quarantine's Restorable adopt the toolkit badge's fixed-fill opt-in.
+
+## TK-26: Wipe a secret field's released text
+
+For the Assistant service editor. State: **Open at `1992c25`**.
+
+`TextField::set_secret` masks the value, suppresses export and skips undo history.
+`TextField::clear` resets its String's length, so cleared bytes can remain in the
+allocation. Deletion, replacing a selection and dropping the field have the same gap.
+
+Wipe released bytes inside the toolkit's secret field on replace, delete, clear and
+drop. Include any transient edit buffer containing the value. Preserve IME masking,
+paste, pointer selection and ordinary field behaviour. Purge uses the existing masked
+field and clears it when the editor closes or leaves Settings. Credential Manager is
+the only persistent store for the key.
+
+## TK-27: Layout a long line in `LongText` without inserting breaks
+
+Exact request JSON can be one line up to the request size cap. LongText windows by paragraph
+at this pin. A paragraph that covers the entire request still needs to be shaped as a unit.
+Support bounded shaping for a long wrapping line. Keep source byte offsets for display,
+keyboard selection and copy. Purge currently inserts display-only breaks at 4096 bytes.
+The payload, Clipboard action and accessible body retain the original bytes.
+
+## TK-28: Separate the text area's bounds from its visible hit region
+
+`textarea::TextArea` at the pin already edits bounded multiline text with IME, menu, selection
+and keyboard routing. An inline prompt sits in a scrolled pane and can be partially visible.
+`Area` uses one rectangle for both content layout and host hit testing. Add a clipped hit region
+like `textfield::FieldArea` while keeping the full layout rectangle. Preserve drag and edge
+scroll when a held press leaves the visible portion. The inline composers retain their
+single-line fields until they can use that input contract.
+
+## TK-29: Add group headings to the hosted searchable combo
+
+`combo::ComboBox` at the pin already supplies the searchable model ID field, including whole
+field input and accessible options. Its suggestions form a flat list. `palette::Palette`
+supports named groups in its own modal layout. Add optional named groups to the hosted combo
+or a hosted choose-only variant so the provider picker can use the same field and menu routing
+with pinned group headings, skip-heading keyboard movement and grouped accessibility nodes.

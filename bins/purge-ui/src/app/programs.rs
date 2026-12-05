@@ -44,6 +44,7 @@ pub fn menu_author(kind: MenuKind) -> &'static str {
         MenuKind::PageMore => "CommandsMenu",
         MenuKind::DetailMore => "DMoreMenu",
         MenuKind::Filter => "FilterMenu",
+        MenuKind::AssistService(_) => "AssistServiceActions",
     }
 }
 
@@ -53,6 +54,7 @@ pub fn menu_label(kind: MenuKind) -> &'static str {
         MenuKind::PageMore => "More commands",
         MenuKind::DetailMore => "More actions",
         MenuKind::Filter => "Filter",
+        MenuKind::AssistService(_) => "Saved service actions",
     }
 }
 
@@ -180,6 +182,7 @@ impl PurgeApp {
             MenuKind::PageMore => screens::MORE,
             MenuKind::DetailMore => screens::DMORE,
             MenuKind::Filter => screens::FILTER,
+            MenuKind::AssistService(id) => Id("AssistServiceMenu", id),
         };
         let Some(at) = self.ctl(anchor).map(|c| c.rect) else {
             return;
@@ -253,6 +256,11 @@ impl PurgeApp {
                 );
                 v
             }
+            MenuKind::AssistService(_) => vec![
+                Item::new(1, "Edit…").icon(glyph::EDIT).into(),
+                Item::new(2, "Rename…").icon(glyph::EDIT).into(),
+                Item::new(3, "Remove…").icon(glyph::DELETE).sep().into(),
+            ],
         };
         let mut menu = Menu::new_marked(items, at.x, at.bottom() + 4.0, false)
             .around(at)
@@ -320,6 +328,12 @@ impl PurgeApp {
     /// A menu row was chosen.
     pub(crate) fn menu_chosen(&mut self, cx: &mut Cx<'_, ()>, kind: MenuKind, chosen: u32) {
         match (kind, chosen) {
+            (MenuKind::AssistService(id), 1 | 2) => {
+                self.edit_saved_service(purge_ui_model::assist::EndpointId(id), chosen == 2)
+            }
+            (MenuKind::AssistService(id), 3) => {
+                self.ask_remove_service(purge_ui_model::assist::EndpointId(id))
+            }
             (MenuKind::PageMore, item::FORCE_FOLDER) => self.ask_force(cx, true),
             (MenuKind::PageMore, item::REFRESH) => {
                 self.model.programs.command(ProgramCommand::Refresh)
@@ -420,13 +434,6 @@ impl PurgeApp {
                 if let Some(Key::Bar(name)) = self.key_of(cid) {
                     self.model.programs.attn_dismissed.push(name);
                 }
-            }
-            "AskWriteButton" => {
-                // The inline assistant's flow is plan step 7: this entry opens what there is.
-                self.toast(
-                    cx,
-                    "Ask about this program from the leftovers review for now.",
-                );
             }
             "Tile" | "ListItem" => {
                 if let Some(Key::Program(p)) = self.key_of(cid) {

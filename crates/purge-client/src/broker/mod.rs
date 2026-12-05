@@ -141,9 +141,17 @@ impl Announce {
 
     /// Hands the session out by running `deliver`, unless its link already ended (false, and
     /// `deliver` does not run). An end that comes meanwhile is announced after `deliver` returned.
-    fn hand_over(&self, deliver: impl FnOnce()) -> bool {
+    fn hand_over(&self, link_ended: impl FnOnce() -> bool, deliver: impl FnOnce()) -> bool {
         let mut phase = lock(&self.0);
         if *phase == Phase::Ended {
+            return false;
+        }
+        // The link records its closed reason before it invokes the close hook. Enforce that
+        // ordering even if the hook has yet to acquire this lock.
+        if link_ended() {
+            if *phase == Phase::Pending {
+                *phase = Phase::Ended;
+            }
             return false;
         }
         deliver();
@@ -281,7 +289,10 @@ impl BrokerClient {
     /// [`ClientEvent::BrokerLaunched`] there). Its [`ClientEvent::BrokerClosed`] can only come after.
     /// A session whose link already ended is not handed out: the error says why.
     pub(crate) fn hand_over(&self, deliver: impl FnOnce()) -> Result<(), HandshakeError> {
-        if self.announce.hand_over(deliver) {
+        if self
+            .announce
+            .hand_over(|| self.link.closed_reason().is_some(), deliver)
+        {
             Ok(())
         } else {
             Err(HandshakeError::Refused(ClientError::Link {

@@ -62,6 +62,8 @@ impl LeftoversModel {
             item.checked = false;
             if let Some(previous) = previous {
                 item.initially_ticked = previous.initially_ticked;
+                item.default_tick_withheld_on_rescan =
+                    previous.default_tick_withheld_on_rescan && item.preselected;
                 item.refused = previous.refused;
                 item.refusal_reason.clone_from(&previous.refusal_reason);
                 let lost_default_tick = previous.preselected && !item.preselected;

@@ -1178,7 +1178,8 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
         0.0
     };
     // Below 1160 of body the assistant takes the pane's place (Evidence / Assistant).
-    let show_details = !assist_on || w >= 1160.0;
+    let shared = assist_on && w < 1160.0;
+    let show_details = !shared;
     let list_and_detail = w - if assist_on { assist_w + GRID_GAP } else { 0.0 };
     let single = list_and_detail <= 640.0;
     let pane_w = if !show_details {
@@ -1210,8 +1211,23 @@ fn review(ui: &mut Ui, m: &Model, v: &mut View, area: Rect) {
         }
     }
     if assist_on {
-        let pane = Rect::new(right - assist_w, y, assist_w, bottom - y);
-        super::assist::pane(ui, m, v, pane, !show_details);
+        let x = right - assist_w;
+        let pane_y = if shared {
+            super::assist::tabs(
+                ui,
+                Rect::new(x, y, assist_w, BUTTON_H),
+                m.assist.evidence_tab,
+            );
+            y + BUTTON_H + 6.0
+        } else {
+            y
+        };
+        let pane = Rect::new(x, pane_y, assist_w, bottom - pane_y);
+        if shared && m.assist.evidence_tab {
+            evidence(ui, m, v, pane);
+        } else {
+            super::assist::pane(ui, m, v, pane);
+        }
     }
 }
 
@@ -1900,7 +1916,7 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         view.h,
     );
     let old = ui.clip(view);
-    ui.hit_clip = Some(view);
+    let first = ui.ctls.len();
     let top0 = r.y + 14.0;
     let mut y = top0 - off;
     ui.p.text(
@@ -2122,7 +2138,7 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     if is_file(kind) || d.can_keep {
         y += 26.0 + 12.0;
     }
-    // The assistant's entry for this item (step 7 keeps it as it is).
+    // Keep the question beside its evidence and outside the selection controls.
     if m.assist.pane.toggle_visible(&m.assist.settings)
         && let Some(candidate) = l.selected()
     {
@@ -2136,13 +2152,27 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 false,
             );
             y += h + 6.0;
+            let label = "Read assistant result";
+            let bw = ui.button_w(label, Some(glyph::SPARK));
+            ui.button(
+                id("AssistReadResult"),
+                Rect::new(x, y, bw, BUTTON_H),
+                label,
+                Style::Subtle,
+                Some(glyph::SPARK),
+                true,
+            );
+            y += BUTTON_H + 8.0;
         }
-        super::assist::ask_item(ui, m, x, y);
-        y += BUTTON_H + 8.0;
+        y += super::assist::ask_item(ui, m, v, Rect::new(x, y, w, 0.0), view);
     }
     ui.hit_clip = None;
     ui.p.restore(old);
     v.ev_content = y + off - top0 + 14.0;
+    super::reveal_ringed(ui, first, view, off, &mut v.ev_scroll, v.ev_content);
+    for c in &mut ui.ctls[first..] {
+        c.rect = within(c.rect, view);
+    }
     ui.scrollbar(
         Pane::Evidence,
         "leftovers-evidence-bar",

@@ -5,7 +5,10 @@ Nothing here is being worked on until the user says so. Newest first.
 
 ## Tick reasons review (2026-12-05)
 
-F2 and F6 from Fable’s review of `c6ad9393` are deferred. Their review notes are pending.
+- F2. An advertised-only remnant may still have AppID or TypeLib entries from an earlier install.
+  The advertised-only exemption releases those entries from the MSI ownership hold.
+- F6. MuiCache values still get the MSI ownership hold when the unreadable product is not
+  advertised-only.
 
 ## User findings 2026-12-04
 
@@ -103,6 +106,10 @@ Open items for History
 | Delete choice and focus | The choice is revealed after the sidebar reaches its settled width. The whole card fits inside the compact viewport. Buttons retain their natural widths and can use separate rows. The walk checks the full card bounds and samples the painted checkbox outline. The status strip reports the amount held for recovery. | `8c687a6d` |
 
 **Acceptance for step 7 (Assistant).**
+
+Group results under one card per request with task, destination/model, time and delivery
+stages. The review now labels each result with its originating provider and model. Request
+history persists delivery outcomes per attempt. Existing history can lack that outcome.
 
 7. The pane's checked places (`C:\Program Files\7Zip`, `HKLM\SOFTWARE\Classes\7Zip.Document`)
    are centred under left-aligned text; align them with the rest.
@@ -327,6 +334,12 @@ The real Claude and Codex executables each answered one short question through P
    DECISIONS row when it's done.
 2. **Trace-only rows keep their own tick.** Verified in step 8. The broker puts `NewScanner` on
    trace-only rows and the group box excludes them before inspection. See the batch outcome above.
+
+## Future (unlikely races, deferred by user 2026-12-05)
+
+- Guard against an external process restoring settings in the same directory during Reset or credential cleanup. Consider moving the verified file to its backup name, publishing defaults without replacement, and denying writes and deletion while checking live credentials.
+- At the bridge pipe, recheck revocation, deadline, shutdown, and connection state after validating the disk epoch.
+- Pin the MCP client's descriptor directory identity and refuse reconnection after a junction retarget.
 
 ## From 0.2.1 (2026-12-03)
 

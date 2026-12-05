@@ -79,7 +79,7 @@ fn anthropic(server: &Server, dir: &TempDir, model: &str) -> Assistant {
         ProviderConfig::Anthropic {
             endpoint: server.base().parse().unwrap(),
             model: model.into(),
-            key: Secret::new(KEY).unwrap(),
+            key: Some(Secret::new(KEY).unwrap()),
             effort: Effort::Medium,
         },
         Outbox::new(dir.0.join("outbox.jsonl")),
@@ -557,6 +557,42 @@ fn an_unwritable_outbox_sends_nothing() {
     assert_eq!(server.connections(), 0, "no connection was made");
 }
 
+#[test]
+fn the_guard_runs_after_the_intent_is_written_and_before_transport() {
+    let server = Server::start(vec![ollama_reply(&good_answer())]);
+    let dir = TempDir::new("approval-changed");
+    let assistant = ollama(&server, &dir);
+    let request = assistant.prepare(&Task::Review, &sample_view()).unwrap();
+    let result = assistant.send_guarded(&request, &Cancel::new(), || {
+        assert_eq!(
+            assistant.outbox().entries().unwrap()[0].body,
+            request.text()
+        );
+        Err::<(), _>(Failure::ApprovalChanged)
+    });
+    assert!(matches!(result, Err(Failure::ApprovalChanged)));
+    assert_eq!(server.connections(), 0);
+}
+
+#[test]
+fn an_answer_survives_failure_to_write_its_outcome() {
+    let server = Server::start(vec![ollama_reply(&good_answer())]);
+    let dir = TempDir::new("outcome-blocked");
+    let assistant = ollama(&server, &dir);
+    let request = assistant.prepare(&Task::Review, &sample_view()).unwrap();
+    let answer = assistant
+        .send_guarded(&request, &Cancel::new(), || {
+            // Replace the journal after the intent write. The final append will fail.
+            let journal = assistant.outbox().path().unwrap();
+            std::fs::remove_file(journal).unwrap();
+            std::fs::create_dir(journal).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(answer.out.advice.is_some());
+    assert!(answer.history_warning);
+}
+
 // ----- The fake and the one entry ------------------------------------------------------------------------
 
 fn fake(script: FakeScript, dir: &TempDir) -> Assistant {
@@ -697,7 +733,7 @@ fn config_debug_hides_keys() {
     let config = ProviderConfig::Anthropic {
         endpoint: ANTHROPIC_BASE.parse().unwrap(),
         model: DEFAULT_ANTHROPIC_MODEL.into(),
-        key: Secret::new(KEY).unwrap(),
+        key: Some(Secret::new(KEY).unwrap()),
         effort: Effort::High,
     };
     let text = format!("{config:?}");

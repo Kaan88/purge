@@ -190,6 +190,12 @@ pub struct Endpoint {
     pub model: String,
     /// Whether a key is saved for it in Credential Manager.
     pub has_key: bool,
+    /// The saved key version. Older settings with a saved key start at zero.
+    #[serde(default)]
+    pub key_generation: u64,
+    /// The immutable credential slot. Older services use their original credential name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
 }
 
 impl Endpoint {
@@ -220,6 +226,31 @@ impl Endpoint {
     /// Why the address cannot be used, or `None`.
     pub fn address_problem(&self) -> Option<&'static str> {
         address_problem(self.kind, &self.address)
+    }
+
+    /// Why the selected model cannot be used with this service.
+    pub fn model_problem(&self) -> Option<&'static str> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            return (!self.kind.is_cli()).then_some("Enter a model ID or load models.");
+        }
+        if model.chars().count() > purge_model::MAX_MODEL_CHARS
+            || model.starts_with('-')
+            || model
+                .chars()
+                .any(|c| c.is_whitespace() || purge_model::agent::is_hidden_char(c))
+        {
+            return Some("Enter a model ID without spaces or a leading dash.");
+        }
+        if self.kind == ProviderKind::Ollama
+            && model.rsplit_once(':').is_some_and(|(_, tag)| {
+                let tag = tag.to_ascii_lowercase();
+                tag == "cloud" || tag.ends_with("-cloud")
+            })
+        {
+            return Some("Choose an Ollama model that runs on this PC.");
+        }
+        None
     }
 }
 
@@ -320,6 +351,9 @@ pub fn address_problem(kind: ProviderKind, address: &str) -> Option<&'static str
     if plain && !is_local_address(address) {
         return Some(text::ADDRESS_PLAIN_ONLINE);
     }
+    if kind == ProviderKind::Ollama && !is_local_address(address) {
+        return Some("Use a loopback address for Ollama's native API.");
+    }
     None
 }
 
@@ -364,6 +398,16 @@ struct PendingConsent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AssistSettings {
+    revision: u64,
+    outside_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_profile: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_binding: Option<String>,
+    #[serde(skip)]
+    disk_digest: Option<[u8; 32]>,
+    #[serde(skip)]
+    directory_binding: Option<String>,
     mode: AssistMode,
     endpoints: Vec<Endpoint>,
     active: Option<EndpointId>,
@@ -374,16 +418,37 @@ pub struct AssistSettings {
     pending: Option<PendingConsent>,
 }
 
+/// A connection belongs to one enablement period in one settings profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideEpoch {
+    generation: u64,
+    profile: Option<u64>,
+    binding: Option<String>,
+    directory: Option<String>,
+    ownerless_digest: Option<[u8; 32]>,
+}
+
 impl Default for AssistSettings {
     fn default() -> Self {
         Self::new()
     }
 }
 
+/// The scoped slot name below the Credential Manager Assistant prefix.
+pub fn credential_slot_prefix(profile: u64) -> String {
+    format!("profile-{profile:016x}/slot-")
+}
+
 impl AssistSettings {
     /// Off, with no service saved.
     pub fn new() -> Self {
         Self {
+            revision: 0,
+            outside_generation: 0,
+            credential_profile: None,
+            credential_binding: None,
+            disk_digest: None,
+            directory_binding: None,
             mode: AssistMode::Off,
             endpoints: Vec::new(),
             active: None,
@@ -391,6 +456,100 @@ impl AssistSettings {
             client_consent: false,
             next_id: 1,
             pending: None,
+        }
+    }
+
+    /// The on-disk revision this snapshot was read from.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Advances this snapshot for an atomic write.
+    pub fn advance_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Identifies an uninterrupted period of outside-client enablement.
+    pub fn outside_generation(&self) -> u64 {
+        self.outside_generation
+    }
+
+    /// Identifies the current outside-client enablement and its settings owner.
+    pub fn outside_epoch(&self) -> OutsideEpoch {
+        OutsideEpoch {
+            generation: self.outside_generation,
+            profile: self.credential_profile,
+            binding: self.credential_binding.clone(),
+            directory: self.directory_binding.clone(),
+            ownerless_digest: self
+                .credential_profile
+                .is_none()
+                .then_some(self.disk_digest)
+                .flatten(),
+        }
+    }
+
+    /// The disk identity required for an edit to remain current.
+    pub fn same_revision(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.credential_profile == other.credential_profile
+            && self.credential_binding == other.credential_binding
+            && self.disk_digest == other.disk_digest
+            && self.directory_binding == other.directory_binding
+    }
+
+    /// Records the exact saved snapshot and limits key use to the resolved directory's slots.
+    pub fn mark_persisted(&mut self, digest: [u8; 32], directory: &str) {
+        self.disk_digest = Some(digest);
+        self.directory_binding = Some(directory.to_owned());
+        self.restrict_credential_slots(directory);
+    }
+
+    /// Records the directory checked when there was no settings file yet.
+    pub fn mark_absent(&mut self, directory: &str) {
+        self.directory_binding = Some(directory.to_owned());
+    }
+
+    /// The owner can only use or reconcile slots at the root that published it.
+    pub fn credential_profile(&self, binding: &str) -> Option<u64> {
+        self.credential_profile
+            .filter(|_| self.credential_binding.as_deref() == Some(binding))
+    }
+
+    /// Carries the same owner through settings changes, including Reset.
+    pub fn set_credential_profile(&mut self, id: u64, binding: String) {
+        self.credential_profile = Some(id);
+        self.credential_binding = Some(binding);
+    }
+
+    /// Keep the slot reference so the editor can explain why the key needs re-entry.
+    /// Services with the original unscoped credential name remain readable.
+    pub fn restrict_credential_slots(&mut self, binding: &str) {
+        let prefix = self.credential_profile(binding).map(credential_slot_prefix);
+        for endpoint in &mut self.endpoints {
+            if endpoint.credential_id.as_ref().is_some_and(|slot| {
+                prefix
+                    .as_ref()
+                    .is_none_or(|prefix| !slot.starts_with(prefix))
+            }) {
+                endpoint.has_key = false;
+            }
+        }
+    }
+
+    /// A reset starts a fresh settings and bridge epoch.
+    pub fn reset_at(revision: u64) -> Self {
+        Self {
+            revision,
+            outside_generation: revision,
+            ..Self::new()
+        }
+    }
+
+    /// Binds a replacement key to its new, never reused storage slot.
+    pub fn set_credential_id(&mut self, id: EndpointId, slot: String) {
+        if let Some(endpoint) = self.endpoints.iter_mut().find(|endpoint| endpoint.id == id) {
+            endpoint.credential_id = Some(slot);
         }
     }
 
@@ -418,6 +577,11 @@ impl AssistSettings {
     pub fn has_consent(&self, id: EndpointId) -> bool {
         self.endpoint(id)
             .is_some_and(|e| e.reach() == Reach::ThisPc || self.consents.contains(&e.consent_key()))
+    }
+
+    /// Require a fresh grant when an editor changes a service to this destination.
+    pub fn revoke_consent(&mut self, endpoint: &Endpoint) {
+        self.consents.remove(&endpoint.consent_key());
     }
 
     /// Whether the consent dialog is up.
@@ -453,6 +617,8 @@ impl AssistSettings {
             address: preset.address().into(),
             model: String::new(),
             has_key: false,
+            key_generation: 0,
+            credential_id: None,
         })
     }
 
@@ -467,6 +633,8 @@ impl AssistSettings {
             address: ANTHROPIC_ADDRESS.into(),
             model: DEFAULT_ANTHROPIC_MODEL.into(),
             has_key: false,
+            key_generation: 0,
+            credential_id: None,
         })
     }
 
@@ -481,6 +649,8 @@ impl AssistSettings {
             address: clip(address),
             model: clip(model),
             has_key: false,
+            key_generation: 0,
+            credential_id: None,
         })
     }
 
@@ -502,6 +672,8 @@ impl AssistSettings {
             address: String::new(),
             model: String::new(),
             has_key: false,
+            key_generation: 0,
+            credential_id: None,
         }))
     }
 
@@ -534,13 +706,17 @@ impl AssistSettings {
             return vec![SettingsEffect::Save];
         }
         *e = changed;
-        self.consents.remove(&old);
         if e.has_key {
             e.has_key = false;
+            e.credential_id = None;
+            e.key_generation = e.key_generation.wrapping_add(1);
             out.push(SettingsEffect::RemoveKey(id));
         }
         if in_use {
-            self.mode = AssistMode::Off;
+            self.apply_mode(AssistMode::Off);
+        }
+        if !self.endpoints.iter().any(|e| e.consent_key() == old) {
+            self.consents.remove(&old);
         }
         out.push(SettingsEffect::Save);
         out
@@ -580,6 +756,7 @@ impl AssistSettings {
     pub fn on_key_stored(&mut self, id: EndpointId) {
         if let Some(e) = self.endpoints.iter_mut().find(|e| e.id == id) {
             e.has_key = true;
+            e.key_generation = e.key_generation.wrapping_add(1);
         }
     }
 
@@ -588,6 +765,8 @@ impl AssistSettings {
         match self.endpoints.iter_mut().find(|e| e.id == id) {
             Some(e) if e.has_key => {
                 e.has_key = false;
+                e.credential_id = None;
+                e.key_generation = e.key_generation.wrapping_add(1);
                 vec![SettingsEffect::RemoveKey(id), SettingsEffect::Save]
             }
             _ => Vec::new(),
@@ -600,7 +779,10 @@ impl AssistSettings {
             return Vec::new();
         };
         let e = self.endpoints.remove(i);
-        self.consents.remove(&e.consent_key());
+        let key = e.consent_key();
+        if !self.endpoints.iter().any(|e| e.consent_key() == key) {
+            self.consents.remove(&key);
+        }
         let mut out = Vec::new();
         if e.has_key {
             out.push(SettingsEffect::RemoveKey(id));
@@ -608,7 +790,7 @@ impl AssistSettings {
         if self.active == Some(id) {
             self.active = None;
             if matches!(self.mode, AssistMode::Local | AssistMode::Online) {
-                self.mode = AssistMode::Off;
+                self.apply_mode(AssistMode::Off);
             }
         }
         out.push(SettingsEffect::Save);
@@ -632,7 +814,7 @@ impl AssistSettings {
         match mode {
             AssistMode::Off => {
                 self.pending = None;
-                self.mode = AssistMode::Off;
+                self.apply_mode(AssistMode::Off);
                 vec![SettingsEffect::Save]
             }
             AssistMode::OutsideClient => self.change(mode, None),
@@ -667,7 +849,7 @@ impl AssistSettings {
         };
         if consented {
             self.pending = None;
-            self.mode = mode;
+            self.apply_mode(mode);
             if endpoint.is_some() {
                 self.active = endpoint;
             }
@@ -684,6 +866,13 @@ impl AssistSettings {
             address: target.map(Endpoint::consent_key),
         });
         vec![SettingsEffect::AskConsent { service }]
+    }
+
+    fn apply_mode(&mut self, mode: AssistMode) {
+        if (self.mode == AssistMode::OutsideClient) != (mode == AssistMode::OutsideClient) {
+            self.outside_generation = self.outside_generation.wrapping_add(1);
+        }
+        self.mode = mode;
     }
 
     /// The consent dialog's answer. "Allow" records the consent for that address and applies the
@@ -735,7 +924,7 @@ impl AssistSettings {
                     && e.address_problem().is_none()
                     && self.has_consent(e.id)
                     && key_ok
-                    && (e.kind.is_cli() || !e.model.trim().is_empty());
+                    && e.model_problem().is_none();
                 ok.then(|| Ready {
                     endpoint: Some(e.clone()),
                     reach,

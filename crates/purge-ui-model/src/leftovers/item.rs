@@ -106,6 +106,8 @@ pub struct LeftoverItem {
     pub preselected: bool,
     /// Whether the page applied the initial tick after checking its own guards.
     pub(super) initially_ticked: bool,
+    /// The rescan restored review selections instead of applying this row's default tick.
+    pub(super) default_tick_withheld_on_rescan: bool,
     /// The user's (or Purge's) tick; only selectable rows may hold one.
     pub checked: bool,
     /// `plan.create` would not bind it; shown as "cannot be quarantined", unticked.
@@ -144,8 +146,11 @@ impl LeftoverItem {
                 &self.refusal_reason
             }];
         }
-        if self.initially_ticked && self.preselected {
+        if self.initially_ticked {
             return vec![text::INITIALLY_TICKED];
+        }
+        if self.default_tick_withheld_on_rescan {
+            return Vec::new();
         }
         let reasons: Vec<_> = self
             .warnings
@@ -190,6 +195,7 @@ impl LeftoverItem {
             warnings: row.warnings,
             preselected: row.preselected,
             initially_ticked: false,
+            default_tick_withheld_on_rescan: false,
             checked: row.preselected,
             candidate_id: row.candidate_id,
             display_name: row.display_name,
@@ -314,7 +320,11 @@ impl LeftoverItem {
             Cow::Borrowed(text::WHY_TIDY_UP)
         } else if let Some(blocker) = self.blockers.first() {
             Cow::Borrowed(blocker)
-        } else if let Some(warning) = self.warnings.first() {
+        } else if let Some(warning) = self
+            .warnings
+            .iter()
+            .find(|warning| !self.checked || warning.code != row_mark::PRESELECTION_REASON)
+        {
             Cow::Borrowed(&warning.message)
         } else if self.refused && !self.refusal_reason.is_empty() {
             Cow::Borrowed(&self.refusal_reason)
@@ -755,6 +765,7 @@ fn sample_item(
         },
         preselected,
         initially_ticked: false,
+        default_tick_withheld_on_rescan: false,
         checked: false,
         refused: false,
         refusal_reason: String::new(),

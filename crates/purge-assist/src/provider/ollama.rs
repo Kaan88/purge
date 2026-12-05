@@ -69,7 +69,7 @@ impl Provider for Ollama {
             &Request {
                 method: Method::Get,
                 endpoint: &self.endpoint,
-                path: "/api/tags",
+                path: crate::CatalogueRoute::Ollama.path(),
                 headers: &[],
                 body: &[],
             },
