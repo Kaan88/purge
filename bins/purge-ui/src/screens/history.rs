@@ -1181,7 +1181,7 @@ fn item_row(ui: &mut Ui, r: Rect, k: usize, item: &HistoryEntry) {
     let pal = ui.pal;
     let tid = Id("DItemTick", k as u32 + 1);
     let cy = r.y + 22.0;
-    let place = item.display_name.clone();
+    let place = item.display_name.as_str();
     ui.tick(
         tid,
         r.x + 14.0,
@@ -1191,6 +1191,9 @@ fn item_row(ui: &mut Ui, r: Rect, k: usize, item: &HistoryEntry) {
         &format!("{place}, {}", item.outcome_text),
     );
     ui.key(tid, Key::Op(item.op));
+    if !ui.visible(r) {
+        return;
+    }
     ui.p.icon(
         kind_glyph(item.source.kind),
         14.0,
@@ -1202,7 +1205,7 @@ fn item_row(ui: &mut Ui, r: Rect, k: usize, item: &HistoryEntry) {
     let tw = (r.w - 60.0 - 10.0).max(0.0);
     let (name, parent) = match place.rfind('\\') {
         Some(at) if at + 1 < place.len() => (&place[at + 1..], &place[..at]),
-        _ => (place.as_str(), item.kind_text),
+        _ => (place, item.kind_text),
     };
     let name = ui.p.elide(Face::Ui, 13.0, name, tw);
     ui.p.text(Face::Ui, 13.0, tx, cy - 8.0, &name, pal.text, tw);

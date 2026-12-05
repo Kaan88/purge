@@ -84,6 +84,11 @@ pub enum VaultChip {
 }
 
 impl VaultBatch {
+    /// The cleanup, date and state as a screen reader reads the row.
+    pub fn accessible_name(&self) -> String {
+        format!("{}, {}, {}", self.name, self.when, self.state)
+    }
+
     /// Whether a session's entry still holds something to put back: committed or partly undone,
     /// with backup bytes, and not every class purged. The same rule as History's "Undoable".
     pub fn holds(s: &SessionSummary) -> bool {

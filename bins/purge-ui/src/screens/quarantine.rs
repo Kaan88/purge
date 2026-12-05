@@ -444,12 +444,14 @@ fn batches(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
         .offset(ui.cx.anim(), "vault-scroll", content, view.h);
     let selected = q.selected_at();
     let first = ui.ctls.len();
+    let saved = ui.hit_clip.replace(view);
     let old = ui.clip(view);
     for i in 0..page.batches().len() {
         let row = Rect::new(view.x, view.y - off + i as f32 * ROW_H, view.w, ROW_H);
         batch_row(ui, m, row, i, Some(i) == selected);
     }
     ui.p.restore(old);
+    ui.hit_clip = saved;
     ui.scroll_targets(
         first,
         crate::ui::ScrollTarget {
@@ -473,12 +475,18 @@ fn batches(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
 fn batch_row(ui: &mut Ui, m: &Model, row: Rect, i: usize, on: bool) {
     let pal = ui.pal;
     let page = &m.quarantine.page;
-    let (Some(view), Some(b)) = (page.batch_row(i), page.batches().get(i)) else {
+    let Some(b) = page.batches().get(i) else {
         return;
     };
     let bid = Id("Batch", i as u32 + 1);
-    ui.reg(bid, row, Role::Item(on), &view.accessible_name, true);
+    ui.reg(bid, row, Role::Item(on), &b.accessible_name(), true);
     ui.key(bid, Key::Session(b.id.clone()));
+    if !ui.visible(row) {
+        return;
+    }
+    let Some(view) = page.batch_row(i) else {
+        return;
+    };
     let fill = Rect::new(row.x, row.y + 1.0, row.w, row.h - 2.0);
     draw_row_fill(ui.p, &pal, fill, ui.hot(bid), ui.down(bid), on);
     let cy = row.cy();
@@ -596,7 +604,11 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         (Some(_), Some(c)) => delete_choice_h(ui, w, c) + 14.0,
         _ => 0.0,
     };
-    let item_heights: Vec<_> = items.iter().map(|item| item_height(ui, w, item)).collect();
+    let item_room = (w - delete_w - 12.0).max(1.0);
+    let item_heights: Vec<_> = items
+        .iter()
+        .map(|item| item_height(ui, item_room, item))
+        .collect();
     let item_rows_h: f32 = item_heights.iter().sum();
     let items_h = if listed {
         8.0 + 36.0 + ui.p.paragraph_height(Face::Ui, 12.0, w, ITEMS_WARNING) + 6.0 + item_rows_h
@@ -764,7 +776,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             false,
         );
         for (k, (item, height)) in items.iter().zip(item_heights).enumerate() {
-            item_row(ui, m, Rect::new(x, y, w, height), k, item);
+            item_row(ui, m, Rect::new(x, y, w, height), k, item, delete_w);
             y += height;
         }
     }
@@ -939,8 +951,7 @@ fn item_path_parts(item: &VaultItem) -> (&str, &str) {
         .map_or((item.path.as_str(), ""), |(parent, name)| (name, parent))
 }
 
-fn item_height(ui: &mut Ui, width: f32, item: &VaultItem) -> f32 {
-    let room = (width - ui.button_w("Delete now…", None) - 12.0).max(1.0);
+fn item_height(ui: &mut Ui, room: f32, item: &VaultItem) -> f32 {
     let (name, parent) = item_path_parts(item);
     let name_h =
         ui.p.paragraph_height_wrapped(Face::Semibold, 12.5, room, name, Wrap::Anywhere);
@@ -949,11 +960,10 @@ fn item_height(ui: &mut Ui, width: f32, item: &VaultItem) -> f32 {
     ITEM_H.max(name_h + parent_h + 26.0)
 }
 
-fn item_row(ui: &mut Ui, m: &Model, r: Rect, k: usize, item: &VaultItem) {
+fn item_row(ui: &mut Ui, m: &Model, r: Rect, k: usize, item: &VaultItem, bw: f32) {
     let pal = ui.pal;
     let page = &m.quarantine.page;
     let label = "Delete now\u{2026}";
-    let bw = ui.button_w(label, None);
     let cy = r.y + r.h / 2.0;
     {
         let did = Id("ItemDelete", k as u32 + 1);
@@ -967,6 +977,9 @@ fn item_row(ui: &mut Ui, m: &Model, r: Rect, k: usize, item: &VaultItem) {
         );
         ui.say_whole(&item.delete_label());
         ui.key(did, Key::Expiry(item.expiry_id));
+    }
+    if !ui.visible(r) {
+        return;
     }
     let tw = (r.w - bw - 12.0).max(1.0);
     let (name, parent) = item_path_parts(item);

@@ -18,7 +18,7 @@
 //! # Attention
 //!
 //! An entry is an attention entry, listed in full, never cut and never folded into "and N more", when
-//! it is user data, was ticked by the user (not chosen by Purge as Safe), is over 1 GB, cannot be put
+//! it is user data, was ticked by the user, is over 1 GB, cannot be put
 //! back, has an absorbed item inside it that needs attention (those are listed as entries of their own,
 //! because they go with it), will conflict on restore, or when its name is shown with escapes, with
 //! something left out, or is a path whose last component is wholly in a look-alike script
@@ -275,7 +275,7 @@ pub struct Counts {
     pub items: u32,
     /// Selected items the run will leave alone (no scan-time identity).
     pub skipped: u32,
-    /// Of `items`, chosen by Purge as Safe.
+    /// Of `items`, selected by Purge.
     pub chosen: u32,
     /// Of `items`, ticked by the user.
     pub ticked: u32,

@@ -599,7 +599,7 @@ fn draw_part(
             for row in rows {
                 let h = row_h(ui, row, card.w);
                 let r = Rect::new(card.x, ry, card.w, h);
-                if ry > card.y {
+                if ry > card.y && ui.visible(r) {
                     ui.divider(r.x + 1.0, r.y, r.w - 2.0);
                 }
                 setting(ui, m, v, r, row);
@@ -940,7 +940,8 @@ fn section_label(ui: &mut Ui, n: usize, x: f32, y: f32, w: f32, title: &str) {
 fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
     const ACCENT_GROUP: &str = "Accent colour";
     let pal = ui.pal;
-    let accent = mdshared_ui::platform::system_accent();
+    let visible = ui.visible(field);
+    let accent = visible.then(mdshared_ui::platform::system_accent).flatten();
     let cy = field.cy();
     let ring_ground = ui.card_fill();
     let on_tip = ui.hot(super::PAGE_TIP);
@@ -968,6 +969,9 @@ fn swatches(ui: &mut Ui, m: &Model, v: &mut View, field: Rect) {
             preset.label(),
             on,
         );
+        if !visible {
+            continue;
+        }
         // No hover ring: the mockup's `.swatch` has no hover style (as `.cmd`, DECISIONS (f)).
         if on {
             ui.p.ring(cx, cy, SWATCH / 2.0 + 1.0, 2.0, ring_ground, 1.0);
@@ -1066,12 +1070,19 @@ fn markers(m: &Model, v: &View) -> Vec<String> {
 fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
     let pal = ui.pal;
     let x = r.x + 18.0;
+    let visible = ui.visible(r);
     if let Control::Facts(lines) = &row.control {
         let tw = r.w - 36.0;
-        ui.p.text(Face::Ui, 14.0, x, r.y + 22.0, row.title, pal.text, tw);
+        if visible {
+            ui.p.text(Face::Ui, 14.0, x, r.y + 22.0, row.title, pal.text, tw);
+        }
         let mut y = r.y + 40.0;
         for (i, line) in lines.iter().enumerate() {
-            let h = ui.p.paragraph(Face::Ui, 13.0, x, y, tw, line, pal.text);
+            let h = if visible {
+                ui.p.paragraph(Face::Ui, 13.0, x, y, tw, line, pal.text)
+            } else {
+                ui.p.paragraph_height(Face::Ui, 13.0, tw, line)
+            };
             let at = Rect::new(x, y, tw, h);
             ui.reg(Id("TickRule", i as u32 + 1), at, Role::Text, line, false);
             y += h + 8.0;
@@ -1080,15 +1091,17 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
     }
     let tw = control_room(ui, row, r.w);
     let control_w = r.w - 36.0 - 20.0 - tw;
-    let wraps = r.h > ROW_H + 0.5;
-    let title_y = if wraps { r.y + 22.0 } else { r.cy() - 10.0 };
-    ui.p.text(Face::Ui, 14.0, x, title_y, row.title, pal.text, tw);
-    if wraps {
-        let y = title_y + 10.0;
-        ui.p.paragraph(Face::Ui, 12.0, x, y, tw, &row.detail, pal.muted);
-    } else {
-        let detail = ui.p.elide(Face::Ui, 12.0, &row.detail, tw);
-        ui.p.text(Face::Ui, 12.0, x, r.cy() + 10.0, &detail, pal.muted, tw);
+    if visible {
+        let wraps = r.h > ROW_H + 0.5;
+        let title_y = if wraps { r.y + 22.0 } else { r.cy() - 10.0 };
+        ui.p.text(Face::Ui, 14.0, x, title_y, row.title, pal.text, tw);
+        if wraps {
+            let y = title_y + 10.0;
+            ui.p.paragraph(Face::Ui, 12.0, x, y, tw, &row.detail, pal.muted);
+        } else {
+            let detail = ui.p.elide(Face::Ui, 12.0, &row.detail, tw);
+            ui.p.text(Face::Ui, 12.0, x, r.cy() + 10.0, &detail, pal.muted, tw);
+        }
     }
     let cx = r.right() - 18.0 - control_w;
     match &row.control {
@@ -1359,7 +1372,7 @@ fn keep_lines(m: &Model) -> Result<Vec<String>, &'static str> {
 fn keep_height(ui: &mut Ui, m: &Model, v: &View, w: f32) -> f32 {
     let tw = w - 36.0;
     let head = CARD_HEAD + ui.p.paragraph_height(Face::Ui, 12.0, tw, KEEP_DETAIL) + 12.0;
-    let error = v.keep_settings_error.map_or(0.0, |line| {
+    let error = v.keep_error().map_or(0.0, |line| {
         ui.p.paragraph_height(Face::Ui, 12.0, tw, line) + 8.0
     });
     head + error
@@ -1383,7 +1396,7 @@ fn keep_card(ui: &mut Ui, m: &Model, v: &View, card: Rect, view: Rect) {
     let mut y = card.y + CARD_HEAD;
     y +=
         ui.p.paragraph(Face::Ui, 12.0, x, y, tw, KEEP_DETAIL, pal.muted) + 12.0;
-    if let Some(error) = v.keep_settings_error {
+    if let Some(error) = v.keep_error() {
         y += super::keep_error(ui, x, y, tw, error);
     }
     let lines = keep_lines(m);
@@ -1548,21 +1561,28 @@ fn segmented(
 ) {
     let pal = ui.pal;
     let hovered = (0..labels.len()).find(|k| ui.hot(Id(name, *k as u32 + 1)));
-    let rects = segments::draw_segments_animated(
-        ui.p,
-        &pal,
-        ui.cx.anim(),
-        name,
-        field,
-        labels,
-        Some(chosen),
-        hovered,
-    );
+    let visible = ui.visible(field);
+    let rects = if visible {
+        segments::draw_segments_animated(
+            ui.p,
+            &pal,
+            ui.cx.anim(),
+            name,
+            field,
+            labels,
+            Some(chosen),
+            hovered,
+        )
+    } else {
+        segments::selector_rects(ui.p, field, labels)
+    };
     for (k, (r, label)) in rects.iter().zip(labels).enumerate() {
         let sid = Id(name, k as u32 + 1);
         let on = k == chosen;
         ui.reg(sid, *r, Role::Segment { on, group: title }, label, on);
-        ui.ring(sid, *r, 4.0);
+        if visible {
+            ui.ring(sid, *r, 4.0);
+        }
     }
 }
 

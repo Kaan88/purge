@@ -1205,6 +1205,7 @@ impl PurgeApp {
         };
         if self.model.page != page {
             self.model.page = page;
+            self.view.set_keep_error(&self.model, None);
             self.sync_assist_page();
             self.close_title_search(true);
             self.close_dropdowns();
@@ -3793,7 +3794,7 @@ impl PurgeApp {
             return;
         };
         let mut list = l.keep_rules().clone();
-        self.view.keep_review_error = match list.add(rule) {
+        let error = match list.add(rule) {
             Err(KeepRefused::Unreadable) => Some(KEEP_UNREADABLE),
             Err(KeepRefused::Full) => Some(KEEP_FULL),
             Ok(_) => {
@@ -3802,6 +3803,7 @@ impl PurgeApp {
                 (!saved).then_some(KEEP_NOT_SAVED)
             }
         };
+        self.view.set_keep_error(&self.model, error);
         cx.request_redraw_all();
     }
 
@@ -3812,7 +3814,7 @@ impl PurgeApp {
             return;
         }
         let mut list = l.keep_rules().clone();
-        self.view.keep_settings_error = match list.remove(index) {
+        let error = match list.remove(index) {
             Err(_) => Some(KEEP_UNREADABLE),
             Ok(None) => return,
             Ok(Some(_)) => {
@@ -3821,6 +3823,7 @@ impl PurgeApp {
                 (!saved).then_some("The rule was removed for this run. Purge could not save the change for next time.")
             }
         };
+        self.view.set_keep_error(&self.model, error);
         cx.request_redraw_all();
     }
 
@@ -4325,6 +4328,7 @@ impl App for PurgeApp {
         // TK-13: the files of a drop come one event each with nothing marking the last; the
         // frame after them takes them together.
         self.take_drop(cx);
+        self.view.clear_stale_keep_error(&self.model);
         if let Some(place) = &mut self.place {
             place.drawn(cx);
         }

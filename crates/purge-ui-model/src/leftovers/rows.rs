@@ -104,27 +104,6 @@ pub struct ItemRow {
     pub other_user: bool,
 }
 
-impl ItemRow {
-    /// Why its box is disabled (UIA description of the disabled box), or `None` when it has a
-    /// box the user can tick.
-    pub fn untickable_reason(&self) -> Option<String> {
-        if self.check_visible {
-            return None;
-        }
-        Some(if self.kept {
-            text::A11Y_KEPT.to_owned()
-        } else if self.protected {
-            text::UNTICKABLE_PROTECTED.to_owned()
-        } else if self.other_user {
-            text::UNTICKABLE_OTHER_USER.to_owned()
-        } else if self.refused && !self.refusal_text.is_empty() {
-            self.refusal_text.clone()
-        } else {
-            text::UNTICKABLE_REPORT_ONLY.to_owned()
-        })
-    }
-}
-
 /// The glyph of an evidence line: ● explicit, ○ note, ⚠ warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceGlyph {

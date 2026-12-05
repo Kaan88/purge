@@ -128,6 +128,24 @@ pub struct LeftoverItem {
 }
 
 impl LeftoverItem {
+    /// Why the row's checkbox is disabled, for UI Automation.
+    pub fn untickable_reason(&self) -> Option<Cow<'_, str>> {
+        if self.selectable() {
+            return None;
+        }
+        Some(if self.kept {
+            text::A11Y_KEPT.into()
+        } else if self.is_protected() {
+            text::UNTICKABLE_PROTECTED.into()
+        } else if self.is_other_profile() {
+            text::UNTICKABLE_OTHER_USER.into()
+        } else if self.refused {
+            format!("{}{}", text::CANNOT_QUARANTINE, self.refusal_reason).into()
+        } else {
+            text::UNTICKABLE_REPORT_ONLY.into()
+        })
+    }
+
     /// The engine's reasons for the initial selection, or a summary for an older or sample scan.
     pub fn unticked_reasons(&self) -> Vec<&str> {
         if self.checked {

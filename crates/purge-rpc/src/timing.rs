@@ -24,6 +24,9 @@ use crate::frame::RequestId;
 /// use the exit codes (20 to 27) as ids; timing lines are information events.
 pub const TIMING_EVENT_ID: u32 = 100;
 
+/// The event id of a declined consent prompt in the Application log (source `Purge`).
+pub const CONSENT_DECLINED_EVENT_ID: u32 = 102;
+
 /// The `kind` member of every [`TimingLine`], so a reader can tell it from any other text.
 pub const TIMING_LINE_KIND: &str = "purge.broker.timing/1";
 

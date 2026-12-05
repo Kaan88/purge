@@ -468,7 +468,7 @@ broker from the `BoundPlan` and the broker's own inventory. English only in M3. 
 | Window title | "Purge security prompt" |
 | Icon | shield |
 | Main instruction | "Move 22 leftovers of Mozilla Firefox to quarantine?" |
-| Content | Counts and size per group: files and folders, registry, associations, shell and COM, services and tasks, firewall rules, packages, privacy traces. One line "20 chosen by Purge as safe, 2 ticked by you". "You can restore everything from History & undo until 2026-12-21." A restore-point line only when one will be requested. |
+| Content | Counts and size per group: files and folders, registry, associations, shell and COM, services and tasks, firewall rules, packages, privacy traces. One line "20 selected by Purge, 2 ticked by you". "You can restore everything from History & undo until 2026-12-21." A restore-point line only when one will be requested. |
 | Attention list (in the content, never collapsed) | Every item that is user data, every item the user ticked that was not preselected, every item over 1 GB. Each with path, kind, band, size and a ⚠ mark. |
 | Expanded information | The other items: the first 100 paths, then "and N more of the same kinds". |
 | Verification box | "I reviewed the items marked ⚠". Shown when the attention list is not empty. The primary button is disabled until it is ticked (`TDM_ENABLE_BUTTON` from the callback). |

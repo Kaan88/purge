@@ -279,6 +279,7 @@ struct Shared<H: Handler> {
     tables: Tables<H::Session, H::Scan, H::Plan>,
     out: Box<dyn Out>,
     consent: Arc<dyn Consent>,
+    consent_log: Box<dyn Fn(&str) + Send + Sync>,
     closer: Closer,
     build: Option<Arc<dyn BuildHandle>>,
     settings: Settings,
@@ -550,8 +551,7 @@ impl<H: Handler> Ctx<'_, H> {
     }
 
     pub(crate) fn log_consent_decline(&self, code: ConfirmCode, reason: &str) {
-        let line = format!("consent declined ({code:?}): {reason}");
-        let _ = purge_win::eventlog::report_info(crate::start::EVENT_SOURCE, 102, &line);
+        (self.shared.consent_log)(&format!("consent declined ({code}): {reason}"));
     }
 }
 
@@ -719,7 +719,17 @@ pub fn run<L: Link, H: Handler>(w: Wiring<L, H>) -> Exit {
 }
 
 /// [`run`] with the broker's timing recorder (`crate::timing`; design 9.1).
-pub fn run_timed<L: Link, H: Handler>(mut w: Wiring<L, H>, timings: Arc<Timings>) -> Exit {
+pub fn run_timed<L: Link, H: Handler>(w: Wiring<L, H>, timings: Arc<Timings>) -> Exit {
+    run_timed_with_consent_log(w, timings, |_| {})
+}
+
+/// Runs with a caller-supplied sink for consent diagnostics. The binary supplies the Application
+/// log writer and tests may capture the lines in memory.
+pub fn run_timed_with_consent_log<L: Link, H: Handler>(
+    mut w: Wiring<L, H>,
+    timings: Arc<Timings>,
+    consent_log: impl Fn(&str) + Send + Sync + 'static,
+) -> Exit {
     let mut refusals = Vec::new();
     let (rest, last_state, hello_at) = match accept(&mut w, &mut refusals, &timings) {
         Ok(ok) => ok,
@@ -749,6 +759,7 @@ pub fn run_timed<L: Link, H: Handler>(mut w: Wiring<L, H>, timings: Arc<Timings>
             broken: AtomicBool::new(false),
         }),
         consent,
+        consent_log: Box::new(consent_log),
         closer: Closer::new(),
         build: build.clone(),
         settings,
