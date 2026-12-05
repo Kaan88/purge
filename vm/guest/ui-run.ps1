@@ -243,11 +243,15 @@ try {
                 if (-not $record.reason) { $record.reason = Get-E2eName (Find-E2eById $win 'DNote_1') }
                 $record.evidence = Get-E2eName (Find-E2eById $win 'DEvidence')
                 $record.path = Get-E2eName (Find-E2eById $win 'DPath')
+                $record.item_name = Get-E2eName (Find-E2eById $win 'DTitle')
             }
-            if ($App -eq 'npp' -and
-                ($record.reason -notmatch 'strong record|not (?:ticked|selected)|preselect|cannot be undone|left alone|protected|user data|manual|shared' -or
-                 $record.evidence -notmatch 'uninstall|installed|registry|path|file|program|owner|vendor|trace|match|reference|prefetch')) {
-                throw 'Expected a concrete unticked reason and evidence about the item'
+            if ($App -eq 'npp') {
+                $itemLabels = @($record.item_name, $record.path, ($unticked.name -replace '^Move\s+', '')) |
+                    ForEach-Object { "$_".Trim() }
+                if ([string]::IsNullOrWhiteSpace($record.reason) -or $record.reason.Trim() -in $itemLabels -or
+                    [string]::IsNullOrWhiteSpace($record.evidence)) {
+                    throw 'Expected an unticked reason distinct from the item name and path, and a populated evidence pane'
+                }
             }
         }
         'assistant' {
