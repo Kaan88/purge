@@ -18,7 +18,7 @@ use mdshared_ui::glyph;
 use purge_ui_model::pipeline::page::ConfirmButton;
 
 use crate::model::{Dest, Model, Page};
-use crate::ui::{BUTTON_H, Id, Role, Style, Ui, id, within};
+use crate::ui::{BUTTON_H, Id, Role, Style, Ui, id};
 use crate::view::{DD_ALL, DD_RESTORE, View};
 
 pub(crate) mod assist;
@@ -528,7 +528,12 @@ fn status_strip(ui: &mut Ui, m: &Model, content: Rect) {
     let pad = ui.look.margin;
     let mut right = r.right() - pad;
     if m.sample() {
-        let tw = ui.p.measure(Face::Ui, 12.0, SAMPLE_NOTICE);
+        let notice = if matches!(m.page, Page::History | Page::Quarantine) {
+            "Sample data · restore and delete unavailable"
+        } else {
+            SAMPLE_NOTICE
+        };
+        let tw = ui.p.measure(Face::Ui, 12.0, notice);
         let x = right - tw;
         ui.p.icon(glyph::INFO, 13.0, x - 6.0 - 6.5, cy, pal.muted);
         ui.text(
@@ -537,7 +542,7 @@ fn status_strip(ui: &mut Ui, m: &Model, content: Rect) {
             12.0,
             x,
             cy,
-            SAMPLE_NOTICE,
+            notice,
             pal.muted,
             tw + 2.0,
         );
@@ -821,6 +826,23 @@ pub fn reveal_ringed(
             ui.cx.request_redraw_all();
         }
     }
+}
+
+fn keep_error(ui: &mut Ui, x: f32, y: f32, w: f32, error: &str) -> f32 {
+    let ink = if ui.hc {
+        ui.pal.text
+    } else {
+        crate::ui::bad_ink(&ui.pal)
+    };
+    let height = ui.p.paragraph(Face::Ui, 12.0, x, y, w, error, ink);
+    ui.reg(
+        id("KeepRuleError"),
+        Rect::new(x, y, w, height),
+        Role::Live,
+        error,
+        false,
+    );
+    height + 8.0
 }
 
 /// Text that takes the pointer for its tooltip alone (it does nothing when pressed).
@@ -1274,28 +1296,15 @@ fn confirm(ui: &mut Ui, m: &Model, v: &mut View) {
     );
     ui.p.restore(clip);
 
-    // The keyboard went to a control that is cut off: bring it into view. Then the body's
-    // controls take the pointer only where they show, never over the backdrop.
-    let ringed = ui.ctls[first..]
-        .iter()
-        .find(|c| c.focusable && ui.ringed(c.id))
-        .map(|c| c.rect);
-    if let Some(rr) = ringed
-        && (rr.y < body.y || rr.bottom() > body.bottom())
-    {
-        let top = rr.y - body.y + off;
-        let to = if rr.y < body.y {
-            top - 8.0
-        } else {
-            top + rr.h + 8.0 - body.h
-        };
-        if v.confirm_scroll.scroll_to(to, content, body.h) {
-            ui.cx.request_redraw_all();
-        }
-    }
-    for c in &mut ui.ctls[first..] {
-        c.rect = within(c.rect, body);
-    }
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: crate::bars::Pane::Confirm,
+            view: body,
+            offset: off,
+            content,
+        },
+    );
     ui.scrollbar(
         crate::bars::Pane::Confirm,
         "confirm-bar",

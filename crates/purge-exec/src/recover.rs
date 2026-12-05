@@ -388,8 +388,10 @@ fn pending_inner(
             }
         };
         let state = &read.state;
+        // A missing final record does not make observed moves and backups unknown. An intent
+        // without an outcome still might have moved a file, so wait for recovery to resolve it.
         if backfill_retention
-            && state.is_finished()
+            && (state.is_finished() || state.open_intent_count() == 0)
             && let Some(entry) = entry.filter(|entry| entry.held.is_none())
         {
             let mut held = report::held_classes(state);

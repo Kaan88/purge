@@ -346,7 +346,15 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         v.hist.pane_h = end;
         ui.cx.request_redraw_all();
     }
-    super::reveal_ringed(ui, first, view, off, &mut v.page_scroll, v.page_content);
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Page,
+            view,
+            offset: off,
+            content: v.page_content,
+        },
+    );
     super::quarantine::reveal_delete_choice(ui, m, v, choice, off);
     ui.scrollbar(
         Pane::Page,
@@ -1141,15 +1149,20 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     for (k, item) in items.iter().enumerate() {
         let row = Rect::new(view.x, y, view.w, item_h(item));
         y += row.h;
-        if row.bottom() < view.y || row.y > view.bottom() {
-            continue;
-        }
         item_row(ui, row, k, item);
     }
     ui.p.restore(old);
     ui.hit_clip = saved;
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Left,
+            view,
+            offset: off,
+            content,
+        },
+    );
     if overflow {
-        super::reveal_ringed(ui, first, view, off, &mut v.left_scroll, content);
         ui.scrollbar(
             Pane::Left,
             "history-items-bar",

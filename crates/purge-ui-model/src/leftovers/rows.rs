@@ -689,15 +689,24 @@ impl LeftoversModel {
     /// The footer.
     pub fn footer(&self) -> Footer {
         let selected = self.selected_count();
-        let bytes = format_size(self.selected_bytes());
         let chosen: Vec<&LeftoverItem> = self.chosen().collect();
         let kinds = |kinds: &[ItemKind]| chosen.iter().filter(|i| kinds.contains(&i.kind)).count();
-        let mut parts = vec![bytes.clone()];
+        let files = [ItemKind::File, ItemKind::Folder, ItemKind::Unknown];
+        let unmeasured = chosen
+            .iter()
+            .filter(|item| files.contains(&item.kind) && item.size_bytes.is_none())
+            .count();
+        let known = format_size(self.selected_bytes());
+        let bytes = match unmeasured {
+            0 => known,
+            _ if chosen.iter().any(|item| item.size_bytes.is_some()) => {
+                format!("at least {known} · {unmeasured} unmeasured")
+            }
+            _ => format!("Size unknown · {unmeasured} unmeasured"),
+        };
+        let mut parts = Vec::new();
         for (n, (one, many)) in [
-            (
-                kinds(&[ItemKind::File, ItemKind::Folder, ItemKind::Unknown]),
-                text::FILE_ITEM,
-            ),
+            (kinds(&files), text::FILE_ITEM),
             (
                 kinds(&[
                     ItemKind::RegistryKey,
@@ -717,7 +726,7 @@ impl LeftoversModel {
         }
         // The mockup's footer: "8 of 12 selected · 2.7 MB" in bold, then "3 file items · 4
         // registry items · 1 task" small.
-        let kinds_text = parts[1..].join(" \u{b7} ");
+        let kinds_text = parts.join(" \u{b7} ");
         Footer {
             count: format!(
                 "{} \u{b7} {bytes}",

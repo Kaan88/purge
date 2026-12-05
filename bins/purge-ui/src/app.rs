@@ -242,6 +242,7 @@ pub struct PurgeApp {
     /// The folder the Windows folder dialog of a forced removal chose (M4 F2), handed over from
     /// the dialog's thread: `Some(None)` when it was cancelled.
     picked_folder: std::sync::Arc<std::sync::Mutex<Option<Option<PathBuf>>>>,
+    pub(crate) scripted_folder: Option<PathBuf>,
     /// The folder dialog was opened by "Scan a folder…" or the sheet's "Change…" (Programs
     /// step 3), not by the force dialog's "Browse…".
     picking_for_intake: bool,
@@ -454,6 +455,7 @@ impl PurgeApp {
             // UI-FULLFROST.
             glass_keys: None,
             picked_folder: Default::default(),
+            scripted_folder: None,
             picking_for_intake: false,
             args: o.args,
             fake_relaunch: Ok(()),
@@ -691,6 +693,8 @@ impl PurgeApp {
                 && (screens::holds_pointer(c.id)
                     || screens::shows_tip(c.id)
                     || !matches!(c.role, Role::Text | Role::Progress(_)))
+                && c.rect.w > 0.0
+                && c.rect.h > 0.0
                 && c.rect.contains(x, y)
                 && (c.modal || !overlay)
         })
@@ -708,7 +712,7 @@ impl PurgeApp {
         } else if self.model.flow.confirm.is_some() {
             Some(id("ConfirmNotNowButton"))
         } else if self.model.flow.elevation.showing().is_some() {
-            Some(id("DialogPrimaryButton"))
+            Some(id("DialogCloseButton"))
         } else if self.model.flow.takeover.is_some() {
             Some(id("TakeoverNotNowButton"))
         } else if self.model.force_folder_open() {
@@ -741,6 +745,9 @@ impl PurgeApp {
         }
         let open = self.focus.scope() == Some(SCOPE);
         if want && !open {
+            if self.model.flow.force.is_some() {
+                self.view.toast = None;
+            }
             if start == Some(FORCE_PATH)
                 && let Some(d) = &self.model.flow.force
             {
@@ -1032,8 +1039,11 @@ impl PurgeApp {
                 "force folder picker"
             }
             .into();
-            // The walk cancels the picker without opening a native window.
-            self.picking_for_intake = false;
+            // Deliver the scripted choice through the same result path as the native picker.
+            if let Ok(mut slot) = self.picked_folder.lock() {
+                *slot = Some(self.scripted_folder.take());
+            }
+            self.take_picked_folder();
             return;
         }
         let proxy = cx.proxy();
@@ -1994,6 +2004,9 @@ impl PurgeApp {
         cx.request_redraw_all();
 
         self.focus.key_used();
+        if self.model.flow.elevation.showing().is_some() && k.repeat && name == KeyName::Enter {
+            return;
+        }
         if self.assist_modal_key(&name) {
             return;
         }
@@ -2012,6 +2025,13 @@ impl PurgeApp {
             return;
         }
 
+        if plain
+            && self.model.flow.confirm.is_some()
+            && self.view.dds.open().is_none()
+            && self.confirm_scroll_key(&name)
+        {
+            return;
+        }
         // An open menu, or the drop-down the keyboard is on, takes its keys first.
         let dd = self
             .view
@@ -2102,6 +2122,9 @@ impl PurgeApp {
             KeyName::Tab if !mods.ctrl && !mods.alt => {
                 let from = self.focus.focused();
                 self.focus.tab(mods.shift);
+                if let Some(next) = self.focus.focused().filter(|next| Some(*next) != from) {
+                    self.reveal_control(next);
+                }
                 if self.focus.is_focused(TITLE_SEARCH) {
                     self.open_title_search_from(cx, from);
                 } else if from == Some(TITLE_SEARCH) {
@@ -2150,6 +2173,9 @@ impl PurgeApp {
             return;
         };
         let press = plain && matches!(name, KeyName::Enter | KeyName::Space);
+        if press {
+            self.reveal_control(c.id);
+        }
         if plain && self.dialog_list_key(c.id, &name) {
             return;
         }
@@ -2271,6 +2297,7 @@ impl PurgeApp {
                             // The keyboard moved it: the ring stays.
                             self.focus.focus(to);
                             self.focus.key_used();
+                            self.reveal_control(to);
                             if to.0 == "Item" {
                                 // A leftover row: the arrows show it in the pane and tick
                                 // nothing; Space or Enter ticks it.
@@ -2307,6 +2334,7 @@ impl PurgeApp {
                     // The keyboard moved it: the ring stays.
                     self.focus.focus(same[to]);
                     self.focus.key_used();
+                    self.reveal_control(same[to]);
                     self.activate(cx, same[to]);
                 } else if press {
                     self.activate(cx, c.id);
@@ -2326,6 +2354,50 @@ impl PurgeApp {
             // UI-FULLFROST.
             _ => {}
         }
+    }
+
+    fn reveal_control(&mut self, id: Id) -> Option<Rect> {
+        use mdshared_ui::viewport::Viewport;
+        let ctl = self.ctl(id)?;
+        let mut rect = ctl.layout_rect;
+        let targets = ctl.scroll_targets;
+        for target in targets.into_iter().flatten() {
+            let mut viewport = Viewport::new(
+                (f64::from(target.view.w), f64::from(target.content)),
+                (f64::from(target.view.w), f64::from(target.view.h)),
+            );
+            viewport.scroll_to((0.0, f64::from(target.offset)));
+            let (_, offset) = viewport.reveal(
+                (0.0, f64::from(rect.y - target.view.y + target.offset - 3.0)),
+                (0.0, f64::from(rect.h + 6.0)),
+            );
+            let offset = offset as f32;
+            pane_scroll(&mut self.view, target.pane).jump_to(offset, target.content, target.view.h);
+            rect.y += target.offset - offset;
+            rect = crate::ui::within(rect, target.view);
+        }
+        targets[0].map(|_| rect)
+    }
+
+    fn confirm_scroll_key(&mut self, name: &KeyName) -> bool {
+        let view = self.view.confirm_area.h;
+        let content = self.view.confirm_content;
+        if content <= view {
+            return false;
+        }
+        let scroll = &mut self.view.confirm_scroll;
+        let page = (view - 24.0).max(24.0);
+        let to = match name {
+            KeyName::Up => scroll.target() - 24.0,
+            KeyName::Down => scroll.target() + 24.0,
+            KeyName::PageUp => scroll.target() - page,
+            KeyName::PageDown => scroll.target() + page,
+            KeyName::Home => 0.0,
+            KeyName::End => content,
+            _ => return false,
+        };
+        scroll.jump_to(to, content, view);
+        true
     }
 
     /// The run's log ("What it is doing") has the keyboard: Up and Down scroll it by a line,
@@ -3018,6 +3090,9 @@ impl PurgeApp {
             } else {
                 Self::node_of(c)
             };
+            if c.scroll_targets[0].is_some() {
+                node.add_action(accesskit::Action::ScrollIntoView);
+            }
             if c.id == id("OutboxList") {
                 node.set_role(accesskit::Role::List);
                 node.set_children(
@@ -3433,7 +3508,8 @@ impl PurgeApp {
     fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
         let node = r.node();
         let click = matches!(r, a11y::Request::Click(_));
-        if let Some(menu) = self.view.assist.model_combo.menu_mut()
+        if !self.overlay()
+            && let Some(menu) = self.view.assist.model_combo.menu_mut()
             && let Some(row) = a11y::key_of(ASSIST_MODELS, menu.items.len(), node)
         {
             let lit = menu.highlight(row);
@@ -3449,7 +3525,9 @@ impl PurgeApp {
             return true;
         }
         // Programs step 3: the open menu's row is lit, then a Click chooses it.
-        if let Some(pm) = &mut self.view.menu {
+        if !self.overlay()
+            && let Some(pm) = &mut self.view.menu
+        {
             let author = programs::menu_author(pm.kind);
             if let Some(row) = a11y::key_of(author, pm.menu.items.len(), node) {
                 let lit = pm.menu.highlight(row);
@@ -3467,6 +3545,9 @@ impl PurgeApp {
         }
         // A drop-down's open list: the option is lit, then Enter chooses it.
         for dd in DD_ALL {
+            if self.overlay() && !self.ctl(dd).is_some_and(|ctl| ctl.modal) {
+                continue;
+            }
             let field = self.ctl(dd).map(|c| c.rect).unwrap_or_default();
             let Some(d) = self.view.dds.get(dd) else {
                 continue;
@@ -3532,14 +3613,23 @@ impl PurgeApp {
         if self.popup_request(cx, &req) || self.title_search_request(cx, &req) {
             return;
         }
+        if self.overlay() && !self.ctl_of_node(req.node()).is_some_and(|ctl| ctl.modal) {
+            return;
+        }
         let find = |app: &PurgeApp, node: accesskit::NodeId| app.ctl_of_node(node);
         let row_of = |app: &PurgeApp, node: accesskit::NodeId| {
+            if app.model.page != Page::Programs {
+                return None;
+            }
             let pr = &app.model.programs;
             let key = a11y::key_of(LIST.0, pr.all.len(), node)?;
             pr.rows.iter().position(|r| *r == key)
         };
         // A row's tick node ("Select <name>"): its Toggle adds or removes that row (UI_TODO 24).
         let tick_of = |app: &PurgeApp, node: accesskit::NodeId| {
+            if app.model.page != Page::Programs {
+                return None;
+            }
             let pr = &app.model.programs;
             pr.rows
                 .iter()
@@ -3594,9 +3684,10 @@ impl PurgeApp {
                     if c.disabled || (self.overlay() && !c.modal) {
                         return;
                     }
+                    let rect = self.reveal_control(c.id).unwrap_or(c.rect);
                     if let Role::Combo { .. } = c.role {
                         if let Some(d) = self.view.dds.get(c.id) {
-                            d.open_menu(c.rect);
+                            d.open_menu(rect);
                         }
                     } else {
                         self.activate(cx, c.id);
@@ -3615,6 +3706,7 @@ impl PurgeApp {
             a11y::Request::Focus(node) => {
                 if let Some(c) = find(self, node) {
                     if c.focusable {
+                        self.reveal_control(c.id);
                         self.focus.focus(c.id);
                     }
                 } else if let Some(row) = row_of(self, node) {
@@ -3623,7 +3715,9 @@ impl PurgeApp {
                 }
             }
             a11y::Request::ScrollIntoView(node) => {
-                if let Some(row) = row_of(self, node) {
+                if let Some(c) = find(self, node) {
+                    self.reveal_control(c.id);
+                } else if let Some(row) = row_of(self, node) {
                     self.view.list.reveal(row);
                 }
             }
@@ -3632,6 +3726,10 @@ impl PurgeApp {
                 // already open (or a Collapse of what is shut) does nothing.
                 let expand = matches!(req, a11y::Request::Expand(_));
                 if let Some(c) = find(self, node) {
+                    if c.disabled {
+                        return;
+                    }
+                    let rect = self.reveal_control(c.id).unwrap_or(c.rect);
                     match c.role {
                         Role::Expander(open) if open != expand => self.activate(cx, c.id),
                         Role::Combo { open, .. } if open != expand => {
@@ -3639,7 +3737,7 @@ impl PurgeApp {
                                 if open {
                                     d.close();
                                 } else {
-                                    d.open_menu(c.rect);
+                                    d.open_menu(rect);
                                 }
                             }
                         }
@@ -3653,7 +3751,9 @@ impl PurgeApp {
                 self.view.force_path.set_text(&text);
                 self.model.flow_force_edited();
             }
-            a11y::Request::SetValue(node, text) if a11y::id(&SEARCH.author()) == node => {
+            a11y::Request::SetValue(node, text)
+                if a11y::id(&SEARCH.author()) == node && self.search_live() =>
+            {
                 self.view.search.set_text(&text);
                 self.model.programs.set_query(&text);
                 self.view.list.jump_top();
@@ -3693,16 +3793,16 @@ impl PurgeApp {
             return;
         };
         let mut list = l.keep_rules().clone();
-        match list.add(rule) {
-            Err(KeepRefused::Unreadable) => self.toast(cx, KEEP_UNREADABLE),
-            Err(KeepRefused::Full) => self.toast(cx, KEEP_FULL),
+        self.view.keep_review_error = match list.add(rule) {
+            Err(KeepRefused::Unreadable) => Some(KEEP_UNREADABLE),
+            Err(KeepRefused::Full) => Some(KEEP_FULL),
             Ok(_) => {
-                if !self.keep_file.save(&list) {
-                    self.toast(cx, KEEP_NOT_SAVED);
-                }
+                let saved = self.keep_file.save(&list);
                 self.model.flow.leftovers.set_keep_rules(list);
+                (!saved).then_some(KEEP_NOT_SAVED)
             }
-        }
+        };
+        cx.request_redraw_all();
     }
 
     /// "Remove" of the rule at `index` on the Settings card "Always keep".
@@ -3712,16 +3812,16 @@ impl PurgeApp {
             return;
         }
         let mut list = l.keep_rules().clone();
-        match list.remove(index) {
-            Err(_) => self.toast(cx, KEEP_UNREADABLE),
-            Ok(None) => {}
+        self.view.keep_settings_error = match list.remove(index) {
+            Err(_) => Some(KEEP_UNREADABLE),
+            Ok(None) => return,
             Ok(Some(_)) => {
-                if !self.keep_file.save(&list) {
-                    self.toast(cx, KEEP_NOT_SAVED);
-                }
+                let saved = self.keep_file.save(&list);
                 self.model.flow.leftovers.set_keep_rules(list);
+                (!saved).then_some("The rule was removed for this run. Purge could not save the change for next time.")
             }
-        }
+        };
+        cx.request_redraw_all();
     }
 
     /// A report-only row's "Open Settings": one of the fixed Windows pages of

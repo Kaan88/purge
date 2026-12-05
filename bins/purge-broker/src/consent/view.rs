@@ -1203,13 +1203,10 @@ pub fn view(plan: &BoundPlan, facts: &Facts) -> Result<ConsentView, ViewError> {
         )
     };
     if counts.ticked == 0 {
-        summary.push(format!(
-            "All {} chosen by Purge as safe.",
-            grouped(u64::from(n))
-        ));
+        summary.push(format!("All {} selected by Purge.", grouped(u64::from(n))));
     } else {
         summary.push(format!(
-            "{} chosen by Purge as safe, {} ticked by you.",
+            "{} selected by Purge, {} ticked by you.",
             grouped(u64::from(counts.chosen)),
             grouped(u64::from(counts.ticked))
         ));

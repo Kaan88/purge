@@ -413,7 +413,7 @@ fn the_plain_quarantine_dialog_follows_the_design_table() {
     assert_eq!(v.button, "Move 22 items to quarantine");
     assert!(
         v.summary
-            .contains(&"21 chosen by Purge as safe, 1 ticked by you.".to_owned())
+            .contains(&"21 selected by Purge, 1 ticked by you.".to_owned())
     );
     assert!(
         v.summary
@@ -471,7 +471,7 @@ fn the_plain_quarantine_dialog_follows_the_design_table() {
             .iter()
             .any(|l| l.contains("restore") || l.contains("Windows is asked"))
     );
-    assert_eq!(v.summary[0], "All 1 chosen by Purge as safe.");
+    assert_eq!(v.summary[0], "All 1 selected by Purge.");
     assert_eq!(
         v.instruction,
         r#"Move 1 leftover of "Mozilla Firefox" to quarantine?"#

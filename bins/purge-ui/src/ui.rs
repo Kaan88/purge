@@ -157,6 +157,9 @@ pub struct Ctl {
     /// What the control stands for, when it is a row's ([`Ui::key`]).
     pub key: Option<Key>,
     pub rect: Rect,
+    /// Layout before pointer clipping, and the viewports that can reveal it (inside first).
+    pub layout_rect: Rect,
+    pub scroll_targets: [Option<ScrollTarget>; 2],
     pub role: Role,
     pub label: String,
     /// Tab reaches it and a click focuses it.
@@ -164,6 +167,14 @@ pub struct Ctl {
     pub disabled: bool,
     /// Declared by the dialog (or sheet, or palette) that is open over the page.
     pub modal: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollTarget {
+    pub pane: crate::bars::Pane,
+    pub view: Rect,
+    pub offset: f32,
+    pub content: f32,
 }
 
 // ---- the look ----------------------------------------------------------------------------------
@@ -391,6 +402,7 @@ impl Ui<'_, '_, '_> {
     /// Declares a control: it takes the pointer where `rect` is, and the keyboard when
     /// `focusable`.
     pub fn reg(&mut self, id: Id, rect: Rect, role: Role, label: &str, focusable: bool) {
+        let layout_rect = rect;
         let rect = match self.hit_clip {
             Some(c) => within(rect, c),
             None => rect,
@@ -406,6 +418,8 @@ impl Ui<'_, '_, '_> {
             id,
             key: None,
             rect,
+            layout_rect,
+            scroll_targets: [None; 2],
             role,
             label: label.to_string(),
             focusable,
@@ -416,6 +430,7 @@ impl Ui<'_, '_, '_> {
 
     /// Declares a control that is there but cannot be used.
     pub fn reg_disabled(&mut self, id: Id, rect: Rect, role: Role, label: &str) {
+        let layout_rect = rect;
         let rect = match self.hit_clip {
             Some(c) => within(rect, c),
             None => rect,
@@ -424,12 +439,31 @@ impl Ui<'_, '_, '_> {
             id,
             key: None,
             rect,
+            layout_rect,
+            scroll_targets: [None; 2],
             role,
             label: label.to_string(),
             focusable: false,
             disabled: true,
             modal: self.modal,
         });
+    }
+
+    /// Keep logical controls in Tab and automation order, clipping only their hit rectangles.
+    /// A parent scroller records its viewport after its nested scroller does.
+    pub fn scroll_targets(&mut self, first: usize, target: ScrollTarget) {
+        for control in &mut self.ctls[first..] {
+            control.rect = within(control.rect, target.view);
+            if !control.disabled
+                && (control.focusable || matches!(control.role, Role::Segment { .. }))
+                && let Some(slot) = control
+                    .scroll_targets
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+            {
+                *slot = Some(target);
+            }
+        }
     }
 
     /// Gives the control `id` declared last what it stands for: its clicks act on `key`.

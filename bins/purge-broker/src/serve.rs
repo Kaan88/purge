@@ -499,6 +499,7 @@ impl<H: Handler> Ctx<'_, H> {
         code: ConfirmCode,
     ) -> Outcome {
         if self.shared.closer.fired() || self.lost() {
+            self.log_consent_decline(code, "parent or client was gone before showing the prompt");
             return Outcome::Declined;
         }
         let was_shown = AtomicBool::new(false);
@@ -516,12 +517,41 @@ impl<H: Handler> Ctx<'_, H> {
         let answer = match sheet {
             Some(sheet) => consent.ask_sheet(sheet, pages, primary, closer, &shown),
             None => consent.ask(pages, primary, closer, &shown),
-        }
-        .unwrap_or(Outcome::Declined);
-        if was_shown.load(Ordering::SeqCst) {
+        };
+        let was_shown = was_shown.load(Ordering::SeqCst);
+        if was_shown {
             self.mark(TimingName::ConsentAnswered);
         }
-        answer
+        match answer {
+            Ok(Outcome::Approved) => Outcome::Approved,
+            Ok(Outcome::Declined) => {
+                let reason = if closer.fired() || self.lost() {
+                    "parent or client went away"
+                } else if was_shown {
+                    "prompt closed without approval"
+                } else {
+                    "renderer declined before showing the prompt"
+                };
+                self.log_consent_decline(code, reason);
+                Outcome::Declined
+            }
+            Err(error) => {
+                self.log_consent_decline(
+                    code,
+                    &format!(
+                        "renderer error {:?}, OS code {:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    ),
+                );
+                Outcome::Declined
+            }
+        }
+    }
+
+    pub(crate) fn log_consent_decline(&self, code: ConfirmCode, reason: &str) {
+        let line = format!("consent declined ({code:?}): {reason}");
+        let _ = purge_win::eventlog::report_info(crate::start::EVENT_SOURCE, 102, &line);
     }
 }
 

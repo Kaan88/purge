@@ -1521,6 +1521,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         .left_scroll
         .offset(ui.cx.anim(), "leftovers-scroll", content, view.h);
 
+    let first = ui.ctls.len();
     let old = ui.clip(view);
     let selected = l.selected().copied();
     let whole = l.scan_bands().bytes;
@@ -1529,12 +1530,6 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     for (row, (h, reason)) in rows.iter().zip(layout) {
         let rr = Rect::new(view.x, y, row_w, h);
         y += h;
-        if rr.bottom() < view.y || rr.y > view.bottom() {
-            if let ListRow::Weak { .. } = row {
-                weak_n += 1;
-            }
-            continue;
-        }
         match *row {
             ListRow::Weak { hidden } => {
                 weak_n += 1;
@@ -1570,16 +1565,14 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 let tick_x = rr.x + 8.0 + COL + CELL_GAP;
                 let name_x = tick_x + COL + CELL_GAP;
                 let meter_x = rr.right() - 8.0 - SIZE_W - CELL_GAP - METER_W;
-                let hit = within(
-                    Rect::new(rr.x + 2.0, rr.y + 2.0, meter_x - rr.x - 4.0, rr.h - 4.0),
-                    view,
-                );
+                let hit_area = Rect::new(rr.x + 2.0, rr.y + 2.0, meter_x - rr.x - 4.0, rr.h - 4.0);
+                let hit = within(hit_area, view);
                 let name = format!(
                     "{} {}",
                     if head.expanded { "Collapse" } else { "Expand" },
                     head.name
                 );
-                ui.reg(hid, hit, Role::Expander(head.expanded), &name, true);
+                ui.reg(hid, hit_area, Role::Expander(head.expanded), &name, true);
                 ui.key(hid, key.clone());
                 ui.describe(&l.row_name(LeftoversRow::Group { group, hidden }));
                 if ui.hot(hid) {
@@ -1646,7 +1639,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     &head.size_text,
                     pal.muted,
                 );
-                if head.tick_visible && rr.cy() > view.y && rr.cy() < view.bottom() {
+                if head.tick_visible {
                     let tid = Id("GroupTick", group as u32 + 1);
                     let label = format!("Tick all eligible items in {}", head.name);
                     ui.tick(
@@ -1675,10 +1668,9 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 let n = index as u32 + 1;
                 let rid = Id("Item", n);
                 let is_sel = selected == Some(item.candidate_id);
-                let hit = within(rr, view);
                 ui.reg(
                     rid,
-                    hit,
+                    rr,
                     Role::Item(is_sel),
                     &l.row_name(LeftoversRow::Item(index)),
                     true,
@@ -1707,7 +1699,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 }
                 let cy = rr.y + ROW_H / 2.0;
                 let tick_x = rr.x + 8.0 + COL + CELL_GAP;
-                if cy > view.y && cy < view.bottom() {
+                {
                     let tid = Id("ItemTick", n);
                     let label = format!("Move {}", item.title);
                     if item.check_visible {
@@ -1849,6 +1841,15 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
     }
     ui.p.restore(old);
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Left,
+            view,
+            offset: off,
+            content,
+        },
+    );
 
     ui.scrollbar(
         Pane::Left,
@@ -2138,6 +2139,9 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     if is_file(kind) || d.can_keep {
         y += 26.0 + 12.0;
     }
+    if let Some(error) = v.keep_review_error {
+        y += super::keep_error(ui, x, y, w, error);
+    }
     // Keep the question beside its evidence and outside the selection controls.
     if m.assist.pane.toggle_visible(&m.assist.settings)
         && let Some(candidate) = l.selected()
@@ -2169,10 +2173,15 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     ui.hit_clip = None;
     ui.p.restore(old);
     v.ev_content = y + off - top0 + 14.0;
-    super::reveal_ringed(ui, first, view, off, &mut v.ev_scroll, v.ev_content);
-    for c in &mut ui.ctls[first..] {
-        c.rect = within(c.rect, view);
-    }
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Evidence,
+            view,
+            offset: off,
+            content: v.ev_content,
+        },
+    );
     ui.scrollbar(
         Pane::Evidence,
         "leftovers-evidence-bar",

@@ -40,7 +40,7 @@ use mdshared_ui::gfx::{Painter, Rect};
 /// What a switch does: one of the toolkit's effects.
 pub type Effect = PageEffect;
 
-/// 1.0's one page entrance: the new page rises a little and fades in, 120 ms, ease-out
+/// 1.0's one page entrance: the new page rises a little, 120 ms, ease-out
 /// (docs/DESIGN_1_0.md "Tokens", Motion). It replaces the old Transition setting.
 pub const ENTRANCE: Effect = PageEffect::SlideFade {
     from: Edge::Bottom,
@@ -251,6 +251,13 @@ impl PageSwitch {
         }
         let size = (run.rect.2 - run.rect.0, run.rect.3 - run.rect.1);
         let (old, new, a) = places(run.effect, t, size, run.scale);
+        // The shell entrance shows one readable content layer. Its moving page fills the
+        // region, repeating the leading edge in the small space the slide leaves above it.
+        let alpha = if run.effect == ENTRANCE {
+            256
+        } else {
+            parts(a)
+        };
         let bmp = &mut *p.bmp;
         compose(
             bmp.width,
@@ -258,7 +265,7 @@ impl PageSwitch {
             run.rect,
             &Picture::of(&run.old, run.rect, old),
             &Picture::of(&run.new, run.rect, new),
-            parts(a),
+            alpha,
         );
         if let Some(log) = &mut self.log {
             log.blends.push(ms(start.elapsed()));

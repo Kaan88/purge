@@ -508,6 +508,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     }
     section_index(ui, &index_rows, current);
 
+    let first = ui.ctls.len();
+    let saved = ui.hit_clip.replace(view);
     let old = ui.clip(view);
     let y0 = view.y + 6.0 - off;
     let seen = |r: Rect| r.bottom() > view.y + 8.0 && r.y < view.bottom() - 8.0;
@@ -528,10 +530,20 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             if let Some(caption) = caption {
                 section_label(ui, n, body_x, y0 + top, body_w, caption);
             }
-            draw_part(ui, m, v, part, card, view, &seen);
         }
+        draw_part(ui, m, v, part, card, view, &seen);
     }
     ui.p.restore(old);
+    ui.hit_clip = saved;
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Page,
+            view,
+            offset: off,
+            content: total,
+        },
+    );
 
     ui.scrollbar(
         Pane::Page,
@@ -549,7 +561,7 @@ fn part_h(ui: &mut Ui, m: &Model, v: &View, part: &Part, w: f32) -> f32 {
     match part {
         Part::Rows(rows, _) => rows.iter().map(|r| row_h(ui, r, w)).sum(),
         Part::Records => records_height(ui, m, w),
-        Part::Leftovers => keep_height(ui, m, w) + GAP + packs_height(ui, m, w),
+        Part::Leftovers => keep_height(ui, m, v, w) + GAP + packs_height(ui, m, w),
         Part::Assistant => super::assist::settings_height(ui, m, v, w),
         Part::Keyboard => SHORTCUTS.len() as f32 * SHORTCUT_H + 12.0,
         Part::About => {
@@ -590,20 +602,14 @@ fn draw_part(
                 if ry > card.y {
                     ui.divider(r.x + 1.0, r.y, r.w - 2.0);
                 }
-                // A row scrolled out of the page declares nothing: its controls could not be
-                // seen.
-                if seen(r) {
-                    setting(ui, m, v, r, row);
-                }
+                setting(ui, m, v, r, row);
                 ry += h;
             }
         }
         Part::Records => records_card(ui, m, card, view),
         Part::Leftovers => {
-            let keep = Rect::new(card.x, card.y, card.w, keep_height(ui, m, card.w));
-            if seen(keep) {
-                keep_card(ui, m, keep, view);
-            }
+            let keep = Rect::new(card.x, card.y, card.w, keep_height(ui, m, v, card.w));
+            keep_card(ui, m, v, keep, view);
             let packs = Rect::new(
                 card.x,
                 keep.bottom() + GAP,
@@ -620,7 +626,7 @@ fn draw_part(
             }
         }
         Part::Keyboard => shortcuts(ui, card, view),
-        Part::About => about(ui, m, v, card, seen),
+        Part::About => about(ui, m, v, card),
     }
 }
 
@@ -701,7 +707,7 @@ pub fn about_facts(m: &Model) -> String {
 
 /// The About card: the version line, the credit, the baseline line, the notices link, and in a
 /// development run the launch markers' expander under it.
-fn about(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, seen: &dyn Fn(Rect) -> bool) {
+fn about(ui: &mut Ui, m: &Model, v: &mut View, card: Rect) {
     let pal = ui.pal;
     let w = card.w;
     let baseline = m.settings.facts.baseline.as_deref();
@@ -764,7 +770,7 @@ fn about(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, seen: &dyn Fn(Rect) -
         (card.bottom() - about.bottom() - 8.0).max(0.0),
     );
     let head = expander::header_rect(area);
-    if seen(head) {
+    {
         ui.reg(
             exp,
             head,
@@ -1350,18 +1356,23 @@ fn keep_lines(m: &Model) -> Result<Vec<String>, &'static str> {
     }
 }
 
-fn keep_height(ui: &mut Ui, m: &Model, w: f32) -> f32 {
+fn keep_height(ui: &mut Ui, m: &Model, v: &View, w: f32) -> f32 {
     let tw = w - 36.0;
     let head = CARD_HEAD + ui.p.paragraph_height(Face::Ui, 12.0, tw, KEEP_DETAIL) + 12.0;
-    head + match keep_lines(m) {
-        Ok(rules) => rules.len() as f32 * RULE_H,
-        Err(why) => ui.p.paragraph_height(Face::Ui, 13.0, tw, why),
-    } + 18.0
+    let error = v.keep_settings_error.map_or(0.0, |line| {
+        ui.p.paragraph_height(Face::Ui, 12.0, tw, line) + 8.0
+    });
+    head + error
+        + match keep_lines(m) {
+            Ok(rules) => rules.len() as f32 * RULE_H,
+            Err(why) => ui.p.paragraph_height(Face::Ui, 13.0, tw, why),
+        }
+        + 18.0
 }
 
 /// The card `CardKeep`: `KeepRuleList`, each rule's `KeepRuleText_n` and `KeepRuleRemove_n`.
 /// While keep.json cannot be read it says so and offers no Remove (the file is not written over).
-fn keep_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
+fn keep_card(ui: &mut Ui, m: &Model, v: &View, card: Rect, view: Rect) {
     let pal = ui.pal;
     ui.card(card);
     ui.reg(id("CardKeep"), card, Role::Text, KEEP_TITLE, false);
@@ -1372,6 +1383,9 @@ fn keep_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
     let mut y = card.y + CARD_HEAD;
     y +=
         ui.p.paragraph(Face::Ui, 12.0, x, y, tw, KEEP_DETAIL, pal.muted) + 12.0;
+    if let Some(error) = v.keep_settings_error {
+        y += super::keep_error(ui, x, y, tw, error);
+    }
     let lines = keep_lines(m);
     let list_h = match &lines {
         Ok(rules) => rules.len() as f32 * RULE_H,
@@ -1413,21 +1427,21 @@ fn keep_card(ui: &mut Ui, m: &Model, card: Rect, view: Rect) {
                         room,
                     );
                     ui.say_whole(line);
-                    let b = Rect::new(
-                        card.right() - 18.0 - bw,
-                        y + (RULE_H - BUTTON_H) / 2.0,
-                        bw,
-                        BUTTON_H,
-                    );
-                    ui.button(
-                        Id("KeepRuleRemove", n),
-                        b,
-                        "Remove",
-                        Style::Standard,
-                        None,
-                        m.flow.leftovers.can_edit_keep_rules(),
-                    );
                 }
+                let b = Rect::new(
+                    card.right() - 18.0 - bw,
+                    y + (RULE_H - BUTTON_H) / 2.0,
+                    bw,
+                    BUTTON_H,
+                );
+                ui.button(
+                    Id("KeepRuleRemove", n),
+                    b,
+                    "Remove",
+                    Style::Standard,
+                    None,
+                    m.flow.leftovers.can_edit_keep_rules(),
+                );
                 y += RULE_H;
             }
         }
