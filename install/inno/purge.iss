@@ -1,4 +1,4 @@
-; Inno Setup 6 script for Purge (install\README.md, "Inno installer").
+; Inno Setup script for Purge (install\README.md, "Inno installer").
 ;
 ; Build it with install\inno\build-installer.ps1, which passes every payload path and the version as
 ; /D defines; the payload defaults below are the repository layout. The version has no default here:
@@ -252,18 +252,38 @@ begin
   Result := ExpandConstant('{app}\setup\install.ps1');
 end;
 
-{ Runs install.ps1 with the setup's own PowerShell and returns its exit code. cmd /C is there only to
-  append the script's console output to ScriptLog: Inno Setup's Exec cannot redirect, and a failed
-  check must be able to show what failed. }
+{ Inno 7's Exec uses the setup process's bitness, even in 64-bit install mode. Use the native
+  System32 directory for these tools so cmd and its PowerShell child both run in 64-bit mode. }
+function ExecNativeSystemTool(const Tool, Params, WorkingDir: String; var ExitCode: Integer): Boolean;
+#if Ver < EncodeVer(7, 0)
+var
+  PreviousRedirection: Boolean;
+#endif
+begin
+#if Ver >= EncodeVer(7, 0)
+  Result := ExecWithNativeSysDir(ExpandConstant('{sys}\' + Tool), Params, WorkingDir,
+    SW_HIDE, ewWaitUntilTerminated, ExitCode);
+#else
+  PreviousRedirection := EnableFsRedirection(False);
+  try
+    Result := Exec(ExpandConstant('{sys}\' + Tool), Params, WorkingDir,
+      SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  finally
+    EnableFsRedirection(PreviousRedirection);
+  end;
+#endif
+end;
+
+{ Use cmd to append both streams to ScriptLog for the post-install failure message. The command
+  line uses System32 because it will be interpreted by native cmd, where Sysnative is unavailable. }
 function RunInstallScript(const Params: String; var ExitCode: Integer): Boolean;
 var
   Command: String;
 begin
-  Command := '/C ""' + ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe') +
+  Command := '/D /C ""' + ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe') +
     '" -NoProfile -ExecutionPolicy Bypass -File "' + InstallScriptPath + '" ' + Params +
     ' >> "' + ScriptLog + '" 2>&1"';
-  Result := Exec(ExpandConstant('{cmd}'), Command, ExpandConstant('{app}'),
-    SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  Result := ExecNativeSystemTool('cmd.exe', Command, ExpandConstant('{app}'), ExitCode);
 end;
 
 procedure FailSetup(const What: String; ExitCode: Integer);
@@ -419,8 +439,7 @@ procedure StopPurgeImage(const ImageName: String);
 var
   Code: Integer;
 begin
-  if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM "' + ImageName + '"',
-      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+  if ExecNativeSystemTool('taskkill.exe', '/F /IM "' + ImageName + '"', '', Code) then
     Log('taskkill /F /IM ' + ImageName + ': exit code ' + IntToStr(Code))
   else
     Log('taskkill ' + ImageName + ' could not be started');
@@ -550,8 +569,7 @@ var
   I, Count, Code, Waited: Integer;
 begin
   for I := 0 to GetArrayLength(Pids) - 1 do
-    if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /PID ' + IntToStr(Pids[I]), '', SW_HIDE,
-        ewWaitUntilTerminated, Code) then
+    if ExecNativeSystemTool('taskkill.exe', '/F /PID ' + IntToStr(Pids[I]), '', Code) then
       Log('taskkill /F /PID ' + IntToStr(Pids[I]) + ': exit code ' + IntToStr(Code))
     else
       Log('taskkill could not be started for process ' + IntToStr(Pids[I]));
