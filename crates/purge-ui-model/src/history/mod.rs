@@ -130,8 +130,7 @@ pub struct HistoryModel {
     /// What the last `journal.pending` found, shown by the next index read only.
     found: Vec<PendingSession>,
     select_after_load: Option<SessionId>,
-    /// After the next index read: read this session's items again (a restore of a session whose
-    /// items were shown).
+    /// After an undo refusal that needs recovery, refresh the shown items for this session.
     reread_items: Option<SessionId>,
     has_broker: bool,
     broker_live: bool,
@@ -290,7 +289,7 @@ impl HistoryModel {
     }
 
     /// The answer to [`HistoryCall::ReadIndex`]. Keeps the selection when the session is still
-    /// listed. May ask to read the selected session's items again (after a restore).
+    /// listed. May ask to read the selected session's items again after an undo refusal.
     pub fn on_index(
         &mut self,
         answer: Result<HistoryIndex, CallError>,
@@ -431,8 +430,11 @@ impl HistoryModel {
                 }
             }
             Err(e) if e.kind() == Some("gone") => self.action_error = Some(text::GONE.into()),
-            Err(e) if e.is_link() => {
+            Err(e) if broker_link::never_reached_a_broker(&e) || e.is_link() => {
                 calls.extend(self.drop_broker());
+                if self.selected.as_ref() == Some(&session) {
+                    self.items = None;
+                }
                 self.action_error = Some(text::ENDED_BEFORE_ANSWER.into());
             }
             Err(CallError::Cancelled) => {}
@@ -480,8 +482,7 @@ impl HistoryModel {
         }
     }
 
-    /// The answer to [`HistoryCall::Undo`]. A change reads the list again (and the items, when they
-    /// were shown).
+    /// The answer to [`HistoryCall::Undo`]. Refreshes the index after a change.
     pub fn on_undone(&mut self, answer: Result<UndoResult, CallError>) -> Vec<HistoryCall> {
         let Some(Pending::Undo(session)) = self.pending.clone() else {
             return Vec::new();
@@ -491,6 +492,11 @@ impl HistoryModel {
         match answer {
             Ok(undo) => {
                 changed = true;
+                // A successful undo can put the broker into drain before its link closes.
+                calls.extend(self.drop_broker());
+                if self.selected.as_ref() == Some(&session) {
+                    self.items = None;
+                }
                 self.restore_lines
                     .extend(undo.conflicts.iter().map(broker_link::conflict_text));
                 self.restore_lines
@@ -537,7 +543,7 @@ impl HistoryModel {
         }
         self.end();
         if changed {
-            calls.extend(self.reload_after(Some(session)));
+            calls.extend(self.reload_after(None));
         }
         calls
     }

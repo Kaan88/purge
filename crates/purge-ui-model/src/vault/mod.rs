@@ -493,6 +493,11 @@ impl VaultModel {
         match answer {
             Ok(undo) => {
                 changed = true;
+                // A successful undo can put the broker into drain before its link closes.
+                calls.extend(self.drop_broker());
+                if self.items_for.as_ref() == Some(&target.session) {
+                    self.close_items();
+                }
                 let name = &target.name;
                 self.result_title = Some(match undo.outcome {
                     Outcome::UndoConflicts => format!("{name} is partly back, with conflicts"),

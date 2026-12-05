@@ -3,6 +3,7 @@
 //! (the port of `Rpc/ReconcileAlert.cs`). The models never hold a broker: the UI does, and tells
 //! the model how each call it sent ended.
 
+use purge_rpc::error::ErrorData;
 use purge_rpc::methods::{Alert, ConflictRow};
 
 pub use crate::call_error::CallError;
@@ -55,6 +56,20 @@ impl BrokerLaunch {
             message: message.into(),
             ..Self::default()
         }
+    }
+}
+
+/// The request never reached a broker that could act on it: the link had ended before it was
+/// written, or the broker refused it because it is closing after a completed change.
+pub(crate) fn never_reached_a_broker(e: &CallError) -> bool {
+    match e {
+        CallError::Link { not_sent, .. } => *not_sent,
+        _ => match e.data() {
+            Some(ErrorData::Runtime { message, .. }) => [message.as_str(), e.message()]
+                .into_iter()
+                .any(|text| text.to_ascii_lowercase().contains("is closing")),
+            _ => false,
+        },
     }
 }
 

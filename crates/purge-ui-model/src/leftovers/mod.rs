@@ -32,7 +32,7 @@ use purge_rpc::methods::{
     UndoParams, UndoResult, UninstallSessionId,
 };
 
-use crate::broker_link::{self, BrokerLaunch, CallError};
+use crate::broker_link::{self, BrokerLaunch, CallError, never_reached_a_broker};
 use crate::keep::{KeepList, KeepRule};
 
 pub use item::{
@@ -2284,15 +2284,6 @@ fn changed_more_than_it_deleted(result: &ExecResult) -> bool {
     result.delete_after.is_some_and(|step| {
         step.kept > 0 || result.counts.done > step.purged || result.counts.pending_reboot > 0
     })
-}
-
-/// The request never reached a broker that could act on it: the link had ended before it was
-/// written, or the broker refused it because it is closing after a completed change.
-fn never_reached_a_broker(e: &CallError) -> bool {
-    match e {
-        CallError::Link { not_sent, .. } => *not_sent,
-        _ => e.kind() == Some("runtime") && e.message().to_ascii_lowercase().contains("is closing"),
-    }
 }
 
 /// A broker refusal in words.

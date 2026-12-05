@@ -10,7 +10,7 @@ use purge_model::FileTime;
 use purge_model::exec::journal::UndoConflict;
 use purge_model::exec::op::{ItemOutcome, OpId};
 use purge_model::exec::session::{SessionId, SessionState};
-use purge_rpc::error::{ErrorData, Outcome};
+use purge_rpc::error::{ErrorData, ErrorObject, Outcome};
 use purge_rpc::frame::RequestId;
 use purge_rpc::methods::{
     Alert, ConflictRow, Deleted, HistoryDetail, HistoryIndex, HistoryItem, ItemKind, OutcomeResult,
@@ -123,6 +123,7 @@ struct Rig {
     launch: Box<dyn FnMut() -> BrokerLaunch>,
     launches: usize,
     drops: usize,
+    draining: bool,
     foreground: usize,
     detail: Answer<HistoryDetail>,
     get_calls: Vec<SessionId>,
@@ -142,6 +143,7 @@ impl Rig {
             launch: Box::new(BrokerLaunch::started),
             launches: 0,
             drops: 0,
+            draining: false,
             foreground: 0,
             detail: Box::new(|| Ok(git_detail())),
             get_calls: Vec::new(),
@@ -186,6 +188,9 @@ impl Rig {
                 HistoryCall::Launch { .. } => {
                     self.launches += 1;
                     let launch = (self.launch)();
+                    if launch.started {
+                        self.draining = false;
+                    }
                     model.on_launch(launch)
                 }
                 HistoryCall::DropBroker => {
@@ -198,7 +203,13 @@ impl Rig {
                 }
                 HistoryCall::Get(p) => {
                     self.get_calls.push(p.session);
-                    let answer = (self.detail)();
+                    let answer = if self.draining {
+                        Err(CallError::Rpc(ErrorObject::runtime(
+                            "the broker is closing",
+                        )))
+                    } else {
+                        (self.detail)()
+                    };
                     if matches!(answer, Err(CallError::Link { .. })) {
                         model.on_broker_ended();
                     }
@@ -208,6 +219,7 @@ impl Rig {
                     self.undo_calls
                         .push((p.session, p.item_ids.map(|ops| ops.into_vec())));
                     let answer = (self.undo)();
+                    self.draining = answer.is_ok();
                     model.on_undone(answer)
                 }
                 HistoryCall::Resume(p) => {
@@ -403,8 +415,55 @@ fn restore_shows_the_undo_alerts_and_reads_the_list_again() {
     );
     assert!(model.selected().expect("selected").has_alert);
     assert_eq!(rig.reads, 2);
-    assert_eq!(rig.get_calls.len(), 2);
+    assert_eq!(rig.get_calls.len(), 1);
     assert!(!model.busy());
+}
+
+#[test]
+fn successful_undo_drops_the_draining_broker_and_shows_items_on_request() {
+    let mut rig = Rig::git();
+    let mut model = rig.loaded();
+    rig.act(&mut model, HistoryModel::show_items);
+    model.set_checked(OpId(1), true);
+
+    rig.act(&mut model, |m| m.restore(false));
+
+    assert_eq!(rig.get_calls, [sid(GIT_SESSION)]);
+    assert_eq!(rig.reads, 2);
+    assert_eq!(rig.drops, 1);
+    assert_eq!(rig.launches, 1);
+    assert_eq!(model.restore_title(), Some("Put back"));
+    assert!(model.action_error().is_none());
+    assert!(model.detail(&clock()).unwrap().show_items_visible);
+    assert_eq!(model.checked_count(), 0);
+
+    rig.act(&mut model, HistoryModel::show_items);
+
+    assert_eq!(rig.launches, 2);
+    assert_eq!(rig.get_calls, [sid(GIT_SESSION), sid(GIT_SESSION)]);
+    assert!(model.items().is_some());
+    assert!(model.action_error().is_none());
+}
+
+#[test]
+fn a_closing_refusal_drops_the_broker_and_allows_show_items_to_retry() {
+    let mut rig = Rig::git();
+    let mut model = rig.loaded();
+    rig.act(&mut model, HistoryModel::check_interrupted);
+    rig.draining = true;
+
+    rig.act(&mut model, HistoryModel::show_items);
+
+    assert_eq!(rig.drops, 1);
+    assert_eq!(rig.launches, 1);
+    assert_eq!(model.action_error(), Some(text::ENDED_BEFORE_ANSWER));
+    assert!(model.detail(&clock()).unwrap().show_items_enabled);
+
+    rig.act(&mut model, HistoryModel::show_items);
+
+    assert_eq!(rig.launches, 2);
+    assert!(model.items().is_some());
+    assert!(model.action_error().is_none());
 }
 
 /// An item whose kept data was deleted (after its retention, or before it with the vault's "Delete
