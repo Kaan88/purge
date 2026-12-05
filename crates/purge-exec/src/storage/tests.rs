@@ -1755,29 +1755,81 @@ fn a_waiting_writer_catches_short_gaps_between_holders() {
 /// makes them), keep every entry: the read-modify-write of one writer never overlaps another's.
 #[test]
 fn index_updates_under_the_writer_lock_keep_every_entry() {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
     let (_s, roots) = fixture("writer-index");
     let ids: Vec<SessionId> = (0..6)
         .map(|_| roots.create_session().unwrap().id().clone())
         .collect();
-    std::thread::scope(|scope| {
+    let timings = std::thread::scope(|scope| {
+        let mut writers = Vec::with_capacity(ids.len());
         for id in &ids {
             let roots = &roots;
-            scope.spawn(move || {
+            writers.push(scope.spawn(move || {
+                let mut attempts = Vec::with_capacity(4);
                 for bytes in 1..=4 {
-                    let _writer = roots.lock_writer_within(Duration::from_secs(30)).unwrap();
-                    roots
-                        .update_index(|index| index.upsert(summary(id.clone(), 5, bytes)))
-                        .unwrap();
+                    let started = Instant::now();
+                    let writer = roots.lock_writer_within(Duration::from_secs(30));
+                    let acquired = Instant::now();
+                    let waited = acquired.duration_since(started);
+                    let (held, result) = match writer {
+                        Ok(writer) => {
+                            let result = roots
+                                .update_index(|index| index.upsert(summary(id.clone(), 5, bytes)))
+                                .map(drop);
+                            drop(writer);
+                            (Some(acquired.elapsed()), result)
+                        }
+                        Err(err) => (None, Err(err)),
+                    };
+                    let failed = result.is_err();
+                    attempts.push((bytes, waited, held, result));
+                    if failed {
+                        break;
+                    }
                 }
-            });
+                (id, attempts)
+            }));
         }
+        writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>()
     });
-    let index = roots.read_index().unwrap();
+    let timing_report = || {
+        let mut report = String::new();
+        for (id, attempts) in &timings {
+            for (bytes, waited, held, result) in attempts {
+                writeln!(
+                    report,
+                    "{id} update {bytes} waited {waited:?}, held {held:?}, result {result:?}"
+                )
+                .unwrap();
+            }
+        }
+        report
+    };
+    assert!(
+        timings
+            .iter()
+            .flat_map(|(_, attempts)| attempts)
+            .all(|(_, _, _, result)| result.is_ok()),
+        "an index writer failed\n{}",
+        timing_report()
+    );
+    let index = roots.read_index().unwrap_or_else(|err| {
+        panic!(
+            "could not read the final index: {err:?}\n{}",
+            timing_report()
+        )
+    });
     for id in &ids {
         assert_eq!(
             index.get(id).map(|entry| entry.backup_bytes),
             Some(4),
-            "{id}"
+            "{id}\n{}",
+            timing_report()
         );
     }
 }
