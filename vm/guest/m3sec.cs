@@ -594,6 +594,7 @@ static partial class M3Sec {
         var messageOnly = MessageOnlyWindows(pid, hwnd, toolkit ? WindowOfClass(pid, ContrastClass) : IntPtr.Zero);
         d["message_only"] = messageOnly == null ? null : messageOnly.ConvertAll(WindowInfo);
         d["foreground"] = GetForegroundWindow() == hwnd;
+        d["focused_id"] = (bool)d["foreground"] ? FocusedId(hwnd) : null;
         d["foreground_window"] = WindowInfo(GetForegroundWindow());
         d["rect"] = RectOf(hwnd);
         var kids = Children(hwnd);

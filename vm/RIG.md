@@ -2836,3 +2836,45 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /WX vm\guest\m5-trace-count.cpp advapi32
 
 Run matching on and off trials from `rig-base`, with the same phase order and versions in each boot. The release UI's
 `--sample --script` checks the initial setting and medium watch flow on the dev PC with `tools/desk/run-hidden.ps1`.
+
+## 20. Purge 1.0 release UI run on the laptop
+
+`Inbound-Win11-Test` starts and finishes powered off at `purge-022-base`. The snapshot is a child of
+`m3-uac-on`. It contains the official [Purge 0.2.2 setup](https://github.com/Kaan88/purge/releases/tag/v0.2.2)
+installed at its default path. The GitHub asset SHA-256 is
+`8f1010a748ae81ce51e4ca9ee4f88e5b2ef9b748993f696f7df69b4f4672a753`. Snapshot prep used
+`guest/ui-run-setup.ps1` with version and digest, followed by ACPI shutdown, a `poweroff` state check and
+`VBoxManage snapshot Inbound-Win11-Test take purge-022-base`. The setup log and installed-file hashes are
+in `E:\purge-evidence\ui-run-snapshot-prep` on the laptop.
+
+Run from a PowerShell session opened over SSH to the laptop. The host driver can run directly in that
+session. If a laptop scheduled task is used, register it over SSH. The guest jobs run through the
+existing elevated desktop agent, and the installed Purge UI runs at medium integrity.
+
+```powershell
+$env:VMPWFILE = '<laptop guest password file>'
+$env:RIG_CACHE_DIR = '<verified laptop installer cache>'
+.\vm\rig-m3.ps1 -Mode ui-run -RunName release-1.0 -Setup 'C:\path\Purge-Setup-1.0.0.exe'
+.\vm\rig-m3.ps1 -Mode ui-run -RunName dry-preview -DryRun -Setup 'C:\path\Purge-Setup-0.2.2.exe'
+```
+
+The cache uses `npp.exe` and its official Notepad++ x64 NSIS asset record in `cache-sources.json`.
+It also needs `7zip.msi` from [7-Zip](https://www.7-zip.org/a/7z2408-x64.msi).
+The rig pins its SHA-256 after matching the vendor download against the
+[upstream 24.08 release asset](https://github.com/ip7z/7zip/releases/tag/24.08). It rechecks both package
+hashes inside the guest. On the laptop, the verified pair is staged in `C:\purge-build\purge-ui-run\cache`.
+
+The release mode requires version 1.0.0 and Inno Setup 6.7.1. The preview mode can exercise the
+0.2.2-to-0.2.2 in-place install with a different UI binary. A run passes when it verifies the single
+Installed apps entry and the installed payload, both vendor uninstalls, the review ticks and an
+unticked reason with evidence, the toolkit dialog's default Cancel and absence of cleanup, approval of
+one selected Notepad++ item (AppData or the app's prefetch file), the Quarantine and History views, restored paths and
+content hashes, and one response from the guest's loopback fake Assistant provider. The fake provider
+uses the disposable guest user's profile and requires no credentials. The host checks free space at boot and UI
+checkpoints and requires both drives to finish above 5 GiB.
+
+Use a fresh run name for each attempt. Its evidence directory is `E:\purge-evidence\ui-run-<name>`.
+There are phase logs, screenshots, installed-file hashes, copied guest records and journals,
+`summary.json` with the run type and free-space samples, and `SHA256SUMS.txt`. On a failure, inspect
+the failed step's log and any partial evidence. Budget 12–20 minutes on the laptop for the release
+run, plus time to inspect the evidence.

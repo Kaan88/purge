@@ -70,7 +70,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('all', 'snapshot', 'probe', 'm3-broker', 'm3-consent', 'm3-uac', 'm3-e2e', 'm3-e2e-null', 'm3-e2e-ambient', 'm3-consent-ime', 'm3-consent-dpi')] [string] $Mode = 'all',
+    [ValidateSet('all', 'snapshot', 'probe', 'm3-broker', 'm3-consent', 'm3-uac', 'm3-e2e', 'm3-e2e-null', 'm3-e2e-ambient', 'm3-consent-ime', 'm3-consent-dpi', 'ui-run')] [string] $Mode = 'all',
     [string] $Evidence = '',
     [switch] $Rebuild,
     [string] $Engine = '',
@@ -98,12 +98,14 @@ param(
     [ValidateSet('', 'ja', 'zh')] [string] $ImeLayout = '',
     [switch] $ReleaseBroker,
     [ValidateRange(1, 4)] [int] $MonitorCount = 1,
-    [string] $Scales = '100,150'
+    [string] $Scales = '100,150',
+    [string] $Setup = '',
+    [switch] $DryRun
 )
 $ErrorActionPreference = 'Stop'
 
 # rig.ps1 has parameters of its own (Mode, Engine, RunPrefix, NullWaitSec, ...): ours are kept here first.
-if (-not $RunName) { $RunName = $(if ($Mode -eq 'm3-e2e-null') { 'null-' } else { 'e2e-' }) + (Get-Date -Format 'yyyyMMdd-HHmmss') }
+if (-not $RunName) { $RunName = $(if ($Mode -eq 'm3-e2e-null') { 'null-' } elseif ($Mode -eq 'ui-run' -and $DryRun) { 'dry-' } elseif ($Mode -ne 'ui-run') { 'e2e-' }) + (Get-Date -Format 'yyyyMMdd-HHmmss') }
 if ($RunName -notmatch '^[A-Za-z0-9_.-]+$') { throw "bad -RunName '$RunName'" }
 if (-not $Evidence) {
     $Evidence = $(if ($Mode -eq 'm3-e2e') { "E:\purge-build\gate-evidence\m3-e2e\$RunName" } elseif ($Mode -eq 'm3-e2e-null') { "E:\purge-build\gate-evidence\m3-e2e-null\$RunName" } elseif ($Mode -like 'm3-*') { "E:\purge-build\gate-evidence\$Mode" } else { 'E:\purge-build\gate-evidence\m3-rig-uac' })
@@ -1576,6 +1578,12 @@ function Invoke-M3E2eNullCampaign {
 
 # Dot-sourced (the rig self-test): the functions only.
 if ($MyInvocation.InvocationName -eq '.') { return }
+
+if ($M3.mode -eq 'ui-run') {
+    . (Join-Path $PSScriptRoot 'rig-ui-run.ps1')
+    try { Invoke-UiReleaseRun -Setup $Setup -DryRun:$DryRun; exit 0 }
+    catch { Write-RigLog "!! $($_.Exception.Message)"; exit 1 }
+}
 
 # m3-e2e-ambient: host only (no VM, no lock, no evidence directory).
 if ($M3.mode -eq 'm3-e2e-ambient') {

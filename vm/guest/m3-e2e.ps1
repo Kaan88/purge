@@ -43,7 +43,8 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('setup', 'prepare', 'ui-start', 'ui-uninstall', 'uac-front', 'ui-await-confirm', 'ui-confirm', 'consent-wait', 'consent-approve',
                  'consent-cancel', 'ui-wait-scan', 'capture-post', 'ui-move', 'ui-wait-result', 'capture-exec', 'ui-undo', 'ui-wait-undone',
-                 'capture-undo', 'fail-check', 'finish', 'watch-uninstallers', 'msi-smoke')]
+                 'capture-undo', 'fail-check', 'finish', 'watch-uninstallers', 'msi-smoke',
+                 'release-prepare')]
     [string] $Phase,
     [Parameter(Mandatory)] [string] $App,
     [ValidateSet('', 'run', 'plan', 'undo')] [string] $Step = '',
@@ -363,10 +364,19 @@ function Resolve-E2eInstaller($A, $Rec) {
 
 # Installs a real app silently (elevated, or at medium through a one-shot task for install_il = 'medium') and waits for
 # its process tree; returns the record.
-function Install-E2eApp($A) {
+function Install-E2eApp($A, $VerifiedInstaller = $null) {
     $rec = [ordered]@{ id = $A.id; url = $null; installer = $null; installer_sha256 = $null; installer_sig = $null; installer_source = $null
                        cmd = $null; ran_as = $null; exit = $null; timed_out = $false; start = (NowIso); end = $null }
-    $file = Resolve-E2eInstaller $A $rec
+    if ($VerifiedInstaller) {
+        $file = $VerifiedInstaller.path
+        $rec.url = $VerifiedInstaller.url
+        $rec.installer_source = 'verified host cache'
+        $info = Get-FileInfoRecord $file $rec.url
+        $rec.installer = $file
+        $rec.installer_sha256 = $info.sha256
+        $rec.installer_sig = "$($info.sig) $($info.signer)".Trim()
+        if ($info.sha256 -ne $VerifiedInstaller.sha256) { throw "Installer hash mismatch: $($A.id)" }
+    } else { $file = Resolve-E2eInstaller $A $rec }
     if ($A.install -eq 'msi') { $exe = Join-Path $env:SystemRoot 'System32\msiexec.exe'; $args_ = '/i "' + $file + '" /qn /norestart' }
     else { $exe = $file; $args_ = [Environment]::ExpandEnvironmentVariables("$($A.install)") }
     $rec.cmd = "`"$exe`" $args_"
@@ -487,6 +497,17 @@ function Install-E2eMsi($Fx) {
 # ------------------------------------------------------------------------------------------------- phases
 
 Log "== phase $Phase app=$App$(if ($Step) { " step=$Step" })$(if ($NullRun) { ' null' })"
+function Build-E2eConsentHelper {
+    $null = & powercfg.exe /change monitor-timeout-ac 0 2>&1
+    $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+    $wpf = Join-Path $fw 'WPF'
+    Remove-Item -LiteralPath $Exe -Force -ErrorAction SilentlyContinue
+    $o = & (Join-Path $fw 'csc.exe') /nologo /target:winexe /platform:x64 /optimize "/out:$Exe" "/r:$wpf\UIAutomationClient.dll" "/r:$wpf\UIAutomationTypes.dll" `
+        "/r:$wpf\WindowsBase.dll" '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' 'C:\cr\guest\m3sec.cs' 2>&1
+    foreach ($l in @($o)) { Log "  csc: $l" }
+    Test-Path -LiteralPath $Exe -PathType Leaf
+}
+
 $st = Read-State
 # A null run and a gate run never mix (RIG.md section 17.1): after prepare, every phase's -NullRun must equal prepare's.
 if ($Phase -notin 'setup', 'prepare' -and $st.PSObject.Properties['null_run'] -and [bool]$st.null_run -ne [bool]$NullRun) {
@@ -496,21 +517,33 @@ if ($Phase -notin 'setup', 'prepare' -and $st.PSObject.Properties['null_run'] -a
 }
 if ($AmbientSha -and ($NullRun -or $Phase -ne 'setup' -or $AmbientSha -cnotmatch '\A[0-9a-f]{64}\z')) { throw "bad -AmbientSha '$AmbientSha' (setup of a gate run only)" }
 switch ($Phase) {
+    'release-prepare' {
+        $ErrorActionPreference = 'Stop'
+        if ($App -notin '7zip', 'npp') { throw 'Unexpected release-run app' }
+        if (-not (Build-E2eConsentHelper)) { throw 'Could not compile the consent helper' }
+        $installer = Read-Json "C:\cr\ui-run\$App.json"
+        if (-not $installer -or $installer.sha256 -notmatch '^[0-9a-f]{64}$') { throw "Missing verified installer record for $App" }
+        $a = Get-App $App
+        $before = @(UninstallEntries)
+        if (@($before | Where-Object { $_.name -match $a.match }).Count) { throw "$App is already installed" }
+        $install = Install-E2eApp $a $installer
+        Write-JsonFile $install (Join-Path $AD 'install.json')
+        if ($install.exit -ne 0 -or $install.timed_out) { throw "$App install failed" }
+        $main = Find-MainEntry $a $before @(UninstallEntries)
+        if (-not $main -or (($App -eq '7zip') -ne [bool]$main.msi)) { throw "$App installed entry has the wrong type or is missing" }
+        $launch = Invoke-E2eLaunch $a $main
+        if (-not $launch.found) { throw "$App did not launch" }
+        Save-State ([pscustomobject]@{ app = $App; label = $App; match = $a.match; program = $main; main_exe = $launch.exe })
+        "M3E RELEASE-PREPARE $App ok=True"
+    }
+
     'setup' {
         $rec = [ordered]@{ t = (NowIso); build = $null; install = @(); uac = (Get-UacValues); edge = $null; telemetry = $null; background = $null; null_run = [bool]$NullRun }
         # The ambient set execdiff will use (riglib $RigM2Ambient, pushed by the host; none in a null run): the hash the
         # host declared and the guest copy's own hash (the scorer requires both equal to the committed file's).
         $rec.ambient = [ordered]@{ declared = $(if ($AmbientSha) { [ordered]@{ sha256 = $AmbientSha } } else { $null }); guest = $RigM2Ambient
                                    guest_sha256 = $(if (Test-Path -LiteralPath $RigM2Ambient -PathType Leaf) { (Get-FileHash -Algorithm SHA256 -LiteralPath $RigM2Ambient).Hash.ToLowerInvariant() } else { $null }) }
-        # The display never sleeps: VBoxManage screenshotpng fails (E_FAIL) while the guest display is off.
-        $null = & powercfg.exe /change monitor-timeout-ac 0 2>&1
-        $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
-        $wpf = Join-Path $fw 'WPF'
-        Remove-Item -LiteralPath $Exe -Force -ErrorAction SilentlyContinue
-        $o = & (Join-Path $fw 'csc.exe') /nologo /target:winexe /platform:x64 /optimize "/out:$Exe" "/r:$wpf\UIAutomationClient.dll" "/r:$wpf\UIAutomationTypes.dll" `
-            "/r:$wpf\WindowsBase.dll" '/r:System.Web.Extensions.dll' '/r:System.Windows.Forms.dll' '/r:System.Drawing.dll' 'C:\cr\guest\m3sec.cs' 2>&1
-        foreach ($l in @($o)) { Log "  csc: $l" }
-        $rec.build = (Test-Path -LiteralPath $Exe)
+        $rec.build = Build-E2eConsentHelper
         if (Test-Path -LiteralPath $Payload) { Remove-Item -LiteralPath $Payload -Recurse -Force }
         Expand-Archive -LiteralPath (Join-Path $Bin 'payload.zip') -DestinationPath $Payload -Force
         $ok = $rec.build -and (Test-Path -LiteralPath (Join-Path $Payload 'ui\Purge.exe'))
@@ -608,7 +641,8 @@ switch ($Phase) {
     'ui-start' {
         $rec = New-E2eStep 'ui-start'
         try {
-            $l = LaunchMedium -Exe $UiExe -TaskName $UiTask -StartTimeoutSec 60
+            $args_ = if ($st.main_exe) { '--page programs' } else { '' }
+            $l = LaunchMedium -Exe $UiExe -Arguments $args_ -TaskName $UiTask -StartTimeoutSec 60
             Set-StateValue $st 'ui_pid' $l.pid
             $win = Get-UiWindow $st 60
             $rec.window = [bool]$win
@@ -743,7 +777,7 @@ switch ($Phase) {
         }
         Save-Step $rec "consent-wait-$Step"
         $d = $rec.dialog
-        "M3E DIALOG $App $Step found=$($rec.ok) broker=$bp footer=$(if ($d) { $d.footer_code }) primary=$(if ($d) { $d.has_primary }) il=$(if ($d) { $d.broker_il })"
+        "M3E DIALOG $App $Step found=$($rec.ok) broker=$bp footer=$(if ($d) { $d.footer_code }) primary=$(if ($d) { $d.has_primary }) il=$(if ($d) { $d.broker_il }) renderer=$($d.flavour)"
     }
 
     'consent-approve' {
@@ -934,15 +968,16 @@ switch ($Phase) {
             $rec.invoked = Invoke-E2eElement $w.el
             Set-StateValue $st 't_move' (NowIso)
             $watch = Watch-E2eWindow $win {
+                if ($st.main_exe -and (Test-ConsentUp)) { return 'uac' }
                 $t = Get-E2eTexts $win
                 if ($t | Where-Object { $_ -like 'Confirm*Purge security prompt*' }) { return 'prompt' }
                 if (Find-E2eById $win 'ResultTitleText') { return 'result' }
                 if ($t | Where-Object { $_ -like '*cannot be quarantined*' }) { return 'refused' }
                 $null
-            } 600
+            } $(if ($WaitSec) { $WaitSec } else { 600 })
             $rec.state = $watch.state; $rec.seen = $watch.seen
             $rec.code = Get-E2eName (Find-E2eById $win 'WaitingCodeText')
-            $rec.ok = ($watch.state -eq 'prompt')
+            $rec.ok = ($watch.state -eq 'prompt' -or ($st.main_exe -and $watch.state -eq 'uac'))
         } else { $rec.detail = 'MoveButton not found or not enabled'; $rec.state = 'no-move' }
         Save-State $st; Save-Step $rec 'ui-move'
         "M3E UI-MOVE $App ok=$($rec.ok) state=$($rec.state) footer=$($rec.footer -replace '\s', '_') code=$($rec.code)"
