@@ -404,6 +404,10 @@ pub struct AssistSettings {
     credential_profile: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_binding: Option<String>,
+    #[serde(skip)]
+    disk_digest: Option<[u8; 32]>,
+    #[serde(skip)]
+    directory_binding: Option<String>,
     mode: AssistMode,
     endpoints: Vec<Endpoint>,
     active: Option<EndpointId>,
@@ -412,6 +416,15 @@ pub struct AssistSettings {
     next_id: u32,
     #[serde(skip)]
     pending: Option<PendingConsent>,
+}
+
+/// A connection belongs to one enablement period in one settings profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideEpoch {
+    generation: u64,
+    profile: Option<u64>,
+    binding: Option<String>,
+    directory: Option<String>,
 }
 
 impl Default for AssistSettings {
@@ -433,6 +446,8 @@ impl AssistSettings {
             outside_generation: 0,
             credential_profile: None,
             credential_binding: None,
+            disk_digest: None,
+            directory_binding: None,
             mode: AssistMode::Off,
             endpoints: Vec::new(),
             active: None,
@@ -458,11 +473,30 @@ impl AssistSettings {
         self.outside_generation
     }
 
+    /// Identifies the current outside-client enablement and its settings owner.
+    pub fn outside_epoch(&self) -> OutsideEpoch {
+        OutsideEpoch {
+            generation: self.outside_generation,
+            profile: self.credential_profile,
+            binding: self.credential_binding.clone(),
+            directory: self.directory_binding.clone(),
+        }
+    }
+
     /// The disk identity required for an edit to remain current.
     pub fn same_revision(&self, other: &Self) -> bool {
         self.revision == other.revision
             && self.credential_profile == other.credential_profile
             && self.credential_binding == other.credential_binding
+            && self.disk_digest == other.disk_digest
+            && self.directory_binding == other.directory_binding
+    }
+
+    /// Records the exact saved snapshot and limits key use to the resolved directory's slots.
+    pub fn mark_persisted(&mut self, digest: [u8; 32], directory: &str) {
+        self.disk_digest = Some(digest);
+        self.directory_binding = Some(directory.to_owned());
+        self.restrict_credential_slots(directory);
     }
 
     /// The owner can only use or reconcile slots at the root that published it.

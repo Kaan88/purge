@@ -39,7 +39,7 @@ impl TransportAudit {
 }
 
 pub(crate) struct AuthorizedReply {
-    pub lease: Option<fs::File>,
+    pub lease: Option<crate::prefs::AssistantLease>,
     pub audit: Option<TransportAudit>,
     pub valid: Arc<AtomicBool>,
 }
@@ -399,6 +399,10 @@ fn serve(
         if let Some((authority, deadline)) = &delivery {
             if let Some(authority) = authority
                 && writer_pipe.permits(&authority.valid, *deadline)
+                && authority
+                    .lease
+                    .as_ref()
+                    .is_none_or(|lease| lease.check_current().is_ok())
             {
                 writer_pipe.gate = Some((authority.valid.clone(), *deadline));
             } else if authority.is_some() || response.body.is_ok() {

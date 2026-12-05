@@ -19,7 +19,14 @@
 //! This file is the user's to write, so nothing in it is more than a start value of a choice the
 //! window offers anyway, and it reaches the broker only through the typed request fields.
 
-use std::path::PathBuf;
+mod assistant_dir;
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use purge_ui_model::assist::AssistSettings;
+use sha2::{Digest, Sha256};
 
 use mdshared_app::settings;
 use mdshared_ui::window_state::WindowState;
@@ -430,6 +437,132 @@ pub(crate) fn recent_search_text(text: &str) -> &str {
     }
 }
 
+const ASSISTANT_FILE: &str = "assistant-settings.json";
+
+/// The directory pinned for an Assistant settings transaction.
+pub struct AssistantRoot {
+    configured: PathBuf,
+    dir: assistant_dir::Directory,
+    binding: String,
+}
+
+/// The permanent sidecar lock and directory handle share the transaction's lifetime.
+pub struct AssistantLease {
+    root: AssistantRoot,
+    _lock: std::fs::File,
+}
+
+impl std::ops::Deref for AssistantLease {
+    type Target = AssistantRoot;
+
+    fn deref(&self) -> &AssistantRoot {
+        &self.root
+    }
+}
+
+impl AssistantRoot {
+    fn open(path: &Path) -> io::Result<Self> {
+        let dir = assistant_dir::Directory::open(path)?;
+        let binding = dir.binding()?;
+        Ok(Self {
+            configured: path.to_owned(),
+            dir,
+            binding,
+        })
+    }
+
+    pub fn binding(&self) -> &str {
+        &self.binding
+    }
+
+    /// Resolve the configured path to detect a retarget. All actual file I/O uses the pinned
+    /// handle so a later rename cannot direct it into a different profile.
+    pub fn check_current(&self) -> io::Result<()> {
+        if assistant_dir::Directory::open(&self.configured)?.binding()? != self.binding {
+            return Err(io::Error::other("Assistant settings directory changed"));
+        }
+        Ok(())
+    }
+
+    pub fn read(&self) -> io::Result<AssistSettings> {
+        Ok(self.read_saved()?.unwrap_or_default())
+    }
+
+    pub fn read_saved(&self) -> io::Result<Option<AssistSettings>> {
+        let mut file = match self.dir.read(ASSISTANT_FILE) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("preview");
+        }
+        let mut assistant: AssistSettings = serde_json::from_value(value)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        assistant.mark_persisted(Sha256::digest(&bytes).into(), self.binding());
+        Ok(Some(assistant))
+    }
+
+    pub fn save(&self, assistant: &mut AssistSettings) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(assistant)?;
+        let nonce = purge_win::os::random_u64().map_err(io::Error::other)?;
+        let mut file = self
+            .dir
+            .create(&format!("assistant-settings-{nonce:016x}.tmp"))?;
+        let write = (|| {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                self.check_current()?;
+                match self.dir.replace(&file, ASSISTANT_FILE) {
+                    Err(error)
+                        if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    result => return result,
+                }
+            }
+        })();
+        if write.is_err() {
+            let _ = assistant_dir::delete(&file);
+        }
+        write?;
+        assistant.mark_persisted(Sha256::digest(&bytes).into(), self.binding());
+        Ok(())
+    }
+
+    pub fn remove_legacy_credential_journal(&self) -> io::Result<()> {
+        self.dir.remove("assistant-credential-retirements.json")
+    }
+
+    pub fn backup_bad_assistant_settings(&self) -> io::Result<Option<u64>> {
+        self.check_current()?;
+        let nonce = purge_win::os::random_u64().map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        self.dir.read(ASSISTANT_FILE)?.read_to_end(&mut bytes)?;
+        let mut target = self
+            .dir
+            .create(&format!("assistant-settings.invalid-{nonce:016x}.json"))?;
+        target.write_all(&bytes)?;
+        target.sync_all()?;
+        let value: Result<serde_json::Value, _> = serde_json::from_slice(&bytes);
+        Ok(value.ok().and_then(|value| {
+            if value.get("credential_binding")?.as_str()? == self.binding() {
+                value.get("credential_profile")?.as_u64()
+            } else {
+                None
+            }
+        }))
+    }
+}
+
 impl Store {
     pub fn load_recent_searches(&self) -> Vec<String> {
         self.path
@@ -473,146 +606,82 @@ impl Store {
     }
 
     #[cfg(test)]
-    pub fn load_assistant(&self) -> purge_ui_model::assist::AssistSettings {
+    pub fn load_assistant(&self) -> AssistSettings {
         self.read_assistant().unwrap_or_default()
     }
 
-    pub fn read_assistant(&self) -> std::io::Result<purge_ui_model::assist::AssistSettings> {
-        Ok(self.read_saved_assistant()?.unwrap_or_default())
-    }
-
-    pub fn read_saved_assistant(
-        &self,
-    ) -> std::io::Result<Option<purge_ui_model::assist::AssistSettings>> {
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Settings are unavailable"))?;
-        let Some(text) = settings::read_patiently(&path.with_file_name("assistant-settings.json"))?
-        else {
-            return Ok(None);
-        };
-        let mut value: serde_json::Value = serde_json::from_str(&text)?;
-        // M6's first settings writer saved a preview flag. Preview is now unconditional.
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("preview");
+    pub fn read_assistant(&self) -> io::Result<AssistSettings> {
+        let path = self.assistant_root()?;
+        match AssistantRoot::open(path) {
+            Ok(root) => root.read(),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(AssistSettings::default())
+            }
+            Err(error) => Err(error),
         }
-        let mut assistant: purge_ui_model::assist::AssistSettings = serde_json::from_value(value)?;
-        assistant.restrict_credential_slots(&self.assistant_binding()?);
-        Ok(Some(assistant))
     }
 
-    /// Hash the canonical Windows directory, leaving the path out of saved settings.
-    pub fn assistant_binding(&self) -> std::io::Result<String> {
-        use sha2::{Digest, Sha256};
-
-        let root = self
-            .path
+    fn assistant_root(&self) -> io::Result<&Path> {
+        self.path
             .as_deref()
-            .and_then(std::path::Path::parent)
-            .ok_or_else(|| std::io::Error::other("Assistant settings directory is unavailable"))?
-            .canonicalize()?;
-        let root = root.to_str().ok_or_else(|| {
-            std::io::Error::other("Assistant settings directory has an invalid name")
-        })?;
-        Ok(format!("{:x}", Sha256::digest(root.to_lowercase())))
+            .and_then(Path::parent)
+            .ok_or_else(|| io::Error::other("Assistant settings directory is unavailable"))
     }
 
-    /// Locks a permanent sidecar. Every credential/settings transaction takes it exclusively.
-    /// A request holds a shared lock from its final verification through transport.
-    pub fn assistant_lock(&self, exclusive: bool) -> std::io::Result<std::fs::File> {
-        self.assistant_lock_for(exclusive, std::time::Duration::from_secs(2))
+    pub fn assistant_lock(&self, exclusive: bool) -> io::Result<AssistantLease> {
+        self.assistant_lock_for(exclusive, Duration::from_secs(2))
     }
 
     pub fn assistant_lock_for(
         &self,
         exclusive: bool,
-        timeout: std::time::Duration,
-    ) -> std::io::Result<std::fs::File> {
-        let path = self
-            .path
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("Settings are unavailable"))?;
-        let lock = path.with_file_name("assistant-settings.lock");
-        if let Some(parent) = lock.parent() {
-            std::fs::create_dir_all(parent)?;
+        timeout: Duration,
+    ) -> io::Result<AssistantLease> {
+        let path = self.assistant_root()?;
+        if exclusive && self.writable {
+            std::fs::create_dir_all(path)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock)?;
-        let deadline = std::time::Instant::now() + timeout;
+        let root = AssistantRoot::open(path)?;
+        let lock = root.dir.lock_file("assistant-settings.lock")?;
+        let deadline = Instant::now() + timeout;
         loop {
             let result = if exclusive {
-                file.try_lock()
+                lock.try_lock()
             } else {
-                file.try_lock_shared()
+                lock.try_lock_shared()
             };
             match result {
-                Ok(()) => return Ok(file),
-                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(()) => {
+                    root.check_current()?;
+                    return Ok(AssistantLease { root, _lock: lock });
+                }
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(std::io::ErrorKind::TimedOut.into());
+                    return Err(io::ErrorKind::TimedOut.into());
                 }
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
             }
         }
     }
 
-    fn assistant_write_path(&self, name: &str) -> std::io::Result<PathBuf> {
-        Ok(self
-            .writable_path()
-            .ok_or_else(|| std::io::Error::other("Assistant settings storage is unavailable"))?
-            .with_file_name(name))
+    #[cfg(test)]
+    pub fn assistant_binding(&self) -> io::Result<String> {
+        Ok(AssistantRoot::open(self.assistant_root()?)?.binding)
     }
 
-    pub fn remove_legacy_credential_journal(&self) -> std::io::Result<()> {
-        match std::fs::remove_file(
-            self.assistant_write_path("assistant-credential-retirements.json")?,
-        ) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+    #[cfg(test)]
+    pub fn save_assistant(&self, assistant: &AssistSettings) -> io::Result<()> {
+        let path = self.assistant_root()?;
+        std::fs::create_dir_all(path)?;
+        AssistantRoot::open(path)?.save(&mut assistant.clone())
     }
 
-    /// Called under the exclusive assistant lock after the user confirms a reset.
-    pub fn backup_bad_assistant_settings(&self, binding: &str) -> std::io::Result<Option<u64>> {
-        let path = self.assistant_write_path("assistant-settings.json")?;
-        let nonce = purge_win::os::random_u64().map_err(std::io::Error::other)?;
-        let backup = path.with_file_name(format!("assistant-settings.invalid-{nonce:016x}.json"));
-        let mut source = std::fs::File::open(path)?;
-        let mut target = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&backup)?;
-        std::io::copy(&mut source, &mut target)?;
-        target.sync_all()?;
-        drop(target);
-        let saved = std::fs::File::open(backup)?;
-        let value: Result<serde_json::Value, _> = serde_json::from_reader(saved);
-        Ok(value.ok().and_then(|value| {
-            (value.get("credential_binding")?.as_str()? == binding)
-                .then(|| value.get("credential_profile")?.as_u64())
-                .flatten()
-        }))
-    }
-
-    pub fn save_assistant(
-        &self,
-        assistant: &purge_ui_model::assist::AssistSettings,
-    ) -> Result<(), String> {
-        let path = self
-            .assistant_write_path("assistant-settings.json")
-            .map_err(|e| e.to_string())?;
-        let text = serde_json::to_string_pretty(assistant).map_err(|e| e.to_string())?;
-        settings::write_atomic(&path, &text).map_err(|e| e.to_string())?;
-        Ok(())
-    }
     /// `%LOCALAPPDATA%\Purge\ui-settings.ini`.
     pub fn user() -> Store {
         Store {

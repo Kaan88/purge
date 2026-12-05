@@ -77,6 +77,10 @@ pub const SAVE_LOCK_BUSY: &str =
     "An assistant request is running in another Purge window. Try saving again when it finishes.";
 pub const SETTINGS_UNREADABLE: &str =
     "Assistant settings could not be read. Reset them to set up the Assistant again.";
+pub const SETTINGS_DIRECTORY_UNAVAILABLE: &str =
+    "Purge could not access the Assistant settings folder. Reopen Purge after restoring access.";
+pub const SETTINGS_DIRECTORY_CHANGED: &str =
+    "The Assistant settings folder changed during the save. Reopen Purge before trying again.";
 pub const RESET_SETTINGS: &str = "Reset Assistant settings";
 pub const RESET_SETTINGS_TITLE: &str = "Reset Assistant settings?";
 pub const RESET_SETTINGS_DETAIL: &str = "Purge will back up the unreadable settings file and start with the Assistant off. If Purge can identify this profile, Reset deletes its saved Assistant keys. The backup cannot restore deleted keys.";

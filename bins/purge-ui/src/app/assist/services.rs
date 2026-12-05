@@ -326,6 +326,7 @@ impl PurgeApp {
                 Ok(saved) => {
                     a.settings = saved.settings;
                     a.settings_unreadable = false;
+                    a.settings_unavailable = false;
                     if close {
                         self.close_service_editor();
                         self.focus.focus(id("AssistServiceBox"));
@@ -350,22 +351,34 @@ impl PurgeApp {
                 Err(ServiceSaveError::Stale(settings)) => {
                     a.settings = *settings;
                     a.settings_unreadable = false;
+                    a.settings_unavailable = false;
                     self.close_service_editor();
                     self.model.assist.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
                     self.toast(cx, text::SETTINGS_CHANGED_ELSEWHERE);
                     self.hold_shutdown_notice(cx);
                 }
                 Err(ServiceSaveError::Unreadable) => {
-                    a.settings_unreadable = true;
+                    a.note_settings_failure(std::io::ErrorKind::InvalidData);
                     self.close_service_editor();
                     self.toast(cx, text::SETTINGS_UNREADABLE);
                     self.hold_shutdown_notice(cx);
                 }
                 Err(ServiceSaveError::Failed(message)) => {
-                    a.message = Some(message.into());
+                    if message == text::SETTINGS_DIRECTORY_UNAVAILABLE {
+                        a.note_settings_failure(std::io::ErrorKind::Other);
+                        self.close_service_editor();
+                    }
+                    self.model.assist.message = Some(message.into());
                     if !current || self.shutdown.is_some() {
                         self.toast(cx, message);
                     }
+                    self.hold_shutdown_notice(cx);
+                }
+                Err(ServiceSaveError::FailedAfterPublish(message, settings)) => {
+                    a.settings = *settings;
+                    self.close_service_editor();
+                    self.model.assist.message = Some(message.into());
+                    self.toast(cx, message);
                     self.hold_shutdown_notice(cx);
                 }
             }
@@ -660,12 +673,14 @@ fn take<T, E>(receiver: &Receiver<Result<T, E>>, stopped: E) -> Option<Result<T,
     }
 }
 
-fn write_lock(store: &crate::prefs::Store) -> Result<std::fs::File, ServiceSaveError> {
+fn write_lock(
+    store: &crate::prefs::Store,
+) -> Result<crate::prefs::AssistantLease, ServiceSaveError> {
     store.assistant_lock(true).map_err(|error| {
         ServiceSaveError::Failed(if error.kind() == std::io::ErrorKind::TimedOut {
             text::SAVE_LOCK_BUSY
         } else {
-            text::SAVE_SETTINGS_FAILED
+            text::SETTINGS_DIRECTORY_UNAVAILABLE
         })
     })
 }
@@ -675,15 +690,18 @@ fn reset_saved(
     prior: u64,
     credentials: &impl ServiceStorage,
 ) -> Result<SavedServices, ServiceSaveError> {
-    let _lock = write_lock(store)?;
-    if let Ok(current) = store.read_assistant() {
-        return Err(ServiceSaveError::Stale(Box::new(current)));
+    let root = write_lock(store)?;
+    match root.read() {
+        Ok(current) => return Err(ServiceSaveError::Stale(Box::new(current))),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {}
+        Err(_) => {
+            return Err(ServiceSaveError::Failed(
+                text::SETTINGS_DIRECTORY_UNAVAILABLE,
+            ));
+        }
     }
     let failed = |_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED);
-    let binding = store.assistant_binding().map_err(failed)?;
-    let old_profile = store
-        .backup_bad_assistant_settings(&binding)
-        .map_err(failed)?;
+    let old_profile = root.backup_bad_assistant_settings().map_err(failed)?;
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos() as u64);
@@ -693,11 +711,10 @@ fn reset_saved(
         None => purge_win::os::random_u64()
             .map_err(|_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED))?,
     };
-    fresh.set_credential_profile(profile, binding);
-    store
-        .save_assistant(&fresh)
+    fresh.set_credential_profile(profile, root.binding().to_owned());
+    root.save(&mut fresh)
         .map_err(|_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED))?;
-    let cleanup_pending = !clean_credentials(store, credentials, &fresh, profile);
+    let cleanup_pending = !clean_credentials(&root, credentials, &fresh, profile);
     Ok(SavedServices {
         settings: fresh,
         cleanup_pending,
@@ -710,40 +727,53 @@ fn commit_saved<S: ServiceStorage>(
     key: Option<(EndpointId, &S::Key)>,
     credentials: &S,
 ) -> Result<SavedServices, ServiceSaveError> {
-    let _lock = write_lock(store)?;
-    let mut current = store
-        .read_assistant()
-        .map_err(|_| ServiceSaveError::Unreadable)?;
+    let root = write_lock(store)?;
+    let mut current = root.read().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            ServiceSaveError::Unreadable
+        } else {
+            ServiceSaveError::Failed(text::SETTINGS_DIRECTORY_UNAVAILABLE)
+        }
+    })?;
     if !current.same_revision(&next) {
         return Err(ServiceSaveError::Stale(Box::new(current)));
     }
-    let binding = store
-        .assistant_binding()
-        .map_err(|_| ServiceSaveError::Failed(text::SAVE_SETTINGS_FAILED))?;
-    let profile = match current.credential_profile(&binding) {
-        Some(profile) => profile,
+    let binding = root.binding();
+    let (profile, published) = match current.credential_profile(binding) {
+        Some(profile) => (profile, false),
         None => {
             let profile = purge_win::os::random_u64()
                 .map_err(|_| ServiceSaveError::Failed(text::SAVE_SETTINGS_FAILED))?;
             // Publish the owner before staging the first key so startup can reclaim it after a crash.
-            current.set_credential_profile(profile, binding.clone());
+            current.set_credential_profile(profile, binding.to_owned());
             current.advance_revision();
-            store
-                .save_assistant(&current)
+            root.save(&mut current)
                 .map_err(|_| ServiceSaveError::Failed(text::SAVE_SETTINGS_FAILED))?;
             next.advance_revision();
-            profile
+            (profile, true)
         }
     };
-    next.set_credential_profile(profile, binding);
+    next.set_credential_profile(profile, binding.to_owned());
     next.advance_revision();
-    persist(credentials, profile, &mut next, key, |settings| {
-        store
-            .save_assistant(settings)
-            .map_err(|_| text::SAVE_SETTINGS_FAILED)
-    })
-    .map_err(ServiceSaveError::Failed)?;
-    let cleanup_pending = !clean_credentials(store, credentials, &next, profile);
+    persist(
+        credentials,
+        profile,
+        &mut next,
+        key,
+        || {
+            root.check_current()
+                .map_err(|_| text::SETTINGS_DIRECTORY_CHANGED)
+        },
+        |settings| root.save(settings).map_err(|_| text::SAVE_SETTINGS_FAILED),
+    )
+    .map_err(|message| {
+        if published {
+            ServiceSaveError::FailedAfterPublish(message, Box::new(current))
+        } else {
+            ServiceSaveError::Failed(message)
+        }
+    })?;
+    let cleanup_pending = !clean_credentials(&root, credentials, &next, profile);
     Ok(SavedServices {
         settings: next,
         cleanup_pending,
@@ -787,7 +817,8 @@ fn persist<S: ServiceStorage>(
     profile: u64,
     next: &mut AssistSettings,
     key: Option<(EndpointId, &S::Key)>,
-    publish: impl FnOnce(&AssistSettings) -> Result<(), &'static str>,
+    check_current: impl FnOnce() -> Result<(), &'static str>,
+    publish: impl FnOnce(&mut AssistSettings) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     if let Some((id, key)) = key {
         if !next.endpoint(id).is_some_and(|endpoint| endpoint.has_key) {
@@ -795,6 +826,7 @@ fn persist<S: ServiceStorage>(
         }
         let prefix = purge_ui_model::assist::settings::credential_slot_prefix(profile);
         next.set_credential_id(id, format!("{prefix}{}", storage.fresh_slot()?));
+        check_current()?;
         storage.write_key(
             &credential(next.endpoint(id).expect("edited endpoint")),
             key,
@@ -804,26 +836,21 @@ fn persist<S: ServiceStorage>(
 }
 
 fn startup_reconcile(store: &crate::prefs::Store, credentials: &impl ServiceStorage) {
-    let _lease = match store.assistant_lock(true) {
+    let root = match store.assistant_lock(true) {
         Ok(lease) => lease,
         Err(error) => {
             eprintln!("Purge: assistant credential reconciliation deferred ({error})");
             return;
         }
     };
-    match store.read_saved_assistant() {
-        Ok(Some(settings)) => match store.assistant_binding() {
-            Ok(binding) => {
-                if let Some(profile) = settings.credential_profile(&binding) {
-                    clean_credentials(store, credentials, &settings, profile);
-                } else {
-                    remove_legacy_journal(store);
-                }
+    match root.read_saved() {
+        Ok(Some(settings)) => {
+            if let Some(profile) = settings.credential_profile(root.binding()) {
+                clean_credentials(&root, credentials, &settings, profile);
+            } else if root.check_current().is_ok() {
+                remove_legacy_journal(&root);
             }
-            Err(error) => {
-                eprintln!("Purge: assistant credential reconciliation deferred ({error})")
-            }
-        },
+        }
         Ok(None) => {}
         Err(error) => eprintln!("Purge: assistant credential reconciliation deferred ({error})"),
     }
@@ -831,18 +858,22 @@ fn startup_reconcile(store: &crate::prefs::Store, credentials: &impl ServiceStor
 
 /// Only called under the exclusive lock with the settings that are on disk.
 fn clean_credentials(
-    store: &crate::prefs::Store,
+    root: &crate::prefs::AssistantRoot,
     credentials: &impl ServiceStorage,
     settings: &AssistSettings,
     profile: u64,
 ) -> bool {
-    let complete = reconcile_credentials(credentials, settings, profile);
-    remove_legacy_journal(store);
+    let complete = reconcile_credentials(credentials, settings, profile, || {
+        root.check_current().is_ok()
+    });
+    if root.check_current().is_ok() {
+        remove_legacy_journal(root);
+    }
     complete
 }
 
-fn remove_legacy_journal(store: &crate::prefs::Store) {
-    if let Err(error) = store.remove_legacy_credential_journal() {
+fn remove_legacy_journal(root: &crate::prefs::AssistantRoot) {
+    if let Err(error) = root.remove_legacy_credential_journal() {
         eprintln!("Purge: obsolete assistant credential journal could not be removed ({error})");
     }
 }
@@ -851,7 +882,11 @@ fn reconcile_credentials(
     credentials: &impl ServiceStorage,
     settings: &AssistSettings,
     profile: u64,
+    still_current: impl Fn() -> bool,
 ) -> bool {
+    if !still_current() {
+        return false;
+    }
     let names = match credentials.key_names(profile) {
         Ok(names) => names,
         Err(error) => {
@@ -869,12 +904,14 @@ fn reconcile_credentials(
     let mut complete = true;
     for name in names {
         let canonical = name.to_ascii_lowercase();
-        if canonical.starts_with(&prefix)
-            && !live.contains(&canonical)
-            && let Err(error) = credentials.remove_key(&name)
-        {
-            complete = false;
-            eprintln!("Purge: an unused assistant credential could not be removed ({error})");
+        if canonical.starts_with(&prefix) && !live.contains(&canonical) {
+            if !still_current() {
+                return false;
+            }
+            if let Err(error) = credentials.remove_key(&name) {
+                complete = false;
+                eprintln!("Purge: an unused assistant credential could not be removed ({error})");
+            }
         }
     }
     complete
@@ -917,12 +954,16 @@ mod tests {
         fail_settings: Cell<bool>,
         fail_cleanup: Cell<bool>,
         enumerations: Cell<usize>,
+        before_slot: Option<Box<dyn Fn()>>,
     }
 
     impl ServiceStorage for MemoryStore {
         type Key = &'static str;
 
         fn fresh_slot(&self) -> Result<String, &'static str> {
+            if let Some(before_slot) = &self.before_slot {
+                before_slot();
+            }
             Ok("00000000000000000000000000000001".into())
         }
 
@@ -982,12 +1023,18 @@ mod tests {
             fail_settings: Cell::new(fail_settings),
             fail_cleanup: Cell::new(fail_cleanup),
             enumerations: Cell::new(0),
+            before_slot: None,
         };
-        let result = persist(&store, 1, &mut next, Some((id, &"draft-key")), |next| {
-            store.save(next)
-        });
+        let result = persist(
+            &store,
+            1,
+            &mut next,
+            Some((id, &"draft-key")),
+            || Ok(()),
+            |next| store.save(next),
+        );
         if result.is_ok() {
-            reconcile_credentials(&store, &next, 1);
+            reconcile_credentials(&store, &next, 1, || true);
         }
         (result, store, old_name, credential(next.active().unwrap()))
     }
@@ -999,6 +1046,99 @@ mod tests {
     fn create_fixture_binding(store: &crate::prefs::Store) -> String {
         let _lock = store.assistant_lock(true).unwrap();
         store.assistant_binding().unwrap()
+    }
+
+    fn junction(link: &std::path::Path, target: &std::path::Path) {
+        use std::os::windows::process::CommandExt;
+
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .creation_flags(0x0800_0000)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn retargeting_a_junction_after_the_lock_prevents_key_writes_and_sweeps() {
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let parent = fixture.outbox().parent().unwrap().to_owned();
+        let original = parent.join("original");
+        let replacement = parent.join("replacement");
+        let alias = parent.join("redirect");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::create_dir_all(&replacement).unwrap();
+        junction(&alias, &original);
+        let store = crate::prefs::Store::at(alias.join("ui-settings.ini"));
+        let mut draft = AssistSettings::new();
+        let id = draft.add_custom("New", "http://localhost:1234/v1", "model");
+        draft.on_key_stored(id);
+        let replace_alias = alias.clone();
+        let replace_target = replacement.clone();
+        let credentials = MemoryStore {
+            before_slot: Some(Box::new(move || {
+                std::fs::remove_dir(&replace_alias).unwrap();
+                junction(&replace_alias, &replace_target);
+            })),
+            ..MemoryStore::default()
+        };
+        assert!(matches!(
+            commit_saved(&store, draft, Some((id, &"key")), &credentials),
+            Err(ServiceSaveError::FailedAfterPublish(
+                text::SETTINGS_DIRECTORY_CHANGED,
+                _
+            ))
+        ));
+        assert!(credentials.keys.borrow().is_empty());
+        assert_eq!(credentials.enumerations.get(), 0);
+        assert!(original.join("assistant-settings.json").exists());
+        assert!(!replacement.join("assistant-settings.json").exists());
+        assert!(!replacement.join("assistant-settings.lock").exists());
+        std::fs::remove_dir(alias).unwrap();
+    }
+
+    #[test]
+    fn a_restored_legacy_snapshot_blocks_a_stale_editor_at_the_same_revision() {
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let path = fixture.outbox().with_file_name("assistant-settings.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let store = crate::prefs::Store::at(path.clone());
+        std::fs::write(&path, br#"{"mode":"Off"}"#).unwrap();
+        let mut editor = store.read_assistant().unwrap();
+        let id = editor.add_custom("Draft", "http://localhost:1234/v1", "model");
+        editor.on_key_stored(id);
+        let restored = br#"{"mode":"Local"}"#;
+        std::fs::write(&path, restored).unwrap();
+        let credentials = MemoryStore::default();
+        assert!(
+            matches!(commit_saved(&store, editor, Some((id, &"stale key")), &credentials),
+            Err(ServiceSaveError::Stale(latest)) if latest.revision() == 0 && latest.mode() == AssistMode::Local)
+        );
+        assert!(credentials.keys.borrow().is_empty());
+        assert_eq!(std::fs::read(path).unwrap(), restored);
+    }
+
+    #[test]
+    fn a_directory_error_uses_access_guidance_instead_of_enabling_reset() {
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let root = fixture.outbox().with_file_name("file-instead-of-directory");
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::write(&root, b"fixture").unwrap();
+        let store = crate::prefs::Store::at(root.join("ui-settings.ini"));
+        let error = store.read_assistant().unwrap_err();
+        let mut assistant = crate::link::assist::AssistantUi::new(false);
+        assistant.note_settings_failure(error.kind());
+        assert!(assistant.settings_unavailable);
+        assert!(!assistant.settings_unreadable);
+        assert_eq!(
+            assistant.message.as_deref(),
+            Some(text::SETTINGS_DIRECTORY_UNAVAILABLE)
+        );
     }
 
     #[test]
@@ -1021,11 +1161,16 @@ mod tests {
         assert_eq!(store.keys.borrow()[&name], "old-key");
         assert_eq!(store.keys.borrow()[&orphan], "draft-key");
         store.fail_settings.set(false);
-        persist(&store, 1, &mut current.clone(), None, |next| {
-            store.save(next)
-        })
+        persist(
+            &store,
+            1,
+            &mut current.clone(),
+            None,
+            || Ok(()),
+            |next| store.save(next),
+        )
         .unwrap();
-        reconcile_credentials(&store, &current, 1);
+        reconcile_credentials(&store, &current, 1, || true);
         assert_eq!(store.keys.borrow()[&name], "old-key");
         assert!(!store.keys.borrow().contains_key(&orphan));
     }
@@ -1038,7 +1183,7 @@ mod tests {
         assert!(store.keys.borrow().contains_key(&name));
         let current = store.settings.borrow().clone();
         store.fail_cleanup.set(false);
-        reconcile_credentials(&store, &current, 1);
+        reconcile_credentials(&store, &current, 1, || true);
         assert_eq!(store.keys.borrow()[&fresh], "draft-key");
         assert!(!store.keys.borrow().contains_key(&name));
     }
@@ -1049,6 +1194,7 @@ mod tests {
         let path = profile.outbox().with_file_name("ui-settings.ini");
         let reader = crate::prefs::Store::at(path.clone());
         let writer = crate::prefs::Store::at(path);
+        drop(writer.assistant_lock(true).unwrap());
         let _in_flight = reader.assistant_lock(false).unwrap();
         assert!(matches!(
             commit_saved(
@@ -1159,6 +1305,7 @@ mod tests {
             1,
             &mut next,
             Some((edited, &"fixture")),
+            || Ok(()),
             |next| credentials.save(next),
         )
         .unwrap();
@@ -1282,6 +1429,39 @@ mod tests {
     }
 
     #[test]
+    fn moving_and_saving_a_profile_does_not_restore_its_old_key_on_moving_back() {
+        let fixture = crate::mcp_bridge::tests::Profile::new();
+        let parent = fixture.outbox().parent().unwrap().to_owned();
+        let original = parent.join("original");
+        let moved = parent.join("moved");
+        let store = crate::prefs::Store::at(original.join("ui-settings.ini"));
+        let moved_store = crate::prefs::Store::at(moved.join("ui-settings.ini"));
+        let credentials = MemoryStore::default();
+        let mut draft = AssistSettings::new();
+        let id = draft.add_custom("Original", "http://localhost:1234/v1", "model");
+        draft.on_key_stored(id);
+        let Ok(saved) = commit_saved(&store, draft, Some((id, &"original")), &credentials) else {
+            panic!("could not save the original directory profile");
+        };
+        let slot = credential(saved.settings.endpoint(id).unwrap());
+        std::fs::rename(&original, &moved).unwrap();
+        let moved_snapshot = moved_store.read_assistant().unwrap();
+        assert!(!moved_snapshot.endpoint(id).unwrap().has_key);
+        assert!(commit_saved(&moved_store, moved_snapshot, None, &credentials).is_ok());
+        std::fs::rename(&moved, &original).unwrap();
+        startup_reconcile(&store, &credentials);
+        assert!(
+            !store
+                .read_assistant()
+                .unwrap()
+                .endpoint(id)
+                .unwrap()
+                .has_key
+        );
+        assert_eq!(credentials.keys.borrow()[&slot], "original");
+    }
+
+    #[test]
     fn an_editor_with_the_same_revision_but_a_different_profile_cannot_write_a_key() {
         let root = crate::mcp_bridge::tests::Profile::new();
         let store = crate::prefs::Store::at(root.outbox().with_file_name("ui-settings.ini"));
@@ -1291,6 +1471,7 @@ mod tests {
         disk.set_credential_profile(1, binding.clone());
         let id = disk.add_custom("Saved", "http://localhost:1234/v1", "model");
         store.save_assistant(&disk).unwrap();
+        let disk = store.read_assistant().unwrap();
         for (profile, binding) in [(2, binding.clone()), (1, "other root".into())] {
             let mut editor = disk.clone();
             editor.set_credential_profile(profile, binding);
@@ -1315,11 +1496,12 @@ mod tests {
             fail_key: true,
             ..MemoryStore::default()
         };
-        assert!(matches!(
-            commit_saved(&store, draft, Some((id, &"fixture")), &credentials),
-            Err(ServiceSaveError::Failed(text::KEY_SAVE_FAILED))
-        ));
-        let current = store.read_assistant().unwrap();
+        let Err(ServiceSaveError::FailedAfterPublish(text::KEY_SAVE_FAILED, current)) =
+            commit_saved(&store, draft, Some((id, &"fixture")), &credentials)
+        else {
+            panic!("expected the failure to include the published snapshot")
+        };
+        assert!(current.same_revision(&store.read_assistant().unwrap()));
         assert_eq!(current.revision(), 1);
         assert!(
             current
@@ -1327,6 +1509,7 @@ mod tests {
                 .is_some()
         );
         assert!(current.endpoints().is_empty());
+        assert!(commit_saved(&store, *current, None, &credentials).is_ok());
     }
 
     #[test]
@@ -1377,6 +1560,7 @@ mod tests {
         next.on_key_stored(id);
         own_test_slot(&mut next, id);
         store.save_assistant(&next).unwrap();
+        let mut next = store.read_assistant().unwrap();
         let name = credential(next.endpoint(id).unwrap());
         let credentials = MemoryStore {
             keys: RefCell::new(HashMap::from([(name.clone(), "fixture")])),

@@ -35,6 +35,8 @@ const HOST_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 // A selector for the currently available scan. The broker's identity is disclosed after approval.
 const AVAILABLE_SCAN: ScanId = ScanId::from_bits(0);
 
+use purge_ui_model::assist::settings::OutsideEpoch;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShareScope {
     connection: u64,
@@ -71,13 +73,13 @@ enum ReplyKind {
 enum AuditError {
     Busy,
     Changed(Box<DiskSettings>),
-    Unreadable,
+    Settings(std::io::ErrorKind),
     Storage,
 }
 
 struct AuthorizedAudit {
-    lease: Option<std::fs::File>,
-    generation: u64,
+    lease: Option<crate::prefs::AssistantLease>,
+    generation: OutsideEpoch,
     receipt: Option<TransportAudit>,
 }
 
@@ -101,7 +103,7 @@ pub(super) struct Outside {
     wake: Option<Wake>,
     audit: Option<AuditFlight>,
     starting: Option<Receiver<HostStart>>,
-    generation: Option<u64>,
+    generation: Option<OutsideEpoch>,
     valid: Option<Arc<AtomicBool>>,
     authority_revision: Option<u32>,
     intent: Option<TransportAudit>,
@@ -126,18 +128,18 @@ fn ready(a: &AssistantUi) -> bool {
 
 fn verify_generation(
     store: Option<&crate::prefs::Store>,
-    expected: u64,
+    expected: &OutsideEpoch,
 ) -> Result<Option<DiskSettings>, AuditError> {
     let Some(store) = store else { return Ok(None) };
     let disk = DiskSettings::read(store).map_err(|error| {
         if error.kind() == std::io::ErrorKind::TimedOut {
             AuditError::Busy
         } else {
-            AuditError::Unreadable
+            AuditError::Settings(error.kind())
         }
     })?;
     if disk.settings.mode() != purge_ui_model::assist::AssistMode::OutsideClient
-        || disk.settings.outside_generation() != expected
+        || &disk.settings.outside_epoch() != expected
         || disk.settings.ready().is_none()
     {
         return Err(AuditError::Changed(Box::new(disk)));
@@ -185,7 +187,7 @@ impl Outside {
 
     fn authority(
         &mut self,
-        lease: Option<std::fs::File>,
+        lease: Option<crate::prefs::AssistantLease>,
         audit: Option<TransportAudit>,
     ) -> AuthorizedReply {
         let valid = self
@@ -241,11 +243,12 @@ impl Outside {
     }
 
     fn maintain_host(&mut self, a: &mut AssistantUi, now: Instant) -> bool {
-        let epoch = (ready(a) && !a.settings_unreadable).then(|| a.settings.outside_generation());
+        let epoch = (ready(a) && !a.settings_unreadable && !a.settings_unavailable)
+            .then(|| a.settings.outside_epoch());
         let mut changed = self.generation != epoch;
         if changed {
             self.stop(a);
-            self.generation = epoch;
+            self.generation = epoch.clone();
         }
         let Some(generation) = epoch else {
             a.mcp_unavailable = false;
@@ -267,8 +270,8 @@ impl Outside {
                     self.stop(a);
                     return true;
                 }
-                Err(AuditError::Unreadable) => {
-                    a.settings_unreadable = true;
+                Err(AuditError::Settings(kind)) => {
+                    a.note_settings_failure(kind);
                     self.stop(a);
                     return true;
                 }
@@ -289,7 +292,7 @@ impl Outside {
             let _worker = std::thread::Builder::new()
                 .name("purge-bridge-start".into())
                 .spawn(move || {
-                    let started = verify_generation(store.as_ref(), generation).map(|disk| {
+                    let started = verify_generation(store.as_ref(), &generation).map(|disk| {
                         let host = folder
                             .zip(wake.as_ref())
                             .and_then(|(folder, wake)| Host::start(&folder, wake.clone()).ok());
@@ -395,7 +398,7 @@ impl Outside {
         let store = a.persisted.clone();
         let outbox = a.outbox.clone();
         let wake = self.wake.clone();
-        let generation = a.settings.outside_generation();
+        let generation = a.settings.outside_epoch();
         let intent = record.as_ref().and_then(|_| self.intent.take());
         let (send, result) = channel();
         let _worker = std::thread::Builder::new()
@@ -404,7 +407,7 @@ impl Outside {
                 if let Some(intent) = intent {
                     intent.complete(Delivery::Processed);
                 }
-                let result = verify_generation(store.as_ref(), generation).map(|disk| {
+                let result = verify_generation(store.as_ref(), &generation).map(|disk| {
                     let receipt = outbox.zip(record).and_then(|(outbox, (kind, body))| {
                         let attempt = outbox.begin_outside(kind, body).ok()?;
                         Some(TransportAudit { outbox, attempt })
@@ -475,7 +478,7 @@ impl Outside {
         };
         let step = self.audit.take()?.next;
         let authorization = match result {
-            Ok(authorization) if authorization.generation == a.settings.outside_generation() => {
+            Ok(authorization) if authorization.generation == a.settings.outside_epoch() => {
                 authorization
             }
             Err(AuditError::Changed(disk)) => {
@@ -483,8 +486,8 @@ impl Outside {
                 self.stop(a);
                 return Some(AuditResume::Finished);
             }
-            Err(AuditError::Unreadable) => {
-                a.settings_unreadable = true;
+            Err(AuditError::Settings(kind)) => {
+                a.note_settings_failure(kind);
                 self.stop(a);
                 return Some(AuditResume::Finished);
             }
@@ -1180,7 +1183,7 @@ fn proposal_intent(call: &BridgeCall) -> Option<(&'static str, String)> {
 
 fn audit_error(error: AuditError) -> ErrorObject {
     ErrorObject::runtime(match error {
-        AuditError::Changed(_) | AuditError::Unreadable => BRIDGE_OFF,
+        AuditError::Changed(_) | AuditError::Settings(_) => BRIDGE_OFF,
         AuditError::Busy => purge_ui_model::assist::text::SETTINGS_READ_BUSY,
         AuditError::Storage => purge_ui_model::assist::text::FAILED_OUTBOX,
     })
@@ -1353,8 +1356,51 @@ mod tests {
     fn persisted(profile: &Profile, a: &mut AssistantUi) -> crate::prefs::Store {
         let store = crate::prefs::Store::at(profile.outbox().with_file_name("ui-settings.ini"));
         store.save_assistant(&a.settings).unwrap();
+        a.settings = store.read_assistant().unwrap();
         a.persisted = Some(store.clone());
         store
+    }
+
+    #[test]
+    fn restoring_a_different_owner_at_the_same_generation_revokes_the_grant() {
+        for replace_id in [true, false] {
+            let profile = Profile::new();
+            let (mut outside, mut a, replies) = sharing(Instant::now(), WAIT);
+            let scope = outside.preview.as_ref().unwrap().scope;
+            let store = persisted(&profile, &mut a);
+            let binding = store.assistant_binding().unwrap();
+            a.settings.set_credential_profile(1, binding.clone());
+            store.save_assistant(&a.settings).unwrap();
+            a.settings = store.read_assistant().unwrap();
+            outside.answer_consent(&a, true, true, Some(scope.scan), None);
+            wait_audit(&mut outside, &mut a, Some(scope.scan));
+            replies.try_recv().unwrap().unwrap();
+            assert_eq!(outside.grant, Some(scope));
+            let mut restored = a.settings.clone();
+            if replace_id {
+                restored.set_credential_profile(2, binding);
+            } else {
+                restored.set_credential_profile(1, "different-binding".into());
+            }
+            assert_eq!(
+                restored.outside_generation(),
+                a.settings.outside_generation()
+            );
+            store.save_assistant(&restored).unwrap();
+            let (request, reply) = Request::for_test(
+                BridgeCall::BridgeView(BridgeViewParams {
+                    scan_id: scope.scan.0,
+                }),
+                CONNECTION,
+                Instant::now() + WAIT,
+            );
+            outside.pending = Some(request);
+            outside.start_check(&a, AuditNext::Route, None);
+            wait_audit(&mut outside, &mut a, Some(scope.scan));
+            refusal(&reply, BRIDGE_OFF);
+            assert!(outside.grant.is_none());
+            assert!(outside.connection.is_none());
+        }
     }
 
     #[test]
@@ -1401,7 +1447,7 @@ mod tests {
         refusal(&reply, BRIDGE_OFF);
         assert!(outside.grant.is_none());
         assert!(outside.connection.is_none());
-        assert_eq!(a.settings, other);
+        assert_eq!(a.settings, store.read_assistant().unwrap());
     }
 
     #[test]

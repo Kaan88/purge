@@ -349,7 +349,7 @@ impl PurgeApp {
         if !sample {
             match o.store.read_assistant() {
                 Ok(settings) => model.assist.settings = settings,
-                Err(_) => model.assist.settings_unreadable = true,
+                Err(error) => model.assist.note_settings_failure(error.kind()),
             }
             model.assist.persisted = Some(o.store.clone());
             Self::reconcile_assistant_at_start(o.store.clone());

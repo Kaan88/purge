@@ -203,6 +203,9 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
     let a = &m.assist;
     let w = width - 36.0;
     let message = a.message.as_ref().map_or(0.0, |msg| text_h(ui, w, msg));
+    if a.settings_unavailable {
+        return 36.0 + text_h(ui, w, text::SETTINGS_DIRECTORY_UNAVAILABLE);
+    }
     if a.settings_unreadable {
         return 70.0 + text_h(ui, w, text::SETTINGS_UNREADABLE) + message;
     }
@@ -251,7 +254,16 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
     let mut y = card.y + 13.0;
     let first = ui.ctls.len();
     ui.card(card);
-    if a.settings_unreadable {
+    if a.settings_unavailable {
+        paragraph(
+            ui,
+            id("CardAssistant"),
+            x,
+            y,
+            w,
+            text::SETTINGS_DIRECTORY_UNAVAILABLE,
+        );
+    } else if a.settings_unreadable {
         y += paragraph(ui, id("CardAssistant"), x, y, w, text::SETTINGS_UNREADABLE);
         if let Some(message) = &a.message {
             y += paragraph(ui, id("AssistTestText"), x, y, w, message);

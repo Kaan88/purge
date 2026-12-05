@@ -181,6 +181,7 @@ impl From<AssistSettings> for SavedServices {
 
 pub enum ServiceSaveError {
     Stale(Box<AssistSettings>),
+    FailedAfterPublish(&'static str, Box<AssistSettings>),
     Unreadable,
     Failed(&'static str),
 }
@@ -206,6 +207,7 @@ pub enum Catalogue {
 pub struct AssistantUi {
     pub settings: AssistSettings,
     pub settings_unreadable: bool,
+    pub settings_unavailable: bool,
     pub settings_reloaded: bool,
     pub pane: AssistPane,
     pub open: bool,
@@ -260,6 +262,7 @@ impl AssistantUi {
         Self {
             settings: AssistSettings::new(),
             settings_unreadable: false,
+            settings_unavailable: false,
             settings_reloaded: false,
             pane: AssistPane::new(),
             open: false,
@@ -329,14 +332,15 @@ enum SavedApproval<'a> {
 }
 
 struct DiskSettings {
-    lease: std::fs::File,
+    lease: crate::prefs::AssistantLease,
     settings: AssistSettings,
 }
 
 impl DiskSettings {
     fn read(store: &crate::prefs::Store) -> std::io::Result<Self> {
         let lease = store.assistant_lock(false)?;
-        let settings = store.read_assistant()?;
+        let settings = lease.read()?;
+        lease.check_current()?;
         Ok(Self { lease, settings })
     }
 }
@@ -350,8 +354,17 @@ fn settings_check_failure(error: &std::io::Error) -> Failure {
 }
 
 impl AssistantUi {
+    pub(crate) fn note_settings_failure(&mut self, kind: std::io::ErrorKind) {
+        self.settings_unreadable = kind == std::io::ErrorKind::InvalidData;
+        self.settings_unavailable = !self.settings_unreadable;
+        if self.settings_unavailable {
+            self.message = Some(text::SETTINGS_DIRECTORY_UNAVAILABLE.into());
+        }
+    }
+
     fn accept_disk_settings(&mut self, settings: &AssistSettings) {
         self.settings_unreadable = false;
+        self.settings_unavailable = false;
         if !self.settings.same_revision(settings) {
             self.settings = settings.clone();
             self.settings_reloaded = true;
@@ -367,7 +380,7 @@ impl AssistantUi {
 struct Verified<T> {
     result: Result<T, Failure>,
     disk: Option<DiskSettings>,
-    unreadable: bool,
+    settings_error: Option<std::io::ErrorKind>,
 }
 
 impl<T> Verified<T> {
@@ -375,7 +388,7 @@ impl<T> Verified<T> {
         Self {
             result,
             disk: None,
-            unreadable: false,
+            settings_error: None,
         }
     }
 
@@ -384,8 +397,8 @@ impl<T> Verified<T> {
         a: &mut AssistantUi,
         approval: Option<SavedApproval<'_>>,
     ) -> (Result<T, Failure>, Option<DiskSettings>) {
-        if self.unreadable {
-            a.settings_unreadable = true;
+        if let Some(kind) = self.settings_error {
+            a.note_settings_failure(kind);
         }
         let matches = match (&self.disk, approval) {
             (Some(disk), Some(approval)) => {
@@ -406,7 +419,10 @@ impl<T> Verified<T> {
 }
 
 impl SavedApproval<'_> {
-    fn lock(&self, store: Option<&crate::prefs::Store>) -> Result<Option<std::fs::File>, Failure> {
+    fn lock(
+        &self,
+        store: Option<&crate::prefs::Store>,
+    ) -> Result<Option<crate::prefs::AssistantLease>, Failure> {
         let Some(store) = store else { return Ok(None) };
         let disk = DiskSettings::read(store).map_err(|error| settings_check_failure(&error))?;
         if !self.matches(&disk.settings) {
@@ -447,13 +463,14 @@ impl SavedApproval<'_> {
                 Verified {
                     result,
                     disk: Some(disk),
-                    unreadable: false,
+                    settings_error: None,
                 }
             }
             Err(error) => Verified {
                 result: Err(settings_check_failure(&error)),
                 disk: None,
-                unreadable: error.kind() != std::io::ErrorKind::TimedOut,
+                settings_error: (error.kind() != std::io::ErrorKind::TimedOut)
+                    .then_some(error.kind()),
             },
         }
     }
@@ -1569,7 +1586,7 @@ mod tests {
         let (result, guard) = result.accept(&mut a, Some(approval));
         assert!(matches!(result, Err(Failure::ApprovalChanged)));
         assert!(a.settings_reloaded);
-        assert_eq!(a.settings, settings);
+        assert_eq!(a.settings, store.read_assistant().unwrap());
         assert!(
             matches!(store.assistant_lock_for(true, std::time::Duration::ZERO), Err(error) if error.kind() == std::io::ErrorKind::TimedOut)
         );
