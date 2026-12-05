@@ -1,11 +1,11 @@
-//! Launch markers, the port of `ui/Purge.App/Shell/LaunchMarkers.cs` (ENGINE_PLAN.md §9.2,
+//! Launch markers (ENGINE_PLAN.md §9.2,
 //! measurement (a)): each marker is the time in milliseconds since the kernel created this
 //! process. When `PURGE_BENCH_OUT` names a file, the markers are appended to it as one line per
 //! launch, `name=ms name=ms ...` with one decimal, once the bench's end marker is reached
 //! (`cargo xtask bench-launch` reads the last line). Off the bench [`mark`] costs one check and
 //! records nothing.
 //!
-//! The names are the WinUI app's where the step exists here: `main`, `window_ctor` (the host
+//! Recorded markers include `main`, `window_ctor` (the host
 //! starts the app), `first_tick` (the first frame is drawn), `presented` (after the next DWM
 //! composition once the first frame was presented and the window shown), `rows_set`,
 //! `names_visible` (the program names are in the first presented frame: `presented`'s time),
@@ -16,9 +16,6 @@
 //! [`BENCH_TIMEOUT`] of the first frame). `list_patched` is this app's own: the real engine's list
 //! has the `programs.patch`es that follow its reply (`purge_client::startup::PATCH_WAIT`).
 //!
-//! Deliberately not here: TraceLogging, and the WinUI-only markers (`module_init`,
-//! `on_launched`, the XAML steps).
-
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -45,12 +42,12 @@ impl BenchUntil {
     }
 }
 
-/// A later `--bench-until` marker gets at most this long after the first frame (the WinUI
-/// app's); then `bench_timeout` is marked and the line written as it is.
+/// A later `--bench-until` marker gets this long after the first frame. On expiry, mark
+/// `bench_timeout` and write the line.
 pub const BENCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// With `--bench-exit` and a live engine, the window waits at most this long after the end
-/// marker for the icon load to end, so its atlas is saved for the next launch (the WinUI app's).
+/// marker for the icon load to end, so its atlas is saved for the next launch.
 pub const ICONS_SAVE_WAIT: Duration = Duration::from_secs(10);
 
 struct State {
@@ -115,7 +112,7 @@ pub fn format(marks: &[(&str, f64)]) -> String {
         .join(" ")
 }
 
-/// Appends the line to `PURGE_BENCH_OUT`. A write that fails is ignored, as in the WinUI app.
+/// Appends the line to `PURGE_BENCH_OUT`. A write that fails is ignored.
 pub fn flush() {
     let Ok(s) = state().lock() else { return };
     let Some(path) = &s.out else { return };

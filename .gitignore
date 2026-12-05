@@ -16,10 +16,5 @@ vm/results/
 *.tsv.gz
 !kb/baselines/*.tsv.gz
 
-# .NET build output (ui/, from M3)
-ui/**/bin/
-ui/**/obj/
-.vs/
-
 # Secrets: the VM password file never belongs in the repo
 vmpw*.txt

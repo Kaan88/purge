@@ -816,7 +816,7 @@ fn a_write_goes_out_while_the_reader_waits_in_a_pending_read() {
 /// The real broker pipe server (`serve::run`, its client check and its `engine.hello` gate), run
 /// unelevated by the `pipe_harness` example, expecting this test process as its client.
 #[test]
-#[ignore = "needs `cargo build -p purge-broker --example pipe_harness` in this CARGO_TARGET_DIR first"]
+#[ignore = "needs `cargo build --release -p purge-broker --example pipe_harness` in this CARGO_TARGET_DIR first"]
 fn hello_completes_against_the_real_broker_pipe_server() {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
@@ -825,7 +825,7 @@ fn hello_completes_against_the_real_broker_pipe_server() {
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"));
     // Absolute, as the launcher makes it: GetFullPathNameW also turns `/` into `\`, and the image
     // check compares names as they are.
-    let exe = std::path::absolute(target.join(r"debug\examples\pipe_harness.exe")).unwrap();
+    let exe = std::path::absolute(target.join(r"release\examples\pipe_harness.exe")).unwrap();
     assert!(exe.is_file(), "{} is not built", exe.display());
     let me = purge_win::process::ProcessHandle::current().unwrap();
     let image = std::env::current_exe().unwrap();

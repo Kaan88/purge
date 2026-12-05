@@ -1933,12 +1933,11 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     $to = Move-M3EvidenceAside $ev
     Check 'm3-sec: an evidence dir with files is moved aside' ($to -and -not (Test-Path -LiteralPath $ev) -and (Test-Path -LiteralPath (Join-Path $to 'summary.json')))
     # The payload's UI (New-M3SecPayload): the Rust Purge.exe alone, given as the file or as a cargo release folder
-    # (never its engine, broker or build files); the WinUI publish folder (Purge.pri beside Purge.exe) whole.
+    # (never its engine, broker or build files).
     $pw = Join-Path $Work 'm3-payload'
-    $rel = Join-Path $pw 'release'; $pub = Join-Path $pw 'ui-publish'
-    New-Item -ItemType Directory -Force $rel, (Join-Path $pub 'de-DE') | Out-Null
+    $rel = Join-Path $pw 'release'
+    New-Item -ItemType Directory -Force $rel | Out-Null
     foreach ($n in 'purge-engine.exe', 'purge-broker.exe', 'purge-mcp.exe', 'Purge.exe', 'Purge.pdb', 'xtask.exe') { [IO.File]::WriteAllText((Join-Path $rel $n), $n) }
-    foreach ($n in 'Purge.exe', 'Purge.pri', 'Microsoft.WindowsAppRuntime.dll', 'de-DE\Purge.resources.dll') { [IO.File]::WriteAllText((Join-Path $pub $n), "winui $n") }
     # The release broker as New-M3SecPayload checks it (install.ps1 Get-BrokerBuild, review S-A): its staging marker.
     $relMarker = [regex]::Match([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'install\install.ps1')), "BrokerToolkitMarker = '([^']+)'").Groups[1].Value
     [IO.File]::WriteAllText((Join-Path $rel 'purge-broker.exe'), "purge-broker.exe $relMarker")
@@ -1955,11 +1954,9 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         Check 'm3 payload: the MCP server is staged beside the engine' (Test-Path -LiteralPath (Join-Path $x 'purge-mcp.exe') -PathType Leaf)
         @(Get-ChildItem -LiteralPath (Join-Path $x 'ui') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring((Join-Path $x 'ui').Length + 1) } | Sort-Object)
     }
-    $a = & $uiOf (Join-Path $rel 'Purge.exe'); $b = & $uiOf $rel; $c = & $uiOf $pub
+    $a = & $uiOf (Join-Path $rel 'Purge.exe'); $b = & $uiOf $rel
     Check 'm3 payload: the Rust UI is ui\Purge.exe alone, as a file or from a cargo release folder' (($a -join ',') -ceq 'Purge.exe' -and ($b -join ',') -ceq 'Purge.exe' -and
         [IO.File]::ReadAllText((Join-Path $rel 'Purge.exe')) -eq 'Purge.exe')
-    Check 'm3 payload: the WinUI publish folder (Purge.pri beside Purge.exe) goes whole' (($c -join ',') -ceq (@('de-DE\Purge.resources.dll', 'Microsoft.WindowsAppRuntime.dll', 'Purge.exe', 'Purge.pri') -join ',') -and
-        (Test-M3WinUiPublish (Join-Path $pub 'Purge.exe')) -and -not (Test-M3WinUiPublish (Join-Path $rel 'Purge.exe')))
     $M3.engine = ''; $M3.broker = ''; $M3.ui = ''
     # The guest script knows every case of the list (each id has its own switch branch or pattern).
     $guestText = [IO.File]::ReadAllText((Join-Path $Guest 'm3-sec.ps1'))
@@ -1987,9 +1984,9 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     $missing = @($hostPhases | Where-Object { $vs -notmatch ("'" + [regex]::Escape($_) + "'") -or $guestText -notmatch ("(?m)^\s+'" + [regex]::Escape($_) + "' \{") })
     Check 'm3-sec S-F/S-G: the host runs sf-start..sf-end and sg-start..sg-recover-end, each a guest phase in the ValidateSet' (
         (($hostPhases -join ',') -eq 'sf-end,sf-next,sf-panic,sf-shown,sf-start,sg-exec,sg-recover,sg-recover-end,sg-run,sg-start') -and $missing.Count -eq 0) ($missing -join ', ')
-    Check 'm3-sec S-F/S-G: only a toolkit run, S-F before the main client, S-G after its client-end' (
-        $consentText -match "(?s)if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?'kill-run'.*?'sf-start'.*?'sf-end'.*?\}\s+\`$null = Invoke-M3SecPhase 'consent-start'" -and
-        $consentText -match "(?s)'client-end' 'consent'.*?if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?foreach \(\`$c in 'client', 'rollback', 'resume'\).*?'sg-recover-end'.*?Complete-M3Sec")
+    Check 'm3-sec S-F/S-G: only a rig-panic toolkit run, S-F before the main client, S-G after its client-end' (
+        $consentText -match "(?s)if \(""\`$ConsentUi"" -eq 'toolkit' -and -not \`$ReleaseBroker\) \{.*?'kill-run'.*?'sf-start'.*?'sf-end'.*?\}\s+\`$null = Invoke-M3SecPhase 'consent-start'" -and
+        $consentText -match "(?s)'client-end' 'consent'.*?if \(""\`$ConsentUi"" -eq 'toolkit' -and -not \`$ReleaseBroker\) \{.*?foreach \(\`$c in 'client', 'rollback', 'resume'\).*?'sg-recover-end'.*?Complete-M3Sec")
     $cases = @($x.consent.toolkit.sg_cases)
     Check 'm3-sec S-G: the expectations'' cases are the host''s and the guest''s' (($cases -join ',') -eq 'client,rollback,resume' -and
         $guestText -match "function Assert-SgCase\(\[string\]\`$Case\) \{ if \(@\('client', 'rollback', 'resume'\) -notcontains")

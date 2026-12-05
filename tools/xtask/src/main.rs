@@ -17,9 +17,8 @@
 //!   snap-2) and write its `purge.plan/0`; `replay-all` does so for the M0 runs and scores them with
 //!   rigtool when it is built; `replay-diff` replays the M0 runs and compares the plans with the
 //!   committed m1a.6 plans, every difference with an allowed reason (see replay.rs).
-//! - `bench-launch`: the launch bench of the WinUI shell against the bare-WinUI control (not part of `ci`; see
-//!   bench_launch.rs).
-//! - `gen-dto`: JSON Schemas of the current engine API under `ui/Purge.Client/Schema/`.
+//! - `bench-launch`: startup measurements for the Rust UI (run separately from ci).
+//! - `gen-dto`: JSON Schemas of the current engine API under `crates/purge-rpc/schema/`.
 //!   `--check` fails on a difference.
 //! - `notices`: write `THIRD-PARTY-NOTICES.txt`, the licences of the crates the shipped binaries link,
 //!   from `Cargo.lock` (see notices.rs); `--check` fails when the committed file is out of date.
@@ -28,8 +27,8 @@
 //! - `ci`: fmt check, clippy, tests, a standalone clippy of `purge-mcp`, clippy and the feature-gated
 //!   tests of the rig-exec build (engine CLI), every purge-exec test target with its `fault-inject` and
 //!   `test-support` features (crash matrix, object ops), check-deps, notices --check, no-new-walks, ui-strings,
-//!   scanner-coverage, `gen-dto --check`, and the UI (`dotnet build` and `dotnet test`; skipped when no
-//!   .NET SDK is installed unless `--require-ui` is given).
+//!   scanner-coverage and gen-dto --check. The workspace tests run in debug and release profiles.
+//!   The feature-specific suites run in release profile.
 
 mod baseline_sites;
 mod bench_launch;
@@ -128,14 +127,10 @@ const EXEC_TEST_FEATURES: &str = "purge-exec/fault-inject,purge-exec/test-suppor
 const BROKER_TOOLKIT_FEATURE: &str = "toolkit-consent";
 
 fn ci(root: &Path, args: &[String]) -> Result<bool> {
-    let mut require_ui = false;
-    for arg in args {
-        match arg.as_str() {
-            "--require-ui" => require_ui = true,
-            other => bail!("ci: unknown argument {other}"),
-        }
+    if let Some(arg) = args.first() {
+        bail!("ci: unknown argument {arg}");
     }
-    let cargo_steps: [&[&str]; 9] = [
+    let cargo_steps: [&[&str]; 10] = [
         &["fmt", "--all", "--", "--check"],
         &[
             "clippy",
@@ -146,6 +141,7 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
             "warnings",
         ],
         &["test", "--workspace"],
+        &["test", "--release", "--workspace"],
         // purge-mcp on its own, with only the features its own tree enables: code that compiles only
         // because another member unified a feature in fails here (see check_deps.rs).
         &[
@@ -178,6 +174,7 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
         ],
         &[
             "test",
+            "--release",
             "-p",
             "purge-engine",
             "--features",
@@ -188,7 +185,14 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
             "--test",
             "engine",
         ],
-        &["test", "-p", "purge-exec", "--features", EXEC_TEST_FEATURES],
+        &[
+            "test",
+            "--release",
+            "-p",
+            "purge-exec",
+            "--features",
+            EXEC_TEST_FEATURES,
+        ],
         // The broker with its toolkit consent dialog, which the workspace steps above do not compile
         // (review of BROKER-CONSENT-UI, B2): the dialog's own modules and tests, and the preview.
         &[
@@ -204,6 +208,7 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
         ],
         &[
             "test",
+            "--release",
             "-p",
             "purge-broker",
             "--features",
@@ -243,69 +248,6 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
     if !gen_dto::run(root, &["--check".to_owned()])? {
         bail!("step failed: gen-dto --check");
     }
-    println!("xtask ci: ui");
-    if !ui_step(root, require_ui)? {
-        bail!("step failed: ui");
-    }
     println!("xtask ci: all steps passed");
     Ok(true)
-}
-
-/// The .NET SDK: `dotnet` on PATH first, then the SDK's default directory. `None` when neither runs.
-fn dotnet() -> Option<PathBuf> {
-    for candidate in [
-        PathBuf::from("dotnet"),
-        PathBuf::from(r"C:\Program Files\dotnet\dotnet.exe"),
-    ] {
-        let runs = Command::new(&candidate)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if runs.is_ok_and(|s| s.success()) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// `dotnet build` of the solution, then `dotnet test` of the client tests. Without an SDK the step is
-/// skipped, unless `--require-ui` asks for it (M3_DESIGN.md §6.5, package M3-GEN-DTO).
-fn ui_step(root: &Path, require: bool) -> Result<bool> {
-    let Some(dotnet) = dotnet() else {
-        if require {
-            bail!("no .NET SDK found (looked on PATH and in C:\\Program Files\\dotnet)");
-        }
-        println!("xtask ci: no .NET SDK; ui skipped (pass --require-ui to require it)");
-        return Ok(true);
-    };
-    let solution = root.join("ui").join("Purge.slnx");
-    println!(
-        "xtask ci: {} build {}",
-        dotnet.display(),
-        solution.display()
-    );
-    let status = Command::new(&dotnet)
-        .arg("build")
-        .arg(&solution)
-        .arg("--nologo")
-        .current_dir(root)
-        .status()
-        .with_context(|| format!("running {} build", dotnet.display()))?;
-    if !status.success() {
-        return Ok(false);
-    }
-    let tests = root
-        .join("ui")
-        .join("Purge.Client.Tests")
-        .join("Purge.Client.Tests.csproj");
-    println!("xtask ci: {} test {}", dotnet.display(), tests.display());
-    let status = Command::new(&dotnet)
-        .arg("test")
-        .arg(&tests)
-        .args(["--no-build", "--nologo"])
-        .current_dir(root)
-        .status()
-        .with_context(|| format!("running {} test", dotnet.display()))?;
-    Ok(status.success())
 }

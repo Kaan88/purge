@@ -502,25 +502,18 @@ fn stop_aborts_a_request_in_flight() {
 }
 
 #[test]
-fn no_server_is_offline() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+fn a_connection_closed_without_a_reply_is_offline() {
+    // Keep the port bound until the request finishes. With no queued replies, the test
+    // server records the request and closes the connection without sending a response.
+    let server = Server::start(vec![]);
     let dir = TempDir::new("offline");
-    let a = Assistant::new(
-        ProviderConfig::Ollama {
-            endpoint: format!("http://127.0.0.1:{port}").parse().unwrap(),
-            model: "m".into(),
-        },
-        Outbox::new(dir.0.join("outbox.jsonl")),
-    )
-    .unwrap();
+    let a = ollama(&server, &dir);
     let e = a
         .run(&Task::Review, &sample_view(), &Cancel::new())
         .unwrap_err();
     assert!(matches!(e, Failure::Offline { .. }), "{e:?}");
     assert_eq!(e.state(), FailState::Offline);
+    assert!(!server.requests().is_empty());
 }
 
 #[test]

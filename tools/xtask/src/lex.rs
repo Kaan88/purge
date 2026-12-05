@@ -1,4 +1,4 @@
-//! Minimal lexers that pull string literals out of Rust and C# source.
+//! Minimal lexer for Rust string literals.
 //!
 //! They only need to tell strings apart from comments, char literals and lifetimes; everything else is
 //! skipped. Escapes are decoded so the literal compares as the text a user would see.
@@ -52,7 +52,7 @@ impl Cursor {
         }
     }
     /// Skips a `/* */` comment whose opening `/*` was already consumed.
-    fn skip_block_comment(&mut self, nested: bool) {
+    fn skip_block_comment(&mut self) {
         let mut depth = 1;
         while let Some(c) = self.bump() {
             if c == '*' && self.eat('/') {
@@ -60,12 +60,12 @@ impl Cursor {
                 if depth == 0 {
                     return;
                 }
-            } else if nested && c == '/' && self.eat('*') {
+            } else if c == '/' && self.eat('*') {
                 depth += 1;
             }
         }
     }
-    /// Reads a backslash escape (the `\` already consumed) shared by Rust and C#.
+    /// Reads a backslash escape (the `\` already consumed).
     fn escape(&mut self, out: &mut String) {
         let Some(c) = self.bump() else { return };
         match c {
@@ -73,15 +73,10 @@ impl Cursor {
             'r' => out.push('\r'),
             't' => out.push('\t'),
             '0' => out.push('\0'),
-            'u' | 'x' | 'U' => {
-                // Rust `\u{..}` / `\x..`, C# `\uXXXX` / `\xX..` / `\UXXXXXXXX`.
+            'u' | 'x' => {
+                // Unicode escapes are braced. Byte escapes have two hex digits.
                 let braced = self.eat('{');
-                let max = match (braced, c) {
-                    (true, _) => 6,
-                    (false, 'U') => 8,
-                    (false, 'u') => 4,
-                    _ => 2,
-                };
+                let max = if braced { 6 } else { 2 };
                 let mut hex = String::new();
                 while let Some(h) = self.peek(0) {
                     if !h.is_ascii_hexdigit() || hex.len() == max {
@@ -118,7 +113,7 @@ pub fn rust_literals(src: &str) -> Vec<Literal> {
             cur.skip_line();
         } else if c == '/' && cur.peek(1) == Some('*') {
             cur.pos += 2;
-            cur.skip_block_comment(true);
+            cur.skip_block_comment();
         } else if c == '"' {
             cur.bump();
             out.push(Literal {
@@ -221,99 +216,6 @@ fn rust_raw(cur: &mut Cursor) -> Option<String> {
     Some(s)
 }
 
-/// String literals of a C# source file: regular, verbatim (`@"…"`), interpolated (`$"…"`, holes kept as
-/// written) and raw (`"""…"""`).
-pub fn csharp_literals(src: &str) -> Vec<Literal> {
-    let mut cur = Cursor::new(src);
-    let mut out = Vec::new();
-    while let Some(c) = cur.peek(0) {
-        let line = cur.line;
-        if c == '/' && cur.peek(1) == Some('/') {
-            cur.skip_line();
-        } else if c == '/' && cur.peek(1) == Some('*') {
-            cur.pos += 2;
-            cur.skip_block_comment(false);
-        } else if c == '\'' {
-            cur.bump();
-            if cur.eat('\\') {
-                cur.bump();
-            }
-            while let Some(x) = cur.bump() {
-                if x == '\'' || x == '\n' {
-                    break;
-                }
-            }
-        } else if c == '"'
-            || ((c == '@' || c == '$') && matches!(cur.peek(1), Some('"' | '@' | '$')))
-        {
-            let mut verbatim = false;
-            while let Some(p @ ('@' | '$')) = cur.peek(0) {
-                verbatim |= p == '@';
-                cur.bump();
-            }
-            if cur.peek(0) != Some('"') {
-                continue;
-            }
-            let mut quotes = 0;
-            while cur.peek(quotes) == Some('"') {
-                quotes += 1;
-            }
-            let text = if quotes >= 3 {
-                csharp_raw(&mut cur, quotes)
-            } else if quotes == 2 && !verbatim {
-                // Empty regular string `""`.
-                cur.bump();
-                cur.bump();
-                String::new()
-            } else {
-                cur.bump();
-                csharp_quoted(&mut cur, verbatim)
-            };
-            out.push(Literal { line, text });
-        } else {
-            cur.bump();
-        }
-    }
-    out
-}
-
-fn csharp_quoted(cur: &mut Cursor, verbatim: bool) -> String {
-    let mut s = String::new();
-    while let Some(c) = cur.bump() {
-        match c {
-            '"' if verbatim && cur.peek(0) == Some('"') => {
-                cur.bump();
-                s.push('"');
-            }
-            '"' => break,
-            '\\' if !verbatim => cur.escape(&mut s),
-            '\n' if !verbatim => break,
-            other => s.push(other),
-        }
-    }
-    s
-}
-
-fn csharp_raw(cur: &mut Cursor, quotes: usize) -> String {
-    for _ in 0..quotes {
-        cur.bump();
-    }
-    let mut s = String::new();
-    while cur.peek(0).is_some() {
-        if (0..quotes).all(|i| cur.peek(i) == Some('"')) {
-            for _ in 0..quotes {
-                cur.bump();
-            }
-            break;
-        }
-        if let Some(c) = cur.bump() {
-            s.push(c);
-        }
-    }
-    // Multi-line raw strings drop the first and last line breaks.
-    s.trim_matches(|c| c == '\n' || c == '\r').to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,21 +244,6 @@ let m = "multi\
                 (7, "bytes".to_string()),
                 (7, "simple raw".to_string()),
                 (8, "multiline".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn csharp_strings() {
-        let src = "// \"comment\"\nvar a = \"reg \\\"x\\\"\"; char c = '\"';\nvar v = @\"C:\\dir \"\"q\"\"\";\nvar i = $\"n={n}\"; var e = \"\";\nvar r = \"\"\"\n  raw \"text\"\n  \"\"\";\n";
-        assert_eq!(
-            texts(csharp_literals(src)),
-            vec![
-                (2, "reg \"x\"".to_string()),
-                (3, "C:\\dir \"q\"".to_string()),
-                (4, "n={n}".to_string()),
-                (4, String::new()),
-                (5, "  raw \"text\"\n  ".to_string()),
             ]
         );
     }

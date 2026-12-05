@@ -632,4 +632,4 @@ ENGINE_PLAN.md is not edited here. Besides the list in M3_DESIGN §17:
 | §9 S5 | "Pre-select user data", "Pre-select app caches", "Close running apps without asking", "Always start as administrator" | Not built (section 2, F7) |
 | §9 S7 "Remove entry" | A dialog of its own | Part of the forced scan (F1) |
 | §3.4 | `scan --fp fp.json --mode external` as the external path | The product path is the broker's stored fingerprint; the CLI form stays for the rig |
-| §10.1 `xtask ci` | DTO schema drift, C# tests | The `ui` step is behind `--require-ui`; the WinUI tree is still in the repository but no longer ships |
+| §10.1 cargo xtask ci | Release-profile Rust tests and RPC schema drift | The Rust UI and client are covered by workspace tests. The DTO check uses crates/purge-rpc/schema. |

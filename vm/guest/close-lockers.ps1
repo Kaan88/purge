@@ -315,7 +315,7 @@ switch ($Case) {
         if ($LASTEXITCODE) { throw 'Could not compile PID-reuse driver' }
         $installLog = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'install.ps1') -SkipBuild `
             -Engine (Join-Path $PSScriptRoot 'purge-engine.exe') -Broker (Join-Path $PSScriptRoot 'purge-broker.exe') `
-            -Kb (Join-Path $stage 'kb') -UiPublishDir $clientDir 2>&1 | ForEach-Object { "$_" })
+            -Kb (Join-Path $stage 'kb') -Ui (Join-Path $clientDir 'Purge.exe') 2>&1 | ForEach-Object { "$_" })
         $installExit = $LASTEXITCODE
         $installLog | Set-Content -LiteralPath (Join-Path $out 'install.log')
         $checkLog = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'install.ps1') -Check 2>&1 | ForEach-Object { "$_" })

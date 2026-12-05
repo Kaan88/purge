@@ -3,6 +3,10 @@
 Purge, a Windows uninstaller and leftover cleaner. This file holds the rules for working on it with the shared toolkit; how to
 build and test it is in `README.md` and `.github/workflows/`.
 
+The product UI is the Rust binary in `bins/purge-ui`. Run `cargo xtask ci` for the gate, including
+workspace tests in debug and release profiles and `cargo xtask gen-dto --check`. RPC schemas live
+in `crates/purge-rpc/schema`.
+
 ## Using the shared toolkit (`Kaan88/markdown-shared-rs`)
 
 This app is built on the owner's toolkit, pinned by commit in `Cargo.toml`. Its widgets are pieces

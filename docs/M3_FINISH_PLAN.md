@@ -1,5 +1,7 @@
 # M3 finish plan (final stretch, 2026-11-22)
 
+> The Rust UI now ships as Purge.exe. The .NET UI and its build steps in this document are historical. See DECISIONS.md.
+
 User goal (2026-11-22): finish every open step to the M3 gate, then an overall Fable audit, fix until Fable is
 satisfied. Coordinator: Claude Code (Opus 5.5). Push as you go. Host: laptop DESKTOP-K1F333G (4C/8T).
 

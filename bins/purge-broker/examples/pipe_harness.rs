@@ -1,7 +1,7 @@
-//! A test-only harness: the broker's real pipe server (`serve::run`, the real client check, the real
-//! `engine.hello` gate) over a fresh named pipe, unelevated, for the C# client tests
-//! (`ui/Purge.Client.Tests/BrokerPipeTests.cs`). It is an example target: no release build contains it, and
-//! `purge-broker.exe` itself has no way to skip its elevation start check.
+//! A test-only harness for the Rust client against the broker's real pipe server.
+//! It runs unelevated over a fresh named pipe using the real peer check and hello gate.
+//! Build it with cargo build --release -p purge-broker --example pipe_harness.
+//! The installer ships purge-broker.exe, whose elevation check remains in force.
 //!
 //! `pipe_harness <pipe-name> <client-pid> <client-ctime> <client-image>`: the client is the process the
 //! broker expects (its pid, FILETIME creation time and image). The harness prints `READY <pipe path>`

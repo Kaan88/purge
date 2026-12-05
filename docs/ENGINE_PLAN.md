@@ -1,5 +1,7 @@
 # Purge: Engine and App Architecture and Delivery Plan
 
+> The Rust UI now ships as Purge.exe. The .NET UI and its build steps in this document are historical. See DECISIONS.md.
+
 Status: **plan v2, 2026-11-11.** This version replaces the 2026-11-11 draft after four reviews (safety, coverage, launch/UI, feasibility). Every critical and major review issue is resolved in the body. Appendix B, the Review log, maps each one to its resolution.
 
 This document replaces the leftover-engine parts of `docs/PARITY.md`. It also covers the program list, safety, UI and AI-agent design. Where it conflicts with `PARITY.md`, this plan wins; the required `PARITY.md` edits are in §11.5.

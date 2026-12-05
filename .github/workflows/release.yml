@@ -1,6 +1,6 @@
 # Purge's release, for Hub (Kaan88/mdhub, docs/COMPLIANCE.md). A release is cut by pushing the tag
 # v<version>, where <version> is [workspace.package] version of Cargo.toml (the one version of Purge;
-# the run fails when the tag says another). It builds the release engine, broker and UI (three
+# the run fails when the tag says another). It builds the release engine, broker, UI and MCP (four
 # separate cargo --locked builds; Purge.exe is the Rust UI, bins\purge-ui) and the Inno setup with
 # install\inno\build-installer.ps1, checks that every exe and the setup carry the version, writes
 # hub.txt from the files it uploads (tools\write-hub-txt.ps1, a copy of Hub's), checks every hash, and
@@ -207,7 +207,7 @@ jobs:
           # In-process (&), not a child pwsh: the file list is hashtables, which a child would get as text.
           & ./tools/write-hub-txt.ps1 -App purge -Repo purge -Version $v -Notes $oneLine -NotesFile $notesName `
             -Kind setup -Exe Purge.exe -Uninstall '{7C1B9E64-2D58-4F1A-9B03-6E4C5A8D7F21}_is1' `
-            -Wait 'Purge.exe,purge-engine.exe,purge-broker.exe,purge-mcp.exe,RestartAgent.exe' -Files $files -Out dist/hub.txt
+            -Wait 'Purge.exe,purge-engine.exe,purge-broker.exe,purge-mcp.exe' -Files $files -Out dist/hub.txt
           if ($LASTEXITCODE) { throw 'write-hub-txt failed' }
           Get-Content dist/hub.txt
 
@@ -223,7 +223,7 @@ jobs:
             "hub: 1", "app: purge", "version: $v", "notes.file: release-notes-$v.md",
             "windows-x86_64.kind: setup", "windows-x86_64.exe: Purge.exe",
             "windows-x86_64.uninstall: {7C1B9E64-2D58-4F1A-9B03-6E4C5A8D7F21}_is1",
-            "windows-x86_64.wait: Purge.exe, purge-engine.exe, purge-broker.exe, purge-mcp.exe, RestartAgent.exe",
+            "windows-x86_64.wait: Purge.exe, purge-engine.exe, purge-broker.exe, purge-mcp.exe",
             "windows-x86_64.setup: Purge-Setup-$v.exe",
             "windows-x86_64.setup.url: https://github.com/Kaan88/purge/releases/download/v$v/Purge-Setup-$v.exe",
             "windows-x86_64.setup.sha256: $sha", "windows-x86_64.setup.size: $size",

@@ -1,21 +1,18 @@
 # Guest side of the rig mode m3-elevated-ci (vm\rig-m3-ci.ps1, vm\RIG.md section 18; docs\M3_DESIGN.md 12 G1). Run by the
 # elevated rig agent, one agent job per phase, Windows PowerShell 5.1. Reads <Root>\manifest.json, written by the host.
 #
-#   unpack      the repository's tracked files (repo.tgz) at the host's absolute path of the checkout, the portable .NET
-#               SDK (dotnet.tgz) to <Root>\dotnet, the UI test output (ui.tgz) at its host path, the cargo stand-in to
-#               <Root>\fakecargo; records the token (admin, integrity), the OS and the guest's own .NET installs
+#   unpack      the checkout and scratch directories; record the token and OS
 #   step -Step  one cargo step of `xtask ci`: its archive (test executables and the binaries the tests start, at their host
 #               paths, so env!("CARGO_BIN_EXE_*") and env!("CARGO_MANIFEST_DIR") resolve), then every test executable of
 #               the step as `cargo test` runs it (working directory = the package directory), one at a time, with a
 #               timeout; libtest output -> <Root>\out\<step>\<n>.txt, exit codes and SHA-256 -> <Root>\out\<step>\results.json
-#   ui          `dotnet test` of the UI tests' built assembly with the portable SDK; TRX -> <Root>\out\ui\ui.trx
 #   pack        <Root>\out -> <Root>\out.tgz
 # Every phase prints one line "M3CI <phase> ..." with its result. The host parses the outputs (rig-m3-ci.ps1).
 # Liveness: <Root>\heartbeat.txt is rewritten at the start of a phase and at least every heartbeat_sec (manifest, 30 s)
 # while it waits for a test binary or tar; the host gives a phase up when the file stops changing.
 # -Root and -NoUnpack exist for the host dry run (rig-m3-ci.ps1 -HostRun), which runs this same script on the host.
 param(
-    [Parameter(Mandatory)][ValidateSet('unpack', 'step', 'ui', 'pack')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('unpack', 'step', 'pack')][string]$Phase,
     [string]$Step = '',
     [string]$Root = 'C:\cr\m3ci',
     [switch]$NoUnpack
@@ -109,19 +106,10 @@ switch ($Phase) {
         $free0 = (Get-PSDrive -Name C).Free
         if (-not $NoUnpack) {
             Expand-M3CiArchive $man.repo.archive $man.repo.dir
-            Expand-M3CiArchive $man.ui.archive $man.ui.dir
         }
-        Expand-M3CiArchive $man.dotnet.archive (Join-Path $Root 'dotnet')
-        New-Item -ItemType Directory -Force (Join-Path $Root 'fakecargo') | Out-Null
-        Copy-Item -LiteralPath (Join-Path $Root $man.fakecargo) -Destination (Join-Path $Root 'fakecargo\cargo.exe') -Force
         foreach ($d in @($man.make_dirs)) { New-Item -ItemType Directory -Force $d | Out-Null }
-        $guestDotnet = @()
-        foreach ($k in 'sdk', 'shared\Microsoft.NETCore.App') {
-            $p = Join-Path $env:ProgramFiles "dotnet\$k"
-            if (Test-Path -LiteralPath $p) { $guestDotnet += @(Get-ChildItem -LiteralPath $p -Directory | ForEach-Object { "$k\$($_.Name)" }) }
-        }
         $info = [ordered]@{ token = $tok; os = "$($os.Caption) $($os.Version)"; computer = $env:COMPUTERNAME
-                            free_c_before = $free0; free_c_after = (Get-PSDrive -Name C).Free; guest_dotnet = $guestDotnet; t = (Get-Date).ToString('o') }
+                            free_c_before = $free0; free_c_after = (Get-PSDrive -Name C).Free; t = (Get-Date).ToString('o') }
         Write-JsonUtf8 $info (Join-Path $out 'unpack.json')
         "M3CI unpack ok admin=$($tok.admin) integrity=$($tok.integrity) free_c_after=$($info.free_c_after)"
     }
@@ -157,34 +145,6 @@ switch ($Phase) {
         }
         Write-JsonUtf8 ([ordered]@{ step = $s.id; token = $tok; binaries = $rows; support = $support; heartbeats = $script:Beats; t = (Get-Date).ToString('o') }) (Join-Path $od 'results.json')
         "M3CI step $($s.id) done binaries=$($rows.Count) support=$(@($support).Count) admin=$($tok.admin)"
-    }
-    'ui' {
-        $tok = Get-M3CiToken
-        # The pipe_harness example the UI tests start, built on the host by the same cargo command the tests run.
-        Expand-M3CiArchive $man.ui.harness_archive $man.target_dir
-        $support = Get-M3CiSupportHashes $man.ui.support
-        Write-M3CiHeartbeat 'dotnet test'
-        $od = Join-Path $out 'ui'
-        New-Item -ItemType Directory -Force $od | Out-Null
-        $dn = Join-Path $Root 'dotnet'
-        $env:DOTNET_ROOT = $dn
-        $env:DOTNET_MULTILEVEL_LOOKUP = '0'
-        $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-        $env:DOTNET_NOLOGO = '1'
-        $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = '1'
-        $env:DOTNET_CLI_HOME = Join-Path $Root 'dotnet-home'
-        $env:CARGO_TARGET_DIR = $man.target_dir
-        # The stand-in answers exactly `cargo build -q -p purge-broker --example pipe_harness` (the harness is in place).
-        $env:PATH = (Join-Path $Root 'fakecargo') + ';' + $dn + ';' + $env:PATH
-        $a = @('test', $man.ui.dll, '--logger', 'trx;LogFileName=ui.trx', '--results-directory', $od)
-        if ($man.ui.filter) { $a += @('--filter', $man.ui.filter) }
-        $r = Invoke-M3CiProcess (Join-Path $dn 'dotnet.exe') $a $man.ui.dir (Join-Path $od 'dotnet-test.txt') $man.timeout_ui
-        $dll = $man.ui.dll
-        $res = [ordered]@{ token = $tok; dll = $dll; dll_sha256 = (Get-M3CiSha $dll); support = $support
-                           trx = (Test-Path -LiteralPath (Join-Path $od 'ui.trx')); heartbeats = $script:Beats; t = (Get-Date).ToString('o') }
-        foreach ($k in $r.Keys) { $res[$k] = $r[$k] }
-        Write-JsonUtf8 $res (Join-Path $od 'results.json')
-        "M3CI ui exit=$($res.exit) timed_out=$($res.timed_out) trx=$($res.trx) $($res.seconds)s"
     }
     'pack' {
         $z = Join-Path $Root 'out.tgz'

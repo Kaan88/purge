@@ -114,10 +114,9 @@ param(
     # The baseline trust engine.hello must report in every engine run (exact, merged, local, none, below-exact).
     # M1b modes: default 'exact' without -HideExact / -NoBaselines, 'below-exact' with -HideExact.
     [ValidateSet('', 'exact', 'merged', 'local', 'none', 'below-exact')] [Alias('ExpectTrust')] [string] $BlExpectTrust = '',
-    # -Mode m3-elevated-ci (RIG.md section 18): forwarded to rig-m3-ci.ps1 as -AllowDirty, -SkipUi, -Threads (prefixed,
-    # as above, so rig-m3-ci.ps1, which dot-sources this file, keeps its own $AllowDirty, $SkipUi, $Threads).
+    # -Mode m3-elevated-ci (RIG.md section 18): forwarded to rig-m3-ci.ps1 as -AllowDirty and -Threads (prefixed,
+    # as above, so rig-m3-ci.ps1, which dot-sources this file, keeps its own $AllowDirty and $Threads).
     [Alias('AllowDirty')] [switch] $M3AllowDirty,
-    [Alias('SkipUi')] [switch] $M3SkipUi,
     [Alias('Threads')] [int] $M3Threads = 0
 )
 
@@ -1876,7 +1875,7 @@ if ($MyInvocation.InvocationName -ne '.' -and $m1bModes -ccontains $Mode) {
 if ($MyInvocation.InvocationName -ne '.' -and $Mode -ceq 'm3-elevated-ci') {
     # rig-m3-ci.ps1 always uses Inbound-Win11-Test; another -VmName is refused, not quietly ignored.
     if ($VmName -cne 'Inbound-Win11-Test') { Write-Host "REFUSED: -Mode m3-elevated-ci runs on Inbound-Win11-Test only (got -VmName $VmName)"; exit 2 }
-    $ciArgs = @{ Run = "$RunPrefix" + 'm3-elevated-ci'; AllowDirty = [bool]$M3AllowDirty; SkipUi = [bool]$M3SkipUi; Threads = $M3Threads }
+    $ciArgs = @{ Run = "$RunPrefix" + 'm3-elevated-ci'; AllowDirty = [bool]$M3AllowDirty; Threads = $M3Threads }
     if ($PSBoundParameters.ContainsKey('Snapshot')) { $ciArgs.Snapshot = $Snapshot }
     & (Join-Path $PSScriptRoot 'rig-m3-ci.ps1') @ciArgs
     exit $LASTEXITCODE

@@ -1,13 +1,11 @@
 //! `xtask gen-dto`: the current Rust RPC schemas, including the pipe, stdio and bridge methods.
-//! The old WinUI client's hand-written models and source-generation context are a separate snapshot.
-//! Regenerating its C# context from the current RPC methods would reference types it does not define.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-const SCHEMA_DIR: &str = "ui/Purge.Client/Schema";
+const SCHEMA_DIR: &str = "crates/purge-rpc/schema";
 
 pub fn run(root: &Path, args: &[String]) -> Result<bool> {
     let check = match args {

@@ -14,7 +14,7 @@ This file is the **single documented source of the SDDL constants**. `purge-exec
 Windows PowerShell 5.1, 64-bit, elevated (except `-WhatIf`):
 
 ```
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 [-Engine <exe>] [-Broker <exe>] [-Mcp <exe>] [-Ui <exe> | -UiPublishDir <dir>] [-Kb <dir>] [-SkipBuild] [-ReportPath <json>]
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 [-Engine <exe>] [-Broker <exe>] [-Mcp <exe>] [-Ui <exe>] [-Kb <dir>] [-SkipBuild] [-ReportPath <json>]
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -WhatIf     [-ReportPath <json>]
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Check      [-ReportPath <json>]
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Uninstall  [-ReportPath <json>]
@@ -28,7 +28,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\install.ps1 -Eng
 | `-Mcp` | `<engine dir>\purge-mcp.exe` | Outside-client stdio server to deploy beside Purge.exe. |
 | `-ToolkitBroker` | | VM rig only (`m3-consent -ConsentUi toolkit`): require a build with `--features rig-panic` for S-F. Needs `-SkipBuild` and `-Broker`; `-Check` takes it for the installed broker. |
 | `-Ui` | `<repo>\target\release\Purge.exe` | The UI to deploy (`cargo build --release -p purge-ui`); the file must be named `Purge.exe` and is copied alone. |
-| `-UiPublishDir` | | Instead of `-Ui`: a folder holding `Purge.exe`, copied as a whole (the VM rig's client folders). |
 | `-Kb` | `<engine dir>\kb` if it exists, else `<repo>\kb` | Knowledge files copied to `%ProgramFiles%\Purge\kb` (the broker and the engine read `<exe dir>\kb`). |
 | `-SkipBuild` | | Deploy the artifacts as they are; run no `cargo`. |
 | `-DataRootOnly` | | Inno Setup mode (install only): the setup copied the payload already. Create the data root and the event-log source; no build, no payload copy, no shortcut. |
@@ -79,12 +78,11 @@ cargo xtask notices --check
 - `cargo xtask check-deps` checks the trees these two commands build (rule 4 in
   `tools/xtask/src/check_deps.rs`). Do not ship a build that fails it.
 - `cargo xtask notices --check` fails when `THIRD-PARTY-NOTICES.txt` (the licences of every crate the
-  three exes link, which the setup installs) no longer matches `Cargo.lock`. After a dependency change,
+  four exes link, which the setup installs) no longer matches `Cargo.lock`. After a dependency change,
   run `cargo xtask notices` and commit the file.
 - `purge-ui` (bin `Purge`) is the window, `Purge.exe`, on the shared Rust toolkit (`mdshared-ui`). It is one
   statically linked file with no DLLs, `.pri` or `Assets\` beside it; it links neither the executor nor
-  purge-win's `write` (rule 4c covers every package with a binary). The WinUI app in `ui\` (a .NET Native AOT
-  publish) is no longer built or shipped.
+  purge-win's `write` (rule 4c covers every package with a binary).
 
 Before deploying, the script reads `purge-engine.exe` and refuses a binary that carries a `purge-exec`
 panic-location marker (`purge-exec\src` or `purge-exec/src`): such an engine was built with `rig-exec`.
@@ -126,7 +124,7 @@ true; the left column names the code rule.
 | own directory: plain drive path, no reparse point on any component, final path equal, on the system volume, admin-only writable (`trusted_install_dir`) | `Assert-SystemVolume` refuses an install directory off the Windows volume; `Install-Tree` creates `%ProgramFiles%\Purge` with the `ProgramFiles` descriptor in the creating call and rejects/recreates any tree with a reparse point at its top two levels |
 | the running executable (`purge-broker.exe`) admin-only writable | `Copy-Payload` copies it into the protected root, so it inherits the `ProgramFiles` descriptor, and the protection pass applies that descriptor itself to any object that fails the broker's rule |
 | `<install dir>\kb` passes the directory rule | `Copy-FileTree` creates `kb\` below the protected root; the protection pass judges it by the same rule; `Install-Tree` refuses a reparse-point `kb` |
-| `<install dir>\Purge.exe` (the client image) admin-only writable | `Copy-Payload` copies it into the protected root (or a `-UiPublishDir` folder with `Copy-FileTree`); the protection pass covers `Purge.exe` itself |
+| `<install dir>\Purge.exe` (the client image) admin-only writable | `Copy-Payload` copies it into the protected root; the protection pass covers `Purge.exe` itself |
 | every file directly in `<install dir>\kb\baselines` admin-only writable | the protection pass visits every file of the deployed tree, `kb\baselines\*.tsv.gz` included |
 | data root `%ProgramData%\Purge` passes the directory rule and `StorageRoots::check` (data root, `sessions`, `Quarantine`, `fp`) | `Install-Tree` creates the data layout (root, `sessions`, `Quarantine`, `fp`, `kb`, `sessions\index.json`) with its own protected descriptors |
 | KB and baselines are `<install dir>\kb`, `PURGE_KB_DIR` is not read | the layout above; the engine and broker use `<exe dir>\kb` |
@@ -234,8 +232,7 @@ event-log source. It never touches the data root.
 
 ## Deployed files, shortcut and event-log source
 
-`Copy-Payload` copies `purge-engine.exe`, `purge-broker.exe`, `Purge.exe` (or, with `-UiPublishDir`, that
-whole folder, relative paths kept) and `kb\` into the verified root. A file whose SHA-256 already matches is left
+`Copy-Payload` copies `purge-engine.exe`, `purge-broker.exe`, `purge-mcp.exe`, `Purge.exe` and `kb\` into the verified root. A file whose SHA-256 already matches is left
 alone; an existing file is overwritten; a file in the destination that matches no source is reported as
 `stale (left in place)` and never deleted.
 
@@ -272,7 +269,7 @@ winget install --id JRSoftware.InnoSetup -e
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\inno\build-installer.ps1 [-SkipBuild] [-InnoCompiler <ISCC.exe>]
 ```
 
-The script builds what "Release build" above describes (`cargo` three times, `cargo xtask check-deps`,
+The script builds what "Release build" above describes (`cargo` four times, `cargo xtask check-deps`,
 `cargo xtask notices --check`),
 then compiles the setup into `target\installer\Purge-Setup-<version>.exe`, the
 version taken from `[workspace.package] version` in the root `Cargo.toml`. `-SkipBuild` packs the
@@ -280,7 +277,7 @@ artifacts that already exist. Build-time only: no elevation and no change to the
 
 **Install.** The setup is x64, `PrivilegesRequired=admin`, `DefaultDirName={autopf}\Purge` and
 `DisableDirPage=yes`: the broker refuses a directory a non-administrator can write, so the user cannot
-pick another one. `[Files]` copies `purge-engine.exe`, `purge-broker.exe`, `Purge.exe` (one file,
+pick another one. `[Files]` copies `purge-engine.exe`, `purge-broker.exe`, `purge-mcp.exe`, `Purge.exe` (one file,
 `<cargo target>\release\Purge.exe`, `/DUiExe`), `LICENSE`, `NOTICE`, `THIRD-PARTY-NOTICES.txt` and `kb\` into `{app}` (`= %ProgramFiles%\Purge`), plus
 `install.ps1` into `{app}\setup\`. `[Icons]` creates the same all-users Start-menu shortcut the script
 does (`{commonprograms}\Purge`, i.e. `%ProgramData%\Microsoft\Windows\Start Menu\Programs\Purge.lnk`)
@@ -362,9 +359,9 @@ stops Purge itself:
 
 **Version.** The one version is `[workspace.package] version` in the root `Cargo.toml`.
 `build-installer.ps1` passes it as `/DAppVersion` (`purge.iss` has no default) and its four-number
-form as `/DAppFileVersion`; the `VERSIONINFO` of all three exes comes from it (`bins/versioninfo.rs`,
-included by the `build.rs` of purge-engine, purge-broker and purge-ui). `install/inno/check-version.ps1`
-checks `Cargo.lock`, the three exes (`ProductVersion` = the version, fixed `FILEVERSION` = the
+form as `/DAppFileVersion`; the `VERSIONINFO` of all four exes comes from it (`bins/versioninfo.rs`,
+included by the `build.rs` of purge-engine, purge-broker, purge-mcp and purge-ui). `install/inno/check-version.ps1`
+checks `Cargo.lock`, the four exes (`ProductVersion` = the version, fixed `FILEVERSION` = the
 four-number form) and the setup; the preprocessor of `purge.iss` refuses the same mismatches.
 
 | Version (`Cargo.toml`) | Fixed `FILEVERSION` | Release |

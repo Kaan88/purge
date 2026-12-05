@@ -5,6 +5,8 @@ Decided 2026-11-25 (DECISIONS): the approved mockup (`mockup/rust-ui` at `1225d9
 from the first release, with WinUI dropped from the installer. Releases are frequent GitHub
 pre-releases (`0.2.0-alpha.N`). Background: docs/UI_RUST_ASSESSMENT.md (mapping, gaps, risks).
 
+> The Rust UI is now the sole product UI. References to the WinUI source and migration describe the original plan.
+
 ## What the user asked for
 
 - **One look from D1 (refined) and D2 (flow) combined.** D0, D1 and D2 differ mainly in page

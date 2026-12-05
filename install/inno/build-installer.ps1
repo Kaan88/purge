@@ -12,8 +12,6 @@
 # payload of another version too. Honours CARGO_TARGET_DIR (target\release otherwise).
 #
 # Purge.exe is the Rust UI (bins\purge-ui, bin name Purge): <cargo target>\release\Purge.exe, one file.
-# The WinUI app (ui\Purge.App, dotnet publish) is no longer built or shipped.
-
 [CmdletBinding()]
 param(
     # Pack <cargo target>\release as it is; run no cargo.

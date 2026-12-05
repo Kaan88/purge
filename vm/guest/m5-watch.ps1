@@ -452,7 +452,7 @@ switch ($Phase) {
         foreach ($f in Get-ChildItem -LiteralPath $Payload -Recurse -File -Include *.exe) { $sums[$f.FullName.Substring($Payload.Length + 1)] = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLowerInvariant() }
         $rec.payload_sha256 = $sums
         $args1 = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\cr\install\install.ps1', '-SkipBuild',
-                   '-Engine', (Join-Path $Payload 'purge-engine.exe'), '-Broker', (Join-Path $Payload 'purge-broker.exe'), '-Kb', (Join-Path $Payload 'kb'), '-UiPublishDir', $ClientDir)
+                   '-Engine', (Join-Path $Payload 'purge-engine.exe'), '-Broker', (Join-Path $Payload 'purge-broker.exe'), '-Kb', (Join-Path $Payload 'kb'), '-Ui', (Join-Path $ClientDir 'Purge.exe'))
         $io = @(& powershell.exe @args1 2>&1 | ForEach-Object { "$_" }); $ic = $LASTEXITCODE
         foreach ($l in $io) { Log "  install: $l" }
         $co = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'C:\cr\install\install.ps1' -Check 2>&1 | ForEach-Object { "$_" }); $cc = $LASTEXITCODE

@@ -159,7 +159,8 @@ fn a_late_patch_applies_to_the_entry() {
 
 #[test]
 fn the_list_fixtures_read_as_entries() {
-    let batch: ProgramsBatch = fixture("ui/Purge.Client.Tests/Samples/stdio.programs.batch.json");
+    let batch: ProgramsBatch =
+        fixture("crates/purge-rpc/fixtures/notification.programs.batch.json");
     let patches: ProgramsPatch =
         fixture("crates/purge-rpc/fixtures/notification.programs.patch.json");
     let entries = ProgramEntry::from_list(&batch.rows, &patches.patches);
