@@ -1713,6 +1713,44 @@ fn a_second_writer_waits_for_the_first_or_is_refused() {
     roots.lock_writer_within(Duration::ZERO).unwrap();
 }
 
+/// A waiter can take the lock during the short gaps between holders.
+#[test]
+fn a_waiting_writer_catches_short_gaps_between_holders() {
+    use std::cell::Cell;
+
+    const ROUNDS: usize = 64;
+    let (_s, roots) = fixture("writer-handoff");
+    let mut busy = 0;
+    for _ in 0..ROUNDS {
+        let clock = Cell::new(Duration::ZERO);
+        let mut holder = Some(roots.lock_writer().unwrap());
+        // Drive the timing in 50 ms periods, with a gap from 8 to 42 ms.
+        // Each handoff and each attempt use real handles on writer.lock.
+        let outcome = roots.poll_writer_lock(
+            Duration::from_millis(200),
+            || clock.get(),
+            |pause| {
+                let previous = clock.get();
+                let now = previous + pause;
+                clock.set(now);
+                let in_gap = (8..42).contains(&(now.as_millis() % 50));
+                if in_gap || now.as_millis() / 50 != previous.as_millis() / 50 {
+                    drop(holder.take());
+                }
+                if !in_gap && holder.is_none() {
+                    holder = Some(roots.lock_writer().unwrap());
+                }
+            },
+        );
+        match outcome {
+            Ok(_) => {}
+            Err(StorageError::WriterBusy { .. }) => busy += 1,
+            Err(err) => panic!("{err}"),
+        }
+    }
+    assert_eq!(busy, 0, "{busy} of {ROUNDS} waiters missed the gap");
+}
+
 /// Index updates from many writers at once, each under the writer lock (as every writing operation
 /// makes them), keep every entry: the read-modify-write of one writer never overlaps another's.
 #[test]
