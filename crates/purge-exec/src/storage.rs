@@ -117,8 +117,6 @@ pub const WRITER_LOCK_FILE: &str = "writer.lock";
 /// How long a writer waits for another writer of the store before it is refused
 /// ([`StorageError::WriterBusy`]).
 pub const WRITER_WAIT: Duration = Duration::from_secs(2);
-/// The pause between two attempts to take the writer lock.
-const WRITER_POLL: Duration = Duration::from_millis(50);
 /// How long [`StorageRoots::writer_busy`] keeps trying before it answers busy: two brokers probing at
 /// once, or a scanner that opens the lock file for a moment, are not another writer.
 pub const WRITER_PROBE_WAIT: Duration = Duration::from_millis(250);
@@ -1341,18 +1339,30 @@ impl StorageRoots {
 
     /// [`StorageRoots::lock_writer`] with another wait (`Duration::ZERO`: one attempt).
     pub fn lock_writer_within(&self, wait: Duration) -> Result<WriterLock, StorageError> {
-        let deadline = std::time::Instant::now() + wait;
+        let started = std::time::Instant::now();
+        self.poll_writer_lock(wait, || started.elapsed(), std::thread::sleep)
+    }
+
+    fn poll_writer_lock(
+        &self,
+        wait: Duration,
+        elapsed: impl Fn() -> Duration,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<WriterLock, StorageError> {
         loop {
             if let Some(lock) = self.try_lock_writer()? {
                 return Ok(lock);
             }
-            let now = std::time::Instant::now();
-            if now >= deadline {
+            let remaining = wait.saturating_sub(elapsed());
+            if remaining.is_zero() {
                 return Err(StorageError::WriterBusy {
                     path: self.sessions_path().join(WRITER_LOCK_FILE),
                 });
             }
-            std::thread::sleep(WRITER_POLL.min(deadline - now));
+            // Short, varied pauses let waiters catch gaps between writers and avoid polling
+            // in step with each other or a writer that repeatedly reacquires the lock.
+            let poll = Duration::from_millis(5 + sys::random_u64() % 16);
+            sleep(poll.min(remaining));
         }
     }
 
