@@ -33,6 +33,9 @@ own and the section here gets the revision that closed it.
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | **Closed at `1992c25`** (TK-23 and its looks TK-23b): the title row's search is `search::Search` with `FramedField::with_round_ends` / `with_trailing_room`, `with_caps_headings` and a `Footer::shaded`; the command palette is gone (`bins/purge-ui/src/search_bar.rs`, `app/search.rs`). What it left open is under "Follow-ups at `1992c25`" (TK-23c to TK-23h) |
 | TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
 | TK-26 | Wipe a secret field's released text | Assistant service editor (plan step 7) | **Open at `1992c25`** |
+| TK-27 | Windowed layout of a single long line in `LongText` | Exact assistant and outside-client request previews | **Open at `1992c25`** |
+| TK-28 | A clipped input area for bounded multiline prompts | Inline Program and Leftovers composers | **Open at `1992c25`** |
+| TK-29 | Group headings in a hosted searchable combo | Assistant provider picker | **Open at `1992c25`**. Model selection uses the existing flat `ComboBox` |
 
 ### Follow-ups at `56dbab1`
 
@@ -115,7 +118,7 @@ something to live with the gap, the row says what (DECISIONS, UI step 6).
 | Painter | The leftover rows' titles are mono at 400 (`Face::Mono`); the mockup's `.gr .t b.mono` is 600 12 px. Same as the semibold monospace face under "Follow-ups at `26d957a`" | A mockup detail |
 | Rule 5 | The sibling revision row for Purge at `1992c25` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request (de882a5f moved the pin; this step opened none) |
 
-TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
+TK-2 to TK-23 cover the shell and themes, Programs, Uninstall, History and search in plan order (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"). The Assistant's step 7 follow-ups are TK-26 to TK-29. TK-2 to TK-23 were checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later). File and line are at the pin unless a second number is given for main. Paths are under `crates/mdshared-ui/src/`.
 
 ## TK-1: draw with a fixed list of font files (review B1 of BROKER-CONSENT-UI)
 
@@ -1078,3 +1081,28 @@ drop. Include any transient edit buffer containing the value. Preserve IME maski
 paste, pointer selection and ordinary field behaviour. Purge uses the existing masked
 field and clears it when the editor closes or leaves Settings. Credential Manager is
 the only persistent store for the key.
+
+## TK-27: Layout a long line in `LongText` without inserting breaks
+
+Exact request JSON can be one line up to the request size cap. LongText windows by paragraph
+at this pin. A paragraph that covers the entire request still needs to be shaped as a unit.
+Support bounded shaping for a long wrapping line. Keep source byte offsets for display,
+keyboard selection and copy. Purge currently inserts display-only breaks at 4096 bytes.
+The payload, Clipboard action and accessible body retain the original bytes.
+
+## TK-28: Separate the text area's bounds from its visible hit region
+
+`textarea::TextArea` at the pin already edits bounded multiline text with IME, menu, selection
+and keyboard routing. An inline prompt sits in a scrolled pane and can be partially visible.
+`Area` uses one rectangle for both content layout and host hit testing. Add a clipped hit region
+like `textfield::FieldArea` while keeping the full layout rectangle. Preserve drag and edge
+scroll when a held press leaves the visible portion. The inline composers retain their
+single-line fields until they can use that input contract.
+
+## TK-29: Add group headings to the hosted searchable combo
+
+`combo::ComboBox` at the pin already supplies the searchable model ID field, including whole
+field input and accessible options. Its suggestions form a flat list. `palette::Palette`
+supports named groups in its own modal layout. Add optional named groups to the hosted combo
+or a hosted choose-only variant so the provider picker can use the same field and menu routing
+with pinned group headings, skip-heading keyboard movement and grouped accessibility nodes.

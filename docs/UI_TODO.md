@@ -80,6 +80,10 @@ Open items for History
 
 **Acceptance for step 7 (Assistant).**
 
+Group results under one card per request with task, destination/model, time and delivery
+stages. The review now labels each result with its originating provider and model. Request
+history persists delivery outcomes per attempt. Existing history can lack that outcome.
+
 7. The pane's checked places (`C:\Program Files\7Zip`, `HKLM\SOFTWARE\Classes\7Zip.Document`)
    are centred under left-aligned text; align them with the rest.
 8. The outbox lists entries as centred full-width buttons with UTC timestamps
