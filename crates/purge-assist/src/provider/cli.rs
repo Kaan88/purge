@@ -81,7 +81,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
-use super::{Provider, Run};
+use super::{Provider, Run, model_list};
 use crate::http::MAX_RESPONSE_BYTES;
 use crate::prompt::{Prompt, answer_schema};
 use crate::task::{ClaudeRefusal, Failure, plain_line};
@@ -211,6 +211,9 @@ const CODEX_ITEMS_ALLOWED: [&str; 4] = ["agent_message", "reasoning", "todo_list
 
 /// The time a version check may take.
 const CHECK_LIMIT: Duration = Duration::from_secs(60);
+// Documented --model values to suggest when discovery cannot provide a catalogue.
+const CLAUDE_ALIASES: &[&str] = &["fable", "haiku", "opus", "sonnet"];
+const CODEX_MODEL_EXAMPLES: &[&str] = &["gpt-6.1-sol", "gpt-6.2-sol"];
 /// Most bytes of standard error kept.
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
 /// `CREATE_NO_WINDOW`: no console window flashes up from Purge.exe.
@@ -341,9 +344,19 @@ impl Cli {
         self.capture_owned(&owned, run)
     }
 
-    /// Runs the CLI with `args` and no input; its standard output as text.
+    /// Captures stdout with no input or environment overrides beyond the shared launcher defaults.
     fn capture_owned(&self, args: &[String], run: &Run<'_>) -> Result<String, Failure> {
-        let out = spawn_and_wait(&self.exe, args, &[], None, run, &mut |_| Ok(()))?;
+        self.capture_with_env(args, &[], run)
+    }
+
+    /// Runs the CLI with `args` and no input; its standard output as text.
+    fn capture_with_env(
+        &self,
+        args: &[String],
+        env: &[(&str, &str)],
+        run: &Run<'_>,
+    ) -> Result<String, Failure> {
+        let out = spawn_and_wait(&self.exe, args, env, None, run, &mut |_| Ok(()))?;
         if let Some(stopped) = out.stopped {
             return Err(stopped);
         }
@@ -357,6 +370,72 @@ impl Cli {
             )));
         }
         Ok(out.stdout.join("\n"))
+    }
+
+    fn codex_models(&self, checked: &Checked, run: &Run<'_>) -> Result<Vec<String>, Failure> {
+        #[derive(serde::Deserialize)]
+        struct Catalogue {
+            models: Vec<Model>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Model {
+            slug: String,
+            visibility: String,
+        }
+
+        let fallback = || model_list(CODEX_MODEL_EXAMPLES.iter().map(|id| (*id).into()));
+        // The debug command lacks exec's --ignore-user-config. Give it an empty configuration
+        // folder, and use only --bundled, which skips the remote refresh.
+        let work = WorkDir::new()?;
+        let folder = work.0.to_str().ok_or_else(|| {
+            Failure::CliFailed("the CLI work folder could not be represented as text".into())
+        })?;
+        let env = [("CODEX_HOME", folder)];
+        let help = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            self.capture_with_env(&args, &env, run)
+        };
+        let has_command = |help: &str, command: &str| {
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(command))
+        };
+        if !has_command(&help(&["--help"])?, "debug")
+            || !has_command(&help(&["debug", "--help"])?, "models")
+            || !help(&["debug", "models", "--help"])?.contains("--bundled")
+        {
+            return Ok(fallback());
+        }
+
+        let mut args = vec!["debug".into(), "models".into(), "--bundled".into()];
+        args.extend(codex_config_args());
+        args.extend(["-c".into(), "sandbox_mode=\"read-only\"".into()]);
+        for name in &checked.disable {
+            args.extend(["--disable".into(), name.clone()]);
+        }
+        let out = spawn_and_wait(&self.exe, &args, &env, None, run, &mut |_| Ok(()))?;
+        if let Some(stopped) = out.stopped {
+            return Err(stopped);
+        }
+        match out.code {
+            Some(0) => {}
+            Some(_) => return Ok(fallback()),
+            None => {
+                return Err(Failure::CliFailed(
+                    "`codex debug models` ended with no exit code".into(),
+                ));
+            }
+        }
+        let Ok(catalogue) = serde_json::from_str::<Catalogue>(&out.stdout.join("\n")) else {
+            return Ok(fallback());
+        };
+        Ok(model_list(
+            catalogue
+                .models
+                .into_iter()
+                .filter(|model| model.visibility == "list")
+                .map(|model| model.slug),
+        ))
     }
 }
 
@@ -606,8 +685,18 @@ impl Provider for Cli {
     }
 
     fn models(&self, run: &Run<'_>) -> Result<Vec<String>, Failure> {
-        // A CLI picks its own models; "Test" runs the version check.
-        self.check(run).map(|_| Vec::new())
+        let run = Run {
+            cancel: run.cancel,
+            deadline: run.deadline.min(Instant::now() + CHECK_LIMIT),
+        };
+        let checked = self.check(&run)?;
+        if let Some(stopped) = run.cancel.failure() {
+            return Err(stopped);
+        }
+        match self.kind {
+            CliKind::Claude => Ok(model_list(CLAUDE_ALIASES.iter().map(|id| (*id).into()))),
+            CliKind::Codex => self.codex_models(&checked, &run),
+        }
     }
 }
 
@@ -980,6 +1069,9 @@ fn spawn_and_wait(
 ) -> Result<Finished, Failure> {
     if let Some(stopped) = run.cancel.failure() {
         return Err(stopped);
+    }
+    if Instant::now() >= run.deadline {
+        return Err(Failure::TimedOut);
     }
     let job =
         Arc::new(Job::new().ok_or_else(|| {

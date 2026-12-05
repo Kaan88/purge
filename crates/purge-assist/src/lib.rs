@@ -291,8 +291,8 @@ impl Assistant {
         self.send(&prepared, cancel)
     }
 
-    /// The models the service offers (for a CLI: none, after its version check). Written to the
-    /// outbox like any request (kind `models`, no body).
+    /// The service's model list or, for a compatible CLI without a usable catalogue, documented
+    /// suggestions. Written to the outbox like any request (kind `models`, no body).
     ///
     /// # Errors
     ///

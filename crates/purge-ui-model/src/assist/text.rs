@@ -324,10 +324,10 @@ pub fn catalogue_timeout(address: &str) -> String {
 pub const CATALOGUE_KEY: &str = "An API key will be attached in an HTTP header.";
 /// An unauthenticated catalogue request has no credential header.
 pub const CATALOGUE_NO_KEY: &str = "No API key will be attached.";
-/// Commands used by the local Claude compatibility check.
-pub const CLAUDE_CHECK_PREVIEW: &str = "Purge runs Claude locally with --help to check compatibility. Sign-in and model access remain untested.";
-/// Commands used by the local Codex compatibility check.
-pub const CODEX_CHECK_PREVIEW: &str = "Purge runs Codex locally with exec --help and features list. It lists features again with the required features disabled to verify those settings. Sign-in and model access remain untested.";
+/// Commands used by local Claude discovery.
+pub const CLAUDE_CHECK_PREVIEW: &str = "Purge runs Claude --help locally to check compatibility, then suggests documented aliases. No request data is sent.";
+/// Commands used by local Codex discovery.
+pub const CODEX_CHECK_PREVIEW: &str = "Purge checks Codex’s help and feature settings locally, then reads the installed catalog with debug models --bundled when supported. No request data is sent.";
 pub const COPY_TEXT: &str = "Copy text";
 pub const CLOSE: &str = "Close";
 pub const OUTBOX_TITLE: &str = "Request history";

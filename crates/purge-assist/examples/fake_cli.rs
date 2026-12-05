@@ -161,6 +161,56 @@ fn main() {
     }
 
     // Codex.
+    match args.first().map(String::as_str) {
+        Some("--help") => {
+            let _ = writeln!(out, "Commands:\n  debug  Debugging tools");
+            return;
+        }
+        Some("debug") if args.get(1).is_some_and(|arg| arg == "--help") => {
+            if mode != "codex-models-old" {
+                let _ = writeln!(
+                    out,
+                    "Commands:\n  models  Render the raw model catalog as JSON"
+                );
+            }
+            return;
+        }
+        Some("debug") if has("--help") => {
+            let _ = writeln!(out, "Options:\n  --bundled  Skip refresh");
+            return;
+        }
+        Some("debug") if has("--bundled") => {
+            let mut input = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut input);
+            let _ = std::fs::write(dir.join("model-stdin.txt"), input);
+            assert_ne!(std::env::var_os("CODEX_HOME"), None);
+            let output: &[u8] = match mode {
+                "codex-models-bad" => br#"{"unexpected": []}"#,
+                "codex-models-bad-entry" => {
+                    br#"{"models":[{"id":"fixture-small", "visibility":"list"}]}"#
+                }
+                "codex-models-not-json" => b"catalogue unavailable",
+                _ => {
+                    br#"{
+                    "models": [
+                        {"slug":"fixture-large", "visibility":"list"},
+                        {"slug":"fixture-small", "visibility":"list"},
+                        {"slug":"fixture-small", "visibility":"list"},
+                        {"slug":"fixture-hidden", "visibility":"hide"},
+                        {"slug":"-invalid", "visibility":"list"}
+                    ]
+                }"#
+                }
+            };
+            let _ = out.write_all(output);
+            if mode == "codex-models-exit" {
+                let _ = out.flush();
+                std::process::exit(7);
+            }
+            return;
+        }
+        _ => {}
+    }
     if args.first().map(String::as_str) == Some("exec") && has("--help") {
         let _ = out.write_all(CODEX_HELP.as_bytes());
         return;

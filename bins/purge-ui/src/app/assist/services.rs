@@ -479,14 +479,10 @@ impl PurgeApp {
             endpoint,
             key,
         };
-        if request.endpoint.kind.is_cli() {
-            self.dispatch_catalogue(request);
-        } else {
-            self.model.assist.dialog = Some(Dialog::LoadModels {
-                destination,
-                request,
-            });
-        }
+        self.model.assist.dialog = Some(Dialog::LoadModels {
+            destination,
+            request,
+        });
     }
 
     pub(super) fn dispatch_catalogue(&mut self, request: CatalogueRequest) {

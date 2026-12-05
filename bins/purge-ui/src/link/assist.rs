@@ -200,7 +200,6 @@ pub enum Catalogue {
     Idle,
     Loading,
     Loaded(Vec<String>),
-    ExecutableChecked,
     Failed(String),
 }
 
@@ -554,8 +553,12 @@ fn provider(
                 .parse::<purge_assist::Endpoint>()
                 .map_err(|e| Failure::Config(e.to_string()))
         };
-        let model = if listing && !endpoint.kind.is_cli() {
-            "choose-after-listing".to_owned()
+        let model = if listing {
+            if endpoint.kind.is_cli() {
+                String::new()
+            } else {
+                "choose-after-listing".to_owned()
+            }
         } else {
             endpoint.model.clone()
         };
@@ -654,7 +657,6 @@ struct CatalogueFlight {
     result: Receiver<Verified<Vec<String>>>,
     saved: Option<Endpoint>,
     address: String,
-    cli: bool,
     generation: u64,
 }
 
@@ -982,7 +984,6 @@ impl Link {
                     let (result, _guard) =
                         result.accept(a, flight.saved.as_ref().map(SavedApproval::Catalogue));
                     a.catalogue = match result {
-                        Ok(_) if flight.cli => Catalogue::ExecutableChecked,
                         Ok(mut models) => {
                             models.retain(|model| {
                                 !model.is_empty()
@@ -1498,7 +1499,6 @@ impl Link {
         let stop = cancel.clone();
         let wake = self.assist.wake.clone();
         let address = endpoint.address.clone();
-        let cli = endpoint.kind.is_cli();
         let sample = a.sample || self.scripted;
         let store = a
             .persisted
@@ -1509,17 +1509,19 @@ impl Link {
             .name("purge-model-catalogue".into())
             .spawn(move || {
                 let approval = SavedApproval::Catalogue(&endpoint);
-                let models = if sample {
+                let models = if sample && !endpoint.kind.is_cli() {
                     Verified::local(crate::sample_broker::model_catalogue(&endpoint.address))
                 } else {
                     let result = (|| {
                         let scope = approval.lock(store.as_ref())?;
                         let source = key.map_or(KeySource::Saved, KeySource::Draft);
                         let assistant =
-                            provider(&endpoint, endpoint.reach(), false, outbox, true, source)?;
+                            provider(&endpoint, endpoint.reach(), sample, outbox, true, source)?;
                         drop(scope);
+                        // CLI discovery can start several processes for compatibility and model checks.
+                        let seconds = if endpoint.kind.is_cli() { 45 } else { 12 };
                         assistant
-                            .with_time_limit(std::time::Duration::from_secs(12))
+                            .with_time_limit(std::time::Duration::from_secs(seconds))
                             .models_guarded(&stop, || approval.lock(store.as_ref()))
                     })();
                     approval.complete(store.as_ref(), result)
@@ -1533,7 +1535,6 @@ impl Link {
                 result,
                 saved,
                 address,
-                cli,
                 generation,
             });
             a.catalogue = Catalogue::Loading;

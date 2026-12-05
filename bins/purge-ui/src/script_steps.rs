@@ -9922,6 +9922,112 @@ fn assist_steps() -> Vec<Step> {
             settle: 350,
             early: false,
         },
+        Step {
+            name: "assist-cli-picker",
+            act: |app, cx| {
+                app.activate(cx, id("AssistServiceBox"));
+                app.type_text(cx, "Codex");
+            },
+            check: |app| {
+                has_id(app, Id("AssistProvider", 13))?;
+                Ok("Codex fixture provider is available".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-cli-editor",
+            act: |app, cx| app.activate(cx, Id("AssistProvider", 13)),
+            check: |app| {
+                has(app, "AssistCheckCli")?;
+                Ok("Codex model override is ready for discovery".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-cli-model-approval",
+            act: |app, cx| {
+                address(app, cx, r"c:\sample\codex.exe");
+                app.activate(cx, id("AssistCheckCli"));
+            },
+            check: |app| {
+                let program = label_of(app, "AssistDestination");
+                let preview = label_of(app, "AssistTestPreview");
+                let count = outbox_count(app);
+                want(
+                    program.contains(r"c:\sample\codex.exe")
+                        && preview.contains("debug models --bundled")
+                        && count == 3,
+                    format!(
+                        "expected an unapproved CLI preview, saw {program:?}, {preview:?} and {count} history entries"
+                    ),
+                )?;
+                Ok("sample CLI discovery awaits approval".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-cli-models-loaded",
+            act: assist_click::<4>,
+            check: |app| {
+                want(
+                    app.view.assist.model_combo.suggestions() == ["fake-model", "fake-model-large"]
+                        && label_of(app, "AssistCatalogueState").contains("type any model ID"),
+                    "the CLI list reaches the editable combo",
+                )?;
+                let entries = app.model.assist.outbox.as_ref().unwrap().entries().unwrap();
+                want(
+                    entries.len() == 4 && entries[0].kind == "models" && entries[0].body.is_empty(),
+                    "Request history records discovery with an empty body",
+                )?;
+                Ok("fake CLI models shown and discovery recorded".into())
+            },
+            settle: 650,
+            early: true,
+        },
+        Step {
+            name: "assist-cli-model-choice-and-manual-id",
+            act: |app, cx| {
+                let area = app.view.assist.model_area;
+                let arrow = app.view.assist.model_combo.arrow_rect(area);
+                app.click_at(cx, arrow.cx(), arrow.cy());
+                app.press_key(cx, KeyName::Down, NONE);
+                app.press_key(cx, KeyName::Enter, NONE);
+                if app
+                    .view
+                    .assist
+                    .text(crate::screens::assist::MODEL)
+                    .starts_with("fake-model")
+                {
+                    app.press_key(cx, KeyName::Char('a'), CTRL);
+                    app.type_text(cx, "custom-codex-model");
+                }
+            },
+            check: |app| {
+                want(
+                    app.view.assist.text(crate::screens::assist::MODEL) == "custom-codex-model",
+                    "a suggested model can be picked and replaced with a typed ID",
+                )?;
+                Ok("the dropdown and free typing both work".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-cli-cancel-editor",
+            act: |app, cx| app.activate(cx, id("AssistEditorCancel")),
+            check: |app| {
+                want(
+                    app.model.assist.editor.is_none(),
+                    "sample CLI draft is closed",
+                )?;
+                Ok("active service unchanged".into())
+            },
+            settle: 350,
+            early: false,
+        },
     ]
 }
 
