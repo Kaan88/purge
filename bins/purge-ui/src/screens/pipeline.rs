@@ -5,6 +5,9 @@
 //! the security prompt's wait and the receipt (`screens::leftovers`). The page changes in place
 //! between its stages (DECISIONS 2026-12-04: no slide).
 
+use mdshared_ui::controls::display::{
+    STATUS_BADGE_H, StatusBadge, StatusTone, draw_status_badge, status_badge_width,
+};
 use mdshared_ui::gfx::{Face, Rect, Rgb, Wrap};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
@@ -738,28 +741,23 @@ fn command_card(ui: &mut Ui, m: &Model, pv: &UninstallPageView, r: Rect) -> f32 
     // The signer, at the right of the title (mockup: "Signed by Mozilla Corporation").
     let signed = c.signer().is_some_and(|s| !s.is_empty());
     let (tone, g) = if signed {
-        (Tone::Good, glyph::SHIELD)
+        (StatusTone::Success, glyph::SHIELD)
     } else {
-        (Tone::Neutral, glyph::INFO)
+        (StatusTone::Neutral, glyph::INFO)
     };
     // A long signer is cut short inside its chip (its whole name is the node's) rather than
     // running past the card (compact width).
     let room = (w - ui.p.measure(Face::Semibold, 14.0, title).min(w * 0.55) - 12.0).max(60.0);
-    let signer = if ui.chip_glyph_w(&pv.signer) > room {
-        let pad = ui.chip_glyph_w("");
-        ui.p.elide(Face::Ui, 11.5, &pv.signer, room - pad)
-    } else {
-        pv.signer.clone()
-    };
-    let cw = ui.chip_glyph_w(&signer);
-    ui.chip_glyph(x + w - cw, y + 11.0, &signer, tone, g);
-    ui.reg(
-        id("SignerText"),
-        Rect::new(x + w - cw, y + 1.0, cw, 20.0),
-        Role::Text,
-        &pv.signer,
-        false,
+    let badge = StatusBadge::new(&pv.signer, tone).glyph(g);
+    let cw = status_badge_width(ui.p, badge).min(room);
+    let signer_rect = Rect::new(
+        x + w - cw,
+        y + (22.0 - STATUS_BADGE_H) / 2.0,
+        cw,
+        STATUS_BADGE_H,
     );
+    draw_status_badge(ui.p, &pal, signer_rect, badge, ui.hc);
+    ui.reg(id("SignerText"), signer_rect, Role::Text, &pv.signer, false);
     y += 22.0 + 10.0;
     let well = Rect::new(x, y, w, well_h);
     ui.well(well);

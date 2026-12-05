@@ -29,7 +29,7 @@ own and the section here gets the revision that closed it.
 | TK-19 | A rounded-square picture cell with an initial as fallback | Program icons in every list and header (plan steps 3 to 6) | **Merged** (PR #233), taken at `8c864dc`: every program tile is `display::draw_avatar_with` (`AvatarLook`, `Radius::Share(0.23)`, `initial`); an icon is a toolkit `Picture` per icon and drawn size, turned from BGRA once (`screens/programs.rs`) |
 | TK-20 | Stepper | Uninstall, the run (plan step 4) | **Merged at `d94c7f2`** (toolkit PR #237), **wired at `26d957a`** by step 4: the run's six stages are `stepper::layout` / `draw_animated` with `Words::ENGLISH`, `item_label` and `status_text` (as `a11y::live_text`); Purge declares the list and its items itself (AutomationIds `StepperHost`, `Step_1`…) rather than `stepper::accessibility`, which numbers its items from 0 |
 | TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | **Merged** (PR #244), taken at `8c864dc`: the review's "Whole scan by evidence band" draws with `controls::stackbar` directly |
-| TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
+| TK-22 | Timeline strip | History, Timeline (plan step 5) | **Taken at `8c864dc`** (toolkit PR #245). Column snapping taken at `34a3da2` (PR #272) |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | **Closed at `1992c25`** (TK-23 and its looks TK-23b): the title row's search is `search::Search` with `FramedField::with_round_ends` / `with_trailing_room`, `with_caps_headings` and a `Footer::shaded`; the command palette is gone (`bins/purge-ui/src/search_bar.rs`, `app/search.rs`). What it left open is under "Follow-ups at `1992c25`" (TK-23c to TK-23h) |
 | TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
 
@@ -68,7 +68,7 @@ over and track (Purge opens no pull request against the toolkit).
 | For | What | Why |
 |---|---|---|
 | TK-10 | A look option on the selector bar for the mockup's `.seg`: option padding 13 (the toolkit's `SEGMENT_PAD` is 14), the bar's radius 5 and an option's 4 (the toolkit draws 6 and 5). Step 3's seam drew those; the swap takes the toolkit's, so each tab is 2 DIP wider and the corners 1 DIP rounder than mockup rev 4 (DECISIONS 2026-12-04, step 4 TK-10) | A mockup detail no longer drawn |
-| TK-9, TK-25 | `controls::display::status_colors(StatusTone::Info)` has no `InfoFill` choice: an Information `StatusBadge` keeps the accent's tint. Purge's Information chips and notices draw with `infobar::severity_colors_with(.., InfoFill::Fixed)` instead; a `StatusBadge` with `StatusTone::Info` would need the option | Purge draws none today; one line each when it does |
+| TK-9, TK-25 | `controls::display::status_colors(StatusTone::Info)` has no `InfoFill` choice. History's Available badge uses the toolkit's accent tint from `34a3da2`. Purge's other fixed Information chips and notices use `InfoFill::Fixed` | A fixed Information fill on a toolkit badge would need the option |
 | TK-11b | (Toolkit PR #258, not merged at `26d957a`.) `TileLook::band_line_inside_only(true)` and `inspected(true)` replace Purge's own inspected outline and the band's top line over a fully hatched tile (Follow-ups at `d94c7f2`, TK-11 rows); Purge keeps its current drawing until the pin moves | Waiting for the merge |
 | TK-21 | A legend value in two inks: the mockup's legend bolds the count only ("Safe **8** · 2.7 MB"); `draw_legend` draws a part's value in one semibold string, so Purge's "8 · 2.7 MB" is semibold whole | A mockup detail |
 | Painter | A semibold monospace face: the mockup's leftover paths are `600 12px/17px` Cascadia Mono; `gfx::Face` has `Mono` at 400 only | A mockup detail, here and on Programs' command lines |
@@ -83,16 +83,16 @@ is a mockup or a UI_TODO point Purge shows as the toolkit draws it today.
 
 | For | What | Why |
 |---|---|---|
-| TK-22 | **Whole columns after free scrolling.** Purge uses `Timeline::width_for(k)` to centre an integral number of columns when the strip overflows. Initial layout, Earlier/Later and keyboard reveals can then land on column edges. An opt-in to settle to a column edge after a drag or a wheel gesture would also keep both edges whole once free scrolling ends | UI_TODO step 5 item 4 |
+| TK-22 | **Done at `34a3da2`** (PR #272). `Timeline::snap_to_columns(true)` settles after release or cancellation, and Purge calls `finish_wheel()` after 120 ms with no wheel or touchpad input on the strip. The viewport uses `Timeline::width_for(k)` so both edges can align | UI_TODO step 5 item 4 |
 | TK-22 | **Accessible focus on a point.** Add `Timeline::a11y_node(author, i)` to return the option node for point `i`. Purge reads the selected option from the generated tree while clipping the nodes to the page viewport | The toolkit owns the key-derived node ID. A direct accessor would let callers set accessible focus without traversing the tree |
 | TK-22 | **High-contrast paging button outlines.** Give the enabled Earlier and Later buttons a visible outline at rest while keeping disabled buttons distinguishable | The compact high-contrast capture shows an enabled Earlier arrow without an outline and a box around disabled Later |
-| InfoBar | **Disabled actions.** Let callers disable individual actions in the toolkit InfoBar and draw the disabled state | The Quarantine notice stays visible while a History request is running. Purge omits its Review action until both models are idle |
+| InfoBar | **Done at `34a3da2`** (PRs #273 and #276). Quarantine's Review action stays visible at the same size and position and uses `InfoBar::set_action_enabled` while either model is busy | The hidden walk exercises the disabled button and checks that it returns to its enabled state |
 | TK-22 | **The selected column's fill.** The strip fills the selected column with `pal.on`; mockup rev 4's `.pt.on` is `--rowsel` (the accent 10 % over the card, 15 % in a dark palette), which Purge's Programs rows and History's list rows use. A `Look::selected_fill: Option<Rgb>` | The strip's selected column is the sidebar's tint, the list's selected row the accent's |
 | TK-22 | **Focus between the buttons and the strip.** The strip is one focus stop for Purge (Left, Right, Home, End, Page Up and Page Down move the point); Earlier and Later take the pointer and UI Automation's Invoke only. A keyboard user pages by the strip's keys, which also choose a point | The toolkit lists it under "Not here" |
 | TK-22 | **Tooltips for the buttons and a cut title.** Purge shows "Earlier", "Later" and the whole name of a title the column cut with its own page tip (`screens::choose_tip`), because `IconButton::over` is the toolkit's delayed tooltip and a title is drawn by `draw_timeline`, which says nothing of being cut. A `Layout`/`Parts` answer for "this title was cut" (`Parts::title_cut`) would let a caller show its tip without measuring again | The mockup's `title="Earlier"`; UI_TODO step 5 item 4 (whole text on hover) |
 | TK-22 | **The tile and the chip in the caller's closure.** `draw_timeline`'s closure gets the painter alone, so Purge, whose tile drawing needs its `Ui` (palette, icon cache), collects `(index, Parts)` and draws the tiles and chips after the call, inside the same clip. A closure that is given the painter and the strip's clip rectangle, or `draw_timeline` returning the `Parts` it visited, would do | A convenience; no visible difference |
-| TK-21 | **A caption-less compact bar for a drive.** The storage card's bar is 8 DIP high (`controls::stackbar`); the mockup's `.gbar` is 4 DIP in a 110 DIP column. `StackLook::height` | A mockup detail |
-| TK-22 / TK-9 | **A chip with a leading glyph in the toolkit.** Purge draws the timeline's state chip with `Ui::chip_glyph` (its own, as `Ui::chip` was before TK-9's `StatusBadge`); `StatusBadge` takes no leading glyph | Same as the TK-9 row of "Follow-ups at `26d957a`" |
+| TK-21 | **Done at `34a3da2`** (PR #273). History's per-drive bars use `StackLook::height(4.0)` and are 110 DIP wide | Mockup rev 4's `.drive .gbar` |
+| TK-22 / TK-9 | **Done at `34a3da2`** (PR #273). `StatusBadge::glyph` draws the leading icons on History's state badges, the Uninstall signer badge and the selected-item evidence badge | Mockup rev 4's `stateChip`, signer and evidence-pane chips |
 
 ### Follow-ups at `1992c25` (step 6, the title row's search on TK-23 and TK-23b)
 
@@ -947,7 +947,7 @@ In `controls::display` or a module `partsbar`: `Part { weight, fill, hatch: bool
 
 ## TK-22: Timeline strip
 
-For: History, Timeline (plan step 5). State: Open. New at both revisions.
+For: History, Timeline (plan step 5). State: Taken at `8c864dc` (PR #245), with column snapping taken at `34a3da2` (PR #272).
 
 ### Why
 

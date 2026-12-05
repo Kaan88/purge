@@ -19,8 +19,8 @@ fn severity(s: ModelSeverity) -> Severity {
 }
 
 /// Draws `bar` at `(x, y)`, `w` wide, as the control `host`; `close` names its close button when
-/// the bar can be closed, and `actions` its buttons (id and label), at most two. Returns the y
-/// under it.
+/// the bar can be closed, and `actions` its buttons (id, label and whether enabled),
+/// at most two. Returns the y under it.
 #[allow(clippy::too_many_arguments)] // a place, the bar and the ids of its parts
 pub fn bar<A>(
     ui: &mut Ui,
@@ -30,7 +30,7 @@ pub fn bar<A>(
     w: f32,
     model: &ModelBar<A>,
     close: Option<Id>,
-    actions: &[(Id, &str)],
+    actions: &[(Id, &str, bool)],
 ) -> f32 {
     let pal = ui.pal;
     let mut bar = InfoBar::new(
@@ -40,22 +40,29 @@ pub fn bar<A>(
     )
     .info_fill(InfoFill::Fixed)
     .closable(model.closable && close.is_some());
-    for (k, (_, label)) in actions.iter().enumerate() {
+    for (k, (_, label, _)) in actions.iter().enumerate() {
         bar = bar.action(k as u32, *label);
     }
     let h = bar.height(ui.p, w);
     let r = Rect::new(x, y, w, h);
     let label = format!("{} {}", model.title, model.message);
     ui.reg(host, r, Role::Text, label.trim(), false);
+    // The toolkit exposes only enabled button rectangles. Use their stable layout to
+    // register disabled buttons for accessibility before applying their drawing state.
     let parts = bar.parts(ui.p, r);
     let mut look = infobar::Look {
         high_contrast: ui.hc,
         ..infobar::Look::default()
     };
     for (k, ar) in &parts.actions {
-        let Some((aid, label)) = actions.get(*k as usize) else {
+        let Some((aid, label, enabled)) = actions.get(*k as usize) else {
             continue;
         };
+        if !enabled {
+            bar.set_action_enabled(*k, false);
+            ui.reg_disabled(*aid, *ar, Role::Button, label);
+            continue;
+        }
         ui.reg(*aid, *ar, Role::Button, label, true);
         if ui.hot(*aid) {
             look.hover = Some(Hit::Action(*k));
