@@ -802,10 +802,9 @@ impl LeftoversModel {
     /// never Protected, refused, kept, report-only, another user's or a Tidy-up row), whatever
     /// its band (DESIGN_1_0 "Group header", which reverses design 9.4's Safe only), hidden weak
     /// matches included. Rows that keep their own gates (DESIGN_1_0 step 6) are left to their
-    /// own tick: user data, and suggestions Purge never preselects (a new scanner's, a
-    /// knowledge pack's), all from the row itself. A row found only by the watch of the
-    /// uninstaller is not told apart here: the row carries no mark for it (UI_TODO), and
-    /// eligibility never reads evidence loaded later, so inspecting a row never changes the box.
+    /// own tick: user data, and suggestions Purge never preselects (new scanners, trace-only
+    /// evidence and knowledge packs), all from the broker's row marks. Inspecting a row
+    /// never changes its eligibility.
     pub fn group_eligible(&self, group: usize) -> Vec<usize> {
         self.groups.get(group).map_or_else(Vec::new, |g| {
             if g.kind == GroupKind::TidyUp {
@@ -1155,6 +1154,9 @@ impl LeftoversModel {
         };
         match answer {
             Ok(scan) => {
+                if let Some(program_id) = scan.program_id {
+                    self.program_id = Some(program_id);
+                }
                 self.scan = Some(ScanInfo {
                     scan_id: scan.scan_id,
                     mode: scan.mode,

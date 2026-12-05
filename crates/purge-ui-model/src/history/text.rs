@@ -42,7 +42,11 @@ pub const PUT_BACK: &str = "Put back";
 pub const WHAT_YOU_CHOSE_IS_BACK: &str = "What you chose is back where it was.";
 /// The undo's note when some items could not be put back.
 pub fn could_not_put_back(n: usize) -> String {
-    format!("{n} items could not be put back; they are listed below.")
+    if n == 1 {
+        "1 item could not be put back. It is listed below.".into()
+    } else {
+        format!("{n} items could not be put back. They are listed below.")
+    }
 }
 /// The restore prompt was cancelled.
 pub const RESTORE_DECLINED: &str = "Nothing was put back: the prompt was cancelled.";
@@ -97,7 +101,10 @@ pub const NOTHING_TO_RESTORE: &str = "Nothing to restore";
 pub const NOT_RECORDED_COMPLETELY: &str = "The session was not recorded completely.";
 /// Detail line of a session listed from `journal.pending`.
 pub fn from_journal(done: u32, total: u32) -> String {
-    format!("{done} of {total} items done · found in the journals")
+    format!(
+        "{done} of {} done · found in the journals",
+        crate::vault::text::items(total)
+    )
 }
 
 /// The page's state panel.

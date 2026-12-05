@@ -2726,6 +2726,7 @@ fn a_resumed_run_keeps_to_the_size_cap() {
             root: String::new(),
             bytes,
         }],
+        held: None,
         purged: Vec::new(),
         pending_reboot: false,
         journal: None,

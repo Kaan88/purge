@@ -824,6 +824,7 @@ fn summary(id: SessionId, serial: u64, bytes: u64) -> purge_model::exec::session
             root: String::new(),
             bytes,
         }],
+        held: None,
         purged: Vec::new(),
         pending_reboot: false,
         journal: None,

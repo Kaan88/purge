@@ -36,6 +36,10 @@ pub struct VaultBatch {
     pub files_purged: bool,
     /// Its registry backups were deleted.
     pub backups_purged: bool,
+    /// Whether files are held, when recorded.
+    pub holds_files: Option<bool>,
+    /// Whether undo backups are held, when recorded.
+    pub holds_backups: Option<bool>,
     /// Files deleted, registry backups kept: Put back undoes the registry changes only.
     pub registry_only: bool,
     /// When the files expire.
@@ -86,9 +90,14 @@ impl VaultBatch {
         matches!(
             s.state,
             SessionState::Committed | SessionState::PartiallyUndone
-        ) && s.backup_bytes > 0
-            && !(s.purged.contains(&RetentionClass::Quarantine)
-                && s.purged.contains(&RetentionClass::Backup))
+        ) && match (
+            s.holds(RetentionClass::Quarantine),
+            s.holds(RetentionClass::Backup),
+        ) {
+            (Some(false), Some(false)) => false,
+            (Some(true), _) | (_, Some(true)) => true,
+            _ => s.backup_bytes > 0,
+        }
     }
 
     /// The batch of one index entry.
@@ -114,6 +123,8 @@ impl VaultBatch {
         let items = s.counts.done + s.counts.pending_reboot;
         let files_purged = s.purged.contains(&RetentionClass::Quarantine);
         let backups_purged = s.purged.contains(&RetentionClass::Backup);
+        let holds_files = s.holds(RetentionClass::Quarantine);
+        let holds_backups = s.holds(RetentionClass::Backup);
         let file_expiry = valid(s.expires.quarantine);
         let backup_expiry = valid(s.expires.backups);
         let file_days = if files_purged {
@@ -128,10 +139,18 @@ impl VaultBatch {
         };
         // The files were deleted and only the registry backups are left: Put back can then undo
         // the registry changes only, and the row must not read as if the files could return.
-        let registry_only = files_purged && !backups_purged;
+        let registry_only = holds_files == Some(false) && holds_backups == Some(true);
         let partial = s.state == SessionState::PartiallyUndone;
-        let expired = (!files_purged && file_days == 0) || (!backups_purged && backup_days == 0);
-        let expiring = !expired && !files_purged && file_days <= WARN_DAYS;
+        let expired = (holds_files != Some(false) && file_days == 0)
+            || (holds_backups != Some(false) && backup_days == 0);
+        let next = [
+            (holds_files, file_days, file_expiry),
+            (holds_backups, backup_days, backup_expiry),
+        ]
+        .into_iter()
+        .filter(|(held, _, _)| *held != Some(false))
+        .min_by_key(|(_, _, time)| *time);
+        let expiring = !expired && next.is_some_and(|(_, days, _)| days <= WARN_DAYS);
         let on = if volume.is_empty() {
             String::new()
         } else {
@@ -142,20 +161,30 @@ impl VaultBatch {
             text::items(items),
             format_size(s.backup_bytes)
         );
-        let mut parts = vec![if files_purged {
-            "Files deleted".to_owned()
-        } else if file_days > 0 {
-            format!("Files restorable for {file_days} more days")
-        } else {
-            "Files expired · waiting for you to decide".to_owned()
-        }];
-        parts.push(if backups_purged {
-            "registry backups deleted".to_owned()
-        } else if registry_only {
-            format!("its registry changes can be undone for {backup_days} more days")
-        } else {
-            format!("registry backups {backup_days} days")
-        });
+        let mut parts = Vec::new();
+        for (held, purged, kind, expiry, days) in [
+            (holds_files, files_purged, "Files", file_expiry, file_days),
+            (
+                holds_backups,
+                backups_purged,
+                "Undo backups",
+                backup_expiry,
+                backup_days,
+            ),
+        ] {
+            if held == Some(true) {
+                parts.push(text::retention(
+                    kind,
+                    &clock.local(expiry).d_mmm_yyyy(),
+                    days,
+                ));
+            } else if purged {
+                parts.push(format!("{kind} deleted"));
+            }
+        }
+        if holds_files.is_none() || holds_backups.is_none() {
+            parts.push("Retention details unavailable for this cleanup".to_owned());
+        }
         if s.undone > 0 {
             parts.push(format!("{} put back", s.undone));
         }
@@ -170,11 +199,9 @@ impl VaultBatch {
         } else {
             text::RESTORABLE
         };
-        let ring_percent = if files_purged {
-            0.0
-        } else {
-            100.0 * f64::from(file_days) / Clock::days_between(created, file_expiry).max(1.0)
-        };
+        let ring_percent = next.map_or(0.0, |(_, days, expiry)| {
+            100.0 * f64::from(days) / Clock::days_between(created, expiry).max(1.0)
+        });
         Self {
             id: s.id.clone(),
             name,
@@ -185,6 +212,8 @@ impl VaultBatch {
             items,
             files_purged,
             backups_purged,
+            holds_files,
+            holds_backups,
             registry_only,
             file_expiry,
             backup_expiry,
@@ -196,7 +225,7 @@ impl VaultBatch {
             summary,
             detail: parts.join(" · "),
             state,
-            days_left_shown: if files_purged { backup_days } else { file_days },
+            days_left_shown: next.map_or(0, |(_, days, _)| days),
             ring_percent,
             usage: s.usage.clone(),
         }
@@ -204,19 +233,23 @@ impl VaultBatch {
 
     /// Whether "Also delete its registry backups" is offered: the cleanup still has some.
     pub fn can_delete_backups(&self) -> bool {
-        !self.backups_purged
+        self.holds_backups != Some(false)
     }
 
     /// Whether "Delete now" has anything to ask the broker for: quarantined files, or (ticked)
     /// registry backups.
     pub fn can_delete_now(&self, also_backups: bool) -> bool {
-        !self.files_purged || (also_backups && self.can_delete_backups())
+        self.holds_files != Some(false) || (also_backups && self.can_delete_backups())
     }
 
     /// What the "Delete now" choice says above its tick box.
     pub fn delete_now_intro(&self) -> &'static str {
         if self.files_purged {
             text::DELETE_NOW_INTRO_BACKUPS
+        } else if self.holds_files == Some(false) {
+            text::DELETE_NOW_BACKUPS_ONLY
+        } else if self.holds_files.is_none() {
+            text::DELETE_NOW_CHECK_HELD
         } else {
             text::DELETE_NOW_INTRO
         }

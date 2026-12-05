@@ -235,6 +235,18 @@ fn summary(at: usize, s: &Sample) -> Option<SessionSummary> {
     let after = |days: i64| anchor() - s.ago + days * DAY;
     let n = s.items.len() as u32;
     let bytes = held(s);
+    let mut held = Vec::new();
+    if s.state != "Undone" {
+        for (class, files) in [("Quarantine", true), ("Backup", false)] {
+            if !s.purged.contains(&class)
+                && s.items
+                    .iter()
+                    .any(|(_, kind, _)| matches!(kind, ItemKind::File | ItemKind::Folder) == files)
+            {
+                held.push(class);
+            }
+        }
+    }
     let (serial, root) = if s.on_d {
         (D_SERIAL, "D:\\")
     } else {
@@ -262,6 +274,7 @@ fn summary(at: usize, s: &Sample) -> Option<SessionSummary> {
             "journal": FileTime::from_unix_secs(after(365)).0
         },
         "purged": s.purged,
+        "held": held,
         "pending_reboot": false
     });
     serde_json::from_value(value).ok()

@@ -392,7 +392,11 @@ fn a_fresh_session_is_restorable_with_its_days_left() {
     assert_eq!(git.backup_days, 178);
     assert_eq!(
         git.detail,
-        "Files restorable for 28 more days · registry backups 178 days"
+        format!(
+            "Files eligible for deletion on {} (in 28 days) · Undo backups eligible for deletion on {} (in 178 days)",
+            clock().local(days(28.0)).d_mmm_yyyy(),
+            clock().local(days(178.0)).d_mmm_yyyy()
+        )
     );
     assert_eq!(model.expired_batches().count(), 0);
     assert_eq!(model.volumes()[0].note, "Nothing expiring this week");
@@ -408,7 +412,10 @@ fn once_the_files_are_deleted_the_row_says_only_the_registry_changes_can_be_undo
     assert_eq!(git.state, "Registry undo only");
     assert_eq!(
         git.detail,
-        "Files deleted · its registry changes can be undone for 178 more days"
+        format!(
+            "Files deleted · Undo backups eligible for deletion on {} (in 178 days)",
+            clock().local(days(178.0)).d_mmm_yyyy()
+        )
     );
     assert!(!git.detail.to_lowercase().contains("restorable"));
     assert_eq!(
@@ -701,7 +708,7 @@ fn the_backups_the_brokers_prompt_kept_are_not_said_to_be_deleted() {
     );
     assert_eq!(
         model.action_info(),
-        Some("2 kept: you declined them, or they could not be deleted.")
+        Some("2 items kept. You declined them or Purge could not delete them.")
     );
 }
 
@@ -816,7 +823,7 @@ fn the_delete_now_choice_offers_the_backups_only_while_there_are_some_and_is_off
     assert!(!files_only.can_delete_backups());
     assert!(files_only.can_delete_now(true));
     assert_eq!(files_only.state, "Restorable");
-    assert!(files_only.detail.contains("registry backups deleted"));
+    assert!(files_only.detail.contains("Undo backups deleted"));
 
     // Everything deleted: the vault holds nothing of the cleanup and promises nothing.
     let gone = fresh(
@@ -937,7 +944,7 @@ fn choose_items_lists_the_cleanups_items_and_deletes_one_by_its_id() {
     assert_eq!(model.result_title(), Some("Nothing was deleted"));
     assert_eq!(
         model.action_info(),
-        Some("1 kept: you declined them, or they could not be deleted.")
+        Some("1 item kept. You declined it or Purge could not delete it.")
     );
     let ids: Vec<ExpiryId> = model.items().iter().map(|i| i.expiry_id).collect();
     assert_eq!(ids, [eid(2)]);
@@ -1012,10 +1019,7 @@ fn the_rows_and_bars_say_what_the_vault_holds() {
     );
     assert!(row.delete_visible);
     assert!(row.choose_visible);
-    assert_eq!(
-        model.totals(),
-        "1 cleanup holds 1.2 MB · files 30 days, registry backups 180 days"
-    );
+    assert_eq!(model.totals(), "1 cleanup holds 1.2 MB");
     assert_eq!(model.volumes()[0].used_text, "1.2 MB of 10.0 GB limit");
     assert_eq!(model.volumes()[0].tip(), r"C:\ 0 % of its quarantine limit");
 

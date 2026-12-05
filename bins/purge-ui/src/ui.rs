@@ -592,6 +592,39 @@ impl Ui<'_, '_, '_> {
             + if icon.is_some() { 22.0 } else { 0.0 }
     }
 
+    /// A button whose label wraps when a pane is narrower than its natural width.
+    pub fn wrapped_button_h(&mut self, w: f32, label: &str, style: Style) -> f32 {
+        let face = if style == Style::Accent {
+            Face::Semibold
+        } else {
+            Face::Ui
+        };
+        BUTTON_H.max(self.p.paragraph_height(face, 13.0, w - 24.0, label) + 12.0)
+    }
+
+    pub fn wrapped_button(&mut self, id: Id, r: Rect, label: &str, style: Style, enabled: bool) {
+        if self.button_w(label, None) <= r.w {
+            self.button(id, r, label, style, None, enabled);
+            return;
+        }
+        self.button(id, r, "", style, None, enabled);
+        self.say_whole(label);
+        let face = if style == Style::Accent {
+            Face::Semibold
+        } else {
+            Face::Ui
+        };
+        let w = r.w - 24.0;
+        let h = self.p.paragraph_height(face, 13.0, w, label);
+        let ink = if enabled {
+            push_ink(&self.pal, style, self.hot(id), self.hc)
+        } else {
+            self.pal.faint
+        };
+        self.p
+            .paragraph(face, 13.0, r.x + 12.0, r.cy() - h / 2.0, w, label, ink);
+    }
+
     /// A push button (the mockup's `.btn`, drawn by [`push_face`]), with an icon in front when
     /// given.
     pub fn button(
@@ -711,14 +744,37 @@ impl Ui<'_, '_, '_> {
     /// A tick box whose middle is at `cy`. `on` is `None` for a box some of whose group is
     /// ticked, which the toolkit's `Tick` cannot show: that state is drawn here.
     pub fn tick(&mut self, id: Id, x: f32, cy: f32, on: Option<bool>, enabled: bool, label: &str) {
-        let pal = self.pal;
         let r = Rect::new(x, cy - TICK / 2.0, TICK, TICK);
         if enabled {
             self.reg(id, grow(r, 5.0), Role::Check(on), label, true);
         } else {
             self.reg_disabled(id, grow(r, 5.0), Role::Check(on), label);
         }
-        let ringed = self.ringed(id);
+        self.tick_mark(id, r, on, enabled, self.ringed(id));
+    }
+
+    /// A checkbox and its caption share the supplied target and focus outline.
+    pub fn labelled_tick(
+        &mut self,
+        id: Id,
+        target: Rect,
+        cy: f32,
+        on: bool,
+        enabled: bool,
+        label: &str,
+    ) {
+        if enabled {
+            self.reg(id, target, Role::Check(Some(on)), label, true);
+        } else {
+            self.reg_disabled(id, target, Role::Check(Some(on)), label);
+        }
+        let mark = Rect::new(target.x + 1.0, cy - TICK / 2.0, TICK, TICK);
+        self.tick_mark(id, mark, Some(on), enabled, false);
+        self.ring(id, target, 4.0);
+    }
+
+    fn tick_mark(&mut self, id: Id, r: Rect, on: Option<bool>, enabled: bool, ringed: bool) {
+        let pal = self.pal;
         match on {
             Some(v) => {
                 let mut t = if enabled {

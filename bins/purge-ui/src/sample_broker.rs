@@ -137,6 +137,7 @@ struct State {
     cancelled: HashSet<CallId>,
     /// The program of the last prepare: the scan's items are made from it.
     program: SampleProgram,
+    program_id: Option<ProgramId>,
     /// The candidates the last scan made, by id.
     items: Vec<Value>,
     agent_rev: u32,
@@ -336,6 +337,7 @@ impl SampleBroker {
                 live: true,
                 cancelled: HashSet::new(),
                 program: SampleProgram::default(),
+                program_id: None,
                 items: Vec::new(),
                 agent_rev: 0,
                 planned: 0,
@@ -406,6 +408,7 @@ impl SampleBroker {
                 {
                     let mut s = self.lock();
                     s.program = program;
+                    s.program_id = Some(id);
                     s.ran = false;
                     s.watched = false;
                 }
@@ -510,8 +513,12 @@ impl SampleBroker {
                     "blocked": count("Blocked"),
                     "preselected": items.iter().filter(|i| i["preselected"] == true).count(),
                 });
-                let name = self.lock().program.name.clone();
+                let (name, program_id) = {
+                    let s = self.lock();
+                    (s.program.name.clone(), s.program_id.clone())
+                };
                 v["app_name"] = json!(name);
+                v["program_id"] = json!(program_id);
                 self.set_scan(items);
                 (
                     false,
@@ -854,6 +861,7 @@ impl SampleBroker {
             "preselected": items.iter().filter(|i| i["preselected"] == true).count(),
         });
         v["app_name"] = json!(name);
+        v["program_id"] = json!(id);
         self.set_scan(items);
         (
             false,
@@ -916,6 +924,7 @@ impl SampleBroker {
         let mut v = fixture("scan");
         v["mode"] = json!("forced");
         v["app_name"] = json!(name);
+        v["program_id"] = Value::Null;
         v["counts"] = json!({
             "safe": 0, "likely": count("Likely"), "weak": count("Weak"), "blocked": 0,
             "preselected": 0,
@@ -990,7 +999,10 @@ impl SampleBroker {
                     "display_name": display,
                     "owner_program": name,
                     "size_bytes": size,
-                    "warnings": [],
+                    "warnings": [{
+                        "code": purge_rpc::methods::row_mark::NEW_SCANNER,
+                        "message": "Found by the uninstall watch. Purge never ticks it for you.",
+                    }],
                     "preselected": false,
                 })
             })

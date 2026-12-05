@@ -51,6 +51,10 @@ pub struct HistorySession {
     pub file_days: i32,
     /// Days until `backup_expiry`, 0 once past.
     pub backup_days: i32,
+    /// Whether each kind is held, when recorded.
+    pub holds_files: Option<bool>,
+    /// Whether undo backups are held, when recorded.
+    pub holds_backups: Option<bool>,
     /// Something is still in quarantine or in a backup to put back.
     pub held: bool,
     /// The session was not recorded completely (`Open` in the index, or listed by
@@ -62,8 +66,8 @@ pub struct HistorySession {
     file_until: String,
     /// `backup_expiry` as `d MMM yyyy` (local).
     backup_until: String,
-    /// `file_expiry` as `d MMM` (local).
-    file_day: String,
+    /// The first recorded eligibility date as `d MMM` (local).
+    first_eligible: Option<(String, bool)>,
 }
 
 impl HistorySession {
@@ -90,13 +94,9 @@ impl HistorySession {
         if s.undone > 0 {
             parts.push(format!("{} put back", s.undone));
         }
-        let purged_all = s.purged.contains(&RetentionClass::Quarantine)
-            && s.purged.contains(&RetentionClass::Backup);
-        let held = matches!(
-            s.state,
-            SessionState::Committed | SessionState::PartiallyUndone
-        ) && s.backup_bytes > 0
-            && !purged_all;
+        let holds_files = s.holds(RetentionClass::Quarantine);
+        let holds_backups = s.holds(RetentionClass::Backup);
+        let held = crate::vault::VaultBatch::holds(s);
         let (state, chip) = match s.state {
             SessionState::Open => (text::INTERRUPTED, HistoryChip::Caution),
             SessionState::PartiallyUndone => (text::STATE_PARTLY_PUT_BACK, HistoryChip::Caution),
@@ -109,6 +109,12 @@ impl HistorySession {
         let local = clock.local(started);
         let file_expiry = valid(s.expires.quarantine);
         let backup_expiry = valid(s.expires.backups);
+        let first_eligible = [(holds_files, file_expiry), (holds_backups, backup_expiry)]
+            .into_iter()
+            .filter(|(held, expiry)| *held == Some(true) && expiry.0 != 0)
+            .map(|(_, expiry)| expiry)
+            .min()
+            .map(|expiry| (clock.local(expiry).d_mmm(), expiry <= clock.now));
         Self {
             id: s.id.clone(),
             name,
@@ -123,12 +129,14 @@ impl HistorySession {
             backup_expiry,
             file_days: clock.days_left(file_expiry),
             backup_days: clock.days_left(backup_expiry),
+            holds_files,
+            holds_backups,
             held,
             interrupted: s.state == SessionState::Open,
             has_alert: false,
             file_until: clock.local(file_expiry).d_mmm_yyyy(),
             backup_until: clock.local(backup_expiry).d_mmm_yyyy(),
-            file_day: clock.local(file_expiry).d_mmm(),
+            first_eligible,
         }
     }
 
@@ -153,12 +161,14 @@ impl HistorySession {
             backup_expiry: FileTime(0),
             file_days: 0,
             backup_days: 0,
+            holds_files: None,
+            holds_backups: None,
             held: false,
             interrupted: true,
             has_alert: false,
             file_until: never.clone(),
             backup_until: never,
-            file_day: clock.local(FileTime(0)).d_mmm(),
+            first_eligible: None,
         }
     }
 
@@ -172,14 +182,25 @@ impl HistorySession {
     /// The timeline marker's second line.
     pub fn restorable(&self) -> String {
         if !self.held {
-            text::NOTHING_TO_RESTORE.to_owned()
-        } else if self.file_days > 0 {
-            format!(
-                "Files {} d · registry {} d",
-                self.file_days, self.backup_days
-            )
+            return text::NOTHING_TO_RESTORE.to_owned();
+        }
+        let mut parts = Vec::new();
+        for (held, kind, days) in [
+            (self.holds_files, "Files", self.file_days),
+            (self.holds_backups, "Backups", self.backup_days),
+        ] {
+            if held == Some(true) {
+                parts.push(if days == 0 {
+                    format!("{kind} eligible")
+                } else {
+                    format!("{kind} {days} d")
+                });
+            }
+        }
+        if parts.is_empty() {
+            "Retention details unavailable".to_owned()
         } else {
-            format!("Files expired · registry {} d", self.backup_days)
+            parts.join(" · ")
         }
     }
 
@@ -188,9 +209,11 @@ impl HistorySession {
         &self.file_until
     }
 
-    /// The day the quarantined files become eligible for deletion, `d MMM` (local).
-    pub fn file_day(&self) -> &str {
-        &self.file_day
+    /// The first eligibility date known for held data, and whether it has passed.
+    pub fn first_eligible(&self) -> Option<(&str, bool)> {
+        self.first_eligible
+            .as_ref()
+            .map(|(day, past)| (day.as_str(), *past))
     }
 
     /// The day the registry and task backups become eligible for deletion, `d MMM yyyy` (local).
@@ -205,10 +228,23 @@ impl HistorySession {
         } else if !self.held {
             self.state.to_owned()
         } else {
-            format!(
-                "Files restorable until {} ({} days), registry and task backups until {}",
-                self.file_until, self.file_days, self.backup_until
-            )
+            let retention = crate::vault::text::retention;
+            let mut parts = Vec::new();
+            if self.holds_files == Some(true) {
+                parts.push(retention("Files", &self.file_until, self.file_days));
+            }
+            if self.holds_backups == Some(true) {
+                parts.push(retention(
+                    "Undo backups",
+                    &self.backup_until,
+                    self.backup_days,
+                ));
+            }
+            if parts.is_empty() {
+                "Retention details unavailable for this cleanup".to_owned()
+            } else {
+                parts.join(" · ")
+            }
         }
     }
 }

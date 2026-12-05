@@ -319,6 +319,10 @@ mod api_tests {
                 bytes: 1_234_567,
             }],
             expires: Expiry::from_start(started()),
+            held: Some(vec![
+                purge_model::exec::session::RetentionClass::Quarantine,
+                purge_model::exec::session::RetentionClass::Backup,
+            ]),
             purged: vec![],
             pending_reboot: false,
             journal: None,
@@ -824,6 +828,7 @@ mod api_tests {
                         (TimingName::ScanComplete, 12_310),
                     ])),
                     app_name: Some("Git".into()),
+                    program_id: Some(git()),
                 }),
             );
             put(

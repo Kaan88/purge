@@ -358,11 +358,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     // own minimum or than the pane it holds.
     let room = (view.bottom() - 12.0 - y).max(0.0);
     let split_h = room.max(SPLIT_MIN_H).max(v.hist.pane_h);
-    let end = split(ui, m, v, Rect::new(left, y, w, split_h));
+    let (end, choice) = split(ui, m, v, Rect::new(left, y, w, split_h));
     y += split_h + 12.0;
     ui.p.restore(old);
     ui.hit_clip = saved;
-    let content_h = y - (top - off);
+    let content_h = (y - split_h + end + 12.0).max(y) - (top - off);
     if (content_h - v.page_content).abs() > 0.5 {
         v.page_content = content_h;
         ui.cx.request_redraw_all();
@@ -372,6 +372,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         ui.cx.request_redraw_all();
     }
     super::reveal_ringed(ui, first, view, off, &mut v.page_scroll, v.page_content);
+    super::quarantine::reveal_delete_choice(ui, m, v, choice, off);
     ui.scrollbar(
         Pane::Page,
         "history-page-bar",
@@ -711,35 +712,60 @@ fn retention_notice(m: &Model) -> Option<ModelBar<VaultBarAction>> {
     let expired: Vec<_> = page.expired_batches().collect();
     let bar = |title: String, body: String| ModelBar::new(Severity::Warning, title, body, false);
     if let [b] = expired.as_slice() {
-        return Some(bar(
-            format!("{} files are eligible for deletion", b.name),
-            format!(
-                "File retention passed on {}. Held files can still be put back. Registry backups follow their own date.",
-                day(b.file_expiry)
-            ),
-        ));
+        let mut dates = Vec::new();
+        if b.holds_files == Some(true) && b.file_days == 0 {
+            dates.push(format!("Files became eligible on {}.", day(b.file_expiry)));
+        }
+        if b.holds_backups == Some(true) && b.backup_days == 0 {
+            dates.push(format!(
+                "Undo backups became eligible on {}.",
+                day(b.backup_expiry)
+            ));
+        }
+        let title = if dates.is_empty() {
+            format!("{} · check what is eligible for deletion", b.name)
+        } else {
+            format!("{} · eligible for deletion", b.name)
+        };
+        dates.push(
+            "Held items remain available for recovery. Purge asks before deleting anything.".into(),
+        );
+        return Some(bar(title, dates.join(" ")));
     }
     if expired.len() > 1 {
         return Some(bar(
-            format!("{} cleanups have files eligible for deletion", expired.len()),
-            "Held files can still be put back. Review eligible items lists them, and Purge asks before deleting anything. Registry backups follow their own date.".to_string(),
+            format!("Review deletion eligibility for {} cleanups", expired.len()),
+            "Held items remain available for recovery. Review eligible items checks what is due, and Purge asks before deleting anything.".to_string(),
         ));
     }
-    let b = page
+    let (b, kind, expiry) = page
         .batches()
         .iter()
         .filter(|b| b.expiring)
-        .min_by_key(|b| b.file_expiry)?;
+        .flat_map(|b| {
+            [
+                (b.holds_files, b, "files", b.file_expiry, b.file_days),
+                (
+                    b.holds_backups,
+                    b,
+                    "undo backups",
+                    b.backup_expiry,
+                    b.backup_days,
+                ),
+            ]
+        })
+        .filter(|(held, _, _, _, days)| {
+            *held == Some(true) && *days <= purge_ui_model::vault::WARN_DAYS
+        })
+        .map(|(_, b, kind, expiry, _)| (b, kind, expiry))
+        .min_by_key(|(_, _, expiry)| *expiry)?;
     Some(bar(
         format!(
-            "{} files become eligible for deletion on {}",
+            "{} · {kind} become eligible for deletion on {}",
             b.name,
-            day(b.file_expiry)
+            day(expiry)
         ),
-        format!(
-            "The {} backup is available now. Purge asks before deleting it.",
-            format_size(b.bytes)
-        ),
+        "Held items remain available for recovery. Purge asks before deleting anything.".into(),
     ))
 }
 
@@ -1002,18 +1028,16 @@ fn list_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, order: &[usize]) -> 
             Rect::new(row.x + 10.0, cy - 14.0, 28.0, 28.0),
             &s.name,
         );
-        // From the right: when its files become eligible for deletion (never a deadline for
-        // putting back: a passed date says "since"), then the state.
+        // From the right: the first known eligibility date, then the state.
         let until = if s.interrupted {
             "Needs recovery".to_string()
         } else if !s.held {
             "Nothing held".to_string()
-        } else if s.file_expiry.0 == 0 {
-            String::new()
-        } else if s.file_days <= 0 {
-            format!("Eligible for deletion since {}", s.file_day())
+        } else if let Some((day, past)) = s.first_eligible() {
+            let when = if past { "since" } else { "on" };
+            format!("Eligible for deletion {when} {day}")
         } else {
-            format!("Eligible for deletion on {}", s.file_day())
+            "Retention details unavailable".to_owned()
         };
         let uw =
             ui.p.text_right(Face::Ui, 12.0, row.right() - 10.0, cy, &until, pal.muted);
@@ -1038,7 +1062,7 @@ fn list_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, order: &[usize]) -> 
 
 /// The row of the items card and the "Restore from this point" pane; stacked below 640 DIP.
 /// Returns the height the pane's own content needs, from the row's top.
-fn split(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) -> f32 {
+fn split(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) -> (f32, Option<Rect>) {
     if r.w < 640.0 {
         let items_r = Rect::new(r.x, r.y, r.w, SPLIT_MIN_H);
         items(ui, m, v, items_r);
@@ -1232,6 +1256,8 @@ fn item_row(ui: &mut Ui, r: Rect, k: usize, item: &HistoryEntry) {
 fn note_of(s: &HistorySession) -> &'static str {
     if s.interrupted {
         text::RECOVERY_TEXT
+    } else if s.held && s.holds_files.is_none() && s.holds_backups.is_none() {
+        "Retention details are unavailable for this cleanup. Items stay here until you approve deletion. Putting back affects this cleanup only."
     } else if s.held {
         "Items stay here until you approve deletion. Putting back affects this cleanup only; an item whose place is taken is listed, never overwritten."
     } else {
@@ -1240,22 +1266,18 @@ fn note_of(s: &HistorySession) -> &'static str {
 }
 
 /// A retention date for the pane's facts: the day, "eligible for deletion" once it has passed.
-fn until_text(s: &HistorySession, day: &str, days_left: i32) -> String {
-    if s.interrupted {
-        "Pending recovery".to_string()
-    } else if !s.held {
-        "Nothing held".to_string()
-    } else if days_left <= 0 {
+fn until_text(day: &str, days_left: i32) -> String {
+    if days_left <= 0 {
         format!("{day} \u{b7} eligible for deletion")
     } else {
-        day.to_string()
+        format!("Eligible for deletion on {day}")
     }
 }
 
 /// The pane "Restore from this point": the cleanup's tile and name, its state, its facts (when it
 /// ran, until when its files and its backups are kept, where), what its state means, and its
 /// actions. Returns the height its content needs, from `top` (the row's top).
-fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
+fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> (f32, Option<Rect>) {
     let pal = ui.pal;
     let h = &m.history;
     let page = &h.page;
@@ -1272,7 +1294,7 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
             "Select a cleanup to restore from it.",
             pal.muted,
         );
-        return r.y + 60.0 - top;
+        return (r.y + 60.0 - top, None);
     };
     let mut y = r.y + 14.0;
     session_tile(ui, m, Rect::new(x, y, 40.0, 40.0), &s.name);
@@ -1329,24 +1351,24 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
         .map(|b| b.volume.clone())
         .filter(|vol| !vol.is_empty());
     let mut facts = vec![("DFactCleanup", "Cleanup", when)];
-    for (fid, label, expiry, day, days) in [
+    for (fid, label, held, day, days) in [
         (
             "DFactFiles",
-            "Files until",
-            s.file_expiry,
+            "Files",
+            s.holds_files,
             s.file_until(),
             s.file_days,
         ),
         (
             "DFactBackups",
-            "Backups until",
-            s.backup_expiry,
+            "Undo backups",
+            s.holds_backups,
             s.backup_until(),
             s.backup_days,
         ),
     ] {
-        if expiry.0 != 0 || s.interrupted || !s.held {
-            facts.push((fid, label, until_text(s, day, days)));
+        if !s.interrupted && s.held && held == Some(true) {
+            facts.push((fid, label, until_text(day, days)));
         }
     }
     if let Some(vol) = stored {
@@ -1470,6 +1492,7 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
     y = by + BUTTON_H;
 
     // "Delete now…": what it deletes, the opt-in for the registry backups, and on to the prompt.
+    let mut choice_rect = None;
     if !s.interrupted
         && let (Some(f), Some(c)) = (
             q.flyout.as_ref().filter(|f| f.session == s.id),
@@ -1478,10 +1501,12 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
     {
         y += 10.0;
         let fh = super::quarantine::delete_choice_h(ui, w, &c);
-        y = super::quarantine::delete_choice(ui, Rect::new(x, y, w, fh), f.also_backups, &c, idle);
+        let r = Rect::new(x, y, w, fh);
+        choice_rect = Some(r);
+        y = super::quarantine::delete_choice(ui, r, f.also_backups, &c, idle);
     }
     y += 14.0;
-    y - top
+    (y - top, choice_rect)
 }
 
 /// Lets go of what the page holds a press on: the timeline's.

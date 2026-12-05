@@ -394,6 +394,74 @@ fn history_end(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
     history_scroll(app, true);
 }
 
+fn delete_choice_fits(app: &PurgeApp) -> Result<String, String> {
+    let choice = app
+        .ctl(id("DeleteNowFlyout"))
+        .ok_or("no delete choice")?
+        .rect;
+    let widget = |name| app.ctl(id(name)).ok_or_else(|| format!("missing {name}"));
+    let go = widget("FlyoutContinue")?;
+    let cancel = widget("FlyoutCancel")?;
+    let check = widget("AlsoBackups")?;
+    let show = |r: mdshared_ui::gfx::Rect| a11y::clip(r, choice) == Some(r);
+    want(
+        go.label == purge_ui_model::vault::text::CONTINUE_TO_PROMPT
+            && cancel.label == "Cancel"
+            && go.rect.h >= crate::ui::BUTTON_H
+            && cancel.rect.h == crate::ui::BUTTON_H
+            && show(go.rect)
+            && show(cancel.rect)
+            && a11y::clip(go.rect, cancel.rect).is_none(),
+        format!(
+            "both buttons fit in {choice:?}: {:?} and {:?}",
+            go.rect, cancel.rect
+        ),
+    )?;
+    want(
+        check.rect.w > 160.0
+            && check.rect.h >= 20.0
+            && check.focusable
+            && check.label == purge_ui_model::vault::text::ALSO_BACKUPS_TEXT
+            && show(check.rect)
+            && a11y::clip(check.rect, go.rect).is_none(),
+        format!("full label target in {choice:?}: {:?}", check.rect),
+    )?;
+    let sidebar = if look(app).rail_icons {
+        "collapsed"
+    } else {
+        "expanded"
+    };
+    Ok(format!(
+        "both buttons and the warning fit with the sidebar {sidebar}"
+    ))
+}
+
+fn toggle_delete_choice_sidebar(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.click(cx, crate::screens::NAV_COLLAPSE);
+}
+
+fn delete_choice_other_sidebar(app: &PurgeApp) -> Result<String, String> {
+    want(
+        look(app).rail_icons != starts_collapsed(app),
+        "the sidebar is in the opposite state from the walk's default",
+    )?;
+    delete_choice_fits(app)
+}
+
+fn restore_delete_choice_sidebar(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    toggle_delete_choice_sidebar(app, cx);
+    // The later shell walk starts with no saved sidebar choice.
+    app.model.prefs.sidebar_icons = None;
+}
+
+fn click_backup_label(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    if let Some(check) = app.ctl(id("AlsoBackups")) {
+        let x = check.rect.x + 65.0;
+        let y = check.rect.y + 10.0;
+        app.click_at(cx, x, y);
+    }
+}
+
 fn quarantine_review_inert(app: &PurgeApp) -> bool {
     app.ctl(id("BarReview")).is_some_and(|c| c.disabled)
         && app.model.page == Page::Quarantine
@@ -2624,7 +2692,8 @@ pub fn steps() -> Vec<Step> {
                 let bars = bar_texts(app);
                 want(
                     bars.iter().any(|b| {
-                        b.contains("eligible for deletion") && b.contains("can still be put back")
+                        b.contains("eligible for deletion")
+                            && b.contains("remain available for recovery")
                     }),
                     format!("the retention notice: {bars:?}"),
                 )?;
@@ -2664,8 +2733,8 @@ pub fn steps() -> Vec<Step> {
                 let s = h.selected().ok_or("none selected")?;
                 let files = label_of(app, "DFactFiles");
                 want(
-                    files == s.file_until() && !files.contains('\u{2026}'),
-                    format!("Files until says {files:?}"),
+                    files == format!("Eligible for deletion on {}", s.file_until()),
+                    format!("Files eligibility says {files:?}"),
                 )?;
                 let l = app.view.hist.layout.ok_or("no strip")?;
                 want(
@@ -3453,16 +3522,39 @@ pub fn steps() -> Vec<Step> {
             act: |app, cx| {
                 app.click(cx, id("HDeleteNow"));
             },
+            check: delete_choice_fits,
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-other-sidebar",
+            act: toggle_delete_choice_sidebar,
+            check: delete_choice_other_sidebar,
+            settle: 650,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-label",
+            act: click_backup_label,
             check: |app| {
                 want(
-                    app.model.quarantine.flyout.is_some(),
-                    "the choice is open under the cleanup's actions",
+                    app.model
+                        .quarantine
+                        .flyout
+                        .as_ref()
+                        .is_some_and(|f| f.also_backups),
+                    "clicking the warning label ticks the checkbox",
                 )?;
-                has(app, "FlyoutContinue")?;
-                has(app, "FlyoutCancel")?;
-                Ok("Delete now: the choice".to_string())
+                delete_choice_fits(app)
             },
-            settle: 600,
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "history-delete-choice-restore-sidebar",
+            act: restore_delete_choice_sidebar,
+            check: delete_choice_fits,
+            settle: 650,
             early: false,
         },
         Step {
@@ -3715,24 +3807,26 @@ pub fn steps() -> Vec<Step> {
             settle: 700,
             early: false,
         },
+        scroll_step("quarantine-delete-actions-into-view", history_top),
         Step {
             name: "quarantine-delete-choice",
             act: |app, cx| {
                 app.click(cx, id("VDeleteNow"));
             },
-            check: |app| {
-                want(app.model.quarantine.flyout.is_some(), "the choice is open")?;
-                has(app, "AlsoBackups")?;
-                Ok("Delete now: the choice".to_string())
-            },
+            check: delete_choice_fits,
             settle: 700,
             early: false,
         },
         Step {
+            name: "quarantine-delete-choice-other-sidebar",
+            act: toggle_delete_choice_sidebar,
+            check: delete_choice_other_sidebar,
+            settle: 650,
+            early: false,
+        },
+        Step {
             name: "quarantine-delete-also-backups",
-            act: |app, cx| {
-                app.click(cx, id("AlsoBackups"));
-            },
+            act: click_backup_label,
             check: |app| {
                 let f = app
                     .model
@@ -3746,6 +3840,13 @@ pub fn steps() -> Vec<Step> {
                 Ok("Delete now: also its registry backups".to_string())
             },
             settle: 700,
+            early: false,
+        },
+        Step {
+            name: "quarantine-delete-choice-restore-sidebar",
+            act: restore_delete_choice_sidebar,
+            check: delete_choice_fits,
+            settle: 650,
             early: false,
         },
         Step {
@@ -8152,6 +8253,10 @@ fn watch_steps() -> Vec<Step> {
                 want(
                     traced.iter().all(|i| !i.checked),
                     "what the watch found starts unticked",
+                )?;
+                want(
+                    traced.iter().all(|i| i.never_preselected()),
+                    "the broker mark keeps trace-only rows out of group selection",
                 )?;
                 want(!incomplete_bar_shown(app), "no bar after a whole watch")?;
                 Ok(format!("{} leftovers, 2 from the watch", l.items().len()))

@@ -1173,6 +1173,7 @@ struct SessionChange {
     session: SessionId,
     /// Bytes per volume serial whose expiry this call recorded.
     freed: BTreeMap<u64, u64>,
+    held: Vec<RetentionClass>,
     /// Every quarantined op of the session is expired and gone.
     quarantine_purged: bool,
     /// Every op of the session with backup files is expired and its files are gone.
@@ -1283,6 +1284,7 @@ fn purge_session(
         freed: BTreeMap::new(),
         quarantine_purged: false,
         backup_purged: false,
+        held: Vec::new(),
     };
     let mut touched = false;
     for id in wanted {
@@ -1359,6 +1361,7 @@ fn purge_session(
             op.expired.contains(&RetentionClass::Backup)
                 && backup_presence(&session, &files) == Presence::Gone
         });
+    change.held = crate::report::held_classes(writer.state());
     Some(change)
 }
 
@@ -1756,6 +1759,7 @@ fn apply_changes(index: &mut SessionIndex, changes: &[SessionChange]) {
                 usage.bytes = usage.bytes.saturating_sub(*bytes);
             }
         }
+        summary.held = Some(change.held.clone());
         if change.quarantine_purged && !summary.purged.contains(&RetentionClass::Quarantine) {
             summary.purged.push(RetentionClass::Quarantine);
         }

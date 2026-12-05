@@ -1338,6 +1338,9 @@ pub struct ScanResult {
     /// a folder scan (M4 F2). Absent from a broker before M4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
+    /// The program associated with the broker's fingerprint, including for session scans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_id: Option<ProgramId>,
 }
 
 /// The codes of the row marks a broker puts on [`CandidateRow::warnings`] (M4, docs/M4_PLAN.md

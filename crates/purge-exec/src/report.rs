@@ -223,6 +223,24 @@ fn held_backup_file_bytes(op: &OpState) -> u64 {
     }
 }
 
+/// The recovery data recorded as held in the journal, including zero-byte files and folders.
+pub(crate) fn held_classes(state: &JournalState) -> Vec<RetentionClass> {
+    let mut classes = Vec::new();
+    if state.ops().any(|op| held_quarantine(op).is_some()) {
+        classes.push(RetentionClass::Quarantine);
+    }
+    if state.ops().any(|op| {
+        !op.expired.contains(&RetentionClass::Backup)
+            && op
+                .intent
+                .as_ref()
+                .is_some_and(|intent| intent.backups().next().is_some())
+    }) {
+        classes.push(RetentionClass::Backup);
+    }
+    classes
+}
+
 /// The bytes of quarantine and backup data still kept for one op: what [`op_backup_bytes`] counts,
 /// less what its undo moved back out of quarantine and what expiry deleted.
 pub fn op_held_bytes(op: &OpState) -> u64 {
@@ -435,6 +453,7 @@ pub(crate) fn summary_with_owner(
         backup_bytes: held_bytes(state),
         usage: usage(state, data),
         expires: Expiry::from_start(header.created),
+        held: Some(held_classes(state)),
         purged: Vec::new(),
         pending_reboot: pending_reboot(state),
         journal: Some(state.mark()),

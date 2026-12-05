@@ -300,6 +300,7 @@ pub(crate) fn handle<H: FlowHandler>(
         .collect();
     let baseline_trust = scanned.baseline_trust;
     let app_name = fingerprint.app.display_name.clone();
+    let program_id = fingerprint.app.program_id.clone();
     let agent = scanned
         .context
         .filter(|_| crate::refresh::is_record_of(&fingerprint, ctx.user_sid()))
@@ -318,7 +319,7 @@ pub(crate) fn handle<H: FlowHandler>(
         warnings: warnings.clone(),
         baseline_trust,
         session,
-        program: fingerprint.app.program_id.clone(),
+        program: program_id.clone(),
         app_name: app_name.clone(),
         program_roots,
         user_sid: ctx.user_sid().to_owned(),
@@ -336,6 +337,7 @@ pub(crate) fn handle<H: FlowHandler>(
         warnings,
         timings: ctx.timings(),
         app_name: Some(app_name),
+        program_id: (!program_id.is_folder()).then_some(program_id),
     })
     .map_err(|e| ErrorObject::runtime(e.to_string()))
 }

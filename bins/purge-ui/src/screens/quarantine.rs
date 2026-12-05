@@ -21,6 +21,7 @@ use crate::view::View;
 const ROW_H: f32 = 62.0;
 const ITEM_H: f32 = 50.0;
 const DELETE_CHOICE_GAP: f32 = 8.0;
+const ITEMS_WARNING: &str = "Deleting an item here is for good: Undo can no longer put it back. Purge asks in its security prompt first.";
 
 /// The colour that says how long a cleanup has left: the same in its ring and in its volume's bar.
 pub(super) fn days_ink(ui: &Ui, days_left: i32) -> Rgb {
@@ -102,10 +103,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         "Where removed leftovers wait. Nothing here is gone until you delete it.".to_string()
     } else {
         format!(
-            "{} items \u{b7} {} \u{b7} files kept {} days",
-            q.total_items(),
-            format_size(q.total_bytes()),
-            q.keep_days
+            "{} \u{b7} {}",
+            text::items(q.total_items()),
+            format_size(q.total_bytes())
         )
     };
     ui.heading(
@@ -238,7 +238,13 @@ fn volume_cards(ui: &mut Ui, m: &Model, top: Rect) {
             pal.text,
         );
         let under = Rect::new(rx - rr, ry + 6.0, rr * 2.0, 16.0);
-        ui.p.text_center(Face::Ui, 10.5, under, "items", pal.muted);
+        ui.p.text_center(
+            Face::Ui,
+            10.5,
+            under,
+            text::item_word(q.total_items()),
+            pal.muted,
+        );
         let tx = card.x + 136.0;
         ui.p.text(
             Face::Semibold,
@@ -265,10 +271,14 @@ fn volume_cards(ui: &mut Ui, m: &Model, top: Rect) {
             .filter(|b| b.expiring || b.expired)
             .count();
         let line = format!(
-            "{} cleanups \u{b7} {} expired or expiring \u{b7} files kept {} days",
+            "{} {} \u{b7} {} past or near retention",
             page.batches().len(),
-            soon,
-            q.keep_days
+            if page.batches().len() == 1 {
+                "cleanup"
+            } else {
+                "cleanups"
+            },
+            soon
         );
         let line = ui.p.elide(Face::Ui, 12.5, &line, 300.0);
         ui.p.text(Face::Ui, 12.5, tx, card.y + 90.0, &line, pal.muted, 300.0);
@@ -534,22 +544,40 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let listed = page.items_for() == Some(&b.id);
     let items = if listed { page.items() } else { &[] };
     let detail_h = ui.p.paragraph_height(Face::Ui, 12.5, w, &row.detail);
+    let restore_w = ui.button_w(row.restore_text, Some(glyph::UNDO));
+    let delete_w = ui.button_w("Delete now…", None);
+    let choose_w = ui.button_w("Choose items…", None);
+    let choose_wraps = row.choose_visible
+        && restore_w
+            + 8.0
+            + choose_w
+            + if row.delete_visible {
+                delete_w + 8.0
+            } else {
+                0.0
+            }
+            > w;
+    let actions_h = BUTTON_H + if choose_wraps { BUTTON_H + 8.0 } else { 0.0 };
     let flyout_h = match (flyout, &choice) {
         (Some(_), Some(c)) => delete_choice_h(ui, w, c) + 14.0,
         _ => 0.0,
     };
     let items_h = if listed {
-        30.0 + 36.0 + items.len() as f32 * ITEM_H + 14.0
+        8.0 + 36.0
+            + ui.p.paragraph_height(Face::Ui, 12.0, w, ITEMS_WARNING)
+            + 6.0
+            + items.len() as f32 * ITEM_H
     } else {
         0.0
     };
     let content =
-        24.0 + 22.0 + 20.0 + detail_h + 16.0 + BUTTON_H + 12.0 + flyout_h + 30.0 + items_h;
+        46.0 + 14.0 + detail_h + 16.0 + actions_h + 12.0 + flyout_h + 30.0 + items_h + 14.0;
     v.page_area = view;
     v.page_content = content;
     let off = v
         .page_scroll
         .offset(ui.cx.anim(), "vault-side-scroll", content, view.h);
+    let saved = ui.hit_clip.replace(view);
     let old = ui.clip(view);
     let mut y = r.y - off;
 
@@ -590,7 +618,6 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
 
     // The actions: "Put back…", "Delete now…" (with its choice), "Choose items…".
     let mut bx = x;
-    let restore_w = ui.button_w(row.restore_text, Some(glyph::UNDO));
     ui.button(
         id("VRestore"),
         Rect::new(bx, y, restore_w, BUTTON_H),
@@ -602,25 +629,23 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     bx += restore_w + 8.0;
     if row.delete_visible {
         let label = "Delete now\u{2026}";
-        let dw = ui.button_w(label, None);
         ui.button(
             id("VDeleteNow"),
-            Rect::new(bx, y, dw, BUTTON_H),
+            Rect::new(bx, y, delete_w, BUTTON_H),
             label,
             Style::Standard,
             None,
             can_act,
         );
         ui.say_whole("Delete what this cleanup still holds now");
-        bx += dw + 8.0;
+        bx += delete_w + 8.0;
     }
     if row.choose_visible {
         let label = "Choose items\u{2026}";
-        let cw = ui.button_w(label, None);
-        if bx + cw <= x + w {
+        if !choose_wraps {
             ui.button(
                 id("VChooseItems"),
-                Rect::new(bx, y, cw, BUTTON_H),
+                Rect::new(bx, y, choose_w, BUTTON_H),
                 label,
                 Style::Subtle,
                 None,
@@ -631,7 +656,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             y += BUTTON_H + 8.0;
             ui.button(
                 id("VChooseItems"),
-                Rect::new(x, y, cw, BUTTON_H),
+                Rect::new(x, y, choose_w, BUTTON_H),
                 label,
                 Style::Subtle,
                 None,
@@ -642,14 +667,11 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     }
     y += BUTTON_H + 12.0;
 
+    let mut choice_rect = None;
     if let (Some(f), Some(c)) = (flyout, &choice) {
-        y = delete_choice(
-            ui,
-            Rect::new(x, y, w, flyout_h - 14.0),
-            f.also_backups,
-            c,
-            idle,
-        ) + 14.0;
+        let r = Rect::new(x, y, w, flyout_h - 14.0);
+        choice_rect = Some(r);
+        y = delete_choice(ui, r, f.also_backups, c, idle) + 14.0;
     }
 
     ui.link(
@@ -696,8 +718,8 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         ui.say_whole("Close the item list");
         y += 36.0;
-        let warn = "Deleting an item here is for good: Undo can no longer put it back. Purge asks in its security prompt first.";
-        let wh = ui.p.paragraph(Face::Ui, 12.0, x, y, w, warn, pal.muted);
+        let wh =
+            ui.p.paragraph(Face::Ui, 12.0, x, y, w, ITEMS_WARNING, pal.muted);
         y += wh + 6.0;
         let list = Rect::new(x, y, w, items.len() as f32 * ITEM_H);
         ui.reg(
@@ -713,6 +735,8 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
     }
     ui.p.restore(old);
+    ui.hit_clip = saved;
+    reveal_delete_choice(ui, m, v, choice_rect, off);
     ui.scrollbar(
         Pane::Page,
         "vault-side-bar",
@@ -724,11 +748,39 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     );
 }
 
+/// Scroll to the whole choice when it first opens on either page.
+pub(super) fn reveal_delete_choice(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    choice: Option<Rect>,
+    off: f32,
+) {
+    let key = choice
+        .and(m.quarantine.flyout.as_ref())
+        .map(|f| (m.page, f.session.clone(), v.page_area.w));
+    if key == v.delete_revealed {
+        return;
+    }
+    v.delete_revealed = key;
+    if let Some(r) = choice {
+        let view = v.page_area;
+        let delta = if r.h > view.h || r.y < view.y {
+            r.y - view.y - 4.0
+        } else {
+            (r.bottom() + 4.0 - view.bottom()).max(0.0)
+        };
+        v.page_scroll.scroll_to(off + delta, v.page_content, view.h);
+        ui.cx.request_redraw_all();
+    }
+}
+
 /// The button widths in the choice and whether Cancel needs its own row.
-fn delete_choice_buttons(ui: &mut Ui, w: f32) -> (f32, f32, bool) {
+fn delete_choice_buttons(ui: &mut Ui, w: f32) -> (f32, f32, f32, bool) {
     let gw = ui.button_w(text::CONTINUE_TO_PROMPT, None).min(w);
     let cw = ui.button_w("Cancel", None).min(w);
-    (gw, cw, gw + DELETE_CHOICE_GAP + cw > w)
+    let gh = ui.wrapped_button_h(gw, text::CONTINUE_TO_PROMPT, Style::Accent);
+    (gw, gh, cw, gw + DELETE_CHOICE_GAP + cw > w)
 }
 
 /// The height of the "Delete now" choice drawn `w` wide.
@@ -745,11 +797,11 @@ pub(super) fn delete_choice_h(
     } else {
         0.0
     };
-    let (_, _, wraps) = delete_choice_buttons(ui, w - 28.0);
+    let (_, gh, _, wraps) = delete_choice_buttons(ui, w - 28.0);
     let buttons = if wraps {
-        2.0 * BUTTON_H + DELETE_CHOICE_GAP
+        gh + BUTTON_H + DELETE_CHOICE_GAP
     } else {
-        BUTTON_H
+        gh.max(BUTTON_H)
     };
     28.0 + intro + 12.0 + also + buttons
 }
@@ -775,14 +827,6 @@ pub(super) fn delete_choice(
         let th =
             ui.p.paragraph_height(Face::Ui, 12.5, w - 32.0, text::ALSO_BACKUPS_TEXT)
                 .max(20.0);
-        ui.tick(
-            id("AlsoBackups"),
-            x,
-            y + 9.0,
-            Some(also),
-            true,
-            text::ALSO_BACKUPS_TEXT,
-        );
         ui.p.paragraph(
             Face::Ui,
             12.5,
@@ -792,6 +836,14 @@ pub(super) fn delete_choice(
             text::ALSO_BACKUPS_TEXT,
             pal.text,
         );
+        ui.labelled_tick(
+            id("AlsoBackups"),
+            Rect::new(x, y, w, th),
+            y + 9.0,
+            also,
+            true,
+            text::ALSO_BACKUPS_TEXT,
+        );
         y += th + 12.0;
     }
     let can = if also {
@@ -799,17 +851,16 @@ pub(super) fn delete_choice(
     } else {
         c.can_continue_unticked
     };
-    let (gw, cw, wraps) = delete_choice_buttons(ui, w);
-    ui.button(
+    let (gw, gh, cw, wraps) = delete_choice_buttons(ui, w);
+    ui.wrapped_button(
         id("FlyoutContinue"),
-        Rect::new(x, y, gw, BUTTON_H),
+        Rect::new(x, y, gw, gh),
         text::CONTINUE_TO_PROMPT,
         Style::Accent,
-        None,
         can && idle,
     );
     let (cancel_x, cancel_y) = if wraps {
-        (x, y + BUTTON_H + DELETE_CHOICE_GAP)
+        (x, y + gh + DELETE_CHOICE_GAP)
     } else {
         (x + gw + DELETE_CHOICE_GAP, y)
     };

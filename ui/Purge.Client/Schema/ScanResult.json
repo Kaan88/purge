@@ -23,6 +23,17 @@
       "description": "The mode the broker scanned in.",
       "$ref": "#/$defs/ScanMode"
     },
+    "program_id": {
+      "description": "The program associated with the broker's fingerprint, including for session scans.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProgramId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "scan_id": {
       "description": "The scan, for the next requests.",
       "$ref": "#/$defs/ScanId"
@@ -121,6 +132,11 @@
           "const": "None"
         }
       ]
+    },
+    "ProgramId": {
+      "description": "<hive tag>|<view>|<key name>, e.g. HKLM|64|Git_is1 or HKU:<sid>|64|{guid}",
+      "type": "string",
+      "pattern": "^(HKLM|HKU:[^|\\\\:]+)\\|(64|32)\\|[^\\\\]+$"
     },
     "ScanId": {
       "type": "string",
