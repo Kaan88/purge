@@ -17,6 +17,7 @@ use super::row::{BAR_MAX, ProgramRow, initial_of, join};
 use super::rules::{self, ProgramTab};
 use super::strings;
 use crate::casefold::starts_with_ignore_case;
+use crate::pipeline::force::ForceProgramIntent;
 use crate::pipeline::removed::{
     RemovedCheckState, RemovedGroup, RemovedLeftovers, RemovedRequest, StoredScanOutcome,
 };
@@ -200,6 +201,8 @@ pub enum ProgramsRequest {
         target: UninstallTarget,
         /// Windows Installer lists it (its registration is kept by a forced removal).
         msi: bool,
+        /// The Programs action that requested this dialog.
+        intent: ForceProgramIntent,
     },
     /// Open the folder dialog of a forced removal (M4 F2).
     ForceFolder,
@@ -232,7 +235,7 @@ pub enum ProgramCommand {
     /// rev 4's `confirmOne`); the header's "Uninstall N" is the one for the ticked set.
     UninstallShown,
     /// "Force remove…" of the details pane's program (M4 F1).
-    ForceRemove,
+    ForceRemove(ForceProgramIntent),
     /// "Force remove a folder…" (M4 F2).
     ForceFolder,
 }
@@ -1170,22 +1173,28 @@ impl ProgramsModel {
                 let hint = self.uninstall_hint();
                 return self.notice_now(hint);
             }
-            ProgramCommand::ForceRemove | ProgramCommand::ForceFolder
+            ProgramCommand::ForceRemove(_) | ProgramCommand::ForceFolder
                 if self.engine.can_change_pc && self.check_running() =>
             {
                 let hint = self.command_hint();
                 return self.notice_now(hint);
             }
-            ProgramCommand::ForceRemove if self.engine.can_change_pc => match self.force_target() {
-                Some((target, msi)) => {
-                    self.out.push(ProgramsRequest::ForceRemove { target, msi });
+            ProgramCommand::ForceRemove(intent) if self.engine.can_change_pc => {
+                match self.force_target() {
+                    Some((target, msi)) => {
+                        self.out.push(ProgramsRequest::ForceRemove {
+                            target,
+                            msi,
+                            intent,
+                        });
+                    }
+                    None => return self.info_now(strings::SELECT_FIRST),
                 }
-                None => return self.info_now(strings::SELECT_FIRST),
-            },
+            }
             ProgramCommand::ForceFolder if self.engine.can_change_pc => {
                 self.out.push(ProgramsRequest::ForceFolder);
             }
-            ProgramCommand::ForceRemove | ProgramCommand::ForceFolder => {
+            ProgramCommand::ForceRemove(_) | ProgramCommand::ForceFolder => {
                 let hint = self.uninstall_hint();
                 return self.notice_now(hint);
             }

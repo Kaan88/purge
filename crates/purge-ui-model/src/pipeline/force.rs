@@ -121,9 +121,20 @@ pub enum ForceDialogKind {
         target: UninstallTarget,
         /// Windows Installer lists it.
         msi: bool,
+        /// How the user reached this review.
+        intent: ForceProgramIntent,
     },
     /// "Force remove a folder" from the Programs toolbar.
     Folder,
+}
+
+/// The copy for a program's forced-scan review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceProgramIntent {
+    /// The Programs menu's Force remove action.
+    Remove,
+    /// The Assistant panel's scan for leftovers.
+    ScanForLeftovers,
 }
 
 /// The force-remove dialog: the mandatory tick box, which its primary button waits for, and the
@@ -141,8 +152,20 @@ pub struct ForceDialog {
 
 impl ForceDialog {
     /// The dialog for a program.
-    pub fn program(target: UninstallTarget, msi: bool, arm_delay: Duration) -> Self {
-        Self::new(ForceDialogKind::Program { target, msi }, arm_delay)
+    pub fn program(
+        target: UninstallTarget,
+        msi: bool,
+        intent: ForceProgramIntent,
+        arm_delay: Duration,
+    ) -> Self {
+        Self::new(
+            ForceDialogKind::Program {
+                target,
+                msi,
+                intent,
+            },
+            arm_delay,
+        )
     }
 
     /// The folder dialog, empty.
@@ -194,6 +217,13 @@ impl ForceDialog {
     /// The title (`DialogTitle`).
     pub fn title(&self) -> String {
         match &self.kind {
+            ForceDialogKind::Program {
+                target,
+                intent: ForceProgramIntent::ScanForLeftovers,
+                ..
+            } => {
+                format!("Scan for leftovers from {}?", target.program_name)
+            }
             ForceDialogKind::Program { target, .. } => strings::force_title(&target.program_name),
             ForceDialogKind::Folder => strings::FORCE_FOLDER_TITLE.to_owned(),
         }
@@ -202,8 +232,23 @@ impl ForceDialog {
     /// What happens (`DialogText`).
     pub fn text(&self) -> &'static str {
         match self.kind {
+            ForceDialogKind::Program {
+                intent: ForceProgramIntent::ScanForLeftovers,
+                ..
+            } => strings::FORCE_ASSIST_SCAN_TEXT,
             ForceDialogKind::Program { .. } => strings::FORCE_TEXT,
             ForceDialogKind::Folder => strings::FORCE_FOLDER_TEXT,
+        }
+    }
+
+    /// The confirmed action starts the same read-only scan for either program intent.
+    pub fn primary_label(&self) -> &'static str {
+        match self.kind {
+            ForceDialogKind::Program {
+                intent: ForceProgramIntent::ScanForLeftovers,
+                ..
+            } => "Start scan",
+            _ => strings::FORCE_PRIMARY,
         }
     }
 
@@ -264,7 +309,7 @@ impl ForceDialog {
             return None;
         }
         match &self.kind {
-            ForceDialogKind::Program { target, msi } => Some(ForceTarget::Program {
+            ForceDialogKind::Program { target, msi, .. } => Some(ForceTarget::Program {
                 target: target.clone(),
                 msi: *msi,
             }),

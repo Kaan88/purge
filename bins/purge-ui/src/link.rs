@@ -743,8 +743,12 @@ impl Link {
                 model.open_uninstall(targets);
             }
             // M4 F1, F2: the dialogs; nothing starts before the user ticks and confirms.
-            ProgramsRequest::ForceRemove { target, msi } => {
-                let _ = model.open_force_program(target, msi);
+            ProgramsRequest::ForceRemove {
+                target,
+                msi,
+                intent,
+            } => {
+                let _ = model.open_force_program(target, msi, intent);
             }
             ProgramsRequest::ForceFolder => {
                 let _ = model.open_force_folder();
@@ -984,6 +988,48 @@ mod tests {
             call_error(ClientError::NotAvailable("no".into())),
             CallError::Other("no".into())
         );
+    }
+
+    #[test]
+    fn the_live_program_scan_keeps_its_intent_through_the_link() {
+        use purge_ui_model::pipeline::force::ForceProgramIntent;
+        use purge_ui_model::programs::EngineState;
+
+        let mut link = Link::new(|| {});
+        link.mode = Mode::Live;
+        let mut model = Model::new(Prefs::default(), sample_programs(), false);
+        model.mode = Mode::Live;
+        let requests = model.programs.page.set_engine(EngineState {
+            live: true,
+            can_change_pc: true,
+        });
+        model.programs.take(requests);
+        model.programs.inspect_row(0);
+        let (target, _) = model.programs.page.force_target().unwrap();
+
+        model
+            .ask_force_program(ForceProgramIntent::ScanForLeftovers)
+            .unwrap();
+        assert!(model.flow.force.is_none(), "Live waits for the link");
+        assert!(link.pump(&mut model));
+        let dialog = model.flow.force.as_ref().unwrap();
+        assert_eq!(
+            dialog.title(),
+            format!("Scan for leftovers from {}?", target.program_name)
+        );
+        assert_eq!(dialog.primary_label(), "Start scan");
+        assert!(dialog.text().contains("removes nothing"));
+        assert!(!dialog.primary_enabled(std::time::Instant::now()));
+
+        model.flow_force_close();
+        model.ask_force_remove().unwrap();
+        assert!(link.pump(&mut model));
+        let dialog = model.flow.force.as_ref().unwrap();
+        assert_eq!(
+            dialog.title(),
+            format!("Force remove {}?", target.program_name)
+        );
+        assert_eq!(dialog.primary_label(), "Force remove");
     }
 
     #[test]

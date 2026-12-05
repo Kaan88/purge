@@ -63,9 +63,6 @@ impl PurgeApp {
     }
 
     pub(super) fn assist_settle(&mut self) {
-        if self.model.flow.force.is_none() {
-            self.view.assist.program_scan_review = false;
-        }
         if self.model.page != Page::Settings {
             self.view.assist.reveal_settings = false;
         }
@@ -293,6 +290,9 @@ impl PurgeApp {
     pub(super) fn assist_modal_key(&mut self, name: &KeyName) -> bool {
         let on_results = !self.overlay()
             && self.assist_review_shown()
+            && self
+                .ctl(id("AssistCardsViewport"))
+                .is_some_and(|c| c.focusable)
             && self.focus.focused().is_some_and(|id| {
                 matches!(
                     id.0,
@@ -443,8 +443,14 @@ impl PurgeApp {
                     a.requests.extend(request);
                 }
                 "AssistProgramScan" => {
-                    self.ask_force(cx, false);
-                    self.view.assist.program_scan_review = self.model.flow.force.is_some();
+                    use purge_ui_model::pipeline::force::ForceProgramIntent;
+                    if let Err(said) = self
+                        .model
+                        .ask_force_program(ForceProgramIntent::ScanForLeftovers)
+                        && !said.is_empty()
+                    {
+                        self.toast(cx, &said);
+                    }
                 }
                 _ => {}
             }
@@ -596,15 +602,11 @@ impl PurgeApp {
                 {
                     return true;
                 }
-                let requests = a.pane.ask_item_question(
+                a.pane.ask_item_question(
                     &id,
                     self.view.assist.edit(ITEM_PROMPT).field.text(),
                     &a.settings,
-                );
-                if !requests.is_empty() {
-                    a.pending_item = Some(id);
-                }
-                requests
+                )
             }
             "AssistAskScan" => {
                 a.open = true;
@@ -640,35 +642,31 @@ impl PurgeApp {
                     return true;
                 };
                 match &result.retry {
-                    Some(Task::Ask { question }) if result.item.is_none() => {
+                    Some(Task::Ask {
+                        question,
+                        item: None,
+                    }) => {
                         self.view.assist.edit(PROMPT).field.set_text(question);
                         self.focus.focus(PROMPT);
                         self.focus.key_used();
                         Vec::new()
                     }
-                    Some(Task::Ask { question }) => {
-                        let Some(item) = result.item else { return true };
-                        let calls = self.model.flow.leftovers.select(item);
+                    Some(Task::Ask {
+                        question,
+                        item: Some(item),
+                    }) => {
+                        let calls = self.model.flow.leftovers.select(*item);
                         self.model.flow.ltake(calls);
-                        a.item_question = Some(item);
+                        a.item_question = Some(*item);
                         a.evidence_tab = true;
-                        let draft = question
-                            .split_once(": ")
-                            .map_or(question.as_str(), |(_, q)| q);
-                        self.view.assist.edit(ITEM_PROMPT).field.set_text(draft);
+                        self.view.assist.edit(ITEM_PROMPT).field.set_text(question);
                         self.focus.focus(ITEM_PROMPT);
                         self.focus.key_used();
                         a.pane.check_item(&a.settings)
                     }
                     Some(Task::Review) => a.pane.review(&a.settings),
                     Some(Task::Look) => a.pane.look(&a.settings),
-                    Some(Task::Explain { .. }) => result.item.map_or_else(Vec::new, |item| {
-                        let requests = a.pane.ask_about(&item, &a.settings);
-                        if !requests.is_empty() {
-                            a.pending_item = Some(item);
-                        }
-                        requests
-                    }),
+                    Some(Task::Explain { item }) => a.pane.ask_about(item, &a.settings),
                     None => Vec::new(),
                 }
             }

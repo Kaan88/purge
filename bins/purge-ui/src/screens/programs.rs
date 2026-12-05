@@ -1906,22 +1906,11 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
     let cw = 480.0;
     let now = ui.cx.now();
     let opened = d.drawn(now);
-    let assistant_scan = v.assist.program_scan_review && !d.is_folder();
     if !d.armed(now) {
         ui.cx.anim().wake_at(opened + super::ARM_DELAY);
     }
-    let title = if assistant_scan
-        && let purge_ui_model::pipeline::force::ForceDialogKind::Program { target, .. } = d.kind()
-    {
-        format!("Scan for leftovers from {}?", target.program_name)
-    } else {
-        d.title()
-    };
-    let detail = if assistant_scan {
-        "Purge lists program files and possible leftovers for review. The scan runs no uninstaller and removes nothing. To remove anything, tick the items you choose in the review and confirm the cleanup."
-    } else {
-        d.text()
-    };
+    let title = d.title();
+    let detail = d.text();
     let th =
         ui.p.paragraph_height(Face::Semibold, 20.0, cw, &title)
             .max(24.0);
@@ -2043,11 +2032,7 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
         ),
         (
             id("DialogPrimaryButton"),
-            if assistant_scan {
-                "Start scan"
-            } else {
-                s::FORCE_PRIMARY
-            },
+            d.primary_label(),
             Style::Accent,
             None,
             d.primary_enabled(now),

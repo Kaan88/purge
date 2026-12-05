@@ -55,7 +55,6 @@ pub struct AssistView {
     pub modal_area: Rect,
     pub modal_height: f32,
     pub reveal_settings: bool,
-    pub program_scan_review: bool,
     pub show_exact: bool,
     pub service_browse: Option<std::sync::mpsc::Receiver<ExeReply>>,
     pub model_combo: mdshared_ui::combo::ComboBox,
@@ -99,7 +98,6 @@ impl Default for AssistView {
             modal_area: Rect::default(),
             modal_height: 0.0,
             reveal_settings: false,
-            program_scan_review: false,
             show_exact: false,
             service_browse: None,
             model_combo: mdshared_ui::combo::ComboBox::new(Vec::<String>::new())
@@ -626,9 +624,23 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     } else {
         String::new()
     };
+    // Availability is a pane-wide status and stays above the scrollable requests.
+    let pane_status = if state == PaneState::NotSetUp {
+        Some(text::NOT_SET_UP)
+    } else if a.refreshing || a.pane.broker_busy() {
+        Some(text::WAITING_ENGINE)
+    } else {
+        None
+    };
+    let status = if let Some(message) = pane_status.filter(|_| !outside) {
+        y += result_text(ui, id("AssistStateText"), x, y, w, message, Role::Live) + 7.0;
+        ""
+    } else {
+        &status
+    };
     let foot = r.bottom() - if outside { 14.0 } else { 77.0 };
     let cards = Rect::new(x, y, w, (foot - y - 6.0).max(0.0));
-    request_results(ui, m, &mut v.assist, cards, &status);
+    request_results(ui, m, &mut v.assist, cards, status);
     if outside {
         ui.p.restore(clip);
         return;

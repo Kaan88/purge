@@ -354,6 +354,7 @@ The real Claude and Codex executables each answered one short question through P
 
 ## Future (unlikely races, deferred by user 2026-12-05)
 
+- Fable's Assistant follow-up F3 and F4 are deferred here. The follow-up references these IDs without the finding text.
 - Guard against an external process restoring settings in the same directory during Reset or credential cleanup. Consider moving the verified file to its backup name, publishing defaults without replacement, and denying writes and deletion while checking live credentials.
 - At the bridge pipe, recheck revocation, deadline, shutdown, and connection state after validating the disk epoch.
 - Pin the MCP client's descriptor directory identity and refuse reconnection after a junction retarget.

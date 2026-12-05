@@ -789,7 +789,17 @@ fn ask_about_an_item_uses_its_view_id_and_a_typed_question_is_cleaned() {
     assert_eq!(
         pane.ask_about(&cand(3), &s),
         [AssistRequest::Prepare {
-            task: Task::Explain { id: vid(3) }
+            task: Task::Explain { item: cand(3) }
+        }]
+    );
+    pane.stop();
+    assert_eq!(
+        pane.ask_item_question(&cand(3), "  Path: is this safe?  ", &s),
+        [AssistRequest::Prepare {
+            task: Task::Ask {
+                question: "Path: is this safe?".into(),
+                item: Some(cand(3))
+            }
         }]
     );
     pane.stop();
@@ -799,7 +809,10 @@ fn ask_about_an_item_uses_its_view_id_and_a_typed_question_is_cleaned() {
     let requests = pane.ask(&format!("Why {}?\u{202E}", "a".repeat(600)), &s);
     let [
         AssistRequest::Prepare {
-            task: Task::Ask { question },
+            task: Task::Ask {
+                question,
+                item: None,
+            },
         },
     ] = requests.as_slice()
     else {

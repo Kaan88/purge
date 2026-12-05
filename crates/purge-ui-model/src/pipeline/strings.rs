@@ -609,6 +609,8 @@ pub const FORCE_PATH_PLACEHOLDER: &str = r"For example D:\PortableApps\Tool";
 pub const FORCE_UNDERSTAND: &str = "I understand that this skips the program's own uninstaller and that nothing will be ticked for me";
 /// The primary button.
 pub const FORCE_PRIMARY: &str = "Force remove";
+/// The Assistant's entry into the forced-scan review.
+pub const FORCE_ASSIST_SCAN_TEXT: &str = "Purge lists program files and possible leftovers for review. The scan runs no uninstaller and removes nothing. To remove anything, tick the items you choose in the review and confirm the cleanup.";
 /// The close button.
 pub const FORCE_NOT_NOW: &str = "Not now";
 /// The field is empty.

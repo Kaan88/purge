@@ -378,7 +378,7 @@ fn a_cancelled_windows_prompt_leaves_the_page_as_an_uninstalls_does() {
 #[test]
 fn the_primary_button_waits_for_the_box_and_the_delay() {
     let t0 = Instant::now();
-    let mut d = ForceDialog::program(target(), false, DELAY);
+    let mut d = ForceDialog::program(target(), false, ForceProgramIntent::Remove, DELAY);
     assert_eq!(d.title(), "Force remove App?");
     assert!(d.confirm(t0 + DELAY * 10, "").is_none(), "never drawn");
     d.drawn(t0);

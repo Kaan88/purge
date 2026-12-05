@@ -78,7 +78,6 @@ pub struct RequestResult {
     pub stage: RequestStage,
     pub cards: std::ops::Range<usize>,
     pub retry: Option<Task>,
-    pub item: Option<purge_rpc::methods::CandidateRef>,
     pub attempt: Arc<OnceLock<String>>,
 }
 
@@ -250,7 +249,6 @@ pub struct AssistantUi {
     pub persisted: Option<crate::prefs::Store>,
     pub results: Vec<RequestResult>,
     active_request: Option<usize>,
-    pub pending_item: Option<purge_rpc::methods::CandidateRef>,
     pub evidence_return: Option<crate::ui::Id>,
     pub history_attempt: Option<String>,
     pub mcp_last_share: Option<String>,
@@ -288,9 +286,8 @@ impl AssistantUi {
             Task::Review => ("Review uncertain items", None),
             Task::Look => ("Suggest places to check", None),
             Task::Explain { .. } => ("Explain an item", None),
-            Task::Ask { question } => ("Question", Some(question.clone())),
+            Task::Ask { question, .. } => ("Question", Some(question.clone())),
         };
-        let item = self.pending_item.take();
         let first = self.pane.cards().len();
         self.active_request = Some(self.results.len());
         self.results.push(RequestResult {
@@ -305,7 +302,6 @@ impl AssistantUi {
             stage: RequestStage::Preparing,
             cards: first..first,
             retry: Some(task),
-            item,
             attempt: Arc::default(),
         });
     }
@@ -337,7 +333,6 @@ impl AssistantUi {
                 stage: RequestStage::Answered,
                 cards: first..end,
                 retry: None,
-                item: None,
                 attempt: Arc::new(attempt.map_or_else(OnceLock::new, OnceLock::from)),
             });
         }
@@ -367,7 +362,6 @@ impl AssistantUi {
             persisted: None,
             results: Vec::new(),
             active_request: None,
-            pending_item: None,
             evidence_return: None,
             history_attempt: None,
             mcp_last_share: None,
@@ -992,7 +986,6 @@ impl Link {
             a.suggested_items.clear();
             a.results.clear();
             a.active_request = None;
-            a.pending_item = None;
             a.evidence_return = None;
             if matches!(a.dialog, Some(Dialog::Preview { .. })) {
                 a.dialog = None;
@@ -1172,45 +1165,56 @@ impl Link {
             }
             AssistRequest::Prepare { task } => {
                 a.start_result(task.clone(), model.flow.leftovers.program_name());
-                let draft =
-                    (|| {
-                        let ready = a.ready().ok_or_else(|| {
-                            Failure::Config("Choose a service in Settings.".into())
-                        })?;
-                        let endpoint = ready.endpoint.as_ref().ok_or_else(|| {
-                            Failure::Config("Choose a service in Settings.".into())
-                        })?;
-                        let outbox = a.outbox.clone().ok_or_else(|| {
-                            Failure::Outbox("Local AppData is unavailable".into())
-                        })?;
-                        let assistant = provider(
-                            endpoint,
-                            ready.reach,
-                            a.sample,
-                            outbox,
-                            false,
-                            KeySource::Preview,
-                        )?;
-                        let view = &a
-                            .pane
-                            .view()
-                            .ok_or_else(|| Failure::BadView("the scan changed".into()))?
-                            .view;
-                        let job = match &task {
-                            Task::Review => purge_assist::Task::Review,
-                            Task::Look => purge_assist::Task::Look,
-                            Task::Explain { id } => purge_assist::Task::Explain { id: *id },
-                            Task::Ask { question } => purge_assist::Task::Ask {
-                                question: question.clone(),
-                            },
-                        };
-                        let prepared = assistant.prepare(&job, view)?;
-                        Ok::<_, Failure>(Draft {
-                            prepared,
-                            ready,
-                            task,
+                let draft = (|| {
+                    let ready = a
+                        .ready()
+                        .ok_or_else(|| Failure::Config("Choose a service in Settings.".into()))?;
+                    let endpoint = ready
+                        .endpoint
+                        .as_ref()
+                        .ok_or_else(|| Failure::Config("Choose a service in Settings.".into()))?;
+                    let outbox = a
+                        .outbox
+                        .clone()
+                        .ok_or_else(|| Failure::Outbox("Local AppData is unavailable".into()))?;
+                    let assistant = provider(
+                        endpoint,
+                        ready.reach,
+                        a.sample,
+                        outbox,
+                        false,
+                        KeySource::Preview,
+                    )?;
+                    let view = &a
+                        .pane
+                        .view()
+                        .ok_or_else(|| Failure::BadView("the scan changed".into()))?
+                        .view;
+                    let view_id = |item| {
+                        a.pane.view_id(item).ok_or_else(|| {
+                            Failure::BadView("the item is outside the shared scan".into())
                         })
-                    })();
+                    };
+                    let job = match &task {
+                        Task::Review => purge_assist::Task::Review,
+                        Task::Look => purge_assist::Task::Look,
+                        Task::Explain { item } => {
+                            purge_assist::Task::Explain { id: view_id(item)? }
+                        }
+                        Task::Ask { question, item } => purge_assist::Task::Ask {
+                            question: match item {
+                                Some(item) => format!("About item {}: {question}", view_id(item)?),
+                                None => question.clone(),
+                            },
+                        },
+                    };
+                    let prepared = assistant.prepare(&job, view)?;
+                    Ok::<_, Failure>(Draft {
+                        prepared,
+                        ready,
+                        task,
+                    })
+                })();
                 match draft {
                     Ok(draft) => {
                         a.requests
@@ -1235,19 +1239,16 @@ impl Link {
                             || "Explain an item · shares this scan".into(),
                             |item| format!("Explain {} · shares this scan", item.place.render()),
                         ),
-                        purge_assist::Task::Ask { .. } => a
-                            .active_request
-                            .and_then(|i| a.results[i].item)
-                            .and_then(|id| model.flow.leftovers.item(&id))
-                            .map_or_else(
-                                || "Question · shares this scan".into(),
-                                |item| {
-                                    format!(
-                                        "Question about {} · shares this scan",
-                                        item.display_name
-                                    )
-                                },
-                            ),
+                        purge_assist::Task::Ask { .. } => (match &draft.task {
+                            Task::Ask { item: Some(id), .. } => model.flow.leftovers.item(id),
+                            _ => None,
+                        })
+                        .map_or_else(
+                            || "Question · shares this scan".into(),
+                            |item| {
+                                format!("Question about {} · shares this scan", item.display_name)
+                            },
+                        ),
                     };
                     let question = match draft.prepared.task() {
                         purge_assist::Task::Ask { question } => Some(question.clone()),
@@ -1256,7 +1257,6 @@ impl Link {
                     if let Some(index) = a.active_request {
                         let result = &mut a.results[index];
                         result.task = task.clone();
-                        result.question.clone_from(&question);
                         result.destination = draft.prepared.service().to_owned();
                         if !draft.prepared.model().is_empty() {
                             result.model = draft.prepared.model().to_owned();

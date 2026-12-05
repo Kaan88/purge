@@ -10191,7 +10191,6 @@ fn assist_steps() -> Vec<Step> {
                 if let Some(item) = app.model.flow.leftovers.selected().copied() {
                     let requests = a.pane.ask_about(&item, &a.settings);
                     if !requests.is_empty() {
-                        a.pending_item = Some(item);
                         a.requests.extend(requests);
                     }
                 }
@@ -10252,6 +10251,84 @@ fn assist_steps() -> Vec<Step> {
                 Ok("returned to the request cards".into())
             },
             settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-typed-item-retry-preview",
+            act: |app, _| {
+                let a = &mut app.model.assist;
+                if let Some(item) = app.model.flow.leftovers.selected().copied() {
+                    a.requests.extend(a.pane.ask_item_question(
+                        &item,
+                        "Path: why keep this?",
+                        &a.settings,
+                    ));
+                }
+            },
+            check: |app| {
+                preview(app)?;
+                let Some(crate::link::assist::Dialog::Preview { summary, .. }) =
+                    &app.model.assist.dialog
+                else {
+                    return Err("No item question preview".into());
+                };
+                want(
+                    summary.question.as_deref().is_some_and(|question| {
+                        question.starts_with("About item ")
+                            && question.ends_with(": Path: why keep this?")
+                    }),
+                    "the approved question includes the shared item ID and the user's exact wording",
+                )?;
+                Ok("item scope is included in the approved question".into())
+            },
+            settle: 1550,
+            early: false,
+        },
+        Step {
+            name: "assist-typed-item-offline",
+            act: assist_click::<4>,
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.results.last().map(|r| &r.stage),
+                        Some(crate::link::assist::RequestStage::Failed(
+                            FailReason::Offline { .. }
+                        ))
+                    ),
+                    "the item question ran through the sample provider",
+                )?;
+                Ok("item question remains available after delivery failure".into())
+            },
+            settle: 850,
+            early: false,
+        },
+        Step {
+            name: "assist-typed-item-retry",
+            act: |app, cx| {
+                app.activate(cx, Id("AssistRetry", app.model.assist.results.len() as u32));
+            },
+            check: |app| {
+                use purge_ui_model::assist::Task;
+                let a = &app.model.assist;
+                let source = a.results.last().and_then(|r| r.retry.as_ref());
+                let Some(Task::Ask {
+                    item: Some(item), ..
+                }) = source
+                else {
+                    return Err("No item target for retry".into());
+                };
+                want(
+                    a.evidence_tab
+                        && a.item_question == Some(*item)
+                        && app.model.flow.leftovers.selected() == Some(item)
+                        && app.view.assist.text(crate::screens::assist::ITEM_PROMPT)
+                            == "Path: why keep this?"
+                        && a.dialog.is_none(),
+                    "retry restores the exact item and unprefixed draft",
+                )?;
+                Ok("item and original question restored for editing".into())
+            },
+            settle: 600,
             early: false,
         },
     ]
