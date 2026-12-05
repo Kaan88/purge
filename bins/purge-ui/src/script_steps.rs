@@ -395,6 +395,15 @@ fn history_end(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
 }
 
 fn delete_choice_fits(app: &PurgeApp) -> Result<String, String> {
+    let raw = app
+        .view
+        .delete_choice_rect
+        .ok_or("no uncut choice bounds")?;
+    let viewport = app.view.page_area;
+    want(
+        raw.y >= viewport.y - 0.1 && raw.bottom() <= viewport.bottom() + 0.1,
+        format!("whole choice {raw:?} fits inside {viewport:?}"),
+    )?;
     let choice = app
         .ctl(id("DeleteNowFlyout"))
         .ok_or("no delete choice")?
@@ -459,6 +468,66 @@ fn click_backup_label(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
         let x = check.rect.x + 65.0;
         let y = check.rect.y + 10.0;
         app.click_at(cx, x, y);
+    }
+}
+
+pub(crate) fn delete_outline_frame(app: &PurgeApp, p: &Painter) -> Option<Result<String, String>> {
+    let id = app.focus.focused()?;
+    if !matches!(id.0, "AlsoBackups" | "DeleteAfterBox") || !app.focus.ring_visible(id) {
+        return None;
+    }
+    let r = app.ctl(id)?.rect;
+    let ink = app.pal.accent;
+    let near = |x: f32, y: f32| {
+        let x = (x * p.scale).floor() as i32;
+        let y = (y * p.scale).floor() as i32;
+        (-1..=1).any(|dy| {
+            (-1..=1).any(|dx| {
+                let (x, y) = (x + dx, y + dy);
+                if x < 0 || y < 0 || x >= p.bmp.width as i32 || y >= p.bmp.height as i32 {
+                    return false;
+                }
+                let at = (y as usize * p.bmp.width as usize + x as usize) * 4;
+                p.bmp.pixels[at..at + 3] == [ink[2], ink[1], ink[0]]
+            })
+        })
+    };
+    // The toolkit ring is centred 2 DIP outside the target. Sample the label end and both
+    // horizontal edges, away from the box, text and rounded corners.
+    Some(
+        want(
+            near(r.right() + 2.0, r.cy())
+                && near(r.right() - 16.0, r.y - 2.0)
+                && near(r.right() - 16.0, r.bottom() + 2.0),
+            format!("the painted focus outline encloses the label in {r:?}"),
+        )
+        .map(|()| "the painted focus outline encloses the whole checkbox label".into()),
+    )
+}
+
+fn delete_outline_step(name: &'static str, checkbox: Id) -> Step {
+    // Each of these ids has one focus stop. Key use shows the ring without toggling the option.
+    let act: fn(&mut PurgeApp, &mut Cx<'_, ()>) = if checkbox == id("AlsoBackups") {
+        |app: &mut PurgeApp, _: &mut Cx<'_, ()>| {
+            app.focus.focus(id("AlsoBackups"));
+            app.focus.key_used();
+        }
+    } else {
+        |app: &mut PurgeApp, _: &mut Cx<'_, ()>| {
+            app.focus.focus(id("DeleteAfterBox"));
+            app.focus.key_used();
+        }
+    };
+    Step {
+        name,
+        act,
+        check: |app| {
+            app.delete_outline_check
+                .clone()
+                .ok_or("no painted checkbox focus outline")?
+        },
+        settle: 250,
+        early: false,
     }
 }
 
@@ -3589,6 +3658,7 @@ pub fn steps() -> Vec<Step> {
             settle: 650,
             early: false,
         },
+        delete_outline_step("history-delete-choice-focus-outline", id("AlsoBackups")),
         Step {
             name: "history-end-with-delete-choice",
             act: history_end,
@@ -3837,6 +3907,7 @@ pub fn steps() -> Vec<Step> {
             settle: 650,
             early: false,
         },
+        delete_outline_step("quarantine-delete-choice-focus-outline", id("AlsoBackups")),
         Step {
             name: "quarantine-delete-refused",
             act: |app, cx| {
@@ -11037,6 +11108,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
             settle: 500,
             early: false,
         },
+        delete_outline_step("u4-footer-focus-outline", id("DeleteAfterBox")),
         Step {
             name: "u4-tick-all-every-band",
             act: |app, cx| {

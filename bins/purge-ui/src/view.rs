@@ -429,8 +429,10 @@ pub struct View {
     pub delete_revealed: Option<(
         crate::model::Page,
         purge_model::exec::session::SessionId,
-        f32,
+        bool,
     )>,
+    /// The full card bounds before the scrolling viewport clips the controls.
+    pub delete_choice_rect: Option<Rect>,
     /// The Uninstall run's stamps and log feed.
     pub run: RunStamps,
     /// A question open over the Uninstall page.
@@ -581,6 +583,7 @@ impl View {
             page_scroll: SmoothScroll::new(),
             items_revealed: None,
             delete_revealed: None,
+            delete_choice_rect: None,
             run: RunStamps::new(),
             ask: None,
             ev_scroll: SmoothScroll::new(),

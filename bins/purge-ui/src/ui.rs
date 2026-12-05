@@ -592,39 +592,6 @@ impl Ui<'_, '_, '_> {
             + if icon.is_some() { 22.0 } else { 0.0 }
     }
 
-    /// A button whose label wraps when a pane is narrower than its natural width.
-    pub fn wrapped_button_h(&mut self, w: f32, label: &str, style: Style) -> f32 {
-        let face = if style == Style::Accent {
-            Face::Semibold
-        } else {
-            Face::Ui
-        };
-        BUTTON_H.max(self.p.paragraph_height(face, 13.0, w - 24.0, label) + 12.0)
-    }
-
-    pub fn wrapped_button(&mut self, id: Id, r: Rect, label: &str, style: Style, enabled: bool) {
-        if self.button_w(label, None) <= r.w {
-            self.button(id, r, label, style, None, enabled);
-            return;
-        }
-        self.button(id, r, "", style, None, enabled);
-        self.say_whole(label);
-        let face = if style == Style::Accent {
-            Face::Semibold
-        } else {
-            Face::Ui
-        };
-        let w = r.w - 24.0;
-        let h = self.p.paragraph_height(face, 13.0, w, label);
-        let ink = if enabled {
-            push_ink(&self.pal, style, self.hot(id), self.hc)
-        } else {
-            self.pal.faint
-        };
-        self.p
-            .paragraph(face, 13.0, r.x + 12.0, r.cy() - h / 2.0, w, label, ink);
-    }
-
     /// A push button (the mockup's `.btn`, drawn by [`push_face`]), with an icon in front when
     /// given.
     pub fn button(

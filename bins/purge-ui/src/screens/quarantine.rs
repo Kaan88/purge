@@ -21,6 +21,8 @@ use crate::view::View;
 const ROW_H: f32 = 62.0;
 const ITEM_H: f32 = 50.0;
 const DELETE_CHOICE_GAP: f32 = 8.0;
+const DELETE_CHOICE_X_PAD: f32 = 8.0;
+const DELETE_CHOICE_Y_PAD: f32 = 12.0;
 const ITEMS_WARNING: &str = "Deleting an item here is for good: Undo can no longer put it back. Purge asks in its security prompt first.";
 
 /// The colour that says how long a cleanup has left: the same in its ring and in its volume's bar.
@@ -184,7 +186,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         return;
     }
 
-    let side_w = 400.0_f32.min(w * 0.42);
+    let side_w = 400.0_f32.min(w * 0.49);
     let list = Rect::new(left, y, w - side_w - 16.0, bottom - y);
     batches(ui, m, v, list);
 
@@ -748,7 +750,8 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     );
 }
 
-/// Scroll to the whole choice when it first opens on either page.
+/// Scroll to the whole choice on open or a sidebar-state change. Continuous resize leaves the
+/// user's scroll position alone.
 pub(super) fn reveal_delete_choice(
     ui: &mut Ui,
     m: &Model,
@@ -756,19 +759,31 @@ pub(super) fn reveal_delete_choice(
     choice: Option<Rect>,
     off: f32,
 ) {
+    v.delete_choice_rect = choice;
     let key = choice
         .and(m.quarantine.flyout.as_ref())
-        .map(|f| (m.page, f.session.clone(), v.page_area.w));
+        .map(|f| (m.page, f.session.clone(), ui.look.rail_icons));
     if key == v.delete_revealed {
+        return;
+    }
+    // The rail animates through intermediate widths. Measure the reveal once its new layout
+    // is final, since a warning or button row can wrap differently on the intervening frames.
+    let rail_target = if ui.look.rail_icons {
+        crate::ui::Look::RAIL_ICONS
+    } else {
+        crate::ui::Look::RAIL_LABELLED
+    };
+    if choice.is_some() && (ui.look.rail_w - rail_target).abs() > 0.1 {
         return;
     }
     v.delete_revealed = key;
     if let Some(r) = choice {
         let view = v.page_area;
-        let delta = if r.h > view.h || r.y < view.y {
-            r.y - view.y - 4.0
+        let margin = ((view.h - r.h) / 2.0).clamp(0.0, 4.0);
+        let delta = if r.h > view.h || r.y < view.y + margin {
+            r.y - view.y - margin
         } else {
-            (r.bottom() + 4.0 - view.bottom()).max(0.0)
+            (r.bottom() + margin - view.bottom()).max(0.0)
         };
         v.page_scroll.scroll_to(off + delta, v.page_content, view.h);
         ui.cx.request_redraw_all();
@@ -776,11 +791,10 @@ pub(super) fn reveal_delete_choice(
 }
 
 /// The button widths in the choice and whether Cancel needs its own row.
-fn delete_choice_buttons(ui: &mut Ui, w: f32) -> (f32, f32, f32, bool) {
-    let gw = ui.button_w(text::CONTINUE_TO_PROMPT, None).min(w);
-    let cw = ui.button_w("Cancel", None).min(w);
-    let gh = ui.wrapped_button_h(gw, text::CONTINUE_TO_PROMPT, Style::Accent);
-    (gw, gh, cw, gw + DELETE_CHOICE_GAP + cw > w)
+fn delete_choice_buttons(ui: &mut Ui, w: f32) -> (f32, f32, bool) {
+    let gw = ui.button_w(text::CONTINUE_TO_PROMPT, None);
+    let cw = ui.button_w("Cancel", None);
+    (gw, cw, gw + DELETE_CHOICE_GAP + cw > w)
 }
 
 /// The height of the "Delete now" choice drawn `w` wide.
@@ -789,21 +803,22 @@ pub(super) fn delete_choice_h(
     w: f32,
     c: &purge_ui_model::vault::DeleteNowChoice,
 ) -> f32 {
-    let intro = ui.p.paragraph_height(Face::Ui, 12.5, w - 28.0, c.intro);
+    let w = w - 2.0 * DELETE_CHOICE_X_PAD;
+    let intro = ui.p.paragraph_height(Face::Ui, 12.5, w, c.intro);
     let also = if c.offers_backups {
-        ui.p.paragraph_height(Face::Ui, 12.5, w - 60.0, text::ALSO_BACKUPS_TEXT)
+        ui.p.paragraph_height(Face::Ui, 12.5, w - 32.0, text::ALSO_BACKUPS_TEXT)
             .max(20.0)
             + 12.0
     } else {
         0.0
     };
-    let (_, gh, _, wraps) = delete_choice_buttons(ui, w - 28.0);
+    let (_, _, wraps) = delete_choice_buttons(ui, w);
     let buttons = if wraps {
-        gh + BUTTON_H + DELETE_CHOICE_GAP
+        2.0 * BUTTON_H + DELETE_CHOICE_GAP
     } else {
-        gh.max(BUTTON_H)
+        BUTTON_H
     };
-    28.0 + intro + 12.0 + also + buttons
+    2.0 * DELETE_CHOICE_Y_PAD + intro + 12.0 + also + buttons
 }
 
 /// The "Delete now" choice (the WinUI flyout), under the cleanup's buttons: what it deletes, the
@@ -818,9 +833,9 @@ pub(super) fn delete_choice(
     let pal = ui.pal;
     ui.p.frame(r, 6.0, pal.page, pal.popup_line);
     ui.reg(id("DeleteNowFlyout"), r, Role::Text, c.intro, false);
-    let x = r.x + 14.0;
-    let w = r.w - 28.0;
-    let mut y = r.y + 14.0;
+    let x = r.x + DELETE_CHOICE_X_PAD;
+    let w = r.w - 2.0 * DELETE_CHOICE_X_PAD;
+    let mut y = r.y + DELETE_CHOICE_Y_PAD;
     let ih = ui.p.paragraph(Face::Ui, 12.5, x, y, w, c.intro, pal.text);
     y += ih + 12.0;
     if c.offers_backups {
@@ -851,16 +866,17 @@ pub(super) fn delete_choice(
     } else {
         c.can_continue_unticked
     };
-    let (gw, gh, cw, wraps) = delete_choice_buttons(ui, w);
-    ui.wrapped_button(
+    let (gw, cw, wraps) = delete_choice_buttons(ui, w);
+    ui.button(
         id("FlyoutContinue"),
-        Rect::new(x, y, gw, gh),
+        Rect::new(x, y, gw, BUTTON_H),
         text::CONTINUE_TO_PROMPT,
         Style::Accent,
+        None,
         can && idle,
     );
     let (cancel_x, cancel_y) = if wraps {
-        (x, y + gh + DELETE_CHOICE_GAP)
+        (x, y + BUTTON_H + DELETE_CHOICE_GAP)
     } else {
         (x + gw + DELETE_CHOICE_GAP, y)
     };
