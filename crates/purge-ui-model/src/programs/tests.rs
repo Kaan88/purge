@@ -1111,14 +1111,16 @@ fn a_missing_uninstaller_the_broker_found_disables_uninstall_too() {
 
 #[test]
 fn force_remove_asks_for_its_dialog_for_the_details_program_only() {
+    use crate::pipeline::force::ForceProgramIntent;
     let (mut m, _) = page();
     m.on_selection_changed(&[pid("User"), pid("Beta")], &[]);
-    let out = m.run_command(ProgramCommand::ForceRemove);
+    let out = m.run_command(ProgramCommand::ForceRemove(ForceProgramIntent::Remove));
     assert_eq!(
         out,
         vec![ProgramsRequest::ForceRemove {
             target: UninstallTarget::new(pid("Beta"), "Beta"),
-            msi: false
+            msi: false,
+            intent: ForceProgramIntent::Remove,
         }],
         "one program, never the ticked ones, and no Uninstall"
     );
@@ -1130,11 +1132,16 @@ fn force_remove_asks_for_its_dialog_for_the_details_program_only() {
 
 #[test]
 fn force_remove_needs_an_engine_that_can_change_the_pc() {
+    use crate::pipeline::force::ForceProgramIntent;
     let mut m = ProgramsModel::new(clock(), EngineState::default(), |_| true);
     let _ = m.on_list(Ok(entries()));
     let _ = m.on_first_frame();
     m.on_selection_changed(&[pid("Beta")], &[]);
-    for c in [ProgramCommand::ForceRemove, ProgramCommand::ForceFolder] {
+    for c in [
+        ProgramCommand::ForceRemove(ForceProgramIntent::Remove),
+        ProgramCommand::ForceRemove(ForceProgramIntent::ScanForLeftovers),
+        ProgramCommand::ForceFolder,
+    ] {
         let out = m.run_command(c);
         assert!(
             out.iter().all(|r| !matches!(

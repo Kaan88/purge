@@ -5,6 +5,7 @@ mod outside;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use purge_assist::{
@@ -13,7 +14,7 @@ use purge_assist::{
 use purge_model::agent::{ProbeVerdict, plain_text};
 use purge_rpc::methods::{CandidateRow, CandidatesParams, PageLimit};
 use purge_ui_model::assist::{
-    AssistPane, AssistRequest, AssistSettings, Card, Endpoint, EndpointId, FailReason,
+    AssistPane, AssistRequest, AssistSettings, Card, Endpoint, EndpointId, FailReason, PaneState,
     ProviderKind, Reach, Ready, Task, text,
 };
 use purge_ui_model::leftovers::LeftoversPhase;
@@ -53,6 +54,7 @@ pub enum Dialog {
         generation: u64,
     },
     Outbox,
+    Answer(usize),
     ClearOutbox,
     ResetSettings(crate::prefs::ResetTarget, Opened),
     Shutdown(Opened),
@@ -64,6 +66,27 @@ pub struct PreviewSummary {
     pub included: String,
     pub reach: Reach,
     pub model: String,
+}
+
+pub struct RequestResult {
+    pub task: String,
+    pub question: Option<String>,
+    pub service: String,
+    pub destination: String,
+    pub model: String,
+    pub time: String,
+    pub stage: RequestStage,
+    pub cards: std::ops::Range<usize>,
+    pub retry: Option<Task>,
+    pub attempt: Arc<OnceLock<String>>,
+}
+
+pub enum RequestStage {
+    Preparing,
+    Waiting,
+    Answered,
+    Stopped,
+    Failed(FailReason),
 }
 
 pub struct Destination {
@@ -224,7 +247,11 @@ pub struct AssistantUi {
     pub history_clear: Option<Receiver<Result<Vec<OutboxEntry>, &'static str>>>,
     pub service_save: Option<ServiceSave>,
     pub persisted: Option<crate::prefs::Store>,
-    pub result_sources: HashMap<usize, String>,
+    pub results: Vec<RequestResult>,
+    active_request: Option<usize>,
+    pub evidence_return: Option<crate::ui::Id>,
+    pub history_attempt: Option<String>,
+    pub mcp_last_share: Option<String>,
     pub evidence_tab: bool,
     pub item_question: Option<purge_rpc::methods::CandidateRef>,
     pub program_question: bool,
@@ -238,6 +265,7 @@ pub struct AssistantUi {
     pub entries: Vec<OutboxEntry>,
     pub entry: Option<usize>,
     pub probe_lines: HashMap<usize, String>,
+    pub suggested_items: HashMap<usize, purge_rpc::methods::CandidateRef>,
     pub scroll_to_settings: bool,
     pub outbox: Option<Arc<Outbox>>,
     pub sample: bool,
@@ -246,9 +274,67 @@ pub struct AssistantUi {
 }
 
 impl AssistantUi {
-    pub fn label_results(&mut self, first: usize, source: &str) {
-        for index in first..self.pane.cards().len() {
-            self.result_sources.insert(index, source.to_owned());
+    fn start_result(&mut self, task: Task, program: &str) {
+        if self.active_request.is_some() {
+            return;
+        }
+        let Some(endpoint) = self.settings.active() else {
+            return;
+        };
+        let destination = Destination::new(endpoint, None);
+        let (label, question) = match &task {
+            Task::Review => ("Review uncertain items", None),
+            Task::Look => ("Suggest places to check", None),
+            Task::Explain { .. } => ("Explain an item", None),
+            Task::Ask { question, .. } => ("Question", Some(question.clone())),
+        };
+        let first = self.pane.cards().len();
+        self.active_request = Some(self.results.len());
+        self.results.push(RequestResult {
+            task: format!("{label} · {program}"),
+            question,
+            service: destination.name,
+            destination: destination.address,
+            model: destination
+                .cli_model
+                .unwrap_or_else(|| endpoint.model.clone()),
+            time: crate::clock::now().today().d_mmm_yyyy_hh_mm(),
+            stage: RequestStage::Preparing,
+            cards: first..first,
+            retry: Some(task),
+            attempt: Arc::default(),
+        });
+    }
+
+    pub fn discard_request(&mut self) {
+        if let Some(index) = self.active_request.take() {
+            self.results.remove(index);
+        }
+    }
+
+    fn finish_request(&mut self, stage: RequestStage) {
+        if let Some(index) = self.active_request.take() {
+            let result = &mut self.results[index];
+            result.stage = stage;
+            result.cards.end = self.pane.cards().len();
+        }
+    }
+
+    fn outside_result(&mut self, first: usize, task: &str, attempt: Option<String>) {
+        let end = self.pane.cards().len();
+        if first < end {
+            self.results.push(RequestResult {
+                task: task.into(),
+                question: None,
+                service: "Outside client".into(),
+                destination: String::new(),
+                model: String::new(),
+                time: crate::clock::now().today().d_mmm_yyyy_hh_mm(),
+                stage: RequestStage::Answered,
+                cards: first..end,
+                retry: None,
+                attempt: Arc::new(attempt.map_or_else(OnceLock::new, OnceLock::from)),
+            });
         }
     }
     pub fn new(sample: bool) -> Self {
@@ -274,7 +360,11 @@ impl AssistantUi {
             history_clear: None,
             service_save: None,
             persisted: None,
-            result_sources: HashMap::new(),
+            results: Vec::new(),
+            active_request: None,
+            evidence_return: None,
+            history_attempt: None,
+            mcp_last_share: None,
             evidence_tab: false,
             item_question: None,
             program_question: false,
@@ -288,6 +378,7 @@ impl AssistantUi {
             entries: Vec::new(),
             entry: None,
             probe_lines: HashMap::new(),
+            suggested_items: HashMap::new(),
             scroll_to_settings: false,
             outbox: outbox.map(Arc::new),
             sample,
@@ -652,11 +743,19 @@ pub(super) struct Work {
     queued_probes: Option<QueuedProbes>,
 }
 
+fn catalogue_recovery(mut message: String, native_ollama: bool) -> String {
+    if native_ollama {
+        message.push_str(" Start Ollama at that address, then refresh models.");
+    }
+    message
+}
+
 struct CatalogueFlight {
     cancel: Cancel,
     result: Receiver<Verified<Vec<String>>>,
     saved: Option<Endpoint>,
     address: String,
+    native_ollama: bool,
     generation: u64,
 }
 
@@ -884,7 +983,10 @@ impl Link {
             a.scan_opened = scan.map(|_| crate::clock::now().today().d_mmm_hh_mm());
             a.requests.clear();
             a.probe_lines.clear();
-            a.result_sources.clear();
+            a.suggested_items.clear();
+            a.results.clear();
+            a.active_request = None;
+            a.evidence_return = None;
             if matches!(a.dialog, Some(Dialog::Preview { .. })) {
                 a.dialog = None;
             }
@@ -930,20 +1032,24 @@ impl Link {
                         result.accept(a, Some(SavedApproval::Request(&flight.ready)));
                     match result {
                         Ok(answer) => {
-                            let first = a.pane.cards().len();
+                            let cut = answer
+                                .dropped
+                                .iter()
+                                .any(|d| d.part == "answer" && d.why == purge_assist::DropWhy::Cut);
+                            let dropped = answer.dropped.len() - usize::from(cut);
                             a.requests.extend(a.pane.on_outcome(Ok(answer.out)));
-                            a.pane.report_dropped(answer.dropped.len());
+                            if cut {
+                                a.pane.report_notice(text::ANSWER_LIMIT);
+                            }
+                            a.pane.report_dropped(dropped);
                             if answer.history_warning {
                                 a.pane.report_notice(text::ANSWER_HISTORY_WARNING);
                             }
-                            if let Some(endpoint) = flight.ready.endpoint {
-                                let model = if endpoint.model.is_empty() {
-                                    text::DEFAULT_MODEL
-                                } else {
-                                    &endpoint.model
-                                };
-                                a.label_results(first, &format!("{} · {model}", endpoint.name));
-                            }
+                            let stage = match a.pane.state(&a.settings) {
+                                PaneState::Failed(reason) => RequestStage::Failed(reason),
+                                _ => RequestStage::Answered,
+                            };
+                            a.finish_request(stage);
                         }
                         Err(error) => a.pane.on_failure(pane_failure(error, &flight.service)),
                     }
@@ -996,9 +1102,14 @@ impl Link {
                             models.dedup();
                             Catalogue::Loaded(models)
                         }
-                        Err(Failure::TimedOut) => {
-                            Catalogue::Failed(text::catalogue_timeout(&flight.address))
-                        }
+                        Err(Failure::TimedOut) => Catalogue::Failed(catalogue_recovery(
+                            text::catalogue_timeout(&flight.address),
+                            flight.native_ollama,
+                        )),
+                        Err(Failure::Offline { .. }) => Catalogue::Failed(catalogue_recovery(
+                            text::failed_offline(&flight.address),
+                            flight.native_ollama,
+                        )),
                         Err(error) => Catalogue::Failed(
                             pane_failure(error, &flight.address)
                                 .map_or_else(|| text::CATALOGUE_STOPPED.into(), |e| e.text()),
@@ -1029,6 +1140,14 @@ impl Link {
         );
         changed |= model.assist.can_stop_probe != can_stop_probe;
         model.assist.can_stop_probe = can_stop_probe;
+        let a = &mut model.assist;
+        if a.active_request.is_some() {
+            match a.pane.state(&a.settings) {
+                PaneState::Failed(reason) => a.finish_request(RequestStage::Failed(reason)),
+                PaneState::Idle | PaneState::NotSetUp => a.finish_request(RequestStage::Stopped),
+                _ => {}
+            }
+        }
         changed
     }
 
@@ -1036,51 +1155,66 @@ impl Link {
         let a = &mut model.assist;
         match request {
             AssistRequest::GetView(p) => {
+                if let Some(task) = a.pane.preparing_task().cloned() {
+                    a.start_result(task, model.flow.leftovers.program_name());
+                }
                 if !self.assist_call(PipeCall::AgentView(p), BrokerWork::View) {
                     a.pane
                         .on_failure(Some(FailReason::Setup(text::FAILED_SCAN_CLOSED.into())));
                 }
             }
             AssistRequest::Prepare { task } => {
-                let draft =
-                    (|| {
-                        let ready = a.ready().ok_or_else(|| {
-                            Failure::Config("Choose a service in Settings.".into())
-                        })?;
-                        let endpoint = ready.endpoint.as_ref().ok_or_else(|| {
-                            Failure::Config("Choose a service in Settings.".into())
-                        })?;
-                        let outbox = a.outbox.clone().ok_or_else(|| {
-                            Failure::Outbox("Local AppData is unavailable".into())
-                        })?;
-                        let assistant = provider(
-                            endpoint,
-                            ready.reach,
-                            a.sample,
-                            outbox,
-                            false,
-                            KeySource::Preview,
-                        )?;
-                        let view = &a
-                            .pane
-                            .view()
-                            .ok_or_else(|| Failure::BadView("the scan changed".into()))?
-                            .view;
-                        let job = match &task {
-                            Task::Review => purge_assist::Task::Review,
-                            Task::Look => purge_assist::Task::Look,
-                            Task::Explain { id } => purge_assist::Task::Explain { id: *id },
-                            Task::Ask { question } => purge_assist::Task::Ask {
-                                question: question.clone(),
-                            },
-                        };
-                        let prepared = assistant.prepare(&job, view)?;
-                        Ok::<_, Failure>(Draft {
-                            prepared,
-                            ready,
-                            task,
+                a.start_result(task.clone(), model.flow.leftovers.program_name());
+                let draft = (|| {
+                    let ready = a
+                        .ready()
+                        .ok_or_else(|| Failure::Config("Choose a service in Settings.".into()))?;
+                    let endpoint = ready
+                        .endpoint
+                        .as_ref()
+                        .ok_or_else(|| Failure::Config("Choose a service in Settings.".into()))?;
+                    let outbox = a
+                        .outbox
+                        .clone()
+                        .ok_or_else(|| Failure::Outbox("Local AppData is unavailable".into()))?;
+                    let assistant = provider(
+                        endpoint,
+                        ready.reach,
+                        a.sample,
+                        outbox,
+                        false,
+                        KeySource::Preview,
+                    )?;
+                    let view = &a
+                        .pane
+                        .view()
+                        .ok_or_else(|| Failure::BadView("the scan changed".into()))?
+                        .view;
+                    let view_id = |item| {
+                        a.pane.view_id(item).ok_or_else(|| {
+                            Failure::BadView("the item is outside the shared scan".into())
                         })
-                    })();
+                    };
+                    let job = match &task {
+                        Task::Review => purge_assist::Task::Review,
+                        Task::Look => purge_assist::Task::Look,
+                        Task::Explain { item } => {
+                            purge_assist::Task::Explain { id: view_id(item)? }
+                        }
+                        Task::Ask { question, item } => purge_assist::Task::Ask {
+                            question: match item {
+                                Some(item) => format!("About item {}: {question}", view_id(item)?),
+                                None => question.clone(),
+                            },
+                        },
+                    };
+                    let prepared = assistant.prepare(&job, view)?;
+                    Ok::<_, Failure>(Draft {
+                        prepared,
+                        ready,
+                        task,
+                    })
+                })();
                 match draft {
                     Ok(draft) => {
                         a.requests
@@ -1105,12 +1239,29 @@ impl Link {
                             || "Explain an item · shares this scan".into(),
                             |item| format!("Explain {} · shares this scan", item.place.render()),
                         ),
-                        purge_assist::Task::Ask { .. } => "Question · shares this scan".into(),
+                        purge_assist::Task::Ask { .. } => (match &draft.task {
+                            Task::Ask { item: Some(id), .. } => model.flow.leftovers.item(id),
+                            _ => None,
+                        })
+                        .map_or_else(
+                            || "Question · shares this scan".into(),
+                            |item| {
+                                format!("Question about {} · shares this scan", item.display_name)
+                            },
+                        ),
                     };
                     let question = match draft.prepared.task() {
                         purge_assist::Task::Ask { question } => Some(question.clone()),
                         _ => None,
                     };
+                    if let Some(index) = a.active_request {
+                        let result = &mut a.results[index];
+                        result.task = task.clone();
+                        result.destination = draft.prepared.service().to_owned();
+                        if !draft.prepared.model().is_empty() {
+                            result.model = draft.prepared.model().to_owned();
+                        }
+                    }
                     a.dialog = Some(Dialog::Preview {
                         destination: Destination::new(
                             endpoint,
@@ -1149,6 +1300,11 @@ impl Link {
                     let sample = a.sample;
                     let store = a.persisted.clone();
                     let ready = draft.ready.clone();
+                    let attempt = a.active_request.map(|index| {
+                        let result = &mut a.results[index];
+                        result.stage = RequestStage::Waiting;
+                        result.attempt.clone()
+                    });
                     if let Err(e) =
                         self.assist
                             .spawn(draft.ready, service.clone(), None, move |cancel| {
@@ -1166,9 +1322,16 @@ impl Link {
                                         KeySource::Saved,
                                     )?;
                                     drop(scope);
-                                    assistant.send_guarded(&draft.prepared, cancel, || {
-                                        approval.lock(store.as_ref())
-                                    })
+                                    assistant.send_guarded_recorded(
+                                        &draft.prepared,
+                                        cancel,
+                                        || approval.lock(store.as_ref()),
+                                        |id| {
+                                            if let Some(attempt) = attempt {
+                                                let _ = attempt.set(id.to_owned());
+                                            }
+                                        },
+                                    )
                                 })();
                                 Completed::Answer(approval.complete(store.as_ref(), result))
                             })
@@ -1181,6 +1344,7 @@ impl Link {
                 }
             }
             AssistRequest::Stop => {
+                a.finish_request(RequestStage::Stopped);
                 if self
                     .assist
                     .flight
@@ -1344,14 +1508,20 @@ impl Link {
             }
             (BrokerWork::Probes { rev, reload, .. }, Ok(Answer::AgentProbes(result))) => {
                 let answers = result.verdicts.into_iter().map(|o| {
+                    let index = a.pane.cards().iter().rposition(|card| {
+                        matches!(card, Card::Suggestion { probe_id, verdict: purge_ui_model::assist::SuggestionVerdict::Checking, .. } if *probe_id == o.probe_id)
+                    });
                     match &o.verdict {
                         ProbeVerdict::Candidate { id } => {
-                            if let Ok(id) = id.0.parse() { a.pane.mark_suggested(id); }
+                            if let Ok(id) = id.0.parse() {
+                                a.pane.mark_suggested(id);
+                                if let Some(index) = index {
+                                    a.suggested_items.insert(index, id);
+                                }
+                            }
                         }
                         ProbeVerdict::Rejected { rule_id, app } => {
-                            if let Some(index) = a.pane.cards().iter().rposition(|card| {
-                                matches!(card, Card::Suggestion { probe_id, verdict: purge_ui_model::assist::SuggestionVerdict::Checking, .. } if *probe_id == o.probe_id)
-                            }) {
+                            if let Some(index) = index {
                                 let line = app.as_ref().map_or_else(|| text::suggestion_refused(rule_id.as_str()),
                                     |app| text::suggestion_other_app(&plain_text(&app.text, 260).0));
                                 a.probe_lines.insert(index, line);
@@ -1499,6 +1669,7 @@ impl Link {
         let stop = cancel.clone();
         let wake = self.assist.wake.clone();
         let address = endpoint.address.clone();
+        let native_ollama = endpoint.kind == ProviderKind::Ollama;
         let sample = a.sample || self.scripted;
         let store = a
             .persisted
@@ -1535,6 +1706,7 @@ impl Link {
                 result,
                 saved,
                 address,
+                native_ollama,
                 generation,
             });
             a.catalogue = Catalogue::Loading;

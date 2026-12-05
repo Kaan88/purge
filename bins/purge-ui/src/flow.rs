@@ -15,6 +15,7 @@ use purge_rpc::methods::{ItemKind, RestorePoint};
 use purge_ui_model::leftovers::{
     ItemLabel, LeftoversAction, LeftoversCall, LeftoversModel, LeftoversOptions,
 };
+use purge_ui_model::pipeline::force::ForceProgramIntent;
 use purge_ui_model::pipeline::page::{BarAction, BarClose, ConfirmButton, ConfirmDialog};
 use purge_ui_model::pipeline::{
     ForceDialog, ForcedRemoval, PageRequest, UninstallConfirmation, UninstallPage, UninstallTarget,
@@ -24,7 +25,7 @@ use purge_ui_model::registry_label::RegistryLabel;
 use crate::link::Owner;
 use crate::model::{Dest, Mode, Model, Page};
 use crate::screens::ARM_DELAY;
-use purge_ui_model::programs::ProgramCommand;
+use purge_ui_model::programs::{ProgramCommand, ProgramsRequest};
 
 /// When a dialog was first drawn, kept with the dialog itself (review N5): a dialog made anew (a
 /// confirmation that replaces the one open) starts unopened, and one never drawn is never armed.
@@ -346,7 +347,7 @@ impl Model {
                 let msi = self.programs.page.row(&target.program_id).is_some_and(|r| {
                     r.entry().entry.installer_kind == purge_model::InstallerKind::Msi
                 });
-                let _ = self.open_force_program(target, msi);
+                let _ = self.open_force_program(target, msi, ForceProgramIntent::Remove);
             }
             return;
         }
@@ -553,16 +554,28 @@ impl Model {
     /// "Force remove…" of the details pane: the dialog for its program. `Err` with the sentence
     /// to say when it cannot open.
     pub fn ask_force_remove(&mut self) -> Result<(), String> {
+        self.ask_force_program(ForceProgramIntent::Remove)
+    }
+
+    pub fn ask_force_program(&mut self, intent: ForceProgramIntent) -> Result<(), String> {
         match &self.mode {
             Mode::Sample => match self.programs.page.force_target() {
-                Some((target, msi)) => self.open_force_program(target, msi),
+                Some((target, msi)) if intent == ForceProgramIntent::ScanForLeftovers => {
+                    self.programs.take(vec![ProgramsRequest::ForceRemove {
+                        target,
+                        msi,
+                        intent,
+                    }]);
+                    Ok(())
+                }
+                Some((target, msi)) => self.open_force_program(target, msi, intent),
                 None => Err(FORCE_SELECT_FIRST.into()),
             },
             Mode::Starting | Mode::Fallback(_) => {
                 Err(self.mode.refusal().unwrap_or_default().to_owned())
             }
             Mode::Live => {
-                self.programs.command(ProgramCommand::ForceRemove);
+                self.programs.command(ProgramCommand::ForceRemove(intent));
                 Ok(())
             }
         }
@@ -584,8 +597,13 @@ impl Model {
 
     /// Opens the force-remove dialog for a program (`ProgramsRequest::ForceRemove`, or the bar
     /// of an uninstall whose uninstaller cannot run).
-    pub fn open_force_program(&mut self, target: UninstallTarget, msi: bool) -> Result<(), String> {
-        self.open_force(ForceDialog::program(target, msi, ARM_DELAY))
+    pub fn open_force_program(
+        &mut self,
+        target: UninstallTarget,
+        msi: bool,
+        intent: ForceProgramIntent,
+    ) -> Result<(), String> {
+        self.open_force(ForceDialog::program(target, msi, intent, ARM_DELAY))
     }
 
     /// Opens the folder dialog (`ProgramsRequest::ForceFolder`).

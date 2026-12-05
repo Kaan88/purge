@@ -50,13 +50,15 @@ pub enum Task {
     Look,
     /// "Ask about this item".
     Explain {
-        /// The item, by its id in the view.
-        id: ViewId,
+        /// The item in the review.
+        item: CandidateRef,
     },
     /// A typed question.
     Ask {
         /// The question, plain text.
         question: String,
+        /// The item in the review for an item-scoped question.
+        item: Option<CandidateRef>,
     },
 }
 
@@ -277,6 +279,14 @@ impl AssistPane {
         }
     }
 
+    /// A request whose shareable view is being fetched.
+    pub fn preparing_task(&self) -> Option<&Task> {
+        match &self.pending {
+            Some(Pending::View(task)) => Some(task),
+            _ => None,
+        }
+    }
+
     /// The head line and chip.
     pub fn head(settings: &AssistSettings) -> (&'static str, Option<&'static str>) {
         (text::PANE_HEAD, settings.ready().map(|r| r.reach.chip()))
@@ -362,7 +372,7 @@ impl AssistPane {
             return self.start(Pending::ViewFor(*id), settings);
         }
         match self.view_id(id) {
-            Some(id) => self.start(Pending::Prepare(Task::Explain { id }), settings),
+            Some(_) => self.start(Pending::Prepare(Task::Explain { item: *id }), settings),
             None => Vec::new(),
         }
     }
@@ -382,16 +392,17 @@ impl AssistPane {
         question: &str,
         settings: &AssistSettings,
     ) -> Vec<AssistRequest> {
-        let Some(id) = self.view_id(id) else {
+        if self.view_id(id).is_none() {
             return Vec::new();
-        };
+        }
         if question.trim().is_empty() {
-            return self.start(Pending::Prepare(Task::Explain { id }), settings);
+            return self.start(Pending::Prepare(Task::Explain { item: *id }), settings);
         }
         let (question, _) = plain_text(question.trim(), MAX_QUESTION_CHARS);
         self.start(
             Pending::Prepare(Task::Ask {
-                question: format!("About item {id}: {question}"),
+                question,
+                item: Some(*id),
             }),
             settings,
         )
@@ -404,7 +415,13 @@ impl AssistPane {
         if question.trim().is_empty() {
             return Vec::new();
         }
-        self.start(Pending::Prepare(Task::Ask { question }), settings)
+        self.start(
+            Pending::Prepare(Task::Ask {
+                question,
+                item: None,
+            }),
+            settings,
+        )
     }
 
     /// The view id of a candidate in the view the pane holds.
@@ -481,7 +498,7 @@ impl AssistPane {
                 let task = match (wanted, self.pending.clone()) {
                     (Some(task), _) => Some(task),
                     (None, Some(Pending::ViewFor(id))) => {
-                        self.view_id(&id).map(|id| Task::Explain { id })
+                        self.view_id(&id).map(|_| Task::Explain { item: id })
                     }
                     _ => None,
                 };

@@ -8,7 +8,7 @@ use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::platform;
 use mdshared_ui::textfield::FieldOutcome;
-use purge_ui_model::assist::{AssistRequest, Reach, text};
+use purge_ui_model::assist::{AssistRequest, Card, Reach, Task, text};
 
 use super::PurgeApp;
 use crate::link::assist::Dialog;
@@ -288,31 +288,54 @@ impl PurgeApp {
     }
 
     pub(super) fn assist_modal_key(&mut self, name: &KeyName) -> bool {
-        if self.model.assist.dialog.is_none() || self.model.flow.dialog_open() {
-            return false;
-        }
+        let on_results = !self.overlay()
+            && self.assist_review_shown()
+            && self
+                .ctl(id("AssistCardsViewport"))
+                .is_some_and(|c| c.focusable)
+            && self.focus.focused().is_some_and(|id| {
+                matches!(
+                    id.0,
+                    "AssistCardsViewport"
+                        | "AssistRetick"
+                        | "AssistOpinionItem"
+                        | "AssistReadAnswer"
+                        | "AssistRetry"
+                        | "AssistResultHistory"
+                        | "AssistFailureSettings"
+                )
+            });
         let v = &mut self.view.assist;
-        let h = v.modal_area.h;
+        let (scroll, height, h) = if on_results {
+            (&mut v.cards, v.cards_height, v.cards_area.h)
+        } else if self.model.assist.dialog.is_some() && !self.model.flow.dialog_open() {
+            (&mut v.modal, v.modal_height, v.modal_area.h)
+        } else {
+            return false;
+        };
         match name {
             KeyName::Up => {
-                v.modal.scroll_by(-25.0, v.modal_height, h);
+                scroll.scroll_by(-25.0, height, h);
             }
             KeyName::Down => {
-                v.modal.scroll_by(25.0, v.modal_height, h);
+                scroll.scroll_by(25.0, height, h);
             }
             KeyName::PageUp => {
-                v.modal.scroll_by(-h, v.modal_height, h);
+                scroll.scroll_by(-h, height, h);
             }
             KeyName::PageDown => {
-                v.modal.scroll_by(h, v.modal_height, h);
+                scroll.scroll_by(h, height, h);
             }
             KeyName::Home => {
-                v.modal.jump_to(0.0, v.modal_height, h);
+                scroll.jump_to(0.0, height, h);
             }
             KeyName::End => {
-                v.modal.jump_to(v.modal_height, v.modal_height, h);
+                scroll.jump_to(height, height, h);
             }
             _ => return false,
+        }
+        if on_results {
+            self.focus.focus(id("AssistCardsViewport"));
         }
         true
     }
@@ -378,6 +401,13 @@ impl PurgeApp {
                         platform::set_clipboard_text(body);
                     }
                 }
+                Id("AssistCopyAnswer", _) => {
+                    if let Some(Dialog::Answer(index)) = a.dialog
+                        && let Some(Card::Answer { lines, .. }) = a.pane.cards().get(index)
+                    {
+                        platform::set_clipboard_text(&lines.join("\n"));
+                    }
+                }
                 _ => return false,
             }
         } else if !overlay && self.model.page == Page::Settings {
@@ -412,7 +442,16 @@ impl PurgeApp {
                     a.program_preview = !request.is_empty();
                     a.requests.extend(request);
                 }
-                "AssistProgramScan" => self.ask_force(cx, false),
+                "AssistProgramScan" => {
+                    use purge_ui_model::pipeline::force::ForceProgramIntent;
+                    if let Err(said) = self
+                        .model
+                        .ask_force_program(ForceProgramIntent::ScanForLeftovers)
+                        && !said.is_empty()
+                    {
+                        self.toast(cx, &said);
+                    }
+                }
                 _ => {}
             }
         } else if !overlay && review_shown {
@@ -466,6 +505,7 @@ impl PurgeApp {
             }
             Some(Dialog::Preview { .. }) => {
                 a.pane.preview_cancel();
+                a.discard_request();
                 let return_to_program = std::mem::take(&mut a.program_preview);
                 if let Some(link) = &mut self.link {
                     link.discard_assist_preview();
@@ -521,6 +561,10 @@ impl PurgeApp {
             "AssistResultsTab" | "AssistReadResult" => {
                 a.open = true;
                 a.evidence_tab = false;
+                if let Some(link) = a.evidence_return.take() {
+                    self.focus.focus(link);
+                    self.focus.key_used();
+                }
                 Vec::new()
             }
             "AssistReviewButton" if !a.refreshing && !a.testing => a.pane.review(&a.settings),
@@ -579,14 +623,63 @@ impl PurgeApp {
             "AssistStopButton" => a.pane.stop(),
             "AssistRetick" if control.1 != 0 => a.pane.tick_again(control.1 as usize - 1),
             "AssistOpinionItem" => {
-                if let Some(Key::Candidate(id)) = key {
+                if let Some(Key::Candidate(id)) = key
+                    && self.model.flow.leftovers.item(&id).is_some()
+                {
                     let calls = self.model.flow.leftovers.select(id);
                     self.model.flow.ltake(calls);
+                    a.evidence_return = Some(control);
                     a.evidence_tab = true;
                 }
                 Vec::new()
             }
-            "AssistOpenSettings" => vec![AssistRequest::OpenSettings],
+            "AssistRetry" => {
+                let Some(result) = control
+                    .1
+                    .checked_sub(1)
+                    .and_then(|n| a.results.get(n as usize))
+                else {
+                    return true;
+                };
+                match &result.retry {
+                    Some(Task::Ask {
+                        question,
+                        item: None,
+                    }) => {
+                        self.view.assist.edit(PROMPT).field.set_text(question);
+                        self.focus.focus(PROMPT);
+                        self.focus.key_used();
+                        Vec::new()
+                    }
+                    Some(Task::Ask {
+                        question,
+                        item: Some(item),
+                    }) => {
+                        let calls = self.model.flow.leftovers.select(*item);
+                        self.model.flow.ltake(calls);
+                        a.item_question = Some(*item);
+                        a.evidence_tab = true;
+                        self.view.assist.edit(ITEM_PROMPT).field.set_text(question);
+                        self.focus.focus(ITEM_PROMPT);
+                        self.focus.key_used();
+                        a.pane.check_item(&a.settings)
+                    }
+                    Some(Task::Review) => a.pane.review(&a.settings),
+                    Some(Task::Look) => a.pane.look(&a.settings),
+                    Some(Task::Explain { item }) => a.pane.ask_about(item, &a.settings),
+                    None => Vec::new(),
+                }
+            }
+            "AssistReadAnswer" => {
+                if let Some(index) = control.1.checked_sub(1).map(|n| n as usize)
+                    && matches!(a.pane.cards().get(index), Some(Card::Answer { .. }))
+                {
+                    a.dialog = Some(Dialog::Answer(index));
+                    self.view.assist.reset_modal();
+                }
+                Vec::new()
+            }
+            "AssistOpenSettings" | "AssistFailureSettings" => vec![AssistRequest::OpenSettings],
             "CopyMcpConfigButton" if a.ready().is_some_and(|r| r.reach == Reach::OutsideClient) => {
                 let message = match crate::mcp_bridge::config() {
                     Some(config) if platform::set_clipboard_text(&config) => text::MCP_COPIED,
@@ -598,6 +691,19 @@ impl PurgeApp {
             }
             "AssistOutboxLink" => {
                 self.show_assist_history(cx, false);
+                return true;
+            }
+            "AssistResultHistory" => {
+                let attempt = control
+                    .1
+                    .checked_sub(1)
+                    .and_then(|n| a.results.get(n as usize))
+                    .and_then(|result| result.attempt.get())
+                    .cloned();
+                if let Some(attempt) = attempt {
+                    self.show_assist_history(cx, false);
+                    self.model.assist.history_attempt = Some(attempt);
+                }
                 return true;
             }
             _ => return false,

@@ -353,7 +353,8 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
                 true,
             )
         };
-        let has_scan = m.flow.leftovers.scan().is_some();
+        let has_scan =
+            m.flow.leftovers.phase() == purge_ui_model::leftovers::LeftoversPhase::Review;
         action(
             ui,
             id("AssistReturn"),

@@ -282,6 +282,7 @@ impl PurgeApp {
     pub(super) fn show_assist_history(&mut self, cx: &mut Cx<'_, ()>, clear: bool) {
         let a = &mut self.model.assist;
         a.entry = None;
+        a.history_attempt = None;
         a.entries.clear();
         a.history_message = None;
         a.dialog = Some(Dialog::Outbox);
@@ -435,7 +436,14 @@ impl PurgeApp {
             a.history_loading = false;
             if matches!(a.dialog, Some(Dialog::Outbox)) {
                 match result {
-                    Ok(entries) => a.entries = entries,
+                    Ok(entries) => {
+                        a.entry = a.history_attempt.take().and_then(|id| {
+                            entries
+                                .iter()
+                                .position(|entry| entry.attempt.as_ref() == Some(&id))
+                        });
+                        a.entries = entries;
+                    }
                     Err(message) => a.history_message = Some(message),
                 }
                 self.view.page_dirty = true;
@@ -637,7 +645,9 @@ impl PurgeApp {
             "AssistCheckCli" => self.assist_load_models(),
             "AssistLoadModels" => self.assist_load_models(),
             "AssistReturn" => {
-                let page = if self.model.flow.leftovers.scan().is_some() {
+                let page = if self.model.flow.leftovers.phase()
+                    == purge_ui_model::leftovers::LeftoversPhase::Review
+                {
                     Page::Leftovers
                 } else {
                     Page::Programs

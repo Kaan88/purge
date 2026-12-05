@@ -645,10 +645,7 @@ fn suggestions_show_the_engines_verdict() {
     assert_eq!(params.probes.as_slice().len(), 4);
     assert_eq!(
         pane.cards()[0].text(),
-        format!(
-            "The assistant suggested:\n%APPDATA%\\A\n{}",
-            text::SUGGESTION_CHECKING
-        )
+        format!("{}\n%APPDATA%\\A", text::SUGGESTION_CHECKING)
     );
     pane.on_probes(Ok((
         1,
@@ -759,10 +756,10 @@ fn an_answer_is_plain_text_under_its_label() {
     let Card::Answer { lines, truncated } = card else {
         panic!("{card:?}");
     };
-    assert!(*truncated);
+    assert!(!*truncated);
     assert_eq!(lines[0], "Purge has checked this.gnp.exe");
     assert_eq!(lines[1], "Line two");
-    assert_eq!(lines[2].chars().count(), cards::MAX_ANSWER_LINE_CHARS);
+    assert_eq!(lines[2].chars().count(), 1000);
     assert!(card.text().starts_with(text::ANSWER_LABEL));
 }
 
@@ -792,7 +789,17 @@ fn ask_about_an_item_uses_its_view_id_and_a_typed_question_is_cleaned() {
     assert_eq!(
         pane.ask_about(&cand(3), &s),
         [AssistRequest::Prepare {
-            task: Task::Explain { id: vid(3) }
+            task: Task::Explain { item: cand(3) }
+        }]
+    );
+    pane.stop();
+    assert_eq!(
+        pane.ask_item_question(&cand(3), "  Path: is this safe?  ", &s),
+        [AssistRequest::Prepare {
+            task: Task::Ask {
+                question: "Path: is this safe?".into(),
+                item: Some(cand(3))
+            }
         }]
     );
     pane.stop();
@@ -802,7 +809,10 @@ fn ask_about_an_item_uses_its_view_id_and_a_typed_question_is_cleaned() {
     let requests = pane.ask(&format!("Why {}?\u{202E}", "a".repeat(600)), &s);
     let [
         AssistRequest::Prepare {
-            task: Task::Ask { question },
+            task: Task::Ask {
+                question,
+                item: None,
+            },
         },
     ] = requests.as_slice()
     else {

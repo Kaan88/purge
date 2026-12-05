@@ -232,6 +232,17 @@ impl Assistant {
         cancel: &Cancel,
         guard: impl FnOnce() -> Result<G, Failure>,
     ) -> Outcome {
+        self.send_guarded_recorded(prepared, cancel, guard, |_| {})
+    }
+
+    /// Report the exact history attempt once it has been recorded, before transport.
+    pub fn send_guarded_recorded<G>(
+        &self,
+        prepared: &Prepared,
+        cancel: &Cancel,
+        guard: impl FnOnce() -> Result<G, Failure>,
+        recorded: impl FnOnce(&str),
+    ) -> Outcome {
         if prepared.service != self.provider.service() || prepared.model != self.provider.model() {
             return Err(Failure::Config(
                 "the request was prepared for another service or model".into(),
@@ -252,6 +263,8 @@ impl Assistant {
                 outcome: None,
             })
             .map_err(|e| Failure::Outbox(e.to_string()))?;
+        recorded(&attempt);
+        let entered_transport = std::cell::Cell::new(false);
         let started = Instant::now();
         let mut result = self
             .with_limit(cancel, |run| {
@@ -259,6 +272,7 @@ impl Assistant {
                 if let Some(stopped) = cancel.failure() {
                     return Err(stopped);
                 }
+                entered_transport.set(true);
                 self.provider.send(&prepared.text, run)
             })
             .and_then(|text| {
@@ -274,10 +288,12 @@ impl Assistant {
                 answer.elapsed = started.elapsed();
                 answer
             });
-        if self
-            .outbox
-            .complete(attempt, Delivery::of(&result))
-            .is_err()
+        let delivery = if entered_transport.get() {
+            Delivery::of(&result)
+        } else {
+            Delivery::NotSent
+        };
+        if self.outbox.complete(attempt, delivery).is_err()
             && let Ok(answer) = &mut result
         {
             answer.history_warning = true;

@@ -9152,6 +9152,42 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-program-scan-review",
+            act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
+            check: |app| {
+                want(
+                    label_of(app, "DialogTitle").contains("Scan for leftovers from 7-Zip")
+                        && label_of(app, "DialogText").contains("removes nothing")
+                        && label_of(app, "DialogText").contains("tick the items")
+                        && label_of(app, "DialogPrimaryButton") == "Start scan",
+                    "the scan review names the program and explains when cleanup happens",
+                )?;
+                want(
+                    app.ctl(id("DialogPrimaryButton"))
+                        .is_some_and(|c| c.disabled)
+                        && app.model.flow.leftovers.scan().is_none()
+                        && outbox_count(app) == 0,
+                    "scan awaits acknowledgement; nothing has started or been shared",
+                )?;
+                Ok("the read-only scan awaits acknowledgement".into())
+            },
+            settle: 550,
+            early: false,
+        },
+        Step {
+            name: "assist-program-scan-cancel",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    app.model.flow.force.is_none(),
+                    "Escape dismisses the scan review",
+                )?;
+                selected_alone(app, "7-Zip")
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
             name: "assist-scan-uninstall",
             act: |app, cx| {
                 app.activate(cx, id("DUninstallButton"));
@@ -9406,7 +9442,14 @@ fn assist_steps() -> Vec<Step> {
                     entries.len() == 1 && entries[0].body == app.note,
                     "outbox equals the preview byte for byte",
                 )?;
-                let cards = app.model.assist.pane.cards();
+                let a = &app.model.assist;
+                let cards = a.pane.cards();
+                want(
+                    a.results.len() == 1
+                        && a.results[0].cards == (0..cards.len())
+                        && a.results[0].attempt.get() == entries[0].attempt.as_ref(),
+                    "the opinion and warning share one attributed request and history attempt",
+                )?;
                 want(
                     cards
                         .iter()
@@ -9533,6 +9576,51 @@ fn assist_steps() -> Vec<Step> {
             early: true,
         },
         Step {
+            name: "assist-older-result-evidence",
+            act: |app, cx| {
+                if let Some(control) = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "AssistOpinionItem" && c.id.1 < 3072)
+                    .map(|c| c.id)
+                {
+                    app.focus.focus(control);
+                    app.focus.key_used();
+                    app.press_key(cx, KeyName::Enter, NONE);
+                }
+            },
+            check: |app| {
+                let a = &app.model.assist;
+                want(
+                    a.evidence_tab
+                        && a.evidence_return.is_some()
+                        && app.model.flow.leftovers.selected().is_some(),
+                    "a link from the older request opens exact evidence",
+                )?;
+                Ok("older request opens its evidence".into())
+            },
+            settle: 550,
+            early: false,
+        },
+        Step {
+            name: "assist-return-to-result",
+            act: |app, cx| app.activate(cx, id("AssistResultsTab")),
+            check: |app| {
+                want(
+                    app.model.assist.open
+                        && !app.model.assist.evidence_tab
+                        && app
+                            .focus
+                            .focused()
+                            .is_some_and(|id| id.0 == "AssistOpinionItem"),
+                    "return from evidence restores focus to the request link",
+                )?;
+                Ok("focus returns to the older request".into())
+            },
+            settle: 550,
+            early: false,
+        },
+        Step {
             name: "assist-question",
             act: |app, cx| {
                 app.click(cx, id("AssistPromptField"));
@@ -9631,6 +9719,59 @@ fn assist_steps() -> Vec<Step> {
                 Ok(a.pane.state_text(&a.settings))
             },
             settle: 850,
+            early: false,
+        },
+        Step {
+            name: "assist-failure-retry",
+            act: |app, cx| {
+                app.view
+                    .assist
+                    .edit(crate::screens::assist::PROMPT)
+                    .field
+                    .set_text("another draft");
+                app.activate(cx, Id("AssistRetry", 3));
+            },
+            check: |app| {
+                want(
+                    question_field(app)? == QUESTION
+                        && app.model.assist.dialog.is_none()
+                        && outbox_count(app) == 3,
+                    "Edit and retry restores the original question without dispatch",
+                )?;
+                focus_is(app, id("AssistPromptField"))?;
+                Ok("original question restored for a fresh preview".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-result-history",
+            act: |app, cx| app.activate(cx, Id("AssistResultHistory", 3)),
+            check: |app| {
+                let a = &app.model.assist;
+                let entry = a
+                    .entry
+                    .and_then(|n| a.entries.get(n))
+                    .ok_or("no linked attempt")?;
+                want(
+                    entry.outcome == Some(purge_assist::Delivery::Offline)
+                        && entry.body.contains(QUESTION),
+                    "result opens the exact failed attempt",
+                )?;
+                has(app, "OutboxUtc")?;
+                Ok("linked history shows the failed attempt and its exact UTC time".into())
+            },
+            settle: 900,
+            early: true,
+        },
+        Step {
+            name: "assist-result-history-close",
+            act: assist_click::<6>,
+            check: |app| {
+                want(app.model.assist.dialog.is_none(), "history entry dismissed")?;
+                Ok("returned to review".into())
+            },
+            settle: 400,
             early: false,
         },
         Step {
@@ -10026,6 +10167,168 @@ fn assist_steps() -> Vec<Step> {
                 Ok("active service unchanged".into())
             },
             settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-answer-preview",
+            act: |app, cx| {
+                app.activate(cx, id("AssistReturn"));
+            },
+            check: |app| {
+                want(
+                    app.model.flow.leftovers.phase() == LeftoversPhase::Review,
+                    "the saved scan remains available after setup",
+                )?;
+                Ok("returned to the same scan".into())
+            },
+            settle: 550,
+            early: false,
+        },
+        Step {
+            name: "assist-explain-item",
+            act: |app, cx| {
+                let a = &mut app.model.assist;
+                if let Some(item) = app.model.flow.leftovers.selected().copied() {
+                    let requests = a.pane.ask_about(&item, &a.settings);
+                    if !requests.is_empty() {
+                        a.requests.extend(requests);
+                    }
+                }
+                cx.request_redraw_all();
+            },
+            check: preview,
+            settle: 1600,
+            early: false,
+        },
+        Step {
+            name: "assist-explanation-received",
+            act: assist_click::<4>,
+            check: |app| {
+                let a = &app.model.assist;
+                want(
+                    a.results.last().is_some_and(|r| {
+                        r.cards
+                            .clone()
+                            .any(|i| matches!(a.pane.cards().get(i), Some(Card::Answer { .. })))
+                    }),
+                    "the explanation reached its own answer card",
+                )?;
+                Ok("answer grouped with its request".into())
+            },
+            settle: 2000,
+            early: false,
+        },
+        Step {
+            name: "assist-read-full-answer",
+            act: |app, cx| {
+                if let Some(control) = app
+                    .ctls
+                    .iter()
+                    .rev()
+                    .find(|c| c.id.0 == "AssistReadAnswer")
+                    .map(|c| c.id)
+                {
+                    app.activate(cx, control);
+                }
+            },
+            check: |app| {
+                want(
+                    label_of(app, "AssistFullAnswer").contains("while the program was installed")
+                        && label_of(app, "AssistAnswerLabel").contains("unchecked by Purge"),
+                    "full answer includes the closing sentence and an unchecked label",
+                )?;
+                has(app, "AssistCopyAnswer")?;
+                Ok("full answer and its copy action are available".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-answer-close",
+            act: assist_click::<6>,
+            check: |app| {
+                want(app.model.assist.dialog.is_none(), "full answer closed")?;
+                Ok("returned to the request cards".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-typed-item-retry-preview",
+            act: |app, _| {
+                let a = &mut app.model.assist;
+                if let Some(item) = app.model.flow.leftovers.selected().copied() {
+                    a.requests.extend(a.pane.ask_item_question(
+                        &item,
+                        "Path: why keep this?",
+                        &a.settings,
+                    ));
+                }
+            },
+            check: |app| {
+                preview(app)?;
+                let Some(crate::link::assist::Dialog::Preview { summary, .. }) =
+                    &app.model.assist.dialog
+                else {
+                    return Err("No item question preview".into());
+                };
+                want(
+                    summary.question.as_deref().is_some_and(|question| {
+                        question.starts_with("About item ")
+                            && question.ends_with(": Path: why keep this?")
+                    }),
+                    "the approved question includes the shared item ID and the user's exact wording",
+                )?;
+                Ok("item scope is included in the approved question".into())
+            },
+            settle: 1550,
+            early: false,
+        },
+        Step {
+            name: "assist-typed-item-offline",
+            act: assist_click::<4>,
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.results.last().map(|r| &r.stage),
+                        Some(crate::link::assist::RequestStage::Failed(
+                            FailReason::Offline { .. }
+                        ))
+                    ),
+                    "the item question ran through the sample provider",
+                )?;
+                Ok("item question remains available after delivery failure".into())
+            },
+            settle: 850,
+            early: false,
+        },
+        Step {
+            name: "assist-typed-item-retry",
+            act: |app, cx| {
+                app.activate(cx, Id("AssistRetry", app.model.assist.results.len() as u32));
+            },
+            check: |app| {
+                use purge_ui_model::assist::Task;
+                let a = &app.model.assist;
+                let source = a.results.last().and_then(|r| r.retry.as_ref());
+                let Some(Task::Ask {
+                    item: Some(item), ..
+                }) = source
+                else {
+                    return Err("No item target for retry".into());
+                };
+                want(
+                    a.evidence_tab
+                        && a.item_question == Some(*item)
+                        && app.model.flow.leftovers.selected() == Some(item)
+                        && app.view.assist.text(crate::screens::assist::ITEM_PROMPT)
+                            == "Path: why keep this?"
+                        && a.dialog.is_none(),
+                    "retry restores the exact item and unprefixed draft",
+                )?;
+                Ok("item and original question restored for editing".into())
+            },
+            settle: 600,
             early: false,
         },
     ]

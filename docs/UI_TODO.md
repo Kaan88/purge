@@ -116,6 +116,23 @@ history persists delivery outcomes per attempt. Existing history can lack that o
 8. The outbox lists entries as centred full-width buttons with UTC timestamps
    ("2026-12-04T08:12:53Z"); the spec asks for the local time, destination/model and byte count.
 
+**Step 8 · Assistant**
+
+| Item | At `86862180` | Batch outcome |
+|---|---|---|
+| A1, A2, A3 | Resolved | One validated Save and use, draft-bound model discovery, and explicit approval of the exact current request. |
+| A4 | Partial | The inspector shows connection and configuration help, the last approved scan revision and its local time, and incoming results by request. |
+| A5, A6 | Partial | Result actions participate in Tab order and scroll into view. The request stack pages from the keyboard. Evidence links select the exact row and return focus to the originating link. |
+| A7, A12, A13 | Open | Each request keeps its task, question, service, model, time, stage, and outcomes together. Failures and stops keep their own status and retry route. |
+| A8 | Partial | Settings and Programs route to an open review or explain when a scan is needed. The empty Leftovers page copy is an integration follow-up for the review page. |
+| A9 | Partial | Existing provider, address and model validation. Failed native Ollama discovery adds start and refresh guidance. |
+| A10, A11 | Resolved | Credential changes require a validated commit. The item composer checks scan membership and offers a separate scan-wide question for omitted items. |
+| A14 | Partial | The composer reports remaining capacity. The result gives a wrapped excerpt, the full accepted answer, an upstream limit notice when applicable, and Copy answer. |
+| A15, #6, step 7 #8 | Partial | History already showed local time, destination/model, bytes, and the saved outcome. Each recorded result links to its exact attempt. History distinguishes local refusal, possible delivery, sent failures, and answers. |
+| A16, A17 | Resolved | The sample matches the scan program and production opinion behavior. Privacy states the telemetry policy and per-request approval. |
+| Step 7 #7 | Open | Checked places and evidence links align with the request text. |
+| Programs ask panel | Open | The panel explains the scan prerequisite. The scan review names the program and explains that removal requires ticking items and confirming cleanup. |
+
 **Programs branch (`ui/programs-1.0`, recorded only).**
 
 9. Treemap: hatched tiles show a hard light edge along their top.
@@ -337,6 +354,7 @@ The real Claude and Codex executables each answered one short question through P
 
 ## Future (unlikely races, deferred by user 2026-12-05)
 
+- Fable's Assistant follow-up F3 and F4 are deferred here. The follow-up references these IDs without the finding text.
 - Guard against an external process restoring settings in the same directory during Reset or credential cleanup. Consider moving the verified file to its backup name, publishing defaults without replacement, and denying writes and deletion while checking live credentials.
 - At the bridge pipe, recheck revocation, deadline, shutdown, and connection state after validating the disk epoch.
 - Pin the MCP client's descriptor directory identity and refuse reconnection after a junction retarget.

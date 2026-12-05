@@ -2,15 +2,10 @@
 //! one text for the rig (`AssistCard_n`) plus its buttons; none removes or ticks anything ("Tick
 //! again" only restores what the same warning unticked).
 
-use purge_model::agent::{FlagReason, plain_text};
+use purge_model::agent::{FlagReason, MAX_ANSWER_CHARS, is_hidden_char};
 use purge_rpc::methods::CandidateRef;
 
 use super::text;
-
-/// Most lines of an answer card, and most characters of each.
-pub const MAX_ANSWER_LINES: usize = 40;
-/// Most characters of one line of an answer card.
-pub const MAX_ANSWER_LINE_CHARS: usize = 400;
 
 /// What the engine made of one suggestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,7 +79,7 @@ pub enum Card {
     },
     /// The assistant's words, as plain text.
     Answer {
-        /// The lines, hidden characters removed, each cut.
+        /// The accepted lines with hidden characters removed.
         lines: Vec<String>,
         /// Whether anything was cut.
         truncated: bool,
@@ -96,19 +91,12 @@ pub enum Card {
 }
 
 impl Card {
-    /// The answer card of `answer`: split into lines, hidden characters removed, cut.
+    /// Preserve the accepted answer, including its line breaks.
     pub fn answer(answer: &str) -> Self {
-        let mut truncated = false;
-        let mut lines = Vec::new();
-        for line in answer.lines() {
-            if lines.len() == MAX_ANSWER_LINES {
-                truncated = true;
-                break;
-            }
-            let (line, cut) = plain_text(line, MAX_ANSWER_LINE_CHARS);
-            truncated |= cut;
-            lines.push(line);
-        }
+        let mut clean = answer.chars().filter(|c| *c == '\n' || !is_hidden_char(*c));
+        let answer: String = clean.by_ref().take(MAX_ANSWER_CHARS).collect();
+        let truncated = clean.next().is_some();
+        let lines = answer.split('\n').map(str::to_owned).collect();
         Card::Answer { lines, truncated }
     }
 
