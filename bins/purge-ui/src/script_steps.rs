@@ -5749,6 +5749,7 @@ fn shell_steps() -> Vec<Step> {
         Step {
             name: "search-press-lost",
             act: |app, cx| {
+                app.note.clear();
                 if let Some(r) = app.view.title_search.widget.row_rect(0) {
                     let (x, y) = (r.cx(), r.cy());
                     press_at(app, cx, x, y, Button::Left);
@@ -5759,9 +5760,14 @@ fn shell_steps() -> Vec<Step> {
                         },
                     );
                     release_at(app, cx, x, y);
+                    app.note = "pressed row 0".into();
                 }
             },
             check: |app| {
+                want(
+                    app.note == "pressed row 0",
+                    "the first result has no rectangle",
+                )?;
                 let search = &app.view.title_search.widget;
                 want(
                     search.is_open() && search.current_index() == Some(0),
@@ -6387,6 +6393,27 @@ fn force_steps() -> Vec<Step> {
             },
             settle: 6000,
             early: true,
+        },
+        Step {
+            name: "search-scan-leftovers-opens-review",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                run_search_action(app, cx, "keepassxc", 0, "Scan leftovers");
+            },
+            check: |app| {
+                let review = &app.model.flow.leftovers;
+                want(app.model.page == Page::Pipeline, "the review did not open")?;
+                want(app.model.flow.force.is_none(), "a new scan was offered")?;
+                want(
+                    review.phase() == LeftoversPhase::Review
+                        && review.program_id() == "HKLM|64|KeePassXC".parse().ok().as_ref()
+                        && review.program_name() == "KeePassXC",
+                    "the review is not KeePassXC's",
+                )?;
+                Ok("opened the existing KeePassXC review".into())
+            },
+            settle: 400,
+            early: false,
         },
         // F2: a folder.
         page_step("force-back-to-programs", |app, cx| {
@@ -11269,10 +11296,60 @@ fn search_drawn(app: &PurgeApp) -> Result<String, String> {
 fn search_for(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, query: &str) {
     if app.view.title_search.widget.is_open() {
         app.press_key(cx, KeyName::Escape, NONE);
+        if app.view.title_search.widget.is_open() {
+            app.press_key(cx, KeyName::Escape, NONE);
+        }
     }
     app.press_key(cx, KeyName::Char('k'), CTRL);
     app.search_frame_check = None;
     app.type_text(cx, query);
+}
+
+/// Uses the arrow keys to reach the result and its action, ready for Enter.
+fn focus_search_action(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+    query: &str,
+    group: u8,
+    action: &str,
+) -> bool {
+    search_for(app, cx, query);
+    let widget = &app.view.title_search.widget;
+    let Some((index, key)) = widget.results().iter().enumerate().find_map(|(i, row)| {
+        (row.group == group)
+            .then(|| row.actions.iter().position(|a| a.label == action))
+            .flatten()
+            .map(|key| (i, key))
+    }) else {
+        return false;
+    };
+    for _ in 0..widget.results().len() {
+        if app.view.title_search.widget.current_index() == Some(index) {
+            for _ in 0..key {
+                app.press_key(cx, KeyName::Right, NONE);
+            }
+            return app
+                .view
+                .title_search
+                .widget
+                .current()
+                .is_some_and(|(_, k)| k == key);
+        }
+        app.press_key(cx, KeyName::Down, NONE);
+    }
+    false
+}
+
+fn run_search_action(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+    query: &str,
+    group: u8,
+    action: &str,
+) {
+    if focus_search_action(app, cx, query, group, action) {
+        app.press_key(cx, KeyName::Enter, NONE);
+    }
 }
 
 /// The groups of the shown results, in order, each with its count.
@@ -11298,6 +11375,30 @@ fn search_current_shown(app: &PurgeApp) -> Result<usize, String> {
         format!("result {i} at {r:?} is outside the list {l:?}"),
     )?;
     Ok(i)
+}
+
+fn search_revealed_keepass(app: &PurgeApp) -> Result<(), String> {
+    let pr = &app.model.programs;
+    let current = pr.page.current().ok_or("no program selected")?;
+    want(
+        Some(current) == "HKLM|64|KeePassXC".parse().ok().as_ref(),
+        "KeePassXC is not selected",
+    )?;
+    let row = pr.row_of(current).ok_or("KeePassXC is filtered out")?;
+    let list = &app.view.list;
+    let rect = list.rows().rect(list.area, row);
+    want(
+        pr.sel.cursor() == Some(row)
+            && rect.y >= list.area.y - 0.5
+            && rect.bottom() <= list.area.bottom() + 0.5,
+        "KeePassXC's row is not selected and wholly in view",
+    )?;
+    let mut ticks: Vec<_> = pr.page.ticked().iter().map(ToString::to_string).collect();
+    ticks.sort_unstable();
+    want(
+        ticks.len() == 2 && ticks.join("\n") == app.note,
+        format!("Show in list changed the two ticks to {ticks:?}"),
+    )
 }
 
 /// The walk's search steps (UI step 6), at the end of the walk so that what they open and run
@@ -11495,7 +11596,20 @@ fn search_steps() -> Vec<Step> {
                 // The empty title row left of the field: the list closes and the press is used
                 // up (the window is not dragged).
                 let field = app.view.title_search.area.unwrap_or_default();
-                app.click_at(cx, (field.x - 40.0).max(110.0), 24.0);
+                let x = (field.x - 40.0).max(110.0);
+                let y = 24.0;
+                app.event(cx, Event::PointerMove { x, y });
+                let used = app.title_search_event(
+                    cx,
+                    &Event::Press {
+                        x,
+                        y,
+                        button: Button::Left,
+                        clicks: 1,
+                    },
+                );
+                app.note = used.to_string();
+                release_at(app, cx, x, y);
             },
             check: |app| {
                 let s = &app.view.title_search.widget;
@@ -11503,7 +11617,8 @@ fn search_steps() -> Vec<Step> {
                     !s.is_open() && s.text().is_empty(),
                     "a press outside left the search open",
                 )?;
-                Ok("a press on the empty title row closed and cleared it".into())
+                want(app.note == "true", "the press was passed to the title row")?;
+                Ok("the press closed and cleared the search and was consumed".into())
             },
             settle: 300,
             early: false,
@@ -11594,6 +11709,8 @@ fn search_steps() -> Vec<Step> {
                 use purge_ui_model::programs::strings;
                 app.press_key(cx, KeyName::Char('k'), CTRL);
                 let n = app.model.programs.page.ticked().len();
+                let filters = app.model.programs.view.filters;
+                let mark = |on| if on { " (on)" } else { "" };
                 // Every entry the command palette had (its pages, the old pages' names and its
                 // commands), by the title it had there.
                 let titles = [
@@ -11610,8 +11727,12 @@ fn search_steps() -> Vec<Step> {
                     "Open install folder".into(),
                     "Search the web".into(),
                     "Refresh list".into(),
-                    format!("Filter: {}", strings::FILTER_PER_USER),
-                    format!("Filter: {}", strings::FILTER_32),
+                    format!(
+                        "Filter: {}{}",
+                        strings::FILTER_PER_USER,
+                        mark(filters.only_per_user)
+                    ),
+                    format!("Filter: {}{}", strings::FILTER_32, mark(filters.only_32)),
                     "Review leftovers".into(),
                     "Theme: light".into(),
                     "Theme: dark".into(),
@@ -11624,7 +11745,7 @@ fn search_steps() -> Vec<Step> {
                     title.widget.field_mut().field_mut().set_text(t);
                     title.update(&app.model);
                     let found = title.widget.results().iter().any(|r| {
-                        r.title.starts_with(t.as_str())
+                        r.title == *t
                             && matches!(
                                 title.target(r.id),
                                 Some(Target::Page(..) | Target::Command(_))
@@ -11696,7 +11817,6 @@ fn search_steps() -> Vec<Step> {
         Step {
             name: "search-escape-twice",
             act: |app, cx| {
-                app.type_text(cx, "re");
                 app.press_key(cx, KeyName::Escape, NONE);
                 let s = &app.view.title_search.widget;
                 let first = !s.is_open()
@@ -11770,6 +11890,267 @@ fn search_steps() -> Vec<Step> {
                 Ok("contrast off, the search closed".into())
             },
             settle: 600,
+            early: false,
+        },
+        Step {
+            name: "search-show-in-list-reveals-with-two-ticks",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Char('1'), CTRL);
+                let pr = &mut app.model.programs;
+                let old: Vec<_> = pr.page.ticked().iter().cloned().collect();
+                for id in old {
+                    pr.untick(&id);
+                }
+                let ticks: Vec<_> = pr
+                    .all
+                    .iter()
+                    .filter(|p| {
+                        !p.removed
+                            && matches!(p.name.as_str(), "Docker Desktop" | "PowerToys (Preview)")
+                    })
+                    .map(|p| p.id.clone())
+                    .collect();
+                let requests = pr.page.on_selection_changed(&ticks, &[]);
+                pr.take(requests);
+                pr.set_tab(Tab::Components);
+                pr.set_query("docker");
+                app.view.search.set_text("docker");
+                let mut ids: Vec<_> = ticks.iter().map(ToString::to_string).collect();
+                ids.sort_unstable();
+                app.note = ids.join("\n");
+                run_search_action(app, cx, "keepassxc", 0, "Show in list");
+            },
+            check: |app| {
+                search_revealed_keepass(app)?;
+                want(
+                    app.model.programs.tab == Tab::Apps
+                        && app.model.programs.query.is_empty()
+                        && app.view.search.text().is_empty(),
+                    "the obstructing tab and filter are still active",
+                )?;
+                Ok("revealed KeePassXC on Apps, cleared the obstructing filter and kept both ticks".into())
+            },
+            settle: 600,
+            early: false,
+        },
+        Step {
+            name: "search-show-in-list-keeps-a-matching-filter",
+            act: |app, cx| {
+                retype_search(app, cx, "keepass");
+                run_search_action(app, cx, "keepassxc", 0, "Show in list");
+            },
+            check: |app| {
+                search_revealed_keepass(app)?;
+                want(
+                    app.model.programs.query == "keepass"
+                        && app.view.search.text() == "keepass"
+                        && !app.view.title_search.widget.is_open(),
+                    "the matching filter was changed or the action did not run",
+                )?;
+                Ok("revealed KeePassXC and kept the Programs filter and both ticks".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "search-open-folder-intent",
+            act: |app, cx| {
+                if let Some(link) = &mut app.link {
+                    link.opened_folder = None;
+                }
+                run_search_action(app, cx, "keepassxc", 0, "Open folder");
+            },
+            check: |app| {
+                let path = app
+                    .link
+                    .as_ref()
+                    .and_then(|link| link.opened_folder.as_deref());
+                want(
+                    path == Some(r"C:\Program Files\KeePassXC\"),
+                    format!("Open folder requested {path:?}"),
+                )?;
+                Ok(format!(
+                    "Open folder requested {}",
+                    path.unwrap_or_default()
+                ))
+            },
+            settle: 1500,
+            early: true,
+        },
+        Step {
+            name: "search-uninstall-opens-a-single-program-confirmation",
+            act: |app, cx| run_search_action(app, cx, "docker desktop", 0, "Uninstall…"),
+            check: |app| {
+                let title = confirming(app, "Docker Desktop")?;
+                want(
+                    app.model.flow.page.queue().count() == 1,
+                    "search used the ticked batch",
+                )?;
+                Ok(title)
+            },
+            settle: 4500,
+            early: true,
+        },
+        Step {
+            name: "search-uninstall-cancelled",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    !app.model.flow.dialog_open() && !app.model.flow.page.is_busy(),
+                    "uninstall did not cancel",
+                )?;
+                Ok("closed the confirmation without starting the uninstaller".into())
+            },
+            settle: 500,
+            early: true,
+        },
+        Step {
+            name: "search-uninstall-reports-no-uninstaller",
+            act: |app, cx| run_search_action(app, cx, "{e7f8", 0, "Uninstall…"),
+            check: |app| {
+                let toast = app.view.toast.as_ref().ok_or("no reason was reported")?;
+                want(
+                    toast.text == "No uninstaller is registered.",
+                    toast.text.clone(),
+                )?;
+                want(
+                    app.model.page == Page::Programs && !app.model.flow.dialog_open(),
+                    "an uninstall opened",
+                )?;
+                Ok(toast.text.clone())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-scan-leftovers-offers-force-remove",
+            act: |app, cx| run_search_action(app, cx, "{e7f8", 0, "Scan leftovers"),
+            check: |app| {
+                let pr = &app.model.programs;
+                let row = pr
+                    .page
+                    .current()
+                    .and_then(|id| pr.page.row(id))
+                    .ok_or("no inspected program")?;
+                want(
+                    row.name().starts_with("{E7F8"),
+                    format!("inspected {:?}", row.name()),
+                )?;
+                force_open(
+                    app,
+                    &format!("Force remove {}?", row.name()),
+                    "DialogCloseButton",
+                )
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "search-forced-scan-cancelled",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    !app.model.flow.dialog_open() && !app.model.flow.page.is_busy(),
+                    "forced scan did not cancel",
+                )?;
+                Ok("closed the acknowledgement without scanning".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-put-back-asks-for-the-found-cleanup",
+            act: |app, cx| {
+                // Exercise the permission prompt and cancel before the restore reaches the broker.
+                app.model.flow.elevation.explained = false;
+                run_search_action(app, cx, "itunes", 2, "Put back…");
+            },
+            check: |app| {
+                let history = &app.model.history.page;
+                want(
+                    app.model.page == Page::History
+                        && history.selected().is_some_and(|s| s.name == "iTunes"),
+                    "the iTunes cleanup is not selected",
+                )?;
+                let elevation = &app.model.flow.elevation;
+                want(
+                    elevation.showing() == Some(crate::link::Owner::History)
+                        && !elevation.showing_read_only(),
+                    "no restore permission prompt",
+                )?;
+                has(app, "DialogCloseButton")?;
+                Ok("Put back all requested permission for the selected iTunes cleanup".into())
+            },
+            settle: 1000,
+            early: true,
+        },
+        Step {
+            name: "search-put-back-cancelled",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    !app.model.flow.dialog_open() && app.model.history.page.prompt_declined(),
+                    "restore permission was not declined",
+                )?;
+                Ok("closed the permission prompt without restoring".into())
+            },
+            settle: 300,
+            early: true,
+        },
+        Step {
+            name: "search-empty-scan-folder-opens-picker",
+            act: |app, cx| {
+                app.note.clear();
+                search_for(app, cx, "photoshp");
+                let search = &app.view.title_search.widget;
+                if search.empty().is_some_and(|empty| {
+                    empty
+                        .buttons
+                        .first()
+                        .is_some_and(|(_, label)| label == "Scan a folder…")
+                }) {
+                    app.press_key(cx, KeyName::Tab, NONE);
+                    app.press_key(cx, KeyName::Enter, NONE);
+                }
+            },
+            check: |app| {
+                want(
+                    app.note == "intake folder picker",
+                    "the search did not request the folder picker",
+                )?;
+                want(
+                    !app.view.title_search.widget.is_open() && app.view.pmodal.is_none(),
+                    "a search or intake sheet stayed open",
+                )?;
+                Ok("requested and cancelled the folder picker".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-enter-on-disabled-result-does-nothing",
+            act: |app, cx| {
+                search_for(app, cx, "export log");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let search = &app.view.title_search.widget;
+                want(
+                    search.is_open()
+                        && search.text() == "export log"
+                        && search.current_index() == Some(0)
+                        && search.results().first().is_some_and(|row| {
+                            row.title == "Export log…" && row.disabled.is_some()
+                        }),
+                    "Enter changed the search or the disabled result",
+                )?;
+                want(
+                    app.model.page == Page::History && !app.model.flow.dialog_open(),
+                    "Enter ran a disabled result",
+                )?;
+                Ok("Enter left the disabled Export log result on screen".into())
+            },
+            settle: 300,
             early: false,
         },
     ]
