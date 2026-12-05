@@ -240,8 +240,16 @@ fn user_data_plan(n: usize) -> BoundPlan {
 fn every_line(v: &ConsentView) -> Vec<&str> {
     let mut out: Vec<&str> = vec![&v.instruction, &v.button, &v.footer];
     out.extend(v.summary.iter().map(String::as_str));
-    out.extend(v.attention.iter().map(|e| e.text.as_str()));
-    out.extend(v.others.iter().map(|e| e.text.as_str()));
+    let original_prefix = format!("{MARK} Original location: ");
+    for entry in v.attention.iter().chain(&v.others) {
+        if entry.text.starts_with(&original_prefix)
+            && let Some((original, quarantine)) = entry.text.split_once("\nQuarantine location: ")
+        {
+            out.extend([original, quarantine]);
+        } else {
+            out.push(&entry.text);
+        }
+    }
     out.extend(v.others_more.as_deref());
     out.extend(v.verification.as_deref());
     out
@@ -1451,6 +1459,7 @@ fn purge_names_cannot_mislead_either() {
             .text
             .contains(r"evil\u{202e}gpj.exe\u{a}Safe")
     );
+    assert_eq!(v.attention[0].text.matches('\n').count(), 1);
     assert!(v.attention[1].text.contains(r"a\u{200b}b\u{a}.json"));
     assert!(v.summary.iter().any(|l| l.contains("look-alike")));
 }
@@ -1880,9 +1889,9 @@ fn delete_now_names_every_item_and_says_what_is_given_up() {
     assert!(v.others.is_empty() && v.others_more.is_none());
     for (op, entry) in (1..=45).zip(&v.attention) {
         assert!(
-            entry
-                .text
-                .contains(&format!(r#"was "C:\Program Files\Vendor\part{op}""#)),
+            entry.text.starts_with(&format!(
+                r#"{MARK} Original location: "C:\Program Files\Vendor\part{op}""#
+            )),
             "{}",
             entry.text
         );

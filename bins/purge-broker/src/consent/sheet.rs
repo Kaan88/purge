@@ -194,7 +194,7 @@ impl Sheet {
         out.extend(self.verification.as_deref());
         out.push(&self.footer);
         out.push(&self.approve);
-        out
+        out.into_iter().flat_map(|text| text.split('\n')).collect()
     }
 }
 
