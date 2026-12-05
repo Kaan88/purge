@@ -65,6 +65,8 @@ impl PurgeApp {
         title.widget.close();
         title.widget.clear();
         title.input.cancel();
+        title.cut_tip.press(None);
+        title.cut_tip_allowed = true;
         if restore_focus && self.focus.is_focused(FIELD) {
             self.focus.blur();
             if let Some(id) = title.previous_focus {
@@ -93,6 +95,12 @@ impl PurgeApp {
             return;
         }
         let title = &mut self.view.title_search;
+        if name == search_bar::TIP_TIMER {
+            if title.widget.is_open() && !title.input.menu_open() && title.cut_tip.tick(cx.now()) {
+                cx.request_redraw_all();
+            }
+            return;
+        }
         if let Some(area) = title.area {
             let outcome = title.widget.on_timer(cx, &mut title.input, area, name);
             self.title_search_outcome(cx, outcome);
@@ -124,6 +132,31 @@ impl PurgeApp {
         // always reach the toolkit so it can cancel its own presses and edit menu.
         let focused = self.focus.is_focused(FIELD);
         let title = &mut self.view.title_search;
+        let tip_was_shown = title.cut_tip.shown().is_some();
+        match event {
+            Event::Press { .. } => title
+                .cut_tip
+                .press(title.widget.cut_tooltip().map(|tip| tip.key)),
+            Event::PointerMove { .. } => title.cut_tip_allowed = true,
+            Event::PointerLeave | Event::PressLost { .. } => {
+                title.cut_tip_allowed = false;
+                title.cut_tip.hide();
+            }
+            Event::Key(key) => {
+                if matches!(
+                    key.name,
+                    Some(KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown)
+                ) {
+                    title.cut_tip_allowed = true;
+                }
+                title.cut_tip.hide();
+            }
+            Event::Wheel { .. } => title.cut_tip.hide(),
+            _ => {}
+        }
+        if tip_was_shown && title.cut_tip.shown().is_none() {
+            cx.request_redraw_all();
+        }
         let outcome = title
             .widget
             .input_event(cx, &mut title.input, area, focused, event);

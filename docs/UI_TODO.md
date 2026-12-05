@@ -3,6 +3,12 @@
 The user's UI findings, kept as to-dos (user, 2026-12-03: "don't start ui workers … these are todos").
 Nothing here is being worked on until the user says so. Newest first.
 
+## Purge 1.0 toolkit move (2026-12-05)
+
+- Update the Purge sibling revision in the toolkit catalogue after `ui/toolkit-move-1.0` lands.
+- Review the toolkit's cut tooltip placement on a single search result. The bubble can cover
+  part of the shortcut footer while the tip is shown.
+
 ## Tick reasons review (2026-12-05)
 
 - F2. An advertised-only remnant may still have AppID or TypeLib entries from an earlier install.

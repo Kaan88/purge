@@ -61,7 +61,6 @@ pub struct AssistView {
     pub model_input: FieldInput,
     pub model_area: Rect,
     body: SelectableText,
-    body_source: String,
     long: LongText,
 }
 
@@ -77,7 +76,10 @@ impl Default for AssistView {
         ]
         .map(|(id, timer)| {
             let mut field = TextField::new();
-            field.set_secret(id == KEY);
+            if id == KEY {
+                // TK-26 wipes the field's released storage. Enable it before entering a key.
+                field.set_secret(true);
+            }
             if id == ADDRESS {
                 field.set_undo(true);
             }
@@ -106,8 +108,7 @@ impl Default for AssistView {
                 .labels(EDIT_LABELS)
                 .timer_name(MODEL_TIMER),
             model_area: Rect::default(),
-            body: SelectableText::new().with_wrap(Wrap::Anywhere),
-            body_source: String::new(),
+            body: SelectableText::new().with_windowed_wrap(),
             long: LongText::new(),
         }
     }
@@ -149,7 +150,6 @@ impl AssistView {
         self.modal_area = Rect::default();
         self.modal_height = 0.0;
         self.body.set_text("");
-        self.body_source.clear();
         self.show_exact = false;
     }
 }
@@ -1182,7 +1182,13 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             header.push((id("AssistFields"), text::CONSENT_REDACTION));
             header.push((id("AssistRetention"), text::MCP_TERMS));
             header.push((id("AssistPreviewSize"), &size));
-            dialog_text(ui, v, body, &header, v.show_exact.then_some(exact));
+            dialog_text(
+                ui,
+                v,
+                body,
+                &header,
+                v.show_exact.then_some((BODY, &exact[..])),
+            );
             buttons.push((
                 id("AssistViewBody"),
                 if v.show_exact {
@@ -1231,7 +1237,13 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             header.push((id("AssistFields"), "Program metadata, shortened locations, confidence bands, evidence and blockers may include other app names. File contents and registry value data are excluded. Your question may contain personal information."));
             header.push((id("AssistRetention"), "Purge records this request locally before sending. Request history keeps up to 20 MiB."));
             header.push((id("AssistPreviewSize"), &size));
-            dialog_text(ui, v, body, &header, v.show_exact.then_some(exact));
+            dialog_text(
+                ui,
+                v,
+                body,
+                &header,
+                v.show_exact.then_some((BODY, &exact[..])),
+            );
             buttons.push((
                 id("AssistViewBody"),
                 if v.show_exact {
@@ -1355,18 +1367,21 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             if let Some(Card::Answer { lines, .. }) = a.pane.cards().get(*index) {
                 let answer = lines.join("\n");
                 header.push((id("AssistAnswerLabel"), text::ANSWER_LABEL));
-                if let Some(request) = a.results.iter().find(|r| r.cards.contains(index)) {
-                    let source = format!("{} · {}", request.service, request.model);
-                    header.push((id("AssistAnswerService"), &source));
-                    if let Some(question) = &request.question {
-                        header.push((id("AssistAnswerQuestion"), question));
-                    }
-                    header.push((id("AssistFullAnswer"), &answer));
-                    dialog_text(ui, v, body, &header, None);
-                } else {
-                    header.push((id("AssistFullAnswer"), &answer));
-                    dialog_text(ui, v, body, &header, None);
+                let request = a.results.iter().find(|r| r.cards.contains(index));
+                let source = request.map(|r| format!("{} · {}", r.service, r.model));
+                if let Some(source) = &source {
+                    header.push((id("AssistAnswerService"), source));
                 }
+                if let Some(question) = request.and_then(|r| r.question.as_deref()) {
+                    header.push((id("AssistAnswerQuestion"), question));
+                }
+                dialog_text(
+                    ui,
+                    v,
+                    body,
+                    &header,
+                    Some((id("AssistFullAnswer"), &answer)),
+                );
                 buttons.push((
                     id("AssistCopyAnswer"),
                     "Copy answer",
@@ -1385,7 +1400,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                     v,
                     body,
                     &[(id("OutboxEntryText"), &label), (id("OutboxUtc"), &utc)],
-                    Some(&entry.body),
+                    Some((BODY, &entry.body)),
                 );
                 buttons.push((
                     id("OutboxBack"),
@@ -1574,7 +1589,7 @@ fn dialog_text(
     v: &mut AssistView,
     area: Rect,
     header: &[(Id, &str)],
-    exact: Option<&str>,
+    detail: Option<(Id, &str)>,
 ) {
     let width = area.w - 20.0;
     let heights: Vec<_> = header
@@ -1584,24 +1599,15 @@ fn dialog_text(
         })
         .collect();
     let head: f32 = heights.iter().sum();
-    let exact_body = exact.unwrap_or_default();
-    if v.body_source != exact_body {
-        // HTTP JSON is usually one long line. Give LongText bounded paragraphs to shape;
-        // only the layout sees these wrapping breaks. UIA, copy and Send use the original.
-        let mut display = String::with_capacity(exact_body.len());
-        let mut line = 0;
-        for c in exact_body.chars() {
-            if line >= 4096 && c != '\n' {
-                display.push('\n');
-                line = 0;
-            }
-            display.push(c);
-            line = if c == '\n' { 0 } else { line + c.len_utf8() };
-        }
-        v.body.set_text(&display);
-        v.body_source.clear();
-        v.body_source.push_str(exact_body);
+    let (control, content) = detail.unwrap_or((BODY, ""));
+    if v.body.text() != content {
+        v.body.set_text(content);
     }
+    let (face, size) = if control == BODY {
+        (Face::Mono, 12.0)
+    } else {
+        (Face::Ui, 13.0)
+    };
     v.modal_area = area;
     let offset = v.modal.offset(
         ui.cx.anim(),
@@ -1613,8 +1619,8 @@ fn dialog_text(
         ui.p,
         &ui.pal,
         width,
-        Face::Mono,
-        12.0,
+        face,
+        size,
         &v.body,
         f64::from((offset - head).max(0.0)),
         f64::from(area.h),
@@ -1623,7 +1629,11 @@ fn dialog_text(
     let offset = if offset < head {
         offset
     } else {
-        head + frame.top as f32
+        let corrected = head + frame.top as f32;
+        if corrected != offset {
+            v.modal.jump_to(corrected, v.modal_height, area.h);
+        }
+        corrected
     };
     let old = ui.clip(area);
     let mut y = area.y - offset;
@@ -1644,20 +1654,22 @@ fn dialog_text(
         }
         y += height;
     }
-    if let Some(exact) = exact {
+    if detail.is_some() {
         let rect = Rect::new(area.x, y, area.w - 12.0, frame.height as f32);
         if let Some(hit) = within(rect, area) {
-            ui.p.fill(hit, ui.pal.field);
+            if control == BODY {
+                ui.p.fill(hit, ui.pal.field);
+            }
             v.long.draw(
                 ui.p,
                 &ui.pal,
                 Rect::new(rect.x + 4.0, y, width, rect.h),
-                Face::Mono,
-                12.0,
+                face,
+                size,
                 &v.body,
                 false,
             );
-            ui.reg(BODY, hit, Role::Text, exact, true);
+            ui.reg(control, hit, Role::Text, content, control == BODY);
         }
     }
     ui.p.restore(old);

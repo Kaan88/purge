@@ -3,8 +3,10 @@
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{Face, Rect, mix};
 use mdshared_ui::glyph;
-use mdshared_ui::search::{self, Action, Empty, Footer, Found, Lead, Search};
+use mdshared_ui::overlay::Bubble;
+use mdshared_ui::search::{self, Action, CutTooltipKey, Empty, Footer, Found, Lead, Search};
 use mdshared_ui::textfield::FieldInput;
+use mdshared_ui::tooltip::Tooltip;
 use purge_model::ProgramId;
 use purge_model::exec::session::SessionId;
 use purge_rpc::casefold::{eq_ignore_case, fold, to_upper_invariant};
@@ -20,11 +22,12 @@ pub const FIELD: Id = id("CommandField");
 pub const AUTHOR: &str = "CommandSearch";
 pub const PLACEHOLDER: &str = "Search programs, history, settings…";
 pub const TIMER: &str = "title-search-input";
+pub const TIP_TIMER: &str = "title-search-cut-tooltip";
 pub const SCAN_FOLDER: u32 = 1;
 pub const CLEAR: u32 = 2;
 const LIMIT: usize = 4;
-/// The list's width, when the window has room for it.
-const WIDTH: f32 = 1000.0;
+/// Mockup rev 4 caps the list at 780 DIP. Cut titles and details are readable in a tooltip.
+const WIDTH: f32 = 780.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -40,6 +43,8 @@ pub enum Target {
 pub struct TitleSearch {
     pub widget: Search,
     pub input: FieldInput,
+    pub cut_tip: Tooltip<CutTooltipKey>,
+    pub cut_tip_allowed: bool,
     pub area: Option<Rect>,
     pub previous_focus: Option<Id>,
     pub recent: Vec<String>,
@@ -54,12 +59,10 @@ impl TitleSearch {
             .with_placeholder(PLACEHOLDER)
             .with_round_ends()
             .with_trailing_room(64.0);
-        // Mockup rev 4 caps the list at 780 DIP. There the current program row, with its four
-        // actions and the Enter keycap, leaves about 230 DIP of text, and the toolkit cuts a
-        // longer title or detail short (one line each, no way to read the rest: TOOLKIT_REQUESTS
-        // TK-23c). At 1000 DIP (the window less 12 DIP a side at 1080) the sample's longest
-        // names and details stay whole (DECISIONS, UI step 6).
-        let mut widget = Search::new(field).with_caps_headings().with_width(WIDTH);
+        let mut widget = Search::new(field)
+            .with_caps_headings()
+            .with_width(WIDTH)
+            .with_action_column(true);
         widget.set_groups(
             [
                 "Programs",
@@ -92,6 +95,8 @@ impl TitleSearch {
             input: FieldInput::new()
                 .labels(crate::view::EDIT_LABELS)
                 .timer_name(TIMER),
+            cut_tip: Tooltip::new(),
+            cut_tip_allowed: true,
             area: None,
             previous_focus: None,
             recent: Vec::new(),
@@ -617,7 +622,23 @@ pub fn draw_list(ui: &mut Ui, title: &mut TitleSearch, model: &Model, window: Re
                 .is_some_and(|icon| crate::screens::draw_program_icon(p, &pal, r, icon))
         },
     );
-    title.input.draw_menu(ui.p, &ui.pal, window);
+    if title.cut_tip_allowed && ui.focus.is_focused(FIELD) && !title.input.menu_open() {
+        title
+            .widget
+            .update_cut_tooltip(&mut title.cut_tip, ui.cx.now());
+    } else {
+        title.cut_tip.hide();
+    }
+    if let Some(due) = title.cut_tip.deadline() {
+        ui.cx.timer_at(TIP_TIMER, due);
+    } else {
+        ui.cx.cancel_timer(TIP_TIMER);
+    }
+    if let Some(tip) = title.cut_tip.shown() {
+        Bubble::tip_wrapped(ui.p, &tip.text, tip.anchor, window.w, window.h, WIDTH)
+            .draw(ui.p, &pal);
+    }
+    title.input.draw_menu(ui.p, &pal, window);
 }
 
 /// A keycap's width (the mockup's `kbd`: 11 px words, padding 0 5).

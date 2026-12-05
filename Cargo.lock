@@ -1356,7 +1356,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=53e40095b4ebbe358f9e5c76c116d58345fef189#53e40095b4ebbe358f9e5c76c116d58345fef189"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=729ff3d40e455396908e13c4b889c2c93a8a6439#729ff3d40e455396908e13c4b889c2c93a8a6439"
 dependencies = [
  "libc",
  "notify",
@@ -1366,7 +1366,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=53e40095b4ebbe358f9e5c76c116d58345fef189#53e40095b4ebbe358f9e5c76c116d58345fef189"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=729ff3d40e455396908e13c4b889c2c93a8a6439#729ff3d40e455396908e13c4b889c2c93a8a6439"
 dependencies = [
  "parley",
  "png",
@@ -1380,11 +1380,12 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=53e40095b4ebbe358f9e5c76c116d58345fef189#53e40095b4ebbe358f9e5c76c116d58345fef189"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=729ff3d40e455396908e13c4b889c2c93a8a6439#729ff3d40e455396908e13c4b889c2c93a8a6439"
 dependencies = [
  "accesskit",
  "accesskit_winit",
  "arboard",
+ "icu_properties",
  "mdshared-app",
  "mdshared-text",
  "objc2 0.6.5",
@@ -1394,6 +1395,7 @@ dependencies = [
  "rfd",
  "rustix 1.1.6",
  "softbuffer",
+ "unicode-normalization",
  "unicode-segmentation",
  "wayland-backend",
  "wayland-client",
