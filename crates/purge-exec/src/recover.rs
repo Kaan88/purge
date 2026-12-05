@@ -328,20 +328,29 @@ fn journal_missing(error: &JournalError) -> bool {
 /// the list is read. A run, undo or recovery of another process reads as interrupted while it works;
 /// with the lock held none works, so every session listed is one that stopped (review R3, single
 /// writer). [`StorageError::WriterBusy`] when another writer keeps the lock: the caller says so rather
-/// than list a live run as interrupted.
+/// than list a live run as interrupted. While holding the lock, backfill the held retention
+/// classes of older index entries from the checked journals already read for recovery.
 pub fn pending_at_rest(roots: &StorageRoots, wait: Duration) -> Result<PendingList, StorageError> {
     let _writer = roots.lock_writer_within(wait)?;
-    pending(roots)
+    pending_inner(roots, true)
 }
 
 /// Lists the sessions that need recovery (`journal recover`). Read-only apart from what the store's
 /// integrity check renames aside. Another process's run, undo or recovery that is working now is
 /// listed too (its journal has no end yet); [`pending_at_rest`] reads only stopped ones.
 pub fn pending(roots: &StorageRoots) -> Result<PendingList, StorageError> {
+    pending_inner(roots, false)
+}
+
+fn pending_inner(
+    roots: &StorageRoots,
+    backfill_retention: bool,
+) -> Result<PendingList, StorageError> {
     let mut list = PendingList::default();
     let listing = roots.list_sessions()?;
     list.rejected = listing.rejected.iter().map(ToString::to_string).collect();
-    let index = undo::read_index(roots, &mut list.warnings)?;
+    let mut index = undo::read_index(roots, &mut list.warnings)?;
+    let mut backfill = Vec::new();
     for id in listing.sessions {
         let found = |kind, detail: String| PendingSession {
             session: id.clone(),
@@ -379,6 +388,19 @@ pub fn pending(roots: &StorageRoots) -> Result<PendingList, StorageError> {
             }
         };
         let state = &read.state;
+        if backfill_retention
+            && state.is_finished()
+            && let Some(entry) = entry.filter(|entry| entry.held.is_none())
+        {
+            let mut held = report::held_classes(state);
+            for (class, _, _) in crate::expiry::expired_residue(&session, state) {
+                if !held.contains(&class) {
+                    held.push(class);
+                }
+            }
+            held.retain(|class| !entry.purged.contains(class));
+            backfill.push((id.clone(), held));
+        }
         let ids = |ops: &mut dyn Iterator<Item = &OpState>| ops.map(|op| op.op).collect::<Vec<_>>();
         let undo_in_progress = ids(&mut state.undo_in_progress());
         let undo_unreached = state.undo_unfinished();
@@ -441,6 +463,19 @@ pub fn pending(roots: &StorageRoots) -> Result<PendingList, StorageError> {
             unconfirmed: ids(&mut state.unconfirmed()),
             ..found(kind, detail)
         });
+    }
+    if !backfill.is_empty()
+        && let Some(index) = &mut index
+    {
+        for (id, held) in backfill {
+            if let Some(entry) = index.sessions.iter_mut().find(|entry| entry.id == id) {
+                entry.held = Some(held);
+            }
+        }
+        if let Err(e) = roots.write_index(index) {
+            list.warnings
+                .push(format!("the retention details were not refreshed: {e}"));
+        }
     }
     Ok(list)
 }

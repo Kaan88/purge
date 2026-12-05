@@ -141,14 +141,14 @@ impl VaultBatch {
         // the registry changes only, and the row must not read as if the files could return.
         let registry_only = holds_files == Some(false) && holds_backups == Some(true);
         let partial = s.state == SessionState::PartiallyUndone;
-        let expired = (holds_files != Some(false) && file_days == 0)
-            || (holds_backups != Some(false) && backup_days == 0);
+        let expired = (holds_files == Some(true) && file_days == 0)
+            || (holds_backups == Some(true) && backup_days == 0);
         let next = [
             (holds_files, file_days, file_expiry),
             (holds_backups, backup_days, backup_expiry),
         ]
         .into_iter()
-        .filter(|(held, _, _)| *held != Some(false))
+        .filter(|(held, _, _)| *held == Some(true))
         .min_by_key(|(_, _, time)| *time);
         let expiring = !expired && next.is_some_and(|(_, days, _)| days <= WARN_DAYS);
         let on = if volume.is_empty() {
@@ -183,7 +183,7 @@ impl VaultBatch {
             }
         }
         if holds_files.is_none() || holds_backups.is_none() {
-            parts.push("Retention details unavailable for this cleanup".to_owned());
+            parts.push("Open History to refresh retention details for this cleanup".to_owned());
         }
         if s.undone > 0 {
             parts.push(format!("{} put back", s.undone));
@@ -234,6 +234,11 @@ impl VaultBatch {
     /// Whether "Also delete its registry backups" is offered: the cleanup still has some.
     pub fn can_delete_backups(&self) -> bool {
         self.holds_backups != Some(false)
+    }
+
+    /// Whether the index still needs the broker to identify the held classes.
+    pub fn retention_unknown(&self) -> bool {
+        self.holds_files.is_none() && self.holds_backups.is_none()
     }
 
     /// Whether "Delete now" has anything to ask the broker for: quarantined files, or (ticked)

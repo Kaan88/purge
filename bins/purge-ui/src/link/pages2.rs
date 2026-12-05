@@ -404,6 +404,17 @@ impl Link {
         // Refresh the other view even when the call ended with an error after making changes.
         match what {
             Call::HistoryUndo | Call::HistoryRecover => self.pages.refresh_vault = true,
+            Call::HistoryPending
+                if result.is_ok()
+                    && model
+                        .quarantine
+                        .page
+                        .batches()
+                        .iter()
+                        .any(|batch| batch.retention_unknown()) =>
+            {
+                self.pages.refresh_vault = true;
+            }
             Call::VaultUndo | Call::VaultPurge => self.pages.refresh_history = true,
             _ => {}
         }

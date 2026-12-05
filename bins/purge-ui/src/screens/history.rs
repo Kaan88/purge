@@ -282,9 +282,16 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let w = right - left;
 
     let y = content.y + super::HEAD_CY;
-    let label = "Check for interrupted cleanups";
-    let bw = ui.button_w(label, Some(glyph::RELOAD));
     let sessions = page.sessions();
+    let label = if sessions
+        .iter()
+        .any(|s| s.held && s.holds_files.is_none() && s.holds_backups.is_none())
+    {
+        "Refresh retention and recovery"
+    } else {
+        "Check for interrupted cleanups"
+    };
+    let bw = ui.button_w(label, Some(glyph::RELOAD));
     let sub = if sessions.is_empty() {
         String::new()
     } else {
@@ -1257,7 +1264,7 @@ fn note_of(s: &HistorySession) -> &'static str {
     if s.interrupted {
         text::RECOVERY_TEXT
     } else if s.held && s.holds_files.is_none() && s.holds_backups.is_none() {
-        "Retention details are unavailable for this cleanup. Items stay here until you approve deletion. Putting back affects this cleanup only."
+        "Use Refresh retention and recovery to read the dates for this cleanup. Items stay here until you approve deletion."
     } else if s.held {
         "Items stay here until you approve deletion. Putting back affects this cleanup only; an item whose place is taken is listed, never overwritten."
     } else {

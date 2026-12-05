@@ -593,6 +593,7 @@ pub(crate) fn index_entry(
             let mut entry =
                 report::summary_with_owner(state, existing.owner.clone(), data.as_ref());
             entry.purged = existing.purged.clone();
+            report::carry_expired_residue(&mut entry, session, state, existing, data.as_ref());
             entry
         }
         None => {

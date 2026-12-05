@@ -712,6 +712,43 @@ fn backup_presence(session: &SessionDir, files: &[String]) -> Presence {
     presence
 }
 
+/// Data whose permanent delete was recorded but whose removal is still incomplete.
+/// An unavailable volume cannot prove deletion. Use the original charge until the data is gone.
+pub(crate) fn expired_residue<'a>(
+    session: &'a SessionDir,
+    state: &'a JournalState,
+) -> impl Iterator<Item = (RetentionClass, u64, u64)> + 'a {
+    state.ops().flat_map(|op| {
+        let file = op
+            .expired
+            .contains(&RetentionClass::Quarantine)
+            .then(|| QuarantineRecord::of(op))
+            .flatten()
+            .filter(|record| presence(session, record) != Presence::Gone)
+            .map(|record| {
+                (
+                    RetentionClass::Quarantine,
+                    record.stamp.identity.volume_serial,
+                    record.bytes,
+                )
+            });
+        let backup = op
+            .expired
+            .contains(&RetentionClass::Backup)
+            .then(|| backup_files(op))
+            .flatten()
+            .filter(|files| backup_presence(session, files) != Presence::Gone)
+            .map(|_| {
+                (
+                    RetentionClass::Backup,
+                    session.dir().volume_serial(),
+                    backup_bytes_of(op),
+                )
+            });
+        file.into_iter().chain(backup)
+    })
+}
+
 /// Adds one session's due items and classes to `listing`.
 fn list_session(
     session: &SessionDir,

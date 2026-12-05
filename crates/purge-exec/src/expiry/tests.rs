@@ -1178,6 +1178,79 @@ fn the_index_loses_an_items_bytes_only_once_it_is_gone() {
     assert_eq!(s.backup_bytes, 10_000 - built.bytes[0]);
 }
 
+#[test]
+fn putting_back_another_item_keeps_the_charge_for_a_partial_delete() {
+    let fx = Fx::new("undo-after-partial-delete");
+    let item = fx.scratch.dir(r"src\item");
+    fx.scratch.file(r"src\item\a.txt", b"a");
+    fx.scratch.file(r"src\item\child.txt", b"locked");
+    let other = fx.scratch.file(r"src\other.txt", b"put back");
+    let built = build(&fx, at_day(0), &[app(item), app(other)], false, true);
+    let mut index = SessionIndex::default();
+    index.upsert(summary(&built, built.bytes.iter().sum()));
+    fx.roots.write_index(&index).unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1)
+        .open(ext(&format!(r"{}\child.txt", built.quarantined[0])))
+        .unwrap();
+    let ids = &built.ids[..1];
+    let deleted = purge(&fx.roots, ids, &early(ids), at_day(1)).unwrap();
+    assert!(deleted.items[0].expire_recorded);
+    assert!(matches!(
+        deleted.items[0].outcome,
+        PurgeOutcome::Failed(Failure::Walk(_))
+    ));
+
+    let mut writer = JournalWriter::open_append(&built.session).unwrap();
+    let token = writer.undo_intent(OpId(2)).unwrap();
+    writer.undo_done(token, UndoOutcome::Restored).unwrap();
+    let mut warnings = Vec::new();
+    assert!(
+        crate::undo::update_index(&built.session, writer.state(), &mut warnings),
+        "{warnings:?}"
+    );
+    let index = fx.roots.read_index().unwrap();
+    let entry = index.get(built.session.id()).unwrap();
+    assert_eq!(
+        entry.held.as_deref(),
+        Some([RetentionClass::Quarantine].as_slice())
+    );
+    assert_eq!(entry.backup_bytes, built.bytes[0]);
+    assert_eq!(entry.usage[0].bytes, built.bytes[0]);
+    drop(holder);
+}
+
+#[test]
+fn broker_recovery_refresh_backfills_a_legacy_registry_only_index() {
+    let fx = Fx::new("legacy-registry-index");
+    let built = build(&fx, at_day(0), &[], true, false);
+    let mut legacy = SessionIndex::default();
+    let state = journal::read_indexed(&built.session, None).unwrap().state;
+    let mut row = crate::report::summary_with_owner(&state, None, None);
+    // No held field or journal checkpoint, as in the older index.
+    row.held = None;
+    row.journal = None;
+    legacy.upsert(row);
+    let json = serde_json::to_value(&legacy).unwrap();
+    assert!(json["sessions"][0].get("held").is_none());
+    assert!(json["sessions"][0].get("journal").is_none());
+    fx.roots.write_index(&legacy).unwrap();
+
+    let journal_before = state.mark();
+    crate::recover::pending_at_rest(&fx.roots, std::time::Duration::ZERO).unwrap();
+    let actual = fx.roots.read_index().unwrap();
+    legacy.sessions[0].held = Some(vec![RetentionClass::Backup]);
+    assert_eq!(actual, legacy);
+    assert_eq!(
+        journal::read_indexed(&built.session, None)
+            .unwrap()
+            .state
+            .mark(),
+        journal_before
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Journal state
 // ---------------------------------------------------------------------------------------------------

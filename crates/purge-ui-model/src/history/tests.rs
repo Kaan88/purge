@@ -87,6 +87,9 @@ fn registry_only_retention_uses_the_backup_date_in_both_pages() {
     assert!(legacy.held);
     assert!(legacy.first_eligible().is_none());
     assert!(legacy.expiry().contains("Retention details unavailable"));
+    let legacy_vault = crate::vault::VaultBatch::new(s, &clock());
+    assert!(legacy_vault.retention_unknown());
+    assert!(!legacy_vault.expired && !legacy_vault.expiring);
 }
 
 fn empty_index() -> HistoryIndex {

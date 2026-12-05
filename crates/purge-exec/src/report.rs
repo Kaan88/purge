@@ -241,6 +241,49 @@ pub(crate) fn held_classes(state: &JournalState) -> Vec<RetentionClass> {
     classes
 }
 
+/// Keep the charge for incomplete deletes when an unrelated undo refreshes the index.
+pub(crate) fn carry_expired_residue(
+    entry: &mut SessionSummary,
+    session: &SessionDir,
+    state: &JournalState,
+    previous: &SessionSummary,
+    data: Option<&DataVolume>,
+) {
+    for (class, serial, bytes) in crate::expiry::expired_residue(session, state) {
+        if previous.holds(class) == Some(false) {
+            continue;
+        }
+        let held = entry.held.get_or_insert_with(Vec::new);
+        if !held.contains(&class) {
+            held.push(class);
+        }
+        entry.backup_bytes = entry.backup_bytes.saturating_add(bytes);
+        if bytes == 0 {
+            continue;
+        }
+        if let Some(volume) = entry
+            .usage
+            .iter_mut()
+            .find(|volume| volume.serial == serial)
+        {
+            volume.bytes = volume.bytes.saturating_add(bytes);
+        } else {
+            let root = previous
+                .usage
+                .iter()
+                .find(|volume| volume.serial == serial)
+                .map(|volume| volume.root.clone())
+                .unwrap_or_else(|| volume_root(state, data, serial));
+            entry.usage.push(VolumeUsage {
+                serial,
+                root,
+                bytes,
+            });
+        }
+    }
+    entry.usage.sort_by_key(|volume| volume.serial);
+}
+
 /// The bytes of quarantine and backup data still kept for one op: what [`op_backup_bytes`] counts,
 /// less what its undo moved back out of quarantine and what expiry deleted.
 pub fn op_held_bytes(op: &OpState) -> u64 {
@@ -274,27 +317,28 @@ pub fn usage(state: &JournalState, data: Option<&DataVolume>) -> Vec<VolumeUsage
             add(data.serial, held_backup_file_bytes(op));
         }
     }
-    let root_of = |serial: u64| {
-        state
-            .header()
-            .volumes
-            .iter()
-            .find(|volume| volume.serial == serial)
-            .map(|volume| volume.root.clone())
-            .or_else(|| {
-                data.filter(|data| data.serial == serial)
-                    .map(|data| data.root.clone())
-            })
-            .unwrap_or_default()
-    };
     by_serial
         .into_iter()
         .map(|(serial, bytes)| VolumeUsage {
             serial,
-            root: root_of(serial),
+            root: volume_root(state, data, serial),
             bytes,
         })
         .collect()
+}
+
+fn volume_root(state: &JournalState, data: Option<&DataVolume>, serial: u64) -> String {
+    state
+        .header()
+        .volumes
+        .iter()
+        .find(|volume| volume.serial == serial)
+        .map(|volume| volume.root.clone())
+        .or_else(|| {
+            data.filter(|data| data.serial == serial)
+                .map(|data| data.root.clone())
+        })
+        .unwrap_or_default()
 }
 
 /// The outcome the report states for an op (see the table in the module docs).
