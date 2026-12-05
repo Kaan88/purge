@@ -9,6 +9,10 @@
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use mdshared_ui::host::{self, Config};
@@ -78,14 +82,46 @@ const HELP: &str = "Purge: uninstalls programs and what they leave behind.
   --shot-as <list>     with --shots or --shot: also draw each shot off screen at these
                        logical sizes and scales, as 1080x700@1,1360x860@1.5
   --timeout <n>        end the process after n seconds, whatever it is doing
-                       (default: 240 with --script, n + 15 with --seconds, none otherwise)
+                       (implicit limit: 600 with --script, n + 15 with --seconds)
 
 In the window: Ctrl+1..4 opens Programs, Uninstall, History or Settings; Ctrl+K or Ctrl+F
 opens the search.";
 
-/// The hard limit of a `--script` run, in seconds: the walk itself takes about 420 since
-/// Uninstall step 4 added its queue and review steps (300 at M5-UI).
+/// The full hidden walk takes about 421 seconds at its two supported sizes.
 const SCRIPT_LIMIT_S: u64 = 600;
+const TIMED_WATCHDOG_GRACE: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(crate) struct TimedWatchdog(AtomicU8);
+
+impl TimedWatchdog {
+    const RUNNING: u8 = 0;
+    const PAUSED: u8 = 1;
+    const DISARMED: u8 = 2;
+
+    pub(crate) fn pause(&self, pause: bool) {
+        let value = if pause { Self::PAUSED } else { Self::RUNNING };
+        // Only the UI thread changes the state. The watchdog thread only reads it.
+        if self.0.load(Ordering::Relaxed) != Self::DISARMED {
+            self.0.store(value, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.0.store(Self::DISARMED, Ordering::Release);
+    }
+
+    /// Called after the implicit limit elapses. Return whether the watchdog should exit.
+    fn await_running(&self, deadline: Instant, wait: impl Fn()) -> bool {
+        loop {
+            match self.0.load(Ordering::Acquire) {
+                Self::DISARMED => return false,
+                Self::PAUSED if Instant::now() < deadline => wait(),
+                _ => return true,
+            }
+        }
+    }
+}
 
 /// Whether this run compares its level with the desktop's (UI-LEVEL): only a run of the real
 /// engine that a person uses. `--sample`, `--bench-stub`, `--script`, the launch bench, a timed
@@ -278,18 +314,25 @@ fn main() {
         (false, Some(s)) => Some(s + 15),
         (false, None) => None,
     });
+    let timed_watchdog = (timeout.is_none() && !script && seconds.is_some())
+        .then(|| Arc::new(TimedWatchdog::default()));
     if let Some(limit) = limit {
+        let watchdog = timed_watchdog.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(limit));
+            if watchdog.is_some_and(|watchdog| {
+                !watchdog.await_running(Instant::now() + TIMED_WATCHDOG_GRACE, || {
+                    std::thread::sleep(Duration::from_millis(50));
+                })
+            }) {
+                return;
+            }
             eprintln!("Purge: still running after {limit} s, the limit: ending the process");
             std::process::exit(124);
         });
     }
 
     // The walk starts from the defaults and writes no settings file.
-    if !script && !matches!(source, Some(link::Source::Sample { .. })) {
-        mcp_bridge::clear_stale_at_start();
-    }
     let mut store = if script { Store::none() } else { Store::user() };
     let saved = store.load();
     let mut prefs = saved;
@@ -355,6 +398,7 @@ fn main() {
             keep_file::KeepFile::user()
         },
         seconds,
+        timed_watchdog,
         script,
         shots,
         shot_at_end,
@@ -371,7 +415,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Design, ThemeChoice, checks_level, run_theme};
+    use super::{
+        Design, Instant, TIMED_WATCHDOG_GRACE, ThemeChoice, TimedWatchdog, checks_level, run_theme,
+    };
+
+    #[test]
+    fn the_timed_watchdog_waits_for_persistence_and_respects_keep_open() {
+        let watchdog = TimedWatchdog::default();
+        watchdog.pause(true);
+        let deadline = Instant::now() + TIMED_WATCHDOG_GRACE;
+        assert!(watchdog.await_running(deadline, || watchdog.pause(false)));
+        watchdog.pause(true);
+        assert!(watchdog.await_running(Instant::now(), || panic!("the grace expired")));
+        assert!(!watchdog.await_running(deadline, || watchdog.disarm()));
+        watchdog.pause(false);
+        assert!(!watchdog.await_running(deadline, || panic!("Keep open disarmed the watchdog")));
+    }
 
     #[test]
     fn the_old_look_switch_still_chooses_a_theme() {

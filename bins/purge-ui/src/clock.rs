@@ -39,6 +39,52 @@ pub fn time_of_day() -> (String, String) {
     (format!("{h:02}:{m:02}:{s:02}"), format!("{h:02}:{m:02}"))
 }
 
+/// Convert the assistant outbox's UTC timestamp using the offset at that instant.
+#[cfg(windows)]
+pub fn outbox_time(utc: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::SystemTimeToFileTime;
+    let fields = utc
+        .strip_suffix('Z')?
+        .split(['-', 'T', ':'])
+        .map(str::parse::<u16>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let [year, month, day, hour, minute, second] = fields[..] else {
+        return None;
+    };
+    let time = SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDayOfWeek: 0,
+        wDay: day,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        wMilliseconds: 0,
+    };
+    let mut ft = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: both pointers refer to structs owned by this frame.
+    if unsafe { SystemTimeToFileTime(&time, &mut ft) } == 0 {
+        return None;
+    }
+    let time = FileTime((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime));
+    let offset = offset_at(time.to_unix_secs()) / 60;
+    let clock = local_time::Clock {
+        now: time,
+        utc_offset_minutes: i32::try_from(offset).ok()?,
+    };
+    Some(clock.today().d_mmm_yyyy_hh_mm())
+}
+
+#[cfg(not(windows))]
+pub fn outbox_time(_utc: &str) -> Option<String> {
+    None
+}
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

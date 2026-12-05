@@ -277,7 +277,7 @@ impl Rng {
 #[test]
 fn send_needs_consent_and_is_exactly_what_the_preview_showed() {
     for seed in 1..=300u64 {
-        let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut settings = AssistSettings::new();
         let anthropic = settings.add_anthropic();
         let ollama = settings.add_preset(Preset::Ollama);
@@ -453,7 +453,7 @@ fn generated_answers_never_grow_the_selection() {
     ];
     let s = online();
     for seed in 1..=200u64 {
-        let mut rng = Rng(seed * 0x2545_F491_4F6C_DD1D);
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
         let mut ticks = Ticks {
             ticked: [cand(2)].into_iter().collect(),
             unticked_by_assistant: HashSet::new(),

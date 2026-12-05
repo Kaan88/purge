@@ -219,6 +219,7 @@ enum Pending {
     View(Task),
     /// Waiting for the view, then "Ask about this item" for this candidate.
     ViewFor(CandidateRef),
+    InspectItem,
     /// Waiting for the request text.
     Prepare(Task),
     /// The preview of this request is up.
@@ -366,6 +367,36 @@ impl AssistPane {
         }
     }
 
+    /// Load the shared view so the UI can disclose whether the selected item is included.
+    pub fn check_item(&mut self, settings: &AssistSettings) -> Vec<AssistRequest> {
+        if self.view.is_some() {
+            return Vec::new();
+        }
+        self.start(Pending::InspectItem, settings)
+    }
+
+    /// Ask a typed question about an item already confirmed to be in the shared scan.
+    pub fn ask_item_question(
+        &mut self,
+        id: &CandidateRef,
+        question: &str,
+        settings: &AssistSettings,
+    ) -> Vec<AssistRequest> {
+        let Some(id) = self.view_id(id) else {
+            return Vec::new();
+        };
+        if question.trim().is_empty() {
+            return self.start(Pending::Prepare(Task::Explain { id }), settings);
+        }
+        let (question, _) = plain_text(question.trim(), MAX_QUESTION_CHARS);
+        self.start(
+            Pending::Prepare(Task::Ask {
+                question: format!("About item {id}: {question}"),
+            }),
+            settings,
+        )
+    }
+
     /// "Ask" with a typed question. Hidden characters are removed and the question is cut; an empty
     /// one sends nothing.
     pub fn ask(&mut self, question: &str, settings: &AssistSettings) -> Vec<AssistRequest> {
@@ -377,7 +408,8 @@ impl AssistPane {
     }
 
     /// The view id of a candidate in the view the pane holds.
-    fn view_id(&self, id: &CandidateRef) -> Option<ViewId> {
+    /// The ID a selected candidate has in the bounded shared view, if included.
+    pub fn view_id(&self, id: &CandidateRef) -> Option<ViewId> {
         let view = self.view.as_ref()?;
         let i = view.refs.iter().position(|r| r == id)?;
         ViewId::new(u16::try_from(i + 1).ok()?)
@@ -436,7 +468,7 @@ impl AssistPane {
     pub fn on_view(&mut self, result: Result<AgentViewResult, String>) -> Vec<AssistRequest> {
         let wanted = match self.pending.clone() {
             Some(Pending::View(task)) => Some(task),
-            Some(Pending::ViewFor(_)) => None,
+            Some(Pending::ViewFor(_) | Pending::InspectItem) => None,
             _ => return Vec::new(),
         };
         let scan = self.scan.map(|s| s.to_string());
@@ -529,7 +561,11 @@ impl AssistPane {
     pub fn stop(&mut self) -> Vec<AssistRequest> {
         match self.pending {
             Some(
-                Pending::Answer(_) | Pending::View(_) | Pending::ViewFor(_) | Pending::Prepare(_),
+                Pending::Answer(_)
+                | Pending::View(_)
+                | Pending::ViewFor(_)
+                | Pending::InspectItem
+                | Pending::Prepare(_),
             ) => {
                 self.pending = None;
                 self.state = Some(PaneState::Idle);
@@ -579,6 +615,11 @@ impl AssistPane {
         if count != 0 && self.state == Some(PaneState::Done) {
             self.cards.push(Card::Dropped(count));
         }
+    }
+
+    /// Shows a local warning alongside the accepted result.
+    pub fn report_notice(&mut self, message: &'static str) {
+        self.cards.push(Card::Notice(message));
     }
 
     fn take_advice(

@@ -71,6 +71,7 @@ pub struct Options {
     /// `--bench-exit`: close once the launch markers are written.
     /// Close after this many seconds (for a run with nobody at the keyboard).
     pub seconds: Option<u64>,
+    pub timed_watchdog: Option<std::sync::Arc<crate::TimedWatchdog>>,
     /// Run the built-in walk through the screens, by made-up events.
     pub script: bool,
     /// Where the walk writes a PNG of each step, if anywhere.
@@ -192,6 +193,10 @@ pub struct PurgeApp {
     /// Whether the window's place is remembered, and from the start on, its placer.
     remember_place: bool,
     place: Option<Placer>,
+    shutdown: Option<Shutdown>,
+    timed_watchdog: Option<std::sync::Arc<crate::TimedWatchdog>>,
+    shutdown_notice_until: Option<Instant>,
+    assist_settings_active: bool,
     bench_exit: bool,
     bench_until: BenchUntil,
     /// The first frame was drawn and `presented` is still to be marked.
@@ -247,6 +252,74 @@ pub struct PurgeApp {
     pub relaunch_asked: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shutdown {
+    Waiting {
+        deadline: Instant,
+        interactive: bool,
+    },
+    Confirm,
+    Exit,
+}
+
+impl Shutdown {
+    fn advance(self, now: Instant, pending: bool, notice: Option<Instant>) -> Self {
+        match self {
+            Self::Waiting {
+                deadline,
+                interactive,
+            } if pending && now >= deadline => {
+                if interactive {
+                    Self::Confirm
+                } else {
+                    Self::Exit
+                }
+            }
+            Self::Waiting { deadline, .. }
+                if !pending && (now >= deadline || notice.is_none_or(|until| now >= until)) =>
+            {
+                Self::Exit
+            }
+            state => state,
+        }
+    }
+
+    fn choose(close: bool) -> Option<Self> {
+        close.then_some(Self::Exit)
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn close_waits_for_save_or_clear_and_only_explicit_confirmation_can_exit_at_the_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(8);
+        let waiting = Shutdown::Waiting {
+            deadline,
+            interactive: true,
+        };
+        assert_eq!(waiting.advance(now, true, None), waiting);
+        let prompt = waiting.advance(deadline, true, None);
+        assert_eq!(prompt, Shutdown::Confirm);
+        assert_eq!(
+            prompt.advance(deadline + Duration::from_secs(1), true, None),
+            prompt
+        );
+        assert_eq!(Shutdown::choose(false), None);
+        assert_eq!(Shutdown::choose(true), Some(Shutdown::Exit));
+        assert_eq!(waiting.advance(now, false, None), Shutdown::Exit);
+        let automatic = Shutdown::Waiting {
+            deadline,
+            interactive: false,
+        };
+        assert_eq!(automatic.advance(now, true, None), automatic);
+        assert_eq!(automatic.advance(deadline, true, None), Shutdown::Exit);
+    }
+}
+
 /// The folder field of a forced removal (M4 F2).
 const FORCE_PATH: Id = screens::FORCE_PATH;
 
@@ -276,9 +349,16 @@ impl PurgeApp {
         }
         let mut model = Model::new(o.prefs, programs, sample);
         if !sample {
-            model.assist.settings = o.store.load_assistant();
+            if let Ok(root) = o.store.assistant_directory() {
+                model.assist.use_assistant_folder(root);
+            }
+            match o.store.read_assistant() {
+                Ok(settings) => model.assist.settings = settings,
+                Err(error) => model.assist.note_settings_failure(&error),
+            }
+            model.assist.persisted = Some(o.store.clone());
+            Self::reconcile_assistant_at_start(o.store.clone());
         }
-        model.assist.editing = model.assist.settings.active().map(|e| e.id);
         // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
         // steps keep the layout they were written for; its records steps show it again
         // (`script_steps::records_steps`).
@@ -304,10 +384,7 @@ impl PurgeApp {
                 .edit(screens::assist::ADDRESS)
                 .field
                 .set_text(&e.address);
-            view.assist
-                .edit(screens::assist::MODEL)
-                .field
-                .set_text(&e.model);
+            view.assist.model_combo.set_text(&e.model);
             view.assist
                 .edit(screens::assist::NAME)
                 .field
@@ -349,6 +426,10 @@ impl PurgeApp {
             saved: o.saved,
             remember_place: o.remember_place,
             place: None,
+            shutdown: None,
+            timed_watchdog: o.timed_watchdog,
+            shutdown_notice_until: None,
+            assist_settings_active: o.page == Page::Settings,
             bench_exit: o.bench_exit,
             bench_until: o.bench_until,
             presented_due: false,
@@ -620,7 +701,9 @@ impl PurgeApp {
         let open = self.focus.scope() == Some(SCOPE);
         // Whether what is open is the dropped-target sheet, whose scope is its `Sheet`'s (TK-14).
         let mut sheet = false;
-        let start = if self.model.flow.confirm.is_some() {
+        let start = if self.model.assist.shutdown_prompt() {
+            Some(screens::assist::CLOSE)
+        } else if self.model.flow.confirm.is_some() {
             Some(id("ConfirmNotNowButton"))
         } else if self.model.flow.elevation.showing().is_some() {
             Some(id("DialogPrimaryButton"))
@@ -629,6 +712,12 @@ impl PurgeApp {
         } else if self.model.force_folder_open() {
             // M4 F2: the folder dialog starts in its field.
             Some(FORCE_PATH)
+        } else if matches!(
+            self.model.assist.dialog,
+            Some(crate::link::assist::Dialog::ProviderPicker)
+        ) && !self.model.flow.dialog_open()
+        {
+            Some(screens::assist::PICKER)
         } else if self.model.flow.force.is_some() || self.model.assist.dialog.is_some() {
             // M4 F1: "Not now" is where the keyboard starts, as in every dialog of Purge's.
             Some(id("DialogCloseButton"))
@@ -1104,6 +1193,7 @@ impl PurgeApp {
         };
         if self.model.page != page {
             self.model.page = page;
+            self.sync_assist_page();
             self.close_title_search(true);
             self.close_dropdowns();
             self.close_menu(false);
@@ -1118,7 +1208,6 @@ impl PurgeApp {
             self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.reveal_leftover = None;
             self.view.reveal_program = None;
-            self.view.assist.edit(screens::assist::KEY).field.clear();
             self.model.assist.scroll_to_settings = false;
         }
     }
@@ -1924,7 +2013,9 @@ impl PurgeApp {
 
         match name {
             KeyName::Escape => {
-                if self.model.flow.confirm.is_some() {
+                if self.model.assist.shutdown_prompt() {
+                    self.assist_close_dialog(cx, false);
+                } else if self.model.flow.confirm.is_some() {
                     self.close_dropdowns();
                     self.model
                         .flow_confirm(purge_ui_model::pipeline::page::ConfirmButton::NotNow);
@@ -2326,13 +2417,89 @@ impl PurgeApp {
     /// Asks for the earliest of the times still to come: the host gives one wake-up.
     /// The window closes: its place is saved first.
     fn close(&mut self, cx: &mut Cx<'_, ()>) {
-        if let Some(state) = self.place.as_mut().and_then(|p| p.close(cx)) {
+        self.start_close(cx, true);
+    }
+
+    fn start_close(&mut self, cx: &mut Cx<'_, ()>, interactive: bool) {
+        if self.shutdown.is_none() {
+            self.shutdown = Some(Shutdown::Waiting {
+                deadline: cx.now() + Duration::from_secs(8),
+                interactive,
+            });
+            self.until = None;
+            if let Some(link) = &mut self.link {
+                link.quiesce_assist(&mut self.model.assist);
+            }
+            self.leave_assist_settings();
+            if self.assist_has_persistence() {
+                self.toast(cx, purge_ui_model::assist::text::SAVING_BEFORE_CLOSE);
+            }
+        }
+        self.finish_close(cx);
+    }
+
+    fn assist_has_persistence(&self) -> bool {
+        self.model.assist.saving || self.model.assist.history_clear.is_some()
+    }
+
+    fn refresh_timed_watchdog(&self) {
+        if let Some(watchdog) = &self.timed_watchdog {
+            watchdog
+                .pause(self.assist_has_persistence() || self.shutdown == Some(Shutdown::Confirm));
+        }
+    }
+
+    fn finish_close(&mut self, cx: &mut Cx<'_, ()>) {
+        let Some(current) = self.shutdown else {
+            return;
+        };
+        let next = current.advance(
+            cx.now(),
+            self.assist_has_persistence(),
+            self.shutdown_notice_until,
+        );
+        self.shutdown = Some(next);
+        self.refresh_timed_watchdog();
+        match next {
+            Shutdown::Waiting { .. } => return,
+            Shutdown::Confirm => {
+                if matches!(current, Shutdown::Waiting { .. }) {
+                    self.model.assist.dialog =
+                        Some(crate::link::assist::Dialog::Shutdown(Default::default()));
+                    self.view.assist.reset_modal();
+                    self.close_dropdowns();
+                    self.view.menu = None;
+                    self.focus.focus(screens::assist::CLOSE);
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+                return;
+            }
+            Shutdown::Exit => {}
+        }
+        if let Some(state) = self.place.take().and_then(|mut p| p.close(cx)) {
             self.store.save_window(&self.saved, state);
         }
         cx.exit();
     }
 
+    fn choose_close_anyway(&mut self, cx: &mut Cx<'_, ()>, close: bool) {
+        if !close && let Some(watchdog) = &self.timed_watchdog {
+            watchdog.disarm();
+        }
+        self.shutdown = Shutdown::choose(close);
+        self.shutdown_notice_until = None;
+        self.finish_close(cx);
+    }
+
     fn timers(&mut self, cx: &mut Cx<'_, ()>) {
+        if let Some(Shutdown::Waiting { deadline, .. }) = self.shutdown {
+            cx.wake_at(
+                self.shutdown_notice_until
+                    .map_or(deadline, |until| until.min(deadline)),
+            );
+            return;
+        }
         let wakes = [
             (self.presented_due || self.names_due || self.icons_due).then(|| cx.now()),
             self.bench_deadline,
@@ -2349,6 +2516,9 @@ impl PurgeApp {
     }
 
     fn wake(&mut self, cx: &mut Cx<'_, ()>, now: Instant) {
+        if self.shutdown.is_some() {
+            return;
+        }
         if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now)) {
             self.store.save_window(&self.saved, state);
         }
@@ -2370,7 +2540,7 @@ impl PurgeApp {
         }
         if self.until.is_some_and(|u| u <= now) {
             println!("Purge: closing after the time asked for");
-            cx.exit();
+            self.start_close(cx, false);
             return;
         }
         // The WinUI app's approximation of "presented": the next DWM composition after the frame
@@ -2433,7 +2603,7 @@ impl PurgeApp {
             if go_on {
                 self.script = Some(script);
             } else {
-                cx.exit();
+                self.start_close(cx, false);
             }
         }
     }
@@ -2441,17 +2611,30 @@ impl PurgeApp {
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
+        self.sync_assist_page();
+        self.take_assist_jobs(cx);
+        self.refresh_timed_watchdog();
+        if self.shutdown.is_some() {
+            self.finish_close(cx);
+            return;
+        }
         self.model.programs.commit_sel();
         let Some(link) = &mut self.link else {
             return;
         };
         let had_assist_dialog = self.model.assist.dialog.is_some();
-        if link.pump(&mut self.model) {
+        let changed = link.pump(&mut self.model);
+        let outside_retry_at = link.outside_retry_at();
+        if std::mem::take(&mut self.model.assist.settings_reloaded) {
+            self.leave_assist_settings();
+        }
+        self.sync_assist_page();
+        if changed {
             screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
             cx.request_redraw_all();
         }
-        if let Some(at) = link.outside_retry_at() {
+        if let Some(at) = outside_retry_at {
             cx.timer_at(MCP_BRIDGE_RETRY_TIMER, at);
         } else {
             cx.cancel_timer(MCP_BRIDGE_RETRY_TIMER);
@@ -2468,6 +2651,14 @@ impl PurgeApp {
             && let Some(row) = self.model.programs.row_of(&id)
         {
             self.view.list.reveal(row);
+        }
+    }
+
+    /// Navigation can come from the UI, a model action, or the broker pump.
+    fn sync_assist_page(&mut self) {
+        let in_settings = self.model.page == Page::Settings;
+        if std::mem::replace(&mut self.assist_settings_active, in_settings) && !in_settings {
+            self.leave_assist_settings();
         }
     }
 
@@ -2529,7 +2720,7 @@ impl PurgeApp {
         if let Some(link) = &mut self.link {
             link.save_icons();
         }
-        cx.exit();
+        self.start_close(cx, false);
         true
     }
 
@@ -2793,7 +2984,18 @@ impl PurgeApp {
                 top.push(list);
                 continue;
             }
-            let mut node = Self::node_of(c);
+            let mut node = if c.id == screens::assist::MODEL {
+                let combo = &self.view.assist.model_combo;
+                a11y::editable_combo_box(
+                    &c.label,
+                    &c.id.author(),
+                    c.rect,
+                    combo.text(),
+                    combo.is_open(),
+                )
+            } else {
+                Self::node_of(c)
+            };
             if c.id == id("OutboxList") {
                 node.set_role(accesskit::Role::List);
                 node.set_children(
@@ -3005,7 +3207,9 @@ impl PurgeApp {
         // TK-5: what is open over the page, as nodes a reader reads and a client chooses from.
         focus = self.popup_tree(tree, &mut top, &mut inside, focus);
         if !inside.is_empty() {
-            let what = if let Some(c) = &self.model.flow.confirm {
+            let what = if self.model.assist.shutdown_prompt() {
+                screens::assist::dialog_title(&self.model.assist)
+            } else if let Some(c) = &self.model.flow.confirm {
                 c.dialog.title.clone()
             } else if self.model.flow.elevation.showing().is_some() {
                 screens::ELEVATION_TITLE.to_string()
@@ -3124,6 +3328,15 @@ impl PurgeApp {
             focus = n.active.unwrap_or(n.popup);
         }
         if !self.overlay()
+            && let Some(nodes) =
+                a11y::combo_list(tree, &self.view.assist.model_combo, "Models", ASSIST_MODELS)
+        {
+            let field = a11y::id(&screens::assist::MODEL.author());
+            a11y::set_controls(tree, field, nodes.popup);
+            a11y::set_active_descendant(tree, field, nodes.active);
+            top.push(nodes.popup);
+        }
+        if !self.overlay()
             && let Some(nodes) = a11y::search_list(
                 tree,
                 &self.view.title_search.widget,
@@ -3161,6 +3374,9 @@ impl PurgeApp {
         if self.view.force_input.menu().is_some() {
             out.push(EditMenu::Force);
         }
+        if self.view.assist.model_input.menu_open() {
+            out.push(EditMenu::AssistModel);
+        }
         for (i, e) in self.view.assist.edits.iter().enumerate() {
             if e.input.menu().is_some() {
                 out.push(EditMenu::Assist(i));
@@ -3174,6 +3390,7 @@ impl PurgeApp {
             EditMenu::TitleSearch => &self.view.title_search.input,
             EditMenu::Search => &self.view.search_input,
             EditMenu::Force => &self.view.force_input,
+            EditMenu::AssistModel => &self.view.assist.model_input,
             EditMenu::Assist(i) => &self.view.assist.edits[i].input,
         }
     }
@@ -3183,6 +3400,7 @@ impl PurgeApp {
             EditMenu::TitleSearch => &mut self.view.title_search.input,
             EditMenu::Search => &mut self.view.search_input,
             EditMenu::Force => &mut self.view.force_input,
+            EditMenu::AssistModel => &mut self.view.assist.model_input,
             EditMenu::Assist(i) => &mut self.view.assist.edits[i].input,
         }
     }
@@ -3193,6 +3411,21 @@ impl PurgeApp {
     fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
         let node = r.node();
         let click = matches!(r, a11y::Request::Click(_));
+        if let Some(menu) = self.view.assist.model_combo.menu_mut()
+            && let Some(row) = a11y::key_of(ASSIST_MODELS, menu.items.len(), node)
+        {
+            let lit = menu.highlight(row);
+            if click
+                && lit
+                && let Some(choice) = menu.chosen()
+            {
+                self.view.assist.model_combo.choose(choice);
+                self.focus.focus(screens::assist::MODEL);
+            }
+            self.view.page_dirty = true;
+            cx.request_redraw_all();
+            return true;
+        }
         // Programs step 3: the open menu's row is lit, then a Click chooses it.
         if let Some(pm) = &mut self.view.menu {
             let author = programs::menu_author(pm.kind);
@@ -3850,6 +4083,14 @@ impl App for PurgeApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, ()>, event: Event) {
+        if matches!(
+            self.shutdown,
+            Some(Shutdown::Waiting { .. } | Shutdown::Exit)
+        ) {
+            self.pump(cx);
+            self.timers(cx);
+            return;
+        }
         match event {
             Event::PointerMove { .. } => self.view.pointer_newer = true,
             Event::Key(_) => self.view.pointer_newer = false,
@@ -4211,6 +4452,7 @@ fn pane_scroll(v: &mut View, pane: crate::bars::Pane) -> &mut scroll::SmoothScro
 
 /// What a text field's edit menu is called to a reader.
 const EDIT_MENU_LABEL: &str = "Edit";
+const ASSIST_MODELS: &str = "AssistModelList";
 
 /// The AutomationId of a drop-down's open list: its field's, with "List".
 fn dd_list_author(dd: Id) -> String {
@@ -4223,6 +4465,7 @@ enum EditMenu {
     TitleSearch,
     Search,
     Force,
+    AssistModel,
     Assist(usize),
 }
 
@@ -4233,6 +4476,7 @@ impl EditMenu {
             EditMenu::TitleSearch => "TitleSearchEditMenu".to_string(),
             EditMenu::Search => "SearchEditMenu".to_string(),
             EditMenu::Force => "ForcePathEditMenu".to_string(),
+            EditMenu::AssistModel => "AssistModelEditMenu".to_string(),
             EditMenu::Assist(i) => format!("AssistEditMenu{i}"),
         }
     }

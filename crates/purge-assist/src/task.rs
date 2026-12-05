@@ -297,12 +297,21 @@ pub enum Failure {
     /// The settings cannot be used (a model name, an address, a request for another view).
     #[error("the assistant's settings cannot be used: {0}")]
     Config(String),
+    /// The saved configuration or credential changed after the user saw the preview.
+    #[error("the approved assistant configuration changed")]
+    ApprovalChanged,
+    /// Another window holds the assistant settings lock.
+    #[error("assistant settings could not be checked while another window is updating them")]
+    SettingsBusy,
     /// The view cannot be sent (it breaks its own caps or forms).
     #[error("the scan's description cannot be sent: {0}")]
     BadView(String),
     /// The outbox could not be written, so nothing was sent.
     #[error("the outbox could not be written, so nothing was sent: {0}")]
     Outbox(String),
+    /// The attempt was made, but its outcome could not be saved in the outbox.
+    #[error("the request was attempted, but the outbox outcome could not be saved: {0}")]
+    OutboxOutcome(String),
     /// The CLI is not at the path the settings name.
     #[error("the program {path} was not found")]
     CliMissing {
@@ -344,8 +353,11 @@ impl Failure {
             Failure::Busy { .. } => FailState::Busy,
             Failure::TooLarge => FailState::TooLarge,
             Failure::Config(_)
+            | Failure::ApprovalChanged
+            | Failure::SettingsBusy
             | Failure::BadView(_)
             | Failure::Outbox(_)
+            | Failure::OutboxOutcome(_)
             | Failure::CliMissing { .. }
             | Failure::CliRefused(_)
             | Failure::CodexFeatureOn(_)

@@ -2,8 +2,6 @@
 
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use purge_client::Wake;
 use purge_rpc::assist::{
-    BRIDGE_FILE, BRIDGE_OFF, BRIDGE_PROTOCOL, BRIDGE_REQUEST_BYTES, BRIDGE_RESPONSE_BYTES,
-    BridgeHello, bridge_hex, bridge_proof, probe_answer_delay,
+    BRIDGE_OFF, BRIDGE_PROTOCOL, BRIDGE_REQUEST_BYTES, BRIDGE_RESPONSE_BYTES, BridgeHello,
+    bridge_hex, bridge_proof, probe_answer_delay,
 };
 use purge_rpc::error::ErrorObject;
 use purge_rpc::frame::{FrameReader, FrameWriter, RequestId, Response};
@@ -27,11 +25,68 @@ const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub type Reply = Result<Value, ErrorObject>;
 
+pub(crate) struct TransportAudit {
+    pub outbox: Arc<purge_assist::Outbox>,
+    pub attempt: String,
+}
+
+impl TransportAudit {
+    pub(crate) fn complete(self, outcome: purge_assist::Delivery) {
+        let _ = self.outbox.complete_outside(self.attempt, outcome);
+    }
+}
+
+pub(crate) struct AuthorizedReply {
+    pub lease: Option<Arc<AuthorizedEpoch>>,
+    pub audit: Option<TransportAudit>,
+    pub valid: Arc<AtomicBool>,
+}
+
+pub(crate) struct AuthorizedEpoch {
+    pub lease: crate::prefs::AssistantLease,
+    pub expected: purge_ui_model::assist::settings::OutsideEpoch,
+}
+
+impl AuthorizedEpoch {
+    fn current(&self) -> bool {
+        self.lease.read().is_ok_and(|settings| {
+            settings.mode() == purge_ui_model::assist::AssistMode::OutsideClient
+                && settings.ready().is_some()
+                && settings.outside_epoch() == self.expected
+                && self.lease.check_current().is_ok()
+        })
+    }
+}
+
+impl AuthorizedReply {
+    fn complete(self, handed_off: bool) {
+        drop(self.lease);
+        if let Some(audit) = self.audit {
+            audit.complete(if handed_off {
+                purge_assist::Delivery::Shared
+            } else {
+                purge_assist::Delivery::Failed
+            });
+        }
+    }
+}
+
+struct ReplyEnvelope {
+    body: Reply,
+    authority: Option<AuthorizedReply>,
+}
+
+enum ReplySender {
+    Bridge(Sender<ReplyEnvelope>),
+    #[cfg(test)]
+    Test(Sender<Reply>),
+}
+
 pub struct Request {
     pub call: BridgeCall,
     pub connection: u64,
     deadline: Instant,
-    reply: Sender<Reply>,
+    reply: ReplySender,
 }
 
 impl Request {
@@ -44,7 +99,22 @@ impl Request {
     }
 
     pub fn respond(self, reply: Reply) {
-        let _ = self.reply.send(reply);
+        self.respond_audited(reply, None);
+    }
+
+    pub fn respond_audited(self, body: Reply, authority: Option<AuthorizedReply>) {
+        match self.reply {
+            ReplySender::Bridge(reply) => {
+                let _ = reply.send(ReplyEnvelope { body, authority });
+            }
+            #[cfg(test)]
+            ReplySender::Test(reply) => {
+                if let Some(authority) = authority {
+                    authority.complete(body.is_ok());
+                }
+                let _ = reply.send(body);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -59,7 +129,7 @@ impl Request {
                 call,
                 connection,
                 deadline,
-                reply,
+                reply: ReplySender::Test(reply),
             },
             rx,
         )
@@ -70,67 +140,41 @@ pub struct Host {
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicU64>,
     pub requests: Receiver<Request>,
-    _announcement: Announcement,
 }
 
 /// An exclusive share-mode lease keeps startup cleanup from removing a live window's descriptor.
 struct Announcement {
-    path: PathBuf,
+    dir: Arc<crate::prefs::AssistantRoot>,
     _lease: fs::File,
 }
 
 impl Announcement {
-    fn claim(dir: &Path) -> io::Result<Self> {
-        let lease = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(dir.join("bridge.lock"))?;
-        let path = dir.join(BRIDGE_FILE);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        Ok(Self {
-            path,
-            _lease: lease,
-        })
+    fn claim(dir: Arc<crate::prefs::AssistantRoot>) -> io::Result<Self> {
+        let lease = dir.bridge_lock()?;
+        dir.check_current()?;
+        dir.remove_bridge()?;
+        Ok(Self { dir, _lease: lease })
     }
 
-    fn publish(&self, staging: &Path, bytes: &[u8]) -> io::Result<()> {
-        let mut file = purge_win::secure::create_private_file(staging)?;
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let published = written.and_then(|()| fs::rename(staging, &self.path));
-        if published.is_err() {
-            let _ = fs::remove_file(staging);
-        }
-        published
+    fn publish(&self, staging: &str, bytes: &[u8]) -> io::Result<()> {
+        self.dir.publish_bridge(staging, bytes)
     }
 }
 
 impl Drop for Announcement {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.dir.remove_bridge();
     }
 }
 
-pub fn clear_stale_at_start() {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
-        let outbox = purge_assist::Outbox::default_path(Path::new(&local));
-        if let Some(dir) = outbox
-            .parent()
-            .filter(|dir| dir.join(BRIDGE_FILE).is_file())
-        {
-            let _ = Announcement::claim(dir);
-        }
+pub fn clear_stale_at_start(dir: Arc<crate::prefs::AssistantRoot>) {
+    if dir.check_current().is_ok() && dir.has_bridge() {
+        let _ = Announcement::claim(dir);
     }
 }
 
 impl Host {
-    pub fn start(dir: &Path, wake: Wake) -> io::Result<Self> {
+    pub fn start(dir: Arc<crate::prefs::AssistantRoot>, wake: Wake) -> io::Result<Self> {
         let name = format!(
             "{:016x}{:016x}",
             purge_win::os::random_u64()?,
@@ -141,7 +185,6 @@ impl Host {
         for block in secret.chunks_exact_mut(8) {
             block.copy_from_slice(&purge_win::os::random_u64()?.to_le_bytes());
         }
-        fs::create_dir_all(dir)?;
         let announcement = Announcement::claim(dir)?;
         let pipe = PipeServer::create_assist(
             &name,
@@ -153,14 +196,13 @@ impl Host {
         )?;
         let descriptor =
             serde_json::to_vec(&json!({"pipe": pipe.path(), "secret": bridge_hex(&secret)}))?;
-        let staging = dir.join(format!("bridge-{name}.tmp"));
+        let staging = format!("bridge-{name}.tmp");
         announcement.publish(&staging, &descriptor)?;
         let (tx, requests) = mpsc::channel();
         let host = Self {
             stop: Arc::new(AtomicBool::new(false)),
             connected: Arc::new(AtomicU64::new(0)),
             requests,
-            _announcement: announcement,
         };
         let stop = host.stop.clone();
         let connected = host.connected.clone();
@@ -168,6 +210,7 @@ impl Host {
             .name("purge-mcp-bridge".into())
             .spawn(move || {
                 listen(pipe, &stop, &connected, &tx, &wake, &secret);
+                drop(announcement);
                 drop(tx);
                 wake();
             })?;
@@ -233,12 +276,40 @@ impl Read for PipeReader<'_> {
     }
 }
 
-struct PipeWriter<'a>(&'a PipeServer);
+struct PipeWriter<'a> {
+    pipe: &'a PipeServer,
+    stop: &'a AtomicBool,
+    gate: Option<WriteGate>,
+    blocked: bool,
+}
+
+struct WriteGate {
+    valid: Arc<AtomicBool>,
+    deadline: Instant,
+    epoch: Option<Arc<AuthorizedEpoch>>,
+}
+
+impl PipeWriter<'_> {
+    fn permits(&self, valid: &AtomicBool, deadline: Instant) -> bool {
+        valid.load(Ordering::Acquire)
+            && Instant::now() < deadline
+            && !self.stop.load(Ordering::Acquire)
+            && self.pipe.client_connected()
+    }
+}
 
 impl Write for PipeWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .write_all_with_timeout(bytes, self.0.options().write_timeout)?;
+        // FrameWriter encodes the response before calling this write.
+        if self.gate.as_ref().is_some_and(|gate| {
+            !self.permits(&gate.valid, gate.deadline)
+                || gate.epoch.as_ref().is_some_and(|epoch| !epoch.current())
+        }) {
+            self.blocked = true;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.pipe
+            .write_all_with_timeout(bytes, self.pipe.options().write_timeout)?;
         Ok(bytes.len())
     }
 
@@ -262,7 +333,15 @@ fn serve(
         deadline: Instant::now() + READ_TIMEOUT,
     };
     let mut reader = FrameReader::new(BufReader::new(reader), BRIDGE_REQUEST_BYTES);
-    let mut writer = FrameWriter::new(PipeWriter(pipe), BRIDGE_RESPONSE_BYTES);
+    let mut writer = FrameWriter::new(
+        PipeWriter {
+            pipe,
+            stop,
+            gate: None,
+            blocked: false,
+        },
+        BRIDGE_RESPONSE_BYTES,
+    );
     let mut challenged = false;
     while !stop.load(Ordering::Acquire) {
         reader.get_mut().get_mut().deadline = Instant::now() + READ_TIMEOUT;
@@ -270,7 +349,7 @@ fn serve(
             break;
         };
         let started = Instant::now();
-        let (response, probe) = match route::<BridgeCall>(line) {
+        let (mut response, probe, delivery) = match route::<BridgeCall>(line) {
             Routed::Call {
                 id,
                 call: BridgeCall::BridgeHello(params),
@@ -283,32 +362,61 @@ fn serve(
                 })
                 .map_err(|_| ErrorObject::runtime(BRIDGE_OFF));
                 challenged = body.is_ok();
-                (Response { id: Some(id), body }, false)
+                (Response { id: Some(id), body }, false, None)
             }
             Routed::Call { id, call } => {
                 let probe = matches!(call, BridgeCall::BridgeProbesSubmit(_));
-                let response = if challenged {
+                let (response, delivery) = if challenged {
                     dispatch(id, call, stop, connection, tx, wake, pipe)
                 } else {
-                    Response {
-                        id: Some(id),
-                        body: Err(ErrorObject::runtime(BRIDGE_OFF)),
-                    }
+                    (
+                        Response {
+                            id: Some(id),
+                            body: Err(ErrorObject::runtime(BRIDGE_OFF)),
+                        },
+                        None,
+                    )
                 };
-                (response, probe)
+                (response, probe, delivery)
             }
             Routed::Reply(reply) => {
                 let probes = serde_json::from_slice::<Value>(line).is_ok_and(|v| {
                     v.get("method").and_then(Value::as_str) == Some("bridge.probes_submit")
                 });
-                (reply, probes)
+                (reply, probes, None)
             }
             _ => continue,
         };
         if probe {
             std::thread::sleep(probe_answer_delay(started.elapsed()));
         }
-        if writer.send(&response).is_err() {
+        let writer_pipe = writer.get_mut();
+        writer_pipe.gate = None;
+        writer_pipe.blocked = false;
+        if let Some((authority, deadline)) = &delivery {
+            if let Some(authority) = authority
+                && writer_pipe.permits(&authority.valid, *deadline)
+            {
+                writer_pipe.gate = Some(WriteGate {
+                    valid: authority.valid.clone(),
+                    deadline: *deadline,
+                    epoch: authority.lease.clone(),
+                });
+            } else if authority.is_some() || response.body.is_ok() {
+                response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
+            }
+        }
+        let written = writer.send(&response).is_ok();
+        let blocked = writer.get_mut().blocked;
+        writer.get_mut().gate = None;
+        if blocked {
+            response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
+            let _ = writer.send(&response);
+        }
+        if let Some((Some(authority), _)) = delivery {
+            authority.complete(written && response.body.is_ok());
+        }
+        if !written {
             break;
         }
     }
@@ -322,41 +430,52 @@ fn dispatch(
     tx: &Sender<Request>,
     wake: &Wake,
     pipe: &PipeServer,
-) -> Response {
+) -> (Response, Option<(Option<AuthorizedReply>, Instant)>) {
     let deadline = Instant::now() + REPLY_TIMEOUT;
     let (reply, rx) = mpsc::channel();
-    let body = if tx
+    let failure = |message| ReplyEnvelope {
+        body: Err(ErrorObject::runtime(message)),
+        authority: None,
+    };
+    let envelope = if tx
         .send(Request {
             call,
             connection,
             deadline,
-            reply,
+            reply: ReplySender::Bridge(reply),
         })
         .is_ok()
     {
         wake();
         loop {
             if stop.load(Ordering::Acquire) || !pipe.client_connected() {
-                break Err(ErrorObject::runtime(BRIDGE_OFF));
+                break failure(BRIDGE_OFF);
             }
             if Instant::now() >= deadline {
-                break Err(ErrorObject::runtime(
-                    "Purge timed out waiting for the scan or consent.",
-                ));
+                eprintln!(
+                    "Purge: outside-client request timed out waiting for the scan or consent"
+                );
+                break failure(BRIDGE_OFF);
             }
             match rx.recv_timeout(POLL) {
                 Ok(body) => break body,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break Err(ErrorObject::runtime(BRIDGE_OFF));
+                    break failure(BRIDGE_OFF);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
     } else {
-        Err(ErrorObject::runtime(BRIDGE_OFF))
+        failure(BRIDGE_OFF)
     };
     wake();
-    Response { id: Some(id), body }
+    (
+        Response {
+            id: Some(id),
+            body: envelope.body,
+        },
+        Some((envelope.authority, deadline)),
+    )
 }
 
 pub fn config() -> Option<String> {
@@ -372,10 +491,12 @@ pub fn config() -> Option<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use purge_rpc::assist::bridge_unhex;
+    use purge_rpc::assist::{BRIDGE_FILE, bridge_unhex};
     use purge_rpc::frame::{RequestLine, ServerMessage, parse_server_line};
     use std::fs::OpenOptions;
     use std::io::BufRead;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
 
     pub(crate) const WAIT: Duration = Duration::from_secs(5);
 
@@ -396,7 +517,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn host(&self) -> Host {
-            Host::start(self.outbox().parent().unwrap(), Arc::new(|| {})).unwrap()
+            Host::start(self.store().assistant_directory().unwrap(), Arc::new(|| {})).unwrap()
+        }
+
+        pub(crate) fn store(&self) -> crate::prefs::Store {
+            crate::prefs::Store::at(self.0.join("Purge").join("ui-settings.ini"))
         }
 
         pub(crate) fn replace_secret(&self) {
@@ -476,12 +601,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn revoked_authorization_blocks_scan_replies_and_errors_without_an_audit_receipt() {
+        let profile = Profile::new();
+        let host = profile.host();
+        let mut mcp = McpSession::start(&profile);
+        let replies = [
+            Ok(json!({"scans": []})),
+            Err(ErrorObject::runtime("scan-specific failure")),
+        ];
+        for (id, response) in (1..).zip(replies) {
+            mcp.tool(id, "list_scans", json!({}));
+            let request = host.requests.recv_timeout(WAIT).unwrap();
+            request.respond_audited(
+                response,
+                Some(AuthorizedReply {
+                    lease: None,
+                    audit: None,
+                    valid: Arc::new(AtomicBool::new(false)),
+                }),
+            );
+            let reply = mcp.reply();
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+        }
+    }
+
+    #[test]
+    fn a_same_directory_restore_to_off_blocks_an_authorized_reply_at_the_pipe_write() {
+        use purge_ui_model::assist::{AssistMode, AssistSettings};
+
+        let profile = Profile::new();
+        let store = profile.store();
+        let mut on = AssistSettings::new();
+        on.set_mode(AssistMode::OutsideClient);
+        on.on_consent(true);
+        store.save_assistant(&on).unwrap();
+        let host = profile.host();
+        let mut mcp = McpSession::start(&profile);
+        mcp.tool(1, "list_scans", json!({}));
+        let request = host.requests.recv_timeout(WAIT).unwrap();
+        let lease = store.assistant_lock(false).unwrap();
+        let expected = lease.read().unwrap().outside_epoch();
+        let restore = profile
+            .outbox()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("assistant-settings.json");
+        fs::write(restore, br#"{"mode":"Off"}"#).unwrap();
+        request.respond_audited(
+            Ok(json!({"scans": [{"rev": 42}]})),
+            Some(AuthorizedReply {
+                lease: Some(Arc::new(AuthorizedEpoch { lease, expected })),
+                audit: None,
+                valid: Arc::new(AtomicBool::new(true)),
+            }),
+        );
+        let reply = mcp.reply();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+        assert!(reply["result"]["structuredContent"].is_null());
+    }
+
+    #[test]
     fn local_pipe_routes_a_view_to_the_window_and_delivers_its_refusal() {
         let dir = std::env::temp_dir().join(format!(
             "purge-mcp-bridge-test-{:016x}",
             purge_win::os::random_u64().unwrap()
         ));
-        let host = Host::start(&dir, Arc::new(|| {})).unwrap();
+        let root = crate::prefs::Store::at(dir.join("ui-settings.ini"))
+            .assistant_directory()
+            .unwrap();
+        let host = Host::start(root.clone(), Arc::new(|| {})).unwrap();
+        let dir = dir.join("assistant");
         let path: Value =
             serde_json::from_slice(&fs::read(dir.join(BRIDGE_FILE)).unwrap()).unwrap();
         let secret = bridge_unhex(path["secret"].as_str().unwrap()).unwrap();
@@ -496,7 +689,7 @@ pub(crate) mod tests {
         assert!(sd.aces()[0].is_allow());
         assert_eq!(sd.aces()[0].sid.as_deref(), Some(sid.as_str()));
         assert!(
-            Announcement::claim(&dir).is_err(),
+            Announcement::claim(root.clone()).is_err(),
             "startup respects the live lease"
         );
         let file = OpenOptions::new()
@@ -569,9 +762,17 @@ pub(crate) mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         drop(host);
+        let deadline = Instant::now() + WAIT;
+        while dir.join(BRIDGE_FILE).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "bridge did not remove its announcement"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!dir.join(BRIDGE_FILE).exists());
         fs::write(dir.join(BRIDGE_FILE), "stale").unwrap();
-        drop(Announcement::claim(&dir).unwrap());
+        drop(Announcement::claim(root).unwrap());
         assert!(!dir.join(BRIDGE_FILE).exists());
         fs::remove_file(dir.join("bridge.lock")).unwrap();
         fs::remove_dir(dir).unwrap();

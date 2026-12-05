@@ -168,6 +168,9 @@ impl OpenAi {
 }
 
 impl Provider for OpenAi {
+    fn key(&self) -> Option<&Secret> {
+        self.key.as_ref()
+    }
     fn service(&self) -> String {
         self.endpoint.address()
     }
@@ -232,11 +235,11 @@ impl Provider for OpenAi {
             Some("length") => return Err(Failure::BadAnswer("the answer was cut off".into())),
             _ => {}
         }
-        message
+        let content = message
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| Failure::BadAnswer("the answer has no content".into()))
+            .ok_or_else(|| Failure::BadAnswer("the answer has no content".into()))?;
+        Ok(content.to_owned())
     }
 
     fn models(&self, run: &Run<'_>) -> Result<Vec<String>, Failure> {
@@ -245,7 +248,7 @@ impl Provider for OpenAi {
             &Request {
                 method: Method::Get,
                 endpoint: &self.endpoint,
-                path: "/models",
+                path: crate::CatalogueRoute::OpenAi.path(),
                 headers: &headers,
                 body: &[],
             },
@@ -258,7 +261,11 @@ impl Provider for OpenAi {
             .and_then(Value::as_array)
             .ok_or_else(|| Failure::BadAnswer("the model list has no data".into()))?;
         Ok(model_list(list.iter().filter_map(|m| {
-            m.get("id").and_then(Value::as_str).map(str::to_owned)
+            let id = m.get("id")?.as_str()?;
+            self.key
+                .as_ref()
+                .is_none_or(|key| !id.contains(key.expose()))
+                .then(|| id.to_owned())
         })))
     }
 }

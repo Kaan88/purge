@@ -18,7 +18,7 @@ use purge_ui_model::leftovers::{GroupKind, LeftoverItem, LeftoversPhase, text as
 
 use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
-use crate::ui::{Id, Role, id};
+use crate::ui::{BUTTON_H, Id, Role, id};
 
 const LIST: Id = Id("ProgramList", 0);
 
@@ -5409,7 +5409,7 @@ fn appearance_steps() -> Vec<Step> {
             },
             check: |app| {
                 has(app, "CardAssistant")?;
-                has(app, "OpenOutboxButton")?;
+                has(app, "AssistServiceBox")?;
                 want(
                     app.ctl(crate::screens::section_id(
                         crate::screens::ASSISTANT_SECTION,
@@ -5448,7 +5448,6 @@ fn appearance_steps() -> Vec<Step> {
                     privacy == "Privacy",
                     format!("the next caption reads {privacy:?}"),
                 )?;
-                has(app, "SendNothing")?;
                 // The link's section stays current, though the next section's title is near.
                 want(
                     app.ctl(crate::screens::section_id(
@@ -8614,9 +8613,9 @@ fn assist_steps() -> Vec<Step> {
     const QUESTION: &str = "why keep these?";
 
     fn assist_click<const N: usize>(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
-        const CONTROLS: [&str; 11] = [
+        const CONTROLS: [&str; 9] = [
             "SettingsSection",
-            "AssistModeLocal",
+            "AssistServiceBox",
             "AssistantToggle",
             "AssistReviewButton",
             "DialogPrimaryButton",
@@ -8624,8 +8623,6 @@ fn assist_steps() -> Vec<Step> {
             "DialogCloseButton",
             "AssistOutboxLink",
             "AssistModeOff",
-            "AssistModeOnline",
-            "AssistTestButton",
         ];
         // The first is the Settings index's "Assistant & privacy" (`screens::SECTIONS`).
         let control = if N == 0 {
@@ -8638,24 +8635,32 @@ fn assist_steps() -> Vec<Step> {
 
     fn preview(app: &PurgeApp) -> Result<String, String> {
         let a = &app.model.assist;
-        let Some(crate::link::assist::Dialog::Preview { body, destination }) = &a.dialog else {
+        let Some(crate::link::assist::Dialog::Preview {
+            body, destination, ..
+        }) = &a.dialog
+        else {
             return Err(format!("No preview; {}", a.pane.state_text(&a.settings)));
         };
-        let shown = app
-            .ctl(id("AssistPreviewText"))
-            .ok_or("No exact text control")?;
-        want(
-            shown.label.as_bytes() == body.as_bytes(),
-            "preview must expose the exact UTF-8 body",
-        )?;
+        if app.view.assist.show_exact {
+            let shown = app
+                .ctl(id("AssistPreviewText"))
+                .ok_or("No exact text control")?;
+            want(
+                shown.label.as_bytes() == body.as_bytes(),
+                "preview exposes exact UTF-8 bytes",
+            )?;
+        }
         want(
             body.contains("purge.agent-view/1") && !body.contains("c-5a5a"),
             "only the redacted view",
         )?;
         want(
-            label_of(app, "AssistDestination") == format!("Address: {}", destination.address),
-            "the preview shows the whole service address separately",
+            label_of(app, "AssistDestination").contains(&destination.address),
+            "whole service address is shown",
         )?;
+        has(app, "AssistPreviewTask")?;
+        has(app, "AssistIncluded")?;
+        has(app, "AssistPreviewSize")?;
         Ok(format!("{} exact bytes", body.len()))
     }
 
@@ -8678,6 +8683,24 @@ fn assist_steps() -> Vec<Step> {
             .ok_or_else(|| "no question field".into())
     }
 
+    fn contrast(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, on: bool) {
+        app.hc_forced = Some(on);
+        app.event(cx, Event::Contrast(on));
+    }
+
+    fn focus_is(app: &PurgeApp, control: Id) -> Result<(), String> {
+        want(
+            app.focus.is_focused(control),
+            format!("expected keyboard focus on {}", control.0),
+        )
+    }
+
+    fn address(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, value: &str) {
+        app.click(cx, id("AssistAddressField"));
+        app.press_key(cx, KeyName::Char('a'), CTRL);
+        app.type_text(cx, value);
+    }
+
     vec![
         Step {
             name: "assist-settings",
@@ -8694,40 +8717,221 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "assist-enable-local",
+            name: "assist-provider-picker",
             act: assist_click::<1>,
+            check: |app| {
+                has(app, "AssistPickerQuery")?;
+                has_id(app, Id("AssistProvider", 0))?;
+                focus_is(app, id("AssistPickerQuery"))?;
+                Ok("one grouped provider picker with initial keyboard focus".into())
+            },
+            settle: 330,
+            early: false,
+        },
+        Step {
+            name: "assist-provider-filter-contrast",
+            act: |app, cx| {
+                contrast(app, cx, true);
+                app.type_text(cx, "ollama");
+            },
+            check: |app| {
+                want(app.hc, "high contrast")?;
+                has_id(app, Id("AssistProvider", 0))?;
+                want(
+                    app.ctl(Id("AssistProvider", 1)).is_none(),
+                    "provider filter",
+                )?;
+                Ok("keyboard filter finds Ollama".into())
+            },
+            settle: 290,
+            early: false,
+        },
+        Step {
+            name: "assist-open-editor",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Tab, NONE);
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
             check: |app| {
                 has(app, "AssistAddressField")?;
                 want(
-                    app.model.assist.settings.mode() == AssistMode::Local,
-                    "Local model enabled",
+                    app.model.assist.settings.endpoints().is_empty(),
+                    "setup has not saved a service",
                 )?;
-                Ok("Local model".into())
+                Ok("Ollama is an unsaved draft".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-local-model-approval",
+            act: |app, cx| {
+                app.click(cx, id("AssistLoadModels"));
+            },
+            check: |app| {
+                want(
+                    label_of(app, "AssistDestination").contains("127.0.0.1:11434/api/tags")
+                        && label_of(app, "AssistTestPreview").contains("empty (0 bytes)")
+                        && label_of(app, "AssistCatalogueKey")
+                            == purge_ui_model::assist::text::CATALOGUE_NO_KEY,
+                    "the loopback catalogue discloses its destination, empty body and no key",
+                )?;
+                Ok("loopback discovery awaits approval".into())
             },
             settle: 450,
             early: false,
         },
         Step {
-            name: "assist-enter-model",
+            name: "assist-models-loaded",
+            act: assist_click::<4>,
+            check: |app| {
+                use crate::link::assist::Catalogue;
+                want(
+                    matches!(&app.model.assist.catalogue, Catalogue::Loaded(models) if models.len() == 2),
+                    "two canned models returned",
+                )?;
+                has(app, "AssistModelBox")?;
+                Ok("draft catalogue loaded with no network".into())
+            },
+            settle: 650,
+            early: true,
+        },
+        Step {
+            name: "assist-model-picker",
             act: |app, cx| {
                 app.click(cx, id("AssistModelBox"));
-                app.type_text(cx, "fake-model");
+                app.press_key(cx, KeyName::Down, NONE);
+            },
+            check: |app| {
+                focus_is(app, id("AssistModelBox"))?;
+                want(
+                    app.view.assist.model_combo.is_open()
+                        && app.view.assist.model_combo.shown() == [0, 1],
+                    "the toolkit combo has both models",
+                )?;
+                Ok("model catalogue is keyboard reachable".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-filter-loaded-models",
+            act: |app, cx| {
+                app.type_text(cx, "qwen");
+            },
+            check: |app| {
+                want(
+                    app.view.assist.model_combo.shown() == [1],
+                    "filter removes llama3",
+                )?;
+                Ok("one matching model".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-choose-loaded-model",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Down, NONE);
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
-                let ready = app
-                    .model
-                    .assist
-                    .settings
-                    .ready()
-                    .ok_or("No local model selected")?;
                 want(
-                    ready.endpoint.is_some_and(|e| e.model == "fake-model"),
-                    "saved model field input",
+                    app.view.assist.text(crate::screens::assist::MODEL) == "qwen2.5",
+                    "filtered model chosen",
                 )?;
-                Ok("local fake-model saved".into())
+                want(
+                    matches!(&app.model.assist.catalogue, crate::link::assist::Catalogue::Loaded(models) if models.len() == 2),
+                    "choosing a model preserves the catalogue",
+                )?;
+                Ok("qwen2.5 selected in the draft".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-timeout-approval",
+            act: |app, cx| {
+                address(app, cx, "http://127.0.0.1:11435");
+                app.click(cx, id("AssistLoadModels"));
+            },
+            check: |app| {
+                want(
+                    label_of(app, "AssistDestination").contains("127.0.0.1:11435"),
+                    "the edited destination is shown",
+                )?;
+                Ok("timeout scenario awaits approval".into())
             },
             settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-models-failed",
+            act: assist_click::<4>,
+            check: |app| {
+                use crate::link::assist::Catalogue;
+                want(
+                    matches!(&app.model.assist.catalogue, Catalogue::Failed(message) if message.contains("timed out")),
+                    "timeout is shown",
+                )?;
+                Ok(label_of(app, "AssistCatalogueState"))
+            },
+            settle: 650,
+            early: true,
+        },
+        Step {
+            name: "assist-empty-approval",
+            act: |app, cx| {
+                address(app, cx, "http://127.0.0.1:11436");
+                app.click(cx, id("AssistLoadModels"));
+            },
+            check: |app| {
+                want(
+                    label_of(app, "AssistDestination").contains("127.0.0.1:11436"),
+                    "the edited destination is shown",
+                )?;
+                Ok("empty-list scenario awaits approval".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-models-empty",
+            act: assist_click::<4>,
+            check: |app| {
+                use crate::link::assist::Catalogue;
+                want(
+                    matches!(&app.model.assist.catalogue, Catalogue::Loaded(models) if models.is_empty()),
+                    "empty catalogue has its own state",
+                )?;
+                Ok(label_of(app, "AssistCatalogueState"))
+            },
+            settle: 650,
+            early: true,
+        },
+        Step {
+            name: "assist-save-and-use",
+            act: |app, cx| {
+                address(app, cx, "http://127.0.0.1:11434");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let a = &app.model.assist;
+                let endpoint = a
+                    .ready()
+                    .and_then(|r| r.endpoint)
+                    .ok_or("service not ready")?;
+                want(
+                    a.editor.is_none()
+                        && a.settings.mode() == AssistMode::Local
+                        && endpoint.model == "qwen2.5"
+                        && a.settings.endpoints().len() == 1,
+                    "one save made the service active",
+                )?;
+                has(app, "AssistActiveService")?;
+                Ok("saved and activated Ollama in one step".into())
+            },
+            settle: 400,
             early: false,
         },
         to_programs("assist-programs"),
@@ -8741,9 +8945,27 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-program-needs-scan",
+            act: |app, _| {
+                app.focus.focus(id("AssistProgramScan"));
+                app.focus.key_used();
+            },
+            check: |app| {
+                has(app, "AskTitle")?;
+                has(app, "AssistProgramScan")?;
+                want(
+                    app.hc && label_of(app, "AskLine").contains("needs a leftover scan"),
+                    "scan prerequisite",
+                )?;
+                Ok("no inventory data can be shared from Programs".into())
+            },
+            settle: 420,
+            early: false,
+        },
+        Step {
             name: "assist-scan-uninstall",
             act: |app, cx| {
-                app.click(cx, id("DUninstallButton"));
+                app.activate(cx, id("DUninstallButton"));
             },
             check: uninstall_asked,
             settle: 2500,
@@ -8794,8 +9016,157 @@ fn assist_steps() -> Vec<Step> {
             early: true,
         },
         Step {
+            name: "assist-program-current-scan",
+            act: |app, cx| {
+                app.go(Page::Programs);
+                app.focus.focus(id("AskWriteButton"));
+                cx.request_redraw_all();
+            },
+            check: |app| {
+                has(app, "AskWriteButton")?;
+                want(
+                    label_of(app, "AskLine").contains("Open scan of 7-Zip"),
+                    "matches the exact open scan",
+                )?;
+                Ok("Programs finds 7-Zip's open review".into())
+            },
+            settle: 520,
+            early: false,
+        },
+        Step {
+            name: "assist-program-inline",
+            act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
+            check: |app| {
+                has(app, "AssistPromptField")?;
+                has(app, "AssistSendButton")?;
+                Ok("program composer opens inline".into())
+            },
+            settle: 420,
+            early: false,
+        },
+        Step {
+            name: "assist-program-request",
+            act: |app, cx| {
+                app.focus.focus(id("AssistPromptField"));
+                app.type_text(cx, "what would i keep?");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                preview(app)?;
+                want(
+                    label_of(app, "AssistPreviewQuestion") == "what would i keep?"
+                        && outbox_count(app) == 0,
+                    "verbatim question awaits approval",
+                )?;
+                Ok("inline Program request prepares the matching scan".into())
+            },
+            settle: 850,
+            early: true,
+        },
+        Step {
+            name: "assist-program-back-to-edit",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none() && outbox_count(app) == 0,
+                    "Escape sends nothing",
+                )?;
+                Ok("request remains a draft".into())
+            },
+            settle: 330,
+            early: false,
+        },
+        Step {
+            name: "assist-return-to-leftovers",
+            act: |app, _| app.go(Page::Leftovers),
+            check: |app| {
+                reviewing(app)?;
+                Ok("same review after cancelling the program question".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-item-entry",
+            act: |app, cx| {
+                if app.ctl(id("AssistEvidenceTab")).is_some() {
+                    app.activate(cx, id("AssistEvidenceTab"));
+                }
+                if let Some(crate::ui::Key::Candidate(candidate)) = app
+                    .ctls
+                    .iter()
+                    .find(|c| c.id.0 == "ItemTick" && c.role == Role::Check(Some(true)))
+                    .and_then(|c| c.key.as_ref())
+                    .cloned()
+                {
+                    let req = app.model.flow.leftovers.select(candidate);
+                    app.model.flow.ltake(req);
+                    app.pump(cx);
+                }
+                app.focus.focus(id("DAskButton"));
+                app.focus.key_used();
+            },
+            check: |app| {
+                has(app, "DAskButton")?;
+                Ok(label_of(app, "AssistItemHeading"))
+            },
+            settle: 560,
+            early: false,
+        },
+        Step {
+            name: "assist-item-inline",
+            act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
+            check: |app| {
+                has(app, "AssistItemQuestion")?;
+                want(
+                    label_of(app, "AssistItemScope").contains("shares this scan"),
+                    "item membership and scan scope",
+                )?;
+                Ok("item question is beside the evidence".into())
+            },
+            settle: 950,
+            early: true,
+        },
+        Step {
+            name: "assist-item-approval",
+            act: |app, cx| {
+                app.focus.focus(id("AssistItemQuestion"));
+                app.type_text(cx, "what is this?");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                preview(app)?;
+                want(
+                    label_of(app, "AssistPreviewQuestion").ends_with("what is this?"),
+                    "item question appears before the exact body",
+                )?;
+                Ok("item question awaits review".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-item-approval-cancel",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none() && outbox_count(app) == 0,
+                    "cancel leaves nothing sent",
+                )?;
+                Ok("item draft and review retained".into())
+            },
+            settle: 340,
+            early: false,
+        },
+        Step {
             name: "assist-pane",
-            act: assist_click::<2>,
+            act: |app, cx| {
+                if app.model.assist.open {
+                    app.activate(cx, id("AssistResultsTab"));
+                } else {
+                    assist_click::<2>(app, cx);
+                }
+            },
             check: |app| {
                 has(app, "AssistantPane")?;
                 want(
@@ -8812,6 +9183,15 @@ fn assist_steps() -> Vec<Step> {
             act: assist_click::<3>,
             check: preview,
             settle: 1550,
+            early: false,
+        },
+        Step {
+            name: "assist-exact-body",
+            act: |app, cx| {
+                app.click(cx, id("AssistViewBody"));
+            },
+            check: preview,
+            settle: 500,
             early: false,
         },
         Step {
@@ -8862,17 +9242,33 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "assist-tick-again",
-            act: |app, cx| {
+            name: "assist-reveal-tick-again",
+            act: |app, _| {
                 if let Some(control) = app
                     .ctls
                     .iter()
                     .find(|c| c.id.0 == "AssistRetick")
                     .map(|c| c.id)
                 {
-                    app.click(cx, control);
+                    app.focus.focus(control);
+                    app.focus.key_used();
                 }
             },
+            check: |app| {
+                want(
+                    app.ctls
+                        .iter()
+                        .any(|c| c.id.0 == "AssistRetick" && c.rect.h >= BUTTON_H - 1.0),
+                    "the entire warning action is visible",
+                )?;
+                Ok("keyboard reveals the warning action".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-tick-again",
+            act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
             check: |app| {
                 let item = app
                     .model
@@ -8938,6 +9334,7 @@ fn assist_steps() -> Vec<Step> {
             name: "assist-question",
             act: |app, cx| {
                 app.click(cx, id("AssistPromptField"));
+                app.press_key(cx, KeyName::Char('a'), CTRL);
                 app.type_text(cx, QUESTION);
                 app.press_key(cx, KeyName::Enter, NONE);
             },
@@ -8969,17 +9366,30 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "assist-preview-not-armed",
+            name: "assist-open-unarmed-preview",
             act: |app, cx| {
                 app.click(cx, id("AssistPromptField"));
                 app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: preview,
+            settle: 100,
+            early: false,
+        },
+        Step {
+            name: "assist-preview-not-armed",
+            act: |app, cx| {
+                if !app
+                    .ctl(id("DialogPrimaryButton"))
+                    .is_some_and(|button| button.disabled)
+                {
+                    app.note = "approval was already armed or missing".into();
+                }
                 app.activate(cx, id("DialogPrimaryButton"));
             },
             check: |app| {
                 preview(app)?;
                 want(
-                    app.ctl(id("DialogPrimaryButton"))
-                        .is_some_and(|c| c.disabled)
+                    app.note != "approval was already armed or missing"
                         && outbox_count(app) == 2
                         && question_field(app)? == QUESTION,
                     "an early Send leaves the question and outbox as they were",
@@ -9013,8 +9423,8 @@ fn assist_steps() -> Vec<Step> {
                     "the scan stays available",
                 )?;
                 want(
-                    question_field(app)?.is_empty(),
-                    "Send clears the submitted question",
+                    question_field(app)? == QUESTION,
+                    "an offline request keeps its draft",
                 )?;
                 Ok(a.pane.state_text(&a.settings))
             },
@@ -9029,6 +9439,15 @@ fn assist_steps() -> Vec<Step> {
                 want(
                     app.model.assist.entries.len() == 3,
                     "three attempted requests recorded",
+                )?;
+                let outcomes = app.model.assist.entries.iter().map(|entry| entry.outcome);
+                want(
+                    outcomes.eq([
+                        Some(purge_assist::Delivery::Offline),
+                        Some(purge_assist::Delivery::Answered),
+                        Some(purge_assist::Delivery::Answered),
+                    ]),
+                    "the request history keeps each attempt's outcome",
                 )?;
                 Ok("three entries".into())
             },
@@ -9093,232 +9512,212 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "assist-online-consent",
+            name: "assist-normal-provider-picker",
             act: |app, cx| {
-                assist_click::<9>(app, cx);
-                app.activate(cx, id("DialogPrimaryButton"));
+                contrast(app, cx, false);
+                app.click(cx, id("AssistServiceBox"));
             },
             check: |app| {
-                let title = label_of(app, "DialogTitle");
-                want(
-                    label_of(app, "AssistDestination") == "Address: https://api.anthropic.com"
-                        && app.model.assist.settings.mode() == AssistMode::Off
-                        && app
-                            .ctl(id("DialogPrimaryButton"))
-                            .is_some_and(|c| c.disabled),
-                    format!("mode stays Off during consent: {title}"),
-                )?;
-                Ok(title)
+                want(!app.hc, "normal palette")?;
+                has(app, "AssistPickerQuery")?;
+                Ok("provider picker in the normal palette".into())
             },
-            settle: 100,
+            settle: 320,
             early: false,
         },
         Step {
-            name: "assist-no-consent",
-            act: assist_click::<6>,
+            name: "assist-online-provider-filter",
+            act: |app, cx| {
+                app.type_text(cx, "openai");
+            },
+            check: |app| {
+                has_id(app, Id("AssistProvider", 3))?;
+                Ok("OpenAI appears in the filtered list".into())
+            },
+            settle: 280,
+            early: false,
+        },
+        Step {
+            name: "assist-online-editor",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Tab, NONE);
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                has(app, "AssistKeyField")?;
+                want(
+                    app.model.assist.settings.mode() == AssistMode::Off,
+                    "draft leaves mode Off",
+                )?;
+                Ok("compatible service draft; no credentials entered".into())
+            },
+            settle: 360,
+            early: false,
+        },
+        Step {
+            name: "assist-address-clears-draft-key",
+            act: |app, cx| {
+                app.click(cx, id("AssistKeyField"));
+                app.type_text(cx, "sample-key-fixture");
+                app.click(cx, id("AssistAddressField"));
+                app.press_key(cx, KeyName::End, NONE);
+                app.type_text(cx, "/alternate");
+            },
             check: |app| {
                 want(
-                    app.model.assist.settings.mode() == AssistMode::Off && outbox_count(app) == 3,
-                    "Not now leaves the mode off",
+                    app.view.assist.text(crate::screens::assist::KEY).is_empty()
+                        && app.model.assist.message.as_deref()
+                            == Some(purge_ui_model::assist::text::DRAFT_KEY_CLEARED),
+                    "changing the address clears the key and explains why",
                 )?;
-                Ok("Off; no new sends".into())
+                Ok("draft key cleared".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-address-undo-keeps-key-cleared",
+            act: |app, cx| app.press_key(cx, KeyName::Char('z'), CTRL),
+            check: |app| {
+                want(
+                    app.view.assist.text(crate::screens::assist::ADDRESS)
+                        == "https://api.openai.com/v1"
+                        && app.view.assist.text(crate::screens::assist::KEY).is_empty(),
+                    "undo restores the address and leaves the key empty",
+                )?;
+                Ok("address restored by Undo".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-model-driven-settings-exit-clears-key",
+            act: |app, cx| {
+                app.click(cx, id("AssistKeyField"));
+                app.type_text(cx, "sample-key-fixture");
+                if !app.view.assist.text(crate::screens::assist::KEY).is_empty() {
+                    app.note = "typed draft key".into();
+                }
+                app.model.page = Page::Programs;
+                app.pump(cx);
+                app.go(Page::Settings);
+                app.model.assist.scroll_to_settings = true;
+                app.view.assist.reveal_settings = false;
+            },
+            check: |app| {
+                want(
+                    app.note == "typed draft key"
+                        && app.view.assist.text(crate::screens::assist::KEY).is_empty(),
+                    "model navigation clears a typed key before Settings returns",
+                )?;
+                Ok("draft key cleared on model navigation".into())
+            },
+            settle: 420,
+            early: false,
+        },
+        Step {
+            name: "assist-discovery-consent",
+            act: |app, cx| app.activate(cx, id("AssistLoadModels")),
+            check: |app| {
+                want(
+                    label_of(app, "AssistTestPreview").contains("empty (0 bytes)"),
+                    "empty model-list body disclosed",
+                )?;
+                want(
+                    label_of(app, "AssistDestination").contains("https://api.openai.com/v1"),
+                    "draft destination disclosed",
+                )?;
+                want(outbox_count(app) == 3, "no request yet")?;
+                Ok("online discovery requires a separate approval".into())
+            },
+            settle: 420,
+            early: false,
+        },
+        Step {
+            name: "assist-discovery-cancel",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                want(
+                    app.model.assist.editor.is_some() && outbox_count(app) == 3,
+                    "draft stays open",
+                )?;
+                Ok("catalogue request cancelled".into())
+            },
+            settle: 260,
+            early: false,
+        },
+        Step {
+            name: "assist-online-consent",
+            act: |app, _| {
+                app.focus.focus(id("AssistModelBox"));
+                app.focus.key_used();
+            },
+            check: |app| {
+                has(app, "AssistModelBox")?;
+                Ok("model ID reachable by keyboard in the online editor".into())
+            },
+            settle: 360,
+            early: false,
+        },
+        Step {
+            name: "assist-online-approval",
+            act: |app, cx| {
+                app.type_text(cx, "sample-model");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    label_of(app, "AssistDestination").contains("https://api.openai.com/v1")
+                        && app.model.assist.settings.mode() == AssistMode::Off,
+                    "active mode still Off",
+                )?;
+                Ok("save requires consent for the online destination".into())
             },
             settle: 450,
             early: false,
         },
         Step {
-            name: "assist-consent-again",
-            act: assist_click::<9>,
+            name: "assist-online-cancel",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                let a = &app.model.assist;
+                want(
+                    a.dialog.is_none()
+                        && a.editor.is_some()
+                        && a.settings.endpoints().len() == 1
+                        && a.settings.mode() == AssistMode::Off,
+                    "cancellation keeps old record and unsaved draft",
+                )?;
+                Ok("previous configuration intact".into())
+            },
+            settle: 270,
+            early: false,
+        },
+        Step {
+            name: "assist-online-reapprove",
+            act: |app, cx| app.activate(cx, id("AssistUse")),
             check: |app| {
                 has(app, "DialogPrimaryButton")?;
-                Ok("asks again".into())
+                Ok("asks again after cancellation".into())
             },
             settle: 450,
             early: false,
         },
         Step {
-            name: "assist-consent-allow",
+            name: "assist-online-save",
             act: assist_click::<4>,
             check: |app| {
                 let a = &app.model.assist;
-                let e = a.settings.active().ok_or("no consented service")?;
                 want(
-                    a.settings.mode() == AssistMode::Online
-                        && a.settings.has_consent(e.id)
+                    a.ready()
+                        .is_some_and(|r| r.reach == purge_ui_model::assist::Reach::Online)
+                        && a.editor.is_none()
                         && outbox_count(app) == 3,
-                    "consent activates that address without sending",
+                    "service activated with no sends",
                 )?;
-                Ok("online address allowed; no new sends".into())
+                Ok("consent saved and service active".into())
             },
-            settle: 450,
-            early: false,
-        },
-        Step {
-            name: "assist-long-destination",
-            act: |app, cx| {
-                let settings = &mut app.model.assist.settings;
-                if let Some(id) = settings.active().map(|e| e.id) {
-                    settings.remove_endpoint(id);
-                }
-                settings.add_custom(
-                    &"Long display name ".repeat(24),
-                    &format!("https://sample.example/v1/{}", "long-segment".repeat(28)),
-                    "sample-model",
-                );
-                app.activate(cx, id("AssistModeOnline"));
-            },
-            check: |app| {
-                let destination = app
-                    .ctl(id("AssistDestination"))
-                    .ok_or("no separate address")?;
-                want(
-                    destination.label
-                        == format!(
-                            "Address: https://sample.example/v1/{}",
-                            "long-segment".repeat(28)
-                        )
-                        && destination.rect.h > 36.0,
-                    "the long address is complete and wraps",
-                )?;
-                Ok(format!(
-                    "{} address-line characters wrap",
-                    destination.label.len()
-                ))
-            },
-            settle: 500,
-            early: false,
-        },
-        Step {
-            name: "assist-long-destination-allow",
-            act: assist_click::<4>,
-            check: |app| {
-                want(
-                    app.model.assist.settings.mode() == AssistMode::Online,
-                    "the wrapped address was allowed",
-                )?;
-                Ok("the online endpoint is ready".into())
-            },
-            settle: 500,
-            early: false,
-        },
-        Step {
-            name: "assist-test-not-armed",
-            act: |app, cx| {
-                assist_click::<10>(app, cx);
-                app.activate(cx, id("DialogPrimaryButton"));
-            },
-            check: |app| {
-                let destination = app
-                    .ctl(id("AssistDestination"))
-                    .ok_or("no model-list destination")?;
-                want(
-                    destination.label
-                        == format!(
-                            "Address: https://sample.example/v1/{}",
-                            "long-segment".repeat(28)
-                        )
-                        && destination.rect.h > 36.0,
-                    "the model-list preview wraps the same address",
-                )?;
-                want(
-                    app.ctl(id("DialogPrimaryButton"))
-                        .is_some_and(|c| c.disabled)
-                        && outbox_count(app) == 3,
-                    "the model-list Send is initially disabled",
-                )?;
-                Ok("whole address shown; no early send".into())
-            },
-            settle: 100,
-            early: false,
-        },
-        Step {
-            name: "assist-test-armed",
-            act: nothing,
-            check: |app| {
-                want(
-                    app.ctl(id("DialogPrimaryButton"))
-                        .is_some_and(|c| !c.disabled)
-                        && outbox_count(app) == 3,
-                    "Send arms without sending on its own",
-                )?;
-                Ok("Send is armed; the outbox is unchanged".into())
-            },
-            settle: 450,
-            early: false,
-        },
-        Step {
-            name: "assist-test-declined",
-            act: assist_click::<6>,
-            check: |app| {
-                want(
-                    app.model.assist.dialog.is_none() && outbox_count(app) == 3,
-                    "declining does not send a test request",
-                )?;
-                Ok("no model-list request sent".into())
-            },
-            settle: 300,
-            early: false,
-        },
-        Step {
-            name: "assist-outside-consent",
-            act: |app, cx| app.activate(cx, id("AssistModeClient")),
-            check: |app| {
-                has(app, "DialogPrimaryButton")?;
-                want(
-                    app.ctl(id("DialogTitle"))
-                        .is_some_and(|c| c.label == "Send leftover lists to the outside client?"),
-                    "outside client has its own consent dialog",
-                )?;
-                Ok("asked before enabling outside client mode".into())
-            },
-            settle: 450,
-            early: false,
-        },
-        Step {
-            name: "assist-outside-declined",
-            act: assist_click::<6>,
-            check: |app| {
-                want(
-                    app.model.assist.dialog.is_none()
-                        && app.model.assist.settings.mode() == AssistMode::Online,
-                    "declining settles consent and keeps the previous mode",
-                )?;
-                Ok("outside client declined".into())
-            },
-            settle: 200,
-            early: false,
-        },
-        Step {
-            name: "assist-outside-allow",
-            act: |app, cx| app.activate(cx, id("AssistModeClient")),
-            check: |app| {
-                has(app, "DialogPrimaryButton")?;
-                Ok("asked again after declining".into())
-            },
-            settle: 450,
-            early: false,
-        },
-        Step {
-            name: "assist-outside-settings",
-            act: assist_click::<4>,
-            check: |app| {
-                want(
-                    app.model.assist.settings.mode() == AssistMode::OutsideClient,
-                    "Allow enabled outside client mode",
-                )?;
-                has(app, "CopyMcpConfigButton")?;
-                want(
-                    app.ctl(id("McpStatusText"))
-                        .is_some_and(|c| c.label == "No client connected"),
-                    "outside client connection status is shown",
-                )?;
-                want(
-                    outbox_count(app) == 3,
-                    "changing mode did not share a leftover list",
-                )?;
-                Ok("copy control and disconnected status".into())
-            },
-            settle: 300,
+            settle: 350,
             early: false,
         },
     ]

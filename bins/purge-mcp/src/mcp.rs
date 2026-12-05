@@ -26,7 +26,7 @@ const TOOLS: [(&str, Method, &str); 5] = [
     (
         "list_scans",
         Method::BridgeScans,
-        "List scans available in Purge.",
+        "List scans available in Purge. Approval required is a placeholder for the current scan. Pass its scan_id to get_leftovers to ask for access.",
     ),
     (
         "get_leftovers",

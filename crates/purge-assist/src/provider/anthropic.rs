@@ -59,7 +59,7 @@ impl Effort {
 pub(crate) struct Anthropic {
     pub endpoint: Endpoint,
     pub model: String,
-    pub key: Secret,
+    pub key: Option<Secret>,
     pub effort: Effort,
 }
 
@@ -70,6 +70,9 @@ impl Anthropic {
 }
 
 impl Provider for Anthropic {
+    fn key(&self) -> Option<&Secret> {
+        self.key.as_ref()
+    }
     fn service(&self) -> String {
         self.endpoint.address()
     }
@@ -102,15 +105,10 @@ impl Provider for Anthropic {
     }
 
     fn send(&self, body: &str, run: &Run<'_>) -> Result<String, Failure> {
+        let key = self.key.as_ref().ok_or(Failure::KeyMissing)?;
         let mut headers = vec![
             ("Content-Type", Header::Plain("application/json")),
-            (
-                "x-api-key",
-                Header::Key {
-                    prefix: "",
-                    key: &self.key,
-                },
-            ),
+            ("x-api-key", Header::Key { prefix: "", key }),
             ("anthropic-version", Header::Plain(ANTHROPIC_VERSION)),
         ];
         if self.fallbacks() {
@@ -127,7 +125,7 @@ impl Provider for Anthropic {
             run.cancel,
             run.deadline,
         )?;
-        let value = json_body(&ok(resp, Some(&self.key))?)?;
+        let value = json_body(&ok(resp, Some(key))?)?;
         match value.get("stop_reason").and_then(Value::as_str) {
             Some("refusal") => return Err(Failure::Declined),
             Some("max_tokens") => return Err(Failure::BadAnswer("the answer was cut off".into())),
@@ -155,34 +153,30 @@ impl Provider for Anthropic {
     }
 
     fn models(&self, run: &Run<'_>) -> Result<Vec<String>, Failure> {
+        let key = self.key.as_ref().ok_or(Failure::KeyMissing)?;
         let headers = [
-            (
-                "x-api-key",
-                Header::Key {
-                    prefix: "",
-                    key: &self.key,
-                },
-            ),
+            ("x-api-key", Header::Key { prefix: "", key }),
             ("anthropic-version", Header::Plain(ANTHROPIC_VERSION)),
         ];
         let resp = http::send(
             &Request {
                 method: Method::Get,
                 endpoint: &self.endpoint,
-                path: "/v1/models?limit=1000",
+                path: crate::CatalogueRoute::Anthropic.path(),
                 headers: &headers,
                 body: &[],
             },
             run.cancel,
             run.deadline,
         )?;
-        let value = json_body(&ok(resp, Some(&self.key))?)?;
+        let value = json_body(&ok(resp, Some(key))?)?;
         let list = value
             .get("data")
             .and_then(Value::as_array)
             .ok_or_else(|| Failure::BadAnswer("the model list has no data".into()))?;
         Ok(model_list(list.iter().filter_map(|m| {
-            m.get("id").and_then(Value::as_str).map(str::to_owned)
+            let id = m.get("id")?.as_str()?;
+            (!id.contains(key.expose())).then(|| id.to_owned())
         })))
     }
 }

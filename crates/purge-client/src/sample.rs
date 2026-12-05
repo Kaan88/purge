@@ -462,6 +462,8 @@ impl Engine for SampleEngine {
 pub fn agent_view(
     scan: purge_rpc::methods::ScanId,
     rev: u32,
+    program: &str,
+    omitted: usize,
     first: &purge_rpc::methods::CandidateRow,
     second: &purge_rpc::methods::CandidateRow,
 ) -> Result<purge_rpc::assist::AgentViewResult, crate::ClientError> {
@@ -477,9 +479,9 @@ pub fn agent_view(
     serde_json::from_value(serde_json::json!({
         "view": {
             "schema": "purge.agent-view/1", "scan_id": scan, "rev": rev,
-            "app": {"name": {"text": "SampleApp"}, "installer": "Inno"},
-            "items": [item("i1", "SampleApp Settings", first), item("i2", "SampleApp Data", second)],
-            "kept": [], "omitted": 0
+            "app": {"name": {"text": program}, "installer": "Inno"},
+            "items": [item("i1", format!("{program} Settings"), first), item("i2", format!("{program} Data"), second)],
+            "kept": [], "omitted": omitted
         },
         "refs": [first.candidate_id, second.candidate_id]
     }))

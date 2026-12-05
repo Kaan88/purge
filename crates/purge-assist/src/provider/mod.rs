@@ -60,8 +60,8 @@ pub enum ProviderConfig {
         endpoint: Endpoint,
         /// The model ([`DEFAULT_ANTHROPIC_MODEL`] unless the user picked another).
         model: String,
-        /// The key, sent as `x-api-key`.
-        key: Secret,
+        /// The key, sent as `x-api-key`. An unkeyed provider can only prepare requests.
+        key: Option<Secret>,
         /// The effort, always sent.
         effort: Effort,
     },
@@ -132,6 +132,9 @@ pub(crate) struct Run<'a> {
 /// One provider. Private: [`crate::Assistant`] is the only caller, and it writes the outbox before
 /// [`Provider::send`].
 pub(crate) trait Provider: Send + Sync + fmt::Debug {
+    fn key(&self) -> Option<&Secret> {
+        None
+    }
     /// The address consent and the outbox name (`https://api.anthropic.com`, `cli:claude:<path>`).
     fn service(&self) -> String;
     /// The model's name ("default" when a CLI picks its own).

@@ -50,10 +50,32 @@ use purge_model::agent::AgentView;
 
 pub use check::{Answer, DropWhy, Dropped, check_answer};
 pub use cred::{
-    CredError, KEY_PREFIX, MAX_KEY_CHARS, Secret, key_name, read_key, remove_key, save_key,
+    CredError, KEY_PREFIX, MAX_KEY_CHARS, Secret, key_name, key_names, key_namespace, read_key,
+    remove_key, save_key,
 };
 pub use http::{Endpoint, EndpointError, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
-pub use outbox::{MAX_OUTBOX_BYTES, Outbox, OutboxEntry, OutboxError};
+
+/// The catalogue route for an HTTP assistant protocol.
+pub enum CatalogueRoute {
+    /// Ollama's installed tags.
+    Ollama,
+    /// Anthropic's models.
+    Anthropic,
+    /// An OpenAI-compatible service's models.
+    OpenAi,
+}
+
+impl CatalogueRoute {
+    /// The suffix appended to the configured service address for the GET request.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Ollama => "/api/tags",
+            Self::Anthropic => "/v1/models?limit=1000",
+            Self::OpenAi => "/models",
+        }
+    }
+}
+pub use outbox::{Delivery, MAX_OUTBOX_BYTES, Outbox, OutboxEntry, OutboxError, OutboxFiles};
 pub use prompt::PROMPT_VERSION;
 pub use provider::{
     ANTHROPIC_BASE, ANTHROPIC_VERSION, AnswerForm, CliKind, DEFAULT_ANTHROPIC_MODEL, Effort,
@@ -199,6 +221,17 @@ impl Assistant {
     /// check of the answer against the view it was prepared from. `cancel` stops it ("Stop"); the time
     /// limit stops it too. Use a new [`Cancel`] for each request.
     pub fn send(&self, prepared: &Prepared, cancel: &Cancel) -> Outcome {
+        self.send_guarded(prepared, cancel, || Ok(()))
+    }
+
+    /// Like `send`, acquiring a caller's configuration guard after the history write.
+    /// The guard remains held until transport returns.
+    pub fn send_guarded<G>(
+        &self,
+        prepared: &Prepared,
+        cancel: &Cancel,
+        guard: impl FnOnce() -> Result<G, Failure>,
+    ) -> Outcome {
         if prepared.service != self.provider.service() || prepared.model != self.provider.model() {
             return Err(Failure::Config(
                 "the request was prepared for another service or model".into(),
@@ -207,20 +240,49 @@ impl Assistant {
         if let Some(stopped) = cancel.failure() {
             return Err(stopped);
         }
-        self.outbox
-            .record(&OutboxEntry {
+        let attempt = self
+            .outbox
+            .begin(OutboxEntry {
                 time: outbox::utc_now(),
                 service: prepared.service.clone(),
                 model: prepared.model.clone(),
                 kind: prepared.task.kind().name().to_owned(),
                 body: prepared.text.clone(),
+                attempt: None,
+                outcome: None,
             })
             .map_err(|e| Failure::Outbox(e.to_string()))?;
         let started = Instant::now();
-        let text = self.with_limit(cancel, |run| self.provider.send(&prepared.text, run))?;
-        let mut answer = check_answer(&text, &prepared.view, &prepared.task, &prepared.model)?;
-        answer.elapsed = started.elapsed();
-        Ok(answer)
+        let mut result = self
+            .with_limit(cancel, |run| {
+                let _approval = guard()?;
+                if let Some(stopped) = cancel.failure() {
+                    return Err(stopped);
+                }
+                self.provider.send(&prepared.text, run)
+            })
+            .and_then(|text| {
+                check::checked_for_display(
+                    &text,
+                    &prepared.view,
+                    &prepared.task,
+                    &prepared.model,
+                    self.provider.key(),
+                )
+            })
+            .map(|mut answer| {
+                answer.elapsed = started.elapsed();
+                answer
+            });
+        if self
+            .outbox
+            .complete(attempt, Delivery::of(&result))
+            .is_err()
+            && let Ok(answer) = &mut result
+        {
+            answer.history_warning = true;
+        }
+        result
     }
 
     /// [`Assistant::prepare`] and [`Assistant::send`] in one (no preview).
@@ -236,19 +298,41 @@ impl Assistant {
     ///
     /// As for [`Assistant::send`].
     pub fn models(&self, cancel: &Cancel) -> Result<Vec<String>, Failure> {
+        self.models_guarded(cancel, || Ok(()))
+    }
+
+    /// Like `models`, acquiring a caller's configuration guard immediately before transport.
+    pub fn models_guarded<G>(
+        &self,
+        cancel: &Cancel,
+        guard: impl FnOnce() -> Result<G, Failure>,
+    ) -> Result<Vec<String>, Failure> {
         if let Some(stopped) = cancel.failure() {
             return Err(stopped);
         }
-        self.outbox
-            .record(&OutboxEntry {
+        let attempt = self
+            .outbox
+            .begin(OutboxEntry {
                 time: outbox::utc_now(),
                 service: self.provider.service(),
                 model: self.provider.model(),
                 kind: "models".into(),
                 body: String::new(),
+                attempt: None,
+                outcome: None,
             })
             .map_err(|e| Failure::Outbox(e.to_string()))?;
-        self.with_limit(cancel, |run| self.provider.models(run))
+        let result = self.with_limit(cancel, |run| {
+            let _approval = guard()?;
+            if let Some(stopped) = cancel.failure() {
+                return Err(stopped);
+            }
+            self.provider.models(run)
+        });
+        self.outbox
+            .complete(attempt, Delivery::of(&result))
+            .map_err(|e| Failure::OutboxOutcome(e.to_string()))?;
+        result
     }
 
     /// "Test": asks for the model list and says how long the answer took.
