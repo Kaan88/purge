@@ -1156,6 +1156,7 @@ fn the_index_loses_an_items_bytes_only_once_it_is_gone() {
     assert_eq!(s.backup_bytes, 10_000, "the item is still there");
     assert_eq!(s.usage[0].bytes, 10_000);
     assert!(s.purged.is_empty());
+    assert_eq!(s.held, Some(vec![RetentionClass::Quarantine]));
 
     drop(holder);
     let report = purge(&fx.roots, &built.ids, &all(&built.ids), at_day(31)).unwrap();
@@ -1166,6 +1167,7 @@ fn the_index_loses_an_items_bytes_only_once_it_is_gone() {
     assert_eq!(s.backup_bytes, 10_000 - built.bytes[0]);
     assert_eq!(s.usage[0].bytes, 10_000 - built.bytes[0]);
     assert_eq!(s.purged, [RetentionClass::Quarantine]);
+    assert_eq!(s.held, Some(Vec::new()));
 
     // A third run finds nothing and subtracts nothing again.
     let report = purge(&fx.roots, &built.ids, &all(&built.ids), at_day(32)).unwrap();

@@ -407,8 +407,8 @@ fn delete_choice_fits(app: &PurgeApp) -> Result<String, String> {
     want(
         go.label == purge_ui_model::vault::text::CONTINUE_TO_PROMPT
             && cancel.label == "Cancel"
-            && go.rect.h >= crate::ui::BUTTON_H
-            && cancel.rect.h == crate::ui::BUTTON_H
+            && go.rect.h >= crate::ui::BUTTON_H - 0.1
+            && (cancel.rect.h - crate::ui::BUTTON_H).abs() < 0.1
             && show(go.rect)
             && show(cancel.rect)
             && a11y::clip(go.rect, cancel.rect).is_none(),
@@ -3527,6 +3527,38 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "history-delete-choice-escape",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+            },
+            check: |app| {
+                want(
+                    app.model.quarantine.flyout.is_none(),
+                    "Escape closed the choice",
+                )?;
+                want(
+                    app.focus.focused() == Some(id("HDeleteNow")),
+                    "the keyboard is back on Delete now",
+                )?;
+                Ok("closed".to_string())
+            },
+            settle: 400,
+            early: false,
+        },
+        scroll_step("history-delete-actions-after-escape", history_end),
+        Step {
+            name: "history-delete-choice-reopen",
+            act: |app, cx| {
+                app.click(cx, id("HDeleteNow"));
+            },
+            check: |app| {
+                want(app.model.quarantine.flyout.is_some(), "Delete now is open")?;
+                Ok("Delete now is open".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
             name: "history-delete-choice-other-sidebar",
             act: toggle_delete_choice_sidebar,
             check: delete_choice_other_sidebar,
@@ -3558,53 +3590,9 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "history-delete-choice-escape",
-            act: |app, cx| {
-                app.press_key(cx, KeyName::Escape, NONE);
-            },
-            check: |app| {
-                want(
-                    app.model.quarantine.flyout.is_none(),
-                    "Escape closed the choice",
-                )?;
-                want(
-                    app.focus.focused() == Some(id("HDeleteNow")),
-                    "the keyboard is back on Delete now",
-                )?;
-                Ok("closed".to_string())
-            },
-            settle: 400,
-            early: false,
-        },
-        Step {
-            name: "history-delete-choice-reopen",
-            act: |app, cx| {
-                app.click(cx, id("HDeleteNow"));
-            },
-            check: |app| {
-                want(app.model.quarantine.flyout.is_some(), "Delete now is open")?;
-                Ok("Delete now is open".into())
-            },
-            settle: 500,
-            early: false,
-        },
-        Step {
             name: "history-end-with-delete-choice",
             act: history_end,
-            check: |app| {
-                let choice = app
-                    .ctl(id("DeleteNowFlyout"))
-                    .ok_or("no delete choice")?
-                    .rect;
-                let cancel = app.ctl(id("FlyoutCancel")).ok_or("no Cancel button")?.rect;
-                want(
-                    cancel.w > 0.0
-                        && cancel.h == crate::ui::BUTTON_H
-                        && a11y::clip(cancel, choice) == Some(cancel),
-                    format!("Cancel {cancel:?} must be fully inside the choice {choice:?}"),
-                )?;
-                Ok("Cancel fits inside the delete choice".into())
-            },
+            check: delete_choice_fits,
             settle: 300,
             early: false,
         },

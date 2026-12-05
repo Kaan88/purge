@@ -1341,7 +1341,8 @@ fn purge_session(
         .ops()
         .filter_map(|op| QuarantineRecord::of(op).map(|record| (op, record)))
         .peekable();
-    change.quarantine_purged = quarantined.peek().is_some()
+    let had_quarantine = quarantined.peek().is_some();
+    change.quarantine_purged = had_quarantine
         && quarantined.all(|(op, record)| {
             if op.expired.contains(&RetentionClass::Quarantine) {
                 presence(&session, &record) == Presence::Gone
@@ -1356,12 +1357,23 @@ fn purge_session(
         .ops()
         .filter_map(|op| backup_files(op).map(|files| (op, files)))
         .peekable();
-    change.backup_purged = with_backups.peek().is_some()
+    let had_backups = with_backups.peek().is_some();
+    change.backup_purged = had_backups
         && with_backups.all(|(op, files)| {
             op.expired.contains(&RetentionClass::Backup)
                 && backup_presence(&session, &files) == Presence::Gone
         });
-    change.held = crate::report::held_classes(writer.state());
+    // Keep an incompletely deleted class visible so expiry can offer its remaining data again.
+    change.held = [
+        (
+            had_quarantine && !change.quarantine_purged,
+            RetentionClass::Quarantine,
+        ),
+        (had_backups && !change.backup_purged, RetentionClass::Backup),
+    ]
+    .into_iter()
+    .filter_map(|(held, class)| held.then_some(class))
+    .collect();
     Some(change)
 }
 
