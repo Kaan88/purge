@@ -598,14 +598,14 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
             right - left,
             &bar,
             Some(Id("BarClose", 1)),
-            &[(Id("BarButton", 1), record)],
+            &[(Id("BarButton", 1), record, None)],
         ) + 8.0;
     }
     // UI-LEVEL: Purge's level against the desktop's.
     if let Some(level) = m.level {
         let k = u32::from(pr.view.notice.is_some())
             + u32::from(live && m.records.page.programs_bar().is_some());
-        let actions: Vec<(Id, &str)> = level
+        let actions: Vec<_> = level
             .actions()
             .into_iter()
             .map(|a| {
@@ -613,7 +613,7 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
                     LevelAction::RestartNormally => "LevelRestartButton",
                     LevelAction::Dismiss => "LevelDismissButton",
                 };
-                (id(host), a.label())
+                (id(host), a.label(), None)
             })
             .collect();
         top = super::model_bars::bar(

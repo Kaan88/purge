@@ -7,6 +7,9 @@
 //! it.
 
 use crate::bars::Pane;
+use mdshared_ui::controls::display::{
+    STATUS_BADGE_H, StatusBadge, StatusTone, draw_status_badge, status_badge_width,
+};
 use mdshared_ui::gfx::{Face, Rect, Wrap};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
@@ -1885,21 +1888,18 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     y += h + 10.0;
 
     let (band, tone, g) = if d.kept {
-        (text::CHIP_KEPT, Tone::Outline, glyph::SHIELD)
+        (text::CHIP_KEPT, StatusTone::Outline, glyph::SHIELD)
     } else if d.protected {
-        ("Protected", Tone::Outline, glyph::LOCK)
+        ("Protected", StatusTone::Outline, glyph::LOCK)
     } else {
-        (d.look.word(), look_tone(d.look), look_glyph(d.look))
+        (d.look.word(), look_tone(d.look).into(), look_glyph(d.look))
     };
     let mut cx = x;
-    let cw = ui.chip_glyph(cx, y + 10.0, band, tone, g);
-    ui.reg(
-        id("DBand"),
-        Rect::new(cx, y, cw, 20.0),
-        Role::Text,
-        band,
-        false,
-    );
+    let badge = StatusBadge::new(band, tone).glyph(g);
+    let cw = status_badge_width(ui.p, badge);
+    let band_rect = Rect::new(cx, y, cw, STATUS_BADGE_H);
+    draw_status_badge(ui.p, &pal, band_rect, badge, ui.hc);
+    ui.reg(id("DBand"), band_rect, Role::Text, band, false);
     cx += cw + 6.0;
     if d.user_data {
         let cw = ui.chip(cx, y + 10.0, "User data", Tone::Bad);

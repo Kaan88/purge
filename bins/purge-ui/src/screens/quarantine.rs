@@ -127,17 +127,20 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
 
     for (n, bar) in page.bars().into_iter().enumerate() {
         let host = Id("InfoBarHost", n as u32);
-        let actions: Vec<(Id, &str)> = match bar.action {
-            Some(VaultBarAction::OpenHistory) => {
-                vec![(id("BarOpenHistory"), VaultBarAction::OpenHistory.text())]
-            }
-            // This toolkit pin has no disabled InfoBar action. Keep the notice visible.
-            Some(VaultBarAction::Review) if idle => {
-                vec![(id("BarReview"), VaultBarAction::Review.text())]
-            }
-            _ => Vec::new(),
+        let actions: &[_] = match bar.action {
+            Some(VaultBarAction::OpenHistory) => &[(
+                id("BarOpenHistory"),
+                VaultBarAction::OpenHistory.text(),
+                None,
+            )],
+            Some(VaultBarAction::Review) => &[(
+                id("BarReview"),
+                VaultBarAction::Review.text(),
+                (!idle).then_some(text::REVIEW_WAIT),
+            )],
+            _ => &[],
         };
-        y = model_bars::bar(ui, host, left, y, w, &bar, None, &actions) + 8.0;
+        y = model_bars::bar(ui, host, left, y, w, &bar, None, actions) + 8.0;
     }
     y += 4.0;
 

@@ -9,11 +9,16 @@
 //! inside it when it is longer than its row.
 
 use mdshared_ui::a11y::{self, accesskit};
+use mdshared_ui::controls::display::{
+    STATUS_BADGE_H, StatusBadge, StatusTone, draw_status_badge, status_badge_width,
+};
 use mdshared_ui::controls::stackbar;
-use mdshared_ui::gfx::{Face, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::glyph;
+use mdshared_ui::infobar::{InfoFill, Severity as InfoSeverity, severity_colors_with};
 use mdshared_ui::pane::draw_row_fill;
 use mdshared_ui::segments;
+use mdshared_ui::theme::Palette;
 use mdshared_ui::timeline::{self, Hit as TlHit, Layout, Parts, Point, Timeline};
 use purge_model::exec::session::SessionId;
 use purge_rpc::methods::ItemKind;
@@ -26,8 +31,9 @@ use purge_ui_model::vault::text as vte;
 use super::model_bars;
 use crate::bars::Pane;
 use crate::model::Model;
-use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id, within};
+use crate::ui::{BUTTON_H, Id, Key, Role, Style, Ui, id, within};
 use crate::view::View;
+use std::time::Instant;
 
 /// The timeline's one focus stop (the strip; its Earlier and Later buttons are for the pointer
 /// and for UI Automation, as the toolkit leaves the keyboard to the strip).
@@ -54,6 +60,7 @@ const TL_PAD_Y: f32 = 8.0;
 /// given, where it was drawn, the chosen view and the pane's height.
 pub struct HistState {
     pub tl: Timeline<SessionId>,
+    pub wheel_deadline: Option<Instant>,
     points: Vec<Point<SessionId>>,
     /// The timeline as the last frame laid it out (with the glide applied): what a pointer event
     /// is judged by. `None` while the page shows the list or no cleanups.
@@ -68,7 +75,10 @@ pub struct HistState {
 impl HistState {
     pub fn new() -> HistState {
         HistState {
-            tl: Timeline::new().button_names("Earlier", "Later"),
+            tl: Timeline::new()
+                .snap_to_columns(true)
+                .button_names("Earlier", "Later"),
+            wheel_deadline: None,
             points: Vec::new(),
             layout: None,
             list: false,
@@ -115,11 +125,11 @@ pub fn timeline_tree(
     (group, focus)
 }
 
-fn chip_tone(chip: HistoryChip) -> Tone {
+fn chip_tone(chip: HistoryChip) -> StatusTone {
     match chip {
-        HistoryChip::Undoable => Tone::Accent,
-        HistoryChip::Caution => Tone::Caution,
-        HistoryChip::Neutral => Tone::Neutral,
+        HistoryChip::Undoable => StatusTone::Info,
+        HistoryChip::Caution => StatusTone::Warning,
+        HistoryChip::Neutral => StatusTone::Neutral,
     }
 }
 
@@ -146,18 +156,66 @@ fn chip_icon(s: &HistorySession) -> &'static str {
     }
 }
 
+fn history_badge(s: &HistorySession) -> (StatusBadge<'_>, &'static str) {
+    let icon = chip_icon(s);
+    (
+        StatusBadge::new(chip_word(s), chip_tone(s.chip)).glyph(icon),
+        icon,
+    )
+}
+
+pub(crate) fn draw_history_badge(
+    p: &mut Painter,
+    pal: &Palette,
+    rect: Rect,
+    badge: StatusBadge<'_>,
+    icon: Option<&str>,
+    high_contrast: bool,
+) {
+    if badge.tone() != StatusTone::Info || high_contrast {
+        draw_status_badge(p, pal, rect, badge, high_contrast);
+        return;
+    }
+
+    // Keep the fixed Information token until StatusBadge accepts InfoFill.
+    let colours = severity_colors_with(InfoSeverity::Info, pal, false, InfoFill::Fixed);
+    p.frame(rect, rect.h / 2.0, colours.fill, colours.line);
+    let old = p.clip(rect);
+    let mut x = rect.x + 8.0;
+    if let Some(icon) = icon {
+        p.icon(icon, 12.0, x + 6.0, rect.cy(), colours.ink);
+        x += 16.0;
+    }
+    p.text(
+        Face::Ui,
+        11.5,
+        x,
+        rect.cy(),
+        badge.label(),
+        colours.ink,
+        (rect.right() - 8.0 - x).max(0.0),
+    );
+    p.restore(old);
+}
+
 /// A chip with its glyph and words, centred in `room` (the timeline's chip row), or the words
 /// alone when the glyph does not fit.
 fn state_chip(ui: &mut Ui, room: Rect, s: &HistorySession) {
-    let word = chip_word(s);
-    let tone = chip_tone(s.chip);
-    let with = ui.chip_glyph_w(word);
-    if with <= room.w {
-        ui.chip_glyph(room.cx() - with / 2.0, room.cy(), word, tone, chip_icon(s));
-    } else {
-        let w = ui.chip_w(word).min(room.w);
-        ui.chip(room.cx() - w / 2.0, room.cy(), word, tone);
+    let (mut badge, icon) = history_badge(s);
+    let mut icon = Some(icon);
+    let mut width = status_badge_width(ui.p, badge);
+    if width > room.w {
+        badge = StatusBadge::new(badge.label(), badge.tone());
+        icon = None;
+        width = status_badge_width(ui.p, badge).min(room.w);
     }
+    let rect = Rect::new(
+        room.cx() - width / 2.0,
+        room.cy() - STATUS_BADGE_H / 2.0,
+        width,
+        STATUS_BADGE_H,
+    );
+    draw_history_badge(ui.p, &ui.pal, rect, badge, icon, ui.hc);
 }
 
 /// "1 cleanup", "6 cleanups".
@@ -575,7 +633,8 @@ fn storage(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) -> f32 {
             pal.muted,
             text_w + 2.0,
         );
-        let bar = Rect::new(dx + 30.0 + text_w + 8.0, ry - 4.0, 110.0, 8.0);
+        let bar_h = 4.0;
+        let bar = Rect::new(dx + 30.0 + text_w + 8.0, ry - bar_h / 2.0, 110.0, bar_h);
         let names = ["Held", "Eligible for deletion", "Other"];
         let values = d.parts.map(|b| format_size(b as u64));
         let fills = [pal.accent, pal.warn, pal.muted];
@@ -588,6 +647,7 @@ fn storage(ui: &mut Ui, m: &Model, x: f32, y: f32, w: f32) -> f32 {
         // The cap is the whole bar: what is not held is bare track, which with the text
         // ("1.2 MB of 10.0 GB limit") says how much room is left; a contrast theme outlines it.
         let look = stackbar::StackLook::default()
+            .height(bar_h)
             .track(pal.hover)
             .high_contrast(ui.hc)
             .whole(d.cap.max(1.0));
@@ -801,7 +861,7 @@ fn timeline_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, tips: &mut Vec<s
         card.w - 2.0 * TL_PAD_X,
         timeline::HEIGHT,
     );
-    // Keep the strip on column edges when the minimum-width columns overflow.
+    // Size the viewport in whole columns so both edges align after the toolkit snaps.
     let columns = v.hist.tl.points().len();
     let whole =
         ((area.w - Timeline::<SessionId>::width_for(0)) / timeline::MIN_COLUMN).floor() as usize;
@@ -957,10 +1017,11 @@ fn list_card(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, order: &[usize]) -> 
         };
         let uw =
             ui.p.text_right(Face::Ui, 12.0, row.right() - 10.0, cy, &until, pal.muted);
-        let word = chip_word(s);
-        let cw = ui.chip_glyph_w(word);
+        let (badge, icon) = history_badge(s);
+        let cw = status_badge_width(ui.p, badge);
         let chip_x = row.right() - 10.0 - uw.max(190.0) - 10.0 - cw;
-        ui.chip_glyph(chip_x, cy, word, chip_tone(s.chip), chip_icon(s));
+        let chip = Rect::new(chip_x, cy - STATUS_BADGE_H / 2.0, cw, STATUS_BADGE_H);
+        draw_history_badge(ui.p, &pal, chip, badge, Some(icon), ui.hc);
         let tx = row.x + 48.0;
         let tw = (chip_x - 12.0 - tx).max(0.0);
         let name = ui.p.elide(Face::Ui, 13.5, &s.name, tw);
@@ -1245,14 +1306,11 @@ fn pane_card(ui: &mut Ui, m: &Model, r: Rect, top: f32) -> f32 {
     y += (16.0 + name_h).max(40.0) + 10.0;
 
     // Its state, as a chip with its glyph (and the alert mark when a reconcile found one).
-    let cw = ui.chip_glyph(x, y + 10.0, chip_word(s), chip_tone(s.chip), chip_icon(s));
-    ui.reg(
-        id("DState"),
-        Rect::new(x, y, cw, 20.0),
-        Role::Text,
-        s.state,
-        false,
-    );
+    let (badge, icon) = history_badge(s);
+    let cw = status_badge_width(ui.p, badge);
+    let chip = Rect::new(x, y, cw, STATUS_BADGE_H);
+    draw_history_badge(ui.p, &pal, chip, badge, Some(icon), ui.hc);
+    ui.reg(id("DState"), chip, Role::Text, s.state, false);
     if s.has_alert {
         let ink = if ui.hc { pal.text } else { pal.warn };
         ui.p.icon(glyph::WARN, 13.0, x + cw + 14.0, y + 10.0, ink);

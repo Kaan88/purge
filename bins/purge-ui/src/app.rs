@@ -1793,7 +1793,7 @@ impl PurgeApp {
         }
     }
 
-    fn wheel(&mut self, cx: &mut Cx<'_, ()>, dy: f32) {
+    fn wheel(&mut self, cx: &mut Cx<'_, ()>, dx: f32, dy: f32) {
         let (x, y) = self.pointer;
         self.focus.pointer_used();
         if let Some(open) = self.view.dds.open() {
@@ -1838,7 +1838,12 @@ impl PurgeApp {
         let on_strip = self.model.page == Page::History
             && v.page_area.contains(x, y)
             && v.hist.layout.is_some_and(|l| l.strip.contains(x, y));
-        let moved = if on_strip && v.hist.tl.wheel(0.0, f64::from(dy)) {
+        let timeline_moved = on_strip && v.hist.tl.wheel(f64::from(dx), f64::from(dy));
+        if on_strip && (timeline_moved || v.hist.wheel_deadline.is_some()) {
+            // The host forwards deltas from the wheel and touchpad without a gesture phase.
+            v.hist.wheel_deadline = Some(cx.now() + Duration::from_millis(120));
+        }
+        let moved = if timeline_moved {
             true
         } else if self.model.page == Page::Programs && v.list.area.contains(x, y) {
             let moved = v.list.wheel(dy);
@@ -2025,7 +2030,7 @@ impl PurgeApp {
             }
             return;
         };
-        let Some(c) = self.ctl(fid).cloned() else {
+        let Some(c) = self.ctl(fid).filter(|c| !c.disabled).cloned() else {
             return;
         };
         let press = plain && matches!(name, KeyName::Enter | KeyName::Space);
@@ -2328,6 +2333,7 @@ impl PurgeApp {
         let wakes = [
             (self.presented_due || self.names_due || self.icons_due).then(|| cx.now()),
             self.bench_deadline,
+            self.view.hist.wheel_deadline,
             self.close_after_icons,
             self.until,
             self.view.toast.as_ref().map(|t| t.until),
@@ -2342,6 +2348,13 @@ impl PurgeApp {
     fn wake(&mut self, cx: &mut Cx<'_, ()>, now: Instant) {
         if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now)) {
             self.store.save_window(&self.saved, state);
+        }
+        if self.view.hist.wheel_deadline.is_some_and(|at| at <= now) {
+            self.view.hist.wheel_deadline = None;
+            if self.view.hist.tl.finish_wheel() {
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+            }
         }
         if self.until.is_some_and(|u| u <= now)
             && let Some(path) = self.shot_at_end.take()
@@ -3897,7 +3910,7 @@ impl App for PurgeApp {
                 y,
                 button: Button::Left,
             } => self.release(cx, x, y),
-            Event::Wheel { dy, .. } => self.wheel(cx, dy),
+            Event::Wheel { dx, dy, .. } => self.wheel(cx, dx, dy),
             Event::Key(k) => self.key(cx, k),
             // winit sends no release when the window loses the mouse in the middle of a press
             // (Alt+Tab, a dialog): everything that holds one lets go where it is. The host follows

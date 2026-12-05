@@ -3,8 +3,10 @@
 use std::collections::HashSet;
 
 use mdshared_ui::a11y::{self, accesskit};
-use mdshared_ui::gfx::{Face, Painter, Rgb};
-use mdshared_ui::host::{App, Button, Cx, Event};
+use mdshared_ui::controls::display::{STATUS_BADGE_H, StatusBadge, StatusTone, status_badge_width};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, rgb};
+use mdshared_ui::glyph;
+use mdshared_ui::host::{App, Button, Cx, Event, WHEEL_LINE};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::timeline;
 
@@ -225,13 +227,76 @@ fn history_whole_columns(app: &PurgeApp) -> Result<(), String> {
     Ok(())
 }
 
+fn history_pan_partway(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Option<(f32, f32)> {
+    let l = app.view.hist.layout?;
+    let (x, y) = (l.strip.cx(), l.strip.cy());
+    let dx = l.column_w * if l.can_earlier { 0.75 } else { -0.75 };
+    let selected = app.view.hist.tl.selected();
+    app.event(cx, Event::PointerMove { x, y });
+    app.event(
+        cx,
+        Event::Press {
+            x,
+            y,
+            button: Button::Left,
+            clicks: 1,
+        },
+    );
+    app.event(cx, Event::PointerMove { x: x + dx, y });
+    let offset = app.view.hist.tl.scroll_area().offset().0 as f32;
+    let columns = offset / l.column_w;
+    app.note = format!(
+        "{}|{}|{}",
+        l.offset,
+        offset,
+        (columns - columns.round()).abs() > 0.01 && selected == app.view.hist.tl.selected(),
+    );
+    Some((x + dx, y))
+}
+
+fn history_pan_snapped(app: &PurgeApp) -> Result<String, String> {
+    let (offsets, partial) = app.note.rsplit_once('|').unwrap_or_default();
+    want(
+        partial == "true",
+        "the held drag panned partway into a column",
+    )?;
+    let (before, during) = offsets.split_once('|').unwrap_or_default();
+    let l = app.view.hist.layout.ok_or("no strip")?;
+    want(
+        before
+            .parse::<f32>()
+            .is_ok_and(|offset| ((l.offset - offset).abs() - l.column_w).abs() < 0.01),
+        format!(
+            "the drag moved from {before} to {during} and settled at {}",
+            l.offset
+        ),
+    )?;
+    want(
+        app.view.hist.tl.pressed() == timeline::Hit::Nothing,
+        "the timeline let go of the press",
+    )?;
+    history_whole_columns(app)?;
+    for i in l.visible() {
+        let title = l.parts(i).title;
+        want(
+            title.x >= l.strip.x - 0.01 && title.right() <= l.strip.right() + 0.01,
+            format!("the viewport cuts the title in column {i}"),
+        )?;
+    }
+    Ok(format!(
+        "offset {before} to {during}, settled at {}",
+        l.offset
+    ))
+}
+
 pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<String, String> {
     let l = app.view.hist.layout.ok_or("no strip")?;
     let i = app.view.hist.tl.selected().ok_or("no selected point")?;
     let point = l.parts(i);
     let bar = app.ctl(Id("StorageBar", 1)).ok_or("no storage bar")?.rect;
     let viewport = app.view.page_area;
-    let chip_w = p.measure(Face::Ui, 11.5, "Available") + 32.0;
+    let badge = StatusBadge::new("Available", StatusTone::Info).glyph(glyph::UNDO);
+    let chip_w = status_badge_width(p, badge);
     let pixel = |x: f32, y: f32| -> Option<Rgb> {
         if !viewport.contains(x, y) {
             return None;
@@ -272,7 +337,41 @@ pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<
         })
     });
     want(has_glyph, "the Available chip keeps its undo glyph")?;
-    Ok("outlined status chip with glyph, outlined storage bar and selected column".into())
+
+    // Exercise the normal-contrast painter off screen with a non-default accent.
+    let mut bmp = p.bmp.clone();
+    bmp.width = 160;
+    bmp.height = 24;
+    bmp.pixels = vec![0; 160 * 24 * 4];
+    let mut probe = Painter::new(&mut bmp, p.gfx, 1.0);
+    let rect = Rect::new(
+        2.0,
+        2.0,
+        status_badge_width(&mut probe, badge),
+        STATUS_BADGE_H,
+    );
+    // Inside the fill, in the padding after the label.
+    let at = (rect.cy() as usize * 160 + rect.right() as usize - 5) * 4;
+    for (mut pal, expected) in [
+        (mdshared_ui::theme::LIGHT, 0xeef5fc),
+        (mdshared_ui::theme::DARK, 0x1b2a33),
+    ] {
+        pal.accent = rgb(0x8764b8);
+        crate::screens::history::draw_history_badge(
+            &mut probe,
+            &pal,
+            rect,
+            badge,
+            Some(glyph::UNDO),
+            false,
+        );
+        let pixel = &probe.bmp.pixels[at..at + 3];
+        want(
+            [pixel[2], pixel[1], pixel[0]] == rgb(expected),
+            format!("the Available chip keeps the fixed Information fill #{expected:06X}"),
+        )?;
+    }
+    Ok("high-contrast chip, storage bar and selected column outlined, fixed Information fills verified".into())
 }
 
 /// The History page scrolled to its top, or to its end, as a user scrolls to what the next
@@ -293,6 +392,14 @@ fn history_top(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
 
 fn history_end(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
     history_scroll(app, true);
+}
+
+fn quarantine_review_inert(app: &PurgeApp) -> bool {
+    app.ctl(id("BarReview")).is_some_and(|c| c.disabled)
+        && app.model.page == Page::Quarantine
+        && app.model.history.page.busy()
+        && !app.model.quarantine.page.busy()
+        && !app.model.flow.dialog_open()
 }
 
 /// The header button's centre hits the raw timeline layout, where the page clips it away.
@@ -3106,6 +3213,150 @@ pub fn steps() -> Vec<Step> {
             settle: 500,
             early: false,
         },
+        Step {
+            name: "history-snap-overflow",
+            act: |app, cx| {
+                history_top(app, cx);
+                // The usual eight sample cleanups fit at the wider walk size.
+                if app.view.hist.layout.is_some_and(|l| l.max_offset < 1.0) {
+                    let mut index = purge_client::sample_history::index();
+                    if let Some(oldest) = index.sessions.iter().min_by_key(|s| s.started).cloned() {
+                        for n in 1..=4 {
+                            let mut session = oldest.clone();
+                            session.id =
+                                purge_model::exec::session::SessionId::new(session.started, n);
+                            session.app = format!("Sample cleanup {n}");
+                            session.owner = None;
+                            index.sessions.push(session);
+                        }
+                        let h = &mut app.model.history;
+                        h.page.on_index(Ok(index), &h.clock);
+                    }
+                }
+            },
+            check: |app| {
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                want(
+                    l.max_offset >= l.column_w - 0.01,
+                    "the strip has a column to scroll",
+                )?;
+                history_whole_columns(app)?;
+                Ok(format!(
+                    "{} cleanups, {} DIP to scroll",
+                    l.count, l.max_offset
+                ))
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-drag-snaps",
+            act: |app, cx| {
+                if let Some((x, y)) = history_pan_partway(app, cx) {
+                    app.event(
+                        cx,
+                        Event::Release {
+                            x,
+                            y,
+                            button: Button::Left,
+                        },
+                    );
+                }
+            },
+            check: history_pan_snapped,
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-escape-snaps",
+            act: |app, cx| {
+                if history_pan_partway(app, cx).is_some() {
+                    app.press_key(cx, KeyName::Escape, NONE);
+                }
+            },
+            check: history_pan_snapped,
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-press-lost-snaps",
+            act: |app, cx| {
+                if history_pan_partway(app, cx).is_some() {
+                    app.event(
+                        cx,
+                        Event::PressLost {
+                            button: Button::Left,
+                        },
+                    );
+                }
+            },
+            check: history_pan_snapped,
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "history-small-wheel-snaps",
+            act: |app, cx| {
+                if let Some(l) = app.view.hist.layout {
+                    let (x, y) = (l.strip.cx(), l.strip.cy());
+                    app.event(cx, Event::PointerMove { x, y });
+                    let dy = if l.can_later { -WHEEL_LINE } else { WHEEL_LINE };
+                    app.event(
+                        cx,
+                        Event::Wheel {
+                            dx: 0.0,
+                            dy,
+                            precise: false,
+                        },
+                    );
+                    let intermediate = app.view.hist.tl.scroll_area().offset().0;
+                    app.note = format!("{}|{intermediate}", l.offset);
+                }
+            },
+            check: |app| {
+                let (before, intermediate) = app.note.split_once('|').ok_or("no wheel movement")?;
+                let before: f32 = before.parse().map_err(|_| "no starting offset")?;
+                let intermediate: f32 = intermediate.parse().map_err(|_| "no free offset")?;
+                let l = app.view.hist.layout.ok_or("no strip")?;
+                want(
+                    ((intermediate - before).abs() - WHEEL_LINE).abs() < 0.01,
+                    "one wheel notch scrolled freely before the deadline",
+                )?;
+                want(
+                    ((l.offset - before).abs() - l.column_w).abs() < 0.01
+                        && (l.offset - before).signum() == (intermediate - before).signum(),
+                    format!(
+                        "one notch from {before} via {intermediate} settled at {}",
+                        l.offset
+                    ),
+                )?;
+                want(
+                    app.view.hist.wheel_deadline.is_none(),
+                    "the wheel deadline was consumed",
+                )?;
+                history_whole_columns(app)?;
+                Ok(format!("offset {before} to {}, one column", l.offset))
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "history-snap-fixture-reset",
+            act: |app, _| {
+                let h = &mut app.model.history;
+                h.page
+                    .on_index(Ok(purge_client::sample_history::index()), &h.clock);
+            },
+            check: |app| {
+                want(
+                    app.view.hist.tl.points().len() == 8,
+                    "the normal sample is restored",
+                )?;
+                Ok("eight cleanups".into())
+            },
+            settle: 400,
+            early: false,
+        },
         scroll_step("history-tree-into-view", history_top),
         Step {
             name: "history-tree",
@@ -3346,6 +3597,107 @@ pub fn steps() -> Vec<Step> {
                 Ok(q.totals().to_string())
             },
             settle: 700,
+            early: false,
+        },
+        Step {
+            name: "quarantine-review-disabled-while-busy",
+            act: |app, _| {
+                app.focus.focus(id("BarReview"));
+                app.focus.key_used();
+                app.note = app
+                    .ctl(id("BarReview"))
+                    .filter(|c| !c.disabled)
+                    .map_or_else(String::new, |c| format!("{:?}", c.rect));
+                // Hold a History request at the model's broker boundary through both activation checks.
+                app.model.history.page.check_interrupted();
+            },
+            check: |app| {
+                want(
+                    app.model.history.page.busy(),
+                    "a History request is pending",
+                )?;
+                let ctl = app
+                    .ctl(id("BarReview"))
+                    .ok_or("Review disappeared while busy")?;
+                want(
+                    ctl.role == Role::Button
+                        && ctl.disabled
+                        && !ctl.focusable
+                        && ctl.rect.w > 0.0
+                        && ctl.rect.h > 0.0
+                        && format!("{:?}", ctl.rect) == app.note,
+                    format!("Review is visibly disabled in its usual spot: {ctl:?}"),
+                )?;
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let update = tree.end(focus);
+                let reason = purge_ui_model::vault::text::REVIEW_WAIT;
+                for name in ["ReviewButton", "BarReview"] {
+                    want(
+                        update.nodes.iter().any(|(id, node)| {
+                            *id == a11y::id(name)
+                                && node.is_disabled()
+                                && node.label().is_some_and(|label| label.ends_with(reason))
+                        }),
+                        format!("{name} exposes the disabled state and the busy reason"),
+                    )?;
+                }
+                want(
+                    app.focus.is_focused(id("BarReview")) && focus == a11y::id("BarReview"),
+                    "focus stays on Review while it becomes disabled",
+                )?;
+                Ok("Review stays visible and announces the same busy reason as the header".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "quarantine-disabled-review-enter",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    app.focus.is_focused(id("BarReview")) && quarantine_review_inert(app),
+                    "Enter on the focused disabled Review did nothing",
+                )?;
+                Ok("no Quarantine request or dialog".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "quarantine-disabled-review-click",
+            act: |app, cx| {
+                app.click(cx, id("BarReview"));
+            },
+            check: |app| {
+                want(
+                    quarantine_review_inert(app),
+                    "clicking disabled Review did nothing",
+                )?;
+                Ok("no Quarantine request or dialog".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "quarantine-review-enabled-after-busy",
+            act: |app, _| {
+                use purge_ui_model::broker_link::{BrokerLaunch, CallError};
+                let page = &mut app.model.history.page;
+                page.on_pending(Err(CallError::Cancelled));
+                page.on_launch(BrokerLaunch::cancelled(""));
+            },
+            check: |app| {
+                want(
+                    app.model.pages_idle() && enabled(app, "BarReview"),
+                    "Review is available again",
+                )?;
+                Ok("Review is enabled".into())
+            },
+            settle: 400,
             early: false,
         },
         Step {

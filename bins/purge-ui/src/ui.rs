@@ -4,6 +4,7 @@
 
 use mdshared_ui::check::{TICK, Tick, draw_tick_animated};
 use mdshared_ui::chrome;
+use mdshared_ui::controls::display::StatusTone;
 use mdshared_ui::dropdown::{self, Dropdown, draw_dropdown_animated};
 use mdshared_ui::focus::{Focus, draw_ring};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix, rgb};
@@ -256,6 +257,19 @@ pub enum Tone {
     Neutral,
     Accent,
     Outline,
+}
+
+impl From<Tone> for StatusTone {
+    fn from(tone: Tone) -> Self {
+        match tone {
+            Tone::Good => Self::Success,
+            Tone::Caution => Self::Warning,
+            Tone::Bad => Self::Error,
+            Tone::Neutral => Self::Neutral,
+            Tone::Accent => Self::Info,
+            Tone::Outline => Self::Outline,
+        }
+    }
 }
 
 /// The colours of the program tiles, picked by publisher as Purge picks them.
@@ -960,53 +974,6 @@ impl Ui<'_, '_, '_> {
 
     pub fn chip_w(&mut self, label: &str) -> f32 {
         self.p.measure(Face::Ui, 11.5, label) + 16.0
-    }
-
-    /// The width of a chip with a leading 12 DIP glyph (the mockup's `.chip .ic`).
-    pub fn chip_glyph_w(&mut self, label: &str) -> f32 {
-        self.chip_w(label) + 16.0
-    }
-
-    /// A chip with a leading glyph in its ink (mockup rev 4 `chip(text, tone, glyph)`); returns
-    /// its width.
-    pub fn chip_glyph(&mut self, x: f32, cy: f32, label: &str, tone: Tone, glyph: &str) -> f32 {
-        let pal = self.pal;
-        let w = self.chip_glyph_w(label);
-        let r = Rect::new(x, cy - 10.0, w, 20.0);
-        let (fill, line, ink) = self.chip_colours(tone);
-        if self.hc {
-            self.p.frame(r, 10.0, pal.page, pal.text);
-        } else {
-            self.p.frame(r, 10.0, fill, line);
-        }
-        let ink = if self.hc { pal.text } else { ink };
-        self.p.icon(glyph, 12.0, x + 8.0 + 6.0, cy, ink);
-        self.p
-            .text(Face::Ui, 11.5, x + 8.0 + 16.0, cy, label, ink, w - 24.0);
-        w
-    }
-
-    /// A chip's fill, edge and ink for `tone`.
-    fn chip_colours(&self, tone: Tone) -> (Rgb, Rgb, Rgb) {
-        let pal = self.pal;
-        match tone {
-            Tone::Good | Tone::Caution | Tone::Accent | Tone::Bad => {
-                let c = severity_colors_with(
-                    match tone {
-                        Tone::Good => Severity::Success,
-                        Tone::Caution => Severity::Warning,
-                        Tone::Bad => Severity::Error,
-                        _ => Severity::Info,
-                    },
-                    &pal,
-                    self.hc,
-                    InfoFill::Fixed,
-                );
-                (c.fill, c.line, c.ink)
-            }
-            Tone::Neutral => (pal.hover, pal.line, pal.muted),
-            Tone::Outline => (pal.page, pal.popup_line, pal.muted),
-        }
     }
 
     /// A small labelled pill; returns its width.
