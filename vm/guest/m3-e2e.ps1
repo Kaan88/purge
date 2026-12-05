@@ -532,8 +532,21 @@ switch ($Phase) {
         if ($install.exit -ne 0 -or $install.timed_out) { throw "$App install failed" }
         $main = Find-MainEntry $a $before @(UninstallEntries)
         if (-not $main -or (($package -eq '7zip') -ne [bool]$main.msi)) { throw "$App installed entry has the wrong type or is missing" }
-        $launch = Invoke-E2eLaunch $a $main
-        if (-not $launch.found) { throw "$App did not launch" }
+        # The old UI needs a real file to move. Windows does not always write its launch trace on the first start.
+        $prefetch = if ($App -eq '7zip-seed') { Join-Path $env:WINDIR 'Prefetch' }
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $launch = Invoke-E2eLaunch $a $main
+            if (-not $launch.found) { throw "$App did not launch" }
+            if (-not $prefetch) { break }
+            $traces = @(Get-ChildItem -LiteralPath $prefetch -Filter '7ZFM.EXE-*.pf' -File |
+                Where-Object { $_.Name -match '^7ZFM\.EXE-[0-9a-f]{8}\.pf$' -and $_.Length -gt 0 })
+            if ($traces.Count) { break }
+            Log "  Windows has not written a 7-Zip launch trace (attempt $attempt)"
+        }
+        if ($prefetch) {
+            if (-not $traces.Count) { throw 'Windows did not write a 7-Zip Prefetch file for the 0.2.2 seed cleanup' }
+            Write-JsonFile ([ordered]@{ attempts = $attempt; paths = @($traces.FullName) }) (Join-Path $AD 'seed-launch-trace.json')
+        }
         Save-State ([pscustomobject]@{ app = $App; label = $App; match = $a.match; program = $main; main_exe = $launch.exe })
         "M3E RELEASE-PREPARE $App ok=True"
     }
