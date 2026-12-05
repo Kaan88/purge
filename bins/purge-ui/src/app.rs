@@ -71,6 +71,7 @@ pub struct Options {
     /// `--bench-exit`: close once the launch markers are written.
     /// Close after this many seconds (for a run with nobody at the keyboard).
     pub seconds: Option<u64>,
+    pub timed_watchdog: Option<std::sync::Arc<crate::TimedWatchdog>>,
     /// Run the built-in walk through the screens, by made-up events.
     pub script: bool,
     /// Where the walk writes a PNG of each step, if anywhere.
@@ -193,6 +194,7 @@ pub struct PurgeApp {
     remember_place: bool,
     place: Option<Placer>,
     shutdown: Option<Shutdown>,
+    timed_watchdog: Option<std::sync::Arc<crate::TimedWatchdog>>,
     shutdown_notice_until: Option<Instant>,
     assist_settings_active: bool,
     bench_exit: bool,
@@ -250,7 +252,10 @@ pub struct PurgeApp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shutdown {
-    Waiting(Instant),
+    Waiting {
+        deadline: Instant,
+        interactive: bool,
+    },
     Confirm,
     Exit,
 }
@@ -258,8 +263,17 @@ enum Shutdown {
 impl Shutdown {
     fn advance(self, now: Instant, pending: bool, notice: Option<Instant>) -> Self {
         match self {
-            Self::Waiting(deadline) if pending && now >= deadline => Self::Confirm,
-            Self::Waiting(deadline)
+            Self::Waiting {
+                deadline,
+                interactive,
+            } if pending && now >= deadline => {
+                if interactive {
+                    Self::Confirm
+                } else {
+                    Self::Exit
+                }
+            }
+            Self::Waiting { deadline, .. }
                 if !pending && (now >= deadline || notice.is_none_or(|until| now >= until)) =>
             {
                 Self::Exit
@@ -281,7 +295,10 @@ mod shutdown_tests {
     fn close_waits_for_save_or_clear_and_only_explicit_confirmation_can_exit_at_the_deadline() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(8);
-        let waiting = Shutdown::Waiting(deadline);
+        let waiting = Shutdown::Waiting {
+            deadline,
+            interactive: true,
+        };
         assert_eq!(waiting.advance(now, true, None), waiting);
         let prompt = waiting.advance(deadline, true, None);
         assert_eq!(prompt, Shutdown::Confirm);
@@ -292,6 +309,12 @@ mod shutdown_tests {
         assert_eq!(Shutdown::choose(false), None);
         assert_eq!(Shutdown::choose(true), Some(Shutdown::Exit));
         assert_eq!(waiting.advance(now, false, None), Shutdown::Exit);
+        let automatic = Shutdown::Waiting {
+            deadline,
+            interactive: false,
+        };
+        assert_eq!(automatic.advance(now, true, None), automatic);
+        assert_eq!(automatic.advance(deadline, true, None), Shutdown::Exit);
     }
 }
 
@@ -399,6 +422,7 @@ impl PurgeApp {
             remember_place: o.remember_place,
             place: None,
             shutdown: None,
+            timed_watchdog: o.timed_watchdog,
             shutdown_notice_until: None,
             assist_settings_active: o.page == Page::Settings,
             bench_exit: o.bench_exit,
@@ -2382,8 +2406,15 @@ impl PurgeApp {
     /// Asks for the earliest of the times still to come: the host gives one wake-up.
     /// The window closes: its place is saved first.
     fn close(&mut self, cx: &mut Cx<'_, ()>) {
+        self.start_close(cx, true);
+    }
+
+    fn start_close(&mut self, cx: &mut Cx<'_, ()>, interactive: bool) {
         if self.shutdown.is_none() {
-            self.shutdown = Some(Shutdown::Waiting(cx.now() + Duration::from_secs(8)));
+            self.shutdown = Some(Shutdown::Waiting {
+                deadline: cx.now() + Duration::from_secs(8),
+                interactive,
+            });
             self.until = None;
             if let Some(link) = &mut self.link {
                 link.quiesce_assist(&mut self.model.assist);
@@ -2400,6 +2431,13 @@ impl PurgeApp {
         self.model.assist.saving || self.model.assist.history_clear.is_some()
     }
 
+    fn refresh_timed_watchdog(&self) {
+        if let Some(watchdog) = &self.timed_watchdog {
+            watchdog
+                .pause(self.assist_has_persistence() || self.shutdown == Some(Shutdown::Confirm));
+        }
+    }
+
     fn finish_close(&mut self, cx: &mut Cx<'_, ()>) {
         let Some(current) = self.shutdown else {
             return;
@@ -2410,10 +2448,11 @@ impl PurgeApp {
             self.shutdown_notice_until,
         );
         self.shutdown = Some(next);
+        self.refresh_timed_watchdog();
         match next {
-            Shutdown::Waiting(_) => return,
+            Shutdown::Waiting { .. } => return,
             Shutdown::Confirm => {
-                if matches!(current, Shutdown::Waiting(_)) {
+                if matches!(current, Shutdown::Waiting { .. }) {
                     self.model.assist.dialog =
                         Some(crate::link::assist::Dialog::Shutdown(Default::default()));
                     self.view.assist.reset_modal();
@@ -2434,13 +2473,16 @@ impl PurgeApp {
     }
 
     fn choose_close_anyway(&mut self, cx: &mut Cx<'_, ()>, close: bool) {
+        if !close && let Some(watchdog) = &self.timed_watchdog {
+            watchdog.disarm();
+        }
         self.shutdown = Shutdown::choose(close);
         self.shutdown_notice_until = None;
         self.finish_close(cx);
     }
 
     fn timers(&mut self, cx: &mut Cx<'_, ()>) {
-        if let Some(Shutdown::Waiting(deadline)) = self.shutdown {
+        if let Some(Shutdown::Waiting { deadline, .. }) = self.shutdown {
             cx.wake_at(
                 self.shutdown_notice_until
                     .map_or(deadline, |until| until.min(deadline)),
@@ -2479,7 +2521,7 @@ impl PurgeApp {
         }
         if self.until.is_some_and(|u| u <= now) {
             println!("Purge: closing after the time asked for");
-            self.close(cx);
+            self.start_close(cx, false);
             return;
         }
         // The WinUI app's approximation of "presented": the next DWM composition after the frame
@@ -2542,7 +2584,7 @@ impl PurgeApp {
             if go_on {
                 self.script = Some(script);
             } else {
-                self.close(cx);
+                self.start_close(cx, false);
             }
         }
     }
@@ -2552,6 +2594,7 @@ impl PurgeApp {
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
         self.sync_assist_page();
         self.take_assist_jobs(cx);
+        self.refresh_timed_watchdog();
         if self.shutdown.is_some() {
             self.finish_close(cx);
             return;
@@ -2658,7 +2701,7 @@ impl PurgeApp {
         if let Some(link) = &mut self.link {
             link.save_icons();
         }
-        self.close(cx);
+        self.start_close(cx, false);
         true
     }
 
@@ -4021,7 +4064,10 @@ impl App for PurgeApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, ()>, event: Event) {
-        if matches!(self.shutdown, Some(Shutdown::Waiting(_) | Shutdown::Exit)) {
+        if matches!(
+            self.shutdown,
+            Some(Shutdown::Waiting { .. } | Shutdown::Exit)
+        ) {
             self.pump(cx);
             self.timers(cx);
             return;

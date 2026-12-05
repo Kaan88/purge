@@ -162,11 +162,25 @@ pub struct ServiceSave {
     pub generation: u64,
     pub close_editor: bool,
     pub reset: bool,
-    pub result: Receiver<Result<AssistSettings, ServiceSaveError>>,
+    pub result: Receiver<Result<SavedServices, ServiceSaveError>>,
+}
+
+pub struct SavedServices {
+    pub settings: AssistSettings,
+    pub cleanup_pending: bool,
+}
+
+impl From<AssistSettings> for SavedServices {
+    fn from(settings: AssistSettings) -> Self {
+        Self {
+            settings,
+            cleanup_pending: false,
+        }
+    }
 }
 
 pub enum ServiceSaveError {
-    Stale(AssistSettings),
+    Stale(Box<AssistSettings>),
     Unreadable,
     Failed(&'static str),
 }
@@ -296,6 +310,9 @@ impl AssistantUi {
 /// Credential names bind the saved id to its destination, even across concurrent windows.
 pub fn credential(endpoint: &Endpoint) -> String {
     if let Some(id) = &endpoint.credential_id {
+        if id.starts_with("profile-") {
+            return purge_assist::key_name(id);
+        }
         return purge_assist::key_name(&format!("slot-{id}"));
     }
     let address = format!("{:?}:{}", endpoint.kind, endpoint.consent_key());

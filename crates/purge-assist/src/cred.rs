@@ -126,9 +126,15 @@ pub fn key_name(service_id: &str) -> String {
     format!("{KEY_PREFIX}{service_id}")
 }
 
-/// Names of the current user's generic Purge Assistant credentials.
-pub fn key_names() -> Result<Vec<String>, CredError> {
-    let filter = wide_name(&format!("{KEY_PREFIX}*"))?;
+/// The prefix for this settings profile's immutable slots.
+pub fn key_namespace(profile: u64) -> String {
+    key_name(&format!("profile-{profile:016x}/"))
+}
+
+/// Names of the generic Purge Assistant credentials owned by this settings profile.
+pub fn key_names(profile: u64) -> Result<Vec<String>, CredError> {
+    let prefix = key_namespace(profile);
+    let filter = wide_name(&format!("{prefix}*"))?;
     let mut count = 0;
     let mut entries: *mut *mut CREDENTIALW = std::ptr::null_mut();
     // SAFETY: the filter is NUL-terminated and both output pointers are writable.
@@ -162,8 +168,8 @@ pub fn key_names() -> Result<Vec<String>, CredError> {
                         && let Ok(name) =
                             String::from_utf16(std::slice::from_raw_parts(record.name, len))
                         && name
-                            .get(..KEY_PREFIX.len())
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(KEY_PREFIX))
+                            .get(..prefix.len())
+                            .is_some_and(|name_prefix| name_prefix.eq_ignore_ascii_case(&prefix))
                     {
                         names.push(name);
                     }

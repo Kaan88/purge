@@ -76,11 +76,12 @@ pub const SETTINGS_UNREADABLE: &str =
     "Assistant settings could not be read. Reset them to set up the Assistant again.";
 pub const RESET_SETTINGS: &str = "Reset Assistant settings";
 pub const RESET_SETTINGS_TITLE: &str = "Reset Assistant settings?";
-pub const RESET_SETTINGS_DETAIL: &str =
-    "Purge will save a copy of the unreadable settings file and start with the Assistant off.";
+pub const RESET_SETTINGS_DETAIL: &str = "Purge will back up the unreadable settings file and start with the Assistant off. If Purge can identify this profile, Reset deletes its saved Assistant keys. The backup cannot restore deleted keys.";
 pub const RESET_SETTINGS_FAILED: &str = "Purge could not back up and reset the Assistant settings.";
 pub const RESET_SETTINGS_DONE: &str =
     "Assistant settings reset. The backup is beside the settings file.";
+pub const KEY_REMOVAL_PENDING: &str =
+    "Assistant settings saved. Removing saved keys is pending and will retry later.";
 pub const SETTINGS_CHANGED_ELSEWHERE: &str =
     "Assistant settings changed in another Purge window. Try again with the latest settings.";
 pub const DRAFT_KEY_CLEARED: &str = "The address changed. Enter the API key for this address.";

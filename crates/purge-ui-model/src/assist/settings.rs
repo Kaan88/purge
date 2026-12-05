@@ -400,6 +400,8 @@ struct PendingConsent {
 pub struct AssistSettings {
     revision: u64,
     outside_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credential_profile: Option<u64>,
     mode: AssistMode,
     endpoints: Vec<Endpoint>,
     active: Option<EndpointId>,
@@ -422,6 +424,7 @@ impl AssistSettings {
         Self {
             revision: 0,
             outside_generation: 0,
+            credential_profile: None,
             mode: AssistMode::Off,
             endpoints: Vec::new(),
             active: None,
@@ -445,6 +448,16 @@ impl AssistSettings {
     /// Identifies an uninterrupted period of outside-client enablement.
     pub fn outside_generation(&self) -> u64 {
         self.outside_generation
+    }
+
+    /// Stable owner of the credential slots published by this settings file.
+    pub fn credential_profile(&self) -> Option<u64> {
+        self.credential_profile
+    }
+
+    /// Carries the same owner through settings changes, including Reset.
+    pub fn set_credential_profile(&mut self, id: u64) {
+        self.credential_profile = Some(id);
     }
 
     /// A reset starts a fresh settings and bridge epoch.

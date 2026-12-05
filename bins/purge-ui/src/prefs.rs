@@ -478,20 +478,26 @@ impl Store {
     }
 
     pub fn read_assistant(&self) -> std::io::Result<purge_ui_model::assist::AssistSettings> {
+        Ok(self.read_saved_assistant()?.unwrap_or_default())
+    }
+
+    pub fn read_saved_assistant(
+        &self,
+    ) -> std::io::Result<Option<purge_ui_model::assist::AssistSettings>> {
         let path = self
             .path
             .as_ref()
             .ok_or_else(|| std::io::Error::other("Settings are unavailable"))?;
         let Some(text) = settings::read_patiently(&path.with_file_name("assistant-settings.json"))?
         else {
-            return Ok(Default::default());
+            return Ok(None);
         };
         let mut value: serde_json::Value = serde_json::from_str(&text)?;
         // M6's first settings writer saved a preview flag. Preview is now unconditional.
         if let Some(fields) = value.as_object_mut() {
             fields.remove("preview");
         }
-        Ok(serde_json::from_value(value)?)
+        Ok(Some(serde_json::from_value(value)?))
     }
 
     /// Locks a permanent sidecar. Every credential/settings transaction takes it exclusively.
@@ -557,7 +563,7 @@ impl Store {
     }
 
     /// Called under the exclusive assistant lock after the user confirms a reset.
-    pub fn backup_bad_assistant_settings(&self) -> std::io::Result<()> {
+    pub fn backup_bad_assistant_settings(&self) -> std::io::Result<Option<u64>> {
         let path = self.assistant_write_path("assistant-settings.json")?;
         let nonce = purge_win::os::random_u64().map_err(std::io::Error::other)?;
         let backup = path.with_file_name(format!("assistant-settings.invalid-{nonce:016x}.json"));
@@ -565,9 +571,15 @@ impl Store {
         let mut target = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(backup)?;
+            .open(&backup)?;
         std::io::copy(&mut source, &mut target)?;
-        target.sync_all()
+        target.sync_all()?;
+        drop(target);
+        let saved = std::fs::File::open(backup)?;
+        let value: Result<serde_json::Value, _> = serde_json::from_reader(saved);
+        Ok(value
+            .ok()
+            .and_then(|value| value.get("credential_profile")?.as_u64()))
     }
 
     pub fn save_assistant(
