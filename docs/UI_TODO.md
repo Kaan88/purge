@@ -3,6 +3,10 @@
 The user's UI findings, kept as to-dos (user, 2026-12-03: "don't start ui workers … these are todos").
 Nothing here is being worked on until the user says so. Newest first.
 
+## Tick reasons review (2026-12-05)
+
+F2 and F6 from Fable’s review of `c6ad9393` are deferred. Their review notes are pending.
+
 ## User findings 2026-12-04
 
 The owner tried a preview build (`--sample`) and reported three things; branch `ui/user-fixes-1`

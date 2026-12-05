@@ -2464,7 +2464,9 @@ fn new_scanner_and_pack_rows_are_never_ticked_for_you_and_say_why() {
     assert!(!checked(&model, 2));
     assert!(checked(&model, 3));
     let _ = model.select(id(2));
-    let notes = model.detail().expect("pane").notes;
+    let detail = model.detail().expect("pane");
+    assert_eq!(detail.unticked_reasons, ["Not ticked: new"]);
+    let notes = detail.notes;
     assert_eq!(
         notes,
         [
@@ -2475,6 +2477,12 @@ fn new_scanner_and_pack_rows_are_never_ticked_for_you_and_say_why() {
     // The user may still tick them.
     let _ = model.click_row(id(1));
     assert!(checked(&model, 1));
+    let _ = model.click_row(id(3));
+    assert!(!checked(&model, 3));
+    assert_eq!(
+        model.detail().expect("pane").unticked_reasons,
+        [text::INITIALLY_TICKED]
+    );
 }
 
 /// M4 F5: other users' rows are one section, by user, with no box, and the pane names the user.

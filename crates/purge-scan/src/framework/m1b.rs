@@ -1381,15 +1381,11 @@ impl<'a> ScanCtx<'a> {
             };
             let namespace = full_name_key(id.split('.').next().unwrap_or_default());
             (name.is_empty() || product.name == product.product_code)
-                || (!namespace.is_empty()
-                    && (name == namespace
-                        || name
-                            .strip_prefix(&namespace)
-                            .is_some_and(|rest| rest.starts_with(' '))))
                 || named(&product.name)
-                || name
-                    .split_whitespace()
-                    .any(|word| self.fp.identity.tokens.iter().any(|token| token == word))
+                || name.split_whitespace().any(|word| {
+                    self.fp.identity.tokens.iter().any(|token| token == word)
+                        || namespace.split_whitespace().any(|part| part == word)
+                })
                 || self.fp.identity.vendors.iter().any(|vendor| {
                     let vendor = full_name_key(vendor);
                     !vendor.is_empty()

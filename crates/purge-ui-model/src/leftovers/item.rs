@@ -102,8 +102,10 @@ pub struct LeftoverItem {
     pub size_bytes: Option<u64>,
     /// The broker's warnings about it.
     pub warnings: Vec<Warning>,
-    /// Whether Purge preselected it.
+    /// The engine's proposed initial tick, before the page's guards.
     pub preselected: bool,
+    /// Whether the page applied the initial tick after checking its own guards.
+    pub(super) initially_ticked: bool,
     /// The user's (or Purge's) tick; only selectable rows may hold one.
     pub checked: bool,
     /// `plan.create` would not bind it; shown as "cannot be quarantined", unticked.
@@ -142,7 +144,7 @@ impl LeftoverItem {
                 &self.refusal_reason
             }];
         }
-        if self.preselected {
+        if self.initially_ticked && self.preselected {
             return vec![text::INITIALLY_TICKED];
         }
         let reasons: Vec<_> = self
@@ -187,6 +189,7 @@ impl LeftoverItem {
             size_bytes: row.size_bytes,
             warnings: row.warnings,
             preselected: row.preselected,
+            initially_ticked: false,
             checked: row.preselected,
             candidate_id: row.candidate_id,
             display_name: row.display_name,
@@ -751,6 +754,7 @@ fn sample_item(
             Vec::new()
         },
         preselected,
+        initially_ticked: false,
         checked: false,
         refused: false,
         refusal_reason: String::new(),

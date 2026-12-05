@@ -729,6 +729,8 @@ pub const FOUND_BY_WATCHING: &str = "Watching the uninstaller";
 pub const ASSISTANT_TICK_POLICY: &str = "The Assistant only advises and never ticks items.";
 pub const INITIALLY_TICKED: &str = "Purge ticked this item at first.";
 pub const ASSISTANT_UNTICKED: &str = "An Assistant warning cleared the tick.";
+pub const ASSISTANT_SUGGESTION_UNTICKED: &str =
+    "Suggested by the Assistant: Purge never pre-ticks these";
 pub const SAFE_UNTICKED: &str = "This item requires a manual tick.";
 pub const LIKELY_UNTICKED: &str = "The evidence falls short of the Safe rating.";
 pub const WEAK_UNTICKED: &str = "Purge found only a weak link to this program.";

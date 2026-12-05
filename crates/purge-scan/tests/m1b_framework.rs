@@ -1287,6 +1287,31 @@ fn classes_hold_follows_the_unreadable_products_identity() {
 }
 
 #[test]
+fn classes_hold_matches_a_whole_namespace_word_within_the_product_name() {
+    let target = Target::RegKey {
+        path: r"HKLM\SOFTWARE\Classes\Launcher.File".into(),
+    };
+    for (name, expected) in [
+        ("Epic Games Launcher", true),
+        ("Epic Games Launchers", false),
+    ] {
+        let mut world = World::new(machine());
+        world.fp.anchors.progids.push("Launcher.File".into());
+        let mut product = msi_entry(OTHER, LP_OTHER);
+        product.display_name = name.into();
+        let world = world.with_ext(&[product]);
+        assert_eq!(
+            world
+                .ctx()
+                .msi_blockers(&target)
+                .contains(&Blocker::MsiPackageUnreadable),
+            expected,
+            "{name}",
+        );
+    }
+}
+
+#[test]
 fn budget_limited_product_still_holds_its_namespace() {
     let mut world = World::new(machine());
     world

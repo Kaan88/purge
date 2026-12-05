@@ -9060,7 +9060,12 @@ fn assist_steps() -> Vec<Step> {
                     !row.checked && row.wire_band == purge_model::Band::Likely,
                     "the new item is Likely and unticked",
                 )?;
-                Ok("one Likely and unticked; one refused".into())
+                want(
+                    app.model.flow.leftovers.unticked_reasons(row).first()
+                        == Some(&ltext::ASSISTANT_SUGGESTION_UNTICKED),
+                    "the new item explains why the Assistant suggestion starts unticked",
+                )?;
+                Ok("one Likely and unticked with a reason, one refused".into())
             },
             settle: 3300,
             early: true,

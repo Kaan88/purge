@@ -1344,12 +1344,14 @@ impl LeftoversModel {
                 }
                 Some(ticks) => ticks.contains(&item.candidate_id) && item.selectable(),
             };
+            item.initially_ticked = ticks.is_none() && item.checked;
         }
         // A row that is a weak match now (a rescan can make one) is not ticked while weak
         // matches are hidden: nothing hidden is ever ticked.
         if !self.show_weak {
             for item in self.items.iter_mut().filter(|i| i.is_weak()) {
                 item.checked = false;
+                item.initially_ticked = false;
             }
         }
     }
