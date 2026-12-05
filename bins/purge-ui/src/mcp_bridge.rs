@@ -30,19 +30,36 @@ pub type Reply = Result<Value, ErrorObject>;
 pub(crate) struct TransportAudit {
     pub outbox: Arc<purge_assist::Outbox>,
     pub attempt: String,
-    pub settings: Option<fs::File>,
 }
 
 impl TransportAudit {
+    pub(crate) fn complete(self, outcome: purge_assist::Delivery) {
+        let _ = self.outbox.complete_outside(self.attempt, outcome);
+    }
+}
+
+pub(crate) struct AuthorizedReply {
+    pub lease: Option<fs::File>,
+    pub audit: Option<TransportAudit>,
+    pub valid: Arc<AtomicBool>,
+}
+
+impl AuthorizedReply {
     fn complete(self, handed_off: bool) {
-        drop(self.settings);
-        let _ = self.outbox.complete_outside(self.attempt, handed_off);
+        drop(self.lease);
+        if let Some(audit) = self.audit {
+            audit.complete(if handed_off {
+                purge_assist::Delivery::Shared
+            } else {
+                purge_assist::Delivery::Failed
+            });
+        }
     }
 }
 
 struct ReplyEnvelope {
     body: Reply,
-    audit: Option<TransportAudit>,
+    authority: Option<AuthorizedReply>,
 }
 
 enum ReplySender {
@@ -71,15 +88,15 @@ impl Request {
         self.respond_audited(reply, None);
     }
 
-    pub fn respond_audited(self, body: Reply, audit: Option<TransportAudit>) {
+    pub fn respond_audited(self, body: Reply, authority: Option<AuthorizedReply>) {
         match self.reply {
             ReplySender::Bridge(reply) => {
-                let _ = reply.send(ReplyEnvelope { body, audit });
+                let _ = reply.send(ReplyEnvelope { body, authority });
             }
             #[cfg(test)]
             ReplySender::Test(reply) => {
-                if let Some(audit) = audit {
-                    audit.complete(body.is_ok());
+                if let Some(authority) = authority {
+                    authority.complete(body.is_ok());
                 }
                 let _ = reply.send(body);
             }
@@ -109,7 +126,6 @@ pub struct Host {
     stop: Arc<AtomicBool>,
     connected: Arc<AtomicU64>,
     pub requests: Receiver<Request>,
-    _announcement: Announcement,
 }
 
 /// An exclusive share-mode lease keeps startup cleanup from removing a live window's descriptor.
@@ -199,7 +215,6 @@ impl Host {
             stop: Arc::new(AtomicBool::new(false)),
             connected: Arc::new(AtomicU64::new(0)),
             requests,
-            _announcement: announcement,
         };
         let stop = host.stop.clone();
         let connected = host.connected.clone();
@@ -207,6 +222,7 @@ impl Host {
             .name("purge-mcp-bridge".into())
             .spawn(move || {
                 listen(pipe, &stop, &connected, &tx, &wake, &secret);
+                drop(announcement);
                 drop(tx);
                 wake();
             })?;
@@ -272,12 +288,33 @@ impl Read for PipeReader<'_> {
     }
 }
 
-struct PipeWriter<'a>(&'a PipeServer);
+struct PipeWriter<'a> {
+    pipe: &'a PipeServer,
+    stop: &'a AtomicBool,
+    gate: Option<(Arc<AtomicBool>, Instant)>,
+}
+
+impl PipeWriter<'_> {
+    fn permits(&self, valid: &AtomicBool, deadline: Instant) -> bool {
+        valid.load(Ordering::Acquire)
+            && Instant::now() < deadline
+            && !self.stop.load(Ordering::Acquire)
+            && self.pipe.client_connected()
+    }
+}
 
 impl Write for PipeWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .write_all_with_timeout(bytes, self.0.options().write_timeout)?;
+        // FrameWriter encodes the response before calling this write.
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|(valid, deadline)| !self.permits(valid, *deadline))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.pipe
+            .write_all_with_timeout(bytes, self.pipe.options().write_timeout)?;
         Ok(bytes.len())
     }
 
@@ -301,7 +338,14 @@ fn serve(
         deadline: Instant::now() + READ_TIMEOUT,
     };
     let mut reader = FrameReader::new(BufReader::new(reader), BRIDGE_REQUEST_BYTES);
-    let mut writer = FrameWriter::new(PipeWriter(pipe), BRIDGE_RESPONSE_BYTES);
+    let mut writer = FrameWriter::new(
+        PipeWriter {
+            pipe,
+            stop,
+            gate: None,
+        },
+        BRIDGE_RESPONSE_BYTES,
+    );
     let mut challenged = false;
     while !stop.load(Ordering::Acquire) {
         reader.get_mut().get_mut().deadline = Instant::now() + READ_TIMEOUT;
@@ -350,16 +394,22 @@ fn serve(
         if probe {
             std::thread::sleep(probe_answer_delay(started.elapsed()));
         }
-        if let Some((_, deadline)) = &delivery
-            && (Instant::now() >= *deadline
-                || stop.load(Ordering::Acquire)
-                || !pipe.client_connected())
+        let writer_pipe = writer.get_mut();
+        writer_pipe.gate = None;
+        if let Some((authority, deadline)) = &delivery
+            && response.body.is_ok()
         {
-            response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
+            if let Some(authority) = authority
+                && writer_pipe.permits(&authority.valid, *deadline)
+            {
+                writer_pipe.gate = Some((authority.valid.clone(), *deadline));
+            } else {
+                response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
+            }
         }
         let written = writer.send(&response).is_ok();
-        if let Some((audit, _)) = delivery {
-            audit.complete(written && response.body.is_ok());
+        if let Some((Some(authority), _)) = delivery {
+            authority.complete(written && response.body.is_ok());
         }
         if !written {
             break;
@@ -375,12 +425,12 @@ fn dispatch(
     tx: &Sender<Request>,
     wake: &Wake,
     pipe: &PipeServer,
-) -> (Response, Option<(TransportAudit, Instant)>) {
+) -> (Response, Option<(Option<AuthorizedReply>, Instant)>) {
     let deadline = Instant::now() + REPLY_TIMEOUT;
     let (reply, rx) = mpsc::channel();
     let failure = |message| ReplyEnvelope {
         body: Err(ErrorObject::runtime(message)),
-        audit: None,
+        authority: None,
     };
     let envelope = if tx
         .send(Request {
@@ -416,7 +466,7 @@ fn dispatch(
             id: Some(id),
             body: envelope.body,
         },
-        envelope.audit.map(|audit| (audit, deadline)),
+        Some((envelope.authority, deadline)),
     )
 }
 
@@ -537,6 +587,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn revoked_authorization_blocks_a_data_reply_even_without_an_audit_receipt() {
+        let profile = Profile::new();
+        let host = profile.host();
+        let mut mcp = McpSession::start(&profile);
+        mcp.tool(1, "list_scans", json!({}));
+        let request = host.requests.recv_timeout(WAIT).unwrap();
+        request.respond_audited(
+            Ok(json!({"scans": []})),
+            Some(AuthorizedReply {
+                lease: None,
+                audit: None,
+                valid: Arc::new(AtomicBool::new(false)),
+            }),
+        );
+        let reply = mcp.reply();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+    }
+
+    #[test]
     fn local_pipe_routes_a_view_to_the_window_and_delivers_its_refusal() {
         let dir = std::env::temp_dir().join(format!(
             "purge-mcp-bridge-test-{:016x}",
@@ -630,6 +700,14 @@ pub(crate) mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         drop(host);
+        let deadline = Instant::now() + WAIT;
+        while dir.join(BRIDGE_FILE).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "bridge did not remove its announcement"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(!dir.join(BRIDGE_FILE).exists());
         fs::write(dir.join(BRIDGE_FILE), "stale").unwrap();
         drop(Announcement::claim(&dir).unwrap());

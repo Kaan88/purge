@@ -485,6 +485,7 @@ impl PurgeApp {
                 }
             }
             Some(Dialog::ClearOutbox) => self.show_assist_history(cx, allow),
+            Some(Dialog::ResetSettings(_)) if allow => self.reset_assist_settings(cx),
             Some(Dialog::Outbox) => {
                 a.entries.clear();
                 a.entry = None;

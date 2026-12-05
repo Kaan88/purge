@@ -106,7 +106,7 @@ impl PurgeApp {
             return;
         }
         next.remove_endpoint(endpoint.id);
-        self.persist_services(cx, next, Some(endpoint.clone()), None, None);
+        self.persist_services(cx, next, None);
     }
 
     fn read_editor(
@@ -191,21 +191,26 @@ impl PurgeApp {
     }
 
     fn commit_services(&mut self, cx: &mut Cx<'_, ()>, next: AssistSettings, key: Option<Secret>) {
-        let edit = self.model.assist.editor.as_ref().map(|editor| editor.id);
-        let old = edit
-            .and_then(|id| self.model.assist.settings.endpoint(id))
-            .cloned();
-        let updated = edit.and_then(|id| next.endpoint(id)).cloned();
-        self.persist_services(cx, next, old, updated, key);
+        self.persist_services(cx, next, key);
     }
 
-    fn persist_services(
+    fn persist_services(&mut self, cx: &mut Cx<'_, ()>, next: AssistSettings, key: Option<Secret>) {
+        let sample = self.model.assist.sample;
+        let store = self.store.clone();
+        self.start_service_save(cx, false, move || {
+            if sample {
+                Ok(next)
+            } else {
+                commit_saved(&store, next, key.as_ref())
+            }
+        });
+    }
+
+    fn start_service_save(
         &mut self,
         cx: &mut Cx<'_, ()>,
-        next: AssistSettings,
-        old: Option<Endpoint>,
-        updated: Option<Endpoint>,
-        key: Option<Secret>,
+        reset: bool,
+        save: impl FnOnce() -> Result<AssistSettings, ServiceSaveError> + Send + 'static,
     ) {
         let a = &mut self.model.assist;
         if a.saving {
@@ -214,26 +219,28 @@ impl PurgeApp {
         }
         let generation = a.editor_generation;
         let close_editor = a.editor.is_some();
-        let sample = a.sample;
-        let store = self.store.clone();
-        match job(cx, "purge-service-save", move || {
-            if sample {
-                Ok(next)
-            } else {
-                commit_saved(&store, next, old.as_ref(), updated.as_ref(), key.as_ref())
-            }
-        }) {
+        if let Some(link) = &mut self.link {
+            link.quiesce_assist(a);
+        }
+        match job(cx, "purge-service-save", save) {
             Ok(result) => {
                 a.saving = true;
                 a.message = Some(text::SAVING_SETTINGS.into());
                 a.service_save = Some(ServiceSave {
                     generation,
                     close_editor,
+                    reset,
                     result,
                 });
             }
             Err(_) => a.message = Some(text::SAVE_SETTINGS_FAILED.into()),
         }
+    }
+
+    pub(super) fn reset_assist_settings(&mut self, cx: &mut Cx<'_, ()>) {
+        let store = self.store.clone();
+        let prior = self.model.assist.settings.revision();
+        self.start_service_save(cx, true, move || reset_saved(&store, prior));
     }
 
     pub(in crate::app) fn leave_assist_settings(&mut self) {
@@ -250,9 +257,18 @@ impl PurgeApp {
         a.history_message = None;
         a.dialog = Some(Dialog::Outbox);
         self.view.assist.reset_modal();
+        if a.history_clear.is_some() {
+            a.history_loading = true;
+            return;
+        }
+        a.history_job = None;
         let outbox = a.outbox.clone();
         match job(cx, "purge-request-history", move || {
-            let outbox = outbox.ok_or(text::OUTBOX_READ_FAILED)?;
+            let outbox = outbox.ok_or(if clear {
+                text::OUTBOX_CLEAR_FAILED
+            } else {
+                text::OUTBOX_READ_FAILED
+            })?;
             if clear {
                 outbox.clear().map_err(|_| text::OUTBOX_CLEAR_FAILED)?;
             }
@@ -260,7 +276,11 @@ impl PurgeApp {
         }) {
             Ok(result) => {
                 a.history_loading = true;
-                a.history_job = Some(result);
+                if clear {
+                    a.history_clear = Some(result);
+                } else {
+                    a.history_job = Some(result);
+                }
             }
             Err(_) => a.history_message = Some(text::OUTBOX_READ_FAILED),
         }
@@ -278,13 +298,14 @@ impl PurgeApp {
             let current =
                 self.model.page == Page::Settings && a.editor_generation == save.generation;
             let close = current && save.close_editor;
+            let reset = save.reset;
             a.service_save = None;
             a.saving = false;
-            let close_window = std::mem::take(&mut self.close_after_assist_save);
             match result {
                 Ok(settings) => {
                     a.settings = settings;
-                    a.message = None;
+                    a.settings_unreadable = false;
+                    a.message = reset.then(|| text::RESET_SETTINGS_DONE.into());
                     if close {
                         self.close_service_editor();
                         self.focus.focus(id("AssistServiceBox"));
@@ -292,22 +313,45 @@ impl PurgeApp {
                         // A draft left open on navigation cannot overwrite the completed save.
                         self.model.assist.editor = None;
                     }
-                    if close_window {
-                        self.close(cx);
-                        return;
-                    }
                 }
                 Err(ServiceSaveError::Stale(settings)) => {
                     a.settings = settings;
+                    a.settings_unreadable = false;
                     self.close_service_editor();
                     self.model.assist.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
                     self.toast(cx, text::SETTINGS_CHANGED_ELSEWHERE);
+                    self.hold_shutdown_notice(cx);
+                }
+                Err(ServiceSaveError::Unreadable) => {
+                    a.settings_unreadable = true;
+                    self.close_service_editor();
+                    self.toast(cx, text::SETTINGS_UNREADABLE);
+                    self.hold_shutdown_notice(cx);
                 }
                 Err(ServiceSaveError::Failed(message)) => {
                     a.message = Some(message.into());
-                    if !current || close_window {
+                    if !current || self.shutdown_deadline.is_some() {
                         self.toast(cx, message);
                     }
+                    self.hold_shutdown_notice(cx);
+                }
+            }
+            self.view.page_dirty = true;
+            cx.request_redraw_all();
+        }
+        let a = &mut self.model.assist;
+        if let Some(rx) = &a.history_clear
+            && let Some(result) = take(rx, text::OUTBOX_CLEAR_FAILED)
+        {
+            a.history_clear = None;
+            a.history_loading = false;
+            match result {
+                Ok(entries) if matches!(a.dialog, Some(Dialog::Outbox)) => a.entries = entries,
+                Ok(_) => {}
+                Err(message) => {
+                    a.history_message = Some(message);
+                    self.toast(cx, message);
+                    self.hold_shutdown_notice(cx);
                 }
             }
             self.view.page_dirty = true;
@@ -327,6 +371,12 @@ impl PurgeApp {
                 self.view.page_dirty = true;
                 cx.request_redraw_all();
             }
+        }
+    }
+
+    fn hold_shutdown_notice(&mut self, cx: &Cx<'_, ()>) {
+        if self.shutdown_deadline.is_some() {
+            self.shutdown_notice_until = Some(cx.now() + std::time::Duration::from_secs(2));
         }
     }
 
@@ -437,10 +487,14 @@ impl PurgeApp {
             return true;
         }
         match control.0 {
+            "AssistResetSettings" if a.settings_unreadable => {
+                a.dialog = Some(Dialog::ResetSettings(Default::default()));
+                self.focus.focus(CLOSE);
+            }
             "AssistModeOff" => {
                 let mut next = a.settings.clone();
                 next.set_mode(AssistMode::Off);
-                self.persist_services(cx, next, None, None, None);
+                self.persist_services(cx, next, None);
             }
             "AssistServiceBox" => self.assist_picker(Dialog::ProviderPicker),
             "AssistServiceMenu" => self.open_menu(crate::view::MenuKind::AssistService(control.1)),
@@ -567,50 +621,88 @@ fn take<T, E>(receiver: &Receiver<Result<T, E>>, stopped: E) -> Option<Result<T,
     }
 }
 
-const RESTORE_FAILED: &str =
-    "Credential Manager could not restore a key. Check the saved service before using it.";
+fn write_lock(store: &crate::prefs::Store) -> Result<std::fs::File, ServiceSaveError> {
+    store.assistant_lock(true).map_err(|error| {
+        ServiceSaveError::Failed(if error.kind() == std::io::ErrorKind::TimedOut {
+            text::SAVE_LOCK_BUSY
+        } else {
+            text::SAVE_SETTINGS_FAILED
+        })
+    })
+}
+
+fn reset_saved(
+    store: &crate::prefs::Store,
+    prior: u64,
+) -> Result<AssistSettings, ServiceSaveError> {
+    let _lock = write_lock(store)?;
+    if let Ok(current) = store.read_assistant() {
+        return Err(ServiceSaveError::Stale(current));
+    }
+    let failed = |_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED);
+    store.backup_bad_assistant_settings().map_err(failed)?;
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos() as u64);
+    let fresh = AssistSettings::reset_at(epoch.max(prior.saturating_add(1)));
+    store
+        .save_assistant(&fresh)
+        .map_err(|_| ServiceSaveError::Failed(text::RESET_SETTINGS_FAILED))?;
+    Ok(fresh)
+}
 
 fn commit_saved(
     store: &crate::prefs::Store,
     mut next: AssistSettings,
-    old: Option<&Endpoint>,
-    updated: Option<&Endpoint>,
     key: Option<&Secret>,
 ) -> Result<AssistSettings, ServiceSaveError> {
-    let failed = |_| ServiceSaveError::Failed(text::SAVE_SETTINGS_FAILED);
-    let _lock = store.assistant_lock(true).map_err(failed)?;
-    let current = store.read_assistant().map_err(failed)?;
+    let _lock = write_lock(store)?;
+    let current = store
+        .read_assistant()
+        .map_err(|_| ServiceSaveError::Unreadable)?;
     if current.revision() != next.revision() {
         return Err(ServiceSaveError::Stale(current));
     }
     next.advance_revision();
-    persist(store, &next, old, updated, key).map_err(ServiceSaveError::Failed)?;
+    persist(store, &current, &mut next, key).map_err(ServiceSaveError::Failed)?;
     Ok(next)
 }
 
 trait ServiceStorage {
     type Key;
 
-    fn key(&self, name: &str) -> Result<Option<Self::Key>, &'static str>;
-    fn set_key(&self, name: &str, key: Option<&Self::Key>) -> Result<(), &'static str>;
+    fn fresh_slot(&self) -> Result<String, &'static str>;
+    fn write_key(&self, name: &str, key: &Self::Key) -> Result<(), &'static str>;
+    fn remove_key(&self, name: &str) -> bool;
+    fn retirements(&self) -> Result<Vec<String>, &'static str>;
+    fn set_retirements(&self, names: &[String]) -> Result<(), &'static str>;
     fn save(&self, settings: &AssistSettings) -> Result<(), &'static str>;
 }
 
 impl ServiceStorage for crate::prefs::Store {
     type Key = Secret;
 
-    fn key(&self, name: &str) -> Result<Option<Secret>, &'static str> {
-        purge_assist::read_key(name).map_err(|_| text::KEY_SAVE_FAILED)
+    fn fresh_slot(&self) -> Result<String, &'static str> {
+        let random = || purge_win::os::random_u64().map_err(|_| text::KEY_SAVE_FAILED);
+        Ok(format!("{:016x}{:016x}", random()?, random()?))
     }
 
-    fn set_key(&self, name: &str, key: Option<&Secret>) -> Result<(), &'static str> {
-        if let Some(key) = key {
-            purge_assist::save_key(name, key).map_err(|_| text::KEY_SAVE_FAILED)
-        } else {
-            purge_assist::remove_key(name)
-                .map(|_| ())
-                .map_err(|_| text::KEY_REMOVE_FAILED)
-        }
+    fn write_key(&self, name: &str, key: &Secret) -> Result<(), &'static str> {
+        purge_assist::save_key(name, key).map_err(|_| text::KEY_SAVE_FAILED)
+    }
+
+    fn remove_key(&self, name: &str) -> bool {
+        purge_assist::remove_key(name).is_ok()
+    }
+
+    fn retirements(&self) -> Result<Vec<String>, &'static str> {
+        self.assistant_retirements()
+            .map_err(|_| text::SAVE_SETTINGS_FAILED)
+    }
+
+    fn set_retirements(&self, names: &[String]) -> Result<(), &'static str> {
+        self.save_assistant_retirements(names)
+            .map_err(|_| text::SAVE_SETTINGS_FAILED)
     }
 
     fn save(&self, settings: &AssistSettings) -> Result<(), &'static str> {
@@ -619,42 +711,60 @@ impl ServiceStorage for crate::prefs::Store {
     }
 }
 
-/// Back up only the affected credentials. Apply the configuration only after the worker succeeds.
+/// Journal both slots before the write. The atomic settings publication decides which
+/// slot is live, even if this process stops at any point.
 fn persist<S: ServiceStorage>(
     storage: &S,
-    next: &AssistSettings,
-    old: Option<&Endpoint>,
-    updated: Option<&Endpoint>,
+    current: &AssistSettings,
+    next: &mut AssistSettings,
     key: Option<&S::Key>,
 ) -> Result<(), &'static str> {
-    let old = old.filter(|e| e.has_key).map(credential);
-    let current = updated.filter(|e| e.has_key).map(credential);
-    let writes = current
-        .as_deref()
-        .zip(key)
-        .map(|(name, key)| (name, Some(key)));
-    let remove = old
-        .as_deref()
-        .filter(|old| Some(*old) != current.as_deref());
-    let mut applied = Vec::new();
-    let result = (|| {
-        for (name, value) in writes.into_iter().chain(remove.map(|name| (name, None))) {
-            let previous = storage.key(name)?;
-            storage.set_key(name, value)?;
-            applied.push((name, previous));
-        }
-        storage.save(next)
-    })();
-    if result.is_err() {
-        let mut restored = true;
-        for (name, previous) in applied.into_iter().rev() {
-            restored &= storage.set_key(name, previous.as_ref()).is_ok();
-        }
-        if !restored {
-            return Err(RESTORE_FAILED);
-        }
+    let mut journal = storage.retirements()?;
+    let fresh = if key.is_some() {
+        let id = next
+            .active()
+            .filter(|endpoint| endpoint.has_key)
+            .ok_or(text::KEY_SAVE_FAILED)?
+            .id;
+        next.set_credential_id(id, storage.fresh_slot()?);
+        Some(credential(next.endpoint(id).expect("active endpoint")))
+    } else {
+        None
+    };
+    let live: std::collections::HashSet<_> = next
+        .endpoints()
+        .iter()
+        .filter(|endpoint| endpoint.has_key)
+        .map(credential)
+        .collect();
+    journal.extend(
+        current
+            .endpoints()
+            .iter()
+            .filter(|endpoint| endpoint.has_key)
+            .map(credential)
+            .filter(|name| !live.contains(name)),
+    );
+    journal.extend(fresh.iter().cloned());
+    journal.sort_unstable();
+    journal.dedup();
+    if !journal.is_empty() {
+        storage.set_retirements(&journal)?;
     }
-    result
+    if let Some((name, key)) = fresh.as_deref().zip(key) {
+        storage.write_key(name, key)?;
+    }
+    storage.save(next)?;
+    if !journal.is_empty() {
+        journal.retain(|name| {
+            !live.contains(name)
+                && name.starts_with(purge_assist::KEY_PREFIX)
+                && !storage.remove_key(name)
+        });
+        // Failed maintenance is retried on the next save. Publication has already succeeded.
+        let _ = storage.set_retirements(&journal);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -673,13 +783,13 @@ mod tests {
         let mut online = first.load_assistant();
         online.set_mode(AssistMode::OutsideClient);
         online.on_consent(true);
-        assert!(commit_saved(&first, online, None, None, None).is_ok());
+        assert!(commit_saved(&first, online, None).is_ok());
         let stale = other.load_assistant();
         let mut off = first.load_assistant();
         off.set_mode(AssistMode::Off);
-        assert!(commit_saved(&first, off, None, None, None).is_ok());
+        assert!(commit_saved(&first, off, None).is_ok());
         assert!(matches!(
-            commit_saved(&other, stale, None, None, None),
+            commit_saved(&other, stale, None),
             Err(ServiceSaveError::Stale(latest)) if latest.mode() == AssistMode::Off
         ));
         assert_eq!(first.load_assistant().mode(), AssistMode::Off);
@@ -688,34 +798,46 @@ mod tests {
     struct MemoryStore {
         settings: RefCell<AssistSettings>,
         keys: RefCell<HashMap<String, &'static str>>,
-        calls: Cell<usize>,
-        fail_keys: Vec<usize>,
-        fail_settings: bool,
+        journal: RefCell<Vec<String>>,
+        fail_key: bool,
+        fail_settings: Cell<bool>,
+        fail_cleanup: Cell<bool>,
     }
 
     impl ServiceStorage for MemoryStore {
         type Key = &'static str;
 
-        fn key(&self, name: &str) -> Result<Option<Self::Key>, &'static str> {
-            Ok(self.keys.borrow().get(name).copied())
+        fn fresh_slot(&self) -> Result<String, &'static str> {
+            Ok("00000000000000000000000000000001".into())
         }
 
-        fn set_key(&self, name: &str, key: Option<&Self::Key>) -> Result<(), &'static str> {
-            let call = self.calls.get() + 1;
-            self.calls.set(call);
-            if self.fail_keys.contains(&call) {
+        fn write_key(&self, name: &str, key: &Self::Key) -> Result<(), &'static str> {
+            if self.fail_key {
                 return Err(text::KEY_SAVE_FAILED);
             }
-            if let Some(key) = key {
-                self.keys.borrow_mut().insert(name.to_owned(), key);
-            } else {
+            self.keys.borrow_mut().insert(name.to_owned(), key);
+            Ok(())
+        }
+
+        fn remove_key(&self, name: &str) -> bool {
+            if !self.fail_cleanup.get() {
                 self.keys.borrow_mut().remove(name);
+                return true;
             }
+            false
+        }
+
+        fn retirements(&self) -> Result<Vec<String>, &'static str> {
+            Ok(self.journal.borrow().clone())
+        }
+
+        fn set_retirements(&self, names: &[String]) -> Result<(), &'static str> {
+            self.journal.replace(names.to_owned());
             Ok(())
         }
 
         fn save(&self, settings: &AssistSettings) -> Result<(), &'static str> {
-            if self.fail_settings {
+            if self.fail_settings.get() {
                 return Err(text::SAVE_SETTINGS_FAILED);
             }
             self.settings.replace(settings.clone());
@@ -724,9 +846,10 @@ mod tests {
     }
 
     fn attempt(
-        fail_keys: Vec<usize>,
+        fail_key: bool,
         fail_settings: bool,
-    ) -> (Result<(), &'static str>, MemoryStore, String) {
+        fail_cleanup: bool,
+    ) -> (Result<(), &'static str>, MemoryStore, String, String) {
         let mut current = AssistSettings::new();
         let id = current.add_custom("Current", "http://localhost:1234/v1", "old-model");
         current.on_key_stored(id);
@@ -735,48 +858,103 @@ mod tests {
         let old_name = credential(&old);
         let mut next = current.clone();
         next.set_model(id, "new-model");
+        next.on_key_stored(id);
         let store = MemoryStore {
-            settings: RefCell::new(current),
+            settings: RefCell::new(current.clone()),
             keys: RefCell::new(HashMap::from([(old_name.clone(), "old-key")])),
-            calls: Cell::new(0),
-            fail_keys,
-            fail_settings,
+            journal: RefCell::new(Vec::new()),
+            fail_key,
+            fail_settings: Cell::new(fail_settings),
+            fail_cleanup: Cell::new(fail_cleanup),
         };
-        let key = "draft-key";
-        let result = persist(&store, &next, Some(&old), next.active(), Some(&key));
-        assert_eq!(
-            store
-                .settings
-                .borrow()
-                .ready()
-                .unwrap()
-                .endpoint
-                .unwrap()
-                .model,
-            "old-model"
-        );
-        (result, store, old_name)
+        let result = persist(&store, &current, &mut next, Some(&"draft-key"));
+        (result, store, old_name, credential(next.active().unwrap()))
     }
 
     #[test]
     fn a_key_write_failure_keeps_the_working_service() {
-        let (result, store, name) = attempt(vec![1], false);
+        let (result, store, name, _) = attempt(true, false, false);
         assert_eq!(result, Err(text::KEY_SAVE_FAILED));
         assert_eq!(store.keys.borrow()[&name], "old-key");
     }
 
     #[test]
-    fn a_settings_write_failure_rolls_the_key_back() {
-        let (result, store, name) = attempt(vec![], true);
+    fn interruption_after_the_key_write_keeps_the_old_approval_and_reclaims_the_orphan() {
+        let (result, store, name, orphan) = attempt(false, true, false);
         assert_eq!(result, Err(text::SAVE_SETTINGS_FAILED));
+        assert_ne!(name, orphan);
+        let current = store.settings.borrow().clone();
+        assert_eq!(
+            credential(current.ready().unwrap().endpoint.as_ref().unwrap()),
+            name
+        );
         assert_eq!(store.keys.borrow()[&name], "old-key");
-        assert_eq!(store.calls.get(), 2);
+        assert_eq!(store.keys.borrow()[&orphan], "draft-key");
+        assert!(store.journal.borrow().contains(&orphan));
+
+        store.fail_settings.set(false);
+        persist(&store, &current, &mut current.clone(), None).unwrap();
+        assert_eq!(store.keys.borrow()[&name], "old-key");
+        assert!(!store.keys.borrow().contains_key(&orphan));
     }
 
     #[test]
-    fn a_failed_rollback_has_its_own_error() {
-        let (result, store, name) = attempt(vec![2], true);
-        assert_eq!(result, Err(RESTORE_FAILED));
-        assert_eq!(store.keys.borrow()[&name], "draft-key");
+    fn a_failed_retirement_cannot_change_the_new_key_and_is_retried() {
+        let (result, store, name, fresh) = attempt(false, false, true);
+        assert!(result.is_ok());
+        assert_eq!(store.keys.borrow()[&fresh], "draft-key");
+        assert_eq!(
+            store.journal.borrow().as_slice(),
+            std::slice::from_ref(&name)
+        );
+        let current = store.settings.borrow().clone();
+        store.fail_cleanup.set(false);
+        persist(&store, &current, &mut current.clone(), None).unwrap();
+        assert_eq!(store.keys.borrow()[&fresh], "draft-key");
+        assert!(!store.keys.borrow().contains_key(&name));
+    }
+
+    #[test]
+    fn another_windows_request_times_out_the_save() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        let reader = crate::prefs::Store::at(path.clone());
+        let writer = crate::prefs::Store::at(path);
+        let _in_flight = reader.assistant_lock(false).unwrap();
+        assert!(matches!(
+            commit_saved(&writer, AssistSettings::new(), None),
+            Err(ServiceSaveError::Failed(text::SAVE_LOCK_BUSY))
+        ));
+        assert_eq!(writer.load_assistant().revision(), 0);
+    }
+
+    #[test]
+    fn reset_backs_up_unknown_settings_before_publishing_defaults() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        let store = crate::prefs::Store::at(path.clone());
+        let bad = br#"{"unknown_field":true}"#;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path.with_file_name("assistant-settings.json"), bad).unwrap();
+        assert!(matches!(
+            commit_saved(&store, AssistSettings::new(), None),
+            Err(ServiceSaveError::Unreadable)
+        ));
+        let Ok(fresh) = reset_saved(&store, 10) else {
+            panic!("the bad settings should be recoverable");
+        };
+        assert_eq!(fresh.mode(), AssistMode::Off);
+        assert!(fresh.revision() > 10);
+        let backup = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .find(|file| {
+                file.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("assistant-settings.invalid-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), bad);
     }
 }

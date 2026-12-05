@@ -472,6 +472,7 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
     pub fn load_assistant(&self) -> purge_ui_model::assist::AssistSettings {
         self.read_assistant().unwrap_or_default()
     }
@@ -496,6 +497,14 @@ impl Store {
     /// Locks a permanent sidecar. Every credential/settings transaction takes it exclusively.
     /// A request holds a shared lock from its final verification through transport.
     pub fn assistant_lock(&self, exclusive: bool) -> std::io::Result<std::fs::File> {
+        self.assistant_lock_for(exclusive, std::time::Duration::from_secs(2))
+    }
+
+    pub fn assistant_lock_for(
+        &self,
+        exclusive: bool,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::fs::File> {
         let path = self
             .path
             .as_ref()
@@ -510,12 +519,59 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(lock)?;
-        if exclusive {
-            file.lock()?;
-        } else {
-            file.lock_shared()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let result = if exclusive {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            };
+            match result {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
         }
-        Ok(file)
+    }
+
+    fn assistant_write_path(&self, name: &str) -> std::io::Result<PathBuf> {
+        Ok(self
+            .writable_path()
+            .ok_or_else(|| std::io::Error::other("Assistant settings storage is unavailable"))?
+            .with_file_name(name))
+    }
+
+    // The journal contains only managed slot names, written before changing Credential Manager.
+    pub fn assistant_retirements(&self) -> std::io::Result<Vec<String>> {
+        let path = self.assistant_write_path("assistant-credential-retirements.json")?;
+        match settings::read_patiently(&path)? {
+            Some(text) => Ok(serde_json::from_str(&text)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn save_assistant_retirements(&self, names: &[String]) -> std::io::Result<()> {
+        let path = self.assistant_write_path("assistant-credential-retirements.json")?;
+        settings::write_atomic(&path, &serde_json::to_string(names)?)
+    }
+
+    /// Called under the exclusive assistant lock after the user confirms a reset.
+    pub fn backup_bad_assistant_settings(&self) -> std::io::Result<()> {
+        let path = self.assistant_write_path("assistant-settings.json")?;
+        let nonce = purge_win::os::random_u64().map_err(std::io::Error::other)?;
+        let backup = path.with_file_name(format!("assistant-settings.invalid-{nonce:016x}.json"));
+        let mut source = std::fs::File::open(path)?;
+        let mut target = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(backup)?;
+        std::io::copy(&mut source, &mut target)?;
+        target.sync_all()
     }
 
     pub fn save_assistant(
@@ -523,9 +579,8 @@ impl Store {
         assistant: &purge_ui_model::assist::AssistSettings,
     ) -> Result<(), String> {
         let path = self
-            .writable_path()
-            .ok_or("Assistant settings storage is unavailable")?
-            .with_file_name("assistant-settings.json");
+            .assistant_write_path("assistant-settings.json")
+            .map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(assistant).map_err(|e| e.to_string())?;
         settings::write_atomic(&path, &text).map_err(|e| e.to_string())?;
         Ok(())

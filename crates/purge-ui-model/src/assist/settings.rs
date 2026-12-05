@@ -193,6 +193,9 @@ pub struct Endpoint {
     /// The saved key version. Older settings with a saved key start at zero.
     #[serde(default)]
     pub key_generation: u64,
+    /// The immutable credential slot. Older services use their original credential name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
 }
 
 impl Endpoint {
@@ -396,6 +399,7 @@ struct PendingConsent {
 #[serde(default, deny_unknown_fields)]
 pub struct AssistSettings {
     revision: u64,
+    outside_generation: u64,
     mode: AssistMode,
     endpoints: Vec<Endpoint>,
     active: Option<EndpointId>,
@@ -417,6 +421,7 @@ impl AssistSettings {
     pub fn new() -> Self {
         Self {
             revision: 0,
+            outside_generation: 0,
             mode: AssistMode::Off,
             endpoints: Vec::new(),
             active: None,
@@ -435,6 +440,27 @@ impl AssistSettings {
     /// Advances this snapshot for an atomic write.
     pub fn advance_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Identifies an uninterrupted period of outside-client enablement.
+    pub fn outside_generation(&self) -> u64 {
+        self.outside_generation
+    }
+
+    /// A reset starts a fresh settings and bridge epoch.
+    pub fn reset_at(revision: u64) -> Self {
+        Self {
+            revision,
+            outside_generation: revision,
+            ..Self::new()
+        }
+    }
+
+    /// Binds a replacement key to its new, never reused storage slot.
+    pub fn set_credential_id(&mut self, id: EndpointId, slot: String) {
+        if let Some(endpoint) = self.endpoints.iter_mut().find(|endpoint| endpoint.id == id) {
+            endpoint.credential_id = Some(slot);
+        }
     }
 
     /// The mode.
@@ -502,6 +528,7 @@ impl AssistSettings {
             model: String::new(),
             has_key: false,
             key_generation: 0,
+            credential_id: None,
         })
     }
 
@@ -517,6 +544,7 @@ impl AssistSettings {
             model: DEFAULT_ANTHROPIC_MODEL.into(),
             has_key: false,
             key_generation: 0,
+            credential_id: None,
         })
     }
 
@@ -532,6 +560,7 @@ impl AssistSettings {
             model: clip(model),
             has_key: false,
             key_generation: 0,
+            credential_id: None,
         })
     }
 
@@ -554,6 +583,7 @@ impl AssistSettings {
             model: String::new(),
             has_key: false,
             key_generation: 0,
+            credential_id: None,
         }))
     }
 
@@ -588,11 +618,12 @@ impl AssistSettings {
         *e = changed;
         if e.has_key {
             e.has_key = false;
+            e.credential_id = None;
             e.key_generation = e.key_generation.wrapping_add(1);
             out.push(SettingsEffect::RemoveKey(id));
         }
         if in_use {
-            self.mode = AssistMode::Off;
+            self.apply_mode(AssistMode::Off);
         }
         if !self.endpoints.iter().any(|e| e.consent_key() == old) {
             self.consents.remove(&old);
@@ -644,6 +675,7 @@ impl AssistSettings {
         match self.endpoints.iter_mut().find(|e| e.id == id) {
             Some(e) if e.has_key => {
                 e.has_key = false;
+                e.credential_id = None;
                 e.key_generation = e.key_generation.wrapping_add(1);
                 vec![SettingsEffect::RemoveKey(id), SettingsEffect::Save]
             }
@@ -668,7 +700,7 @@ impl AssistSettings {
         if self.active == Some(id) {
             self.active = None;
             if matches!(self.mode, AssistMode::Local | AssistMode::Online) {
-                self.mode = AssistMode::Off;
+                self.apply_mode(AssistMode::Off);
             }
         }
         out.push(SettingsEffect::Save);
@@ -692,7 +724,7 @@ impl AssistSettings {
         match mode {
             AssistMode::Off => {
                 self.pending = None;
-                self.mode = AssistMode::Off;
+                self.apply_mode(AssistMode::Off);
                 vec![SettingsEffect::Save]
             }
             AssistMode::OutsideClient => self.change(mode, None),
@@ -727,7 +759,7 @@ impl AssistSettings {
         };
         if consented {
             self.pending = None;
-            self.mode = mode;
+            self.apply_mode(mode);
             if endpoint.is_some() {
                 self.active = endpoint;
             }
@@ -744,6 +776,13 @@ impl AssistSettings {
             address: target.map(Endpoint::consent_key),
         });
         vec![SettingsEffect::AskConsent { service }]
+    }
+
+    fn apply_mode(&mut self, mode: AssistMode) {
+        if (self.mode == AssistMode::OutsideClient) != (mode == AssistMode::OutsideClient) {
+            self.outside_generation = self.outside_generation.wrapping_add(1);
+        }
+        self.mode = mode;
     }
 
     /// The consent dialog's answer. "Allow" records the consent for that address and applies the

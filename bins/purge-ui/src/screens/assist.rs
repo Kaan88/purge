@@ -78,7 +78,9 @@ impl Default for AssistView {
         .map(|(id, timer)| {
             let mut field = TextField::new();
             field.set_secret(id == KEY);
-            field.set_undo(id == ADDRESS);
+            if id == ADDRESS {
+                field.set_undo(true);
+            }
             Edit {
                 id,
                 timer,
@@ -782,6 +784,7 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         }
         Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
         Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
+        Some(Dialog::ResetSettings(_)) => text::RESET_SETTINGS_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
         None => String::new(),
     }
@@ -797,7 +800,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         Dialog::Consent(_) | Dialog::OutsideConsent(_) => 480.0,
         Dialog::ShareScan { .. } => 595.0,
         Dialog::Test { .. } | Dialog::LoadModels { .. } => 370.0,
-        Dialog::ClearOutbox | Dialog::RemoveService { .. } => 340.0,
+        Dialog::ClearOutbox | Dialog::RemoveService { .. } | Dialog::ResetSettings(_) => 340.0,
     };
     let h = (ui.size.1 - 100.0).clamp(260.0, max_h);
     let destination = dialog.destination();
@@ -1118,7 +1121,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                     text::CLEAR_OUTBOX,
                     Style::Standard,
                     None,
-                    !a.entries.is_empty(),
+                    a.outbox.is_some() && !a.history_loading,
                 ));
             }
         }
@@ -1131,6 +1134,17 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                 None,
             );
             buttons.push((PRIMARY, text::CLEAR_OUTBOX, Style::Accent, None, true));
+            close = text::CONSENT_NOT_NOW;
+        }
+        Dialog::ResetSettings(_) => {
+            dialog_text(
+                ui,
+                v,
+                body,
+                &[(id("DialogText"), text::RESET_SETTINGS_DETAIL)],
+                None,
+            );
+            buttons.push((PRIMARY, text::RESET_SETTINGS, Style::Accent, None, armed));
             close = text::CONSENT_NOT_NOW;
         }
     }
@@ -1172,6 +1186,7 @@ fn request_line(entry: &purge_assist::OutboxEntry) -> String {
         Some(Delivery::Cancelled) => "Stopped",
         Some(Delivery::Failed) => "Failed",
         Some(Delivery::Shared) => "Handed to outside client",
+        Some(Delivery::Processed) => "Processed by Purge",
         None => "Outcome unavailable",
     };
     format!(

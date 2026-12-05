@@ -54,6 +54,7 @@ pub enum Dialog {
     },
     Outbox,
     ClearOutbox,
+    ResetSettings(Opened),
 }
 
 pub struct PreviewSummary {
@@ -122,7 +123,9 @@ impl Destination {
 impl Dialog {
     pub fn opened(&self) -> Option<&Opened> {
         match self {
-            Self::OutsideConsent(opened) | Self::ShareScan { opened, .. } => Some(opened),
+            Self::OutsideConsent(opened)
+            | Self::ShareScan { opened, .. }
+            | Self::ResetSettings(opened) => Some(opened),
             _ => self.destination().map(|destination| &destination.opened),
         }
     }
@@ -154,23 +157,14 @@ pub struct CatalogueRequest {
 pub struct ServiceSave {
     pub generation: u64,
     pub close_editor: bool,
+    pub reset: bool,
     pub result: Receiver<Result<AssistSettings, ServiceSaveError>>,
 }
 
 pub enum ServiceSaveError {
     Stale(AssistSettings),
+    Unreadable,
     Failed(&'static str),
-}
-
-impl Drop for ServiceSave {
-    fn drop(&mut self) {
-        // A normal process exit must let the transaction commit or finish its rollback.
-        // The UI consumes the result before dropping the receiver on ordinary completion.
-        if std::thread::panicking() {
-            return;
-        }
-        let _ = self.result.recv();
-    }
 }
 
 impl ServiceEditor {
@@ -193,6 +187,8 @@ pub enum Catalogue {
 
 pub struct AssistantUi {
     pub settings: AssistSettings,
+    pub settings_unreadable: bool,
+    pub settings_reloaded: bool,
     pub pane: AssistPane,
     pub open: bool,
     pub requests: VecDeque<AssistRequest>,
@@ -205,6 +201,7 @@ pub struct AssistantUi {
     pub history_loading: bool,
     pub history_message: Option<&'static str>,
     pub history_job: Option<Receiver<Result<Vec<OutboxEntry>, &'static str>>>,
+    pub history_clear: Option<Receiver<Result<Vec<OutboxEntry>, &'static str>>>,
     pub service_save: Option<ServiceSave>,
     pub persisted: Option<crate::prefs::Store>,
     pub result_sources: HashMap<usize, String>,
@@ -254,6 +251,8 @@ impl AssistantUi {
         };
         Self {
             settings: AssistSettings::new(),
+            settings_unreadable: false,
+            settings_reloaded: false,
             pane: AssistPane::new(),
             open: false,
             requests: VecDeque::new(),
@@ -266,6 +265,7 @@ impl AssistantUi {
             history_loading: false,
             history_message: None,
             history_job: None,
+            history_clear: None,
             service_save: None,
             persisted: None,
             result_sources: HashMap::new(),
@@ -300,13 +300,21 @@ impl Drop for AssistantUi {
         if self.sample
             && let Some(outbox) = &self.outbox
         {
-            let _ = outbox.clear();
+            let outbox = outbox.clone();
+            let _worker = std::thread::Builder::new()
+                .name("purge-sample-cleanup".into())
+                .spawn(move || {
+                    let _ = outbox.clear();
+                });
         }
     }
 }
 
 /// Credential names bind the saved id to its destination, even across concurrent windows.
 pub fn credential(endpoint: &Endpoint) -> String {
+    if let Some(id) = &endpoint.credential_id {
+        return purge_assist::key_name(&format!("slot-{id}"));
+    }
     let address = format!("{:?}:{}", endpoint.kind, endpoint.consent_key());
     purge_assist::key_name(&format!("{}-{:x}", endpoint.id.0, Sha256::digest(address)))
 }
@@ -323,29 +331,126 @@ enum SavedApproval<'a> {
     Catalogue(&'a Endpoint),
 }
 
+struct DiskSettings {
+    lease: std::fs::File,
+    settings: AssistSettings,
+}
+
+impl DiskSettings {
+    fn read(store: &crate::prefs::Store) -> std::io::Result<Self> {
+        let lease = store.assistant_lock(false)?;
+        let settings = store.read_assistant()?;
+        Ok(Self { lease, settings })
+    }
+}
+
+impl AssistantUi {
+    fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+        self.settings_unreadable = false;
+        if self.settings.revision() != settings.revision() {
+            self.settings = settings.clone();
+            self.settings_reloaded = true;
+            self.editor = None;
+            self.pending_settings = None;
+            self.dialog = None;
+            self.editor_generation = self.editor_generation.wrapping_add(1);
+            self.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
+        }
+    }
+}
+
+struct Verified<T> {
+    result: Result<T, Failure>,
+    disk: Option<DiskSettings>,
+    unreadable: bool,
+}
+
+impl<T> Verified<T> {
+    fn local(result: Result<T, Failure>) -> Self {
+        Self {
+            result,
+            disk: None,
+            unreadable: false,
+        }
+    }
+
+    fn accept(
+        self,
+        a: &mut AssistantUi,
+        approval: Option<SavedApproval<'_>>,
+    ) -> (Result<T, Failure>, Option<DiskSettings>) {
+        if self.unreadable {
+            a.settings_unreadable = true;
+        }
+        let matches = match (&self.disk, approval) {
+            (Some(disk), Some(approval)) => {
+                a.accept_disk_settings(&disk.settings);
+                approval.matches(&a.settings)
+            }
+            _ => true,
+        };
+        (
+            if matches {
+                self.result
+            } else {
+                Err(Failure::ApprovalChanged)
+            },
+            self.disk,
+        )
+    }
+}
+
 impl SavedApproval<'_> {
     fn lock(&self, store: Option<&crate::prefs::Store>) -> Result<Option<std::fs::File>, Failure> {
         let Some(store) = store else { return Ok(None) };
-        let lock = store
-            .assistant_lock(false)
-            .map_err(|_| Failure::ApprovalChanged)?;
-        let settings = store
-            .read_assistant()
-            .map_err(|_| Failure::ApprovalChanged)?;
-        let same = match self {
+        let disk = DiskSettings::read(store).map_err(|_| Failure::ApprovalChanged)?;
+        if !self.matches(&disk.settings) {
+            return Err(Failure::ApprovalChanged);
+        }
+        Ok(Some(disk.lease))
+    }
+
+    fn matches(&self, settings: &AssistSettings) -> bool {
+        match self {
             Self::Request(ready) => settings.ready().as_ref() == Some(*ready),
-            Self::Test(ready) => test_ready(&settings).as_ref() == Some(*ready),
+            Self::Test(ready) => test_ready(settings).as_ref() == Some(*ready),
             Self::Catalogue(draft) => settings.endpoint(draft.id).is_some_and(|saved| {
                 saved.has_key
                     && saved.key_generation == draft.key_generation
+                    && saved.credential_id == draft.credential_id
                     && saved.kind == draft.kind
                     && saved.consent_key() == draft.consent_key()
             }),
-        };
-        if !same {
-            return Err(Failure::ApprovalChanged);
         }
-        Ok(Some(lock))
+    }
+
+    fn complete<T>(
+        &self,
+        store: Option<&crate::prefs::Store>,
+        result: Result<T, Failure>,
+    ) -> Verified<T> {
+        let Some(store) = store else {
+            return Verified::local(result);
+        };
+        match DiskSettings::read(store) {
+            Ok(disk) => {
+                let result = if self.matches(&disk.settings) {
+                    result
+                } else {
+                    Err(Failure::ApprovalChanged)
+                };
+                Verified {
+                    result,
+                    disk: Some(disk),
+                    unreadable: false,
+                }
+            }
+            Err(error) => Verified {
+                result: Err(Failure::ApprovalChanged),
+                disk: None,
+                unreadable: error.kind() != std::io::ErrorKind::TimedOut,
+            },
+        }
     }
 }
 
@@ -462,8 +567,8 @@ enum BrokerWork {
 }
 
 enum Completed {
-    Answer(purge_assist::Outcome),
-    Test(Result<(u64, Vec<String>), Failure>),
+    Answer(Verified<purge_assist::Answer>),
+    Test(Verified<u64>),
 }
 
 struct Flight {
@@ -490,7 +595,8 @@ pub(super) struct Work {
 
 struct CatalogueFlight {
     cancel: Cancel,
-    result: Receiver<Result<Vec<String>, Failure>>,
+    result: Receiver<Verified<Vec<String>>>,
+    saved: Option<Endpoint>,
     address: String,
     cli: bool,
     generation: u64,
@@ -663,7 +769,25 @@ fn pane_failure(error: Failure, service: &str) -> Option<FailReason> {
 }
 
 impl Link {
+    pub(crate) fn quiesce_assist(&mut self, a: &mut AssistantUi) {
+        let active = self.assist.flight.is_some();
+        self.assist.cancel();
+        self.assist.cancel_catalogue();
+        (self.assist.tx, self.assist.rx) = channel();
+        self.assist.draft = None;
+        self.assist.outside.stop(a);
+        a.requests.clear();
+        a.testing = false;
+        a.catalogue = Catalogue::Idle;
+        if active {
+            a.pane.on_failure(None);
+        }
+    }
+
     pub(super) fn assist_pump(&mut self, model: &mut Model) -> bool {
+        if model.assist.saving {
+            return false;
+        }
         let leftovers = &model.flow.leftovers;
         let scan = leftovers
             .scan()
@@ -736,32 +860,38 @@ impl Link {
                 continue;
             };
             match result {
-                Completed::Answer(result) => match result {
-                    Ok(answer) => {
-                        let first = a.pane.cards().len();
-                        a.requests.extend(a.pane.on_outcome(Ok(answer.out)));
-                        a.pane.report_dropped(answer.dropped.len());
-                        if answer.history_warning {
-                            a.pane.report_notice(text::ANSWER_HISTORY_WARNING);
+                Completed::Answer(result) => {
+                    let (result, _guard) =
+                        result.accept(a, Some(SavedApproval::Request(&flight.ready)));
+                    match result {
+                        Ok(answer) => {
+                            let first = a.pane.cards().len();
+                            a.requests.extend(a.pane.on_outcome(Ok(answer.out)));
+                            a.pane.report_dropped(answer.dropped.len());
+                            if answer.history_warning {
+                                a.pane.report_notice(text::ANSWER_HISTORY_WARNING);
+                            }
+                            if let Some(endpoint) = flight.ready.endpoint {
+                                let model = if endpoint.model.is_empty() {
+                                    text::DEFAULT_MODEL
+                                } else {
+                                    &endpoint.model
+                                };
+                                a.label_results(first, &format!("{} · {model}", endpoint.name));
+                            }
                         }
-                        if let Some(endpoint) = flight.ready.endpoint {
-                            let model = if endpoint.model.is_empty() {
-                                text::DEFAULT_MODEL
-                            } else {
-                                &endpoint.model
-                            };
-                            a.label_results(first, &format!("{} · {model}", endpoint.name));
-                        }
+                        Err(error) => a.pane.on_failure(pane_failure(error, &flight.service)),
                     }
-                    Err(error) => a.pane.on_failure(pane_failure(error, &flight.service)),
-                },
+                }
                 Completed::Test(result) => {
                     a.testing = false;
                     if flight.generation != Some(a.editor_generation) || a.editor.is_some() {
                         continue;
                     }
+                    let (result, _guard) =
+                        result.accept(a, Some(SavedApproval::Test(&flight.ready)));
                     match result {
-                        Ok((millis, _)) => {
+                        Ok(millis) => {
                             a.message =
                                 Some(if flight.ready.endpoint.is_some_and(|e| e.kind.is_cli()) {
                                     text::executable_checked(millis)
@@ -781,11 +911,13 @@ impl Link {
             use std::sync::mpsc::TryRecvError;
             let result = match flight.result.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => Some(Err(Failure::Cancelled)),
+                Err(TryRecvError::Disconnected) => Some(Verified::local(Err(Failure::Cancelled))),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
                 if flight.generation == a.editor_generation {
+                    let (result, _guard) =
+                        result.accept(a, flight.saved.as_ref().map(SavedApproval::Catalogue));
                     a.catalogue = match result {
                         Ok(_) if flight.cli => Catalogue::ExecutableChecked,
                         Ok(mut models) => {
@@ -956,8 +1088,8 @@ impl Link {
                     if let Err(e) =
                         self.assist
                             .spawn(draft.ready, service.clone(), None, move |cancel| {
-                                Completed::Answer((|| {
-                                    let approval = SavedApproval::Request(&ready);
+                                let approval = SavedApproval::Request(&ready);
+                                let result = (|| {
                                     let scope = approval.lock(store.as_ref())?;
                                     let endpoint =
                                         ready.endpoint.as_ref().ok_or(Failure::KeyMissing)?;
@@ -970,13 +1102,11 @@ impl Link {
                                         KeySource::Saved,
                                     )?;
                                     drop(scope);
-                                    let result =
-                                        assistant.send_guarded(&draft.prepared, cancel, || {
-                                            approval.lock(store.as_ref())
-                                        });
-                                    approval.lock(store.as_ref())?;
-                                    result
-                                })())
+                                    assistant.send_guarded(&draft.prepared, cancel, || {
+                                        approval.lock(store.as_ref())
+                                    })
+                                })();
+                                Completed::Answer(approval.complete(store.as_ref(), result))
                             })
                     {
                         a.pane.on_failure(pane_failure(e, &service));
@@ -1311,25 +1441,25 @@ impl Link {
             .persisted
             .clone()
             .filter(|_| endpoint.has_key && key.is_none());
+        let saved = store.as_ref().map(|_| endpoint.clone());
         let thread = std::thread::Builder::new()
             .name("purge-model-catalogue".into())
             .spawn(move || {
+                let approval = SavedApproval::Catalogue(&endpoint);
                 let models = if sample {
-                    crate::sample_broker::model_catalogue(&endpoint.address)
+                    Verified::local(crate::sample_broker::model_catalogue(&endpoint.address))
                 } else {
-                    (|| {
-                        let approval = SavedApproval::Catalogue(&endpoint);
+                    let result = (|| {
                         let scope = approval.lock(store.as_ref())?;
                         let source = key.map_or(KeySource::Saved, KeySource::Draft);
                         let assistant =
                             provider(&endpoint, endpoint.reach(), false, outbox, true, source)?;
                         drop(scope);
-                        let result = assistant
+                        assistant
                             .with_time_limit(std::time::Duration::from_secs(12))
-                            .models_guarded(&stop, || approval.lock(store.as_ref()));
-                        approval.lock(store.as_ref())?;
-                        result
-                    })()
+                            .models_guarded(&stop, || approval.lock(store.as_ref()))
+                    })();
+                    approval.complete(store.as_ref(), result)
                 };
                 let _ = tx.send(models);
                 wake();
@@ -1338,6 +1468,7 @@ impl Link {
             self.assist.catalogue = Some(CatalogueFlight {
                 cancel,
                 result,
+                saved,
                 address,
                 cli,
                 generation,
@@ -1384,16 +1515,17 @@ impl Link {
             .assist
             .spawn(ready, address.clone(), Some(generation), move |cancel| {
                 let started = std::time::Instant::now();
-                Completed::Test((|| {
-                    let approval = SavedApproval::Test(&expected);
+                let approval = SavedApproval::Test(&expected);
+                let result = (|| {
                     let scope = approval.lock(store.as_ref())?;
                     let assistant =
                         provider(&endpoint, reach, sample, outbox, true, KeySource::Saved)?;
                     drop(scope);
-                    let result = assistant.models_guarded(cancel, || approval.lock(store.as_ref()));
-                    approval.lock(store.as_ref())?;
-                    result.map(|models| (started.elapsed().as_millis() as u64, models))
-                })())
+                    assistant
+                        .models_guarded(cancel, || approval.lock(store.as_ref()))
+                        .map(|_| started.elapsed().as_millis() as u64)
+                })();
+                Completed::Test(approval.complete(store.as_ref(), result))
             });
         match start {
             Ok(()) => {
@@ -1408,6 +1540,37 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_dispatch_refreshes_the_window_and_allows_a_fresh_preview() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let store = crate::prefs::Store::at(profile.outbox().with_file_name("ui-settings.ini"));
+        let mut settings = AssistSettings::new();
+        let id = settings.add_custom("Local", "http://localhost:1234/v1", "old");
+        settings.select(id);
+        let old = settings.ready().unwrap();
+        let mut a = AssistantUi::new(true);
+        a.settings = settings.clone();
+
+        settings.set_model(id, "new");
+        settings.advance_revision();
+        {
+            let _writer = store.assistant_lock(true).unwrap();
+            store.save_assistant(&settings).unwrap();
+        }
+        let approval = SavedApproval::Request(&old);
+        let result = approval.complete(Some(&store), approval.lock(Some(&store)));
+        let (result, guard) = result.accept(&mut a, Some(approval));
+        assert!(matches!(result, Err(Failure::ApprovalChanged)));
+        assert!(a.settings_reloaded);
+        assert_eq!(a.settings, settings);
+        assert!(
+            matches!(store.assistant_lock_for(true, std::time::Duration::ZERO), Err(error) if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        drop(guard);
+        let fresh = a.ready().unwrap();
+        assert!(SavedApproval::Request(&fresh).lock(Some(&store)).is_ok());
+    }
 
     #[test]
     fn replacing_a_key_invalidates_approved_send_and_catalogues() {

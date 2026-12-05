@@ -69,6 +69,8 @@ pub enum Delivery {
     Failed,
     /// Handed to the outside-client bridge.
     Shared,
+    /// The outside client's proposal reached a terminal result in Purge.
+    Processed,
 }
 
 impl Delivery {
@@ -139,15 +141,8 @@ impl Outbox {
     }
 
     /// Records the bridge transport's confirmed result.
-    pub fn complete_outside(&self, attempt: String, handed_off: bool) -> Result<(), OutboxError> {
-        self.complete(
-            attempt,
-            if handed_off {
-                Delivery::Shared
-            } else {
-                Delivery::Failed
-            },
-        )
+    pub fn complete_outside(&self, attempt: String, outcome: Delivery) -> Result<(), OutboxError> {
+        self.complete(attempt, outcome)
     }
 
     fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> OutboxError {
@@ -199,7 +194,7 @@ impl Outbox {
         if len > self.cap {
             return Err(OutboxError::TooLarge);
         }
-        let _guard = self.lock()?;
+        let _guard = self.lock(true)?;
         let size = match std::fs::metadata(&self.path) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
@@ -220,7 +215,7 @@ impl Outbox {
     }
 
     // The data file can be renamed or unlinked under this lock. The sidecar stays in place.
-    fn lock(&self) -> Result<std::fs::File, OutboxError> {
+    fn lock(&self, exclusive: bool) -> Result<std::fs::File, OutboxError> {
         if let Some(dir) = self
             .path
             .parent()
@@ -236,8 +231,28 @@ impl Outbox {
             .truncate(false)
             .open(&path)
             .map_err(Self::io("opening", &path))?;
-        file.lock().map_err(Self::io("locking", &path))?;
-        Ok(file)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let result = if exclusive {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            };
+            match result {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(Self::io("locking", &path)(
+                        std::io::ErrorKind::TimedOut.into(),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(Self::io("locking", &path)(error));
+                }
+            }
+        }
     }
 
     /// Keeps the newest whole lines that fit in `room` bytes.
@@ -272,7 +287,7 @@ impl Outbox {
     ///
     /// The file exists and cannot be read.
     pub fn entries(&self) -> Result<Vec<OutboxEntry>, OutboxError> {
-        let _guard = self.lock()?;
+        let _guard = self.lock(false)?;
         let text = match std::fs::read_to_string(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -301,12 +316,15 @@ impl Outbox {
     ///
     /// The file exists and cannot be removed.
     pub fn clear(&self) -> Result<(), OutboxError> {
-        let _guard = self.lock()?;
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Self::io("removing", &self.path)(e)),
+        let _guard = self.lock(true)?;
+        for path in [self.path.with_extension("jsonl.tmp"), self.path.clone()] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Self::io("removing", &path)(e)),
+            }
         }
+        Ok(())
     }
 }
 
@@ -363,7 +381,7 @@ mod tests {
         let first = Outbox::new(path.clone());
         let other = Outbox::new(path.clone());
         first.record(&entry(1, "old")).unwrap();
-        let lock = first.lock().unwrap();
+        let lock = first.lock(true).unwrap();
         let same = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -378,6 +396,25 @@ mod tests {
         assert!(first.entries().unwrap().is_empty());
         assert!(same.try_lock().is_ok());
         drop(same);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_removes_interrupted_compaction_and_the_journal() {
+        let dir = temp_dir("clear-compaction");
+        let path = dir.join("outbox.jsonl");
+        let outbox = Outbox::new(path.clone());
+        outbox.record(&entry(1, "old")).unwrap();
+        let temporary = path.with_extension("jsonl.tmp");
+        std::fs::copy(&path, &temporary).unwrap();
+        outbox.clear().unwrap();
+        assert!(!temporary.exists());
+        assert!(!path.exists());
+        assert!(path.with_extension("jsonl.lock").exists());
+        assert!(outbox.entries().unwrap().is_empty());
+        std::fs::write(&temporary, "interrupted compaction").unwrap();
+        outbox.clear().unwrap();
+        assert!(!temporary.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

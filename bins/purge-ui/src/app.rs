@@ -192,7 +192,8 @@ pub struct PurgeApp {
     /// Whether the window's place is remembered, and from the start on, its placer.
     remember_place: bool,
     place: Option<Placer>,
-    close_after_assist_save: bool,
+    shutdown_deadline: Option<Instant>,
+    shutdown_notice_until: Option<Instant>,
     assist_settings_active: bool,
     bench_exit: bool,
     bench_until: BenchUntil,
@@ -276,7 +277,10 @@ impl PurgeApp {
         }
         let mut model = Model::new(o.prefs, programs, sample);
         if !sample {
-            model.assist.settings = o.store.load_assistant();
+            match o.store.read_assistant() {
+                Ok(settings) => model.assist.settings = settings,
+                Err(_) => model.assist.settings_unreadable = true,
+            }
             model.assist.persisted = Some(o.store.clone());
         }
         // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
@@ -346,7 +350,8 @@ impl PurgeApp {
             saved: o.saved,
             remember_place: o.remember_place,
             place: None,
-            close_after_assist_save: false,
+            shutdown_deadline: None,
+            shutdown_notice_until: None,
             assist_settings_active: o.page == Page::Settings,
             bench_exit: o.bench_exit,
             bench_until: o.bench_until,
@@ -2325,9 +2330,32 @@ impl PurgeApp {
     /// Asks for the earliest of the times still to come: the host gives one wake-up.
     /// The window closes: its place is saved first.
     fn close(&mut self, cx: &mut Cx<'_, ()>) {
-        if self.model.assist.saving {
-            self.close_after_assist_save = true;
-            self.toast(cx, purge_ui_model::assist::text::SAVING_BEFORE_CLOSE);
+        if self.shutdown_deadline.is_none() {
+            self.shutdown_deadline = Some(cx.now() + Duration::from_secs(8));
+            if let Some(link) = &mut self.link {
+                link.quiesce_assist(&mut self.model.assist);
+            }
+            self.leave_assist_settings();
+            if self.assist_has_persistence() {
+                self.toast(cx, purge_ui_model::assist::text::SAVING_BEFORE_CLOSE);
+            }
+        }
+        self.finish_close(cx);
+    }
+
+    fn assist_has_persistence(&self) -> bool {
+        self.model.assist.saving || self.model.assist.history_clear.is_some()
+    }
+
+    fn finish_close(&mut self, cx: &mut Cx<'_, ()>) {
+        let Some(deadline) = self.shutdown_deadline else {
+            return;
+        };
+        let now = cx.now();
+        if now < deadline
+            && (self.assist_has_persistence()
+                || self.shutdown_notice_until.is_some_and(|until| now < until))
+        {
             return;
         }
         if let Some(state) = self.place.as_mut().and_then(|p| p.close(cx)) {
@@ -2337,6 +2365,13 @@ impl PurgeApp {
     }
 
     fn timers(&mut self, cx: &mut Cx<'_, ()>) {
+        if let Some(deadline) = self.shutdown_deadline {
+            cx.wake_at(
+                self.shutdown_notice_until
+                    .map_or(deadline, |until| until.min(deadline)),
+            );
+            return;
+        }
         let wakes = [
             (self.presented_due || self.names_due || self.icons_due).then(|| cx.now()),
             self.bench_deadline,
@@ -2352,6 +2387,9 @@ impl PurgeApp {
     }
 
     fn wake(&mut self, cx: &mut Cx<'_, ()>, now: Instant) {
+        if self.shutdown_deadline.is_some() {
+            return;
+        }
         if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now)) {
             self.store.save_window(&self.saved, state);
         }
@@ -2366,7 +2404,7 @@ impl PurgeApp {
         }
         if self.until.is_some_and(|u| u <= now) {
             println!("Purge: closing after the time asked for");
-            cx.exit();
+            self.close(cx);
             return;
         }
         // The WinUI app's approximation of "presented": the next DWM composition after the frame
@@ -2429,7 +2467,7 @@ impl PurgeApp {
             if go_on {
                 self.script = Some(script);
             } else {
-                cx.exit();
+                self.close(cx);
             }
         }
     }
@@ -2439,6 +2477,10 @@ impl PurgeApp {
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
         self.sync_assist_page();
         self.take_assist_jobs(cx);
+        if self.shutdown_deadline.is_some() {
+            self.finish_close(cx);
+            return;
+        }
         self.model.programs.commit_sel();
         let Some(link) = &mut self.link else {
             return;
@@ -2446,6 +2488,9 @@ impl PurgeApp {
         let had_assist_dialog = self.model.assist.dialog.is_some();
         let changed = link.pump(&mut self.model);
         let outside_retry_at = link.outside_retry_at();
+        if std::mem::take(&mut self.model.assist.settings_reloaded) {
+            self.leave_assist_settings();
+        }
         self.sync_assist_page();
         if changed {
             screens::pipeline::stamp_now(&self.model, &mut self.view);
@@ -2538,7 +2583,7 @@ impl PurgeApp {
         if let Some(link) = &mut self.link {
             link.save_icons();
         }
-        cx.exit();
+        self.close(cx);
         true
     }
 
@@ -3899,6 +3944,11 @@ impl App for PurgeApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, ()>, event: Event) {
+        if self.shutdown_deadline.is_some() {
+            self.pump(cx);
+            self.timers(cx);
+            return;
+        }
         match event {
             Event::PointerMove { .. } => self.view.pointer_newer = true,
             Event::Key(_) => self.view.pointer_newer = false,

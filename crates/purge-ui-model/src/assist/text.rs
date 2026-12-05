@@ -61,7 +61,18 @@ pub const CONFIRM_CLI_PATH: &str = "Confirm the program path by saving this serv
 pub const CLI_NOT_ON_PATH: &str = "Purge did not find the program on PATH.";
 pub const SAVE_SETTINGS_FAILED: &str = "Purge could not save the assistant settings.";
 pub const SAVING_SETTINGS: &str = "Saving assistant settings…";
-pub const SAVING_BEFORE_CLOSE: &str = "Finishing the assistant settings save before closing…";
+pub const SAVING_BEFORE_CLOSE: &str = "Finishing Assistant changes before closing…";
+pub const SAVE_LOCK_BUSY: &str =
+    "An assistant request is running in another Purge window. Try saving again when it finishes.";
+pub const SETTINGS_UNREADABLE: &str =
+    "Assistant settings could not be read. Reset them to set up the Assistant again.";
+pub const RESET_SETTINGS: &str = "Reset Assistant settings";
+pub const RESET_SETTINGS_TITLE: &str = "Reset Assistant settings?";
+pub const RESET_SETTINGS_DETAIL: &str =
+    "Purge will save a copy of the unreadable settings file and start with the Assistant off.";
+pub const RESET_SETTINGS_FAILED: &str = "Purge could not back up and reset the Assistant settings.";
+pub const RESET_SETTINGS_DONE: &str =
+    "Assistant settings reset. The backup is beside the settings file.";
 pub const SETTINGS_CHANGED_ELSEWHERE: &str =
     "Assistant settings changed in another Purge window. Try again with the latest settings.";
 pub const DRAFT_KEY_CLEARED: &str = "The address changed. Enter the API key for this address.";
