@@ -598,7 +598,7 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
             right - left,
             &bar,
             Some(Id("BarClose", 1)),
-            &[(Id("BarButton", 1), record, true)],
+            &[(Id("BarButton", 1), record, None)],
         ) + 8.0;
     }
     // UI-LEVEL: Purge's level against the desktop's.
@@ -613,7 +613,7 @@ fn bars(ui: &mut Ui, m: &Model, left: f32, right: f32, mut top: f32) -> f32 {
                     LevelAction::RestartNormally => "LevelRestartButton",
                     LevelAction::Dismiss => "LevelDismissButton",
                 };
-                (id(host), a.label(), true)
+                (id(host), a.label(), None)
             })
             .collect();
         top = super::model_bars::bar(

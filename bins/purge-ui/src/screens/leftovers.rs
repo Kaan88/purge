@@ -1892,13 +1892,7 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     } else if d.protected {
         ("Protected", StatusTone::Outline, glyph::LOCK)
     } else {
-        let tone = match d.look {
-            Look::Safe => StatusTone::Success,
-            Look::Likely => StatusTone::Warning,
-            Look::Weak => StatusTone::Neutral,
-            Look::Protected => StatusTone::Outline,
-        };
-        (d.look.word(), tone, look_glyph(d.look))
+        (d.look.word(), look_tone(d.look).into(), look_glyph(d.look))
     };
     let mut cx = x;
     let badge = StatusBadge::new(band, tone).glyph(g);

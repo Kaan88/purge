@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use mdshared_ui::a11y::{self, accesskit};
-use mdshared_ui::controls::display::{StatusBadge, StatusTone, status_badge_width};
-use mdshared_ui::gfx::{Face, Painter, Rgb};
+use mdshared_ui::controls::display::{STATUS_BADGE_H, StatusBadge, StatusTone, status_badge_width};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::host::{App, Button, Cx, Event, WHEEL_LINE};
 use mdshared_ui::keys::KeyName;
@@ -295,10 +295,8 @@ pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<
     let point = l.parts(i);
     let bar = app.ctl(Id("StorageBar", 1)).ok_or("no storage bar")?.rect;
     let viewport = app.view.page_area;
-    let chip_w = status_badge_width(
-        p,
-        StatusBadge::new("Available", StatusTone::Info).glyph(glyph::UNDO),
-    );
+    let badge = StatusBadge::new("Available", StatusTone::Info).glyph(glyph::UNDO);
+    let chip_w = status_badge_width(p, badge);
     let pixel = |x: f32, y: f32| -> Option<Rgb> {
         if !viewport.contains(x, y) {
             return None;
@@ -339,7 +337,41 @@ pub(crate) fn history_contrast_frame(app: &PurgeApp, p: &mut Painter) -> Result<
         })
     });
     want(has_glyph, "the Available chip keeps its undo glyph")?;
-    Ok("outlined status chip with glyph, outlined storage bar and selected column".into())
+
+    // Exercise the normal-contrast painter off screen with a non-default accent.
+    let mut bmp = p.bmp.clone();
+    bmp.width = 160;
+    bmp.height = 24;
+    bmp.pixels = vec![0; 160 * 24 * 4];
+    let mut probe = Painter::new(&mut bmp, p.gfx, 1.0);
+    let rect = Rect::new(
+        2.0,
+        2.0,
+        status_badge_width(&mut probe, badge),
+        STATUS_BADGE_H,
+    );
+    // Inside the fill, in the padding after the label.
+    let at = (rect.cy() as usize * 160 + rect.right() as usize - 5) * 4;
+    for (mut pal, expected) in [
+        (mdshared_ui::theme::LIGHT, 0xeef5fc),
+        (mdshared_ui::theme::DARK, 0x1b2a33),
+    ] {
+        pal.accent = rgb(0x8764b8);
+        crate::screens::history::draw_history_badge(
+            &mut probe,
+            &pal,
+            rect,
+            badge,
+            Some(glyph::UNDO),
+            false,
+        );
+        let pixel = &probe.bmp.pixels[at..at + 3];
+        want(
+            [pixel[2], pixel[1], pixel[0]] == rgb(expected),
+            format!("the Available chip keeps the fixed Information fill #{expected:06X}"),
+        )?;
+    }
+    Ok("high-contrast chip, storage bar and selected column outlined, fixed Information fills verified".into())
 }
 
 /// The History page scrolled to its top, or to its end, as a user scrolls to what the next
@@ -360,6 +392,14 @@ fn history_top(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
 
 fn history_end(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
     history_scroll(app, true);
+}
+
+fn quarantine_review_inert(app: &PurgeApp) -> bool {
+    app.ctl(id("BarReview")).is_some_and(|c| c.disabled)
+        && app.model.page == Page::Quarantine
+        && app.model.history.page.busy()
+        && !app.model.quarantine.page.busy()
+        && !app.model.flow.dialog_open()
 }
 
 /// The header button's centre hits the raw timeline layout, where the page clips it away.
@@ -3562,11 +3602,13 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "quarantine-review-disabled-while-busy",
             act: |app, _| {
+                app.focus.focus(id("BarReview"));
+                app.focus.key_used();
                 app.note = app
                     .ctl(id("BarReview"))
                     .filter(|c| !c.disabled)
                     .map_or_else(String::new, |c| format!("{:?}", c.rect));
-                // Hold a History request at the model's broker boundary for the next click.
+                // Hold a History request at the model's broker boundary through both activation checks.
                 app.model.history.page.check_interrupted();
             },
             check: |app| {
@@ -3586,7 +3628,41 @@ pub fn steps() -> Vec<Step> {
                         && format!("{:?}", ctl.rect) == app.note,
                     format!("Review is visibly disabled in its usual spot: {ctl:?}"),
                 )?;
-                Ok("Review stays visible and disabled".into())
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let update = tree.end(focus);
+                let reason = purge_ui_model::vault::text::REVIEW_WAIT;
+                for name in ["ReviewButton", "BarReview"] {
+                    want(
+                        update.nodes.iter().any(|(id, node)| {
+                            *id == a11y::id(name)
+                                && node.is_disabled()
+                                && node.label().is_some_and(|label| label.ends_with(reason))
+                        }),
+                        format!("{name} exposes the disabled state and the busy reason"),
+                    )?;
+                }
+                want(
+                    app.focus.is_focused(id("BarReview")) && focus == a11y::id("BarReview"),
+                    "focus stays on Review while it becomes disabled",
+                )?;
+                Ok("Review stays visible and announces the same busy reason as the header".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "quarantine-disabled-review-enter",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                want(
+                    app.focus.is_focused(id("BarReview")) && quarantine_review_inert(app),
+                    "Enter on the focused disabled Review did nothing",
+                )?;
+                Ok("no Quarantine request or dialog".into())
             },
             settle: 400,
             early: false,
@@ -3598,11 +3674,7 @@ pub fn steps() -> Vec<Step> {
             },
             check: |app| {
                 want(
-                    app.ctl(id("BarReview")).is_some_and(|c| c.disabled)
-                        && app.model.page == Page::Quarantine
-                        && app.model.history.page.busy()
-                        && !app.model.quarantine.page.busy()
-                        && !app.model.flow.dialog_open(),
+                    quarantine_review_inert(app),
                     "clicking disabled Review did nothing",
                 )?;
                 Ok("no Quarantine request or dialog".into())

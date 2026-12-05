@@ -131,11 +131,13 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             Some(VaultBarAction::OpenHistory) => &[(
                 id("BarOpenHistory"),
                 VaultBarAction::OpenHistory.text(),
-                true,
+                None,
             )],
-            Some(VaultBarAction::Review) => {
-                &[(id("BarReview"), VaultBarAction::Review.text(), idle)]
-            }
+            Some(VaultBarAction::Review) => &[(
+                id("BarReview"),
+                VaultBarAction::Review.text(),
+                (!idle).then_some(text::REVIEW_WAIT),
+            )],
             _ => &[],
         };
         y = model_bars::bar(ui, host, left, y, w, &bar, None, actions) + 8.0;

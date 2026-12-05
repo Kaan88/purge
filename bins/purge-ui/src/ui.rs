@@ -4,6 +4,7 @@
 
 use mdshared_ui::check::{TICK, Tick, draw_tick_animated};
 use mdshared_ui::chrome;
+use mdshared_ui::controls::display::StatusTone;
 use mdshared_ui::dropdown::{self, Dropdown, draw_dropdown_animated};
 use mdshared_ui::focus::{Focus, draw_ring};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix, rgb};
@@ -256,6 +257,19 @@ pub enum Tone {
     Neutral,
     Accent,
     Outline,
+}
+
+impl From<Tone> for StatusTone {
+    fn from(tone: Tone) -> Self {
+        match tone {
+            Tone::Good => Self::Success,
+            Tone::Caution => Self::Warning,
+            Tone::Bad => Self::Error,
+            Tone::Neutral => Self::Neutral,
+            Tone::Accent => Self::Info,
+            Tone::Outline => Self::Outline,
+        }
+    }
 }
 
 /// The colours of the program tiles, picked by publisher as Purge picks them.

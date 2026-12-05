@@ -2030,7 +2030,7 @@ impl PurgeApp {
             }
             return;
         };
-        let Some(c) = self.ctl(fid).cloned() else {
+        let Some(c) = self.ctl(fid).filter(|c| !c.disabled).cloned() else {
             return;
         };
         let press = plain && matches!(name, KeyName::Enter | KeyName::Space);

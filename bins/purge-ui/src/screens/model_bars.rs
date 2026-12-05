@@ -2,6 +2,7 @@
 //! with the toolkit's info bar: each is one Text named "Title Message" (the rig reads bars so), its
 //! close button and its action buttons controls of their own.
 
+use mdshared_ui::focus::Options as FocusOptions;
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::infobar::{self, Hit, InfoBar, InfoFill, Severity, draw_infobar_with};
 use purge_ui_model::info_bar::{InfoBar as ModelBar, Severity as ModelSeverity};
@@ -19,7 +20,7 @@ fn severity(s: ModelSeverity) -> Severity {
 }
 
 /// Draws `bar` at `(x, y)`, `w` wide, as the control `host`; `close` names its close button when
-/// the bar can be closed, and `actions` its buttons (id, label and whether enabled),
+/// the bar can be closed, and `actions` its buttons (id, label and optional disabled reason),
 /// at most two. Returns the y under it.
 #[allow(clippy::too_many_arguments)] // a place, the bar and the ids of its parts
 pub fn bar<A>(
@@ -30,7 +31,7 @@ pub fn bar<A>(
     w: f32,
     model: &ModelBar<A>,
     close: Option<Id>,
-    actions: &[(Id, &str, bool)],
+    actions: &[(Id, &str, Option<&str>)],
 ) -> f32 {
     let pal = ui.pal;
     let mut bar = InfoBar::new(
@@ -55,12 +56,17 @@ pub fn bar<A>(
         ..infobar::Look::default()
     };
     for (k, ar) in &parts.actions {
-        let Some((aid, label, enabled)) = actions.get(*k as usize) else {
+        let Some((aid, label, disabled_reason)) = actions.get(*k as usize) else {
             continue;
         };
-        if !enabled {
+        if let Some(reason) = disabled_reason {
             bar.set_action_enabled(*k, false);
-            ui.reg_disabled(*aid, *ar, Role::Button, label);
+            // Keep existing focus on this button so Enter cannot land on a neighbour.
+            // Tab still passes it over while it is disabled.
+            if ui.focus.is_focused(*aid) {
+                ui.focus.add_with(*aid, FocusOptions::no_tab_stop());
+            }
+            ui.reg_disabled(*aid, *ar, Role::Button, &format!("{label}, {reason}"));
             continue;
         }
         ui.reg(*aid, *ar, Role::Button, label, true);
