@@ -828,7 +828,10 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         header.push((id("AssistDestination"), address.as_str()));
     }
     if let Some(model) = &model
-        && !matches!(dialog, Dialog::Preview { .. })
+        && !matches!(
+            dialog,
+            Dialog::Preview { .. } | Dialog::LoadModels { .. } | Dialog::Test { .. }
+        )
     {
         header.push((id("AssistDestinationModel"), model.as_str()));
     }
@@ -952,16 +955,27 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             close = "Back to edit";
         }
         Dialog::ProviderPicker => services::picker(ui, v, body),
-        Dialog::LoadModels { destination, .. } => {
-            header.push((id("AssistTestPreview"), text::TEST_PREVIEW));
-            header.push((
-                id("AssistCatalogueKey"),
-                if destination.has_key {
-                    text::CATALOGUE_KEY
-                } else {
-                    text::CATALOGUE_NO_KEY
-                },
-            ));
+        Dialog::LoadModels {
+            destination,
+            request,
+        } => {
+            use purge_ui_model::assist::ProviderKind;
+            let detail = match request.endpoint.kind {
+                ProviderKind::CodexCli => text::CODEX_CHECK_PREVIEW,
+                ProviderKind::ClaudeCli => text::CLAUDE_CHECK_PREVIEW,
+                _ => {
+                    header.push((
+                        id("AssistCatalogueKey"),
+                        if destination.has_key {
+                            text::CATALOGUE_KEY
+                        } else {
+                            text::CATALOGUE_NO_KEY
+                        },
+                    ));
+                    text::TEST_PREVIEW
+                }
+            };
+            header.push((id("AssistTestPreview"), detail));
             dialog_text(ui, v, body, &header, None);
             buttons.push((
                 PRIMARY,

@@ -87,6 +87,71 @@ fn follows(args: &[String], flag: &str, value: &str) -> bool {
 }
 
 #[test]
+fn codex_lists_visible_bundled_models_after_approval_and_records_an_empty_request() {
+    let (dir, exe) = install(CliKind::Codex, "codex-models");
+    let a = assistant(CliKind::Codex, &exe, &dir);
+    assert_eq!(
+        a.models_guarded(&Cancel::new(), || Err::<(), _>(Failure::Declined)),
+        Err(Failure::Declined)
+    );
+    assert!(calls(&dir).is_empty());
+    assert_eq!(
+        a.models(&Cancel::new()).unwrap(),
+        ["fixture-large", "fixture-small"]
+    );
+    let log = calls(&dir);
+    let (args, cwd) = log.last().unwrap();
+    assert_eq!(&args[..3], ["debug", "models", "--bundled"]);
+    assert!(follows(args, "--disable", "shell_tool"));
+    assert!(follows(args, "-c", "sandbox_mode=\"read-only\""));
+    assert_system_folder(cwd);
+    assert_eq!(std::fs::read(dir.0.join("model-stdin.txt")).unwrap(), b"");
+    assert!(!dir.0.join("stdin.txt").exists());
+    let history = Outbox::new(dir.0.join("outbox.jsonl")).entries().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(
+        history
+            .iter()
+            .all(|e| e.kind == "models" && e.body.is_empty())
+    );
+    assert_eq!(history[0].outcome, Some(crate::Delivery::Answered));
+}
+
+#[test]
+fn older_codex_and_claude_offer_documented_names_without_a_model_turn() {
+    let (dir, exe) = install(CliKind::Codex, "codex-models-old");
+    assert_eq!(
+        assistant(CliKind::Codex, &exe, &dir)
+            .models(&Cancel::new())
+            .unwrap(),
+        ["gpt-6.1-sol", "gpt-6.2-sol"]
+    );
+    assert_eq!(calls(&dir).last().unwrap().0, ["debug", "--help"]);
+    assert!(!dir.0.join("stdin.txt").exists());
+
+    let (dir, exe) = install(CliKind::Claude, "claude-ok");
+    assert_eq!(
+        assistant(CliKind::Claude, &exe, &dir)
+            .models(&Cancel::new())
+            .unwrap(),
+        ["fable", "haiku", "opus", "sonnet"]
+    );
+    assert_eq!(calls(&dir).len(), 1);
+    assert_eq!(calls(&dir)[0].0, ["--help"]);
+    assert!(!dir.0.join("stdin.txt").exists());
+}
+
+#[test]
+fn codex_catalogue_with_an_unexpected_schema_reports_a_failure() {
+    let (dir, exe) = install(CliKind::Codex, "codex-models-bad");
+    let a = assistant(CliKind::Codex, &exe, &dir);
+    assert!(matches!(
+        a.models(&Cancel::new()),
+        Err(Failure::BadAnswer(_))
+    ));
+}
+
+#[test]
 fn claude_runs_without_tools_and_answers() {
     let (dir, exe) = install(CliKind::Claude, "claude-ok");
     let a = assistant(CliKind::Claude, &exe, &dir);

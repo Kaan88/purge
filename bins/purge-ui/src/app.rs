@@ -1734,6 +1734,16 @@ impl PurgeApp {
             cx.request_redraw_all();
         }
         cx.set_cursor(match hit {
+            Some((screens::assist::MODEL, Role::Edit(_)))
+                if self
+                    .view
+                    .assist
+                    .model_combo
+                    .hit(self.view.assist.model_area, x, y)
+                    == mdshared_ui::combo::Hit::Arrow =>
+            {
+                Cursor::Default
+            }
             Some((_, Role::Edit(_))) => Cursor::Text,
             Some((_, Role::Link)) => Cursor::Hand,
             _ => Cursor::Default,

@@ -161,6 +161,48 @@ fn main() {
     }
 
     // Codex.
+    match args.first().map(String::as_str) {
+        Some("--help") => {
+            let _ = writeln!(out, "Commands:\n  debug  Debugging tools");
+            return;
+        }
+        Some("debug") if args.get(1).is_some_and(|arg| arg == "--help") => {
+            if mode != "codex-models-old" {
+                let _ = writeln!(
+                    out,
+                    "Commands:\n  models  Render the raw model catalog as JSON"
+                );
+            }
+            return;
+        }
+        Some("debug") if has("--help") => {
+            let _ = writeln!(out, "Options:\n  --bundled  Skip refresh");
+            return;
+        }
+        Some("debug") if has("--bundled") => {
+            let mut input = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut input);
+            let _ = std::fs::write(dir.join("model-stdin.txt"), input);
+            assert_ne!(std::env::var_os("CODEX_HOME"), None);
+            if mode == "codex-models-bad" {
+                let _ = writeln!(out, r#"{{"unexpected": []}}"#);
+            } else {
+                let _ = out.write_all(
+                    br#"{
+                    "models": [
+                        {"slug":"fixture-large", "visibility":"list"},
+                        {"slug":"fixture-small", "visibility":"list"},
+                        {"slug":"fixture-small", "visibility":"list"},
+                        {"slug":"fixture-hidden", "visibility":"hide"},
+                        {"slug":"-invalid", "visibility":"list"}
+                    ]
+                }"#,
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
     if args.first().map(String::as_str) == Some("exec") && has("--help") {
         let _ = out.write_all(CODEX_HELP.as_bytes());
         return;

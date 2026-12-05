@@ -118,17 +118,17 @@ fn active(a: &AssistantUi) -> Option<&Endpoint> {
         .flatten()
 }
 
-fn status(a: &AssistantUi) -> &str {
+fn status(a: &AssistantUi, cli: bool) -> &str {
     match &a.catalogue {
         Catalogue::Idle => "Load models or enter an ID.",
         Catalogue::Loading => "Loading the model catalogue…",
         Catalogue::Loaded(models) if models.is_empty() => {
             "The service returned no models. Enter a model ID or refresh."
         }
-        Catalogue::Loaded(_) => "Catalogue loaded. Choose a model or enter its ID.",
-        Catalogue::ExecutableChecked => {
-            "Purge can run this version. Sign-in and model access are untested."
+        Catalogue::Loaded(_) if cli => {
+            "Choose a suggested model or type any model ID. Sign-in and model access are untested."
         }
+        Catalogue::Loaded(_) => "Catalogue loaded. Choose a model or enter its ID.",
         Catalogue::Failed(message) => message,
     }
 }
@@ -228,7 +228,7 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
             + if e.kind.is_cli() && matches!(a.catalogue, Catalogue::Idle) {
                 0.0
             } else {
-                text_h(ui, w, status(a))
+                text_h(ui, w, status(a, e.kind.is_cli()))
             }
             + if e.kind.takes_key() { 61.0 + ROW } else { 0.0 }
             + text_h(ui, w, &endpoint_hint(v, e))
@@ -565,9 +565,9 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             id("AssistCheckCli"),
             bx,
             y,
-            "Check executable",
+            "Load models",
             Style::Standard,
-            glyph::CHECK,
+            glyph::RELOAD,
             !matches!(a.catalogue, Catalogue::Loading),
         );
         y += ROW;
@@ -635,7 +635,6 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         Catalogue::Loading => "Loading…",
         Catalogue::Loaded(_) => "Refresh models",
         Catalogue::Failed(_) => "Retry model discovery",
-        Catalogue::ExecutableChecked => "Load models",
     };
     let load_w = ui.button_w(load, Some(glyph::RELOAD));
     let model_label = if is_cli {
@@ -704,10 +703,10 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             glyph::RELOAD,
             !matches!(a.catalogue, Catalogue::Loading),
         );
-        y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a));
+        y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a, false));
         y += ROW;
     } else if !matches!(a.catalogue, Catalogue::Idle) {
-        y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a));
+        y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a, true));
     }
     if let Some(message) = &a.message {
         y += paragraph(ui, id("AssistTestText"), x, y, w, message);
