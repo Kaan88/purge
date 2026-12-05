@@ -354,7 +354,9 @@ The real Claude and Codex executables each answered one short question through P
 
 ## Future (unlikely races, deferred by user 2026-12-05)
 
-- Fable's Assistant follow-up F3 and F4 are deferred here. The follow-up references these IDs without the finding text.
+- Fable's Assistant follow-ups F3 and F4 are deferred here.
+  - F3: a scan change while the full-answer dialog is open leaves it with a title and no body. Close `Dialog::Answer` on a scan change (`bins/purge-ui/src/link/assist.rs`, the reset block that closes Preview).
+  - F4: an outside-client result that arrives while a direct request is active is grouped into both request cards, because `finish_request` ends the range at the current card count.
 - Guard against an external process restoring settings in the same directory during Reset or credential cleanup. Consider moving the verified file to its backup name, publishing defaults without replacement, and denying writes and deletion while checking live credentials.
 - At the bridge pipe, recheck revocation, deadline, shutdown, and connection state after validating the disk epoch.
 - Pin the MCP client's descriptor directory identity and refuse reconnection after a junction retarget.
