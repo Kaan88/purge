@@ -517,7 +517,7 @@ switch ($Phase) {
         if ($ok) {
             $a = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\cr\install\install.ps1', '-SkipBuild',
                    '-Engine', (Join-Path $Payload 'purge-engine.exe'), '-Broker', (Join-Path $Payload 'purge-broker.exe'), '-Kb', (Join-Path $Payload 'kb'),
-                   '-UiPublishDir', (Join-Path $Payload 'ui'))
+                   '-Ui', (Join-Path $Payload 'ui\Purge.exe'))
             $io = @(& powershell.exe @a 2>&1 | ForEach-Object { "$_" }); $code = $LASTEXITCODE
             foreach ($l in $io) { Log "  install: $l" }
             $c = @(& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File 'C:\cr\install\install.ps1' -Check 2>&1 | ForEach-Object { "$_" }); $cc = $LASTEXITCODE

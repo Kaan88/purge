@@ -1,5 +1,7 @@
 # M3 design: UI + broker
 
+> The Rust UI now ships as Purge.exe. The .NET UI and its build steps in this document are historical. See DECISIONS.md.
+
 Status: **complete, 2026-11-21.** Package list: `docs/M3_DESIGN.json`. Decisions: section 16 and
 `docs/DECISIONS.md`. Sections 7 (the user's answers) and 7a (mockup deltas) are binding and unchanged.
 

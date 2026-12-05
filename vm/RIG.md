@@ -2609,9 +2609,8 @@ the host error in the evidence row).
 
 **The Rust UI** (bins\purge-ui, the UI the installer ships; 2026-11-28). `-UiPublish` takes the Rust `Purge.exe`, or a
 folder holding it: the payload then carries `ui\Purge.exe` alone (a cargo `target\release` folder's engine, broker and
-build files never ride along), and the guest's `install.ps1 -SkipBuild -UiPublishDir ui\` puts it beside
-`purge-engine.exe` and `purge-broker.exe` in `C:\Program Files\Purge`, the layout of the Inno setup. A WinUI publish
-folder (`Purge.pri` beside `Purge.exe`, `Test-M3WinUiPublish`) still goes whole. Build the three binaries as the release
+build files never ride along), and the guest's `install.ps1 -SkipBuild -Ui ui\Purge.exe` puts it beside
+`purge-engine.exe` and `purge-broker.exe` in `C:\Program Files\Purge`, the layout of the Inno setup. Build the binaries as the release
 does, one `cargo build --release --locked -p <package>` each (engine, broker, purge-ui), never one command for all.
 Found by the host probe (`vm\guest\tests\ui-a11y-probe.ps1`, sample and `-RealEngine` read-only, both on a hidden
 desktop through `tools\desk\run-hidden.ps1`): the Rust UI's process also has Win32 panes at the top level (winit's event
@@ -2751,6 +2750,9 @@ the e2e gets an ambient set from null runs of its own flow:
   `store`, collateral 0) and keeps a change the null runs never saw as collateral.
 
 ## 18. M3 gate G1, elevated half: `m3-elevated-ci` (`rig-m3-ci.ps1`; M3_FINISH_PLAN B2)
+
+> Current gate (2026-12-05). Use cargo xtask ci on the host. The VM mode runs the corresponding
+> release-profile Rust test executables. The SDK, C# tests, and UI phases described below are historical.
 
 docs/M3_DESIGN.md 12 G1: "`xtask ci --require-ui` passes, elevated and unelevated". The unelevated half is the host's own
 `cargo xtask ci --require-ui`. The elevated half runs in the Inbound VM, not on the host (coordinator ruling in

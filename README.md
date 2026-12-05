@@ -4,8 +4,7 @@ Purge is a Windows uninstaller and leftover cleaner. It runs an app's own uninst
 app left behind by proving ownership from what the app registered *before* it was removed, and moves the
 leftovers to a quarantine it can undo. Nothing is deleted outright, and only the user approves a removal.
 
-Status: **M0** (repo hygiene and the VM rig). The engine crates are skeletons; `purge-model` holds the
-first real types. The plan is `docs/ENGINE_PLAN.md`; milestones are in its §11.1.
+The engine plan is in `docs/ENGINE_PLAN.md`. The product UI runs from `bins/purge-ui`.
 
 ## Layout
 
@@ -17,8 +16,8 @@ first real types. The plan is `docs/ENGINE_PLAN.md`; milestones are in its §11.
 | `bins/purge-mcp` | AI-agent MCP server (M6). Never links the executor. |
 | `tools/xtask` | `cargo xtask ui-strings \| check-deps \| ci` |
 | `kb/` | Knowledge base: packs, clean-Windows baselines, vendor and shared-component data |
-| `ui/` | WinUI 3 app (M3; placeholder) |
-| `install/` | `install.ps1` (M2; placeholder) |
+| `bins/purge-ui` | Product UI (Rust, built as `Purge.exe`) |
+| `install/` | Deployment script and Inno Setup release installer |
 | `vm/` | VM rig that measures real leftovers and scores plans; contract in `vm/RIG.md`. `vm/rigtool` and `vm/harness` are separate Cargo projects, outside the workspace. |
 | `docs/` | `ENGINE_PLAN.md` (the plan), `PARITY.md` (feature parity), `COMPARISON.md`, `ENGINE_RESEARCH.md` |
 
@@ -30,12 +29,15 @@ Needs Rust 1.99.1 (pinned in `rust-toolchain.toml`) on x86_64 Windows. Binaries 
 ```
 cargo build --workspace
 cargo run -p purge-engine -- --version
-cargo xtask ci          # fmt check, clippy -D warnings, tests, purge-mcp alone, check-deps, ui-strings
+cargo xtask ci          # fmt, clippy -D warnings, release-profile tests, repository checks
 ```
 
 `ui-strings` compares our string literals with a local copy of the reference product's English language
 file, given by the `PURGE_UT_STRINGS` environment variable. That file is never committed or copied into
 the repo. Without the variable the check is skipped.
+
+Run `cargo xtask gen-dto` to update the JSON schemas in `crates/purge-rpc/schema`. The gate checks those
+schemas against the Rust RPC types. See `install/README.md` for the release build and Inno installer.
 
 ## Hub
 
@@ -44,7 +46,7 @@ must do for that is in https://github.com/Kaan88/mdhub/blob/main/docs/COMPLIANCE
 the release workflow, the installer, the exe's version resource or `tools/write-hub-txt.ps1`, read it.
 
 In this repository: the one version is `[workspace.package] version` in `Cargo.toml` (the exes'
-version resources, the UI assemblies and the setup take it from there; `install/inno/check-version.ps1`
+version resources and the setup take it from there; `install/inno/check-version.ps1`
 fails the build on a difference), the setup is `install/inno/purge.iss`, the release is
 `.github/workflows/release.yml` (tag `v<version>`), and `tools/write-hub-txt.ps1` is a copy of Hub's
 script: re-sync it, do not edit it. Purge has no updater of its own, so COMPLIANCE section 6 does not

@@ -1,4 +1,4 @@
-﻿# Host self-test for the rig v2 scripts. Needs no VM: VBoxManage, the guest and Task Scheduler are
+# Host self-test for the rig v2 scripts. Needs no VM: VBoxManage, the guest and Task Scheduler are
 # replaced by fakes (VBoxManage by a .cmd that only reports whether the password file exists). Nothing is
 # registered and nothing outside a temporary directory is written. Windows PowerShell 5.1:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\guest\tests\rig-selftest.ps1
@@ -1933,12 +1933,11 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     $to = Move-M3EvidenceAside $ev
     Check 'm3-sec: an evidence dir with files is moved aside' ($to -and -not (Test-Path -LiteralPath $ev) -and (Test-Path -LiteralPath (Join-Path $to 'summary.json')))
     # The payload's UI (New-M3SecPayload): the Rust Purge.exe alone, given as the file or as a cargo release folder
-    # (never its engine, broker or build files); the WinUI publish folder (Purge.pri beside Purge.exe) whole.
+    # (never its engine, broker or build files).
     $pw = Join-Path $Work 'm3-payload'
-    $rel = Join-Path $pw 'release'; $pub = Join-Path $pw 'ui-publish'
-    New-Item -ItemType Directory -Force $rel, (Join-Path $pub 'de-DE') | Out-Null
+    $rel = Join-Path $pw 'release'
+    New-Item -ItemType Directory -Force $rel | Out-Null
     foreach ($n in 'purge-engine.exe', 'purge-broker.exe', 'purge-mcp.exe', 'Purge.exe', 'Purge.pdb', 'xtask.exe') { [IO.File]::WriteAllText((Join-Path $rel $n), $n) }
-    foreach ($n in 'Purge.exe', 'Purge.pri', 'Microsoft.WindowsAppRuntime.dll', 'de-DE\Purge.resources.dll') { [IO.File]::WriteAllText((Join-Path $pub $n), "winui $n") }
     # The release broker as New-M3SecPayload checks it (install.ps1 Get-BrokerBuild, review S-A): its staging marker.
     $relMarker = [regex]::Match([IO.File]::ReadAllText((Join-Path (Split-Path -Parent $Vm) 'install\install.ps1')), "BrokerToolkitMarker = '([^']+)'").Groups[1].Value
     [IO.File]::WriteAllText((Join-Path $rel 'purge-broker.exe'), "purge-broker.exe $relMarker")
@@ -1955,11 +1954,9 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
         Check 'm3 payload: the MCP server is staged beside the engine' (Test-Path -LiteralPath (Join-Path $x 'purge-mcp.exe') -PathType Leaf)
         @(Get-ChildItem -LiteralPath (Join-Path $x 'ui') -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName.Substring((Join-Path $x 'ui').Length + 1) } | Sort-Object)
     }
-    $a = & $uiOf (Join-Path $rel 'Purge.exe'); $b = & $uiOf $rel; $c = & $uiOf $pub
+    $a = & $uiOf (Join-Path $rel 'Purge.exe'); $b = & $uiOf $rel
     Check 'm3 payload: the Rust UI is ui\Purge.exe alone, as a file or from a cargo release folder' (($a -join ',') -ceq 'Purge.exe' -and ($b -join ',') -ceq 'Purge.exe' -and
         [IO.File]::ReadAllText((Join-Path $rel 'Purge.exe')) -eq 'Purge.exe')
-    Check 'm3 payload: the WinUI publish folder (Purge.pri beside Purge.exe) goes whole' (($c -join ',') -ceq (@('de-DE\Purge.resources.dll', 'Microsoft.WindowsAppRuntime.dll', 'Purge.exe', 'Purge.pri') -join ',') -and
-        (Test-M3WinUiPublish (Join-Path $pub 'Purge.exe')) -and -not (Test-M3WinUiPublish (Join-Path $rel 'Purge.exe')))
     $M3.engine = ''; $M3.broker = ''; $M3.ui = ''
     # The guest script knows every case of the list (each id has its own switch branch or pattern).
     $guestText = [IO.File]::ReadAllText((Join-Path $Guest 'm3-sec.ps1'))

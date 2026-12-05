@@ -327,41 +327,39 @@ Check 'install.ps1 compiles as a script block' ($null -ne $sb)
     $admins = @($me, $script:SidSystem, $script:SidAdmins)
 
     $src = Join-Path $Work 'payload-src'
-    New-Item -ItemType Directory (Join-Path $src 'ui\Assets') -Force | Out-Null
+    New-Item -ItemType Directory (Join-Path $src 'ui') -Force | Out-Null
     New-Item -ItemType Directory (Join-Path $src 'kb\baselines') -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $src 'purge-engine.exe'), 'engine')
     [IO.File]::WriteAllText((Join-Path $src 'purge-broker.exe'), 'broker')
     $mcp = Join-Path $src 'purge-mcp.exe'
     [IO.File]::WriteAllText($mcp, 'mcp')
     [IO.File]::WriteAllText((Join-Path $src 'ui\Purge.exe'), 'ui')
-    [IO.File]::WriteAllText((Join-Path $src 'ui\Purge.Client.dll'), 'v1')
-    [IO.File]::WriteAllText((Join-Path $src 'ui\Assets\Purge.ico'), 'ico')
     [IO.File]::WriteAllText((Join-Path $src 'kb\view.json'), '{}')
     [IO.File]::WriteAllText((Join-Path $src 'kb\baselines\a.tsv.gz'), 'gz')
     $dest = Join-Path $Work 'payload-install'
     Check 'payload: create the test install root with a descriptor' ([PurgeInstall.Native]::CreateDirWithSddl($dest, $sddl) -eq 0)
 
-    $r = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
-    Check 'payload: fresh copy writes engine, broker, MCP, the UI tree and kb' ((Test-Path (Join-Path $dest 'purge-mcp.exe')) -and (Test-Path (Join-Path $dest 'Purge.exe')) -and (Test-Path (Join-Path $dest 'Assets\Purge.ico')) -and (Test-Path (Join-Path $dest 'kb\baselines\a.tsv.gz')))
-    Check 'payload: fresh copy is a change' ($r.changed -and @($r.files | Where-Object { $_.action -eq 'copied' }).Count -eq 8)
+    $r = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui\Purge.exe') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
+    Check 'payload: fresh copy writes engine, broker, MCP, Purge.exe and kb' ((Test-Path (Join-Path $dest 'purge-mcp.exe')) -and (Test-Path (Join-Path $dest 'Purge.exe')) -and (Test-Path (Join-Path $dest 'kb\baselines\a.tsv.gz')))
+    Check 'payload: fresh copy is a change' ($r.changed -and @($r.files | Where-Object { $_.action -eq 'copied' }).Count -eq 6)
     Check 'payload: an inherited descriptor needs no re-protection' (@($r.reprotected).Count -eq 0) (@($r.reprotected) -join ',')
 
-    $r2 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
+    $r2 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui\Purge.exe') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
     Check 'payload: re-run is a no-op' (-not $r2.changed -and @($r2.files | Where-Object { $_.action -ne 'unchanged' }).Count -eq 0 -and @($r2.reprotected).Count -eq 0)
 
-    [IO.File]::WriteAllText((Join-Path $src 'ui\Purge.Client.dll'), 'v2')
-    $r3 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
-    Check 'payload: a changed source updates one file' ($r3.changed -and @($r3.files | Where-Object { $_.action -eq 'updated' }).Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $dest 'Purge.Client.dll')) -eq 'v2')
+    [IO.File]::WriteAllText((Join-Path $src 'ui\Purge.exe'), 'v2')
+    $r3 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui\Purge.exe') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
+    Check 'payload: a changed source updates one file' ($r3.changed -and @($r3.files | Where-Object { $_.action -eq 'updated' }).Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $dest 'Purge.exe')) -eq 'v2')
 
     [IO.File]::WriteAllText((Join-Path $dest 'old.dll'), 'old')
-    $r4 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
+    $r4 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui\Purge.exe') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
     Check 'payload: a stale file is reported and left in place' (@($r4.files | Where-Object { $_.action -eq 'stale (left in place)' }).Count -eq 1 -and (Test-Path (Join-Path $dest 'old.dll')) -and -not $r4.changed)
 
     $lnk = Join-Path $Work 'Purge.lnk'
     Check 'shortcut: created with the right target' ((Install-Shortcut $lnk (Join-Path $dest 'Purge.exe') $dest) -and (Get-ShortcutTarget $lnk) -eq (Join-Path $dest 'Purge.exe'))
     Check 'shortcut: a second call is a no-op' (-not (Install-Shortcut $lnk (Join-Path $dest 'Purge.exe') $dest))
     $c = Test-PayloadLayout $dest $lnk $admins
-    Check 'check: a complete payload passes' ($c.ok -and $c.files -eq 9) ($c.problems -join '; ')
+    Check 'check: a complete payload passes' ($c.ok -and $c.files -eq 7) ($c.problems -join '; ')
     Check 'check: -EngineOnly accepts the engine and kb alone' ((Test-PayloadLayout $dest $null $admins -EngineOnly).ok)
 
     $bad = Join-Path $dest 'bad.dll'
@@ -369,22 +367,13 @@ Check 'install.ps1 compiles as a script block' ($null -ne $sb)
     Check 'native: apply a descriptor with an Everyone write ACE' ([PurgeInstall.Native]::SetSddl($bad, (New-PurgeSddl $me @(@('', 'FA', $me), @('', 'FA', 'WD')))) -eq 0)
     $c2 = Test-PayloadLayout $dest $lnk $admins
     Check 'check: a user-writable file is named' (-not $c2.ok -and (($c2.problems -join ';') -match 'bad\.dll') -and (($c2.problems -join ';') -match 'S-1-1-0')) ($c2.problems -join '; ')
-    $r5 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
+    $r5 = Copy-Payload $dest (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui\Purge.exe') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
     Check 'payload: the next run re-protects only the failing file' (@($r5.reprotected).Count -eq 1 -and $r5.changed) (@($r5.reprotected) -join ',')
     Check 'check: the repaired payload passes' ((Test-PayloadLayout $dest $lnk $admins).ok)
 
     Check 'shortcut: removed' (Remove-Shortcut $lnk)
     Remove-TreeNoFollow $dest
     Check 'uninstall: the payload tree is gone' (-not (Test-Path $dest))
-
-    # The Rust UI: -Ui passes Purge.exe itself, copied as <dest>\Purge.exe alone.
-    $dest1 = Join-Path $Work 'payload-install-exe'
-    Check 'payload (one-file UI): create the test install root' ([PurgeInstall.Native]::CreateDirWithSddl($dest1, $sddl) -eq 0)
-    $r6 = Copy-Payload $dest1 (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui\Purge.exe') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
-    Check 'payload (one-file UI): Purge.exe and purge-mcp.exe are present' ((Test-Path (Join-Path $dest1 'Purge.exe')) -and (Test-Path (Join-Path $dest1 'purge-mcp.exe')) -and -not (Test-Path (Join-Path $dest1 'Purge.Client.dll')) -and -not (Test-Path (Join-Path $dest1 'Assets')) -and @($r6.files | Where-Object { $_.action -eq 'copied' }).Count -eq 6)
-    $r7 = Copy-Payload $dest1 (Join-Path $src 'purge-engine.exe') (Join-Path $src 'purge-broker.exe') (Join-Path $src 'ui\Purge.exe') (Join-Path $src 'kb') $sddl $admins -McpPath $mcp
-    Check 'payload (one-file UI): re-run is a no-op' (-not $r7.changed)
-    Remove-TreeNoFollow $dest1
 
     $good = Join-Path $Work 'clean.exe'
     $badEngine = Join-Path $Work 'executor.exe'
@@ -445,7 +434,7 @@ Check 'install.ps1 compiles as a script block' ($null -ne $sb)
     $code = $LASTEXITCODE
     $text = ($out | Out-String)
     $j = if (Test-Path -LiteralPath $rep) { [IO.File]::ReadAllText($rep) | ConvertFrom-Json } else { $null }
-    Check 'what-if: install exits 0 and names every step' ($code -eq 0 -and $text -match 'cargo build --release -p purge-engine' -and $text -match 'cargo build --release -p purge-broker' -and $text -match 'cargo build --release -p purge-ui' -and $text -notmatch 'dotnet' -and $text -match 'copy purge-engine\.exe, purge-broker\.exe' -and $text -match 'event-log source' -and $text -match 'Start-menu shortcut') "exit $code; $text"
+    Check 'what-if: install exits 0 and names every step' ($code -eq 0 -and $text -match 'cargo build --release -p purge-engine' -and $text -match 'cargo build --release -p purge-broker' -and $text -match 'cargo build --release -p purge-ui' -and $text -match 'copy purge-engine\.exe, purge-broker\.exe' -and $text -match 'event-log source' -and $text -match 'Start-menu shortcut') "exit $code; $text"
     Check 'what-if: the report says what_if and changed false' ($j -and $j.what_if -and $j.ok -and -not $j.changed -and $j.mode -eq 'install')
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $InstallPs1 -Check -WhatIf 2>&1
     $code = $LASTEXITCODE

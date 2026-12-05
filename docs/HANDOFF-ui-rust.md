@@ -4,6 +4,8 @@ The Rust UI is `bins/purge-ui` (Purge.exe) on the shared toolkit `mdshared-ui`/`
 `docs/UI_RUST_PLAN.md`. Work branch `ui/rust`, pushed; `baseline` and `main` are fast-forwarded to it at every
 release. Read this file, then `git log --oneline -15` and `git worktree list`.
 
+> The .NET UI and its build steps were removed on 2026-12-05. See DECISIONS.md.
+
 ## Where things stand
 - **Released**: GitHub pre-releases 0.2.0-alpha.1 to alpha.4 (`docs/release-notes/`). alpha.4 adds window
   place memory, whole-window Mica/Acrylic with a strength slider (trial), toolkit pin f45a71c, launch
@@ -47,8 +49,7 @@ release. Read this file, then `git log --oneline -15` and `git worktree list`.
    `C:\purge-build\null-fix1.log` header), commit the ambient json, rerun e2e, score with
    `vm\truth\m3-e2e-score.ps1 -Evidence <dir> -Collect`, merge if green. Look at the G12 timings separately.
    Then the remaining M3 modes (consent, uac, recover, clean), the B10 M1b reruns and the M3 gate doc.
-4. **Rust UI, later**: the VM UI end-to-end test for the Rust UI (the beta gate); delete `ui/` (WinUI) and the
-   dotnet CI; a Narrator pass (the user may do it some time; not done).
+4. **Rust UI, later**: the VM UI end-to-end test for the Rust UI (the beta gate); a Narrator pass (the user may do it some time; not done).
 5. **Toolkit (shared) report**: C1 numbers, touch and single instance not needed, Narrator not done, two
    wishes (a backdrop veil parameter; faster region blends). Given to the user to pass on; the toolkit must
    not be changed from this repository.

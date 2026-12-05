@@ -1,5 +1,10 @@
 # M3 launch bench
 
+> The original WinUI benchmarks below are historical. For the current Rust UI, build with
+> cargo build --release -p purge-ui and pass its release directory as --purge to
+> cargo xtask bench-launch. The Rust runner supports the warm, first-launch, cold and real-engine modes.
+
+
 `cargo xtask bench-launch` measures how long the WinUI shell takes from process creation to the first
 presented frame, against a bare-WinUI control in the same run. It belongs to package **M3-BENCH** and is
 the evidence for the launch gates of ENGINE_PLAN.md 1.3 and 9.2. It is deliberately **not part of `xtask

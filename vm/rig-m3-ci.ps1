@@ -1,58 +1,9 @@
 <#
-  Purge rig, M3 mode m3-elevated-ci: the elevated half of gate G1, "xtask ci --require-ui passes, elevated and
-  unelevated" (docs\M3_DESIGN.md 12 G1; docs\M3_FINISH_PLAN.md B2, coordinator ruling: elevated ci runs in the Inbound
-  VM, not on the host). vm\RIG.md section 18. Host driver, Windows PowerShell 5.1; dot-sources rig.ps1 (-VmName
-  Inbound-Win11-Test) for the VM helpers and changes nothing there. Guest side vm\guest\m3-ci.ps1. Self-test
-  vm\guest\tests\rig-m3-ci.tests.ps1.
+  Purge rig, M3 mode m3-elevated-ci. Build the release-profile Rust test executables on the host,
+  then run them with the interactive administrator's token in the Inbound VM. See vm/RIG.md.
 
-    $env:VMPWFILE = 'C:\path\to\pw.txt'
-    .\vm\rig-m3-ci.ps1                       # or: .\vm\rig.ps1 -Mode m3-elevated-ci [-RunPrefix x-] [-Snapshot rig-base]
-                                             #     [-AllowDirty] [-SkipUi] [-Threads n] (rig.ps1 forwards these)
-    .\vm\rig-m3-ci.ps1 -BuildOnly            # host side only: build, collect, bundle, manifest (no VM)
-    .\vm\rig-m3-ci.ps1 -HostRun -Threads 2   # dry run of the guest runner on this host (no VM; the token is this shell's)
-
-  What runs where. `cargo xtask ci --require-ui` (tools\xtask\src\main.rs) has test steps, whose result can depend on the
-  token, and static steps, whose result cannot. The test steps run in the guest by the elevated rig agent:
-    workspace      cargo test --workspace
-    engine-rig     cargo test -p purge-engine --features purge-engine/rig-exec,purge-exec/test-support --lib --test exec_cli --test engine
-    exec-features  cargo test -p purge-exec --features purge-exec/fault-inject,purge-exec/test-support
-    ui             dotnet test of ui\Purge.Client.Tests (the assembly `dotnet build ui\Purge.slnx` built)
-  The guest has no Rust toolchain and no .NET SDK of its own, so the host builds each cargo step with the same
-  arguments, profile (dev) and features as xtask ci plus `--no-run --message-format=json`, and takes the executables from
-  cargo's compiler-artifact messages: the test executables, and the binaries and examples the step built (the tests start
-  them through env!("CARGO_BIN_EXE_*")). Each step's executables are archived right after its build: purge-engine.exe is
-  built with and without rig-exec by different steps, and the guest gets each step's own copy before that step runs. The
-  UI tests start the pipe_harness example through `cargo build -q -p purge-broker --example pipe_harness`; the host runs
-  that command (step ui-harness, no tests), and the guest answers it with a stand-in cargo.exe that accepts that one
-  command line and fails any other. `dotnet test` runs with a portable copy of the host's .NET SDK (dotnet.exe, host\fxr,
-  shared\Microsoft.NETCore.App, sdk\<version>, sdk-manifests), whatever .NET the guest has (recorded).
-  The static steps (fmt, the three clippy runs, the doctests, check-deps, no-new-walks, baseline-sites, ui-strings,
-  scanner-coverage, gen-dto --check, dotnet build) stay on the host; Get-M3CiHostOnly gives each one's reason, and the
-  driver refuses to run when tools\xtask\src\main.rs has a step that is neither run here nor listed host-only.
-
-  Paths. Tests read the repository through env!("CARGO_MANIFEST_DIR") (baked in at build time: the host's absolute path)
-  and run with the package directory as working directory, like cargo. The guest gets the checkout's tracked files (and
-  the two untracked rig files two tests read when present, Get-M3CiRepoExtras) at the same absolute path, the
-  executables at their paths under the target directory, and the UI test output at its path. The checkout and its target
-  directory must be on C: (refused otherwise). Each binary runs with CARGO_MANIFEST_DIR, CARGO_PKG_NAME and
-  CARGO_PKG_VERSION set as cargo sets them.
-
-  Output: vm\runs\<run>\ (default run m3-elevated-ci; an existing one is moved to vm\runs\_old\): m3-elevated-ci.json
-  (schema purge.rig.m3elevatedci/1: commit, dirty (tracked changes), untracked, per binary exit code,
-  pass/fail/ignored/filtered counts, failing test names, SHA-256 on the host and in the guest of every test and support
-  executable; the UI test counts and failures; the guest token (user, admin, integrity); host-only steps and exclusions
-  with reasons; pass), rig.log, build\*.log (cargo and dotnet stderr), jobs\*.log, guest\ (the guest's
-  outputs: <step>\<n>.txt libtest output per binary, results.json, ui\ui.trx). The bundle is built in
-  %TEMP%\m3ci-<run> and deleted after a VM run unless -KeepBundle.
-
-  Refuses (exit 2) unless VMPWFILE names a readable file, the VM exists, no VirtualBox VM runs (checked at the start and
-  again right before the snapshot restore, which so never powers a running VM off), the lock
-  vm\runs\.lock-Inbound-Win11-Test is free and the checkout has no tracked change (-AllowDirty records the changed files
-  and goes on). Untracked files are recorded, never refused: only tracked files and two extras are mirrored.
-  Guest jobs: a step gets min(binaries x (TimeoutBin+30) + 900, StepCapSec = 3 h). Every phase rewrites
-  C:\cr\m3ci\heartbeat.txt at least every 30 s; the host fails the phase when it has not changed for StaleSec (900 s)
-  or when guestcontrol has failed for that long.
-  Exit 0 when the verdict is pass, 1 otherwise.
+  Run via vm/rig.ps1 -Mode m3-elevated-ci, or invoke this script directly.
+  -BuildOnly creates a bundle without touching the VM. -HostRun exercises the runner on this host.
 #>
 [CmdletBinding()]
 param(
@@ -60,12 +11,10 @@ param(
     [string] $Run = 'm3-elevated-ci',
     [switch] $BuildOnly,
     [switch] $HostRun,
-    [switch] $SkipUi,
     [switch] $AllowDirty,
     # libtest --test-threads (0: libtest's default, as xtask ci runs it).
     [int] $Threads = 0,
     [int] $TimeoutBinSec = 1800,
-    [int] $TimeoutUiSec = 1800,
     [int] $AgentTimeoutSec = 600,
     # Upper bound of one step's agent job (the sum of the per-binary timeouts is far longer: 67 x 1830 s for workspace).
     [int] $StepCapSec = 10800,
@@ -76,8 +25,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # rig.ps1 has parameters of its own (Snapshot, Mode, RunPrefix, ...): ours are kept here first. The VM is fixed.
-$CI = [ordered]@{ snapshot = $Snapshot; run = $Run; build_only = [bool]$BuildOnly; host_run = [bool]$HostRun; skip_ui = [bool]$SkipUi
-                  allow_dirty = [bool]$AllowDirty; threads = $Threads; timeout_bin = $TimeoutBinSec; timeout_ui = $TimeoutUiSec
+$CI = [ordered]@{ snapshot = $Snapshot; run = $Run; build_only = [bool]$BuildOnly; host_run = [bool]$HostRun;
+                  allow_dirty = [bool]$AllowDirty; threads = $Threads; timeout_bin = $TimeoutBinSec;
                   agent_timeout = $AgentTimeoutSec; step_cap = $StepCapSec; stale = $StaleSec; keep_bundle = [bool]$KeepBundle
                   vm = 'Inbound-Win11-Test' }
 . (Join-Path $PSScriptRoot 'rig.ps1') -VmName $CI.vm
@@ -90,15 +39,16 @@ $script:CiRefused = $false
 # ------------------------------------------------------------------------------------------------- pure: what runs
 
 # The cargo steps run in the guest, in xtask ci's order. `xtask` is the step as tools\xtask\src\main.rs writes it (the
-# drift check compares the two); ui-harness is not an xtask step but the cargo command the UI tests run themselves.
+# drift check compares the two).
 function Get-M3CiCargoSteps {
     @(
-        [ordered]@{ id = 'workspace'; args = @('test', '--workspace'); xtask = 'test --workspace' }
-        [ordered]@{ id = 'engine-rig'; args = @('test', '-p', 'purge-engine', '--features', 'purge-engine/rig-exec,purge-exec/test-support', '--lib', '--test', 'exec_cli', '--test', 'engine')
-                    xtask = 'test -p purge-engine --features purge-engine/rig-exec,purge-exec/test-support --lib --test exec_cli --test engine' }
-        [ordered]@{ id = 'exec-features'; args = @('test', '-p', 'purge-exec', '--features', 'purge-exec/fault-inject,purge-exec/test-support')
-                    xtask = 'test -p purge-exec --features purge-exec/fault-inject,purge-exec/test-support' }
-        [ordered]@{ id = 'ui-harness'; args = @('build', '-q', '-p', 'purge-broker', '--example', 'pipe_harness'); xtask = $null }
+        [ordered]@{ id = 'workspace'; args = @('test', '--release', '--workspace'); xtask = 'test --release --workspace' }
+        [ordered]@{ id = 'engine-rig'; args = @('test', '--release', '-p', 'purge-engine', '--features', 'purge-engine/rig-exec,purge-exec/test-support', '--lib', '--test', 'exec_cli', '--test', 'engine')
+                    xtask = 'test --release -p purge-engine --features purge-engine/rig-exec,purge-exec/test-support --lib --test exec_cli --test engine' }
+        [ordered]@{ id = 'exec-features'; args = @('test', '--release', '-p', 'purge-exec', '--features', 'purge-exec/fault-inject,purge-exec/test-support')
+                    xtask = 'test --release -p purge-exec --features purge-exec/fault-inject,purge-exec/test-support' }
+        [ordered]@{ id = 'broker-toolkit'; args = @('test', '--release', '-p', 'purge-broker', '--features', 'toolkit-consent')
+                    xtask = 'test --release -p purge-broker --features toolkit-consent' }
     )
 }
 
@@ -110,19 +60,20 @@ function Get-M3CiHostOnly {
         [ordered]@{ step = 'clippy --workspace --all-targets -- -D warnings'; why = $lint }
         [ordered]@{ step = 'clippy -p purge-mcp --all-targets -- -D warnings'; why = $lint }
         [ordered]@{ step = 'clippy -p purge-engine -p purge-exec --features purge-engine/rig-exec,purge-exec/test-support --all-targets -- -D warnings'; why = $lint }
-        [ordered]@{ step = 'doctests of test --workspace'; why = 'rustdoc compiles and runs them at test time and the guest has no toolchain; the workspace''s doctests are compile_fail type checks (purge-exec journal writer, purge-win fs_write) and one example of a pure function (purge-model bind); none calls Windows' }
+        [ordered]@{ step = 'clippy -p purge-broker --features toolkit-consent --all-targets -- -D warnings'; why = $lint }
+        [ordered]@{ step = 'notices --check'; why = 'compares the linked crates and licence texts with the committed notices' }
+        [ordered]@{ step = 'doctests of test --release --workspace'; why = 'rustdoc compiles and runs them at test time and the guest has no toolchain; the workspace''s doctests are compile_fail type checks (purge-exec journal writer, purge-win fs_write) and one example of a pure function (purge-model bind); none calls Windows' }
         [ordered]@{ step = 'check-deps'; why = 'reads cargo metadata and source text' }
         [ordered]@{ step = 'no-new-walks'; why = 'reads source text' }
         [ordered]@{ step = 'baseline-sites'; why = 'reads source text' }
         [ordered]@{ step = 'ui-strings'; why = 'compares string literals of the sources with a reference file; reads text only' }
         [ordered]@{ step = 'scanner-coverage'; why = 'compares compiled-in tables; no system call' }
-        [ordered]@{ step = 'gen-dto --check'; why = 'regenerates schemas and C# glue from the Rust types and compares files' }
-        [ordered]@{ step = 'dotnet build ui\Purge.slnx'; why = 'compilation; the guest runs the assembly it built' }
+        [ordered]@{ step = 'gen-dto --check'; why = 'regenerates schemas from the Rust types and compares files' }
     )
 }
 
 # Tests that do not run in the guest for a reason unrelated to elevation: { step; binary (regex on the label
-# '<package> <kind> <target>'); test (exact libtest name, or a dotnet test filter term for step ui); reason }. Kept
+# '<package> <kind> <target>'); test (exact libtest name); reason }. Kept
 # explicit and small; each one is passed to libtest as `--skip <test> --exact` and listed in the report.
 function Get-M3CiExclusions { @() }
 
@@ -169,7 +120,6 @@ function Get-M3CiUncovered($XtaskSteps) {
     $miss = @()
     foreach ($s in $XtaskSteps.cargo) { if ($run -cnotcontains $s -and $host1 -cnotcontains $s) { $miss += "cargo $s" } }
     foreach ($n in $XtaskSteps.named) {
-        if ($n -ceq 'ui') { continue }   # dotnet build (host-only) and dotnet test (step ui)
         if ($host1 -cnotcontains $n) { $miss += $n }
     }
     # A step this script runs or lists that xtask ci no longer has is drift too.
@@ -215,18 +165,6 @@ function Get-M3CiLibtestResult([string]$Text) {
     $r
 }
 
-# A VSTest TRX file: counters and the names of failed tests.
-function Get-M3CiTrxResult([string]$Xml) {
-    $x = [xml]$Xml
-    $ns = New-Object Xml.XmlNamespaceManager($x.NameTable)
-    $ns.AddNamespace('t', 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010')
-    $c = $x.SelectSingleNode('//t:ResultSummary/t:Counters', $ns)
-    $outcome = $x.SelectSingleNode('//t:ResultSummary', $ns).GetAttribute('outcome')
-    $failing = @($x.SelectNodes('//t:Results/t:UnitTestResult[@outcome="Failed"]', $ns) | ForEach-Object { $_.GetAttribute('testName') })
-    [ordered]@{ outcome = $outcome; total = [int]$c.GetAttribute('total'); executed = [int]$c.GetAttribute('executed'); passed = [int]$c.GetAttribute('passed')
-                failed = [int]$c.GetAttribute('failed'); not_executed = [int]$c.GetAttribute('notExecuted'); failing = $failing }
-}
-
 # A host path the guest can hold at the same place: absolute, on C:, ASCII (tar -T reads names in the ANSI code page).
 function Assert-M3CiHostPath([string]$Path, [string]$What) {
     if ($Path -notmatch '^[Cc]:\\') { throw "$What must be on C: (the guest has its files at the same absolute path): $Path" }
@@ -264,15 +202,6 @@ function Get-M3CiVerdict($Doc) {
         }
         foreach ($x in @($s.support)) { if (-not $x.sha_match) { $why += "$($s.id) support $($x.label): the guest's SHA-256 differs from the host build" } }
     }
-    $u = $Doc.ui
-    if (-not $u -or $u.skipped) { $why += 'ui tests not run (-SkipUi); G1 needs --require-ui' }
-    elseif ($u.timed_out) { $why += 'ui: timed out' }
-    elseif (-not $u.trx) { $why += "ui: no TRX (exit $($u.exit))" }
-    elseif ($u.exit -ne 0 -or $u.failed -gt 0) { $why += "ui: exit $($u.exit), $($u.failed) failed$(if (@($u.failing).Count) { ' (' + (@($u.failing) -join ', ') + ')' })" }
-    elseif ($u.total -lt 1 -or $u.passed -lt 1) { $why += 'ui: no test ran' }
-    elseif ($u.passed + $u.not_executed -ne $u.total) { $why += "ui: $($u.passed) passed + $($u.not_executed) not executed of $($u.total) (an aborted or partial run)" }
-    elseif (-not $u.sha_match) { $why += 'ui: the guest''s assembly SHA-256 differs from the host build' }
-    if ($u -and -not $u.skipped) { foreach ($x in @($u.support)) { if (-not $x.sha_match) { $why += "ui support $($x.label): the guest's SHA-256 differs from the host build" } } }
     [pscustomobject]@{ pass = ($why.Count -eq 0); why = $why }
 }
 
@@ -334,14 +263,6 @@ function Invoke-M3CiNative([string]$Exe, [string[]]$A, [string]$Cwd, [string]$Er
     [pscustomobject]@{ code = $LASTEXITCODE; out = @($o | ForEach-Object { "$_" }) }
 }
 
-function Get-M3CiDotnet {
-    $c = Get-Command dotnet.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($c) { return $c.Source }
-    $p = Join-Path $env:ProgramFiles 'dotnet\dotnet.exe'
-    if (Test-Path -LiteralPath $p) { return $p }
-    throw 'no .NET SDK (dotnet.exe) on PATH or in Program Files; G1 needs the UI tests'
-}
-
 # tar -czf $Archive -C $Base <relative paths>; the list goes through a file (-T).
 function New-M3CiTar([string]$Archive, [string]$Base, [string[]]$Relative) {
     $list = "$Archive.list"
@@ -352,27 +273,6 @@ function New-M3CiTar([string]$Archive, [string]$Base, [string[]]$Relative) {
     Remove-Item -LiteralPath $list -Force
     if ($code -ne 0) { throw "tar -c $Archive exited $code" }
     (Get-Item -LiteralPath $Archive).Length
-}
-
-# The stand-in cargo.exe of the UI step: exit 0 for exactly the harness build the UI tests run, 101 for anything else.
-function New-M3CiFakeCargo([string]$OutExe) {
-    $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-    if (-not (Test-Path -LiteralPath $csc)) { throw "no csc.exe ($csc) to build the cargo stand-in" }
-    $src = "$OutExe.cs"
-    $cs = @'
-static class M3CiCargo {
-    static int Main(string[] a) {
-        string line = string.Join(" ", a);
-        if (line == "build -q -p purge-broker --example pipe_harness") return 0;
-        System.Console.Error.WriteLine("m3-ci cargo stand-in: only 'cargo build -q -p purge-broker --example pipe_harness' is answered; got: cargo " + line);
-        return 101;
-    }
-}
-'@
-    [IO.File]::WriteAllText($src, $cs, (New-Object Text.UTF8Encoding($false)))
-    $o = @(& $csc /nologo /target:exe "/out:$OutExe" $src 2>&1)
-    if ($LASTEXITCODE -ne 0) { throw "csc failed: $($o -join ' ')" }
-    Remove-Item -LiteralPath $src -Force
 }
 
 # Host side of the mode: builds every step, collects the executables, writes the bundle (archives, manifest.json,
@@ -399,9 +299,8 @@ function Invoke-M3CiBuild([string]$Bundle, [string]$LogDir) {
     $excl = @(Get-M3CiExclusions)
     $steps = @(); $n = 0; $bytes = 0; $raw = 0
     foreach ($s in Get-M3CiCargoSteps) {
-        if ($CI.skip_ui -and $s.id -eq 'ui-harness') { continue }
         $a = @($s.args)
-        if ($a[0] -eq 'test') { $a += '--no-run' }
+        $a += '--no-run'
         $a += '--message-format=json'
         $log = Join-Path $LogDir "cargo-$($s.id).log"
         Write-RigLog "build $($s.id): cargo $($a -join ' ')"
@@ -410,7 +309,7 @@ function Invoke-M3CiBuild([string]$Bundle, [string]$LogDir) {
         if ($r.code -ne 0) { throw "cargo $($a -join ' ') exited $($r.code) (log $log)" }
         $arts = @(ConvertFrom-M3CiCargoJson $r.out $pk)
         $tests = @($arts | Where-Object { $_.kind -eq 'test' })
-        if ($s.id -ne 'ui-harness' -and -not $tests.Count) { throw "step $($s.id): cargo reported no test executable" }
+        if (-not $tests.Count) { throw "step $($s.id): cargo reported no test executable" }
         $files = @($arts | ForEach-Object { $_.exe })
         $rel = @(ConvertTo-M3CiRelative $files $target)
         $archive = "step-$($s.id).tgz"
@@ -428,45 +327,6 @@ function Invoke-M3CiBuild([string]$Bundle, [string]$LogDir) {
         Write-RigLog "  $($tests.Count) test executable(s), $($support.Count) support executable(s), archive $([math]::Round($sz / 1MB, 1)) MB, $([int]((Get-Date) - $t).TotalSeconds) s"
         $steps += [ordered]@{ id = $s.id; cargo = ($s.args -join ' '); xtask = $s.xtask; archive = $archive; archive_bytes = $sz; binaries = $bins; support = $support }
     }
-    # UI: dotnet build as xtask ci does, then the test assembly's output directory, the portable SDK and the stand-in.
-    $ui = $null; $dotnetInfo = $null
-    if (-not $CI.skip_ui) {
-        $dotnet = Get-M3CiDotnet
-        $sdkVer = "$((Invoke-M3CiNative $dotnet @('--version') $repo (Join-Path $LogDir 'dotnet.log')).out | Select-Object -First 1)".Trim()
-        $droot = Split-Path -Parent $dotnet
-        if (-not (Test-Path -LiteralPath (Join-Path $droot "sdk\$sdkVer"))) { throw "SDK $sdkVer not under $droot" }
-        Write-RigLog "build ui: dotnet build ui\Purge.slnx (SDK $sdkVer)"
-        $b = Invoke-M3CiNative $dotnet @('build', (Join-Path $repo 'ui\Purge.slnx'), '--nologo') $repo (Join-Path $LogDir 'dotnet-build.log')
-        $b.out | Set-Content -LiteralPath (Join-Path $LogDir 'dotnet-build.out.log') -Encoding UTF8
-        if ($b.code -ne 0) { throw "dotnet build exited $($b.code) (log $LogDir\dotnet-build.out.log)" }
-        $csproj = Join-Path $repo 'ui\Purge.Client.Tests\Purge.Client.Tests.csproj'
-        $tp = "$((Invoke-M3CiNative $dotnet @('msbuild', $csproj, '-nologo', '-getProperty:TargetPath') $repo (Join-Path $LogDir 'dotnet.log')).out | Where-Object { $_ -match '\.dll\s*$' } | Select-Object -First 1)".Trim()
-        if (-not (Test-Path -LiteralPath $tp -PathType Leaf)) { throw "the UI test assembly is not where msbuild says: '$tp'" }
-        $udir = Split-Path -Parent $tp
-        Assert-M3CiHostPath $udir 'the UI test output'
-        $ufiles = @(Get-ChildItem -LiteralPath $udir -Recurse -File | ForEach-Object { $_.FullName })
-        $usz = New-M3CiTar (Join-Path $Bundle 'ui.tgz') $udir @(ConvertTo-M3CiRelative $ufiles $udir)
-        $bytes += $usz; $raw += ($ufiles | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
-        # The portable SDK, cached per version (it does not change between runs).
-        $cache = Join-Path (Get-HostTemp) "m3ci-dotnet-$sdkVer.tgz"
-        $dparts = @('dotnet.exe', 'host', 'sdk-manifests', 'shared/Microsoft.NETCore.App', "sdk/$sdkVer")
-        if (-not (Test-Path -LiteralPath $cache)) {
-            Write-RigLog "  packing the portable SDK $sdkVer from $droot"
-            $null = New-M3CiTar "$cache.part" $droot $dparts
-            Move-Item -LiteralPath "$cache.part" -Destination $cache -Force
-        }
-        Copy-Item -LiteralPath $cache -Destination (Join-Path $Bundle 'dotnet.tgz') -Force
-        $dsz = (Get-Item -LiteralPath $cache).Length
-        $draw = (@($dparts | ForEach-Object { $p = Join-Path $droot $_; if (Test-Path -LiteralPath $p -PathType Leaf) { Get-Item -LiteralPath $p } else { Get-ChildItem -LiteralPath $p -Recurse -File } }) | Measure-Object Length -Sum).Sum
-        $bytes += $dsz; $raw += $draw
-        New-M3CiFakeCargo (Join-Path $Bundle 'cargo-standin.exe')
-        $filter = (@(@(Get-M3CiExclusions) | Where-Object { $_.step -eq 'ui' } | ForEach-Object { "FullyQualifiedName!=$($_.test)" }) -join '&')
-        $harness = @(@($steps | Where-Object { $_.id -eq 'ui-harness' } | Select-Object -First 1).support)
-        if (-not $harness.Count) { throw 'step ui-harness: cargo reported no executable (pipe_harness)' }
-        $ui = [ordered]@{ archive = 'ui.tgz'; dir = $udir; dll = $tp; dll_sha256 = (Get-FileHash -LiteralPath $tp -Algorithm SHA256).Hash.ToLowerInvariant()
-                          harness_archive = 'step-ui-harness.tgz'; support = $harness; filter = $filter; archive_bytes = $usz }
-        $dotnetInfo = [ordered]@{ archive = 'dotnet.tgz'; sdk = $sdkVer; from = $droot; archive_bytes = $dsz; bytes = $draw }
-    }
     # The checkout's tracked files (working tree) and the extras the host has.
     $tracked = @((Invoke-M3CiNative 'git' @('ls-files') $repo (Join-Path $LogDir 'git.log')).out | Where-Object { $_ })
     $extras = @(Get-M3CiRepoExtras | Where-Object { Test-Path -LiteralPath (Join-Path $repo $_) -PathType Leaf })
@@ -479,8 +339,8 @@ function Invoke-M3CiBuild([string]$Bundle, [string]$LogDir) {
                        untracked = @($wt.untracked); rustc = $rustc
                        repo = [ordered]@{ archive = 'repo.tgz'; dir = $repo; files = $rel.Count; extras = $extras; archive_bytes = $rsz }
                        target_dir = $target; make_dirs = @((Join-Path $target 'tmp'))
-                       steps = @($steps | Where-Object { $_.id -ne 'ui-harness' }); ui = $ui; dotnet = $dotnetInfo; fakecargo = 'cargo-standin.exe'
-                       threads = $CI.threads; timeout_bin = $CI.timeout_bin; timeout_ui = $CI.timeout_ui; heartbeat_sec = 30
+                       steps = $steps
+                       threads = $CI.threads; timeout_bin = $CI.timeout_bin; heartbeat_sec = 30
                        host_only = @(Get-M3CiHostOnly); exclusions = @(Get-M3CiExclusions)
                        archives_bytes = $bytes; unpacked_bytes = $raw }
     [IO.File]::WriteAllText((Join-Path $Bundle 'manifest.json'), (ConvertTo-Json -InputObject $man -Depth 8), (New-Object Text.UTF8Encoding($false)))
@@ -495,9 +355,9 @@ function Invoke-M3CiBuild([string]$Bundle, [string]$LogDir) {
 function New-M3CiResult($Man, [string]$GuestOut, [string]$Where, [string]$Started, [string]$Err) {
     $doc = [ordered]@{ schema = $M3CiSchema; run = $CI.run; mode = 'm3-elevated-ci'; where = $Where; vm = $(if ($Where -eq 'vm') { $CI.vm }); snapshot = $(if ($Where -eq 'vm') { $CI.snapshot })
                        start = $Started; end = (Get-Date).ToString('o'); commit = $Man.commit; dirty = @($Man.dirty); untracked = @($Man.untracked)
-                       rustc = $Man.rustc; dotnet_sdk = $(if ($Man.dotnet) { $Man.dotnet.sdk }); admin = $false; integrity = $null; users = @()
+                       rustc = $Man.rustc; admin = $false; integrity = $null; users = @()
                        expected_user = $(if ($Where -eq 'vm') { $script:GuestUser } else { $env:USERNAME }); guest = $null
-                       host_only = @($Man.host_only); exclusions = @($Man.exclusions); steps = @(); ui = $null; totals = $null; error = $Err; pass = $false; why = @() }
+                       host_only = @($Man.host_only); exclusions = @($Man.exclusions); steps = @(); totals = $null; error = $Err; pass = $false; why = @() }
     $admins = @(); $integ = @(); $users = @()
     $up = Join-Path $GuestOut 'unpack.json'
     if (Test-Path -LiteralPath $up) {
@@ -543,30 +403,10 @@ function New-M3CiResult($Man, [string]$GuestOut, [string]$Where, [string]$Starte
                                                   heartbeats = $(if ($res) { $res.heartbeats })
                                                   pass = (@($rows | Where-Object { -not $_.pass }).Count -eq 0 -and $rows.Count -gt 0 -and -not @($sup | Where-Object { -not $_.sha_match }).Count) }
     }
-    if ($Man.ui) {
-        $ur = Join-Path $GuestOut 'ui\results.json'
-        $trx = Join-Path $GuestOut 'ui\ui.trx'
-        $u = [ordered]@{ skipped = $false; dll = $Man.ui.dll; dll_sha256 = $Man.ui.dll_sha256; guest_dll_sha256 = $null; sha_match = $false; exit = $null; timed_out = $false
-                         trx = $false; outcome = $null; total = 0; passed = 0; failed = 0; not_executed = 0; failing = @(); support = @()
-                         excluded_filter = $Man.ui.filter; output = 'guest/ui/dotnet-test.txt' }
-        $g = $null
-        if (Test-Path -LiteralPath $ur) {
-            $g = Get-Content -LiteralPath $ur -Raw | ConvertFrom-Json
-            $admins += [bool]$g.token.admin; $integ += "$($g.token.integrity)"; $users += "$($g.token.user)"
-            $u.guest_dll_sha256 = $g.dll_sha256; $u.sha_match = ($g.dll_sha256 -eq $Man.ui.dll_sha256); $u.exit = $g.exit; $u.timed_out = [bool]$g.timed_out
-        }
-        $u.support = & $supportRows $Man.ui.support $(if ($g) { $g.support })
-        if (Test-Path -LiteralPath $trx) {
-            $t = Get-M3CiTrxResult ([IO.File]::ReadAllText($trx))
-            $u.trx = $true; $u.outcome = $t.outcome; $u.total = $t.total; $u.passed = $t.passed; $u.failed = $t.failed; $u.not_executed = $t.not_executed; $u.failing = @($t.failing)
-        }
-        $doc.ui = [pscustomobject]$u
-    } else { $doc.ui = [pscustomobject]@{ skipped = $true } }
     $doc.admin = ($admins.Count -gt 0 -and -not @($admins | Where-Object { -not $_ }).Count)
     $doc.integrity = (@($integ | Sort-Object -Unique) -join ',')
     $doc.users = @($users | Where-Object { $_ } | Sort-Object -Unique)
-    $doc.totals = [ordered]@{ binaries = $tb; passed = $tp; failed = $tf; ignored = $ti
-                              ui_total = $(if ($doc.ui.skipped) { 0 } else { $doc.ui.total }); ui_failed = $(if ($doc.ui.skipped) { 0 } else { $doc.ui.failed }) }
+    $doc.totals = [ordered]@{ binaries = $tb; passed = $tp; failed = $tf; ignored = $ti }
     $v = Get-M3CiVerdict ([pscustomobject]$doc)
     $doc.pass = $v.pass; $doc.why = @($v.why)
     $doc
@@ -575,8 +415,8 @@ function New-M3CiResult($Man, [string]$GuestOut, [string]$Where, [string]$Starte
 function Save-M3CiResult($Doc, [string]$Dst) {
     $f = Join-Path $Dst 'm3-elevated-ci.json'
     [IO.File]::WriteAllText($f, (ConvertTo-Json -InputObject $Doc -Depth 10), (New-Object Text.UTF8Encoding($false)))
-    Write-RigLog ("result {0}: pass={1}; {2} binaries, {3} passed, {4} failed, {5} ignored; ui {6} tests, {7} failed; admin={8}" -f $f, $Doc.pass,
-                  $Doc.totals.binaries, $Doc.totals.passed, $Doc.totals.failed, $Doc.totals.ignored, $Doc.totals.ui_total, $Doc.totals.ui_failed, $Doc.admin)
+    Write-RigLog ("result {0}: pass={1}; {2} binaries, {3} passed, {4} failed, {5} ignored; admin={6}" -f $f, $Doc.pass,
+                  $Doc.totals.binaries, $Doc.totals.passed, $Doc.totals.failed, $Doc.totals.ignored, $Doc.admin)
     foreach ($w in @($Doc.why)) { Write-RigLog "  not pass: $w" }
 }
 
@@ -687,7 +527,6 @@ function Invoke-M3CiVm($Man, [string]$Bundle, [string]$Dst) {
     foreach ($s in @($Man.steps)) {
         $null = Invoke-M3CiGuestPhase 'step' $s.id (Get-M3CiStepTimeout @($s.binaries).Count $CI.timeout_bin $CI.step_cap) $Dst
     }
-    if ($Man.ui) { $null = Invoke-M3CiGuestPhase 'ui' '' ([Math]::Min($CI.timeout_ui + 900, $CI.step_cap)) $Dst }
     $null = Invoke-M3CiGuestPhase 'pack' '' 1800 $Dst
     $tgz = Join-Path $Dst 'guest-out.tgz'
     $r = Invoke-Guest @('copyfrom', "$M3CiGuestRoot\out.tgz", $tgz)
@@ -702,7 +541,7 @@ function Invoke-M3CiVm($Man, [string]$Bundle, [string]$Dst) {
 # The dry run: the same runner, on this host, with the bundle as its root (nothing extracted over the checkout but the
 # step archives, which put back the very files cargo built).
 function Invoke-M3CiHost($Man, [string]$Bundle, [string]$Dst) {
-    foreach ($ph in @(@{ p = 'unpack' }) + @($Man.steps | ForEach-Object { @{ p = 'step'; s = $_.id } }) + $(if ($Man.ui) { @(@{ p = 'ui' }) } else { @() })) {
+    foreach ($ph in @(@{ p = 'unpack' }) + @($Man.steps | ForEach-Object { @{ p = 'step'; s = $_.id } })) {
         $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Bundle 'm3-ci.ps1'), '-Phase', $ph.p, '-Root', $Bundle, '-NoUnpack')
         if ($ph.s) { $a += @('-Step', $ph.s) }
         $ErrorActionPreference = 'Continue'
@@ -730,9 +569,9 @@ if ($vmRun) {
     # A VM run binds a commit: the tests read the tracked working tree, so a tracked change is refused before anything
     # is built. Untracked paths are not mirrored (only tracked files and Get-M3CiRepoExtras), so they are only recorded.
     try { $wt0 = Get-M3CiWorktreeState $script:RepoRoot } catch { Stop-M3Ci 2 "REFUSED: $($_.Exception.Message)" }
-    # An untracked file under crates\, tools\ or ui\ is built in (cargo tests/bins/build.rs, SDK-style csproj globs)
+    # An untracked file under crates\, tools\ or bins\ can be built in by Cargo
     # although it is not part of the commit: refused like a tracked change (review of ec2776a).
-    $srcUntracked = @($wt0.untracked | Where-Object { "$_" -match '^(crates|tools|ui|bins)/' })
+    $srcUntracked = @($wt0.untracked | Where-Object { "$_" -match '^(crates|tools|bins)/' })
     if ($srcUntracked.Count -and -not $CI.allow_dirty) { Stop-M3Ci 2 "REFUSED: untracked file(s) in the build tree ($($srcUntracked.Count), first: $($srcUntracked[0])); commit or remove them, or pass -AllowDirty" }
     if ($wt0.tracked.Count -and -not $CI.allow_dirty) { Stop-M3Ci 2 "REFUSED: the checkout has tracked changes ($($wt0.tracked.Count) path(s), first: $($wt0.tracked[0])); commit, or pass -AllowDirty" }
 }

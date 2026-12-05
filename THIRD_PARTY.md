@@ -30,7 +30,7 @@ does not list the Microsoft C runtime (linked statically, Microsoft's redistribu
 its own terms) or the Windows system libraries.
 
 It is generated from `Cargo.lock` and the pinned toolchain by `cargo xtask notices`
-(`tools/xtask/src/notices.rs`): every crate that `purge-engine.exe`, `purge-broker.exe` and `Purge.exe`
+(`tools/xtask/src/notices.rs`): every crate that `purge-engine.exe`, `purge-broker.exe`, `purge-mcp.exe` and `Purge.exe`
 reach over normal dependencies for `x86_64-pc-windows-msvc` (no dev- or build-dependencies, not the
 xtask). After a dependency or toolchain change, run `cargo xtask notices` and commit the file;
 `cargo xtask notices --check` (run by the release build, `install/inno/build-installer.ps1`, and by

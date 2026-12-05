@@ -399,11 +399,11 @@ switch ($Phase) {
         Expand-Archive -LiteralPath (Join-Path $Bin 'payload.zip') -DestinationPath $Payload -Force
         $common = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', 'C:\cr\install\install.ps1', '-SkipBuild',
                     '-Engine', (Join-Path $Payload 'purge-engine.exe'), '-Broker', (Join-Path $Payload 'purge-broker.exe'), '-Kb', (Join-Path $Payload 'kb'))
-        $runs = @(@{ name = 'Purge'; args = @('-UiPublishDir', $ClientDir); check = @() })
+        $runs = @(@{ name = 'Purge'; args = @('-Ui', (Join-Path $ClientDir 'Purge.exe')); check = @() })
         if (Test-Path -LiteralPath (Join-Path $Payload 'ui\Purge.exe')) {
             $rec.ui = $true
             $sm = Join-Path $Bin 'startmenu-ui'; New-Item -ItemType Directory -Force $sm | Out-Null
-            $runs += @{ name = 'PurgeUI'; args = @('-UiPublishDir', (Join-Path $Payload 'ui'), '-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm); check = @('-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm) }
+            $runs += @{ name = 'PurgeUI'; args = @('-Ui', (Join-Path $Payload 'ui\Purge.exe'), '-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm); check = @('-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm) }
         }
         $ok = $true
         foreach ($r in $runs) {

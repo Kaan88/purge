@@ -1,5 +1,7 @@
 # Can markdown-shared-rs replace Purge's WinUI 3 UI?
 
+> The Rust UI now ships as Purge.exe. The .NET UI and its build steps in this document are historical. See DECISIONS.md.
+
 Research only, 2026-11-24. Nothing was built, committed or pushed in either repo. Toolkit clone:
 `C:\Users\kaank\.claude\jobs\22395df2\tmp\toolkit` (all branches fetched; checked out at `origin/feat/anim`).
 No `cargo` build was run (C: had 6.1 GB free), so no toolkit code was compiled or run by me; CI results were read

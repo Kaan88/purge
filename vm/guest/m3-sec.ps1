@@ -776,11 +776,11 @@ switch ($Phase) {
         # Toolkit runs include S-F and need the explicit opt-in to a rig-panic build.
         $tk = @(); if ($ConsentUi -eq 'toolkit' -and -not $ReleaseBroker) { $tk = @('-ToolkitBroker') }
         $common += $tk
-        $runs = @(@{ name = 'Purge'; args = @('-UiPublishDir', $ClientDir); check = @() })
+        $runs = @(@{ name = 'Purge'; args = @('-Ui', (Join-Path $ClientDir 'Purge.exe')); check = @() })
         if (Test-Path -LiteralPath (Join-Path $Payload 'ui\Purge.exe')) {
             $rec.ui = $true
             $sm = Join-Path $Bin 'startmenu-ui'; New-Item -ItemType Directory -Force $sm | Out-Null
-            $runs += @{ name = 'PurgeUI'; args = @('-UiPublishDir', (Join-Path $Payload 'ui'), '-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm); check = @('-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm) }
+            $runs += @{ name = 'PurgeUI'; args = @('-Ui', (Join-Path $Payload 'ui\Purge.exe'), '-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm); check = @('-ProgramFilesDir', $PFUI, '-StartMenuDir', $sm) }
         }
         $ok = $true
         foreach ($r in $runs) {

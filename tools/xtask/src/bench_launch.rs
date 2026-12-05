@@ -1,23 +1,21 @@
 //! `bench-launch`: the launch bench of M3 design 9.2 (package M3-BENCH).
 //!
 //! ```text
-//! cargo xtask bench-launch --purge <publish dir of Purge.exe> --bare <publish dir of BareWinUI.exe>
-//!     [-n 21] [--out bench/launch] [--power <text>] [--purge-args "<switches>"] [--no-write]
+//! cargo xtask bench-launch --purge <directory containing Purge.exe>
+//!   [-n 21] [--out bench/launch] [--power <text>] [--purge-args "<switches>"] [--no-write]
 //! cargo xtask bench-launch --first-launch --purge <dir> [--out bench/launch]
 //! cargo xtask bench-launch --cold [--reset] --purge <dir> [--out bench/launch]
 //! cargo xtask bench-launch --real-engine --purge <dir> [--engine <purge-engine.exe>] [-n 21] [--no-write]
-//! cargo xtask bench-launch --s3-open --purge <dir> [-n 21] [--no-write]
 //! ```
 //!
-//! Runs `Purge.exe --bench-exit --bench-stub` and `BareWinUI.exe --bench-exit` in turn (the order
-//! alternates), `-n` times each (default 21), the first run of each dropped. Every launch gets its own
-//! `PURGE_BENCH_OUT` file; the app appends one line of `marker=milliseconds` pairs (milliseconds since
+//! Runs the Rust Purge.exe with --bench-exit --bench-stub, dropping the first run.
+//! Every launch gets its own PURGE_BENCH_OUT file for the app's marker timings (milliseconds since
 //! process creation) once the first frame has been presented. The run writes
-//! `bench/launch/<local date>-<local time>-<host>.json` with p50 and p90 per marker and the gate
+//! `bench/launch/<local date>-<local time>-<host>-rust-warm.json` with p50 and p90 per marker and the gate
 //! verdicts, and fails on a gate breach or when a p50 is more than 10 % over the last file of the
 //! same host.
 //!
-//! `--first-launch` copies the publish folder to 5 fresh directories and times launches 1 to 5 in each
+//! `--first-launch` copies Purge.exe to 5 fresh directories and times launches 1 to 5 in each
 //! (`<date>-<time>-<host>-first-launch.json`). The gated number is launch 1 of each copy.
 //!
 //! `--cold` (9.2(e)) is one launch after a reboot: it waits for 120 s of uptime, warns when the CPU is
@@ -25,23 +23,19 @@
 //! With 5 runs it gates `presented` at 1.0 s p50; `--reset` starts a new series. Five reboots are the
 //! documented procedure (docs/M3_BENCH.md).
 //!
-//! The modes above all run the stub engine (`--bench-stub`). Two more measure the rows of 9.1 the
+//! The modes above all run the stub engine (`--bench-stub`). The real-engine mode measures the rows of 9.1 the
 //! stub cannot, each into a file of its own so stub and engine numbers never mix:
 //!
-//! - `--real-engine` (`<date>-<time>-<host>-real-engine.json`) runs `Purge.exe --bench-exit
-//!   --bench-until icons_visible` without the stub: the real `purge-engine --stdio` (next to
-//!   `Purge.exe`, or `--engine`) and this host's ARP data. It gates `names_visible` (the presented
-//!   frame with rows: `presented` when the rows were in the first frame, else the frame after the
-//!   first row) at 400 ms p50 / 460 ms p90 and `icons_visible` (the first screenful of rows with its
-//!   icons settled) at 1 s p50 with a warm icon cache. The app gets an icon atlas of the run's own
-//!   (`PURGE_BENCH_ICON_ATLAS`), empty at launch 1: that launch is the reported cold-cache number and,
-//!   as in every mode, dropped from the warm ones. A launch that fell back to the sample data
-//!   (`engine_fallback`) fails the run. Regression is checked against the last real-engine file.
-//! - `--s3-open` (`<date>-<time>-<host>-s3-open.json`) runs `Purge.exe --bench-stub --bench-s3 2000
-//!   --bench-until s3_open`: after the first frame the app opens the Leftovers page (S3) on a
-//!   2,000-item sample fixture; the time is `s3_open - s3_start`. Reported, no gate (9.1).
-//!
-//! Not part of `xtask ci`: it needs published builds and a quiet machine.
+//! `--real-engine` (`<date>-<time>-<host>-real-engine.json`) runs `Purge.exe --bench-exit
+//! --bench-until icons_visible` without the stub: the real `purge-engine --stdio` (next to
+//! `Purge.exe`, or `--engine`) and this host's ARP data. It gates `names_visible` (the presented
+//! frame with rows: `presented` when the rows were in the first frame, else the frame after the
+//! first row) at 400 ms p50 / 460 ms p90 and `icons_visible` (the first screenful of rows with its
+//! icons settled) at 1 s p50 with a warm icon cache. The app gets an icon atlas of the run's own
+//! (`PURGE_BENCH_ICON_ATLAS`), empty at launch 1: that launch is the reported cold-cache number and,
+//! as in every mode, dropped from the warm ones. A launch that fell back to the sample data
+//! (`engine_fallback`) fails the run. Regression is checked against the last real-engine file.
+//! Not part of `xtask ci`: it needs release builds and a quiet machine.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,38 +47,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-/// Markers of the bench, in launch order (the spelling of `LaunchMarkers.Mark` in the app).
+/// Markers emitted by the Rust UI, in launch order.
 const MARKERS: &[&str] = &[
-    "module_init",
     "main",
     "engine_ready",
     "list_reply",
     // Rust UI: the first list once its patches are folded in (report only).
     "list_patched",
-    "on_launched",
     "window_ctor",
-    "w_backdrop",
-    "w_titlebar",
-    "w_icon",
-    "w_size",
-    "programs_enter",
-    "programs_xaml",
-    "programs_ctor",
     "rows_set",
-    "first_row",
-    // Report only, no gate: the first live layout pass that finds a realized row (`first_row` also fires in the
-    // pre-layout inside the window constructor, before the window is shown).
-    "first_row_live",
     "first_tick",
     "presented",
     "names_visible",
     "icons_visible",
-    "s3_start",
-    "s3_open",
 ];
 
 /// Gate rows (M3_DESIGN.json "budgets").
-const REL_MARGIN_MS: f64 = 60.0;
 const TICK_P50_MS: f64 = 360.0;
 const TICK_P90_MS: f64 = 420.0;
 const NAMES_P50_MS: f64 = 400.0;
@@ -93,8 +71,6 @@ const FIRST_LAUNCH_P50_MS: f64 = 1200.0;
 const COLD_P50_MS: f64 = 1000.0;
 /// "Icons visible, warm icon cache: 1 s" (9.1), applied to the p50 of `--real-engine`.
 const ICONS_WARM_P50_MS: f64 = 1000.0;
-/// "S3 page open, 2,000-item fixture" (9.1): reported, no gate yet.
-const S3_ITEMS: u32 = 2000;
 /// A p50 this much over the last file of the same host fails the run.
 const REGRESSION: f64 = 1.10;
 /// Longer than the app's own bench timeout (20 s after the first frame) plus its wait for a live
@@ -176,12 +152,6 @@ fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
-/// The time from marker `from` to marker `to` in one launch (the S3 page open is `s3_open - s3_start`).
-fn span(m: &Markers, from: &str, to: &str) -> Option<f64> {
-    let (a, b) = (m.get(from)?, m.get(to)?);
-    (b >= a).then_some(b - a)
-}
-
 /// Refuses a launch line that does not measure what the mode asks: the app gave up waiting for
 /// `until` (`bench_timeout`), never wrote it, or (with `real_engine`) showed the sample data because
 /// the engine could not be used (`engine_fallback`).
@@ -249,7 +219,6 @@ fn launch_with(
 
 struct Opts {
     purge: PathBuf,
-    bare: Option<PathBuf>,
     n: usize,
     out: PathBuf,
     first_launch: bool,
@@ -257,20 +226,17 @@ struct Opts {
     reset: bool,
     power: Option<String>,
     write: bool,
-    /// Extra switches for `Purge.exe` only (`--purge-args "--xaml-changes IconNoGridOptimization"`).
+    /// Extra switches passed to Purge.exe.
     purge_args: Vec<String>,
     /// `--real-engine`: the real medium engine and ARP data, no `--bench-stub` (names and icons visible).
     real_engine: bool,
     /// `--engine <purge-engine.exe>` for `--real-engine` (default: next to `Purge.exe`).
     engine: Option<PathBuf>,
-    /// `--s3-open`: the S3 page open timer on the 2,000-item fixture.
-    s3_open: bool,
 }
 
 fn parse_opts(root: &Path, args: &[String]) -> Result<Opts> {
     let mut o = Opts {
         purge: PathBuf::new(),
-        bare: None,
         n: 21,
         out: root.join("bench").join("launch"),
         first_launch: false,
@@ -281,7 +247,6 @@ fn parse_opts(root: &Path, args: &[String]) -> Result<Opts> {
         purge_args: Vec::new(),
         real_engine: false,
         engine: None,
-        s3_open: false,
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -292,7 +257,7 @@ fn parse_opts(root: &Path, args: &[String]) -> Result<Opts> {
         };
         match a.as_str() {
             "--purge" => o.purge = PathBuf::from(val("--purge")?),
-            "--bare" => o.bare = Some(PathBuf::from(val("--bare")?)),
+
             "-n" => o.n = val("-n")?.parse().context("-n")?,
             "--out" => o.out = PathBuf::from(val("--out")?),
             "--power" => o.power = Some(val("--power")?),
@@ -308,16 +273,15 @@ fn parse_opts(root: &Path, args: &[String]) -> Result<Opts> {
             "--no-write" => o.write = false,
             "--real-engine" => o.real_engine = true,
             "--engine" => o.engine = Some(PathBuf::from(val("--engine")?)),
-            "--s3-open" => o.s3_open = true,
             other => bail!("unknown option {other}"),
         }
     }
     if o.purge.as_os_str().is_empty() {
-        bail!("--purge <publish dir of Purge.exe> is required");
+        bail!("--purge <directory containing Purge.exe> is required");
     }
-    let modes = [o.first_launch, o.cold, o.real_engine, o.s3_open];
+    let modes = [o.first_launch, o.cold, o.real_engine];
     if modes.iter().filter(|&&m| m).count() > 1 {
-        bail!("--first-launch, --cold, --real-engine and --s3-open are separate runs");
+        bail!("--first-launch, --cold, --real-engine are separate runs");
     }
     if o.reset && !o.cold {
         bail!("--reset only applies to --cold");
@@ -326,21 +290,12 @@ fn parse_opts(root: &Path, args: &[String]) -> Result<Opts> {
         bail!("--engine only applies to --real-engine");
     }
     // The stub and the bench-end switches belong to the mode; a stray one would mix stub and engine numbers.
-    let owned = [
-        "--bench-stub",
-        "--sample",
-        "--bench-until",
-        "--bench-s3",
-        "--bench-exit",
-    ];
+    let owned = ["--bench-stub", "--sample", "--bench-until", "--bench-exit"];
     if let Some(bad) = o.purge_args.iter().find(|a| owned.contains(&a.as_str())) {
         bail!("--purge-args may not carry {bad}: the bench mode sets it");
     }
     let warm = !modes.iter().any(|&m| m);
-    if warm && o.bare.is_none() {
-        bail!("--bare <publish dir of BareWinUI.exe> is required");
-    }
-    if o.n < 2 && (warm || o.real_engine || o.s3_open) {
+    if o.n < 2 && (warm || o.real_engine) {
         bail!("-n must be at least 2 (the first run is dropped)");
     }
     Ok(o)
@@ -358,8 +313,6 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
         cold(&o, &tmp)
     } else if o.real_engine {
         real_engine(&o, &tmp)
-    } else if o.s3_open {
-        s3_open(&o, &tmp)
     } else if o.first_launch {
         first_launch(&o, &tmp)
     } else {
@@ -570,54 +523,32 @@ fn gate(
     )
 }
 
-/// The `--xaml-changes` list in the extra switches (the app validates it; this records it).
-fn xaml_changes(args: &[String]) -> Vec<String> {
-    args.iter()
-        .position(|a| a == "--xaml-changes")
-        .and_then(|i| args.get(i + 1))
-        .map(|v| {
-            v.split(',')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn warm(o: &Opts, tmp: &Path) -> Result<bool> {
     let purge_exe = o.purge.join("Purge.exe");
-    let bare_exe = o.bare.as_ref().expect("checked").join("BareWinUI.exe");
     let out_file = tmp.join("markers.txt");
     let mut purge_args = vec!["--bench-exit", "--bench-stub"];
     purge_args.extend(o.purge_args.iter().map(String::as_str));
-    let bare_args = ["--bench-exit"];
     let at = |m: &Markers, name: &str| m.get(name).copied().unwrap_or(f64::NAN);
-    let (mut purge, mut bare) = (Series::default(), Series::default());
+    let mut purge = Series::default();
     for i in 0..o.n {
-        // Alternate the order so neither app always runs into the cache the other just warmed.
-        let (p, b) = if i % 2 == 0 {
-            (
-                launch(&purge_exe, &purge_args, &out_file)?,
-                launch(&bare_exe, &bare_args, &out_file)?,
-            )
-        } else {
-            let b = launch(&bare_exe, &bare_args, &out_file)?;
-            let p = launch(&purge_exe, &purge_args, &out_file)?;
-            (p, b)
-        };
+        let markers = launch_with(
+            &purge_exe,
+            &purge_args,
+            &out_file,
+            &[],
+            "names_visible",
+            false,
+        )?;
         eprintln!(
-            "run {:2}/{}{}  purge tick {:6.1} presented {:6.1} | bare tick {:6.1} presented {:6.1}",
+            "run {:2}/{}{}  tick {:6.1} presented {:6.1}",
             i + 1,
             o.n,
             if i == 0 { " (dropped)" } else { "" },
-            at(&p, "first_tick"),
-            at(&p, "presented"),
-            at(&b, "first_tick"),
-            at(&b, "presented")
+            at(&markers, "first_tick"),
+            at(&markers, "presented"),
         );
         if i > 0 {
-            purge.runs.push(p);
-            bare.runs.push(b);
+            purge.runs.push(markers);
         }
     }
 
@@ -625,19 +556,8 @@ fn warm(o: &Opts, tmp: &Path) -> Result<bool> {
     let mut ok = true;
     let tick50 = purge.p("first_tick", 50.0);
     let tick90 = purge.p("first_tick", 90.0);
-    let bare50 = bare.p("first_tick", 50.0);
-    let rel = tick50.zip(bare50).map(|(a, b)| a - b);
     let (g, p) = gate(
-        "first Rendering tick vs bare control (relative, ms over control)",
-        rel,
-        None,
-        REL_MARGIN_MS,
-        None,
-    );
-    gates.push(g);
-    ok &= p;
-    let (g, p) = gate(
-        "first Rendering tick, absolute guard",
+        "first frame draw",
         tick50,
         tick90,
         TICK_P50_MS,
@@ -645,35 +565,25 @@ fn warm(o: &Opts, tmp: &Path) -> Result<bool> {
     );
     gates.push(g);
     ok &= p;
-    // Rows in the presented frame: the live layout's first row (`first_row_live`) when the build marks it. `first_row`
-    // alone also fires in the constructor's pre-measure (m3-launch-perf) and proves nothing about the frame; it is
-    // only the fallback for builds older than the marker.
-    let rows_in_frame = purge.runs.iter().all(|m| {
-        m.get("first_row_live")
-            .or_else(|| m.get("first_row"))
-            .zip(m.get("presented"))
-            .is_some_and(|(r, p)| r <= p)
-    });
-    let (mut g, p) = gate(
+    let (g, p) = gate(
         "names visible (presented frame with rows)",
-        purge.p("presented", 50.0),
-        purge.p("presented", 90.0),
+        purge.p("names_visible", 50.0),
+        purge.p("names_visible", 90.0),
         NAMES_P50_MS,
         Some(NAMES_P90_MS),
     );
-    g["rows_before_presented_in_every_run"] = json!(rows_in_frame);
     gates.push(g);
-    ok &= p && rows_in_frame;
+    ok &= p;
 
     // Regression against the last file of the same host.
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into());
-    let name = format!("{}-{}-{host}.json", today(), clock());
+    let name = format!("{}-{}-{host}-rust-warm.json", today(), clock());
     let regressions = regressions_since(
         &o.out,
-        &format!("-{host}.json"),
+        &format!("-{host}-rust-warm.json"),
         &name,
         &purge,
-        &["first_tick", "presented"],
+        &["first_tick", "names_visible"],
     );
     ok &= regressions.is_empty();
 
@@ -683,10 +593,9 @@ fn warm(o: &Opts, tmp: &Path) -> Result<bool> {
         "host": host_json(o),
         "flavour": flavour(),
         "purge_args": purge_args,
-        "xaml_changes": xaml_changes(&o.purge_args),
         "n": o.n, "dropped_first": 1,
         "percentile_rule": "nearest rank",
-        "apps": {"purge": purge.json(), "bare": bare.json()},
+        "apps": {"purge": purge.json()},
         "gates": gates,
         "regressions_over_10_percent": regressions,
         "icons_visible_warm_cache": "not in this file: the stub sends no icons; cargo xtask bench-launch --real-engine measures it",
@@ -705,7 +614,7 @@ fn warm(o: &Opts, tmp: &Path) -> Result<bool> {
 }
 
 /// The latest `*<suffix>` under `dir` other than `exclude` (names start with the date and time;
-/// `-<host>.json` for the stub warm runs, `-<host>-real-engine.json` for the real-engine runs).
+/// `-<host>-rust-warm.json` for the stub warm runs, `-<host>-real-engine.json` for the real-engine runs).
 fn last_file(dir: &Path, suffix: &str, exclude: &str) -> Option<(String, Value)> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .ok()?
@@ -851,7 +760,6 @@ fn real_engine(o: &Opts, tmp: &Path) -> Result<bool> {
         "host": host_json(o),
         "flavour": flavour,
         "purge_args": purge_args,
-        "xaml_changes": xaml_changes(&o.purge_args),
         "n": o.n, "dropped_first": 1,
         "percentile_rule": "nearest rank",
         "apps": {"purge": purge.json()},
@@ -870,94 +778,6 @@ fn real_engine(o: &Opts, tmp: &Path) -> Result<bool> {
     Ok(ok)
 }
 
-/// The S3 page open times (`s3_open - s3_start`) of the runs, and their p50 and p90.
-fn s3_summary(purge: &Series) -> Value {
-    let times: Vec<f64> = purge
-        .runs
-        .iter()
-        .filter_map(|m| span(m, "s3_start", "s3_open"))
-        .collect();
-    let complete = times.len() == purge.runs.len();
-    json!({
-        "metric": "S3 page open (s3_start: navigation asked, after the first frame; s3_open: the frame after the first list row)",
-        "items": S3_ITEMS,
-        "runs": times.len(),
-        "p50": complete.then(|| percentile(&times, 50.0)).flatten().map(round1),
-        "p90": complete.then(|| percentile(&times, 90.0)).flatten().map(round1),
-        "min": percentile(&times, 1.0).map(round1),
-        "max": percentile(&times, 100.0).map(round1),
-        "gate": "reported, no gate yet (9.1)",
-    })
-}
-
-/// `--s3-open`: after the first frame the app opens the Leftovers page (S3) on the sample client's
-/// 2,000-item fixture; the time is `s3_open - s3_start`. Reported, not gated.
-fn s3_open(o: &Opts, tmp: &Path) -> Result<bool> {
-    let purge_exe = o.purge.join("Purge.exe");
-    let out_file = tmp.join("markers.txt");
-    let items = S3_ITEMS.to_string();
-    let mut purge_args = vec![
-        "--bench-exit",
-        "--bench-stub",
-        "--bench-s3",
-        items.as_str(),
-        "--bench-until",
-        "s3_open",
-    ];
-    purge_args.extend(o.purge_args.iter().map(String::as_str));
-    let mut purge = Series::default();
-    for i in 0..o.n {
-        let m = launch_with(&purge_exe, &purge_args, &out_file, &[], "s3_open", false)?;
-        eprintln!(
-            "run {:2}/{}{}  S3 page open {:6.1} ms",
-            i + 1,
-            o.n,
-            if i == 0 { " (dropped)" } else { "" },
-            span(&m, "s3_start", "s3_open").unwrap_or(f64::NAN)
-        );
-        if i > 0 {
-            purge.runs.push(m);
-        }
-    }
-    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into());
-    let doc = json!({
-        "schema": "purge.bench-launch-s3/0",
-        "date": today(),
-        "host": host_json(o),
-        "flavour": flavour(),
-        "purge_args": purge_args,
-        "n": o.n, "dropped_first": 1,
-        "percentile_rule": "nearest rank",
-        "s3_page_open": s3_summary(&purge),
-        "apps": {"purge": purge.json()},
-        "pass": true,
-    });
-    println!("{}", serde_json::to_string_pretty(&doc)?);
-    if o.write {
-        std::fs::create_dir_all(&o.out)?;
-        let path = o
-            .out
-            .join(format!("{}-{}-{host}-s3-open.json", today(), clock()));
-        std::fs::write(&path, serde_json::to_string_pretty(&doc)? + "\n")?;
-        eprintln!("wrote {}", path.display());
-    }
-    Ok(true)
-}
-
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for e in std::fs::read_dir(from)? {
-        let e = e?;
-        let dest = to.join(e.file_name());
-        if e.file_type()?.is_dir() {
-            copy_dir(&e.path(), &dest)?;
-        } else {
-            std::fs::copy(e.path(), dest)?;
-        }
-    }
-    Ok(())
-}
-
 fn first_launch(o: &Opts, tmp: &Path) -> Result<bool> {
     let out_file = tmp.join("markers.txt");
     let mut purge_args = vec!["--bench-exit", "--bench-stub"];
@@ -966,7 +786,8 @@ fn first_launch(o: &Opts, tmp: &Path) -> Result<bool> {
     let mut launches: Vec<Series> = (0..5).map(|_| Series::default()).collect();
     for copy in 0..5 {
         let dir = tmp.join(format!("copy{copy}"));
-        copy_dir(&o.purge, &dir)?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::copy(o.purge.join("Purge.exe"), dir.join("Purge.exe"))?;
         for (k, series) in launches.iter_mut().enumerate() {
             let m = launch(&dir.join("Purge.exe"), &purge_args, &out_file)?;
             eprintln!(
@@ -993,7 +814,6 @@ fn first_launch(o: &Opts, tmp: &Path) -> Result<bool> {
         "flavour": flavour(),
         "copies": 5,
         "purge_args": purge_args,
-        "xaml_changes": xaml_changes(&o.purge_args),
         "launches": launches.iter().enumerate().map(|(c, s)| json!({"copy": c + 1, "launches": s.json()})).collect::<Vec<_>>(),
         "gates": [g],
         "pass": pass,
@@ -1117,8 +937,8 @@ mod tests {
 
     #[test]
     fn marker_line_parses() {
-        let m = parse_markers("module_init=37.1 main=40.9 junk presented=655.2 bad=x");
-        assert_eq!(m["module_init"], 37.1);
+        let m = parse_markers("engine_ready=37.1 main=40.9 junk presented=655.2 bad=x");
+        assert_eq!(m["engine_ready"], 37.1);
         assert_eq!(m["presented"], 655.2);
         assert_eq!(m.len(), 3);
         assert!(parse_markers("").is_empty());
@@ -1173,37 +993,23 @@ mod tests {
     }
 
     #[test]
-    fn real_engine_and_s3_open_are_modes_of_their_own() {
+    fn real_engine_options() {
         let o = opts(&["--purge", "p", "--real-engine", "-n", "2"]).unwrap();
-        assert!(o.real_engine && !o.s3_open && o.bare.is_none());
+        assert!(o.real_engine);
         let o = opts(&["--purge", "p", "--real-engine", "--engine", "e.exe"]).unwrap();
         assert_eq!(o.engine, Some(PathBuf::from("e.exe")));
-        assert!(opts(&["--purge", "p", "--s3-open"]).unwrap().s3_open);
-        // The stub warm mode still needs the bare control; the new modes do not.
-        assert!(opts(&["--purge", "p"]).is_err());
-        for both in [
-            ["--real-engine", "--s3-open"],
-            ["--real-engine", "--cold"],
-            ["--s3-open", "--first-launch"],
-        ] {
+        for both in [["--real-engine", "--cold"], ["--cold", "--first-launch"]] {
             assert!(
                 opts(&["--purge", "p", both[0], both[1]]).is_err(),
                 "{both:?}"
             );
         }
-        assert!(opts(&["--purge", "p", "--bare", "b", "--engine", "e.exe"]).is_err());
         assert!(opts(&["--purge", "p", "--real-engine", "-n", "1"]).is_err());
-        assert!(opts(&["--purge", "p", "--s3-open", "-n", "1"]).is_err());
     }
 
     #[test]
     fn purge_args_may_not_carry_the_switches_a_mode_sets() {
-        for bad in [
-            "--bench-stub",
-            "--sample",
-            "--bench-until icons_visible",
-            "--bench-s3 10",
-        ] {
+        for bad in ["--bench-stub", "--sample", "--bench-until icons_visible"] {
             assert!(
                 opts(&["--purge", "p", "--real-engine", "--purge-args", bad]).is_err(),
                 "{bad}"
@@ -1214,10 +1020,10 @@ mod tests {
             "p",
             "--real-engine",
             "--purge-args",
-            "--xaml-changes IconNoGridOptimization",
+            "--theme dark",
         ])
         .unwrap();
-        assert_eq!(xaml_changes(&o.purge_args), ["IconNoGridOptimization"]);
+        assert_eq!(o.purge_args, ["--theme", "dark"]);
     }
 
     #[test]
@@ -1233,27 +1039,6 @@ mod tests {
         let short = parse_markers("presented=300 names_visible=320");
         assert!(check_line(&short, "icons_visible", true).is_err());
         assert!(check_line(&short, "presented", false).is_ok());
-    }
-
-    #[test]
-    fn s3_page_open_is_the_span_from_start_to_open() {
-        let m = parse_markers("presented=300 s3_start=310.5 s3_open=420");
-        assert_eq!(span(&m, "s3_start", "s3_open"), Some(109.5));
-        assert_eq!(span(&m, "s3_open", "s3_start"), None);
-        assert_eq!(span(&m, "s3_start", "nope"), None);
-
-        let mut s = Series::default();
-        for (a, b) in [(300.0, 400.0), (300.0, 350.0), (310.0, 500.0)] {
-            s.runs
-                .push(parse_markers(&format!("s3_start={a} s3_open={b}")));
-        }
-        let v = s3_summary(&s);
-        assert_eq!(v["p50"], json!(100.0));
-        assert_eq!(v["p90"], json!(190.0));
-        assert_eq!(v["items"], json!(2000));
-        // A run without both markers leaves the percentiles out rather than skewing them.
-        s.runs.push(parse_markers("s3_start=1"));
-        assert_eq!(s3_summary(&s)["p50"], Value::Null);
     }
 
     #[test]
@@ -1293,22 +1078,8 @@ mod tests {
 
     #[test]
     fn the_new_markers_are_reported() {
-        for m in [
-            "names_visible",
-            "icons_visible",
-            "s3_start",
-            "s3_open",
-            "first_row_live",
-        ] {
+        for m in ["names_visible", "icons_visible", "list_patched"] {
             assert!(MARKERS.contains(&m), "{m}");
         }
-    }
-
-    #[test]
-    fn xaml_changes_are_read_from_the_extra_switches() {
-        let args = ["--xaml-changes", "A,B"].map(str::to_owned).to_vec();
-        assert_eq!(xaml_changes(&args), ["A", "B"]);
-        assert!(xaml_changes(&[]).is_empty());
-        assert!(xaml_changes(&["--theme".to_owned(), "dark".to_owned()]).is_empty());
     }
 }
