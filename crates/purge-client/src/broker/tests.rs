@@ -938,6 +938,14 @@ fn a_session_whose_link_ended_before_the_launch_answer_is_not_handed_out() {
 }
 
 #[test]
+fn a_recorded_link_end_blocks_handover_before_the_close_hook() {
+    let announce = Announce::default();
+    assert!(!announce.hand_over(|| true, || panic!("handed out an ended link")));
+    announce.closed(|| panic!("announced a session that was never handed out"));
+    assert!(!announce.hand_over(|| false, || panic!("handed out an ended phase")));
+}
+
+#[test]
 fn a_launched_session_announces_its_end_after_the_launch_answer() {
     let (_peer, client) = ends_after_hello();
     let (sink, mut events) = events();
