@@ -808,7 +808,7 @@ fn the_delete_now_choice_offers_the_backups_only_while_there_are_some_and_is_off
     assert!(full.can_delete_backups());
     assert!(
         full.delete_now_intro()
-            .contains("nothing is deleted without it")
+            .contains("asks you to approve the deletion")
     );
 
     // Only registry backups left ("Registry undo only"): nothing to delete without the tick.
