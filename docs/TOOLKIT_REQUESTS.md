@@ -32,6 +32,7 @@ own and the section here gets the revision that closed it.
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
 | TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | **Closed at `1992c25`** (TK-23 and its looks TK-23b): the title row's search is `search::Search` with `FramedField::with_round_ends` / `with_trailing_room`, `with_caps_headings` and a `Footer::shaded`; the command palette is gone (`bins/purge-ui/src/search_bar.rs`, `app/search.rs`). What it left open is under "Follow-ups at `1992c25`" (TK-23c to TK-23h) |
 | TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
+| TK-26 | Wipe a secret field's released text | Assistant service editor (plan step 7) | **Open at `1992c25`** |
 
 ### Follow-ups at `56dbab1`
 
@@ -1063,3 +1064,17 @@ on every bar Purge builds (a builder, not a field of `Look`: the toolkit's notes
 `severity_colors_with(severity, pal, hc, InfoFill::Fixed)` for Purge's own Information chips and the scan intake's
 notice. Not taken: nothing. A toolkit `StatusBadge` with `StatusTone::Info` keeps the tint (`status_colors` has no
 choice); Purge draws none, listed under "Follow-ups at `26d957a`".
+
+## TK-26: Wipe a secret field's released text
+
+For the Assistant service editor. State: **Open at `1992c25`**.
+
+`TextField::set_secret` masks the value, suppresses export and skips undo history.
+`TextField::clear` resets its String's length, so cleared bytes can remain in the
+allocation. Deletion, replacing a selection and dropping the field have the same gap.
+
+Wipe released bytes inside the toolkit's secret field on replace, delete, clear and
+drop. Include any transient edit buffer containing the value. Preserve IME masking,
+paste, pointer selection and ordinary field behaviour. Purge uses the existing masked
+field and clears it when the editor closes or leaves Settings. Credential Manager is
+the only persistent store for the key.

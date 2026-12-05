@@ -151,6 +151,9 @@ impl Provider for Anthropic {
         if text.is_empty() {
             return Err(Failure::BadAnswer("the answer has no text".into()));
         }
+        if self.key.echoed_in_answer(&text) {
+            return Err(Failure::BadAnswer("the service echoed its API key".into()));
+        }
         Ok(text)
     }
 

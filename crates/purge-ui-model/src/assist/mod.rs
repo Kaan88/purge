@@ -388,7 +388,13 @@ impl AssistPane {
         if question.trim().is_empty() {
             return self.start(Pending::Prepare(Task::Explain { id }), settings);
         }
-        self.ask(&format!("About item {id}: {}", question.trim()), settings)
+        let (question, _) = plain_text(question.trim(), MAX_QUESTION_CHARS);
+        self.start(
+            Pending::Prepare(Task::Ask {
+                question: format!("About item {id}: {question}"),
+            }),
+            settings,
+        )
     }
 
     /// "Ask" with a typed question. Hidden characters are removed and the question is cut; an empty

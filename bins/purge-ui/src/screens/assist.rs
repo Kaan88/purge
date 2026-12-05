@@ -2,7 +2,9 @@
 
 mod services;
 
-pub use services::{PROVIDERS, ProviderChoice, settings, settings_height};
+pub use services::{
+    PROVIDERS, ProviderChoice, picker_choice, picker_matches, settings, settings_height,
+};
 
 use mdshared_ui::gfx::{Face, Rect, Wrap};
 use mdshared_ui::glyph;
@@ -391,7 +393,7 @@ pub fn ask_item(ui: &mut Ui, m: &Model, v: &mut View, area: Rect, viewport: Rect
     );
     y += BUTTON_H + 4.0;
     let used = v.assist.text(ITEM_PROMPT).chars().count();
-    let cap = item_question_limit(a);
+    let cap = MAX_QUESTION_CHARS;
     y += wrapped(
         ui,
         id("AssistItemCapacity"),
@@ -410,15 +412,6 @@ pub fn ask_item(ui: &mut Ui, m: &Model, v: &mut View, area: Rect, viewport: Rect
         used <= cap && !busy(a),
     );
     y + ROW - area.y
-}
-
-pub fn item_question_limit(a: &AssistantUi) -> usize {
-    a.item_question
-        .as_ref()
-        .and_then(|id| a.pane.view_id(id))
-        .map_or(MAX_QUESTION_CHARS, |id| {
-            MAX_QUESTION_CHARS - format!("About item {id}: ").chars().count()
-        })
 }
 
 pub fn tabs(ui: &mut Ui, r: Rect, evidence: bool) {
@@ -477,7 +470,6 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             chip,
             false,
         );
-        y += 25.0;
         if !outside && let Some(e) = a.settings.active() {
             let model = if e.model.is_empty() {
                 text::DEFAULT_MODEL
@@ -487,24 +479,33 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             y += wrapped(
                 ui,
                 id("AssistModelText"),
-                Rect::new(x, y, w, 0.0),
+                Rect::new(x + cw + 8.0, y + 2.0, (w - cw - 8.0).max(1.0), 0.0),
                 &format!("{} · {model}", e.name),
                 12.0,
                 ui.pal.muted,
-            );
+            )
+            .max(24.0);
+        } else {
+            y += 24.0;
         }
     }
-    let bx = x + button(ui, id("AssistOpenSettings"), x, y, "Settings", false, true);
-    button(
-        ui,
-        id("AssistOutboxLink"),
-        bx,
-        y,
-        "Request history",
-        false,
-        true,
-    );
-    y += ROW;
+    let mut bx = x;
+    for (control, label) in [
+        (id("AssistOpenSettings"), "Settings"),
+        (id("AssistOutboxLink"), "Request history"),
+    ] {
+        let width = ui.small_button_w(label, None);
+        ui.button(
+            control,
+            Rect::new(bx, y, width, 26.0),
+            label,
+            Style::Subtle,
+            None,
+            true,
+        );
+        bx += width + 8.0;
+    }
+    y += 31.0;
     let ready = !a.testing
         && matches!(
             state,
@@ -536,25 +537,33 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         y += ROW;
     } else if state != PaneState::NotSetUp {
-        button(
-            ui,
+        let review = "Review uncertain items";
+        let look = "Suggest places to check";
+        let rw = ui.small_button_w(review, None);
+        let lw = ui.small_button_w(look, None);
+        ui.button(
             id("AssistReviewButton"),
-            x,
-            y,
-            "Review uncertain items",
-            false,
+            Rect::new(x, y, rw, 26.0),
+            review,
+            Style::Standard,
+            None,
             ready,
         );
-        button(
-            ui,
+        let bx = if rw + 6.0 + lw <= w {
+            x + rw + 6.0
+        } else {
+            y += 31.0;
+            x
+        };
+        ui.button(
             id("AssistLookButton"),
-            x,
-            y + ROW,
-            "Suggest places to check",
-            false,
+            Rect::new(bx, y, lw, 26.0),
+            look,
+            Style::Standard,
+            None,
             ready,
         );
-        y += 2.0 * ROW;
+        y += 33.0;
     }
     let add_height = |ui: &mut Ui, text: &str| {
         ui.p.paragraph_height_wrapped(Face::Ui, 13.0, w - 24.0, text, Wrap::Anywhere)
@@ -570,19 +579,13 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         .to_owned()
     } else if a.refreshing {
         text::WAITING_ENGINE.to_owned()
+    } else if state == PaneState::Done {
+        "Response available".into()
     } else {
         a.pane.state_text(&a.settings)
     };
     let status_h =
-        ui.p.paragraph(Face::Ui, 13.0, x, y, w, &status, ui.pal.text);
-    ui.reg(
-        id("AssistStateText"),
-        Rect::new(x, y, w, status_h),
-        Role::Text,
-        &status,
-        false,
-    );
-    y += status_h + 7.0;
+        ui.p.paragraph_height_wrapped(Face::Ui, 12.0, w - 12.0, &status, Wrap::Anywhere);
     let foot = r.bottom() - if outside { 14.0 } else { 77.0 };
     let cards = Rect::new(x, y, w, (foot - y - 6.0).max(0.0));
     let mut rendered = Vec::new();
@@ -613,7 +616,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         let h = add_height(ui, &text) + 18.0 + (links.len() + usize::from(tick)) as f32 * BUTTON_H;
         rendered.push((text, links, tick, h));
     }
-    let total = rendered.iter().map(|r| r.3 + 6.0).sum();
+    let total = status_h + 7.0 + rendered.iter().map(|r| r.3 + 6.0).sum::<f32>();
     v.assist.cards_area = cards;
     v.assist.cards_height = total;
     let off = v
@@ -622,6 +625,24 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         .offset(ui.cx.anim(), "assist-cards", total, cards.h);
     let old = ui.clip(cards);
     let mut cy = cards.y - off;
+    ui.p.paragraph_wrapped(
+        Face::Ui,
+        12.0,
+        x,
+        cy,
+        w - 12.0,
+        &status,
+        ui.pal.text,
+        Wrap::Anywhere,
+    );
+    ui.reg(
+        id("AssistStateText"),
+        crate::ui::within(Rect::new(x, cy, w - 12.0, status_h), cards),
+        Role::Live,
+        &status,
+        false,
+    );
+    cy += status_h + 7.0;
     let mut link_id = 0;
     let first = ui.ctls.len();
     for (i, (text, links, tick, h)) in rendered.into_iter().enumerate().rev() {
@@ -788,13 +809,16 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     let o = super::open_dialog(ui, "assist-dialog", cw, h);
     let x = o.card.x + 24.0;
     let y = o.card.y + 20.0;
-    line(
+    let heading = wrapped(
         ui,
         id("DialogTitle"),
-        Rect::new(x, y, cw, 28.0),
+        Rect::new(x, y, cw, 0.0),
         &dialog_title(a),
+        16.0,
+        ui.pal.text,
     );
-    let body = Rect::new(x, y + 43.0, cw, (o.footer.y - y - 58.0).max(1.0));
+    let body_y = y + heading + 12.0;
+    let body = Rect::new(x, body_y, cw, (o.footer.y - body_y - 15.0).max(1.0));
     let mut buttons = Vec::new();
     let mut close = text::CLOSE;
     let send_label;
@@ -853,7 +877,11 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                 true,
             ));
             let label = format!("Send to {}", destination.name);
-            send_label = ui.p.elide(Face::Semibold, 13.0, &label, cw - 420.0);
+            send_label = if ui.button_w(&label, Some(glyph::SEND)) <= cw - 360.0 {
+                label
+            } else {
+                "Send request".into()
+            };
             buttons.push((
                 PRIMARY,
                 &send_label,

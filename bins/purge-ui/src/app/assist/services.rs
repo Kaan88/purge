@@ -52,6 +52,7 @@ impl PurgeApp {
 
     pub(super) fn choose_provider(&mut self, choice: ProviderChoice) {
         self.model.assist.dialog = None;
+        self.close_scope();
         let mut settings = self.model.assist.settings.clone();
         let id = match choice {
             ProviderChoice::Preset(preset) => settings.add_preset(preset),

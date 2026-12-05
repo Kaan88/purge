@@ -87,6 +87,24 @@ impl Secret {
         }
         text.replace(key, "***")
     }
+
+    /// Checks the provider's JSON answer before any of its parts can reach the UI.
+    pub(crate) fn echoed_in_answer(&self, text: &str) -> bool {
+        fn contains(value: &serde_json::Value, key: &str) -> bool {
+            match value {
+                serde_json::Value::String(value) => value.contains(key),
+                serde_json::Value::Array(items) => items.iter().any(|item| contains(item, key)),
+                serde_json::Value::Object(fields) => fields
+                    .iter()
+                    .any(|(name, value)| name.contains(key) || contains(value, key)),
+                _ => false,
+            }
+        }
+        let key = self.expose();
+        !key.is_empty()
+            && (text.contains(key)
+                || serde_json::from_str(text).is_ok_and(|value| contains(&value, key)))
+    }
 }
 
 impl fmt::Debug for Secret {

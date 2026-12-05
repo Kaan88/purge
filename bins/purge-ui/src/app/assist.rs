@@ -14,7 +14,8 @@ use super::PurgeApp;
 use crate::link::assist::{Catalogue, Dialog};
 use crate::model::Page;
 use crate::screens::assist::{
-    ADDRESS, CLOSE, ITEM_PROMPT, KEY, MODEL, PICKER, PRIMARY, PROMPT, PROVIDERS,
+    ADDRESS, CLOSE, ITEM_PROMPT, KEY, MODEL, PICKER, PRIMARY, PROMPT, PROVIDERS, picker_choice,
+    picker_matches,
 };
 use crate::ui::{Id, Key, id};
 
@@ -103,7 +104,12 @@ impl PurgeApp {
                 let action = match control {
                     PROMPT => "AssistSendButton",
                     ITEM_PROMPT => "AssistItemReview",
-                    PICKER => return false,
+                    PICKER => {
+                        if let Some(choice) = picker_choice(&self.model.assist, edit.field.text()) {
+                            self.assist_action(cx, choice);
+                        }
+                        return true;
+                    }
                     _ => "AssistUse",
                 };
                 let action = Id(action, 0);
@@ -267,7 +273,12 @@ impl PurgeApp {
                     self.view.assist.show_exact = !self.view.assist.show_exact;
                 }
                 Id("AssistProvider", n) if matches!(a.dialog, Some(Dialog::ProviderPicker)) => {
-                    if let Some((_, _, choice)) = PROVIDERS.get(n as usize) {
+                    if let Some((group, label, choice)) = PROVIDERS.get(n as usize)
+                        && picker_matches(
+                            self.view.assist.text(PICKER),
+                            &format!("{group} {label}"),
+                        )
+                    {
                         self.choose_provider(*choice);
                         if self.model.assist.editor.is_none() && self.model.assist.dialog.is_none()
                         {
@@ -278,11 +289,14 @@ impl PurgeApp {
                 Id("AssistModelOption", n) if matches!(a.dialog, Some(Dialog::ModelPicker)) => {
                     if let Catalogue::Loaded(models) = &a.catalogue
                         && let Some(model) = models.get(n as usize)
+                        && picker_matches(self.view.assist.text(PICKER), model)
                     {
                         self.view.assist.edit(MODEL).field.set_text(model);
                         a.dialog = None;
                         self.invalidate_catalogue();
+                        self.close_scope();
                         self.focus.focus(MODEL);
+                        self.focus.key_used();
                     }
                 }
                 Id("AssistCopyBody", _) => {
@@ -318,8 +332,9 @@ impl PurgeApp {
                     self.focus.key_used();
                 }
                 "AssistSendButton" if matching && a.program_question => {
-                    if self.view.assist.text(PROMPT).chars().count()
-                        > purge_ui_model::assist::MAX_QUESTION_CHARS
+                    let question = self.view.assist.text(PROMPT);
+                    if question.trim().is_empty()
+                        || question.chars().count() > purge_ui_model::assist::MAX_QUESTION_CHARS
                     {
                         return true;
                     }
@@ -474,7 +489,7 @@ impl PurgeApp {
                 };
                 if self.model.flow.leftovers.selected() != Some(&id)
                     || self.view.assist.text(ITEM_PROMPT).chars().count()
-                        > crate::screens::assist::item_question_limit(a)
+                        > purge_ui_model::assist::MAX_QUESTION_CHARS
                 {
                     return true;
                 }

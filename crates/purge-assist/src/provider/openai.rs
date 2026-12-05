@@ -232,11 +232,18 @@ impl Provider for OpenAi {
             Some("length") => return Err(Failure::BadAnswer("the answer was cut off".into())),
             _ => {}
         }
-        message
+        let content = message
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| Failure::BadAnswer("the answer has no content".into()))
+            .ok_or_else(|| Failure::BadAnswer("the answer has no content".into()))?;
+        if self
+            .key
+            .as_ref()
+            .is_some_and(|key| key.echoed_in_answer(content))
+        {
+            return Err(Failure::BadAnswer("the service echoed its API key".into()));
+        }
+        Ok(content.to_owned())
     }
 
     fn models(&self, run: &Run<'_>) -> Result<Vec<String>, Failure> {

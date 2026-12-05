@@ -641,13 +641,17 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         true,
     );
     let width = w - cancel - 8.0;
-    let show = ui.p.elide(Face::Semibold, 13.0, &label, width - 49.0);
+    let show = if ui.button_w(&label, Some(glyph::SAVE)) <= width {
+        &label
+    } else {
+        "Save and use"
+    };
     action(
         ui,
         id("AssistUse"),
         x + cancel + 8.0,
         y,
-        &show,
+        show,
         Style::Accent,
         glyph::SAVE,
         true,
@@ -661,6 +665,31 @@ fn control_index(control: Id) -> u32 {
         ADDRESS => 1,
         KEY => 2,
         _ => 3,
+    }
+}
+
+pub fn picker_matches(query: &str, label: &str) -> bool {
+    let label = label.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| label.contains(word))
+}
+
+pub fn picker_choice(a: &AssistantUi, query: &str) -> Option<Id> {
+    match a.dialog {
+        Some(Dialog::ProviderPicker) => PROVIDERS
+            .iter()
+            .position(|(group, label, _)| picker_matches(query, &format!("{group} {label}")))
+            .map(|i| Id("AssistProvider", i as u32)),
+        Some(Dialog::ModelPicker) => match &a.catalogue {
+            Catalogue::Loaded(models) => models
+                .iter()
+                .position(|model| picker_matches(query, model))
+                .map(|i| Id("AssistModelOption", i as u32)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -679,11 +708,8 @@ pub fn picker(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView, body: Rect) {
         hint,
         None,
     );
-    let query = v.text(PICKER).to_lowercase();
-    let matches = |name: &str| {
-        let name = name.to_lowercase();
-        query.split_whitespace().all(|word| name.contains(word))
-    };
+    let query = v.text(PICKER);
+    let matches = |name: &str| picker_matches(query, name);
     let mut rows = Vec::new();
     if providers {
         let mut heading = "";
