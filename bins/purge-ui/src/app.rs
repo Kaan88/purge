@@ -225,6 +225,9 @@ pub struct PurgeApp {
     /// on the first frame.
     pub paint_check: Option<Result<usize, String>>,
     pub history_contrast_check: Option<Result<String, String>>,
+    /// For the walk: the last frame's reading of the open title-row search (every text whole,
+    /// the card inside the window, the contrast frame), from `script_steps::search_frame`.
+    pub search_frame_check: Option<Result<String, String>>,
     /// UI-FULLFROST: the keys of the look in force and what they were made for (the palette,
     /// Bold's wash).
     glass_keys: Option<(Palette, bool, crate::glass::Keys)>,
@@ -361,6 +364,7 @@ impl PurgeApp {
             idle_draws: Vec::new(),
             paint_check: None,
             history_contrast_check: None,
+            search_frame_check: None,
             // UI-FULLFROST.
             glass_keys: None,
             picked_folder: Default::default(),
@@ -3977,6 +3981,9 @@ impl App for PurgeApp {
         if self.script.is_some() && self.hc && self.model.page == Page::History {
             self.history_contrast_check =
                 Some(crate::script_steps::history_contrast_frame(self, p));
+        }
+        if self.script.is_some() && self.view.title_search.widget.is_open() {
+            self.search_frame_check = Some(crate::script_steps::search_frame(self, p));
         }
         // The pointer was not followed over the page while it came in (`blocked`): what is
         // under it now is hot.
