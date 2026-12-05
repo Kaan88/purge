@@ -445,7 +445,10 @@ fn dispatch(
                 break failure(BRIDGE_OFF);
             }
             if Instant::now() >= deadline {
-                break failure("Purge timed out waiting for the scan or consent.");
+                eprintln!(
+                    "Purge: outside-client request timed out waiting for the scan or consent"
+                );
+                break failure(BRIDGE_OFF);
             }
             match rx.recv_timeout(POLL) {
                 Ok(body) => break body,
