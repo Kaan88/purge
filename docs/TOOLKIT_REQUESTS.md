@@ -30,7 +30,7 @@ own and the section here gets the revision that closed it.
 | TK-20 | Stepper | Uninstall, the run (plan step 4) | **Merged at `d94c7f2`** (toolkit PR #237), **wired at `26d957a`** by step 4: the run's six stages are `stepper::layout` / `draw_animated` with `Words::ENGLISH`, `item_label` and `status_text` (as `a11y::live_text`); Purge declares the list and its items itself (AutomationIds `StepperHost`, `Step_1`…) rather than `stepper::accessibility`, which numbers its items from 0 |
 | TK-21 | Stacked bar with a legend | Leftovers review (the scan by evidence band), History storage (plan steps 4 and 5) | **Merged** (PR #244), taken at `8c864dc`: the review's "Whole scan by evidence band" draws with `controls::stackbar` directly |
 | TK-22 | Timeline strip | History, Timeline (plan step 5) | Open. New at both revisions |
-| TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | Open. New at both revisions; `palette` and `combo` are the nearest parts |
+| TK-23 | A search field with grouped results and actions per result | The title-bar search (plan step 6); the command palette merges into it | **Closed at `1992c25`** (TK-23 and its looks TK-23b): the title row's search is `search::Search` with `FramedField::with_round_ends` / `with_trailing_room`, `with_caps_headings` and a `Footer::shaded`; the command palette is gone (`bins/purge-ui/src/search_bar.rs`, `app/search.rs`). What it left open is under "Follow-ups at `1992c25`" (TK-23c to TK-23h) |
 | TK-25 | A fixed Information fill (an opt-out of the accent's tint) | Information chips, Info bars and notices on every page (DESIGN_1_0 "Tokens") | **Closed at `16a1a69`** (toolkit PR #240), taken at the pin `26d957a`: every Info bar is `InfoBar::info_fill(InfoFill::Fixed)`, Purge's Information chips and notices `severity_colors_with(.., InfoFill::Fixed)` |
 
 ### Follow-ups at `56dbab1`
@@ -43,7 +43,7 @@ hand over and track.
 |---|---|---|
 | TK-2 | **Taken at `8c864dc`** (PR #241): the rail's `Look` opt-ins; `Rail::draw` draws the rows. Left: **TK-2d**, the rail draws its background and rows in one call, but over a frosted window the frost mark must come between them (it marks what lies under the rows), so Purge lays the background itself while frosted and the rail's contrast floor then assumes `pal.title` as the ground | A `Look` field for the ground the caller has painted, or a rail call that draws rows only over a given ground |
 | TK-2 | A tooltip on a labelled row: the mockup's `title` "Programs (Ctrl+1)" (mockup rev 4 line 677). `Rail::tip` answers only while collapsed (toolkit `rail.rs:636`), so Purge's labelled rows have none; step 2 fix round 1 (j) left this to TK-2 | Merged as `Look::tips_expanded` (TK-2c) at `8c864dc`; not yet used: Purge's tips are held and dismissed by `screens::rail_tips`, which has only the collapsed card; a labelled row's tooltip is still a mockup detail not drawn |
-| TK-5 | The palette's query box's edit menu as nodes (`a11y::palette` does not expose it) and a `docs/ROADMAP.md` row for it | Its rows cannot be read or invoked by UIA |
+| TK-5 | The palette's query box's edit menu as nodes (`a11y::palette` does not expose it) and a `docs/ROADMAP.md` row for it | Its rows cannot be read or invoked by UIA. **Moot for Purge since step 6**: the palette is gone, and the title row's search field is a `FieldInput` whose edit menu is a node (`TitleSearchEditMenu`) |
 | TK-5 | A UI Automation client run over Purge (like the toolkit's `tests/uia/popup_access.ps1`, on the rig): invoke `NavHistory` behind an open edit menu and behind the palette | The walk skips `Cx::accessibility_accepts` (its tree is the first frame's), so the host's refusal of hidden nodes is not exercised by any Purge test |
 | TK-25 | The request below | — |
 | Rule 5 | The sibling revision row for Purge at `56dbab1` in the toolkit's `docs/CATALOGUE.md` | Done: toolkit PR #234 (the coordinator's), merged at `43185c3` |
@@ -93,6 +93,25 @@ is a mockup or a UI_TODO point Purge shows as the toolkit draws it today.
 | TK-22 | **The tile and the chip in the caller's closure.** `draw_timeline`'s closure gets the painter alone, so Purge, whose tile drawing needs its `Ui` (palette, icon cache), collects `(index, Parts)` and draws the tiles and chips after the call, inside the same clip. A closure that is given the painter and the strip's clip rectangle, or `draw_timeline` returning the `Parts` it visited, would do | A convenience; no visible difference |
 | TK-21 | **A caption-less compact bar for a drive.** The storage card's bar is 8 DIP high (`controls::stackbar`); the mockup's `.gbar` is 4 DIP in a 110 DIP column. `StackLook::height` | A mockup detail |
 | TK-22 / TK-9 | **A chip with a leading glyph in the toolkit.** Purge draws the timeline's state chip with `Ui::chip_glyph` (its own, as `Ui::chip` was before TK-9's `StatusBadge`); `StatusBadge` takes no leading glyph | Same as the TK-9 row of "Follow-ups at `26d957a`" |
+
+### Follow-ups at `1992c25` (step 6, the title row's search on TK-23 and TK-23b)
+
+What building the search on `search::Search` left open on the toolkit's side, for the coordinator to hand over and
+track (Purge opens no pull request against the toolkit). None is worked around in Purge; where Purge chose
+something to live with the gap, the row says what (DECISIONS, UI step 6).
+
+| For | What | Why |
+|---|---|---|
+| TK-23c | **A cut row's whole text.** A row is 40 DIP with one line of title and one of detail, each elided with "…" to the room left of its shown actions (`search_draw.rs` `draw_row`); nothing shows the rest on screen (no tooltip, and no answer such as `Search::cut(i)` to show one with). On the current row the four actions of a program and the Enter keycap take about 470 DIP, so in mockup rev 4's 780 DIP list the text has about 230: "The Git Development Community · 342 MB · Leftovers: Not known yet" needs 353 and "Microsoft Visual C++ 2015-2022 Redistributable (x64) - 14.44.35211" about 420. Ask, either of: the current row's actions on a second line (a 64 DIP current row, as a two-line list item), or a tooltip of the whole title and detail when either was cut, with an answer for the caller | Purge sets `with_width(1000)` so the sample's names and details stay whole at both walk sizes (the walk measures every drawn text: `script_steps::search_frame`); with this, it goes back to 780. A real inventory can still have a longer name; UIA reads the whole title and detail (the list's option name and description) |
+| TK-23d | **An action that cannot run now, on a row that can.** `Found::disabled` greys the whole row and hides all its actions. A program row while an uninstall runs could still Show in list and Open folder; History's Put back… waits for a busy store while Open in History could go. Ask `Action::disabled(reason)`: drawn in the faint ink, skipped or refused by Enter and Tab with the reason as its UIA description | Purge disables the whole row with the reason, so those still-safe actions are out of reach from the search while the reason holds (the page's own controls still do them) |
+| TK-23e | **The empty state's two lines.** `Empty` is one line, elided to the card. The mockup's `.gempty` has a heading ("Nothing matches “photoshp”") and a muted line naming the places searched. Ask `Empty::detail(text)`, a second muted line that wraps | Purge writes both as one sentence; with a query over 24 characters it says "Nothing matches your search" and "Scan a folder…" so the line and the button stay whole |
+| TK-23f | **The caps headings' measures.** `with_caps_headings` draws 10 px semibold with 0.8 px between letters; the mockup's `.cap` is 11 px, 600, `letter-spacing:.3px`. A look option (size and tracking) | A mockup detail |
+| TK-23g | **Keycaps the mockup's size.** The footer's keys and the current row's Enter are `draw_keycaps` (12 px words, 22 high, a lit bottom edge); the mockup's `kbd` is 11 px, 18 high, the `--pline` edge on the button fill, which Purge draws for the field's Ctrl K and Esc (`search_bar::keycap`, as on the drop overlay). A keycap look for `Footer` and the Enter cap | The field's caps and the list's caps differ by 4 DIP in height |
+| TK-23h | **A row's default action where the mockup puts it.** A row that is not current shows its first action at the place it has among all its actions (`action_rect_any`), so on a program row "Uninstall…" sits about 330 DIP from the right edge with empty room after it; the mockup hides the others (`display:none`) and the default action sits at the right. An option to right-align the shown actions of a row that is not current | It keeps the button from jumping when the row becomes current, which may be why; for the owner's eye |
+| TK-23 | **The pill's height.** TK-23b's pill is 40 DIP (`field::PILL_HEIGHT`); DESIGN_1_0 "Shell" and mockup rev 4's `.cmd` are 28 high, radius 14. Purge takes the 40 DIP pill, as step 6 was asked to; a 28 DIP pill would need a height option | DECISIONS, UI step 6 |
+| TK-23 | **The card's motion.** `draw_search_presence` draws the field too (`draw_field`, without Purge's caret blink look and keycaps), so Purge draws the list with `draw_search_list` and it appears at once. A presence call for the card alone | The list has no open or close motion; the page's menus have the toolkit's pop |
+| Painter | The leftover rows' titles are mono at 400 (`Face::Mono`); the mockup's `.gr .t b.mono` is 600 12 px. Same as the semibold monospace face under "Follow-ups at `26d957a`" | A mockup detail |
+| Rule 5 | The sibling revision row for Purge at `1992c25` in the toolkit's `docs/CATALOGUE.md` | The coordinator's pull request (de882a5f moved the pin; this step opened none) |
 
 TK-2 to TK-23 are the toolkit side of the 1.0 UI plan (`docs/DESIGN_1_0.md`, "1.0 UI plan" step 1 and "Toolkit work needed"), in the plan's order: shell and themes, Programs, Uninstall, History, search. The assistant (plan step 7) needs nothing of its own: its text areas, combo box and cards use what exists, with TK-4 and TK-5 for scrolling and automation. Each was checked on 2026-12-03 against the toolkit at Purge's pin `f70174e` and at the toolkit's main `f43818d` (127 commits later; the local clone's checked-out `main`, `8f0c57a`, is older than the pin). File and line are at the pin unless a second number is given for main; paths are under `crates/mdshared-ui/src/`. "Exists" entries ask the toolkit for nothing and are kept so that each design item and audit finding has one answer.
 
@@ -971,6 +990,40 @@ A module `search` (or an anchored mode of `palette`), additive:
 3. With 200 results the list scrolls with the keyboard and the wheel, the footer stays, and only visible rows are laid out.
 4. A press on the window's title row beside the field still drags the window; a press in the field does not.
 5. Narrator reads group, title, detail and the number of actions of the current row as it changes.
+
+### Closed at `1992c25`
+
+The toolkit's `search` module (TK-23, notes in its `docs/features/purge-tk23-title-row-search.md`) and its looks
+(TK-23b, `purge-tk23b-search-looks.md`), in Purge's pin since de882a5f. How Purge uses it (`bins/purge-ui/src/search_bar.rs`
+for the results and the drawing, `app/search.rs` for the events and what a result does):
+
+- One `Search` for the run: `FramedField::new().with_icon(SEARCH).with_placeholder(..).with_round_ends()
+  .with_trailing_room(64)`, `with_caps_headings()`, `with_width(1000)` (TK-23c), the groups Programs, Leftovers · open
+  review, History, Pages and settings, Commands, Recent searches and Suggested, and a `Footer::shaded()` of "↑ ↓ move,
+  Enter run, Tab other actions, Esc close" and "Every action still asks you to confirm" with the shield. Its
+  `FieldInput` has Purge's edit words and its own timer. The field is a window control (`CommandField`, a Tab stop), so
+  a press on it never drags the window; the keycaps in the trailing room are Purge's `kbd`.
+- Every window event goes to `Search::input_event` first, while nothing modal is open; Ctrl+K and Ctrl+F before it,
+  on every page. `Focus` opens it, `Edited` and `Opened` rank again (`set_results` only when the results changed),
+  `Run` and `Button` do what the row's control on its page does (the same confirmation, review or prompt), `Closed`
+  keeps the keyboard in the field and `Leave` gives it back to where it was. `Outside` closes and clears; the press
+  then goes on only to a control with an action under it (a button, link, tab, check box, switch, drop-down), and is
+  used up elsewhere (no window drag, no double-click maximise), as the module's example says.
+- Results are ranked by Purge: case-insensitive substring of a program's name or publisher, a review item's path or
+  reason, a cleanup's name, a page's or setting's title or section, a command's title or detail; at most four a group;
+  the match marked in semibold. Results that cannot run now are `disabled` with the reason (TK-23d).
+- `let_go` cancels the search and its input with every other held press; a dialog, the drop overlay or a window too
+  narrow for the field closes it (`title_search_settle`).
+- The tree: the field is `a11y::search_field` (an editable combo box with its expanded state, controlling the list,
+  the current result its active descendant) and the list `a11y::search_list` ("Search results", author
+  `CommandSearch`), described by detail, reason and the number of actions; Click on an option or an action runs it.
+  The field's edit menu is in the tree like the other fields' (`TitleSearchEditMenu`).
+- The command palette and its seam are gone; every entry it had is a result here (the walk's
+  `search-reaches-every-palette-command`).
+
+Not taken: `draw_search` and `draw_search_presence` (they draw the field without Purge's blinking caret look and
+keycaps; see "Follow-ups at `1992c25`"), and `rank` (fuzzy subsequences matched too much: "git" found "Review eligible
+items").
 
 ## TK-25: A fixed Information fill (an opt-out of the accent's tint)
 
