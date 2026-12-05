@@ -44,6 +44,7 @@ param(
     [int] $WaitSec = 120
 )
 . C:\cr\guest\riglib.ps1
+. C:\cr\guest\inno-setup.ps1
 $ErrorActionPreference = 'Continue'
 
 $Out = 'C:\cr\out\m3-clean'
@@ -446,7 +447,7 @@ switch ($Phase) {
         $since = Get-Date
         $rec = [ordered]@{ t = (NowIso); tag = $Tag; data_root_before = (Get-DataRoot); mark_of_the_web = (Get-Motw $setup) }
         $log = Join-Path $Out "setup-install-$Tag.log"
-        $rec.setup = Invoke-Wait $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" 900
+        $rec.setup = Invoke-Wait $setup (Get-RigInnoSilentArguments $log) 900
         $rec.setup_log_tail = Get-InnoLogTail $log
         $rec.code_integrity = @(Get-CiEvents $since)
         $rec.layout = Get-Layout
@@ -649,7 +650,7 @@ switch ($Phase) {
         $rec.planted = [ordered]@{ path = $Planted; target = $Canary; mklink_exit = $mk.exit; is_reparse = [bool]($pi -and ($pi.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
         $since = Get-Date
         $log = Join-Path $Out 'setup-rollback.log'
-        $rec.setup = Invoke-Wait $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" 900
+        $rec.setup = Invoke-Wait $setup (Get-RigInnoSilentArguments $log) 900
         $rec.setup_log_tail = Get-InnoLogTail $log 60
         $rec.rollback_lines = @(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Where-Object { $_ -match '(?i)roll|abort|install\.ps1|exit code' } | Select-Object -First 40 })
         $rec.code_integrity = @(Get-CiEvents $since)

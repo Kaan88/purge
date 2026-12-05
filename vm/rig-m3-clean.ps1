@@ -131,7 +131,7 @@ function Assert-M3CleanStart {
 
 function Push-M3CleanFiles {
     foreach ($d in 'C:\cr\guest', 'C:\cr\m3clean', 'C:\cr\out') { $null = Invoke-Guest @('mkdir', '--parents', $d) }
-    $files = @('riglib.ps1', 'm3-clean.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
+    $files = @('riglib.ps1', 'inno-setup.ps1', 'm3-clean.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
     $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\guest\') + $files)
     if ($r.code -ne 0) { throw "copy guest scripts failed: $($r.out -join ' ')" }
     $null = Invoke-GuestCmd 'del /f /q C:\cr\m3clean\Purge-Setup-*.exe'

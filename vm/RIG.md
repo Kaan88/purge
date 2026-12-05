@@ -2836,3 +2836,50 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /WX vm\guest\m5-trace-count.cpp advapi32
 
 Run matching on and off trials from `rig-base`, with the same phase order and versions in each boot. The release UI's
 `--sample --script` checks the initial setting and medium watch flow on the dev PC with `tools/desk/run-hidden.ps1`.
+
+## 20. Purge 1.0 release UI run on the laptop
+
+`Inbound-Win11-Test` starts and finishes powered off at `purge-022-base`. The snapshot is a child of
+`m3-uac-on`. It contains the official [Purge 0.2.2 setup](https://github.com/Kaan88/purge/releases/tag/v0.2.2)
+installed at its default path. The GitHub asset SHA-256 is
+`8f1010a748ae81ce51e4ca9ee4f88e5b2ef9b748993f696f7df69b4f4672a753`. Snapshot prep used
+`guest/ui-run-setup.ps1` with version and digest, followed by ACPI shutdown, a `poweroff` state check and
+`VBoxManage snapshot Inbound-Win11-Test take purge-022-base`. The setup log and installed-file hashes are
+in `E:\purge-evidence\ui-run-snapshot-prep` on the laptop.
+
+Run from a PowerShell session opened over SSH to the laptop. The host driver can run directly in that
+session. If a laptop scheduled task is used, register it over SSH. The guest jobs run through the
+existing elevated desktop agent, and the installed Purge UI runs at medium integrity.
+
+```powershell
+$env:VMPWFILE = '<laptop guest password file>'
+$env:RIG_CACHE_DIR = '<verified laptop installer cache>'
+.\vm\rig-m3.ps1 -Mode ui-run -RunName release-1.0 -Setup 'C:\path\Purge-Setup-1.0.0.exe'
+.\vm\rig-m3.ps1 -Mode ui-run -RunName dry-preview -DryRun -Setup 'C:\path\Purge-Setup-0.2.2.exe'
+```
+
+The rig pins the official [Notepad++ 8.9.9.1 x64 NSIS installer](https://github.com/notepad-plus-plus/notepad-plus-plus/releases/tag/v8.9.9.1) as
+`npp.exe` and the official [7-Zip 24.08 x64 MSI](https://www.7-zip.org/a/7z2408-x64.msi) as `7zip.msi`.
+It verifies both SHA-256 digests on the host and inside the guest. On the laptop, the verified pair is in
+`C:\purge-build\purge-ui-run\cache`.
+
+The release mode requires version 1.0.0 and Inno Setup 6.7.1. Preview mode exercises a 0.2.2-to-0.2.2
+in-place install with a different UI binary. Before setup, the driver verifies the installed UI against
+the official snapshot-prep hash. It uses the released 0.2.2 UI to uninstall 7-Zip, quarantine one app
+file, and switch the appearance to Standard during the run. After setup it checks the migrated theme, committed
+History report, and quarantined file digest, and verifies the seed batch is still listed in Quarantine.
+
+A run passes when it verifies the single Installed apps entry and installed payload, both vendor
+uninstalls, the review ticks and an unticked reason with evidence, the shipped consent renderer's
+default Cancel with no cleanup, and the exact new batch and item in Quarantine. History must finish
+Put back with a success title and no error before the rig hashes restored content. The Assistant
+must display one response from the guest's loopback fake provider. The fake provider
+uses the disposable guest user's profile and requires no credentials. The host checks free space at boot and UI
+checkpoints and requires both drives to finish above 5 GiB.
+
+Use a fresh run name for each attempt. Its evidence directory is `E:\purge-evidence\ui-run-<name>`.
+There are phase logs, screenshots, installed-file hashes, copied guest records and journals,
+`summary.json` with the run type and free-space samples, and `SHA256SUMS.txt`. On a failure, inspect
+the failed step's log and any partial evidence. The driver validates screenshot size and pixel variation.
+It attempts ACPI shutdown, uses VirtualBox poweroff if needed, and restores the offline snapshot in
+either case. Budget about 16–25 minutes on the laptop for the release run, plus evidence review.
