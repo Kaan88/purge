@@ -1,4 +1,4 @@
-# Host self-test for the rig v2 scripts. Needs no VM: VBoxManage, the guest and Task Scheduler are
+﻿# Host self-test for the rig v2 scripts. Needs no VM: VBoxManage, the guest and Task Scheduler are
 # replaced by fakes (VBoxManage by a .cmd that only reports whether the password file exists). Nothing is
 # registered and nothing outside a temporary directory is written. Windows PowerShell 5.1:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\guest\tests\rig-selftest.ps1
@@ -1984,9 +1984,9 @@ function Invoke-M2Script([string]$Script, [string]$Arguments = '', [int]$Timeout
     $missing = @($hostPhases | Where-Object { $vs -notmatch ("'" + [regex]::Escape($_) + "'") -or $guestText -notmatch ("(?m)^\s+'" + [regex]::Escape($_) + "' \{") })
     Check 'm3-sec S-F/S-G: the host runs sf-start..sf-end and sg-start..sg-recover-end, each a guest phase in the ValidateSet' (
         (($hostPhases -join ',') -eq 'sf-end,sf-next,sf-panic,sf-shown,sf-start,sg-exec,sg-recover,sg-recover-end,sg-run,sg-start') -and $missing.Count -eq 0) ($missing -join ', ')
-    Check 'm3-sec S-F/S-G: only a toolkit run, S-F before the main client, S-G after its client-end' (
-        $consentText -match "(?s)if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?'kill-run'.*?'sf-start'.*?'sf-end'.*?\}\s+\`$null = Invoke-M3SecPhase 'consent-start'" -and
-        $consentText -match "(?s)'client-end' 'consent'.*?if \(""\`$ConsentUi"" -eq 'toolkit'\) \{.*?foreach \(\`$c in 'client', 'rollback', 'resume'\).*?'sg-recover-end'.*?Complete-M3Sec")
+    Check 'm3-sec S-F/S-G: only a rig-panic toolkit run, S-F before the main client, S-G after its client-end' (
+        $consentText -match "(?s)if \(""\`$ConsentUi"" -eq 'toolkit' -and -not \`$ReleaseBroker\) \{.*?'kill-run'.*?'sf-start'.*?'sf-end'.*?\}\s+\`$null = Invoke-M3SecPhase 'consent-start'" -and
+        $consentText -match "(?s)'client-end' 'consent'.*?if \(""\`$ConsentUi"" -eq 'toolkit' -and -not \`$ReleaseBroker\) \{.*?foreach \(\`$c in 'client', 'rollback', 'resume'\).*?'sg-recover-end'.*?Complete-M3Sec")
     $cases = @($x.consent.toolkit.sg_cases)
     Check 'm3-sec S-G: the expectations'' cases are the host''s and the guest''s' (($cases -join ',') -eq 'client,rollback,resume' -and
         $guestText -match "function Assert-SgCase\(\[string\]\`$Case\) \{ if \(@\('client', 'rollback', 'resume'\) -notcontains")

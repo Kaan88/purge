@@ -61,6 +61,7 @@ function Get-M3CiHostOnly {
         [ordered]@{ step = 'clippy -p purge-mcp --all-targets -- -D warnings'; why = $lint }
         [ordered]@{ step = 'clippy -p purge-engine -p purge-exec --features purge-engine/rig-exec,purge-exec/test-support --all-targets -- -D warnings'; why = $lint }
         [ordered]@{ step = 'clippy -p purge-broker --features toolkit-consent --all-targets -- -D warnings'; why = $lint }
+        [ordered]@{ step = 'test --workspace'; why = 'the host gate covers debug assertions and overflow checks; the elevated guest replays the release test suites' }
         [ordered]@{ step = 'notices --check'; why = 'compares the linked crates and licence texts with the committed notices' }
         [ordered]@{ step = 'doctests of test --release --workspace'; why = 'rustdoc compiles and runs them at test time and the guest has no toolchain; the workspace''s doctests are compile_fail type checks (purge-exec journal writer, purge-win fs_write) and one example of a pure function (purge-model bind); none calls Windows' }
         [ordered]@{ step = 'check-deps'; why = 'reads cargo metadata and source text' }

@@ -4,7 +4,8 @@ Purge, a Windows uninstaller and leftover cleaner. This file holds the rules for
 build and test it is in `README.md` and `.github/workflows/`.
 
 The product UI is the Rust binary in `bins/purge-ui`. Run `cargo xtask ci` for the gate, including
-release-profile tests and `cargo xtask gen-dto --check`. RPC schemas live in `crates/purge-rpc/schema`.
+workspace tests in debug and release profiles and `cargo xtask gen-dto --check`. RPC schemas live
+in `crates/purge-rpc/schema`.
 
 ## Using the shared toolkit (`Kaan88/markdown-shared-rs`)
 

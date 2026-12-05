@@ -27,7 +27,8 @@
 //! - `ci`: fmt check, clippy, tests, a standalone clippy of `purge-mcp`, clippy and the feature-gated
 //!   tests of the rig-exec build (engine CLI), every purge-exec test target with its `fault-inject` and
 //!   `test-support` features (crash matrix, object ops), check-deps, notices --check, no-new-walks, ui-strings,
-//!   scanner-coverage and gen-dto --check. The test suites run in release profile.
+//!   scanner-coverage and gen-dto --check. The workspace tests run in debug and release profiles.
+//!   The feature-specific suites run in release profile.
 
 mod baseline_sites;
 mod bench_launch;
@@ -129,7 +130,7 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
     if let Some(arg) = args.first() {
         bail!("ci: unknown argument {arg}");
     }
-    let cargo_steps: [&[&str]; 9] = [
+    let cargo_steps: [&[&str]; 10] = [
         &["fmt", "--all", "--", "--check"],
         &[
             "clippy",
@@ -139,6 +140,7 @@ fn ci(root: &Path, args: &[String]) -> Result<bool> {
             "-D",
             "warnings",
         ],
+        &["test", "--workspace"],
         &["test", "--release", "--workspace"],
         // purge-mcp on its own, with only the features its own tree enables: code that compiles only
         // because another member unified a feature in fails here (see check_deps.rs).

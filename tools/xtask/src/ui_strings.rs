@@ -15,6 +15,22 @@ use crate::lex::{self, Literal};
 const MIN_CHARS: usize = 12;
 const ENV: &str = "PURGE_UT_STRINGS";
 
+/// Exact source literals that name Windows objects. Keep the same wording checked in other files.
+const WINDOWS_IDENTIFIERS: &[(&str, &str)] = &[
+    // Start menu directory protected by the deny rules.
+    ("crates/purge-guard/src/deny/rules.rs", "System Tools"),
+    // The Windows Classes\Applications registry key. The lint uses its lowercase form.
+    ("crates/purge-guard/src/deny/tests.rs", "Applications"),
+    ("crates/purge-harvest/src/anchors.rs", "Applications"),
+    ("crates/purge-kb/src/lint.rs", "applications"),
+    ("crates/purge-scan/src/cls_progid.rs", "Applications"),
+    ("crates/purge-scan/src/framework.rs", "Applications"),
+    (
+        "crates/purge-ui-model/src/registry_label.rs",
+        "Applications",
+    ),
+];
+
 /// Case-folds, collapses whitespace and strips trailing punctuation.
 pub fn normalize(s: &str) -> String {
     let lower = s.to_lowercase();
@@ -105,13 +121,19 @@ fn our_literals(root: &Path) -> Result<Vec<(PathBuf, Vec<Literal>)>> {
 
 /// `(file, line, literal)` of every literal of ours whose normalised text is in `reference`.
 fn find_matches(
+    root: &Path,
     ours: &[(PathBuf, Vec<Literal>)],
     reference: &HashSet<String>,
 ) -> Vec<(PathBuf, usize, String)> {
     let mut hits = Vec::new();
     for (path, lits) in ours {
+        let relative = path.strip_prefix(root).unwrap_or(path);
         for lit in lits.iter().filter(|l| long_enough(&l.text)) {
-            if reference.contains(&normalize(&lit.text)) {
+            if reference.contains(&normalize(&lit.text))
+                && !WINDOWS_IDENTIFIERS.iter().any(|&(file, identifier)| {
+                    relative == Path::new(file) && lit.text == identifier
+                })
+            {
                 hits.push((path.clone(), lit.line, lit.text.clone()));
             }
         }
@@ -131,7 +153,7 @@ pub fn run(root: &Path) -> Result<bool> {
         .iter()
         .map(|(_, l)| l.iter().filter(|l| long_enough(&l.text)).count())
         .sum();
-    let hits = find_matches(&ours, &reference);
+    let hits = find_matches(root, &ours, &reference);
     for (path, line, text) in &hits {
         let rel = path.strip_prefix(root).unwrap_or(path);
         eprintln!(
@@ -173,9 +195,31 @@ mod tests {
                 "let a = \"some   REFERENCE sentence!\"; let b = \"short one\"; let c = \"unrelated text here\";",
             ),
         )];
-        let hits = find_matches(&ours, &reference);
+        let hits = find_matches(Path::new(""), &ours, &reference);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1, 1);
+    }
+
+    #[test]
+    fn registry_identifier_exception_is_specific_to_the_file_and_spelling() {
+        let root = Path::new("repo");
+        let registry = root.join("crates/purge-scan/src/framework.rs");
+        let screen = root.join("bins/purge-ui/src/screen.rs");
+        let ours = vec![
+            (
+                registry.clone(),
+                lex::rust_literals("\"Applications\"\n\"APPLICATIONS\""),
+            ),
+            (screen.clone(), lex::rust_literals("\"Applications\"")),
+        ];
+        let reference = [normalize("Applications")].into();
+        assert_eq!(
+            find_matches(root, &ours, &reference),
+            [
+                (registry, 2, "APPLICATIONS".into()),
+                (screen, 1, "Applications".into()),
+            ]
+        );
     }
 
     /// A fresh, empty directory for one test.
@@ -212,7 +256,7 @@ mod tests {
 
         let reference: HashSet<String> = [normalize("A synthetic reference sentence")].into();
         let ours = our_literals(&root).unwrap();
-        let mut hit_files: Vec<String> = find_matches(&ours, &reference)
+        let mut hit_files: Vec<String> = find_matches(&root, &ours, &reference)
             .into_iter()
             .map(|(p, _, _)| {
                 p.strip_prefix(&root)

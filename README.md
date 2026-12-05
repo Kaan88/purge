@@ -29,7 +29,7 @@ Needs Rust 1.99.1 (pinned in `rust-toolchain.toml`) on x86_64 Windows. Binaries 
 ```
 cargo build --workspace
 cargo run -p purge-engine -- --version
-cargo xtask ci          # fmt, clippy -D warnings, release-profile tests, repository checks
+cargo xtask ci          # fmt, clippy -D warnings, debug and release tests, repository checks
 ```
 
 `ui-strings` compares our string literals with a local copy of the reference product's English language
