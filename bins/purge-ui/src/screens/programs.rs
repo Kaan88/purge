@@ -129,7 +129,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let pr = &m.programs;
     // The pane: 330 (290 at 900 or narrower); under the list at 640 or narrower. At a compact
     // width with nothing inspected the list takes the room (UI_TODO 13: names have first claim).
-    let inspected = pr.view.details.is_some();
+    let inspected = pr.view.details.is_some() || super::assist::open_program_scan(m).is_some();
     v.pane_shown = inspected || !fit.compact;
     let (list, pane) = if !v.pane_shown {
         (Rect::new(left, top, right - left, bottom - top), None)
@@ -1314,6 +1314,47 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let (Some(g), Some(d)) = (pr.current().map(|i| &pr.all[i]), pr.view.details.as_ref()) else {
         ui.reg(id("DetailsCard"), r, Role::Text, "Details", false);
         v.details_area = Rect::default();
+        if let Some(program) = super::assist::open_program_scan(m) {
+            let body = r.inset(1.0);
+            let first = ui.ctls.len();
+            v.details_area = body;
+            let off =
+                v.details_scroll
+                    .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+            let old = ui.clip(body);
+            let y = ask_entry(
+                ui,
+                m,
+                v,
+                program,
+                true,
+                Rect::new(body.x + 12.0, body.y + 12.0 - off, body.w - 24.0, 0.0),
+                body,
+            );
+            ui.p.restore(old);
+            v.details_content = (y + off - body.y + 12.0).max(0.0);
+            super::reveal_ringed(
+                ui,
+                first,
+                body,
+                off,
+                &mut v.details_scroll,
+                v.details_content,
+            );
+            for ctl in &mut ui.ctls[first..] {
+                ctl.rect = within(ctl.rect, body);
+            }
+            ui.scrollbar(
+                Pane::Details,
+                "details-bar",
+                body,
+                v.details_content,
+                body.h,
+                off,
+                false,
+            );
+            return;
+        }
         let cy = r.y + (r.h / 2.0).min(160.0);
         ui.p.icon(glyph::INFO, 20.0, r.cx(), cy - 24.0, pal.faint);
         let t = "Select a program to see what uninstalling it involves.";
@@ -1579,9 +1620,19 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     }
     y += body_r.h + 34.0 + 10.0;
 
-    // The inline assistant's entry: only with the assistant enabled (spec; step 7 is its flow).
-    if m.assist.ready().is_some() {
-        y = ask_entry(ui, d, x, y, w) + 10.0;
+    if m.assist
+        .ready()
+        .is_some_and(|r| r.reach != purge_ui_model::assist::Reach::OutsideClient)
+    {
+        y = ask_entry(
+            ui,
+            m,
+            v,
+            &d.name,
+            super::assist::matching_scan(m, &d.program_id),
+            Rect::new(x, y, w, 0.0),
+            body,
+        ) + 10.0;
     }
 
     ui.p.restore(old);
@@ -1758,69 +1809,86 @@ fn where_it_would_be(
     y + 4.0
 }
 
-/// "Ask about <name>": the entry point of the inline assistant (its flow is step 7). Returns the
-/// y under it.
+// The open review is identified by ProgramId. Recorded forecast data stays in Programs.
 fn ask_entry(
     ui: &mut Ui,
-    d: &purge_ui_model::programs::page::DetailsView,
-    x: f32,
-    y: f32,
-    w: f32,
+    m: &Model,
+    v: &mut View,
+    program: &str,
+    matching: bool,
+    r: Rect,
+    viewport: Rect,
 ) -> f32 {
-    let pal = ui.pal;
-    let title = format!("Ask about {}", d.name);
-    let line = if d.recorded {
-        "Recorded scan available \u{b7} nothing is sent until you approve the request"
+    let title = format!("Ask about {program}");
+    let line = if matching {
+        let opened = m
+            .assist
+            .scan_opened
+            .as_ref()
+            .map_or_else(String::new, |time| format!(" · review opened {time}"));
+        format!("Open scan of {program}{opened} · shares this scan after you approve")
     } else {
-        "An opinion needs a leftover scan. Uninstall it, or force a scan from the \u{22ef} menu."
+        "An opinion needs a leftover scan. Uninstall this program or start a forced scan.".into()
     };
-    let lh = ui.p.paragraph_height(Face::Ui, 12.0, w - 20.0, line);
-    let h = 9.0 + 20.0 + 6.0 + lh + if d.recorded { 6.0 + 26.0 } else { 0.0 } + 9.0;
-    let r = Rect::new(x, y, w, h);
-    let fill = mix(ui.card_fill(), pal.accent, 0.06);
-    crate::paint::frame(ui.p, r, 8.0, if ui.hc { pal.page } else { fill }, pal.line);
-    ui.p.icon(
-        glyph::SPARK,
-        14.0,
-        x + 10.0 + 7.0,
-        y + 9.0 + 10.0,
-        if ui.hc { pal.text } else { pal.accent },
-    );
-    let t = ui.p.elide(Face::Semibold, 13.5, &title, w - 44.0);
-    ui.text(
-        id("AskTitle"),
+    let w = r.w - 20.0;
+    ui.p.icon(glyph::SPARK, 14.0, r.x + 17.0, r.y + 16.0, ui.pal.text);
+    let th = ui.p.paragraph_wrapped(
         Face::Semibold,
         13.5,
-        x + 32.0,
-        y + 9.0 + 10.0,
-        &t,
-        pal.text,
-        w - 44.0,
+        r.x + 30.0,
+        r.y + 7.0,
+        r.w - 40.0,
+        &title,
+        ui.pal.text,
+        mdshared_ui::gfx::Wrap::Anywhere,
     );
-    ui.say_whole(&title);
-    let ly = y + 9.0 + 20.0 + 6.0;
-    ui.p.paragraph(Face::Ui, 12.0, x + 10.0, ly, w - 20.0, line, pal.muted);
     ui.reg(
-        id("AskLine"),
-        Rect::new(x + 10.0, ly, w - 20.0, lh),
+        id("AskTitle"),
+        Rect::new(r.x + 30.0, r.y + 7.0, r.w - 40.0, th),
         Role::Text,
-        line,
+        &title,
         false,
     );
-    if d.recorded {
-        let bw = ui.small_button_w("Write a question", Some(glyph::EDIT));
+    let mut y = r.y + th + 14.0;
+    let h = ui.p.paragraph_wrapped(
+        Face::Ui,
+        12.0,
+        r.x + 10.0,
+        y,
+        w,
+        &line,
+        ui.pal.muted,
+        mdshared_ui::gfx::Wrap::Anywhere,
+    );
+    ui.reg(
+        id("AskLine"),
+        Rect::new(r.x + 10.0, y, w, h),
+        Role::Text,
+        &line,
+        false,
+    );
+    y += h + 9.0;
+    if matching && m.assist.program_question {
+        y += super::assist::program_question(ui, m, v, Rect::new(r.x + 10.0, y, w, 0.0), viewport);
+    } else {
+        let (control, label, icon) = if matching {
+            ("AskWriteButton", "Write a question", glyph::EDIT)
+        } else {
+            ("AssistProgramScan", "Review forced scan…", glyph::SEARCH)
+        };
+        let bw = ui.button_w(label, Some(icon));
         ui.button(
-            id("AskWriteButton"),
-            Rect::new(x + 10.0, ly + lh + 6.0, bw, 26.0),
-            "Write a question",
+            id(control),
+            Rect::new(r.x + 10.0, y, bw, BUTTON_H),
+            label,
             Style::Standard,
-            Some(glyph::EDIT),
-            true,
+            Some(icon),
+            matching || m.sample() || m.programs.view.commands.force_enabled,
         );
+        y += BUTTON_H + 8.0;
     }
-    y + h
+    y
 }
-
 // ---- the force-remove dialogs (M4 F1, F2) -------------------------------------------------------
 
 /// The folder dialog's text field's frame, for the hits of its input (`app::force_event`).

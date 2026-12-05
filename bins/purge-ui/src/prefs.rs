@@ -492,13 +492,14 @@ impl Store {
         &self,
         assistant: &purge_ui_model::assist::AssistSettings,
     ) -> Result<(), String> {
-        if let Some(path) = self.writable_path() {
-            let path = path.with_file_name("assistant-settings.json");
-            // As with the rest of Settings, do not replace an unreadable file.
-            settings::read_patiently(&path).map_err(|e| e.to_string())?;
-            let text = serde_json::to_string_pretty(assistant).map_err(|e| e.to_string())?;
-            settings::write_atomic(&path, &text).map_err(|e| e.to_string())?;
-        }
+        let path = self
+            .writable_path()
+            .ok_or("Assistant settings storage is unavailable")?
+            .with_file_name("assistant-settings.json");
+        // As with the rest of Settings, do not replace an unreadable file.
+        settings::read_patiently(&path).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(assistant).map_err(|e| e.to_string())?;
+        settings::write_atomic(&path, &text).map_err(|e| e.to_string())?;
         Ok(())
     }
     /// `%LOCALAPPDATA%\Purge\ui-settings.ini`.

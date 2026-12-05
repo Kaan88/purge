@@ -1,25 +1,25 @@
 //! Host input for the assistant's fields and explicit actions.
 
+mod services;
+
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::platform;
 use mdshared_ui::textfield::FieldOutcome;
-use purge_model::agent::plain_text;
-use purge_ui_model::assist::{
-    AssistMode, AssistRequest, Endpoint, EndpointId, MAX_QUESTION_CHARS, Preset, ProviderKind,
-    SettingsEffect, Task, text,
-};
+use purge_ui_model::assist::{AssistRequest, Reach, text};
 
 use super::PurgeApp;
-use crate::link::assist::{Destination, Dialog, credential, test_ready};
+use crate::link::assist::{Catalogue, Dialog};
 use crate::model::Page;
-use crate::screens::assist::{self, ADDRESS, CLOSE, KEY, MODEL, NAME, PRIMARY, PROMPT};
-use crate::ui::{Id, Key};
+use crate::screens::assist::{
+    ADDRESS, CLOSE, ITEM_PROMPT, KEY, MODEL, PICKER, PRIMARY, PROMPT, PROVIDERS,
+};
+use crate::ui::{Id, Key, id};
 
 impl PurgeApp {
-    fn assist_review_shown(&self) -> bool {
+    pub(super) fn assist_review_shown(&self) -> bool {
         self.model.flow.leftovers.phase() == purge_ui_model::leftovers::LeftoversPhase::Review
             && (self.model.page == Page::Leftovers
                 || (self.model.page == Page::Pipeline
@@ -27,10 +27,15 @@ impl PurgeApp {
     }
 
     fn assist_fields_live(&self) -> bool {
-        !self.overlay()
-            && self.view.dds.open().is_none()
-            && (self.model.page == Page::Settings
-                || (self.assist_review_shown() && self.model.assist.open))
+        matches!(
+            self.model.assist.dialog,
+            Some(Dialog::ProviderPicker | Dialog::ModelPicker)
+        ) && !self.model.flow.dialog_open()
+            || !self.overlay()
+                && self.view.dds.open().is_none()
+                && self.view.menu.is_none()
+                && (matches!(self.model.page, Page::Settings | Page::Programs)
+                    || self.assist_review_shown())
     }
 
     pub(super) fn assist_set_value(
@@ -46,7 +51,9 @@ impl PurgeApp {
                 .iter_mut()
                 .find(|e| e.area.is_some() && mdshared_ui::a11y::id(&e.id.author()) == node)
         {
+            let control = edit.id;
             edit.field.set_text(text);
+            self.assist_edit_changed(control);
         }
     }
 
@@ -75,11 +82,16 @@ impl PurgeApp {
             .chain((0..self.view.assist.edits.len()).filter(|i| Some(*i) != active));
         for i in order {
             let edit = &mut self.view.assist.edits[i];
+            if self.model.assist.dialog.is_some() && edit.id != PICKER {
+                continue;
+            }
             let Some(area) = edit.area else {
                 edit.input.cancel();
                 continue;
             };
             let control = edit.id;
+            let previous =
+                matches!(control, ADDRESS | MODEL | PICKER).then(|| edit.field.text().to_owned());
             let focused = self.focus.is_focused(control);
             if focused
                 && let Event::Key(k) = event
@@ -88,14 +100,18 @@ impl PurgeApp {
                 && !k.mods.alt
                 && !edit.input.menu_open()
             {
-                let action = if control == PROMPT {
-                    "AssistSendButton"
-                } else if control == KEY {
-                    "AssistKeySave"
-                } else {
-                    "AssistApply"
+                let action = match control {
+                    PROMPT => "AssistSendButton",
+                    ITEM_PROMPT => "AssistItemReview",
+                    PICKER => return false,
+                    _ => "AssistUse",
                 };
-                self.assist_action(cx, Id(action, 0));
+                let action = Id(action, 0);
+                if matches!(control, PROMPT | ITEM_PROMPT)
+                    || self.ctl(action).is_some_and(|c| !c.disabled)
+                {
+                    self.assist_action(cx, action);
+                }
                 return true;
             }
             let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
@@ -125,11 +141,35 @@ impl PurgeApp {
             if matches!(result, FieldOutcome::Focus) {
                 self.focus.focus(control);
             }
+            if previous.as_deref().is_some_and(|p| p != edit.field.text())
+                || control == KEY
+                    && matches!(
+                        event,
+                        Event::Key(_) | Event::Text(_) | Event::Release { .. }
+                    )
+            {
+                self.assist_edit_changed(control);
+            }
             self.view.page_dirty = true;
             cx.request_redraw_all();
             return true;
         }
         false
+    }
+
+    fn assist_edit_changed(&mut self, control: Id) {
+        if control == PICKER {
+            self.view.assist.modal.jump_to(0.0, 0.0, 0.0);
+        }
+        if matches!(control, ADDRESS | MODEL | KEY) {
+            self.invalidate_catalogue();
+            if control == KEY
+                && !self.view.assist.edit(KEY).field.text().is_empty()
+                && let Some(editor) = &mut self.model.assist.editor
+            {
+                editor.remove_key = false;
+            }
+        }
     }
 
     pub(super) fn assist_timer(&mut self, cx: &mut Cx<'_, ()>, name: &str) -> bool {
@@ -201,6 +241,11 @@ impl PurgeApp {
     pub(super) fn assist_action(&mut self, cx: &mut Cx<'_, ()>, control: Id) -> bool {
         let overlay = self.overlay();
         let review_shown = self.assist_review_shown();
+        let matching = self.model.page == Page::Programs
+            && self.model.programs.view.details.as_ref().map_or_else(
+                || crate::screens::assist::open_program_scan(&self.model).is_some(),
+                |d| crate::screens::assist::matching_scan(&self.model, &d.program_id),
+            );
         let a = &mut self.model.assist;
         if a.dialog.is_some() && !self.model.flow.dialog_open() {
             match control {
@@ -217,6 +262,28 @@ impl PurgeApp {
                 Id("OutboxBack", _) if matches!(a.dialog, Some(Dialog::Outbox)) => {
                     a.entry = None;
                     self.view.assist.reset_modal();
+                }
+                Id("AssistViewBody", _) if matches!(a.dialog, Some(Dialog::Preview { .. })) => {
+                    self.view.assist.show_exact = !self.view.assist.show_exact;
+                }
+                Id("AssistProvider", n) if matches!(a.dialog, Some(Dialog::ProviderPicker)) => {
+                    if let Some((_, _, choice)) = PROVIDERS.get(n as usize) {
+                        self.choose_provider(*choice);
+                        if self.model.assist.editor.is_none() && self.model.assist.dialog.is_none()
+                        {
+                            self.focus.focus(id("AssistServiceBox"));
+                        }
+                    }
+                }
+                Id("AssistModelOption", n) if matches!(a.dialog, Some(Dialog::ModelPicker)) => {
+                    if let Catalogue::Loaded(models) = &a.catalogue
+                        && let Some(model) = models.get(n as usize)
+                    {
+                        self.view.assist.edit(MODEL).field.set_text(model);
+                        a.dialog = None;
+                        self.invalidate_catalogue();
+                        self.focus.focus(MODEL);
+                    }
                 }
                 Id("AssistCopyBody", _) => {
                     let body = match &a.dialog {
@@ -236,6 +303,36 @@ impl PurgeApp {
         } else if !overlay && self.model.page == Page::Settings {
             if !self.assist_setting(cx, control) {
                 return false;
+            }
+        } else if !overlay
+            && self.model.page == Page::Programs
+            && matches!(
+                control.0,
+                "AskWriteButton" | "AssistProgramScan" | "AssistSendButton"
+            )
+        {
+            match control.0 {
+                "AskWriteButton" if matching => {
+                    a.program_question = true;
+                    self.focus.focus(PROMPT);
+                    self.focus.key_used();
+                }
+                "AssistSendButton" if matching && a.program_question => {
+                    if self.view.assist.text(PROMPT).chars().count()
+                        > purge_ui_model::assist::MAX_QUESTION_CHARS
+                    {
+                        return true;
+                    }
+                    self.go(Page::Leftovers);
+                    let a = &mut self.model.assist;
+                    a.open = true;
+                    a.evidence_tab = false;
+                    let request = a.pane.ask(self.view.assist.text(PROMPT), &a.settings);
+                    a.program_preview = !request.is_empty();
+                    a.requests.extend(request);
+                }
+                "AssistProgramScan" => self.ask_force(cx, false),
+                _ => {}
             }
         } else if !overlay && review_shown {
             if !self.assist_leftovers(control) {
@@ -266,8 +363,11 @@ impl PurgeApp {
         self.view.assist.reset_modal();
         match a.dialog.take() {
             Some(Dialog::Consent(_) | Dialog::OutsideConsent(_)) => {
-                let effects = a.settings.on_consent(allow);
-                self.assist_effects(cx, effects, None);
+                self.finish_service_consent(allow);
+            }
+            Some(Dialog::LoadModels(_)) if allow => self.assist_load_models(true),
+            Some(Dialog::RemoveService { endpoint, .. }) if allow => {
+                self.remove_service(&endpoint);
             }
             Some(Dialog::ShareScan { .. }) => {
                 if let Some(link) = &mut self.link {
@@ -275,26 +375,25 @@ impl PurgeApp {
                 }
             }
             Some(Dialog::Preview { .. }) if allow => {
+                a.program_preview = false;
                 let requests = a.pane.preview_send(&a.settings);
-                if let [
-                    AssistRequest::Send {
-                        task: Task::Ask { question },
-                        ..
-                    },
-                ] = requests.as_slice()
-                {
-                    let field = &mut self.view.assist.edit(PROMPT).field;
-                    // A question can be edited while the view is being fetched.
-                    if plain_text(field.text().trim(), MAX_QUESTION_CHARS).0 == *question {
-                        field.clear();
-                    }
+                if a.item_question.is_some() && !requests.is_empty() {
+                    a.open = true;
+                    a.evidence_tab = false;
                 }
                 a.requests.extend(requests);
             }
             Some(Dialog::Preview { .. }) => {
                 a.pane.preview_cancel();
+                let return_to_program = std::mem::take(&mut a.program_preview);
                 if let Some(link) = &mut self.link {
                     link.discard_assist_preview();
+                }
+                if return_to_program {
+                    self.close_scope();
+                    self.go(Page::Programs);
+                    self.focus.focus(PROMPT);
+                    self.focus.key_used();
                 }
             }
             Some(Dialog::Test { ready, .. }) if allow => {
@@ -329,16 +428,33 @@ impl PurgeApp {
         let requests = match control.0 {
             "AssistantToggle" => {
                 a.open = !a.open;
+                a.evidence_tab = false;
                 if !a.open {
                     self.view.assist.cancel();
                 }
                 Vec::new()
             }
+            "AssistEvidenceTab" => {
+                a.evidence_tab = true;
+                Vec::new()
+            }
+            "AssistResultsTab" | "AssistReadResult" => {
+                a.open = true;
+                a.evidence_tab = false;
+                Vec::new()
+            }
             "AssistReviewButton" if !a.refreshing && !a.testing => a.pane.review(&a.settings),
             "AssistLookButton" if !a.refreshing && !a.testing => a.pane.look(&a.settings),
-            "AssistSendButton" if !a.refreshing && !a.testing && a.open => a
-                .pane
-                .ask(self.view.assist.edit(PROMPT).field.text(), &a.settings),
+            "AssistSendButton"
+                if !a.refreshing
+                    && !a.testing
+                    && a.open
+                    && self.view.assist.text(PROMPT).chars().count()
+                        <= purge_ui_model::assist::MAX_QUESTION_CHARS =>
+            {
+                a.pane
+                    .ask(self.view.assist.edit(PROMPT).field.text(), &a.settings)
+            }
             "DAskButton" if !a.refreshing && !a.testing => {
                 let Some(Key::Candidate(id)) = key else {
                     return true;
@@ -346,8 +462,33 @@ impl PurgeApp {
                 if self.model.flow.leftovers.selected() != Some(&id) {
                     return true;
                 }
+                if a.item_question != Some(id) {
+                    self.view.assist.edit(ITEM_PROMPT).field.clear();
+                }
+                a.item_question = Some(id);
+                a.pane.check_item(&a.settings)
+            }
+            "AssistItemReview" if !a.refreshing && !a.testing => {
+                let Some(id) = a.item_question else {
+                    return true;
+                };
+                if self.model.flow.leftovers.selected() != Some(&id)
+                    || self.view.assist.text(ITEM_PROMPT).chars().count()
+                        > crate::screens::assist::item_question_limit(a)
+                {
+                    return true;
+                }
+                a.pane.ask_item_question(
+                    &id,
+                    self.view.assist.edit(ITEM_PROMPT).field.text(),
+                    &a.settings,
+                )
+            }
+            "AssistAskScan" => {
                 a.open = true;
-                a.pane.ask_about(&id, &a.settings)
+                a.evidence_tab = false;
+                self.focus.focus(PROMPT);
+                Vec::new()
             }
             "AssistStopButton" if a.can_stop_probe => {
                 if let Some(link) = &mut self.link {
@@ -361,10 +502,20 @@ impl PurgeApp {
                 if let Some(Key::Candidate(id)) = key {
                     let calls = self.model.flow.leftovers.select(id);
                     self.model.flow.ltake(calls);
+                    a.evidence_tab = true;
                 }
                 Vec::new()
             }
             "AssistOpenSettings" => vec![AssistRequest::OpenSettings],
+            "CopyMcpConfigButton" if a.ready().is_some_and(|r| r.reach == Reach::OutsideClient) => {
+                let message = match crate::mcp_bridge::config() {
+                    Some(config) if platform::set_clipboard_text(&config) => text::MCP_COPIED,
+                    Some(_) => text::MCP_COPY_FAILED,
+                    None => text::MCP_EXE_MISSING,
+                };
+                a.message = Some(message.into());
+                Vec::new()
+            }
             "AssistOutboxLink" => {
                 a.show_outbox();
                 self.view.assist.reset_modal();
@@ -377,252 +528,5 @@ impl PurgeApp {
         }
         a.requests.extend(requests);
         true
-    }
-
-    fn edit_assistant_endpoint(&mut self, endpoint: EndpointId) {
-        let a = &mut self.model.assist;
-        if let Some(e) = a.settings.endpoint(endpoint) {
-            self.view.assist.cancel();
-            self.view.assist.edit(ADDRESS).field.set_text(&e.address);
-            self.view.assist.edit(MODEL).field.set_text(&e.model);
-            self.view.assist.edit(NAME).field.set_text(&e.name);
-            self.view.assist.edit(KEY).field.clear();
-            a.editing = Some(endpoint);
-        }
-        a.service_menu = false;
-        a.scroll_to_settings = true;
-        self.view.assist.reveal_settings = false;
-    }
-
-    fn assist_setting(&mut self, cx: &mut Cx<'_, ()>, control: Id) -> bool {
-        let a = &mut self.model.assist;
-        if let Some((_, mode, _)) = assist::MODES.iter().find(|(id, _, _)| *id == control) {
-            let mut effects = Vec::new();
-            if *mode == AssistMode::Online
-                && !a
-                    .settings
-                    .endpoints()
-                    .iter()
-                    .any(|e| e.reach() == purge_ui_model::assist::Reach::Online)
-            {
-                a.settings.add_anthropic();
-                effects.push(SettingsEffect::Save);
-            }
-            effects.extend(a.settings.set_mode(*mode));
-            let endpoint = a
-                .settings
-                .consent_endpoint()
-                .or_else(|| a.settings.active())
-                .map(|e| e.id);
-            if let Some(id) = endpoint
-                && *mode != AssistMode::Off
-            {
-                self.edit_assistant_endpoint(id);
-            }
-            self.assist_effects(cx, effects, None);
-            return true;
-        }
-        match control.0 {
-            "CopyMcpConfigButton" if a.settings.mode() == AssistMode::OutsideClient => {
-                let message = match crate::mcp_bridge::config() {
-                    Some(config) if platform::set_clipboard_text(&config) => text::MCP_COPIED,
-                    Some(_) => text::MCP_COPY_FAILED,
-                    None => text::MCP_EXE_MISSING,
-                };
-                self.toast(cx, message);
-            }
-            "AssistServiceBox" => {
-                a.service_menu = !a.service_menu;
-                a.scroll_to_settings = true;
-                self.view.assist.reveal_settings = false;
-            }
-            "AssistSavedService" => self.edit_assistant_endpoint(EndpointId(control.1)),
-            "AssistAddService" if control.1 != 0 => {
-                let index = control.1 as usize - 1;
-                let id = if let Some(preset) = Preset::ALL.get(index) {
-                    Some(a.settings.add_preset(*preset))
-                } else {
-                    match index - Preset::ALL.len() {
-                        0 => Some(a.settings.add_anthropic()),
-                        1 => a.settings.add_cli(ProviderKind::ClaudeCli),
-                        2 => a.settings.add_cli(ProviderKind::CodexCli),
-                        3 => Some(a.settings.add_custom(text::CUSTOM_SERVICE, "", "")),
-                        _ => None,
-                    }
-                };
-                if let Some(id) = id {
-                    self.edit_assistant_endpoint(id);
-                    self.assist_effects(cx, vec![SettingsEffect::Save], None);
-                }
-            }
-            "AssistApply" | "AssistUse" => {
-                let Some(id) = a.editing else {
-                    return true;
-                };
-                let old = a.settings.endpoint(id).cloned();
-                let address = self.view.assist.edit(ADDRESS).field.text();
-                let mut effects = a.settings.set_address(id, address);
-                effects.extend(
-                    a.settings
-                        .set_model(id, self.view.assist.edit(MODEL).field.text()),
-                );
-                effects.extend(
-                    a.settings
-                        .set_name(id, self.view.assist.edit(NAME).field.text()),
-                );
-                a.models.clear();
-                a.message = a
-                    .settings
-                    .endpoint(id)
-                    .and_then(Endpoint::address_problem)
-                    .map(str::to_owned);
-                if control.0 == "AssistUse" && a.message.is_none() {
-                    effects.extend(a.settings.select(id));
-                }
-                self.edit_assistant_endpoint(id);
-                self.assist_effects(cx, effects, old.as_ref());
-            }
-            "AssistRemoveService" => {
-                let Some(id) = a.editing.take() else {
-                    return true;
-                };
-                let old = a.settings.endpoint(id).cloned();
-                let effects = a.settings.remove_endpoint(id);
-                a.models.clear();
-                self.view.assist.edit(KEY).field.clear();
-                self.assist_effects(cx, effects, old.as_ref());
-            }
-            "AssistKeySave" | "AssistKeyRemove" | "AssistFindCli" => {
-                let Some(id) = a.editing else {
-                    return true;
-                };
-                let old = a.settings.endpoint(id).cloned();
-                let effects = match control.0 {
-                    "AssistKeySave" => a.settings.save_key(id),
-                    "AssistKeyRemove" => a.settings.remove_key(id),
-                    _ => a.settings.find_cli(id).into_iter().collect(),
-                };
-                self.assist_effects(cx, effects, old.as_ref());
-            }
-            "AssistTestButton" => {
-                if let Some(ready) = test_ready(&a.settings)
-                    && let Some(e) = &ready.endpoint
-                {
-                    a.dialog = Some(Dialog::Test {
-                        destination: Destination::new(e, None),
-                        ready,
-                    });
-                }
-            }
-            "AssistTestStop" => {
-                if let Some(link) = &mut self.link {
-                    link.stop_assist_test(a);
-                }
-            }
-            "AssistModelOption" if control.1 != 0 => {
-                if let Some(model) = a.models.get(control.1 as usize - 1)
-                    && a.editing == a.settings.active().map(|e| e.id)
-                {
-                    self.view.assist.edit(MODEL).field.set_text(model);
-                    self.focus.focus(MODEL);
-                }
-            }
-            // The assistant card's button, and the Request history row's under it: one list.
-            "OpenOutboxButton" | "RequestHistoryButton" => {
-                a.show_outbox();
-                self.view.assist.reset_modal();
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    fn assist_effects(
-        &mut self,
-        cx: &mut Cx<'_, ()>,
-        effects: Vec<SettingsEffect>,
-        previous: Option<&Endpoint>,
-    ) {
-        let a = &mut self.model.assist;
-        let mut save = false;
-        for effect in effects {
-            match effect {
-                SettingsEffect::AskConsent { .. } => {
-                    a.dialog = Some(a.settings.consent_endpoint().map_or_else(
-                        || Dialog::OutsideConsent(Default::default()),
-                        |endpoint| Dialog::Consent(Destination::new(endpoint, None)),
-                    ));
-                }
-                SettingsEffect::StoreKey(id) => {
-                    if let Some(e) = a.settings.endpoint(id) {
-                        // The form is a draft. A key must never be installed for the old address
-                        // when the user has already typed a different address into it.
-                        let address = self.view.assist.edit(ADDRESS).field.text();
-                        if e.address_problem().is_some() || e.address != address.trim() {
-                            a.message = Some(text::SAVE_ADDRESS_FIRST.into());
-                            continue;
-                        }
-                        let field = &mut self.view.assist.edit(KEY).field;
-                        let key = purge_assist::Secret::new(field.text());
-                        field.clear();
-                        match key {
-                            Ok(key)
-                                if a.sample
-                                    || purge_assist::save_key(&credential(e), &key).is_ok() =>
-                            {
-                                a.settings.on_key_stored(id);
-                                a.message = None;
-                                save = true;
-                            }
-                            Ok(_) => a.message = Some(text::KEY_SAVE_FAILED.into()),
-                            Err(_) => a.message = Some(text::KEY_INVALID.into()),
-                        }
-                    } else {
-                        self.view.assist.edit(KEY).field.clear();
-                    }
-                }
-                SettingsEffect::RemoveKey(id) => {
-                    if !a.sample
-                        && let Some(e) = previous.filter(|e| e.id == id)
-                        && purge_assist::remove_key(&credential(e)).is_err()
-                    {
-                        a.message = Some(text::KEY_REMOVE_FAILED.into());
-                        if a.settings
-                            .endpoint(id)
-                            .is_some_and(|current| current.consent_key() == e.consent_key())
-                        {
-                            a.settings.on_key_stored(id);
-                        }
-                    }
-                }
-                SettingsEffect::FindCli(kind) => {
-                    let cli = if kind == ProviderKind::ClaudeCli {
-                        purge_assist::CliKind::Claude
-                    } else {
-                        purge_assist::CliKind::Codex
-                    };
-                    let found = if a.sample {
-                        None
-                    } else {
-                        purge_assist::find_on_path(cli)
-                    };
-                    if let Some(path) = found {
-                        self.view
-                            .assist
-                            .edit(ADDRESS)
-                            .field
-                            .set_text(&path.to_string_lossy());
-                        self.focus.focus(ADDRESS);
-                        a.message = Some(text::CONFIRM_CLI_PATH.into());
-                    } else {
-                        a.message = Some(text::CLI_NOT_ON_PATH.into());
-                    }
-                }
-                SettingsEffect::Save => save = true,
-            }
-        }
-        if save && !a.sample && self.store.save_assistant(&a.settings).is_err() {
-            self.toast(cx, text::SAVE_SETTINGS_FAILED);
-        }
     }
 }

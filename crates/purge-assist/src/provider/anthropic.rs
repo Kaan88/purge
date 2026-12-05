@@ -182,7 +182,8 @@ impl Provider for Anthropic {
             .and_then(Value::as_array)
             .ok_or_else(|| Failure::BadAnswer("the model list has no data".into()))?;
         Ok(model_list(list.iter().filter_map(|m| {
-            m.get("id").and_then(Value::as_str).map(str::to_owned)
+            let id = m.get("id")?.as_str()?;
+            (!id.contains(self.key.expose())).then(|| id.to_owned())
         })))
     }
 }

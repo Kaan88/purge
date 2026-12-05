@@ -323,6 +323,8 @@ pub enum MenuKind {
     DetailMore,
     /// Filter: the three filters and Clear all.
     Filter,
+    /// Edit, rename, or remove one saved assistant service.
+    AssistService(u32),
 }
 
 /// An open menu of the Programs page: the toolkit's menu, its kind and the button it hangs from

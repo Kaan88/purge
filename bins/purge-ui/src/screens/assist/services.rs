@@ -1,0 +1,770 @@
+//! Assistant services, the service editor, and the shared provider/model picker.
+
+use mdshared_ui::gfx::{Face, Rect, Wrap};
+use mdshared_ui::glyph;
+use purge_ui_model::assist::{AssistMode, Endpoint, Preset, ProviderKind, text};
+
+use super::{ADDRESS, AssistView, KEY, MODEL, NAME, PICKER, ROW, bar, field, wrapped};
+use crate::bars::Pane;
+use crate::link::assist::{AssistantUi, Catalogue, Dialog, test_ready};
+use crate::model::Model;
+use crate::ui::{BUTTON_H, Id, Style, Tone, Ui, id, within};
+use crate::view::View;
+
+#[derive(Clone, Copy)]
+pub enum ProviderChoice {
+    Preset(Preset),
+    Anthropic,
+    Compatible,
+    Cli(ProviderKind),
+    Outside,
+}
+
+use ProviderChoice::*;
+
+pub const PROVIDERS: [(&str, &str, ProviderChoice); 15] = [
+    (
+        "On this PC",
+        "Ollama",
+        Preset(purge_ui_model::assist::Preset::Ollama),
+    ),
+    (
+        "On this PC",
+        "LM Studio",
+        Preset(purge_ui_model::assist::Preset::LmStudio),
+    ),
+    ("Online API", "Anthropic", Anthropic),
+    (
+        "Online API",
+        "OpenAI",
+        Preset(purge_ui_model::assist::Preset::OpenAi),
+    ),
+    (
+        "Online API",
+        "OpenRouter",
+        Preset(purge_ui_model::assist::Preset::OpenRouter),
+    ),
+    (
+        "Online API",
+        "Groq",
+        Preset(purge_ui_model::assist::Preset::Groq),
+    ),
+    (
+        "Online API",
+        "Together AI",
+        Preset(purge_ui_model::assist::Preset::Together),
+    ),
+    (
+        "Online API",
+        "Mistral AI",
+        Preset(purge_ui_model::assist::Preset::Mistral),
+    ),
+    (
+        "Online API",
+        "DeepSeek",
+        Preset(purge_ui_model::assist::Preset::DeepSeek),
+    ),
+    (
+        "Online API",
+        "xAI",
+        Preset(purge_ui_model::assist::Preset::Xai),
+    ),
+    (
+        "Online API",
+        "Google Gemini",
+        Preset(purge_ui_model::assist::Preset::Gemini),
+    ),
+    ("Online API", "Custom compatible endpoint", Compatible),
+    (
+        "Installed command line (online)",
+        "Claude",
+        Cli(ProviderKind::ClaudeCli),
+    ),
+    (
+        "Installed command line (online)",
+        "Codex",
+        Cli(ProviderKind::CodexCli),
+    ),
+    ("Connect an outside client", "MCP scan bridge", Outside),
+];
+
+fn service_state(e: &Endpoint) -> &'static str {
+    e.address_problem().or_else(|| e.model_problem()).unwrap_or(
+        if e.kind == ProviderKind::Anthropic && !e.has_key {
+            "API key required"
+        } else {
+            "Ready"
+        },
+    )
+}
+
+fn service_line(e: &Endpoint) -> String {
+    let model = if e.model.is_empty() {
+        text::DEFAULT_MODEL
+    } else {
+        &e.model
+    };
+    format!(
+        "{} · {model} · {} · {}",
+        e.address,
+        e.reach().chip(),
+        service_state(e)
+    )
+}
+
+fn active(a: &AssistantUi) -> Option<&Endpoint> {
+    matches!(a.settings.mode(), AssistMode::Local | AssistMode::Online)
+        .then(|| a.settings.active())
+        .flatten()
+}
+
+fn status(a: &AssistantUi) -> &str {
+    match &a.catalogue {
+        Catalogue::Idle => "Load models or enter an ID.",
+        Catalogue::Loading => "Loading the model catalogue…",
+        Catalogue::Loaded(models) if models.is_empty() => {
+            "The service returned no models. Enter a model ID or refresh."
+        }
+        Catalogue::Loaded(_) => "Catalogue loaded. Choose a model or enter its ID.",
+        Catalogue::ExecutableChecked => {
+            "Purge can run this version. Sign-in and model access are untested."
+        }
+        Catalogue::Failed(message) => message,
+    }
+}
+
+fn endpoint_hint(v: &View, e: &Endpoint) -> String {
+    let address = v.assist.text(ADDRESS);
+    if e.kind.is_cli() {
+        return "Uses your existing sign-in. Approved requests go to the CLI's online service."
+            .into();
+    }
+    let reach = if purge_ui_model::assist::settings::is_local_address(address) {
+        "On this PC"
+    } else {
+        "Online"
+    };
+    let mut endpoint = e.clone();
+    endpoint.address = address.trim().to_owned();
+    let effect = if endpoint.consent_key() != e.consent_key() && e.has_key {
+        " Saving this address removes the old destination’s saved key. Enter a new key if required."
+    } else {
+        ""
+    };
+    format!(
+        "{reach} · Model discovery uses the draft address and sends no scan or question.{effect}"
+    )
+}
+
+const PRIVACY: &str = "You review each assistant request before sending.";
+
+fn paragraph(ui: &mut Ui, control: Id, x: f32, y: f32, w: f32, value: &str) -> f32 {
+    wrapped(
+        ui,
+        control,
+        Rect::new(x, y, w, 0.0),
+        value,
+        12.0,
+        ui.pal.muted,
+    )
+}
+
+fn text_h(ui: &mut Ui, w: f32, text: &str) -> f32 {
+    ui.p.paragraph_height_wrapped(Face::Ui, 12.0, w, text, Wrap::Anywhere) + 8.0
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a positioned button with the same drawing inputs as Ui::button"
+)]
+fn action(
+    ui: &mut Ui,
+    control: Id,
+    x: f32,
+    y: f32,
+    label: &str,
+    style: Style,
+    icon: &'static str,
+    enabled: bool,
+) -> f32 {
+    let w = ui.button_w(label, Some(icon));
+    ui.button(
+        control,
+        Rect::new(x, y, w, BUTTON_H),
+        label,
+        style,
+        Some(icon),
+        enabled,
+    );
+    w + 8.0
+}
+
+pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
+    let a = &m.assist;
+    let w = width - 36.0;
+    let message = a.message.as_ref().map_or(0.0, |msg| text_h(ui, w, msg));
+    if let Some(editor) = &a.editor {
+        let e = editor.endpoint();
+        let title =
+            ui.p.paragraph_height_wrapped(Face::Ui, 16.0, w, "Edit service", Wrap::Anywhere) + 8.0;
+        return 13.0
+            + title
+            + 61.0 * 3.0
+            + BUTTON_H
+            + 13.0
+            + ROW
+            + if e.kind.is_cli() && matches!(a.catalogue, Catalogue::Idle) {
+                0.0
+            } else {
+                text_h(ui, w, status(a))
+            }
+            + if e.kind.takes_key() { 61.0 + ROW } else { 0.0 }
+            + text_h(ui, w, &endpoint_hint(v, e))
+            + message;
+    }
+    let details = active(a).map_or(0.0, |e| text_h(ui, w, &service_line(e)));
+    let saved: f32 = a
+        .settings
+        .endpoints()
+        .iter()
+        .map(|e| 48.0 + text_h(ui, w - 135.0, &e.name) + text_h(ui, w - 135.0, &service_line(e)))
+        .sum();
+    157.0
+        + details
+        + saved
+        + message
+        + if a.settings.mode() == AssistMode::OutsideClient {
+            90.0
+        } else {
+            0.0
+        }
+        + if active(a).is_some() { 42.0 } else { 0.0 }
+}
+
+pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect) {
+    let a = &m.assist;
+    let x = card.x + 18.0;
+    let w = card.w - 36.0;
+    let mut y = card.y + 13.0;
+    let first = ui.ctls.len();
+    ui.card(card);
+    if a.editor.is_some() {
+        editor(ui, m, v, x, y, w, viewport);
+    } else {
+        let e = active(a);
+        let outside = a.settings.mode() == AssistMode::OutsideClient;
+        let heading = if outside {
+            "Outside client"
+        } else if e.is_some() {
+            "Active service"
+        } else {
+            "Assistant off"
+        };
+        y += wrapped(
+            ui,
+            id("CardAssistant"),
+            Rect::new(x, y, w, 0.0),
+            heading,
+            16.0,
+            ui.pal.text,
+        );
+        if let Some(e) = e {
+            y += paragraph(
+                ui,
+                id("AssistActiveService"),
+                x,
+                y,
+                w,
+                &format!("{} · {}", e.name, service_line(e)),
+            );
+        } else {
+            y += paragraph(
+                ui,
+                id("AssistCardDetail"),
+                x,
+                y,
+                w,
+                "Get a second opinion when you review a leftover scan.",
+            );
+        }
+        y += paragraph(ui, id("AssistPrivacyNote"), x, y, w, PRIVACY);
+        let running = e.is_some() || outside;
+        let ax = x + if running {
+            action(
+                ui,
+                id("AssistModeOff"),
+                x,
+                y,
+                "Turn off",
+                Style::Standard,
+                glyph::CLOSE,
+                true,
+            )
+        } else {
+            action(
+                ui,
+                id("AssistServiceBox"),
+                x,
+                y,
+                "Set up assistant",
+                Style::Accent,
+                glyph::SPARK,
+                true,
+            )
+        };
+        let has_scan = m.flow.leftovers.scan().is_some();
+        action(
+            ui,
+            id("AssistReturn"),
+            ax,
+            y,
+            if has_scan {
+                "Return to review"
+            } else {
+                "Go to Programs"
+            },
+            Style::Subtle,
+            glyph::BACK,
+            true,
+        );
+        y += ROW;
+        if outside {
+            y += paragraph(
+                ui,
+                id("McpStatusText"),
+                x,
+                y,
+                w,
+                if a.mcp_unavailable {
+                    text::MCP_UNAVAILABLE
+                } else if a.mcp_connected {
+                    text::CLIENT_CONNECTED
+                } else {
+                    text::NO_CLIENT
+                },
+            );
+            y += paragraph(
+                ui,
+                id("AssistOutsideHelp"),
+                x,
+                y,
+                w,
+                "Paste the configuration into your client's MCP servers settings and reconnect. You approve each scan revision. The client controls onward sharing.",
+            );
+            action(
+                ui,
+                id("CopyMcpConfigButton"),
+                x,
+                y,
+                text::COPY_MCP_CONFIG,
+                Style::Standard,
+                glyph::COPY,
+                true,
+            );
+            y += ROW;
+        }
+        if let Some(e) = e {
+            let (control, label) = if a.testing {
+                ("AssistTestStop", text::STOP_BUTTON)
+            } else if e.kind.is_cli() {
+                ("AssistTestButton", "Check executable")
+            } else {
+                ("AssistTestButton", "Check catalogue access…")
+            };
+            action(
+                ui,
+                id(control),
+                x,
+                y,
+                label,
+                Style::Subtle,
+                glyph::RELOAD,
+                a.testing || test_ready(&a.settings).is_some(),
+            );
+            y += ROW;
+        }
+        if let Some(message) = &a.message {
+            y += paragraph(ui, id("AssistTestText"), x, y, w, message);
+        }
+        y += wrapped(
+            ui,
+            id("AssistSavedTitle"),
+            Rect::new(x, y + 2.0, w, 0.0),
+            "Saved services",
+            14.0,
+            ui.pal.text,
+        );
+        for e in a.settings.endpoints() {
+            y += 8.0;
+            ui.divider(x, y, w);
+            y += 8.0;
+            let tw = w - 135.0;
+            let name = paragraph(ui, Id("AssistServiceName", e.id.0), x, y, tw, &e.name);
+            let detail = paragraph(
+                ui,
+                Id("AssistServiceLine", e.id.0),
+                x,
+                y + name,
+                tw,
+                &service_line(e),
+            );
+            if active(a).is_some_and(|current| current.id == e.id) {
+                ui.chip(x + w - 120.0, y + 16.0, "In use", Tone::Outline);
+            } else {
+                action(
+                    ui,
+                    Id("AssistUseSaved", e.id.0),
+                    x + w - 120.0,
+                    y,
+                    "Use",
+                    Style::Standard,
+                    glyph::CHECK,
+                    service_state(e) == "Ready",
+                );
+            }
+            ui.icon_button(
+                Id("AssistServiceMenu", e.id.0),
+                Rect::new(x + w - 32.0, y, 32.0, 32.0),
+                glyph::MORE,
+                &format!("Actions for {}", e.name),
+                Style::Subtle,
+            );
+            y += (name + detail).max(BUTTON_H);
+        }
+        if running {
+            action(
+                ui,
+                id("AssistServiceBox"),
+                x,
+                y + 8.0,
+                "Add service…",
+                Style::Standard,
+                glyph::PLUS,
+                true,
+            );
+        }
+    }
+    super::super::reveal_ringed(
+        ui,
+        first,
+        viewport,
+        v.page_scroll.target(),
+        &mut v.page_scroll,
+        v.page_content,
+    );
+    for c in &mut ui.ctls[first..] {
+        c.rect = within(c.rect, viewport);
+    }
+}
+
+fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, viewport: Rect) {
+    let a = &m.assist;
+    let e = a.editor.as_ref().expect("editor").endpoint();
+    let is_cli = e.kind.is_cli();
+    y += wrapped(
+        ui,
+        id("CardAssistant"),
+        Rect::new(x, y, w, 0.0),
+        "Edit service",
+        16.0,
+        ui.pal.text,
+    );
+    let field_row = |ui: &mut Ui, v: &mut View, control, label, y, width| {
+        paragraph(
+            ui,
+            Id("AssistFieldLabel", control_index(control)),
+            x,
+            y,
+            width,
+            label,
+        );
+        field(
+            ui,
+            v.assist.edit(control),
+            Rect::new(x, y + 21.0, width, BUTTON_H),
+            viewport,
+            label,
+            v.blink,
+        );
+        y + 61.0
+    };
+    y = field_row(ui, v, NAME, "Service name", y, w);
+    y = field_row(
+        ui,
+        v,
+        ADDRESS,
+        if is_cli { "Program" } else { "Address" },
+        y,
+        w,
+    );
+    if is_cli {
+        let bx = x + action(
+            ui,
+            id("AssistFindCli"),
+            x,
+            y,
+            "Find installed executable",
+            Style::Standard,
+            glyph::SEARCH,
+            true,
+        );
+        let bx = bx
+            + action(
+                ui,
+                id("AssistBrowseCli"),
+                bx,
+                y,
+                "Browse…",
+                Style::Subtle,
+                glyph::FOLDER,
+                true,
+            );
+        action(
+            ui,
+            id("AssistCheckCli"),
+            bx,
+            y,
+            "Check executable",
+            Style::Standard,
+            glyph::CHECK,
+            !matches!(a.catalogue, Catalogue::Loading),
+        );
+        y += ROW;
+    }
+    y += paragraph(ui, id("AssistEndpointHint"), x, y, w, &endpoint_hint(v, e));
+    if e.kind.takes_key() {
+        let label = if e.kind == ProviderKind::Anthropic {
+            "API key (required)"
+        } else {
+            "API key (optional)"
+        };
+        y = field_row(ui, v, KEY, label, y, w);
+        let removed = a.editor.as_ref().is_some_and(|e| e.remove_key);
+        let mut draft_endpoint = e.clone();
+        draft_endpoint.address = v.assist.text(ADDRESS).trim().to_owned();
+        let saved = e.has_key && e.consent_key() == draft_endpoint.consent_key();
+        let state = if removed {
+            "Key will be removed on save."
+        } else if saved {
+            text::KEY_SAVED
+        } else {
+            text::KEY_NONE
+        };
+        paragraph(ui, id("AssistKeyState"), x, y + 6.0, w, state);
+        if saved {
+            let label = if removed {
+                "Keep saved key"
+            } else {
+                "Remove saved key"
+            };
+            let bx = x + w - ui.button_w(label, Some(glyph::KEY));
+            action(
+                ui,
+                id("AssistKeyRemove"),
+                bx,
+                y,
+                label,
+                Style::Subtle,
+                glyph::KEY,
+                true,
+            );
+        }
+        y += ROW;
+    }
+    let load = match a.catalogue {
+        Catalogue::Idle => "Load models",
+        Catalogue::Loading => "Loading…",
+        Catalogue::Loaded(_) => "Refresh models",
+        Catalogue::Failed(_) => "Retry model discovery",
+        Catalogue::ExecutableChecked => "Load models",
+    };
+    let load_w = ui.button_w(load, Some(glyph::RELOAD));
+    y = field_row(
+        ui,
+        v,
+        MODEL,
+        if is_cli {
+            "Model override (optional)"
+        } else {
+            "Model ID"
+        },
+        y,
+        if is_cli { w } else { w - load_w - 8.0 },
+    );
+    if !is_cli {
+        action(
+            ui,
+            id("AssistLoadModels"),
+            x + w - load_w,
+            y - 40.0,
+            load,
+            Style::Standard,
+            glyph::RELOAD,
+            !matches!(a.catalogue, Catalogue::Loading),
+        );
+        y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a));
+        if let Catalogue::Loaded(models) = &a.catalogue
+            && !models.is_empty()
+        {
+            action(
+                ui,
+                id("AssistChooseModel"),
+                x,
+                y,
+                "Choose a loaded model…",
+                Style::Subtle,
+                glyph::DOWN,
+                true,
+            );
+        }
+        y += ROW;
+    } else if !matches!(a.catalogue, Catalogue::Idle) {
+        y += paragraph(ui, id("AssistCatalogueState"), x, y, w, status(a));
+    }
+    if let Some(message) = &a.message {
+        y += paragraph(ui, id("AssistTestText"), x, y, w, message);
+    }
+    let name = v.assist.text(NAME).trim();
+    let label = format!(
+        "Save and use {}",
+        if name.is_empty() { "service" } else { name }
+    );
+    let cancel = ui.button_w("Cancel", Some(glyph::CLOSE));
+    action(
+        ui,
+        id("AssistEditorCancel"),
+        x,
+        y,
+        "Cancel",
+        Style::Subtle,
+        glyph::CLOSE,
+        true,
+    );
+    let width = w - cancel - 8.0;
+    let show = ui.p.elide(Face::Semibold, 13.0, &label, width - 49.0);
+    action(
+        ui,
+        id("AssistUse"),
+        x + cancel + 8.0,
+        y,
+        &show,
+        Style::Accent,
+        glyph::SAVE,
+        true,
+    );
+    ui.say_whole(&label);
+}
+
+fn control_index(control: Id) -> u32 {
+    match control {
+        NAME => 0,
+        ADDRESS => 1,
+        KEY => 2,
+        _ => 3,
+    }
+}
+
+pub fn picker(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView, body: Rect) {
+    let providers = matches!(a.dialog, Some(Dialog::ProviderPicker));
+    let hint = if providers {
+        "Search providers"
+    } else {
+        "Filter models"
+    };
+    field(
+        ui,
+        v.edit(PICKER),
+        Rect::new(body.x, body.y, body.w, BUTTON_H),
+        body,
+        hint,
+        None,
+    );
+    let query = v.text(PICKER).to_lowercase();
+    let matches = |name: &str| {
+        let name = name.to_lowercase();
+        query.split_whitespace().all(|word| name.contains(word))
+    };
+    let mut rows = Vec::new();
+    if providers {
+        let mut heading = "";
+        for (i, (group, label, _)) in PROVIDERS.iter().enumerate() {
+            if matches(&format!("{group} {label}")) {
+                if heading != *group {
+                    heading = group;
+                    rows.push((None, *group));
+                }
+                rows.push((Some(Id("AssistProvider", i as u32)), *label));
+            }
+        }
+    } else if let Catalogue::Loaded(models) = &a.catalogue {
+        rows.extend(
+            models
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| matches(name))
+                .map(|(i, name)| (Some(Id("AssistModelOption", i as u32)), name.as_str())),
+        );
+    }
+    let view = Rect::new(
+        body.x,
+        body.y + BUTTON_H + 12.0,
+        body.w,
+        body.h - BUTTON_H - 12.0,
+    );
+    let total: f32 = rows
+        .iter()
+        .map(|(control, _)| if control.is_some() { ROW } else { 26.0 })
+        .sum();
+    let off = v.modal.offset(ui.cx.anim(), "assist-picker", total, view.h);
+    v.modal_area = view;
+    v.modal_height = total;
+    let mut y = view.y - off;
+    let first = ui.ctls.len();
+    let clip = ui.clip(view);
+    if rows.is_empty() {
+        paragraph(
+            ui,
+            id("AssistPickerEmpty"),
+            view.x,
+            y,
+            view.w,
+            if providers {
+                "No matching providers."
+            } else {
+                "No matching models."
+            },
+        );
+    }
+    for (i, (control, label)) in rows.into_iter().enumerate() {
+        let w = view.w - 16.0;
+        if let Some(control) = control {
+            let shown = ui.p.elide(Face::Ui, 13.0, label, w - 22.0);
+            ui.button(
+                control,
+                Rect::new(view.x, y, w, BUTTON_H),
+                &shown,
+                Style::Standard,
+                None,
+                true,
+            );
+            ui.say_whole(label);
+            y += ROW;
+        } else {
+            paragraph(
+                ui,
+                Id("AssistProviderGroup", i as u32),
+                view.x,
+                y + 4.0,
+                w,
+                label,
+            );
+            y += 26.0;
+        }
+    }
+    ui.p.restore(clip);
+    super::super::reveal_ringed(ui, first, view, off, &mut v.modal, total);
+    for c in &mut ui.ctls[first..] {
+        c.rect = within(c.rect, view);
+    }
+    bar(ui, Pane::AssistModal, view, total, off);
+}

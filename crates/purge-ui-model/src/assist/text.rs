@@ -34,7 +34,7 @@ pub const KEY_SAVED: &str = "A key is saved in Windows Credential Manager.";
 pub const KEY_NONE: &str = "No key saved.";
 pub const TEST_BUTTON: &str = "Test";
 pub const PREVIEW_SWITCH: &str = "Show me what will be sent, every time";
-pub const OPEN_OUTBOX: &str = "See what was sent";
+pub const OPEN_OUTBOX: &str = "Request history";
 pub const COPY_MCP_CONFIG: &str = "Copy MCP config";
 pub const NO_CLIENT: &str = "No client connected";
 pub const CLIENT_CONNECTED: &str = "A client is connected";
@@ -259,13 +259,14 @@ pub fn test_title(service: &str) -> String {
 pub const TEST_PREVIEW: &str = "Purge will ask for the service's model list. The request body is empty (0 bytes). No leftover list or question is included.";
 pub const COPY_TEXT: &str = "Copy text";
 pub const CLOSE: &str = "Close";
-pub const OUTBOX_TITLE: &str = "Assistant outbox";
+pub const OUTBOX_TITLE: &str = "Request history";
 pub const OUTBOX_LIST: &str = "Assistant requests, newest first";
 pub const OUTBOX_EMPTY: &str = "There are no requests in the outbox.";
 pub const BACK_TO_REQUESTS: &str = "Back to requests";
-pub const CLEAR_OUTBOX: &str = "Clear outbox";
-pub const CLEAR_OUTBOX_TITLE: &str = "Clear the assistant outbox?";
-pub const CLEAR_OUTBOX_DETAIL: &str = "This removes Purge's local copies of the requests.";
+pub const CLEAR_OUTBOX: &str = "Clear local history";
+pub const CLEAR_OUTBOX_TITLE: &str = "Clear local request history?";
+pub const CLEAR_OUTBOX_DETAIL: &str =
+    "This removes Purge's local copies of the requests. A service can keep its own copies.";
 pub const OUTBOX_READ_FAILED: &str = "Purge could not read the assistant outbox.";
 pub const OUTBOX_CLEAR_FAILED: &str = "Purge could not clear the assistant outbox.";
 

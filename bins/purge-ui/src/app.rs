@@ -276,7 +276,6 @@ impl PurgeApp {
         if !sample {
             model.assist.settings = o.store.load_assistant();
         }
-        model.assist.editing = model.assist.settings.active().map(|e| e.id);
         // The scripted walk starts with the one-time bar answered, so the Programs page's earlier
         // steps keep the layout they were written for; its records steps show it again
         // (`script_steps::records_steps`).
@@ -626,6 +625,15 @@ impl PurgeApp {
         } else if self.model.force_folder_open() {
             // M4 F2: the folder dialog starts in its field.
             Some(FORCE_PATH)
+        } else if matches!(
+            self.model.assist.dialog,
+            Some(
+                crate::link::assist::Dialog::ProviderPicker
+                    | crate::link::assist::Dialog::ModelPicker
+            )
+        ) && !self.model.flow.dialog_open()
+        {
+            Some(screens::assist::PICKER)
         } else if self.model.flow.force.is_some() || self.model.assist.dialog.is_some() {
             // M4 F1: "Not now" is where the keyboard starts, as in every dialog of Purge's.
             Some(id("DialogCloseButton"))
@@ -1116,6 +1124,7 @@ impl PurgeApp {
             self.view.reveal_leftover = None;
             self.view.reveal_program = None;
             self.view.assist.edit(screens::assist::KEY).field.clear();
+            self.invalidate_catalogue();
             self.model.assist.scroll_to_settings = false;
         }
     }
@@ -2425,6 +2434,7 @@ impl PurgeApp {
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
+        self.take_assist_executable(cx);
         self.model.programs.commit_sel();
         let Some(link) = &mut self.link else {
             return;

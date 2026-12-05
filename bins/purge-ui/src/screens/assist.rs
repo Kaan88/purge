@@ -1,13 +1,18 @@
 //! The Assistant card, the Leftovers pane and its private request/outbox dialogs.
 
+mod services;
+
+pub use services::{PROVIDERS, ProviderChoice, settings, settings_height};
+
 use mdshared_ui::gfx::{Face, Rect, Wrap};
+use mdshared_ui::glyph;
 use mdshared_ui::scroll::SmoothScroll;
 use mdshared_ui::seltext::{LongText, SelectableText};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit, FieldInput, TextField};
-use purge_ui_model::assist::{AssistMode, Card, PaneState, Preset, text};
+use purge_ui_model::assist::{Card, MAX_QUESTION_CHARS, PaneState, Reach, text};
 
 use crate::bars::Pane;
-use crate::link::assist::{AssistantUi, Dialog, test_ready};
+use crate::link::assist::{AssistantUi, Dialog};
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id};
 use crate::view::{EDIT_LABELS, View};
@@ -23,6 +28,8 @@ pub const ADDRESS: Id = id("AssistAddressField");
 pub const MODEL: Id = id("AssistModelBox");
 pub const KEY: Id = id("AssistKeyField");
 pub const NAME: Id = id("AssistServiceNameField");
+pub const PICKER: Id = id("AssistPickerQuery");
+pub const ITEM_PROMPT: Id = id("AssistItemQuestion");
 pub const PRIMARY: Id = id("DialogPrimaryButton");
 pub const CLOSE: Id = id("DialogCloseButton");
 pub const BODY: Id = id("AssistPreviewText");
@@ -36,7 +43,7 @@ pub struct Edit {
 }
 
 pub struct AssistView {
-    pub edits: [Edit; 5],
+    pub edits: [Edit; 7],
     pub cards: SmoothScroll,
     pub cards_area: Rect,
     pub cards_height: f32,
@@ -44,6 +51,8 @@ pub struct AssistView {
     pub modal_area: Rect,
     pub modal_height: f32,
     pub reveal_settings: bool,
+    pub show_exact: bool,
+    pub service_browse: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
     body: SelectableText,
     body_source: String,
     long: LongText,
@@ -57,6 +66,8 @@ impl Default for AssistView {
             (MODEL, "assist-model"),
             (KEY, "assist-key"),
             (NAME, "assist-name"),
+            (PICKER, "assist-picker"),
+            (ITEM_PROMPT, "assist-item"),
         ]
         .map(|(id, timer)| {
             let mut field = TextField::new();
@@ -78,6 +89,8 @@ impl Default for AssistView {
             modal_area: Rect::default(),
             modal_height: 0.0,
             reveal_settings: false,
+            show_exact: false,
+            service_browse: None,
             body: SelectableText::new().with_wrap(Wrap::Anywhere),
             body_source: String::new(),
             long: LongText::new(),
@@ -86,14 +99,24 @@ impl Default for AssistView {
 }
 
 impl AssistView {
-    pub fn edit(&mut self, id: Id) -> &mut Edit {
-        &mut self.edits[match id {
+    fn edit_index(id: Id) -> usize {
+        match id {
             ADDRESS => 1,
             MODEL => 2,
             KEY => 3,
             NAME => 4,
+            PICKER => 5,
+            ITEM_PROMPT => 6,
             _ => 0,
-        }]
+        }
+    }
+
+    pub fn edit(&mut self, id: Id) -> &mut Edit {
+        &mut self.edits[Self::edit_index(id)]
+    }
+
+    pub fn text(&self, id: Id) -> &str {
+        self.edits[Self::edit_index(id)].field.text()
     }
 
     pub fn cancel(&mut self) -> bool {
@@ -110,6 +133,7 @@ impl AssistView {
         self.modal_height = 0.0;
         self.body.set_text("");
         self.body_source.clear();
+        self.show_exact = false;
     }
 }
 
@@ -121,15 +145,12 @@ fn field(
     label: &str,
     blink: Option<std::time::Duration>,
 ) {
-    let Some(hit) = within(r, viewport) else {
-        return;
-    };
     let pal = ui.pal;
     let focused = ui.focus.is_focused(edit.id) && ui.cx.focused();
     // The key is never exported through UIA, including while it is being edited.
     ui.reg(
         edit.id,
-        hit,
+        r,
         Role::Edit(if edit.field.is_secret() {
             String::new()
         } else {
@@ -138,6 +159,9 @@ fn field(
         label,
         true,
     );
+    let Some(hit) = within(r, viewport) else {
+        return;
+    };
     ui.p.frame(
         r,
         5.0,
@@ -197,362 +221,253 @@ fn line(ui: &mut Ui, id: Id, r: Rect, message: &str) {
     ui.say_whole(message);
 }
 
-pub const MODES: [(Id, AssistMode, &str); 4] = [
-    (id("AssistModeOff"), AssistMode::Off, text::MODE_OFF),
-    (id("AssistModeLocal"), AssistMode::Local, text::MODE_LOCAL),
-    (
-        id("AssistModeOnline"),
-        AssistMode::Online,
-        text::MODE_ONLINE,
-    ),
-    (
-        id("AssistModeClient"),
-        AssistMode::OutsideClient,
-        text::MODE_CLIENT,
-    ),
-];
-
-pub const EXTRA_SERVICES: [&str; 4] = [
-    "Anthropic",
-    text::CLAUDE_CLI,
-    text::CODEX_CLI,
-    text::CUSTOM_ENDPOINT,
-];
-
-pub fn settings_height(a: &AssistantUi) -> f32 {
-    if a.settings.mode() == AssistMode::OutsideClient {
-        return 85.0 + ROW * 3.0;
-    }
-    let endpoint = a.editing.and_then(|id| a.settings.endpoint(id));
-    let editor = endpoint.map_or(0, |e| 5 + usize::from(e.kind.takes_key()) * 2);
-    let services = if a.service_menu {
-        a.settings.endpoints().len() + Preset::ALL.len() + EXTRA_SERVICES.len()
-    } else {
-        0
-    };
-    85.0 + ROW * (4 + editor + services + a.models.len()) as f32
+fn wrapped(
+    ui: &mut Ui,
+    control: Id,
+    r: Rect,
+    value: &str,
+    size: f32,
+    ink: mdshared_ui::gfx::Rgb,
+) -> f32 {
+    let h =
+        ui.p.paragraph_wrapped(Face::Ui, size, r.x, r.y, r.w, value, ink, Wrap::Anywhere);
+    ui.reg(
+        control,
+        Rect::new(r.x, r.y, r.w, h),
+        Role::Text,
+        value,
+        false,
+    );
+    h + 8.0
 }
 
-pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect) {
+fn busy(a: &AssistantUi) -> bool {
+    a.testing
+        || a.refreshing
+        || a.pane.broker_busy()
+        || matches!(
+            a.pane.state(&a.settings),
+            PaneState::Waiting | PaneState::Preview
+        )
+}
+
+pub fn matching_scan(m: &Model, program: &purge_model::ProgramId) -> bool {
+    let l = &m.flow.leftovers;
+    l.program_id() == Some(program)
+        && l.scan().is_some()
+        && l.phase() == purge_ui_model::leftovers::LeftoversPhase::Review
+}
+
+pub fn open_program_scan(m: &Model) -> Option<&str> {
+    let l = &m.flow.leftovers;
+    let id = l.program_id()?;
+    (matching_scan(m, id)
+        && m.assist
+            .ready()
+            .is_some_and(|r| r.reach != Reach::OutsideClient))
+    .then(|| l.program_name())
+}
+
+pub fn program_question(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, viewport: Rect) -> f32 {
+    let used = v.assist.text(PROMPT).chars().count();
+    field(
+        ui,
+        v.assist.edit(PROMPT),
+        Rect::new(r.x, r.y, r.w, BUTTON_H),
+        viewport,
+        "Question",
+        v.blink,
+    );
+    let y = r.y + BUTTON_H + 6.0;
+    let height = wrapped(
+        ui,
+        id("AssistProgramCapacity"),
+        Rect::new(r.x, y, r.w, 0.0),
+        &format!("{used} of {MAX_QUESTION_CHARS} characters"),
+        12.0,
+        ui.pal.muted,
+    );
+    let label = "Review request";
+    let bw = ui.button_w(label, Some(glyph::SEND));
+    ui.button(
+        id("AssistSendButton"),
+        Rect::new(r.x, y + height, bw, BUTTON_H),
+        label,
+        Style::Standard,
+        Some(glyph::SEND),
+        used <= MAX_QUESTION_CHARS && !busy(&m.assist) && !v.assist.text(PROMPT).trim().is_empty(),
+    );
+    y + height + ROW - r.y
+}
+
+pub fn ask_item(ui: &mut Ui, m: &Model, v: &mut View, area: Rect, viewport: Rect) -> f32 {
     let a = &m.assist;
-    let x = card.x + 18.0;
-    let w = card.w - 36.0;
-    let mut y = card.y + 12.0;
-    ui.card(card);
-    line(
-        ui,
-        id("CardAssistant"),
-        Rect::new(x, y, w, 24.0),
-        text::CARD_TITLE,
-    );
-    y += 25.0;
-    line(
-        ui,
-        id("AssistCardDetail"),
-        Rect::new(x, y, w, 24.0),
-        text::CARD_DETAIL,
-    );
-    y += 30.0;
-    let visible = |y| within(Rect::new(x, y, w, ROW), viewport).is_some();
-    if visible(y) {
-        let mut bx = x;
-        for (control, mode, label) in MODES {
-            bx += button(ui, control, bx, y, label, a.settings.mode() == mode, true);
-        }
+    let Some(candidate) = m.flow.leftovers.selected() else {
+        return 0.0;
+    };
+    if a.ready().is_none_or(|r| r.reach == Reach::OutsideClient) {
+        return 0.0;
     }
-    y += ROW;
-    if a.settings.mode() == AssistMode::OutsideClient {
-        if visible(y) {
-            let bx = x + button(
-                ui,
-                id("CopyMcpConfigButton"),
-                x,
-                y,
-                text::COPY_MCP_CONFIG,
-                false,
-                true,
-            );
-            button(
-                ui,
-                id("OpenOutboxButton"),
-                bx,
-                y,
-                text::OPEN_OUTBOX,
-                false,
-                true,
-            );
-        }
-        y += ROW;
-        if visible(y) {
-            let status = if a.mcp_unavailable {
-                text::MCP_UNAVAILABLE
-            } else if a.mcp_connected {
-                text::CLIENT_CONNECTED
-            } else {
-                text::NO_CLIENT
-            };
-            line(ui, id("McpStatusText"), Rect::new(x, y, w, 28.0), status);
-        }
-        return;
-    }
-    let endpoint = a.editing.and_then(|id| a.settings.endpoint(id));
-    if visible(y) {
-        let label = endpoint.map_or(text::ADD_ENDPOINT, |e| e.name.as_str());
+    let Rect { x, mut y, w, .. } = area;
+    let item = m
+        .flow
+        .leftovers
+        .item(candidate)
+        .map_or("this item", |item| &item.display_name);
+    let name = format!("Ask about {item}");
+    y += wrapped(ui, id("AssistItemHeading"), area, &name, 14.0, ui.pal.text);
+    if a.item_question.as_ref() != Some(candidate) {
+        let control = id("DAskButton");
+        let width = ui.button_w("Write a question", Some(glyph::SPARK));
         ui.button(
-            id("AssistServiceBox"),
-            Rect::new(x, y, w.min(380.0), BUTTON_H),
-            label,
-            Style::Standard,
-            None,
-            true,
-        );
-    }
-    y += ROW;
-    if a.service_menu {
-        for e in a.settings.endpoints() {
-            if visible(y) {
-                ui.button(
-                    Id("AssistSavedService", e.id.0),
-                    Rect::new(x, y, w.min(380.0), BUTTON_H),
-                    &e.name,
-                    Style::Standard,
-                    None,
-                    a.editing != Some(e.id),
-                );
-            }
-            y += ROW;
-        }
-        for (i, label) in Preset::ALL
-            .iter()
-            .map(|p| p.name())
-            .chain(EXTRA_SERVICES)
-            .enumerate()
-        {
-            if visible(y) {
-                button(
-                    ui,
-                    Id("AssistAddService", i as u32 + 1),
-                    x,
-                    y,
-                    label,
-                    false,
-                    true,
-                );
-            }
-            y += ROW;
-        }
-    }
-    if let Some(e) = endpoint {
-        for (control, label) in [
-            (NAME, text::SERVICE_NAME),
-            (
-                ADDRESS,
-                if e.kind.is_cli() {
-                    text::CLI_PATH_LABEL
-                } else {
-                    text::ADDRESS_LABEL
-                },
-            ),
-            (MODEL, text::MODEL_LABEL),
-        ] {
-            let width = if control == ADDRESS && e.kind.is_cli() {
-                w - 100.0
-            } else {
-                w
-            };
-            field(
-                ui,
-                v.assist.edit(control),
-                Rect::new(x, y, width, BUTTON_H),
-                viewport,
-                label,
-                v.blink,
-            );
-            if control == ADDRESS && e.kind.is_cli() && visible(y) {
-                button(
-                    ui,
-                    id("AssistFindCli"),
-                    x + width + 8.0,
-                    y,
-                    text::FIND_CLI,
-                    false,
-                    true,
-                );
-            }
-            y += ROW;
-        }
-        if visible(y) {
-            let bx = x + button(ui, id("AssistApply"), x, y, text::SAVE_SERVICE, false, true);
-            let bx = bx + button(ui, id("AssistUse"), bx, y, text::USE_SERVICE, false, true);
-            button(
-                ui,
-                id("AssistRemoveService"),
-                bx,
-                y,
-                text::REMOVE_ENDPOINT,
-                false,
-                true,
-            );
-        }
-        y += ROW;
-        if visible(y) {
-            let status = if a.settings.active().is_some_and(|active| active.id == e.id)
-                && a.settings.mode() != AssistMode::Off
-            {
-                text::SERVICE_IN_USE
-            } else {
-                text::SERVICE_SAVED
-            };
-            line(
-                ui,
-                id("AssistServiceState"),
-                Rect::new(x, y, w, 27.0),
-                e.address_problem().unwrap_or(status),
-            );
-        }
-        y += ROW;
-        if e.kind.takes_key() {
-            let kw = w - 160.0;
-            field(
-                ui,
-                v.assist.edit(KEY),
-                Rect::new(x, y, kw, BUTTON_H),
-                viewport,
-                text::KEY_LABEL,
-                v.blink,
-            );
-            if visible(y) {
-                let bx = x + kw + 8.0;
-                let bx = bx
-                    + button(
-                        ui,
-                        id("AssistKeySave"),
-                        bx,
-                        y,
-                        text::KEY_SAVE,
-                        false,
-                        e.address_problem().is_none(),
-                    );
-                button(
-                    ui,
-                    id("AssistKeyRemove"),
-                    bx,
-                    y,
-                    text::KEY_REMOVE,
-                    false,
-                    e.has_key,
-                );
-            }
-            y += ROW;
-            if visible(y) {
-                line(
-                    ui,
-                    id("AssistKeyState"),
-                    Rect::new(x, y, w, 24.0),
-                    if e.has_key {
-                        text::KEY_SAVED
-                    } else {
-                        text::KEY_NONE
-                    },
-                );
-            }
-            y += ROW;
-        }
-    }
-    if visible(y) {
-        let control = if a.testing {
-            id("AssistTestStop")
-        } else {
-            id("AssistTestButton")
-        };
-        let label = if a.testing {
-            text::STOP_BUTTON
-        } else {
-            text::TEST_BUTTON
-        };
-        let bx = x + button(
-            ui,
             control,
-            x,
-            y,
-            label,
-            false,
-            a.testing || test_ready(&a.settings).is_some(),
+            Rect::new(x, y, width, BUTTON_H),
+            "Write a question",
+            Style::Standard,
+            Some(glyph::SPARK),
+            !busy(a),
+        );
+        ui.key(control, Key::Candidate(*candidate));
+        return y + ROW - area.y;
+    }
+    if a.pane.view().is_none() {
+        let state = a.pane.state(&a.settings);
+        let message = if let PaneState::Failed(reason) = state {
+            reason.text()
+        } else {
+            "Checking which items can be shared…".into()
+        };
+        y += wrapped(
+            ui,
+            id("AssistItemScope"),
+            Rect::new(x, y, w, 0.0),
+            &message,
+            12.0,
+            ui.pal.muted,
+        );
+        if matches!(a.pane.state(&a.settings), PaneState::Failed(_)) {
+            let control = id("DAskButton");
+            button(ui, control, x, y, "Retry", false, !busy(a));
+            ui.key(control, Key::Candidate(*candidate));
+            y += ROW;
+        }
+        return y - area.y;
+    }
+    if a.pane.view_id(candidate).is_none() {
+        y += wrapped(
+            ui,
+            id("AssistItemScope"),
+            Rect::new(x, y, w, 0.0),
+            "This item is outside the shared scan.",
+            12.0,
+            ui.pal.muted,
         );
         button(
             ui,
-            id("OpenOutboxButton"),
-            bx,
+            id("AssistAskScan"),
+            x,
             y,
-            text::OPEN_OUTBOX,
+            "Ask about this scan",
             false,
+            !busy(a),
+        );
+        return y + ROW - area.y;
+    }
+    y += wrapped(
+        ui,
+        id("AssistItemScope"),
+        Rect::new(x, y, w, 0.0),
+        "About this item · shares this scan",
+        12.0,
+        ui.pal.muted,
+    );
+    field(
+        ui,
+        v.assist.edit(ITEM_PROMPT),
+        Rect::new(x, y, w, BUTTON_H),
+        viewport,
+        "Question (optional)",
+        v.blink,
+    );
+    y += BUTTON_H + 4.0;
+    let used = v.assist.text(ITEM_PROMPT).chars().count();
+    let cap = item_question_limit(a);
+    y += wrapped(
+        ui,
+        id("AssistItemCapacity"),
+        Rect::new(x, y, w, 0.0),
+        &format!("{used} of {cap} characters · leave blank for an explanation"),
+        12.0,
+        ui.pal.muted,
+    );
+    button(
+        ui,
+        id("AssistItemReview"),
+        x,
+        y,
+        "Review request",
+        false,
+        used <= cap && !busy(a),
+    );
+    y + ROW - area.y
+}
+
+pub fn item_question_limit(a: &AssistantUi) -> usize {
+    a.item_question
+        .as_ref()
+        .and_then(|id| a.pane.view_id(id))
+        .map_or(MAX_QUESTION_CHARS, |id| {
+            MAX_QUESTION_CHARS - format!("About item {id}: ").chars().count()
+        })
+}
+
+pub fn tabs(ui: &mut Ui, r: Rect, evidence: bool) {
+    for (i, (control, label, selected)) in [
+        (id("AssistEvidenceTab"), "Evidence", evidence),
+        (id("AssistResultsTab"), "Assistant", !evidence),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let w = r.w / 2.0;
+        ui.button(
+            control,
+            Rect::new(r.x + i as f32 * w, r.y, w - 4.0, BUTTON_H),
+            label,
+            if selected {
+                Style::Accent
+            } else {
+                Style::Standard
+            },
+            None,
             true,
         );
-    }
-    y += ROW;
-    if visible(y) {
-        let status = a.message.as_deref().unwrap_or(if a.testing {
-            text::TEST_WAITING
-        } else {
-            text::PREVIEW_REQUIRED
-        });
-        line(
-            ui,
-            id("AssistTestText"),
-            Rect::new(x, y, w - 60.0, 28.0),
-            status,
-        );
-        ui.switch_enabled(
-            id("AssistPreviewSwitch"),
-            x + w - 42.0,
-            y + 14.0,
-            true,
-            false,
-            text::PREVIEW_SWITCH,
-        );
-    }
-    y += ROW;
-    for (i, model) in a.models.iter().enumerate() {
-        if visible(y) {
-            ui.button(
-                Id("AssistModelOption", i as u32 + 1),
-                Rect::new(x, y, w.min(420.0), BUTTON_H),
-                model,
-                Style::Standard,
-                None,
-                true,
-            );
+        if let Some(c) = ui.ctls.last_mut() {
+            c.role = Role::Tab(selected);
         }
-        y += ROW;
     }
 }
 
-pub fn ask_item(ui: &mut Ui, m: &Model, x: f32, y: f32) {
-    if let Some(candidate) = m.flow.leftovers.selected() {
-        let control = id("DAskButton");
-        let enabled = !m.assist.testing
-            && !m.assist.refreshing
-            && !matches!(
-                m.assist.pane.state(&m.assist.settings),
-                PaneState::Waiting | PaneState::Preview
-            );
-        button(ui, control, x, y, text::ASK_ITEM_BUTTON, false, enabled);
-        ui.key(control, Key::Candidate(*candidate));
-    }
-}
-
-pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool) {
+pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let a = &m.assist;
     let state = a.pane.state(&a.settings);
-    let (head, chip) = purge_ui_model::assist::AssistPane::head(&a.settings);
+    let (_, chip) = purge_ui_model::assist::AssistPane::head(&a.settings);
+    let head = format!("Assistant for {}", m.flow.leftovers.program_name());
+    let outside = a.ready().is_some_and(|r| r.reach == Reach::OutsideClient);
     let clip = ui.clip(r);
     ui.card(r);
-    ui.reg(id("AssistantPane"), r, Role::Text, head, false);
+    ui.reg(id("AssistantPane"), r, Role::Text, &head, false);
     let x = r.x + 14.0;
     let w = r.w - 28.0;
     let mut y = r.y + 12.0;
-    line(ui, id("AssistHeadText"), Rect::new(x, y, w, 22.0), head);
-    y += 24.0;
+    y += wrapped(
+        ui,
+        id("AssistHeadText"),
+        Rect::new(x, y, w, 0.0),
+        &head,
+        15.0,
+        ui.pal.text,
+    );
     if let Some(chip) = chip {
         let cw = ui.chip(x, y + 10.0, chip, Tone::Outline);
         ui.reg(
@@ -562,19 +477,34 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
             chip,
             false,
         );
-        let model = a.settings.active().map_or("", |e| e.model.as_str());
-        line(
-            ui,
-            id("AssistModelText"),
-            Rect::new(x + cw + 8.0, y, (w - cw - 8.0).max(1.0), 20.0),
-            if model.is_empty() {
+        y += 25.0;
+        if !outside && let Some(e) = a.settings.active() {
+            let model = if e.model.is_empty() {
                 text::DEFAULT_MODEL
             } else {
-                model
-            },
-        );
+                &e.model
+            };
+            y += wrapped(
+                ui,
+                id("AssistModelText"),
+                Rect::new(x, y, w, 0.0),
+                &format!("{} · {model}", e.name),
+                12.0,
+                ui.pal.muted,
+            );
+        }
     }
-    y += 29.0;
+    let bx = x + button(ui, id("AssistOpenSettings"), x, y, "Settings", false, true);
+    button(
+        ui,
+        id("AssistOutboxLink"),
+        bx,
+        y,
+        "Request history",
+        false,
+        true,
+    );
+    y += ROW;
     let ready = !a.testing
         && matches!(
             state,
@@ -583,16 +513,17 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
         && !a.pane.broker_busy()
         && !a.refreshing;
     let stop = a.can_stop_probe || (matches!(state, PaneState::Waiting) && !a.pane.broker_busy());
-    if state == PaneState::NotSetUp && !stop {
+    if outside {
         button(
             ui,
-            id("AssistOpenSettings"),
+            id("CopyMcpConfigButton"),
             x,
             y,
-            text::OPEN_SETTINGS,
+            text::COPY_MCP_CONFIG,
             false,
             true,
         );
+        y += ROW;
     } else if stop {
         button(
             ui,
@@ -603,13 +534,14 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
             false,
             true,
         );
-    } else {
+        y += ROW;
+    } else if state != PaneState::NotSetUp {
         button(
             ui,
             id("AssistReviewButton"),
             x,
             y,
-            text::REVIEW_BUTTON,
+            "Review uncertain items",
             false,
             ready,
         );
@@ -618,20 +550,25 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
             id("AssistLookButton"),
             x,
             y + ROW,
-            text::LOOK_BUTTON,
+            "Suggest places to check",
             false,
             ready,
         );
-    }
-    y += 2.0 * ROW;
-    if details_hidden && m.flow.leftovers.selected().is_some() {
-        ask_item(ui, m, x, y);
-        y += ROW;
+        y += 2.0 * ROW;
     }
     let add_height = |ui: &mut Ui, text: &str| {
         ui.p.paragraph_height_wrapped(Face::Ui, 13.0, w - 24.0, text, Wrap::Anywhere)
     };
-    let status = if a.refreshing {
+    let status = if outside {
+        if a.mcp_unavailable {
+            text::MCP_UNAVAILABLE
+        } else if a.mcp_connected {
+            text::CLIENT_CONNECTED
+        } else {
+            text::NO_CLIENT
+        }
+        .to_owned()
+    } else if a.refreshing {
         text::WAITING_ENGINE.to_owned()
     } else {
         a.pane.state_text(&a.settings)
@@ -646,7 +583,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
         false,
     );
     y += status_h + 7.0;
-    let foot = r.bottom() - 79.0;
+    let foot = r.bottom() - if outside { 14.0 } else { 77.0 };
     let cards = Rect::new(x, y, w, (foot - y - 6.0).max(0.0));
     let mut rendered = Vec::new();
     for (i, card) in a.pane.cards().iter().enumerate() {
@@ -686,9 +623,10 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
     let old = ui.clip(cards);
     let mut cy = cards.y - off;
     let mut link_id = 0;
+    let first = ui.ctls.len();
     for (i, (text, links, tick, h)) in rendered.into_iter().enumerate().rev() {
         let card = Rect::new(x, cy, w - 8.0, h);
-        if within(card, cards).is_some() {
+        {
             ui.card(card);
             let tx = x + 8.0;
             let th = ui.p.paragraph_wrapped(
@@ -709,7 +647,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
                 false,
             );
             let mut by = cy + th + 10.0;
-            if tick && within(Rect::new(tx, by, w - 24.0, BUTTON_H), cards).is_some() {
+            if tick {
                 button(
                     ui,
                     Id("AssistRetick", i as u32 + 1),
@@ -722,9 +660,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
             }
             by += usize::from(tick) as f32 * BUTTON_H;
             for (j, candidate) in links.iter().enumerate() {
-                if let Some(item) = m.flow.leftovers.item(candidate)
-                    && within(Rect::new(tx, by, w - 24.0, BUTTON_H), cards).is_some()
-                {
+                if let Some(item) = m.flow.leftovers.item(candidate) {
                     let control = Id("AssistOpinionItem", link_id + j as u32 + 1);
                     ui.button(
                         control,
@@ -743,8 +679,27 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
         cy += h + 6.0;
     }
     ui.p.restore(old);
+    super::reveal_ringed(ui, first, cards, off, &mut v.assist.cards, total);
+    for c in &mut ui.ctls[first..] {
+        c.rect = crate::ui::within(c.rect, cards);
+    }
     bar(ui, Pane::AssistCards, cards, total, off);
-    let aw = ui.button_w(text::ASK_BUTTON, None);
+    if outside {
+        ui.p.restore(clip);
+        return;
+    }
+    let used = v.assist.text(PROMPT).chars().count();
+    let room = format!("This scan · {used} of {MAX_QUESTION_CHARS} characters");
+    wrapped(
+        ui,
+        id("AssistQuestionScope"),
+        Rect::new(x, foot, w, 0.0),
+        &room,
+        12.0,
+        ui.pal.muted,
+    );
+    let foot = foot + 23.0;
+    let aw = ui.button_w("Review request", None);
     field(
         ui,
         v.assist.edit(PROMPT),
@@ -758,18 +713,11 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, details_hidden: bool)
         id("AssistSendButton"),
         x + w - aw,
         foot,
-        text::ASK_BUTTON,
-        true,
-        ready && !v.assist.edit(PROMPT).field.text().trim().is_empty(),
-    );
-    button(
-        ui,
-        id("AssistOutboxLink"),
-        x,
-        foot + 38.0,
-        text::OUTBOX_LINK,
+        "Review request",
         false,
-        true,
+        ready
+            && used <= MAX_QUESTION_CHARS
+            && !v.assist.edit(PROMPT).field.text().trim().is_empty(),
     );
     ui.p.restore(clip);
 }
@@ -786,6 +734,10 @@ pub fn dialog_title(a: &AssistantUi) -> String {
         Some(Dialog::OutsideConsent(_)) => text::consent_title("the outside client"),
         Some(Dialog::ShareScan { app, .. }) => text::client_consent_title(app),
         Some(Dialog::Preview { destination, .. }) => text::preview_title(&destination.name),
+        Some(Dialog::LoadModels(destination)) => format!("Load models from {}?", destination.name),
+        Some(Dialog::RemoveService { endpoint, .. }) => format!("Remove {}?", endpoint.name),
+        Some(Dialog::ProviderPicker) => "Choose a provider".into(),
+        Some(Dialog::ModelPicker) => "Choose a model".into(),
         Some(Dialog::Test { destination, .. }) => text::test_title(&destination.name),
         Some(Dialog::ClearOutbox) => text::CLEAR_OUTBOX_TITLE.into(),
         Some(Dialog::Outbox) => text::OUTBOX_TITLE.into(),
@@ -799,11 +751,13 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     };
     let cw = (ui.size.0 - 130.0).clamp(320.0, 760.0);
     let max_h = match dialog {
-        Dialog::Preview { .. } | Dialog::Outbox => 595.0,
+        Dialog::Preview { .. } | Dialog::Outbox | Dialog::ProviderPicker | Dialog::ModelPicker => {
+            595.0
+        }
         Dialog::Consent(_) | Dialog::OutsideConsent(_) => 480.0,
         Dialog::ShareScan { .. } => 340.0,
-        Dialog::Test { .. } => 370.0,
-        Dialog::ClearOutbox => 290.0,
+        Dialog::Test { .. } | Dialog::LoadModels(_) => 370.0,
+        Dialog::ClearOutbox | Dialog::RemoveService { .. } => 340.0,
     };
     let h = (ui.size.1 - 100.0).clamp(260.0, max_h);
     let destination = dialog.destination();
@@ -821,10 +775,14 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         .and_then(|d| d.cli_model.as_deref())
         .map(text::cli_model);
     let mut header = Vec::new();
-    if let Some(address) = &address {
+    if let Some(address) = &address
+        && !matches!(dialog, Dialog::Preview { .. })
+    {
         header.push((id("AssistDestination"), address.as_str()));
     }
-    if let Some(model) = &model {
+    if let Some(model) = &model
+        && !matches!(dialog, Dialog::Preview { .. })
+    {
         header.push((id("AssistDestinationModel"), model.as_str()));
     }
     let o = super::open_dialog(ui, "assist-dialog", cw, h);
@@ -836,9 +794,10 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         Rect::new(x, y, cw, 28.0),
         &dialog_title(a),
     );
-    let mut body = Rect::new(x, y + 43.0, cw, (o.footer.y - y - 58.0).max(1.0));
+    let body = Rect::new(x, y + 43.0, cw, (o.footer.y - y - 58.0).max(1.0));
     let mut buttons = Vec::new();
     let mut close = text::CLOSE;
+    let send_label;
     v.modal_area = Rect::default();
     match dialog {
         Dialog::Consent(_) | Dialog::OutsideConsent(_) | Dialog::ShareScan { .. } => {
@@ -853,44 +812,117 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             buttons.push((PRIMARY, text::CONSENT_ALLOW, Style::Accent, None, armed));
             close = text::CONSENT_NOT_NOW;
         }
-        Dialog::Preview { body: exact, .. } => {
+        Dialog::Preview {
+            body: exact,
+            destination,
+            summary,
+        } => {
             let size = text::preview_size(exact.len());
+            let route = format!(
+                "{} · {} · {}",
+                address.as_deref().unwrap_or_default(),
+                summary.model,
+                summary.reach.chip()
+            );
+            header.push((id("AssistPreviewTask"), &summary.task));
+            if let Some(question) = &summary.question {
+                header.push((id("AssistPreviewQuestion"), question));
+            }
+            header.push((id("AssistDestination"), &route));
+            header.push((id("AssistIncluded"), &summary.included));
+            header.push((id("AssistFields"), "Program metadata, shortened locations, confidence bands, evidence and blockers may include other app names. File contents and registry value data are excluded. Your question may contain personal information."));
+            header.push((id("AssistRetention"), "Purge records this request locally before sending. Request history keeps up to 20 MiB."));
             header.push((id("AssistPreviewSize"), &size));
-            dialog_text(ui, v, body, &header, Some(exact));
+            dialog_text(ui, v, body, &header, v.show_exact.then_some(exact));
             buttons.push((
-                id("AssistCopyBody"),
-                text::COPY_TEXT,
+                id("AssistViewBody"),
+                if v.show_exact {
+                    "Hide exact request"
+                } else {
+                    "View exact request"
+                },
                 Style::Subtle,
                 None,
                 true,
             ));
-            buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, armed));
-            close = text::PREVIEW_DONT_SEND;
+            buttons.push((
+                id("AssistCopyBody"),
+                "Copy exact request",
+                Style::Subtle,
+                Some(glyph::COPY),
+                true,
+            ));
+            let label = format!("Send to {}", destination.name);
+            send_label = ui.p.elide(Face::Semibold, 13.0, &label, cw - 420.0);
+            buttons.push((
+                PRIMARY,
+                &send_label,
+                Style::Accent,
+                Some(glyph::SEND),
+                armed,
+            ));
+            close = "Back to edit";
+        }
+        Dialog::ProviderPicker | Dialog::ModelPicker => services::picker(ui, a, v, body),
+        Dialog::LoadModels(_) => {
+            header.push((id("AssistTestPreview"), text::TEST_PREVIEW));
+            dialog_text(ui, v, body, &header, None);
+            buttons.push((
+                PRIMARY,
+                "Load models",
+                Style::Accent,
+                Some(glyph::RELOAD),
+                armed,
+            ));
+            close = "Cancel";
+        }
+        Dialog::RemoveService { endpoint, active } => {
+            let detail = format!(
+                "Purge will remove the saved configuration for {}. {} {}",
+                endpoint.address,
+                if endpoint.has_key {
+                    "Its API credential will be removed from Windows Credential Manager."
+                } else {
+                    "This service has no saved API key."
+                },
+                if *active {
+                    "This turns the assistant off."
+                } else {
+                    ""
+                },
+            );
+            dialog_text(ui, v, body, &[(id("DialogText"), &detail)], None);
+            buttons.push((
+                PRIMARY,
+                "Remove service",
+                Style::Standard,
+                Some(glyph::DELETE),
+                true,
+            ));
+            close = "Cancel";
         }
         Dialog::Test { .. } => {
-            header.push((id("AssistTestPreview"), text::TEST_PREVIEW));
+            let detail = if destination.is_some_and(|d| d.cli_model.is_some()) {
+                "Purge will run this executable locally with --version. This checks compatibility. Your sign-in and model access are untested."
+            } else {
+                text::TEST_PREVIEW
+            };
+            header.push((id("AssistTestPreview"), detail));
             dialog_text(ui, v, body, &header, None);
             buttons.push((PRIMARY, text::PREVIEW_SEND, Style::Accent, None, armed));
             close = text::PREVIEW_DONT_SEND;
         }
         Dialog::Outbox => {
             if let Some(entry) = a.entry.and_then(|i| a.entries.get(i)) {
-                let label = format!(
-                    "{} · {} · {} · {} bytes",
-                    entry.time,
-                    entry.service,
-                    entry.model,
-                    entry.body.len()
-                );
-                line(
+                let label = request_line(entry);
+                let utc = format!("UTC · {}", entry.time);
+                dialog_text(
                     ui,
-                    id("OutboxEntryText"),
-                    Rect::new(body.x, body.y, body.w, 22.0),
-                    &label,
+                    v,
+                    body,
+                    &[(id("OutboxEntryText"), &label), (id("OutboxUtc"), &utc)],
+                    Some(&entry.body),
                 );
-                body.y += 26.0;
-                body.h -= 26.0;
-                dialog_text(ui, v, body, &[], Some(&entry.body));
                 buttons.push((
                     id("OutboxBack"),
                     text::BACK_TO_REQUESTS,
@@ -916,36 +948,58 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                     );
                 } else {
                     v.modal_area = body;
-                    v.modal_height = ROW * a.entries.len() as f32;
+                    let labels: Vec<_> = a
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            let label = request_line(entry);
+                            let h = ui.p.paragraph_height_wrapped(
+                                Face::Ui,
+                                13.0,
+                                body.w - 39.0,
+                                &label,
+                                Wrap::Anywhere,
+                            );
+                            (label, h + 16.0)
+                        })
+                        .collect();
+                    v.modal_height = labels.iter().map(|(_, h)| h + 6.0).sum();
                     let off = v
                         .modal
                         .offset(ui.cx.anim(), "assist-modal", v.modal_height, body.h);
                     let old = ui.clip(body);
-                    for (i, entry) in a.entries.iter().enumerate() {
-                        let row = Rect::new(
-                            body.x,
-                            body.y + i as f32 * ROW - off,
-                            body.w - 13.0,
-                            BUTTON_H,
-                        );
-                        if let Some(hit) = within(row, body) {
-                            ui.button(
-                                Id("OutboxEntry", i as u32 + 1),
-                                hit,
-                                &format!(
-                                    "{} · {} · {} · {} bytes",
-                                    entry.time,
-                                    entry.service,
-                                    entry.model,
-                                    entry.body.len()
-                                ),
-                                Style::Standard,
-                                None,
-                                true,
+                    let first = ui.ctls.len();
+                    let mut y = body.y - off;
+                    for (i, (label, h)) in labels.iter().enumerate() {
+                        let row = Rect::new(body.x, y, body.w - 14.0, *h);
+                        let control = Id("OutboxEntry", i as u32 + 1);
+                        ui.reg(control, row, Role::Button, label, true);
+                        if within(row, body).is_some() {
+                            let fill = if ui.hot(control) {
+                                ui.pal.hover
+                            } else {
+                                ui.card_fill()
+                            };
+                            ui.p.frame(row, 4.0, fill, ui.pal.popup_line);
+                            ui.p.paragraph_wrapped(
+                                Face::Ui,
+                                13.0,
+                                row.x + 10.0,
+                                row.y + 8.0,
+                                row.w - 25.0,
+                                label,
+                                ui.pal.text,
+                                Wrap::Anywhere,
                             );
+                            ui.ring(control, row, 4.0);
                         }
+                        y += h + 6.0;
                     }
                     ui.p.restore(old);
+                    super::reveal_ringed(ui, first, body, off, &mut v.modal, v.modal_height);
+                    for ctl in &mut ui.ctls[first..] {
+                        ctl.rect = crate::ui::within(ctl.rect, body);
+                    }
                     bar(ui, Pane::AssistModal, body, v.modal_height, off);
                 }
                 buttons.push((
@@ -958,11 +1012,12 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
             }
         }
         Dialog::ClearOutbox => {
-            line(
+            dialog_text(
                 ui,
-                id("DialogText"),
-                Rect::new(body.x, body.y, body.w, 24.0),
-                text::CLEAR_OUTBOX_DETAIL,
+                v,
+                body,
+                &[(id("DialogText"), text::CLEAR_OUTBOX_DETAIL)],
+                None,
             );
             buttons.push((PRIMARY, text::CLEAR_OUTBOX, Style::Accent, None, true));
             close = text::CONSENT_NOT_NOW;
@@ -975,6 +1030,34 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         &buttons,
     );
     super::close_dialog(ui, o);
+}
+
+fn request_line(entry: &purge_assist::OutboxEntry) -> String {
+    let task = match entry.kind.as_str() {
+        "review" => "Review uncertain items",
+        "look" => "Suggest places to check",
+        "explain" => "Explain an item",
+        "ask" => "Question",
+        "models" => "Model discovery",
+        "bridge.view" => "Share a scan with an outside client",
+        _ => "Assistant request",
+    };
+    let local = crate::clock::outbox_time(&entry.time).unwrap_or_else(|| entry.time.clone());
+    let model = if entry.model.is_empty() {
+        ""
+    } else {
+        &entry.model
+    };
+    let model = if model.is_empty() {
+        String::new()
+    } else {
+        format!(" · {model}")
+    };
+    format!(
+        "{task} · Attempt recorded\n{local} · {}{model} · {} bytes",
+        entry.service,
+        entry.body.len()
+    )
 }
 
 fn dialog_text(

@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use purge_assist::{Assistant, Cancel, ClaudeRefusal, Failure, Outbox, OutboxEntry, Prepared};
+use purge_assist::{
+    Assistant, Cancel, ClaudeRefusal, Failure, Outbox, OutboxEntry, Prepared, Secret,
+};
 use purge_model::agent::{ProbeVerdict, plain_text};
 use purge_rpc::methods::{CandidateRow, CandidatesParams, PageLimit};
 use purge_ui_model::assist::{
@@ -33,6 +35,14 @@ pub enum Dialog {
     Preview {
         destination: Destination,
         body: String,
+        summary: PreviewSummary,
+    },
+    ProviderPicker,
+    ModelPicker,
+    LoadModels(Destination),
+    RemoveService {
+        endpoint: Endpoint,
+        active: bool,
     },
     Test {
         destination: Destination,
@@ -40,6 +50,14 @@ pub enum Dialog {
     },
     Outbox,
     ClearOutbox,
+}
+
+pub struct PreviewSummary {
+    pub task: String,
+    pub question: Option<String>,
+    pub included: String,
+    pub reach: Reach,
+    pub model: String,
 }
 
 pub struct Destination {
@@ -89,10 +107,35 @@ impl Dialog {
         match self {
             Self::Consent(destination)
             | Self::Preview { destination, .. }
+            | Self::LoadModels(destination)
             | Self::Test { destination, .. } => Some(destination),
             _ => None,
         }
     }
+}
+
+pub struct ServiceEditor {
+    pub settings: AssistSettings,
+    pub id: EndpointId,
+    pub remove_key: bool,
+}
+
+impl ServiceEditor {
+    pub fn endpoint(&self) -> &Endpoint {
+        self.settings
+            .endpoint(self.id)
+            .expect("the draft has an endpoint")
+    }
+}
+
+#[derive(Default)]
+pub enum Catalogue {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(Vec<String>),
+    ExecutableChecked,
+    Failed(String),
 }
 
 pub struct AssistantUi {
@@ -101,9 +144,14 @@ pub struct AssistantUi {
     pub open: bool,
     pub requests: VecDeque<AssistRequest>,
     pub dialog: Option<Dialog>,
-    pub editing: Option<EndpointId>,
-    pub service_menu: bool,
-    pub models: Vec<String>,
+    pub editor: Option<ServiceEditor>,
+    pub catalogue: Catalogue,
+    pub pending_settings: Option<AssistSettings>,
+    pub evidence_tab: bool,
+    pub item_question: Option<purge_rpc::methods::CandidateRef>,
+    pub program_question: bool,
+    pub program_preview: bool,
+    pub scan_opened: Option<String>,
     pub testing: bool,
     pub refreshing: bool,
     pub can_stop_probe: bool,
@@ -144,9 +192,14 @@ impl AssistantUi {
             open: false,
             requests: VecDeque::new(),
             dialog: None,
-            editing: None,
-            service_menu: false,
-            models: Vec::new(),
+            editor: None,
+            catalogue: Catalogue::Idle,
+            pending_settings: None,
+            evidence_tab: false,
+            item_question: None,
+            program_question: false,
+            program_preview: false,
+            scan_opened: None,
             testing: false,
             refreshing: false,
             can_stop_probe: false,
@@ -201,6 +254,7 @@ fn provider(
     sample: bool,
     outbox: Arc<Outbox>,
     listing: bool,
+    draft_key: Option<Secret>,
 ) -> Result<Assistant, Failure> {
     use purge_assist::{CliKind, FakeReply, FakeScript, ProviderConfig};
 
@@ -218,6 +272,9 @@ fn provider(
         Assistant::new(ProviderConfig::Fake(script), outbox)?
     } else {
         let key = || -> Result<_, Failure> {
+            if let Some(key) = draft_key {
+                return Ok(Some(key));
+            }
             if endpoint.has_key {
                 // A missing saved key is a failure, including for services with optional keys.
                 return purge_assist::read_key(&credential(endpoint))
@@ -233,7 +290,7 @@ fn provider(
                 .parse::<purge_assist::Endpoint>()
                 .map_err(|e| Failure::Config(e.to_string()))
         };
-        let model = if listing && endpoint.model.is_empty() {
+        let model = if listing && !endpoint.kind.is_cli() {
             "choose-after-listing".to_owned()
         } else {
             endpoint.model.clone()
@@ -321,11 +378,19 @@ pub(super) struct Work {
     rows: Vec<CandidateRow>,
     draft: Option<Draft>,
     flight: Option<Flight>,
+    catalogue: Option<CatalogueFlight>,
     tx: Sender<(CallId, Completed)>,
     rx: Receiver<(CallId, Completed)>,
     wake: Wake,
     outside: outside::Outside,
     queued_probes: Option<QueuedProbes>,
+}
+
+struct CatalogueFlight {
+    cancel: Cancel,
+    result: Receiver<Result<Vec<String>, Failure>>,
+    address: String,
+    cli: bool,
 }
 
 struct QueuedProbes {
@@ -342,6 +407,7 @@ impl Work {
             rows: Vec::new(),
             draft: None,
             flight: None,
+            catalogue: None,
             tx,
             rx,
             wake,
@@ -354,10 +420,16 @@ impl Work {
 impl Drop for Work {
     fn drop(&mut self) {
         self.cancel();
+        self.cancel_catalogue();
     }
 }
 
 impl Work {
+    fn cancel_catalogue(&mut self) {
+        if let Some(flight) = self.catalogue.take() {
+            flight.cancel.cancel();
+        }
+    }
     fn cancel(&mut self) {
         if let Some(flight) = self.flight.take() {
             flight.cancel.cancel();
@@ -506,6 +578,11 @@ impl Link {
                 self.assist.cancel();
             }
             a.open = false;
+            a.evidence_tab = false;
+            a.item_question = None;
+            a.program_question = false;
+            a.program_preview = false;
+            a.scan_opened = scan.map(|_| crate::clock::now().today().d_mmm_hh_mm());
             a.requests.clear();
             a.probe_lines.clear();
             if matches!(a.dialog, Some(Dialog::Preview { .. })) {
@@ -552,8 +629,7 @@ impl Link {
                 Completed::Test(result) => {
                     a.testing = false;
                     match result {
-                        Ok((millis, models)) => {
-                            a.models = models;
+                        Ok((millis, _)) => {
                             a.message = Some(text::test_answered(millis));
                         }
                         Err(error) => {
@@ -563,6 +639,41 @@ impl Link {
                 }
             }
             changed = true;
+        }
+        if let Some(flight) = &self.assist.catalogue {
+            use std::sync::mpsc::TryRecvError;
+            let result = match flight.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(Failure::Cancelled)),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                a.catalogue = match result {
+                    Ok(_) if flight.cli => Catalogue::ExecutableChecked,
+                    Ok(mut models) => {
+                        models.retain(|model| {
+                            !model.is_empty()
+                                && model.chars().count() <= purge_model::MAX_MODEL_CHARS
+                                && !model.chars().any(|c| {
+                                    c.is_whitespace() || purge_model::agent::is_hidden_char(c)
+                                })
+                        });
+                        models.sort_unstable();
+                        models.dedup();
+                        Catalogue::Loaded(models)
+                    }
+                    Err(Failure::TimedOut) => Catalogue::Failed(format!(
+                        "Model discovery timed out at {}. Retry or enter a model ID.",
+                        flight.address
+                    )),
+                    Err(error) => Catalogue::Failed(
+                        pane_failure(error, &flight.address)
+                            .map_or_else(|| "Model discovery stopped.".into(), |e| e.text()),
+                    ),
+                };
+                self.assist.catalogue = None;
+                changed = true;
+            }
         }
         changed |= self.pump_outside(model);
         while let Some(request) = model.assist.requests.pop_front() {
@@ -597,39 +708,40 @@ impl Link {
                 }
             }
             AssistRequest::Prepare { task } => {
-                let draft =
-                    (|| {
-                        let ready = a.ready().ok_or_else(|| {
-                            Failure::Config("Choose a service in Settings.".into())
-                        })?;
-                        let endpoint = ready.endpoint.as_ref().ok_or_else(|| {
-                            Failure::Config("Choose a service in Settings.".into())
-                        })?;
-                        let outbox = a.outbox.clone().ok_or_else(|| {
-                            Failure::Outbox("Local AppData is unavailable".into())
-                        })?;
-                        let assistant = provider(endpoint, ready.reach, a.sample, outbox, false)?;
-                        let view = &a
-                            .pane
-                            .view()
-                            .ok_or_else(|| Failure::BadView("the scan changed".into()))?
-                            .view;
-                        let job = match &task {
-                            Task::Review => purge_assist::Task::Review,
-                            Task::Look => purge_assist::Task::Look,
-                            Task::Explain { id } => purge_assist::Task::Explain { id: *id },
-                            Task::Ask { question } => purge_assist::Task::Ask {
-                                question: question.clone(),
-                            },
-                        };
-                        let prepared = assistant.prepare(&job, view)?;
-                        Ok::<_, Failure>(Draft {
-                            assistant,
-                            prepared,
-                            ready,
-                            task,
-                        })
-                    })();
+                let draft = (|| {
+                    let ready = a
+                        .ready()
+                        .ok_or_else(|| Failure::Config("Choose a service in Settings.".into()))?;
+                    let endpoint = ready
+                        .endpoint
+                        .as_ref()
+                        .ok_or_else(|| Failure::Config("Choose a service in Settings.".into()))?;
+                    let outbox = a
+                        .outbox
+                        .clone()
+                        .ok_or_else(|| Failure::Outbox("Local AppData is unavailable".into()))?;
+                    let assistant = provider(endpoint, ready.reach, a.sample, outbox, false, None)?;
+                    let view = &a
+                        .pane
+                        .view()
+                        .ok_or_else(|| Failure::BadView("the scan changed".into()))?
+                        .view;
+                    let job = match &task {
+                        Task::Review => purge_assist::Task::Review,
+                        Task::Look => purge_assist::Task::Look,
+                        Task::Explain { id } => purge_assist::Task::Explain { id: *id },
+                        Task::Ask { question } => purge_assist::Task::Ask {
+                            question: question.clone(),
+                        },
+                    };
+                    let prepared = assistant.prepare(&job, view)?;
+                    Ok::<_, Failure>(Draft {
+                        assistant,
+                        prepared,
+                        ready,
+                        task,
+                    })
+                })();
                 match draft {
                     Ok(draft) => {
                         a.requests
@@ -645,13 +757,40 @@ impl Link {
             AssistRequest::ShowPreview { text } => {
                 if let Some(draft) = &self.assist.draft
                     && let Some(endpoint) = &draft.ready.endpoint
+                    && let Some(view) = a.pane.view()
                 {
+                    let task = match draft.prepared.task() {
+                        purge_assist::Task::Review => "Review uncertain items".into(),
+                        purge_assist::Task::Look => "Suggest places to check".into(),
+                        purge_assist::Task::Explain { id } => view.view.item(*id).map_or_else(
+                            || "Explain an item · shares this scan".into(),
+                            |item| format!("Explain {} · shares this scan", item.place.render()),
+                        ),
+                        purge_assist::Task::Ask { .. } => "Question · shares this scan".into(),
+                    };
+                    let question = match draft.prepared.task() {
+                        purge_assist::Task::Ask { question } => Some(question.clone()),
+                        _ => None,
+                    };
                     a.dialog = Some(Dialog::Preview {
                         destination: Destination::new(
                             endpoint,
                             (!a.sample).then_some(draft.prepared.service()),
                         ),
                         body: text,
+                        summary: PreviewSummary {
+                            task,
+                            question,
+                            included: format!(
+                                "{} · {} candidate records · {} protected records · {} omitted",
+                                view.view.app.name,
+                                view.view.items.len(),
+                                view.view.kept.len(),
+                                view.view.omitted
+                            ),
+                            reach: draft.ready.reach,
+                            model: draft.prepared.model().to_owned(),
+                        },
                     });
                 }
             }
@@ -966,6 +1105,68 @@ impl Link {
         self.assist.draft = None;
     }
 
+    pub(crate) fn cancel_catalogue(&mut self) {
+        self.assist.cancel_catalogue();
+    }
+
+    pub(crate) fn load_catalogue(
+        &mut self,
+        a: &mut AssistantUi,
+        endpoint: Endpoint,
+        key: Option<Secret>,
+    ) {
+        self.assist.cancel_catalogue();
+        if self.assist.flight.is_some() {
+            a.catalogue = Catalogue::Failed(
+                "Wait for the current assistant request to finish, then retry.".into(),
+            );
+            return;
+        }
+        let Some(outbox) = a.outbox.clone() else {
+            a.catalogue = Catalogue::Failed(text::FAILED_OUTBOX.into());
+            return;
+        };
+        let (tx, result) = channel();
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let wake = self.assist.wake.clone();
+        let address = endpoint.address.clone();
+        let cli = endpoint.kind.is_cli();
+        let sample = a.sample || self.scripted;
+        let thread = std::thread::Builder::new()
+            .name("purge-model-catalogue".into())
+            .spawn(move || {
+                let models = if sample {
+                    match endpoint.address.as_str() {
+                        "http://127.0.0.1:11435" => Err(Failure::TimedOut),
+                        "http://127.0.0.1:11436" => Ok(Vec::new()),
+                        _ => Ok(vec!["llama3".into(), "qwen2.5".into()]),
+                    }
+                } else {
+                    provider(&endpoint, endpoint.reach(), false, outbox, true, key).and_then(
+                        |assistant| {
+                            assistant
+                                .with_time_limit(std::time::Duration::from_secs(12))
+                                .models(&stop)
+                        },
+                    )
+                };
+                let _ = tx.send(models);
+                wake();
+            });
+        if thread.is_ok() {
+            self.assist.catalogue = Some(CatalogueFlight {
+                cancel,
+                result,
+                address,
+                cli,
+            });
+            a.catalogue = Catalogue::Loading;
+        } else {
+            a.catalogue = Catalogue::Failed("Purge could not start model discovery.".into());
+        }
+    }
+
     pub(crate) fn stop_assist_test(&mut self, a: &mut AssistantUi) {
         if self.assist.flight.as_ref().is_some_and(|f| f.test) {
             self.assist.cancel();
@@ -974,7 +1175,10 @@ impl Link {
     }
 
     pub(crate) fn start_assist_test(&mut self, a: &mut AssistantUi, ready: Ready) {
-        if self.assist.flight.is_some() || test_ready(&a.settings).as_ref() != Some(&ready) {
+        if self.assist.flight.is_some()
+            || self.assist.catalogue.is_some()
+            || test_ready(&a.settings).as_ref() != Some(&ready)
+        {
             return;
         }
         let Some(endpoint) = &ready.endpoint else {
@@ -985,7 +1189,15 @@ impl Link {
             return;
         };
         let address = endpoint.address.clone();
-        let start = provider(endpoint, ready.reach, a.sample, outbox, true).and_then(|assistant| {
+        let start = provider(
+            endpoint,
+            ready.reach,
+            a.sample || self.scripted,
+            outbox,
+            true,
+            None,
+        )
+        .and_then(|assistant| {
             self.assist
                 .spawn(ready, assistant.service(), true, move |cancel| {
                     let started = std::time::Instant::now();
@@ -1000,7 +1212,6 @@ impl Link {
             Ok(()) => {
                 a.testing = true;
                 a.message = None;
-                a.models.clear();
             }
             Err(e) => a.message = pane_failure(e, &address).map(|e| e.text()),
         }
@@ -1262,6 +1473,13 @@ mod tests {
         ui.dialog = Some(Dialog::Preview {
             destination: Destination::new(endpoint, Some(&endpoint.consent_key())),
             body: "example body".into(),
+            summary: PreviewSummary {
+                task: "Review uncertain items".into(),
+                question: None,
+                included: "Example scan".into(),
+                reach: Reach::Online,
+                model: "example-model".into(),
+            },
         });
         assert_eq!(
             crate::screens::assist::dialog_title(&ui),

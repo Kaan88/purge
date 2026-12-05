@@ -221,6 +221,31 @@ impl Endpoint {
     pub fn address_problem(&self) -> Option<&'static str> {
         address_problem(self.kind, &self.address)
     }
+
+    /// Why the selected model cannot be used with this service.
+    pub fn model_problem(&self) -> Option<&'static str> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            return (!self.kind.is_cli()).then_some("Enter a model ID or load models.");
+        }
+        if model.chars().count() > purge_model::MAX_MODEL_CHARS
+            || model.starts_with('-')
+            || model
+                .chars()
+                .any(|c| c.is_whitespace() || purge_model::agent::is_hidden_char(c))
+        {
+            return Some("Enter a model ID without spaces or a leading dash.");
+        }
+        if self.kind == ProviderKind::Ollama
+            && model.rsplit_once(':').is_some_and(|(_, tag)| {
+                let tag = tag.to_ascii_lowercase();
+                tag == "cloud" || tag.ends_with("-cloud")
+            })
+        {
+            return Some("Choose an Ollama model that runs on this PC.");
+        }
+        None
+    }
 }
 
 /// The address in one spelling: lower-case scheme and host, no trailing `/`.
@@ -320,6 +345,9 @@ pub fn address_problem(kind: ProviderKind, address: &str) -> Option<&'static str
     if plain && !is_local_address(address) {
         return Some(text::ADDRESS_PLAIN_ONLINE);
     }
+    if kind == ProviderKind::Ollama && !is_local_address(address) {
+        return Some("Use a loopback address for Ollama's native API.");
+    }
     None
 }
 
@@ -418,6 +446,11 @@ impl AssistSettings {
     pub fn has_consent(&self, id: EndpointId) -> bool {
         self.endpoint(id)
             .is_some_and(|e| e.reach() == Reach::ThisPc || self.consents.contains(&e.consent_key()))
+    }
+
+    /// Require a fresh grant when an editor changes a service to this destination.
+    pub fn revoke_consent(&mut self, endpoint: &Endpoint) {
+        self.consents.remove(&endpoint.consent_key());
     }
 
     /// Whether the consent dialog is up.
@@ -534,13 +567,15 @@ impl AssistSettings {
             return vec![SettingsEffect::Save];
         }
         *e = changed;
-        self.consents.remove(&old);
         if e.has_key {
             e.has_key = false;
             out.push(SettingsEffect::RemoveKey(id));
         }
         if in_use {
             self.mode = AssistMode::Off;
+        }
+        if !self.endpoints.iter().any(|e| e.consent_key() == old) {
+            self.consents.remove(&old);
         }
         out.push(SettingsEffect::Save);
         out
@@ -600,7 +635,10 @@ impl AssistSettings {
             return Vec::new();
         };
         let e = self.endpoints.remove(i);
-        self.consents.remove(&e.consent_key());
+        let key = e.consent_key();
+        if !self.endpoints.iter().any(|e| e.consent_key() == key) {
+            self.consents.remove(&key);
+        }
         let mut out = Vec::new();
         if e.has_key {
             out.push(SettingsEffect::RemoveKey(id));
@@ -735,7 +773,7 @@ impl AssistSettings {
                     && e.address_problem().is_none()
                     && self.has_consent(e.id)
                     && key_ok
-                    && (e.kind.is_cli() || !e.model.trim().is_empty());
+                    && e.model_problem().is_none();
                 ok.then(|| Ready {
                     endpoint: Some(e.clone()),
                     reach,

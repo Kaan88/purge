@@ -342,9 +342,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     if search_live(m, v) {
         v.search_input.draw_menu(ui.p, &pal, window);
     }
-    if !v.dialog_opened && !v.title_search.widget.is_open() && v.dds.open().is_none() {
+    if !v.title_search.widget.is_open() && v.dds.open().is_none() && v.menu.is_none() {
         for edit in &mut v.assist.edits {
-            if edit.area.is_some() {
+            if edit.area.is_some()
+                && (!v.dialog_opened || edit.id == assist::PICKER && !m.flow.dialog_open())
+            {
                 edit.input.draw_menu(ui.p, &pal, window);
             }
         }

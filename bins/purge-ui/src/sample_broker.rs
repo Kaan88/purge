@@ -651,8 +651,8 @@ impl SampleBroker {
     }
 
     fn agent_answer(&self, request: &PipeCall) -> Result<Answer, ClientError> {
+        use purge_model::CandidateId;
         use purge_model::agent::{ProbeVerdict, RuleId, UntrustedString};
-        use purge_model::{AdviceVerdict, CandidateId};
 
         let scan: ScanId = decode(fixture("scan")["scan_id"].clone())?;
         let mut state = self.lock();
@@ -686,7 +686,15 @@ impl SampleBroker {
                     .ok_or_else(|| runtime("There is no second sample item.", None))?;
                 let first: CandidateRow = decode(first.clone())?;
                 let second: CandidateRow = decode(second.clone())?;
-                purge_client::sample::agent_view(scan, rev, &first, &second).map(Answer::AgentView)
+                purge_client::sample::agent_view(
+                    scan,
+                    rev,
+                    &state.program.name,
+                    state.items.len().saturating_sub(2),
+                    &first,
+                    &second,
+                )
+                .map(Answer::AgentView)
             }
             PipeCall::AgentAnnotate(p) => {
                 let mut answer = AnnotateResult {
@@ -696,24 +704,12 @@ impl SampleBroker {
                     changed: Vec::new(),
                 };
                 for advice in p.advice.as_slice() {
-                    if let Some(row) = state
+                    if state
                         .items
-                        .iter_mut()
-                        .find(|row| row["candidate_id"] == advice.id.to_string())
+                        .iter()
+                        .any(|row| row["candidate_id"] == advice.id.to_string())
                     {
                         answer.applied.push(advice.id);
-                        if advice.verdict == AdviceVerdict::Windows {
-                            let lower = match row["band"].as_str() {
-                                Some("Safe") => Some("Likely"),
-                                Some("Likely") => Some("Weak"),
-                                _ => None,
-                            };
-                            if let Some(lower) = lower {
-                                row["band"] = json!(lower);
-                                row["preselected"] = json!(false);
-                                answer.changed.push(advice.id);
-                            }
-                        }
                     } else {
                         answer.dropped.push(Dropped {
                             id: advice.id,
