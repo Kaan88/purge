@@ -396,14 +396,12 @@ fn serve(
         }
         let writer_pipe = writer.get_mut();
         writer_pipe.gate = None;
-        if let Some((authority, deadline)) = &delivery
-            && response.body.is_ok()
-        {
+        if let Some((authority, deadline)) = &delivery {
             if let Some(authority) = authority
                 && writer_pipe.permits(&authority.valid, *deadline)
             {
                 writer_pipe.gate = Some((authority.valid.clone(), *deadline));
-            } else {
+            } else if authority.is_some() || response.body.is_ok() {
                 response.body = Err(ErrorObject::runtime(BRIDGE_OFF));
             }
         }
@@ -587,23 +585,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn revoked_authorization_blocks_a_data_reply_even_without_an_audit_receipt() {
+    fn revoked_authorization_blocks_scan_replies_and_errors_without_an_audit_receipt() {
         let profile = Profile::new();
         let host = profile.host();
         let mut mcp = McpSession::start(&profile);
-        mcp.tool(1, "list_scans", json!({}));
-        let request = host.requests.recv_timeout(WAIT).unwrap();
-        request.respond_audited(
+        let replies = [
             Ok(json!({"scans": []})),
-            Some(AuthorizedReply {
-                lease: None,
-                audit: None,
-                valid: Arc::new(AtomicBool::new(false)),
-            }),
-        );
-        let reply = mcp.reply();
-        assert_eq!(reply["result"]["isError"], true);
-        assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+            Err(ErrorObject::runtime("scan-specific failure")),
+        ];
+        for (id, response) in (1..).zip(replies) {
+            mcp.tool(id, "list_scans", json!({}));
+            let request = host.requests.recv_timeout(WAIT).unwrap();
+            request.respond_audited(
+                response,
+                Some(AuthorizedReply {
+                    lease: None,
+                    audit: None,
+                    valid: Arc::new(AtomicBool::new(false)),
+                }),
+            );
+            let reply = mcp.reply();
+            assert_eq!(reply["result"]["isError"], true);
+            assert_eq!(reply["result"]["content"][0]["text"], BRIDGE_OFF);
+        }
     }
 
     #[test]

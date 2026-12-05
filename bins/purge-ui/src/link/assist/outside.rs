@@ -52,6 +52,7 @@ enum AuditNext {
     Route,
     View(Box<Result<Answer, ClientError>>),
     Consent(bool),
+    Error(ErrorObject),
     Apply(ShareScope),
     Reply {
         value: serde_json::Value,
@@ -87,9 +88,9 @@ struct AuditFlight {
 
 enum AuditResume {
     Finished,
-    Route(Request, Option<std::fs::File>),
-    View(Box<Result<Answer, ClientError>>, Option<std::fs::File>),
-    Consent(bool, Option<std::fs::File>),
+    Route(Request, AuthorizedReply),
+    View(Box<Result<Answer, ClientError>>, AuthorizedReply),
+    Consent(bool, AuthorizedReply),
     Apply(ShareScope, AuthorizedAudit),
 }
 
@@ -180,6 +181,22 @@ impl Outside {
 
     fn finish(&mut self, body: Reply) {
         self.finish_audited(body, None);
+    }
+
+    fn authority(
+        &mut self,
+        lease: Option<std::fs::File>,
+        audit: Option<TransportAudit>,
+    ) -> AuthorizedReply {
+        let valid = self
+            .valid
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)))
+            .clone();
+        AuthorizedReply {
+            lease,
+            audit,
+            valid,
+        }
     }
 
     fn finish_audited(&mut self, body: Reply, authority: Option<AuthorizedReply>) {
@@ -310,7 +327,7 @@ impl Outside {
                 BridgeCall::BridgeAnnotate(_) | BridgeCall::BridgeProbesSubmit(_)
             )
         }) {
-            self.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            self.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
         }
     }
 
@@ -319,7 +336,7 @@ impl Outside {
         self.authority_revision = None;
         self.declined = false;
         self.grant = None;
-        self.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+        self.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
         if matches!(a.dialog, Some(Dialog::ShareScan { .. })) {
             a.dialog = None;
         }
@@ -334,7 +351,7 @@ impl Outside {
         if self.pending.as_ref().is_some_and(|request| {
             Some(request.connection) != connection || !request.current_at(now)
         }) {
-            self.finish(Err(ErrorObject::runtime(CONSENT)));
+            self.finish(Err(ErrorObject::runtime(BRIDGE_OFF)));
         }
         if self.pending.is_none() && matches!(a.dialog, Some(Dialog::ShareScan { .. })) {
             a.dialog = None;
@@ -415,8 +432,8 @@ impl Outside {
     ) {
         let value = match reply {
             Ok(value) => value,
-            Err(_) => {
-                self.finish(reply);
+            Err(error) => {
+                self.reply_error(a, error);
                 return;
             }
         };
@@ -432,10 +449,16 @@ impl Outside {
     fn outcome(&mut self, a: &AssistantUi, reply: Reply) {
         match reply {
             Ok(value) => self.send_reply(a, Ok(value), self.proposal, ReplyKind::Applied),
-            Err(_) => {
+            Err(error) => {
                 self.complete_intent(Delivery::Failed);
-                self.finish(reply);
+                self.reply_error(a, error);
             }
+        }
+    }
+
+    fn reply_error(&mut self, a: &AssistantUi, error: ErrorObject) {
+        if self.pending.is_some() {
+            self.start_check(a, AuditNext::Error(error), None);
         }
     }
 
@@ -497,20 +520,34 @@ impl Outside {
         };
         match step {
             AuditNext::Route => {
+                let authority = self.authority(authorization.lease, None);
                 return self
                     .pending
                     .take()
-                    .map(|request| AuditResume::Route(request, authorization.lease));
+                    .map(|request| AuditResume::Route(request, authority));
             }
-            AuditNext::View(view) => return Some(AuditResume::View(view, authorization.lease)),
+            AuditNext::View(view) => {
+                return Some(AuditResume::View(
+                    view,
+                    self.authority(authorization.lease, None),
+                ));
+            }
             AuditNext::Consent(allow) => {
-                return Some(AuditResume::Consent(allow, authorization.lease));
+                return Some(AuditResume::Consent(
+                    allow,
+                    self.authority(authorization.lease, None),
+                ));
+            }
+            AuditNext::Error(error) => {
+                let authority = self.authority(authorization.lease, None);
+                self.finish_audited(Err(error), Some(authority));
             }
             AuditNext::Apply(scope) if self.grant == Some(scope) && exact(scope) => {
                 if authorization.receipt.is_some() {
                     return Some(AuditResume::Apply(scope, authorization));
                 }
-                self.finish(Err(audit_error(AuditError::Storage)));
+                let authority = self.authority(authorization.lease, None);
+                self.finish_audited(Err(audit_error(AuditError::Storage)), Some(authority));
             }
             AuditNext::Reply {
                 mut value,
@@ -527,27 +564,21 @@ impl Outside {
                         value["audit_warning"] =
                             purge_ui_model::assist::text::PROPOSAL_AUDIT_FAILED.into();
                     } else {
-                        self.finish(Err(audit_error(AuditError::Storage)));
+                        let authority = self.authority(authorization.lease, None);
+                        self.finish_audited(Err(audit_error(AuditError::Storage)), Some(authority));
                         return Some(AuditResume::Finished);
                     }
                 }
                 if kind == ReplyKind::Share {
                     self.grant = scope;
                 }
-                let valid = self
-                    .valid
-                    .get_or_insert_with(|| Arc::new(AtomicBool::new(true)))
-                    .clone();
-                self.finish_audited(
-                    Ok(value),
-                    Some(AuthorizedReply {
-                        lease: authorization.lease,
-                        audit: authorization.receipt,
-                        valid,
-                    }),
-                );
+                let authority = self.authority(authorization.lease, authorization.receipt);
+                self.finish_audited(Ok(value), Some(authority));
             }
-            _ => self.finish(Err(ErrorObject::runtime(STALE))),
+            _ => {
+                let authority = self.authority(authorization.lease, None);
+                self.finish_audited(Err(ErrorObject::runtime(STALE)), Some(authority));
+            }
         }
         Some(AuditResume::Finished)
     }
@@ -578,7 +609,7 @@ impl Outside {
                 Ok(Answer::AgentAnnotated(result)),
             ) => {
                 let Some(view) = a.pane.view() else {
-                    self.finish(Err(ErrorObject::runtime(STALE)));
+                    self.outcome(a, Err(ErrorObject::runtime(STALE)));
                     return;
                 };
                 let refs = &view.refs;
@@ -673,9 +704,15 @@ impl Link {
         outside.on_revision(a.pane.view().map(|view| view.view.rev));
         if let Some(resume) = outside.poll_audit(a, self.assist.scan) {
             match resume {
-                AuditResume::Route(request, _lease) => self.route_outside_request(model, request),
-                AuditResume::View(view, _lease) => self.route_outside_view(model, *view),
-                AuditResume::Consent(allow, _lease) => self.route_outside_consent(model, allow),
+                AuditResume::Route(request, authority) => {
+                    self.route_outside_request(model, request, Some(authority))
+                }
+                AuditResume::View(view, authority) => {
+                    self.route_outside_view(model, *view, Some(authority))
+                }
+                AuditResume::Consent(allow, authority) => {
+                    self.route_outside_consent(model, allow, Some(authority))
+                }
                 AuditResume::Apply(scope, receipt) => {
                     self.apply_outside_proposal(model, scope, receipt)
                 }
@@ -695,7 +732,7 @@ impl Link {
     fn outside_request(&mut self, model: &mut Model, request: Request) {
         let a = &model.assist;
         if a.persisted.is_none() {
-            self.route_outside_request(model, request);
+            self.route_outside_request(model, request, None);
         } else if !ready(a) || self.assist.outside.pending.is_some() {
             request.respond(Err(ErrorObject::runtime(BRIDGE_OFF)));
         } else {
@@ -705,7 +742,12 @@ impl Link {
         }
     }
 
-    fn route_outside_request(&mut self, model: &mut Model, request: Request) {
+    fn route_outside_request(
+        &mut self,
+        model: &mut Model,
+        request: Request,
+        authority: Option<AuthorizedReply>,
+    ) {
         let a = &mut model.assist;
         if !ready(a) {
             request.respond(Err(ErrorObject::runtime(BRIDGE_OFF)));
@@ -715,15 +757,18 @@ impl Link {
             let now = Instant::now();
             let last = &mut self.assist.outside.last_list;
             if last.is_some_and(|at| now.saturating_duration_since(at) < LIST_INTERVAL) {
-                request.respond(Err(ErrorObject::runtime(
-                    "Wait a moment before listing scans again.",
-                )));
+                request.respond_audited(
+                    Err(ErrorObject::runtime(
+                        "Wait a moment before listing scans again.",
+                    )),
+                    authority,
+                );
                 return;
             }
             *last = Some(now);
         }
         if self.assist.broker.is_some() || self.assist.outside.pending.is_some() {
-            request.respond(Err(ErrorObject::runtime(BUSY)));
+            request.respond_audited(Err(ErrorObject::runtime(BUSY)), authority);
             return;
         }
         let Some(scan @ (scan_id, _)) = self.assist.scan else {
@@ -737,7 +782,7 @@ impl Link {
                     ReplyKind::List,
                 );
             } else {
-                request.respond(Err(ErrorObject::runtime(SCAN_GONE)));
+                request.respond_audited(Err(ErrorObject::runtime(SCAN_GONE)), authority);
             }
             return;
         };
@@ -751,16 +796,18 @@ impl Link {
         if matches!(&request.call, BridgeCall::BridgeView(p) if p.scan_id == scan_id || p.scan_id == AVAILABLE_SCAN)
             && let Err(message) = self.assist.outside.may_ask(Instant::now())
         {
-            request.respond(Err(ErrorObject::runtime(message)));
+            request.respond_audited(Err(ErrorObject::runtime(message)), authority);
             return;
         }
         let call = match &request.call {
-            BridgeCall::BridgeScans(_) => return self.fetch_outside_view(request, scan_id),
+            BridgeCall::BridgeScans(_) => {
+                return self.fetch_outside_view(request, scan_id, authority);
+            }
             BridgeCall::BridgeView(p) if p.scan_id == scan_id || p.scan_id == AVAILABLE_SCAN => {
                 if a.dialog.is_some() || model.flow.dialog_open() {
-                    request.respond(Err(ErrorObject::runtime(BUSY)));
+                    request.respond_audited(Err(ErrorObject::runtime(BUSY)), authority);
                 } else {
-                    self.fetch_outside_view(request, scan_id);
+                    self.fetch_outside_view(request, scan_id, authority);
                 }
                 return;
             }
@@ -768,14 +815,14 @@ impl Link {
             BridgeCall::BridgeProbesSubmit(p) => (p.scan_id, p.rev),
             BridgeCall::BridgeFlag(p) => (p.scan_id, p.rev),
             _ => {
-                request.respond(Err(ErrorObject::runtime(SCAN_GONE)));
+                request.respond_audited(Err(ErrorObject::runtime(SCAN_GONE)), authority);
                 return;
             }
         };
         let outside = &self.assist.outside;
         let view = a.pane.view();
         if call.0 != scan_id {
-            request.respond(Err(ErrorObject::runtime(SCAN_GONE)));
+            request.respond_audited(Err(ErrorObject::runtime(SCAN_GONE)), authority);
         } else if let Err(message) = outside.check_proposal(
             ShareScope {
                 connection: request.connection,
@@ -784,10 +831,10 @@ impl Link {
             },
             view.map(|v| v.view.rev),
         ) {
-            request.respond(Err(ErrorObject::runtime(message)));
+            request.respond_audited(Err(ErrorObject::runtime(message)), authority);
         } else {
             let Some((kind, body)) = proposal_intent(&request.call) else {
-                request.respond(Err(ErrorObject::runtime(CONSENT)));
+                request.respond_audited(Err(ErrorObject::runtime(CONSENT)), authority);
                 return;
             };
             let scope = ShareScope {
@@ -811,7 +858,8 @@ impl Link {
         let scan_id = scope.scan.0;
         let outside = &mut self.assist.outside;
         let (Some(view), Some(request)) = (a.pane.view(), outside.pending.as_ref()) else {
-            outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            let reply = outside.authority(authority.lease.take(), None);
+            outside.finish_audited(Err(ErrorObject::runtime(SCAN_GONE)), Some(reply));
             return;
         };
         outside.proposal = Some(scope);
@@ -888,16 +936,25 @@ impl Link {
                     }),
                 );
             } else if requests.is_empty() {
-                outside.finish(Err(ErrorObject::runtime(
-                    "Purge did not accept a proposal for this leftover list.",
-                )));
+                let reply = outside.authority(authority.lease.take(), None);
+                outside.finish_audited(
+                    Err(ErrorObject::runtime(
+                        "Purge did not accept a proposal for this leftover list.",
+                    )),
+                    Some(reply),
+                );
             } else {
                 a.requests.extend(requests);
             }
         }
     }
 
-    fn fetch_outside_view(&mut self, request: Request, scan_id: ScanId) {
+    fn fetch_outside_view(
+        &mut self,
+        request: Request,
+        scan_id: ScanId,
+        authority: Option<AuthorizedReply>,
+    ) {
         if self.assist_call(
             PipeCall::AgentView(AgentViewParams { scan_id }),
             BrokerWork::OutsideView,
@@ -905,7 +962,7 @@ impl Link {
             self.assist.outside.pending = Some(request);
             self.assist.outside.awaiting_view = true;
         } else {
-            request.respond(Err(ErrorObject::runtime(BUSY)));
+            request.respond_audited(Err(ErrorObject::runtime(BUSY)), authority);
         }
     }
 
@@ -922,11 +979,16 @@ impl Link {
                 .outside
                 .start_check(&model.assist, AuditNext::View(Box::new(result)), None);
         } else {
-            self.route_outside_view(model, result);
+            self.route_outside_view(model, result, None);
         }
     }
 
-    fn route_outside_view(&mut self, model: &mut Model, result: Result<Answer, ClientError>) {
+    fn route_outside_view(
+        &mut self,
+        model: &mut Model,
+        result: Result<Answer, ClientError>,
+        authority: Option<AuthorizedReply>,
+    ) {
         let a = &mut model.assist;
         let outside = &mut self.assist.outside;
         let Some(request) = outside.pending.as_ref() else {
@@ -938,11 +1000,11 @@ impl Link {
         }
         let (Some(scan @ (scan_id, _)), Ok(Answer::AgentView(view))) = (self.assist.scan, result)
         else {
-            outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            outside.finish_audited(Err(ErrorObject::runtime(SCAN_GONE)), authority);
             return;
         };
         if view.view.scan_id != scan_id.to_string() || view.view.validate().is_err() {
-            outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+            outside.finish_audited(Err(ErrorObject::runtime(SCAN_GONE)), authority);
             return;
         }
         let scope = ShareScope {
@@ -969,20 +1031,23 @@ impl Link {
                     ReplyKind::List,
                 );
             } else {
-                outside.finish(Err(ErrorObject::runtime(STALE)));
+                outside.finish_audited(Err(ErrorObject::runtime(STALE)), authority);
             }
         } else {
             let app = view.view.app.name.text.clone();
             let Ok(payload) = encoded(&view.view) else {
-                outside.finish(Err(ErrorObject::protocol(
-                    INTERNAL_ERROR,
-                    "Could not encode the shared scan",
-                )));
+                outside.finish_audited(
+                    Err(ErrorObject::protocol(
+                        INTERNAL_ERROR,
+                        "Could not encode the shared scan",
+                    )),
+                    authority,
+                );
                 return;
             };
             let body: std::sync::Arc<str> = payload.to_string().into();
             if !a.pane.set_outside_view(view) {
-                outside.finish(Err(ErrorObject::runtime(SCAN_GONE)));
+                outside.finish_audited(Err(ErrorObject::runtime(SCAN_GONE)), authority);
             } else if outside.grant == Some(scope) {
                 outside.share(
                     a,
@@ -993,7 +1058,7 @@ impl Link {
                     },
                 );
             } else if let Err(message) = outside.may_ask(Instant::now()) {
-                outside.finish(Err(ErrorObject::runtime(message)));
+                outside.finish_audited(Err(ErrorObject::runtime(message)), authority);
             } else if a.dialog.is_none() && !model.flow.dialog_open() {
                 outside.last_prompt = Some(Instant::now());
                 outside.preview = Some(ShareDraft {
@@ -1007,7 +1072,7 @@ impl Link {
                     opened: Default::default(),
                 });
             } else {
-                outside.finish(Err(ErrorObject::runtime(BUSY)));
+                outside.finish_audited(Err(ErrorObject::runtime(BUSY)), authority);
             }
         }
     }
@@ -1018,11 +1083,16 @@ impl Link {
                 .outside
                 .start_check(&model.assist, AuditNext::Consent(allow), None);
         } else {
-            self.route_outside_consent(model, allow);
+            self.route_outside_consent(model, allow, None);
         }
     }
 
-    fn route_outside_consent(&mut self, model: &mut Model, allow: bool) {
+    fn route_outside_consent(
+        &mut self,
+        model: &mut Model,
+        allow: bool,
+        authority: Option<AuthorizedReply>,
+    ) {
         let scan = model
             .flow
             .leftovers
@@ -1037,6 +1107,7 @@ impl Link {
             allow,
             current && self.assist.scan == scan,
             scan,
+            authority,
         );
     }
 }
@@ -1048,10 +1119,11 @@ impl Outside {
         allow: bool,
         current: bool,
         scan: Option<(ScanId, u64)>,
+        authority: Option<AuthorizedReply>,
     ) {
         if current && !allow {
             self.declined = true;
-            self.finish(Err(ErrorObject::runtime(DECLINED)));
+            self.finish_audited(Err(ErrorObject::runtime(DECLINED)), authority);
         } else if let Some(draft) = self.preview.take()
             && current
             && allow
@@ -1067,7 +1139,7 @@ impl Outside {
         {
             self.share(a, draft);
         } else {
-            self.finish(Err(ErrorObject::runtime(CONSENT)));
+            self.finish_audited(Err(ErrorObject::runtime(CONSENT)), authority);
         }
     }
 
@@ -1238,7 +1310,7 @@ mod tests {
         };
         let rev = scope.rev;
         assert_eq!(outside.check_proposal(scope, Some(rev)), Err(CONSENT));
-        outside.answer_consent(&a, true, true, Some(scope.scan));
+        outside.answer_consent(&a, true, true, Some(scope.scan), None);
         assert!(matches!(replies.try_recv(), Err(TryRecvError::Empty)));
         wait_audit(&mut outside, &mut a, Some(scope.scan));
         let received = replies.try_recv().unwrap().unwrap();
@@ -1265,7 +1337,7 @@ mod tests {
     fn a_share_audited_for_an_obsolete_revision_stays_undelivered() {
         let (mut outside, mut a, replies) = sharing(Instant::now(), WAIT);
         let scope = outside.preview.as_ref().unwrap().scope;
-        outside.answer_consent(&a, true, true, Some(scope.scan));
+        outside.answer_consent(&a, true, true, Some(scope.scan), None);
         let mut newer = a.pane.view().unwrap().clone();
         newer.view.rev += 1;
         assert!(a.pane.set_outside_view(newer));
@@ -1291,7 +1363,7 @@ mod tests {
         let (mut outside, mut a, replies) = sharing(Instant::now(), WAIT);
         let scope = outside.preview.as_ref().unwrap().scope;
         let store = persisted(&profile, &mut a);
-        outside.answer_consent(&a, true, true, Some(scope.scan));
+        outside.answer_consent(&a, true, true, Some(scope.scan), None);
         wait_audit(&mut outside, &mut a, Some(scope.scan));
         replies.try_recv().unwrap().unwrap();
         assert_eq!(outside.grant, Some(scope));
@@ -1387,12 +1459,22 @@ mod tests {
     }
 
     #[test]
+    fn resetting_while_a_preflight_is_pending_answers_disabled() {
+        let (mut outside, mut a, replies) = sharing(Instant::now(), WAIT);
+        outside.start_check(&a, AuditNext::Route, None);
+        outside.reset(&mut a);
+        refusal(&replies, BRIDGE_OFF);
+        assert!(a.dialog.is_none());
+        assert!(outside.audit.is_none());
+    }
+
+    #[test]
     fn timed_exit_releases_a_queued_audit_lease_before_waiting_for_persistence() {
         let profile = Profile::new();
         let (mut outside, mut a, reply) = sharing(Instant::now(), WAIT);
         let scope = outside.preview.as_ref().unwrap().scope;
         let store = persisted(&profile, &mut a);
-        outside.answer_consent(&a, true, true, Some(scope.scan));
+        outside.answer_consent(&a, true, true, Some(scope.scan), None);
         let audit = outside.audit.as_mut().unwrap();
         let authorized = audit.result.recv_timeout(WAIT).unwrap();
         let (send, queued) = channel();
@@ -1427,7 +1509,7 @@ mod tests {
             let (mut outside, mut assistant, initial_reply) = sharing(now, WAIT);
             let scope = outside.preview.as_ref().unwrap().scope;
             assistant.dialog.take();
-            outside.answer_consent(&assistant, true, true, Some(scope.scan));
+            outside.answer_consent(&assistant, true, true, Some(scope.scan), None);
             wait_audit(&mut outside, &mut assistant, Some(scope.scan));
             initial_reply.try_recv().unwrap().unwrap();
             outside.last_prompt = Some(now - PROMPT_INTERVAL);
@@ -1491,7 +1573,7 @@ mod tests {
             link.assist.scan = Some(scan);
             if declined {
                 model.assist.dialog.take();
-                outside.answer_consent(&model.assist, false, true, Some(scan));
+                outside.answer_consent(&model.assist, false, true, Some(scan), None);
             } else {
                 outside.pending = None;
             }
@@ -1518,7 +1600,7 @@ mod tests {
         let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
         // Both the Not now button and Escape call the same consent callback with allow = false.
         a.dialog.take();
-        outside.answer_consent(&a, false, true, None);
+        outside.answer_consent(&a, false, true, None, None);
         refusal(&replies, DECLINED);
         assert_eq!(
             outside.may_ask(now + Duration::from_secs(60)),
@@ -1542,12 +1624,12 @@ mod tests {
             ));
             assert!(outside.settle(&mut a, Some(CONNECTION), now + lifetime));
             assert!(a.dialog.is_none());
-            refusal(&replies, CONSENT);
+            refusal(&replies, BRIDGE_OFF);
         }
         let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
         assert!(outside.settle(&mut a, None, now));
         assert!(a.dialog.is_none());
-        refusal(&replies, CONSENT);
+        refusal(&replies, BRIDGE_OFF);
     }
 
     #[test]
@@ -1557,7 +1639,7 @@ mod tests {
             let (mut outside, mut a, replies) = sharing(now, Duration::from_secs(50));
             let scope = outside.preview.as_ref().unwrap().scope;
             let rev = scope.rev;
-            outside.answer_consent(&a, true, true, Some(scope.scan));
+            outside.answer_consent(&a, true, true, Some(scope.scan), None);
             wait_audit(&mut outside, &mut a, Some(scope.scan));
             replies.try_recv().unwrap().unwrap();
             if reconnect {
@@ -1644,7 +1726,7 @@ mod tests {
         outside.connection = Some(old_connection);
         outside.pending = Some(view_request);
         assistant.dialog.take();
-        outside.answer_consent(&assistant, false, true, None);
+        outside.answer_consent(&assistant, false, true, None, None);
         let first = mcp.reply();
         assert_eq!(first["id"], 1);
         assert_eq!(first["result"]["content"][0]["text"], DECLINED);
@@ -1724,7 +1806,7 @@ mod tests {
         let view = assistant.pane.view().unwrap();
         let scan_id: ScanId = view.view.scan_id.parse().unwrap();
         let rev = view.view.rev;
-        outside.answer_consent(&assistant, true, true, Some((scan_id, 1)));
+        outside.answer_consent(&assistant, true, true, Some((scan_id, 1)), None);
         wait_audit(&mut outside, &mut assistant, Some((scan_id, 1)));
         replies.try_recv().unwrap().unwrap();
         assistant.dialog.take();
@@ -1788,7 +1870,7 @@ mod tests {
             profile.outbox(),
             1,
         )));
-        outside.answer_consent(&a, true, true, Some(scope.scan));
+        outside.answer_consent(&a, true, true, Some(scope.scan), None);
         wait_audit(&mut outside, &mut a, Some(scope.scan));
         refusal(&replies, purge_ui_model::assist::text::FAILED_OUTBOX);
         assert!(old.entries().unwrap().is_empty());
