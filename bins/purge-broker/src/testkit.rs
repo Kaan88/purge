@@ -22,7 +22,7 @@ use crate::baseline::BuildHandle;
 use crate::consent::sheet::Sheet;
 use crate::lifetime::{Clock, Closer, Exit, Parent};
 use crate::link::{Link, LinkError, Refusal};
-use crate::serve::{Consent, Ctx, Handler, Host, Limits, Wiring, run};
+use crate::serve::{Consent, Ctx, Handler, Host, Limits, Wiring, run_timed_with_consent_log};
 
 /// A one-shot flag with a wait.
 #[derive(Default)]
@@ -642,6 +642,13 @@ impl Harness {
     }
 
     pub fn start_with(limits: Limits) -> Harness {
+        Self::start_logged(limits, |_| {})
+    }
+
+    pub fn start_logged(
+        limits: Limits,
+        consent_log: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Harness {
         let net = MemNet::default();
         let clock = Arc::new(FakeClock::default());
         let parent = Arc::new(FakeParent::default());
@@ -662,7 +669,9 @@ impl Harness {
             settings: Settings::default(),
             limits,
         };
-        let join = std::thread::spawn(move || run(wiring));
+        let join = std::thread::spawn(move || {
+            run_timed_with_consent_log(wiring, Arc::default(), consent_log)
+        });
         Harness {
             net,
             clock,

@@ -89,7 +89,7 @@ pub enum LocalOffset {
 }
 
 impl LocalOffset {
-    fn at(self, unix_secs: i64) -> i64 {
+    pub(crate) fn at(self, unix_secs: i64) -> i64 {
         match self {
             LocalOffset::Fixed(offset) => offset,
             LocalOffset::At(f) => f(unix_secs),

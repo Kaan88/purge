@@ -118,7 +118,7 @@ impl VaultModel {
             delete_visible: b.can_delete_now(true),
             choose_visible: b.holds_files != Some(false),
             can_act: !self.busy(),
-            accessible_name: format!("{}, {}, {}", b.name, b.when, b.state),
+            accessible_name: b.accessible_name(),
         })
     }
 

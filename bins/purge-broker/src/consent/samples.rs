@@ -423,6 +423,10 @@ pub fn all() -> Vec<Sample> {
         .chain(backups.iter().map(PurgeUnit::Backup))
         .collect();
     let private = item(7, r"C:\Users\kaan\Documents\Vendor projects", true);
+    // Wide glyphs and escaped direction controls across both sanitized path fields.
+    let components = format!("{}\\", "W".repeat(77) + "\u{202e}").repeat(450);
+    let mut long_entry = item(8, &format!(r"C:\{components}original-WWW"), true);
+    long_entry.quarantine_path = format!(r"C:\{components}quarantined-WWW");
     let quarantined: Vec<ExpiringItem> = (1..=3)
         .map(|op| item(op, &format!(r"C:\Program Files\Vendor\bin{op}"), false))
         .collect();
@@ -486,6 +490,11 @@ pub fn all() -> Vec<Sample> {
             "delete-now-user-data",
             view_delete_now_user_data(PurgeUnit::Item(&private))
                 .expect("the delete-now user-data sample"),
+        ),
+        s(
+            "delete-now-long-entry",
+            view_delete_now_user_data(PurgeUnit::Item(&long_entry))
+                .expect("the maximum-length delete entry sample"),
         ),
         s(
             "delete-backups-now",

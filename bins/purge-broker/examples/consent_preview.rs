@@ -70,7 +70,8 @@ use consent::samples;
 
 const USAGE: &str = "consent_preview --list | --shots <dir> [--scale <n>] [--system-fonts] | <sample>[,<sample>...] \
                      [--theme light|dark|system] [--contrast] [--seconds <n>] [--shot <file.png>] [--gap <ms>] \
-                     | --service <sample>[,<sample>...] [--gap <ms>] [--close-after <ms>] [--shot <file.png>]";
+                     | --service <sample>[,<sample>...] [--gap <ms>] [--close-after <ms>] [--shot <file.png>] \
+                     | --native <sample>[,<sample>...] [--seconds <n>]";
 
 fn fail(why: &str) -> ! {
     eprintln!("consent_preview: {why}\n{USAGE}");
@@ -416,6 +417,7 @@ fn main() {
     let mut shot: Option<PathBuf> = None;
     let mut gap = Duration::ZERO;
     let mut service = false;
+    let mut native = false;
     let mut close_after: Option<Duration> = None;
     let mut system_fonts = false;
     let mut args = std::env::args().skip(1);
@@ -451,6 +453,7 @@ fn main() {
             }
             "--shot" => shot = Some(PathBuf::from(value("--shot"))),
             "--service" => service = true,
+            "--native" => native = true,
             "--close-after" => {
                 close_after = Some(Duration::from_millis(
                     value("--close-after")
@@ -490,6 +493,33 @@ fn main() {
         eprintln!("consent_preview: still running after {limit} s, the limit: ending the process");
         std::process::exit(124);
     });
+    if native {
+        for name in &names {
+            let sample = all
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| fail(&format!("no sample is called {name:?} (see --list)")));
+            let native_pages = pages(&sample.view);
+            let dialog = purge_win::taskdialog::Dialog::open(&native_pages, PRIMARY)
+                .unwrap_or_else(|err| fail(&err.to_string()));
+            if !dialog.wait_created(Duration::from_secs(3)) {
+                fail("the native prompt did not open");
+            }
+            println!("shown: {name}: {} pages", native_pages.len());
+            if let Some(seconds) = seconds {
+                let close = dialog.close_handle();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(seconds));
+                    close.close();
+                });
+            }
+            println!(
+                "outcome: {name}: {:?}",
+                dialog.wait().unwrap_or_else(|err| fail(&err.to_string()))
+            );
+        }
+        return;
+    }
     if service {
         let trials = names
             .iter()

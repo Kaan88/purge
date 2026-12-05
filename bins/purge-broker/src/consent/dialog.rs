@@ -140,6 +140,7 @@ pub fn pages(view: &ConsentView) -> Vec<Page> {
 pub fn ask<H: Handler>(ctx: &Ctx<'_, H>, view: &ConsentView) -> Outcome {
     let sheet = sheet(view);
     if !sheet.has_single_line_fields() {
+        ctx.log_consent_decline(view.code, "consent fields contain invalid line boundaries");
         return Outcome::Declined;
     }
     ctx.consent_sheet(&sheet, &pages(view), PRIMARY, view.code)

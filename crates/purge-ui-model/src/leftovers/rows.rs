@@ -104,27 +104,6 @@ pub struct ItemRow {
     pub other_user: bool,
 }
 
-impl ItemRow {
-    /// Why its box is disabled (UIA description of the disabled box), or `None` when it has a
-    /// box the user can tick.
-    pub fn untickable_reason(&self) -> Option<String> {
-        if self.check_visible {
-            return None;
-        }
-        Some(if self.kept {
-            text::A11Y_KEPT.to_owned()
-        } else if self.protected {
-            text::UNTICKABLE_PROTECTED.to_owned()
-        } else if self.other_user {
-            text::UNTICKABLE_OTHER_USER.to_owned()
-        } else if self.refused && !self.refusal_text.is_empty() {
-            self.refusal_text.clone()
-        } else {
-            text::UNTICKABLE_REPORT_ONLY.to_owned()
-        })
-    }
-}
-
 /// The glyph of an evidence line: ● explicit, ○ note, ⚠ warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceGlyph {
@@ -689,15 +668,24 @@ impl LeftoversModel {
     /// The footer.
     pub fn footer(&self) -> Footer {
         let selected = self.selected_count();
-        let bytes = format_size(self.selected_bytes());
         let chosen: Vec<&LeftoverItem> = self.chosen().collect();
         let kinds = |kinds: &[ItemKind]| chosen.iter().filter(|i| kinds.contains(&i.kind)).count();
-        let mut parts = vec![bytes.clone()];
+        let files = [ItemKind::File, ItemKind::Folder, ItemKind::Unknown];
+        let unmeasured = chosen
+            .iter()
+            .filter(|item| files.contains(&item.kind) && item.size_bytes.is_none())
+            .count();
+        let known = format_size(self.selected_bytes());
+        let bytes = match unmeasured {
+            0 => known,
+            _ if chosen.iter().any(|item| item.size_bytes.is_some()) => {
+                format!("at least {known} · {unmeasured} unmeasured")
+            }
+            _ => format!("Size unknown · {unmeasured} unmeasured"),
+        };
+        let mut parts = Vec::new();
         for (n, (one, many)) in [
-            (
-                kinds(&[ItemKind::File, ItemKind::Folder, ItemKind::Unknown]),
-                text::FILE_ITEM,
-            ),
+            (kinds(&files), text::FILE_ITEM),
             (
                 kinds(&[
                     ItemKind::RegistryKey,
@@ -717,7 +705,7 @@ impl LeftoversModel {
         }
         // The mockup's footer: "8 of 12 selected · 2.7 MB" in bold, then "3 file items · 4
         // registry items · 1 task" small.
-        let kinds_text = parts[1..].join(" \u{b7} ");
+        let kinds_text = parts.join(" \u{b7} ");
         Footer {
             count: format!(
                 "{} \u{b7} {bytes}",

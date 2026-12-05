@@ -45,6 +45,11 @@ pub const PANIC_MESSAGE: &str = "the rig's consent panic (S-F)";
 /// failures the exit codes.)
 pub const EVENT_ID: u32 = 101;
 
+const _: () = assert!(
+    EVENT_ID != purge_rpc::timing::TIMING_EVENT_ID
+        && EVENT_ID != purge_rpc::timing::CONSENT_DECLINED_EVENT_ID
+);
+
 /// The most bytes of the file read: two numbers fit many times over.
 const MAX_BYTES: u64 = 4096;
 

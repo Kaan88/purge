@@ -384,6 +384,65 @@ pub struct Toast {
     pub until: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeepErrorContext {
+    page: Page,
+    scan: Option<purge_ui_model::leftovers::ScanInfo>,
+    phase: purge_ui_model::leftovers::LeftoversPhase,
+    selected: Option<purge_rpc::methods::CandidateRef>,
+}
+
+impl KeepErrorContext {
+    fn of(model: &Model) -> Self {
+        let leftovers = &model.flow.leftovers;
+        Self {
+            page: model.page,
+            scan: leftovers.scan().copied(),
+            phase: leftovers.phase(),
+            selected: leftovers.selected().copied(),
+        }
+    }
+}
+
+#[test]
+fn keep_error_expires_when_the_item_scan_or_page_changes() {
+    use purge_model::ScanMode;
+    use purge_rpc::methods::ScanId;
+
+    let mut model = Model::new(
+        Default::default(),
+        crate::model::Programs::new(crate::clock::programs(), |_| false),
+        true,
+    );
+    model.page = Page::Pipeline;
+    model.flow.leftovers.load_sample("Fixture", 3);
+    let first = model.flow.leftovers.items()[0].candidate_id;
+    let _ = model.flow.leftovers.select(first);
+    let mut view = View::new();
+
+    view.set_keep_error(&model, Some("Keep failed"));
+    view.clear_stale_keep_error(&model);
+    assert_eq!(view.keep_error(), Some("Keep failed"));
+    let row = model.flow.leftovers.items()[1].candidate_id;
+    let _ = model.flow.leftovers.select(row);
+    view.clear_stale_keep_error(&model);
+    assert_eq!(view.keep_error(), None);
+
+    view.set_keep_error(&model, Some("Keep failed"));
+    let _ = model
+        .flow
+        .leftovers
+        .show_scan(ScanId::from_bits(1), ScanMode::Post, "Fixture", None);
+    view.clear_stale_keep_error(&model);
+    assert_eq!(view.keep_error(), None);
+
+    model.page = Page::Settings;
+    view.set_keep_error(&model, Some("Remove failed"));
+    model.page = Page::History;
+    view.clear_stale_keep_error(&model);
+    assert_eq!(view.keep_error(), None);
+}
+
 pub struct View {
     pub assist: crate::screens::assist::AssistView,
     pub search: TextField,
@@ -419,6 +478,7 @@ pub struct View {
     pub reveal_program: Option<purge_model::ProgramId>,
     /// A page's own scroll (Settings, History's detail), by page.
     pub page_scroll: SmoothScroll,
+    keep_error: Option<(KeepErrorContext, &'static str)>,
     pub page_area: Rect,
     pub page_content: f32,
     /// The History page's timeline and view (plan step 5).
@@ -556,6 +616,23 @@ pub struct View {
 }
 
 impl View {
+    pub fn set_keep_error(&mut self, model: &Model, message: Option<&'static str>) {
+        self.keep_error = message.map(|message| (KeepErrorContext::of(model), message));
+    }
+
+    pub fn clear_stale_keep_error(&mut self, model: &Model) {
+        if self
+            .keep_error
+            .is_some_and(|(context, _)| context != KeepErrorContext::of(model))
+        {
+            self.keep_error = None;
+        }
+    }
+
+    pub fn keep_error(&self) -> Option<&'static str> {
+        self.keep_error.map(|(_, message)| message)
+    }
+
     pub fn new() -> View {
         let table = program_table(false);
         View {
@@ -583,6 +660,7 @@ impl View {
             reveal_leftover: None,
             reveal_program: None,
             page_scroll: SmoothScroll::new(),
+            keep_error: None,
             items_revealed: None,
             delete_revealed: None,
             delete_choice_rect: None,

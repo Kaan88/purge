@@ -279,6 +279,7 @@ struct Shared<H: Handler> {
     tables: Tables<H::Session, H::Scan, H::Plan>,
     out: Box<dyn Out>,
     consent: Arc<dyn Consent>,
+    consent_log: Box<dyn Fn(&str) + Send + Sync>,
     closer: Closer,
     build: Option<Arc<dyn BuildHandle>>,
     settings: Settings,
@@ -499,6 +500,7 @@ impl<H: Handler> Ctx<'_, H> {
         code: ConfirmCode,
     ) -> Outcome {
         if self.shared.closer.fired() || self.lost() {
+            self.log_consent_decline(code, "parent or client was gone before showing the prompt");
             return Outcome::Declined;
         }
         let was_shown = AtomicBool::new(false);
@@ -516,12 +518,40 @@ impl<H: Handler> Ctx<'_, H> {
         let answer = match sheet {
             Some(sheet) => consent.ask_sheet(sheet, pages, primary, closer, &shown),
             None => consent.ask(pages, primary, closer, &shown),
-        }
-        .unwrap_or(Outcome::Declined);
-        if was_shown.load(Ordering::SeqCst) {
+        };
+        let was_shown = was_shown.load(Ordering::SeqCst);
+        if was_shown {
             self.mark(TimingName::ConsentAnswered);
         }
-        answer
+        match answer {
+            Ok(Outcome::Approved) => Outcome::Approved,
+            Ok(Outcome::Declined) => {
+                let reason = if closer.fired() || self.lost() {
+                    "parent or client went away"
+                } else if was_shown {
+                    "prompt closed without approval"
+                } else {
+                    "renderer declined before showing the prompt"
+                };
+                self.log_consent_decline(code, reason);
+                Outcome::Declined
+            }
+            Err(error) => {
+                self.log_consent_decline(
+                    code,
+                    &format!(
+                        "renderer error {:?}, OS code {:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    ),
+                );
+                Outcome::Declined
+            }
+        }
+    }
+
+    pub(crate) fn log_consent_decline(&self, code: ConfirmCode, reason: &str) {
+        (self.shared.consent_log)(&format!("consent declined ({code}): {reason}"));
     }
 }
 
@@ -689,7 +719,17 @@ pub fn run<L: Link, H: Handler>(w: Wiring<L, H>) -> Exit {
 }
 
 /// [`run`] with the broker's timing recorder (`crate::timing`; design 9.1).
-pub fn run_timed<L: Link, H: Handler>(mut w: Wiring<L, H>, timings: Arc<Timings>) -> Exit {
+pub fn run_timed<L: Link, H: Handler>(w: Wiring<L, H>, timings: Arc<Timings>) -> Exit {
+    run_timed_with_consent_log(w, timings, |_| {})
+}
+
+/// Runs with a caller-supplied sink for consent diagnostics. The binary supplies the Application
+/// log writer and tests may capture the lines in memory.
+pub fn run_timed_with_consent_log<L: Link, H: Handler>(
+    mut w: Wiring<L, H>,
+    timings: Arc<Timings>,
+    consent_log: impl Fn(&str) + Send + Sync + 'static,
+) -> Exit {
     let mut refusals = Vec::new();
     let (rest, last_state, hello_at) = match accept(&mut w, &mut refusals, &timings) {
         Ok(ok) => ok,
@@ -719,6 +759,7 @@ pub fn run_timed<L: Link, H: Handler>(mut w: Wiring<L, H>, timings: Arc<Timings>
             broken: AtomicBool::new(false),
         }),
         consent,
+        consent_log: Box::new(consent_log),
         closer: Closer::new(),
         build: build.clone(),
         settings,

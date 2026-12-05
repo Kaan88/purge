@@ -35,7 +35,7 @@ use purge_broker::lifetime::{SystemClock, codes};
 use purge_broker::live::LiveBackend;
 use purge_broker::purge::Purger;
 use purge_broker::serve::Consent;
-use purge_broker::serve::{Limits, Wiring, run_timed};
+use purge_broker::serve::{Limits, Wiring, run_timed_with_consent_log};
 use purge_broker::timing::{ChannelSink, FLUSH_WAIT, ProcessTimer, Timings};
 use purge_broker::undo::UndoMethods;
 use purge_broker::uninstall::Flow;
@@ -43,7 +43,7 @@ use purge_broker::wire::{PipeLink, ProcessParent, TaskDialogConsent};
 use purge_broker::{args, start};
 use purge_engine::pipeline::{self, Sources};
 use purge_exec::storage::StorageRoots;
-use purge_rpc::timing::{TIMING_EVENT_ID, TimingName};
+use purge_rpc::timing::{CONSENT_DECLINED_EVENT_ID, TIMING_EVENT_ID, TimingName};
 use purge_source::live::{Live, LiveLocal};
 use purge_win::pipe::{ExpectedPeer, PipeError};
 
@@ -251,7 +251,7 @@ fn serve(parts: Parts, consent: Arc<dyn Consent>) -> ! {
             purge_win::sxs::find_base().map_err(|e| e.to_string())
         });
         settings.local_build = build.clone();
-        let exit = run_timed(
+        let exit = run_timed_with_consent_log(
             Wiring {
                 link: parts.link,
                 handler: BrokerHandler::new(
@@ -277,6 +277,13 @@ fn serve(parts: Parts, consent: Arc<dyn Consent>) -> ! {
                 limits: Limits::design(),
             },
             parts.timings.clone(),
+            |line| {
+                let _ = purge_win::eventlog::report_info(
+                    start::EVENT_SOURCE,
+                    CONSENT_DECLINED_EVENT_ID,
+                    line,
+                );
+            },
         );
         parts.timings.flush(FLUSH_WAIT);
         if exit.code() != 0 {

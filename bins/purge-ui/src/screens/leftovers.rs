@@ -1483,6 +1483,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             }
         }
     }
+    let mut reason_heights = std::collections::HashMap::new();
     let layout: Vec<_> = rows
         .iter()
         .map(|row| match *row {
@@ -1493,7 +1494,15 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                     .get(index)
                     .and_then(|item| l.unticked_reasons(item).into_iter().next());
                 let h = reason.map_or(0.0, |text| {
-                    ui.p.paragraph_height_wrapped(Face::Ui, 11.5, reason_w, text, Wrap::Anywhere)
+                    *reason_heights.entry(text).or_insert_with(|| {
+                        ui.p.paragraph_height_wrapped(
+                            Face::Ui,
+                            11.5,
+                            reason_w,
+                            text,
+                            Wrap::Anywhere,
+                        )
+                    })
                 });
                 (ROW_H.max(26.0 + h + 5.0), reason)
             }
@@ -1521,6 +1530,8 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         .left_scroll
         .offset(ui.cx.anim(), "leftovers-scroll", content, view.h);
 
+    let first = ui.ctls.len();
+    let saved = ui.hit_clip.replace(view);
     let old = ui.clip(view);
     let selected = l.selected().copied();
     let whole = l.scan_bands().bytes;
@@ -1529,12 +1540,7 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     for (row, (h, reason)) in rows.iter().zip(layout) {
         let rr = Rect::new(view.x, y, row_w, h);
         y += h;
-        if rr.bottom() < view.y || rr.y > view.bottom() {
-            if let ListRow::Weak { .. } = row {
-                weak_n += 1;
-            }
-            continue;
-        }
+        let visible = ui.visible(rr);
         match *row {
             ListRow::Weak { hidden } => {
                 weak_n += 1;
@@ -1570,83 +1576,83 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 let tick_x = rr.x + 8.0 + COL + CELL_GAP;
                 let name_x = tick_x + COL + CELL_GAP;
                 let meter_x = rr.right() - 8.0 - SIZE_W - CELL_GAP - METER_W;
-                let hit = within(
-                    Rect::new(rr.x + 2.0, rr.y + 2.0, meter_x - rr.x - 4.0, rr.h - 4.0),
-                    view,
-                );
+                let hit_area = Rect::new(rr.x + 2.0, rr.y + 2.0, meter_x - rr.x - 4.0, rr.h - 4.0);
+                let hit = within(hit_area, view);
                 let name = format!(
                     "{} {}",
                     if head.expanded { "Collapse" } else { "Expand" },
                     head.name
                 );
-                ui.reg(hid, hit, Role::Expander(head.expanded), &name, true);
+                ui.reg(hid, hit_area, Role::Expander(head.expanded), &name, true);
                 ui.key(hid, key.clone());
-                ui.describe(&l.row_name(LeftoversRow::Group { group, hidden }));
-                if ui.hot(hid) {
-                    draw_row_fill(ui.p, &pal, hit, true, ui.down(hid), false);
+                ui.describe(&format!("{}, {}", head.name, head.count_text));
+                if visible {
+                    if ui.hot(hid) {
+                        draw_row_fill(ui.p, &pal, hit, true, ui.down(hid), false);
+                    }
+                    if ui.ringed(hid) {
+                        mdshared_ui::focus::draw_ring(ui.p, &pal, hit.inset(1.0), 4.0);
+                    }
+                    let chevron = if head.expanded {
+                        glyph::DOWN
+                    } else {
+                        glyph::RIGHT
+                    };
+                    ui.p.icon(chevron, 14.0, rr.x + 8.0 + COL / 2.0, rr.cy(), pal.muted);
+                    let count_room = ui.p.measure(Face::Ui, 12.0, &head.count_text) + 14.0;
+                    let shown = ui.p.elide(
+                        Face::Semibold,
+                        13.0,
+                        &head.name,
+                        meter_x - name_x - count_room,
+                    );
+                    let drawn = ui.p.text(
+                        Face::Semibold,
+                        13.0,
+                        name_x,
+                        rr.cy(),
+                        &shown,
+                        pal.text,
+                        meter_x - name_x - count_room,
+                    );
+                    let count_w = ui.p.measure(Face::Ui, 12.0, &head.count_text) + 2.0;
+                    ui.p.text(
+                        Face::Ui,
+                        12.0,
+                        name_x + drawn + 6.0,
+                        rr.cy(),
+                        &head.count_text,
+                        pal.muted,
+                        count_w.min(meter_x - 8.0 - (name_x + drawn + 6.0)).max(0.0),
+                    );
+                    // The cell meter (TK-8): the group's share of the scan's measured bytes.
+                    let meter = Rect::new(meter_x, rr.cy() - 1.5, METER_W, 3.0);
+                    let fraction = if whole > 0 {
+                        head.size_fraction as f32
+                    } else {
+                        0.0
+                    };
+                    // TK-8: 3 high, radius 2, the `hover` track, the accent at 0.75 (mockup `.gbar`).
+                    let mut look = mdshared_ui::slider::ProgressLook::default();
+                    look.height = Some(3.0);
+                    look.radius = Some(1.5);
+                    look.min_fill = Some(if fraction > 0.0 { 2.0 } else { 0.0 });
+                    look.track = Some(if ui.hc { pal.page } else { pal.hover });
+                    look.fill = Some(mdshared_ui::gfx::mix(ui.card_fill(), pal.accent, 0.75));
+                    look.high_contrast = ui.hc;
+                    // The contrast form rings even a thin bar (TK-8 `thin_outline`, toolkit PR #262).
+                    look.thin_outline = true;
+                    mdshared_ui::slider::draw_progress_with(ui.p, &pal, meter, fraction, look);
+                    ui.p.text_right(
+                        Face::Ui,
+                        12.0,
+                        rr.right() - 8.0,
+                        rr.cy(),
+                        &head.size_text,
+                        pal.muted,
+                    );
                 }
-                if ui.ringed(hid) {
-                    mdshared_ui::focus::draw_ring(ui.p, &pal, hit.inset(1.0), 4.0);
-                }
-                let chevron = if head.expanded {
-                    glyph::DOWN
-                } else {
-                    glyph::RIGHT
-                };
-                ui.p.icon(chevron, 14.0, rr.x + 8.0 + COL / 2.0, rr.cy(), pal.muted);
-                let count_room = ui.p.measure(Face::Ui, 12.0, &head.count_text) + 14.0;
-                let shown = ui.p.elide(
-                    Face::Semibold,
-                    13.0,
-                    &head.name,
-                    meter_x - name_x - count_room,
-                );
-                let drawn = ui.p.text(
-                    Face::Semibold,
-                    13.0,
-                    name_x,
-                    rr.cy(),
-                    &shown,
-                    pal.text,
-                    meter_x - name_x - count_room,
-                );
-                let count_w = ui.p.measure(Face::Ui, 12.0, &head.count_text) + 2.0;
-                ui.p.text(
-                    Face::Ui,
-                    12.0,
-                    name_x + drawn + 6.0,
-                    rr.cy(),
-                    &head.count_text,
-                    pal.muted,
-                    count_w.min(meter_x - 8.0 - (name_x + drawn + 6.0)).max(0.0),
-                );
-                // The cell meter (TK-8): the group's share of the scan's measured bytes.
-                let meter = Rect::new(meter_x, rr.cy() - 1.5, METER_W, 3.0);
-                let fraction = if whole > 0 {
-                    head.size_fraction as f32
-                } else {
-                    0.0
-                };
-                // TK-8: 3 high, radius 2, the `hover` track, the accent at 0.75 (mockup `.gbar`).
-                let mut look = mdshared_ui::slider::ProgressLook::default();
-                look.height = Some(3.0);
-                look.radius = Some(1.5);
-                look.min_fill = Some(if fraction > 0.0 { 2.0 } else { 0.0 });
-                look.track = Some(if ui.hc { pal.page } else { pal.hover });
-                look.fill = Some(mdshared_ui::gfx::mix(ui.card_fill(), pal.accent, 0.75));
-                look.high_contrast = ui.hc;
-                // The contrast form rings even a thin bar (TK-8 `thin_outline`, toolkit PR #262).
-                look.thin_outline = true;
-                mdshared_ui::slider::draw_progress_with(ui.p, &pal, meter, fraction, look);
-                ui.p.text_right(
-                    Face::Ui,
-                    12.0,
-                    rr.right() - 8.0,
-                    rr.cy(),
-                    &head.size_text,
-                    pal.muted,
-                );
-                if head.tick_visible && rr.cy() > view.y && rr.cy() < view.bottom() {
+                if head.tick_visible {
                     let tid = Id("GroupTick", group as u32 + 1);
                     let label = format!("Tick all eligible items in {}", head.name);
                     ui.tick(
@@ -1664,79 +1670,67 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 }
             }
             ListRow::Model(LeftoversRow::Item(index)) => {
-                let Some(item) = l.item_row(index) else {
-                    continue;
-                };
-                let kind = l
-                    .items()
-                    .get(index)
-                    .map(|i| i.kind)
-                    .unwrap_or(ItemKind::Unknown);
+                let model_item = &l.items()[index];
                 let n = index as u32 + 1;
                 let rid = Id("Item", n);
-                let is_sel = selected == Some(item.candidate_id);
-                let hit = within(rr, view);
+                let is_sel = selected == Some(model_item.candidate_id);
                 ui.reg(
                     rid,
-                    hit,
+                    rr,
                     Role::Item(is_sel),
                     &l.row_name(LeftoversRow::Item(index)),
                     true,
                 );
-                ui.key(rid, Key::Candidate(item.candidate_id));
-                ui.describe(reason.unwrap_or(&item.title));
-                let fill = Rect::new(rr.x, rr.y + 1.0, rr.w, rr.h - 2.0);
-                if is_sel {
-                    let sel = super::programs::rowsel(ui);
-                    ui.p.rbox(fill, 5.0, sel);
-                    // The 3 DIP accent rule (mockup `.lrow.on::before`; HC: a Highlight outline).
-                    if ui.hc {
-                        crate::paint::frame(ui.p, fill, 5.0, sel, pal.accent);
+                let key = Key::Candidate(model_item.candidate_id);
+                ui.key(rid, key.clone());
+                ui.describe(reason.unwrap_or_else(|| model_item.title()));
+                if visible {
+                    let fill = Rect::new(rr.x, rr.y + 1.0, rr.w, rr.h - 2.0);
+                    if is_sel {
+                        let sel = super::programs::rowsel(ui);
+                        ui.p.rbox(fill, 5.0, sel);
+                        // The 3 DIP accent rule (mockup `.lrow.on::before`; HC: a Highlight outline).
+                        if ui.hc {
+                            crate::paint::frame(ui.p, fill, 5.0, sel, pal.accent);
+                        } else {
+                            ui.p.rbox(
+                                Rect::new(fill.x, fill.y + 10.0, 3.0, fill.h - 20.0),
+                                1.5,
+                                pal.accent,
+                            );
+                        }
                     } else {
-                        ui.p.rbox(
-                            Rect::new(fill.x, fill.y + 10.0, 3.0, fill.h - 20.0),
-                            1.5,
-                            pal.accent,
-                        );
+                        draw_row_fill(ui.p, &pal, fill, ui.hot(rid), ui.down(rid), false);
                     }
-                } else {
-                    draw_row_fill(ui.p, &pal, fill, ui.hot(rid), ui.down(rid), false);
-                }
-                if ui.ringed(rid) {
-                    mdshared_ui::focus::draw_ring(ui.p, &pal, fill.inset(2.0), 4.0);
+                    if ui.ringed(rid) {
+                        mdshared_ui::focus::draw_ring(ui.p, &pal, fill.inset(2.0), 4.0);
+                    }
                 }
                 let cy = rr.y + ROW_H / 2.0;
                 let tick_x = rr.x + 8.0 + COL + CELL_GAP;
-                if cy > view.y && cy < view.bottom() {
-                    let tid = Id("ItemTick", n);
-                    let label = format!("Move {}", item.title);
-                    if item.check_visible {
-                        ui.tick(
-                            tid,
-                            tick_x + (COL - 16.0) / 2.0,
-                            cy,
-                            Some(item.checked),
-                            true,
-                            &label,
-                        );
-                        ui.key(tid, Key::Candidate(item.candidate_id));
-                    } else {
-                        // Protected, kept, refused, report-only or another user's: the box is
-                        // there, disabled (mockup `input disabled`).
-                        ui.tick(
-                            tid,
-                            tick_x + (COL - 16.0) / 2.0,
-                            cy,
-                            Some(false),
-                            false,
-                            &label,
-                        );
-                        // Its reason is in the tree (a disabled box says why).
-                        if let Some(why) = item.untickable_reason() {
-                            ui.describe(&why);
-                        }
-                    }
+                let tid = Id("ItemTick", n);
+                let enabled = model_item.selectable();
+                ui.tick(
+                    tid,
+                    tick_x + (COL - 16.0) / 2.0,
+                    cy,
+                    Some(enabled && model_item.checked),
+                    enabled,
+                    &format!("Move {}", model_item.title()),
+                );
+                if enabled {
+                    ui.key(tid, key);
+                } else if let Some(why) = model_item.untickable_reason() {
+                    ui.describe(&why);
                 }
+                // The offscreen item's name, selection, checkbox and reason remain available.
+                if !visible {
+                    continue;
+                }
+                let Some(item) = l.item_row(index) else {
+                    continue;
+                };
+                let kind = model_item.kind;
                 let ix = tick_x + COL + CELL_GAP;
                 let icon = if item.protected || item.other_user {
                     glyph::LOCK
@@ -1849,6 +1843,16 @@ fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
     }
     ui.p.restore(old);
+    ui.hit_clip = saved;
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Left,
+            view,
+            offset: off,
+            content,
+        },
+    );
 
     ui.scrollbar(
         Pane::Left,
@@ -2138,6 +2142,9 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     if is_file(kind) || d.can_keep {
         y += 26.0 + 12.0;
     }
+    if let Some(error) = v.keep_error() {
+        y += super::keep_error(ui, x, y, w, error);
+    }
     // Keep the question beside its evidence and outside the selection controls.
     if m.assist.pane.toggle_visible(&m.assist.settings)
         && let Some(candidate) = l.selected()
@@ -2169,10 +2176,15 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     ui.hit_clip = None;
     ui.p.restore(old);
     v.ev_content = y + off - top0 + 14.0;
-    super::reveal_ringed(ui, first, view, off, &mut v.ev_scroll, v.ev_content);
-    for c in &mut ui.ctls[first..] {
-        c.rect = within(c.rect, view);
-    }
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Evidence,
+            view,
+            offset: off,
+            content: v.ev_content,
+        },
+    );
     ui.scrollbar(
         Pane::Evidence,
         "leftovers-evidence-bar",

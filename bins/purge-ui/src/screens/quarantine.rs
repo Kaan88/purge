@@ -8,7 +8,7 @@
 use mdshared_ui::controls::display::{
     STATUS_BADGE_H, StatusBadge, StatusTone, draw_status_badge, status_badge_width,
 };
-use mdshared_ui::gfx::{Face, Rect, Rgb};
+use mdshared_ui::gfx::{Face, Rect, Rgb, Wrap};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::InfoFill;
 use mdshared_ui::link::LINK_H;
@@ -28,6 +28,7 @@ const DELETE_CHOICE_GAP: f32 = 8.0;
 const DELETE_CHOICE_X_PAD: f32 = 8.0;
 const DELETE_CHOICE_Y_PAD: f32 = 12.0;
 const ITEMS_WARNING: &str = "Deleting an item here is for good: Undo can no longer put it back. Purge asks in its security prompt first.";
+pub(super) const SAMPLE_RECOVERY: &str = "Sample cleanup. You can review the request here. Restore and delete are unavailable for these records.";
 
 /// The colour that says how long a cleanup has left: the same in its ring and in its volume's bar.
 pub(super) fn days_ink(ui: &Ui, days_left: i32) -> Rgb {
@@ -102,8 +103,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
             .rev()
             .find(|c| c.id == id("ReviewButton"))
     {
-        // A disabled button says why in its name: it shows no tooltip.
         c.label = format!("{}, {tip}", text::REVIEW_AND_DELETE);
+        ui.descs.push((id("ReviewButton"), tip.to_owned()));
     }
     let sub = if page.batches().is_empty() {
         "Where removed leftovers wait. Nothing here is gone until you delete it.".to_string()
@@ -149,6 +150,17 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         y = model_bars::bar(ui, host, left, y, w, &bar, None, actions) + 8.0;
     }
     y += 4.0;
+    if let Some(tip) = review_tip {
+        let h = ui.para(Face::Ui, 12.0, left, y, w, tip, pal.muted);
+        ui.reg(
+            id("ReviewDisabledReason"),
+            Rect::new(left, y, w, h),
+            Role::Text,
+            tip,
+            false,
+        );
+        y += h + 8.0;
+    }
 
     let bottom = content.bottom() - 16.0;
     if page.shows_empty_card() {
@@ -190,7 +202,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
         return;
     }
 
-    let side_w = 400.0_f32.min(w * 0.49);
+    let side_w = (if ui.size.0 < 1200.0 { 330.0_f32 } else { 400.0 }).min(w * 0.49);
     let list = Rect::new(left, y, w - side_w - 16.0, bottom - y);
     batches(ui, m, v, list);
 
@@ -431,28 +443,24 @@ fn batches(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
         .left_scroll
         .offset(ui.cx.anim(), "vault-scroll", content, view.h);
     let selected = q.selected_at();
+    let first = ui.ctls.len();
+    let saved = ui.hit_clip.replace(view);
     let old = ui.clip(view);
     for i in 0..page.batches().len() {
         let row = Rect::new(view.x, view.y - off + i as f32 * ROW_H, view.w, ROW_H);
-        if row.bottom() < view.y || row.y > view.bottom() {
-            continue;
-        }
-        let bid = Id("Batch", i as u32 + 1);
-        let cut = row.y < view.y || row.bottom() > view.bottom();
-        if cut && ui.ringed(bid) {
-            let top = row.y - view.y + off;
-            let to = if row.y < view.y {
-                top
-            } else {
-                top + ROW_H - view.h
-            };
-            if v.left_scroll.scroll_to(to, content, view.h) {
-                ui.cx.request_redraw_all();
-            }
-        }
-        batch_row(ui, m, within(row, view), row, i, Some(i) == selected);
+        batch_row(ui, m, row, i, Some(i) == selected);
     }
     ui.p.restore(old);
+    ui.hit_clip = saved;
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Left,
+            view,
+            offset: off,
+            content,
+        },
+    );
     ui.scrollbar(
         Pane::Left,
         "vault-bar",
@@ -464,15 +472,21 @@ fn batches(ui: &mut Ui, m: &Model, v: &mut View, list: Rect) {
     );
 }
 
-fn batch_row(ui: &mut Ui, m: &Model, hit: Rect, row: Rect, i: usize, on: bool) {
+fn batch_row(ui: &mut Ui, m: &Model, row: Rect, i: usize, on: bool) {
     let pal = ui.pal;
     let page = &m.quarantine.page;
-    let (Some(view), Some(b)) = (page.batch_row(i), page.batches().get(i)) else {
+    let Some(b) = page.batches().get(i) else {
         return;
     };
     let bid = Id("Batch", i as u32 + 1);
-    ui.reg(bid, hit, Role::Item(on), &view.accessible_name, true);
+    ui.reg(bid, row, Role::Item(on), &b.accessible_name(), true);
     ui.key(bid, Key::Session(b.id.clone()));
+    if !ui.visible(row) {
+        return;
+    }
+    let Some(view) = page.batch_row(i) else {
+        return;
+    };
     let fill = Rect::new(row.x, row.y + 1.0, row.w, row.h - 2.0);
     draw_row_fill(ui.p, &pal, fill, ui.hot(bid), ui.down(bid), on);
     let cy = row.cy();
@@ -566,7 +580,12 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let choice = page.delete_now_choice(&b.id);
     let listed = page.items_for() == Some(&b.id);
     let items = if listed { page.items() } else { &[] };
-    let detail_h = ui.p.paragraph_height(Face::Ui, 12.5, w, &row.detail);
+    let detail = if m.sample() {
+        format!("{}\n{SAMPLE_RECOVERY}", row.detail)
+    } else {
+        row.detail
+    };
+    let detail_h = ui.p.paragraph_height(Face::Ui, 12.5, w, &detail);
     let restore_w = ui.button_w(row.restore_text, Some(glyph::UNDO));
     let delete_w = ui.button_w("Delete now…", None);
     let choose_w = ui.button_w("Choose items…", None);
@@ -585,11 +604,14 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         (Some(_), Some(c)) => delete_choice_h(ui, w, c) + 14.0,
         _ => 0.0,
     };
+    let item_room = (w - delete_w - 12.0).max(1.0);
+    let item_heights: Vec<_> = items
+        .iter()
+        .map(|item| item_height(ui, item_room, item))
+        .collect();
+    let item_rows_h: f32 = item_heights.iter().sum();
     let items_h = if listed {
-        8.0 + 36.0
-            + ui.p.paragraph_height(Face::Ui, 12.0, w, ITEMS_WARNING)
-            + 6.0
-            + items.len() as f32 * ITEM_H
+        8.0 + 36.0 + ui.p.paragraph_height(Face::Ui, 12.0, w, ITEMS_WARNING) + 6.0 + item_rows_h
     } else {
         0.0
     };
@@ -600,6 +622,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let off = v
         .page_scroll
         .offset(ui.cx.anim(), "vault-side-scroll", content, view.h);
+    let first = ui.ctls.len();
     let saved = ui.hit_clip.replace(view);
     let old = ui.clip(view);
     let mut y = r.y - off;
@@ -629,12 +652,12 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         w,
     );
     y += 14.0;
-    ui.p.paragraph(Face::Ui, 12.5, x, y, w, &row.detail, pal.muted);
+    ui.p.paragraph(Face::Ui, 12.5, x, y, w, &detail, pal.muted);
     ui.reg(
         id("ItemsExpiry"),
         within(Rect::new(x, y, w, detail_h), view),
         Role::Text,
-        &row.detail,
+        &detail,
         false,
     );
     y += detail_h + 16.0;
@@ -744,7 +767,7 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         let wh =
             ui.p.paragraph(Face::Ui, 12.0, x, y, w, ITEMS_WARNING, pal.muted);
         y += wh + 6.0;
-        let list = Rect::new(x, y, w, items.len() as f32 * ITEM_H);
+        let list = Rect::new(x, y, w, item_rows_h);
         ui.reg(
             id("Items"),
             within(list, view),
@@ -752,13 +775,22 @@ fn side(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             "Quarantined items of the cleanup",
             false,
         );
-        for (k, item) in items.iter().enumerate() {
-            item_row(ui, m, Rect::new(x, y, w, ITEM_H), k, item, view);
-            y += ITEM_H;
+        for (k, (item, height)) in items.iter().zip(item_heights).enumerate() {
+            item_row(ui, m, Rect::new(x, y, w, height), k, item, delete_w);
+            y += height;
         }
     }
     ui.p.restore(old);
     ui.hit_clip = saved;
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Page,
+            view,
+            offset: off,
+            content,
+        },
+    );
     reveal_delete_choice(ui, m, v, choice_rect, off);
     ui.scrollbar(
         Pane::Page,
@@ -912,13 +944,28 @@ pub(super) fn delete_choice(
     r.bottom()
 }
 
-fn item_row(ui: &mut Ui, m: &Model, r: Rect, k: usize, item: &VaultItem, view: Rect) {
+fn item_path_parts(item: &VaultItem) -> (&str, &str) {
+    item.path
+        .rsplit_once(['\\', '/'])
+        .filter(|(_, name)| !name.is_empty())
+        .map_or((item.path.as_str(), ""), |(parent, name)| (name, parent))
+}
+
+fn item_height(ui: &mut Ui, room: f32, item: &VaultItem) -> f32 {
+    let (name, parent) = item_path_parts(item);
+    let name_h =
+        ui.p.paragraph_height_wrapped(Face::Semibold, 12.5, room, name, Wrap::Anywhere);
+    let parent_h =
+        ui.p.paragraph_height_wrapped(Face::Mono, 11.5, room, parent, Wrap::Anywhere);
+    ITEM_H.max(name_h + parent_h + 26.0)
+}
+
+fn item_row(ui: &mut Ui, m: &Model, r: Rect, k: usize, item: &VaultItem, bw: f32) {
     let pal = ui.pal;
     let page = &m.quarantine.page;
     let label = "Delete now\u{2026}";
-    let bw = ui.button_w(label, None);
     let cy = r.y + r.h / 2.0;
-    if r.bottom() > view.y && r.y < view.bottom() {
+    {
         let did = Id("ItemDelete", k as u32 + 1);
         ui.button(
             did,
@@ -931,14 +978,37 @@ fn item_row(ui: &mut Ui, m: &Model, r: Rect, k: usize, item: &VaultItem, view: R
         ui.say_whole(&item.delete_label());
         ui.key(did, Key::Expiry(item.expiry_id));
     }
-    let tw = r.w - bw - 12.0;
-    let path = ui.p.elide(Face::Mono, 12.0, &item.path, tw);
-    ui.p.text(Face::Mono, 12.0, r.x, cy - 9.0, &path, pal.text, tw);
+    if !ui.visible(r) {
+        return;
+    }
+    let tw = (r.w - bw - 12.0).max(1.0);
+    let (name, parent) = item_path_parts(item);
+    let mut y = r.y + 4.0;
+    y += ui.p.paragraph_wrapped(
+        Face::Semibold,
+        12.5,
+        r.x,
+        y,
+        tw,
+        name,
+        pal.text,
+        Wrap::Anywhere,
+    );
+    y += ui.p.paragraph_wrapped(
+        Face::Mono,
+        11.5,
+        r.x,
+        y,
+        tw,
+        parent,
+        pal.muted,
+        Wrap::Anywhere,
+    );
     let detail = ui.p.elide(Face::Ui, 12.0, &item.detail, tw);
     let ink = if item.due && !ui.hc {
         bad_ink(&pal)
     } else {
         pal.muted
     };
-    ui.p.text(Face::Ui, 12.0, r.x, cy + 9.0, &detail, ink, tw);
+    ui.p.text(Face::Ui, 12.0, r.x, y + 8.0, &detail, ink, tw);
 }

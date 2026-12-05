@@ -3,6 +3,7 @@
 //! `FileTime`s of `history.index` with it. The formats are the WinUI app's (`HH:mm`, `d MMM yyyy`,
 //! `d MMMM`) in English.
 
+use crate::programs::LocalOffset;
 use purge_model::FileTime;
 
 /// 100-ns ticks in a second and a day.
@@ -26,12 +27,12 @@ const MONTHS: [&str; 12] = [
 
 /// What time it is and how far local time is from UTC, read by the UI when it hands a result to a
 /// model (the C# models read `DateTimeOffset.Now`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct Clock {
     /// Now, in UTC.
     pub now: FileTime,
-    /// Local time minus UTC, in minutes (e.g. 60 for CET).
-    pub utc_offset_minutes: i32,
+    /// Local time minus UTC, evaluated at the timestamp being displayed.
+    pub offset: LocalOffset,
 }
 
 impl Clock {
@@ -39,13 +40,13 @@ impl Clock {
     pub fn utc(now: FileTime) -> Self {
         Self {
             now,
-            utc_offset_minutes: 0,
+            offset: LocalOffset::Fixed(0),
         }
     }
 
     /// `t` in local time.
     pub fn local(&self, t: FileTime) -> LocalTime {
-        let ticks = i128::from(t.0) + i128::from(self.utc_offset_minutes) * 60 * TICKS_PER_SEC;
+        let ticks = i128::from(t.0) + i128::from(self.offset.at(t.to_unix_secs())) * TICKS_PER_SEC;
         let days = ticks.div_euclid(TICKS_PER_DAY);
         let in_day = ticks.rem_euclid(TICKS_PER_DAY) / TICKS_PER_SEC;
         // Day 0 is 1601-01-01; 134774 days later is 1970-01-01.
@@ -176,7 +177,7 @@ mod tests {
         assert_eq!(t.d_mmm_yyyy_hh_mm(), "15 Nov 2025 10:15");
         assert_eq!(t.d_mmmm(), "15 November");
         let cet = Clock {
-            utc_offset_minutes: 60,
+            offset: LocalOffset::Fixed(3600),
             ..clock
         };
         assert_eq!(cet.today().hh_mm(), "11:15");
@@ -190,5 +191,23 @@ mod tests {
         assert_eq!(clock.days_left(Clock::add_days(now, 0.1)), 1);
         assert_eq!(clock.days_left(Clock::add_days(now, -3.0)), 0);
         assert_eq!(clock.days_left(FileTime(0)), 0);
+    }
+
+    #[test]
+    fn a_cleanup_and_its_deadline_can_use_different_offsets() {
+        const CLOCK_CHANGE: i64 = 1_743_296_400; // 30 March 2025, 01:00 UTC.
+        let at = |seconds| FileTime(((seconds + 11_644_473_600_i64) * 10_000_000) as u64);
+        let cleanup = at(CLOCK_CHANGE - 9_000);
+        let deadline = at(CLOCK_CHANGE + 77_400);
+        let clock = Clock {
+            now: deadline,
+            offset: LocalOffset::At(|instant| if instant < CLOCK_CHANGE { 3600 } else { 7200 }),
+        };
+
+        assert_eq!(clock.local(cleanup).d_mmm_yyyy_hh_mm(), "29 Mar 2025 23:30");
+        assert_eq!(
+            clock.local(deadline).d_mmm_yyyy_hh_mm(),
+            "31 Mar 2025 00:30"
+        );
     }
 }

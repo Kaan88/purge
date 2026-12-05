@@ -1735,13 +1735,13 @@ pub fn steps() -> Vec<Step> {
                 has(app, "DialogPrimaryButton")?;
                 has(app, "DialogCloseButton")?;
                 want(
-                    app.focus.focused() == Some(id("DialogPrimaryButton")),
+                    app.focus.focused() == Some(id("DialogCloseButton")),
                     format!(
-                        "the keyboard starts on Continue, is on {:?}",
+                        "the keyboard starts on Not now, is on {:?}",
                         app.focus.focused()
                     ),
                 )?;
-                Ok("Continue / Not now, keyboard on Continue".to_string())
+                Ok("Continue / Not now, keyboard on Not now".to_string())
             },
             settle: 700,
             early: false,
@@ -1749,7 +1749,16 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "explain-not-now",
             act: |app, cx| {
-                app.click(cx, id("DialogCloseButton"));
+                app.press_key(cx, KeyName::Enter, NONE);
+                app.event(
+                    cx,
+                    Event::Key(mdshared_ui::host::KeyPress {
+                        name: Some(KeyName::Enter),
+                        mods: NONE,
+                        text: None,
+                        repeat: true,
+                    }),
+                );
             },
             check: |app| {
                 want(!app.model.flow.dialog_open(), "Not now closed it")?;
@@ -1919,7 +1928,7 @@ pub fn steps() -> Vec<Step> {
             act: |app, _| {
                 if let Some(c) = &mut app.model.flow.confirm {
                     let mut k = c.dialog.confirmation.clone();
-                    let huge = vec![LONG_COMMAND; 40].join(" ");
+                    let huge = vec![LONG_COMMAND; 80].join(" ");
                     k.command = huge.clone();
                     k.quiet_command = Some(huge);
                     k.quiet_available = true;
@@ -1955,8 +1964,42 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "confirm-long-command-keys",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+                app.focus.focus(id("ConfirmNotNowButton"));
+                app.press_key(cx, KeyName::Home, NONE);
+                app.press_key(cx, KeyName::PageDown, NONE);
+                app.note = app.view.confirm_scroll.target().to_string();
+                app.press_key(cx, KeyName::End, NONE);
+            },
+            check: |app| {
+                let middle = app.note.parse::<f32>().map_err(|e| e.to_string())?;
+                let max = app.view.confirm_content - app.view.confirm_area.h;
+                want(
+                    app.hc && middle > 0.0 && middle < max,
+                    "Page Down reaches the middle",
+                )?;
+                want(
+                    (app.view.confirm_scroll.target() - max).abs() < 1.0,
+                    "End reveals the last line",
+                )?;
+                want(
+                    app.focus.is_focused(id("ConfirmNotNowButton")),
+                    "the safe footer action retains focus",
+                )?;
+                Ok("keyboard reaches the middle and end in high contrast".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
             name: "confirm-wheel-scrolls",
             act: |app, cx| {
+                app.hc_forced = None;
+                app.event(cx, Event::Contrast(false));
+                app.press_key(cx, KeyName::Home, NONE);
                 let a = app.view.confirm_area;
                 app.event(
                     cx,
@@ -2200,6 +2243,47 @@ pub fn steps() -> Vec<Step> {
             settle: 900,
             early: false,
         },
+        Step {
+            name: "leftovers-down-reveals-offscreen-row",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+                let rows: Vec<_> = app.ctls.iter().filter(|c| c.id.0 == "Item").collect();
+                if let Some(pair) = rows
+                    .windows(2)
+                    .find(|p| p[0].rect.h > 0.0 && p[1].rect.h == 0.0)
+                {
+                    let (from, to) = (pair[0].id, pair[1].id);
+                    app.note = to.1.to_string();
+                    app.focus.focus(from);
+                    app.press_key(cx, KeyName::Down, NONE);
+                } else {
+                    app.note.clear();
+                }
+            },
+            check: |app| {
+                let target = Id(
+                    "Item",
+                    app.note.parse().map_err(|_| "no offscreen next row")?,
+                );
+                want(
+                    app.hc && app.focus.is_focused(target),
+                    "Down reached the next row",
+                )?;
+                want(
+                    app.ctl(target).is_some_and(|c| c.rect.h > 0.0),
+                    "the focused row is visible",
+                )?;
+                Ok("Down revealed the next leftover in high contrast".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        page_step("leftovers-scroll-reset-after-keyboard", |app, cx| {
+            app.hc_forced = None;
+            app.event(cx, Event::Contrast(false));
+            app.view.left_scroll = mdshared_ui::scroll::SmoothScroll::new();
+        }),
         Step {
             name: "leftovers-unticked-reason",
             act: |app, _| {
@@ -3085,7 +3169,59 @@ pub fn steps() -> Vec<Step> {
             settle: 600,
             early: false,
         },
-        scroll_step("history-list-into-view", history_end),
+        scroll_step("history-scroll-past-first-cleanup", |app, _| {
+            if let Some((bottom, target)) = app
+                .ctl(Id("Op", 1))
+                .and_then(|c| c.scroll_targets[0].map(|target| (c.layout_rect.bottom(), target)))
+            {
+                let offset = target.offset + bottom - target.view.y + 4.0;
+                app.view
+                    .page_scroll
+                    .jump_to(offset, target.content, target.view.h);
+            }
+        }),
+        Step {
+            name: "history-up-reaches-previous-cleanup",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+                let rows: Vec<_> = app.ctls.iter().filter(|c| c.id.0 == "Op").collect();
+                app.note.clear();
+                if let Some(pair) = rows
+                    .windows(2)
+                    .find(|p| p[0].rect.h == 0.0 && p[1].rect.h > 0.0)
+                    .or_else(|| {
+                        rows.windows(2)
+                            .find(|p| p[0].rect.h > 0.0 && p[1].rect.h > 0.0)
+                    })
+                {
+                    let (from, to) = (pair[1].id, pair[0].id);
+                    app.note = to.1.to_string();
+                    app.focus.focus(from);
+                    app.press_key(cx, KeyName::Up, NONE);
+                }
+            },
+            check: |app| {
+                let target = Id("Op", app.note.parse().map_err(|_| "no previous cleanup")?);
+                want(
+                    app.hc && app.focus.is_focused(target),
+                    "Up reached the previous cleanup",
+                )?;
+                want(
+                    app.ctl(target)
+                        .is_some_and(|c| c.rect.h > 0.0 && c.role == Role::Item(true)),
+                    "the cleanup is visible and selected",
+                )?;
+                Ok("Up reached the preceding cleanup in high contrast".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        page_step("history-list-return-from-keyboard", |app, cx| {
+            app.hc_forced = None;
+            app.event(cx, Event::Contrast(false));
+            history_end(app, cx);
+        }),
         Step {
             name: "history-list-select",
             act: |app, cx| {
@@ -3990,12 +4126,66 @@ pub fn steps() -> Vec<Step> {
                 want(!q.items().is_empty(), "the items are listed")?;
                 has_id(app, Id("ItemDelete", 1))?;
                 has(app, "ItemsClose")?;
+                let pane_max = if app.view.drawn_size.0 < 1200.0 {
+                    330.0
+                } else {
+                    400.0
+                };
+                want(
+                    app.view.page_area.w <= pane_max,
+                    "the side pane fits the window width",
+                )?;
                 Ok(format!("{} items", q.items().len()))
             },
             settle: 700,
             early: false,
         },
-        scroll_step("quarantine-delete-actions-into-view", history_top),
+        Step {
+            name: "quarantine-tab-reveals-item-action",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+                app.note.clear();
+                if let Some(target) = app
+                    .ctls
+                    .iter()
+                    .rev()
+                    .find(|c| c.id.0 == "ItemDelete" && c.focusable)
+                    .map(|c| c.id)
+                {
+                    app.note = target.1.to_string();
+                    app.focus.focus(id("VChooseItems"));
+                    for _ in 0..app.ctls.len() {
+                        app.press_key(cx, KeyName::Tab, NONE);
+                        if app.focus.is_focused(target) {
+                            break;
+                        }
+                    }
+                }
+            },
+            check: |app| {
+                let target = Id(
+                    "ItemDelete",
+                    app.note.parse().map_err(|_| "no Quarantine item action")?,
+                );
+                want(
+                    app.hc && app.focus.is_focused(target),
+                    "Tab reaches the final item action",
+                )?;
+                want(
+                    app.ctl(target).is_some_and(|c| c.rect.h > 0.0),
+                    "the focused item action is visible",
+                )?;
+                Ok("Tab reached the final Quarantine item action in high contrast".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        scroll_step("quarantine-delete-actions-into-view", |app, cx| {
+            app.hc_forced = None;
+            app.event(cx, Event::Contrast(false));
+            history_top(app, cx);
+        }),
         Step {
             name: "quarantine-delete-choice",
             act: |app, cx| {
@@ -4223,6 +4413,54 @@ pub fn steps() -> Vec<Step> {
             settle: 300,
             early: false,
         },
+        Step {
+            name: "settings-tab-reveals-offscreen-control",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+                let target = id("ThirdPartyNoticesLink");
+                app.note = app
+                    .ctl(target)
+                    .map_or("missing", |c| {
+                        if c.rect.h == 0.0 {
+                            "offscreen"
+                        } else {
+                            "visible"
+                        }
+                    })
+                    .into();
+                app.focus.focus(crate::screens::section_id(0));
+                for _ in 0..80 {
+                    app.press_key(cx, KeyName::Tab, NONE);
+                    if app.focus.is_focused(target) {
+                        break;
+                    }
+                }
+            },
+            check: |app| {
+                want(
+                    app.hc && app.note == "offscreen",
+                    format!("the setting began {}", app.note),
+                )?;
+                want(
+                    app.focus.is_focused(id("ThirdPartyNoticesLink")),
+                    "Tab reaches the notices link",
+                )?;
+                want(
+                    app.ctl(id("ThirdPartyNoticesLink"))
+                        .is_some_and(|c| c.rect.h > 0.0),
+                    "the focused control is visible",
+                )?;
+                Ok("Tab revealed an offscreen Settings control in high contrast".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        page_step("settings-scroll-reset-after-keyboard", |app, cx| {
+            app.hc_forced = None;
+            app.event(cx, Event::Contrast(false));
+            app.view.page_scroll = mdshared_ui::scroll::SmoothScroll::new();
+        }),
         Step {
             // UI-FULLFROST: the backdrop's two rows took the room the tick rules had at the
             // first sight of the page; they are a little way down.
@@ -13549,8 +13787,14 @@ fn search_steps() -> Vec<Step> {
         },
         Step {
             name: "search-scan-leftovers-offers-force-remove",
-            act: |app, cx| run_search_action(app, cx, "{e7f8", 0, "Scan leftovers"),
+            act: |app, cx| {
+                run_search_action(app, cx, "{e7f8", 0, "Scan leftovers");
+            },
             check: |app| {
+                want(
+                    app.view.toast.is_none(),
+                    "the earlier no-uninstaller toast was cleared",
+                )?;
                 let pr = &app.model.programs;
                 let row = pr
                     .page
@@ -13653,6 +13897,38 @@ fn search_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "search-empty-folder-picker-selection",
+            act: |app, cx| {
+                app.hc_forced = Some(true);
+                app.event(cx, Event::Contrast(true));
+                app.scripted_folder = Some(r"D:\Portable\ProcessExplorer".into());
+                search_for(app, cx, "photoshp");
+                app.press_key(cx, KeyName::Tab, NONE);
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let plan = app
+                    .drop_plan()
+                    .ok_or("no intake sheet for the chosen folder")?;
+                want(
+                    app.hc && !app.view.title_search.widget.is_open(),
+                    "the intake sheet owns focus in contrast",
+                )?;
+                want(
+                    plan.folder.as_deref() == Some(r"D:\Portable\ProcessExplorer"),
+                    "the selected folder reached the review",
+                )?;
+                want(!app.model.flow.page.is_busy(), "nothing scans until review")?;
+                Ok("the chosen folder opened the normal intake sheet".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        page_step("search-close-folder-intake", |app, cx| {
+            app.press_key(cx, KeyName::Escape, NONE);
+            app.go(Page::History);
+        }),
+        Step {
             name: "search-enter-on-disabled-result-does-nothing",
             act: |app, cx| {
                 search_for(app, cx, "export log");
@@ -13676,6 +13952,45 @@ fn search_steps() -> Vec<Step> {
                 Ok("Enter left the disabled Export log result on screen".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "search-busy-program-inert",
+            act: |app, cx| {
+                use purge_ui_model::pipeline::force::ForceTarget;
+                let env = app.model.flow_env();
+                // Leave the sample request pending at the model boundary, so a fast reply
+                // cannot empty the busy state before the search has painted it.
+                let _ = app.model.flow.page.begin_force(
+                    ForceTarget::Folder {
+                        path: r"D:\Portable\ProcessExplorer".parse().unwrap(),
+                    },
+                    env,
+                );
+                search_for(app, cx, "docker desktop");
+                app.press_key(cx, KeyName::Enter, NONE);
+            },
+            check: |app| {
+                let search = &app.view.title_search.widget;
+                let reason = crate::model::STILL_RUNNING;
+                want(
+                    app.hc && app.model.flow.page.is_busy(),
+                    "the sample scan is waiting in high contrast",
+                )?;
+                want(
+                    search.is_open()
+                        && search.results().first().is_some_and(|row| {
+                            row.title == "Docker Desktop" && row.disabled.as_deref() == Some(reason)
+                        }),
+                    "the program row is disabled with the busy reason",
+                )?;
+                want(
+                    app.model.page == Page::History && !app.model.flow.dialog_open(),
+                    "Enter left the busy flow in place",
+                )?;
+                Ok("busy program cannot start an action".into())
+            },
+            settle: 350,
             early: false,
         },
     ]

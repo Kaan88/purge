@@ -466,7 +466,10 @@ fn a_broker_nobody_connects_to_ends_when_idle() {
 /// can have an answer; a dialog that is declined still ends in `consent_declined`.
 #[test]
 fn consent_shown_is_sent_when_the_dialog_is_up() {
-    let mut h = Harness::start();
+    let (logged, lines) = std::sync::mpsc::channel();
+    let mut h = Harness::start_logged(crate::testkit::test_limits(), move |line| {
+        logged.send(line.to_owned()).unwrap();
+    });
     h.consent.announce_shown();
     let c = h.client();
     let plan = make_plan(&c, 2);
@@ -483,6 +486,10 @@ fn consent_shown_is_sent_when_the_dialog_is_up() {
     assert_eq!(h.consent.sheet(), None);
     h.consent.answer(Outcome::Declined);
     assert_eq!(kind(&c.reply()), "consent_declined");
+    assert_eq!(
+        lines.recv_timeout(SECS).unwrap(),
+        "consent declined (A1B2-C3D4): prompt closed without approval"
+    );
     c.close();
     h.exit(SECS);
 }
@@ -849,6 +856,7 @@ fn a_full_event_channel_does_not_block_the_pipe_broken_signal() {
         tables: crate::session::Tables::new(),
         out: Box::new(NullOut),
         consent: Arc::new(NoConsent),
+        consent_log: Box::new(|_| {}),
         closer: Closer::new(),
         build: None,
         settings: Settings::default(),

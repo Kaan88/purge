@@ -75,11 +75,10 @@ Later (disabled when their end is in view) and by Left, Right, Home, End, Page U
 point). Walk steps `history-labels`, `history-long-title-tip`, `history-drag-pans`, `history-earlier-later`,
 `history-wheel`, `history-keys` and `history-tree` at 1360 x 860 and 1080 x 700. The whole-label
 requirement holds at rest after initial layout, Earlier and Later paging, and keyboard reveals.
-It will hold after a wheel or drag gesture once the toolkit supports settling on a column edge.
+The current `53e4009` toolkit pin also settles the strip to a column edge after wheel and drag gestures.
 
 Open items for History
 
-- Snap to whole columns after a drag or wheel gesture (TOOLKIT_REQUESTS “Follow-ups at `8c864dc`”).
 - Export log… is deferred from step 8. See the batch outcome below.
 - Delete now… for one item is available through “Quarantined items…” in the storage card.
 
@@ -104,6 +103,57 @@ Open items for History
 | M2 · Partial delete after an unrelated put-back | The index refresh preserves the held class and charge while the checked store still contains the residue of an earlier delete. The regression runs an early delete interrupted by a locked child, then refreshes after a different op is undone. | `2931fcd2` |
 | M3 · Legacy index dates | **Refresh retention and recovery** uses the broker’s existing recovery check. It backfills missing classes in one index write under the writer lock from the journals it already reads. The medium History read stays unelevated. Until refresh, an unknown class supplies no expiry date or past-retention count. | `2931fcd2` |
 | Delete choice and focus | The choice is revealed after the sidebar reaches its settled width. The whole card fits inside the compact viewport. Buttons retain their natural widths and can use separate rows. The walk checks the full card bounds and samples the painted checkbox outline. The status strip reports the amount held for recovery. | `8c687a6d` |
+
+**Step 8 · Shared input, search and shell**
+
+| Item | Outcome |
+|---|---|
+| #9 · Page entrance | The incoming page is the only content layer once the 120 ms slide starts. The rapid-navigation walk covers replacing an entrance in progress. |
+| #19 · Clipped targets | The pointer and automation bounds are clipped to each containing viewport. Settings, the review list and evidence, History and Quarantine keep the underlying geometry for keyboard reveal. |
+| #20 · Keyboard reach | Leftovers and History use the full logical row order. Quarantine registers every cleanup and item action. Settings keeps the ordinary settings and keep-rule actions in Tab order. Focus and UIA ScrollIntoView reveal the target through its viewports. The run log already supports keyboard paging. |
+| #21 · Popup automation | Search uses the toolkit result tree. Dropdown and edit-menu options use their toolkit popup nodes and action routes. Programs menu coverage came from step 3. |
+| #22 · Confirmation keys | The long command can be read with arrows, Page Up and Page Down, Home and End. The footer remains in place. |
+| #25 · Stale automation | Modal controls and their active popups take requests. Background Select, Toggle, Focus, SetValue, ScrollIntoView and Expand/Collapse are refused. |
+| #26 · Persistence notices | Keep-rule failures remain in the evidence pane or Settings card and use a live region. Failed saves describe the effect for the current run and the missing persistence. |
+| #27 · Checkbox labels | Already covered by batch 2. The visible label and check mark share a target and outline in the review and both delete choices. |
+| #28 · First elevation | Focus starts at Not now and held Enter cannot continue the explanation. |
+| #31 · Telemetry | Already fixed in the shared Privacy card. The Assistant's request wording has its own audit. |
+| #32 · Sample recovery | History and Quarantine explain the sample limit in the status strip. Quarantine also repeats it beside the recovery actions. |
+| #34 · Consent copy | The prompt attributes selection to Purge or the user and shows its separate required-review entries. |
+| #36 · Unknown sizes | Selected file sizes report the number unmeasured and distinguish a known lower bound from an unknown total. |
+| #37 · Local time | Cleanup dates and deadlines take the Windows offset at each instant. A model test spans the daylight-saving change and a local date boundary. |
+| #39 · Disabled reasons | Quarantine gives the reason in visible text and in the Review button's accessible description. Programs' disappeared-row check remains a separate follow-up. |
+| #40 · Quarantined items | The chooser shows the filename first and wraps it and its parent location. The individual confirmation leads with the original location. |
+| K3 · Busy search | The walk checks the disabled program row, its reason and the rejected Enter in high contrast. Per-action availability remains TK-23d. |
+| K4 · Folder picker | The walk sends cancellation and a selected folder through the same result handler as the native picker. Selection opens the scan-target review. |
+| K5 · Force remove toast | Entering the dialog clears the previous toast. The search walk triggers the earlier no-uninstaller toast before entering Force remove. |
+| Fable · Long native consent entry | The hostile sample fills both sanitized path fields with wide glyphs and escaped controls. A native probe showed one 572 × 452 px page on the hidden desktop. The preview harness can open the same fixture with `--native delete-now-long-entry`. |
+| Fable · Consent decline | The broker records the observed decline reason in the Windows Application log, including an invalid display field, a renderer error or a lost parent/client. |
+| Fable · Legacy retention | Refresh backfills the observed held classes when an unfinished journal has outcomes for its intents. A move with an unresolved intent waits for recovery. |
+| Fable · Compact Quarantine | Quarantine uses a 330 DIP detail pane below a 1,200 DIP client width, capped to 49% of the available content width. |
+
+The branch already had the whole-scan bands separate from the selection (#2), in-place uninstall
+stages (#8), the wrapping delete checkbox (#11), the independent evidence pane and separate legend
+(#12 and #15), the locked-file Back to review action (#23), sidebar tips on focus (#29), one copy of
+the quiet command (#33), an idle Uninstall card (#35), and the attention preview's “Showing … of …”
+count (#38). History retention, count wording, compact delete choices, original paths and session scan
+identity (#5, #7, #16, #18, K1 and K2) came from the earlier recovery batch. Programs' selection,
+filters, counts, columns, detail scrolling, automation and removed-row expansion remain covered by step 3.
+
+Remaining work includes #10 modal exit motion, #39 on the Programs disappeared row, and the genuine
+Windows 125% and 150% DPI checks. Toolkit items stay in [Toolkit requests](TOOLKIT_REQUESTS.md):
+the run log's pointer scrollbar, TK-23d and TK-23i, the disabled InfoBar focus ring, and any remaining
+TK-11 tile drawing issues. The fixed Information badge fill and timeline settling are already at
+the current pin. History export stays deferred under batch 2.
+
+The native Windows UI Automation probe at 1080 × 700 exposed Settings `ScrollItem` and
+`ExpandCollapse`. The offscreen notices link had empty bounds and Windows reported `IsOffscreen`
+as false. `ScrollIntoView` gave it visible bounds, and expanding the uninstall default exposed its
+option and allowed the same client to collapse the popup. The folder picker walk exercises the
+result handler with a sample choice. The native chooser itself is a separate Windows check.
+
+The final hidden desktop walk passed all 534 steps twice at 1360 × 860 and twice at 1080 × 700,
+including the keyboard and high-contrast checks.
 
 **Acceptance for step 7 (Assistant).**
 
@@ -360,6 +410,8 @@ The real Claude and Codex executables each answered one short question through P
 - Guard against an external process restoring settings in the same directory during Reset or credential cleanup. Consider moving the verified file to its backup name, publishing defaults without replacement, and denying writes and deletion while checking live credentials.
 - At the bridge pipe, recheck revocation, deadline, shutdown, and connection state after validating the disk epoch.
 - Pin the MCP client's descriptor directory identity and refuse reconnection after a junction retarget.
+- Bind a native folder picker result to the exact dialog that requested it if the caller closes and
+  reopens a different scan entry point while Windows is still returning the first selection.
 
 ## From 0.2.1 (2026-12-03)
 

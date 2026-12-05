@@ -157,6 +157,9 @@ pub struct Ctl {
     /// What the control stands for, when it is a row's ([`Ui::key`]).
     pub key: Option<Key>,
     pub rect: Rect,
+    /// Layout before pointer clipping, and the viewports that can reveal it (inside first).
+    pub layout_rect: Rect,
+    pub scroll_targets: [Option<ScrollTarget>; 2],
     pub role: Role,
     pub label: String,
     /// Tab reaches it and a click focuses it.
@@ -164,6 +167,14 @@ pub struct Ctl {
     pub disabled: bool,
     /// Declared by the dialog (or sheet, or palette) that is open over the page.
     pub modal: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollTarget {
+    pub pane: crate::bars::Pane,
+    pub view: Rect,
+    pub offset: f32,
+    pub content: f32,
 }
 
 // ---- the look ----------------------------------------------------------------------------------
@@ -340,6 +351,12 @@ pub struct Ui<'a, 'p, 'c> {
 }
 
 impl Ui<'_, '_, '_> {
+    /// Whether any of this rectangle is in the active viewport.
+    pub fn visible(&self, rect: Rect) -> bool {
+        self.hit_clip
+            .is_none_or(|clip| mdshared_ui::a11y::clip(rect, clip).is_some())
+    }
+
     /// Draws the scrollbar of `pane` for the view `area` (`scroll::scrollbar`: the track along
     /// its right edge) of `content` scrolled to `offset`, and records it for the pointer (TK-4):
     /// its thumb drags and its track pages. Thin at rest and wider while hovered or held, its
@@ -391,6 +408,7 @@ impl Ui<'_, '_, '_> {
     /// Declares a control: it takes the pointer where `rect` is, and the keyboard when
     /// `focusable`.
     pub fn reg(&mut self, id: Id, rect: Rect, role: Role, label: &str, focusable: bool) {
+        let layout_rect = rect;
         let rect = match self.hit_clip {
             Some(c) => within(rect, c),
             None => rect,
@@ -406,6 +424,8 @@ impl Ui<'_, '_, '_> {
             id,
             key: None,
             rect,
+            layout_rect,
+            scroll_targets: [None; 2],
             role,
             label: label.to_string(),
             focusable,
@@ -416,6 +436,7 @@ impl Ui<'_, '_, '_> {
 
     /// Declares a control that is there but cannot be used.
     pub fn reg_disabled(&mut self, id: Id, rect: Rect, role: Role, label: &str) {
+        let layout_rect = rect;
         let rect = match self.hit_clip {
             Some(c) => within(rect, c),
             None => rect,
@@ -424,12 +445,31 @@ impl Ui<'_, '_, '_> {
             id,
             key: None,
             rect,
+            layout_rect,
+            scroll_targets: [None; 2],
             role,
             label: label.to_string(),
             focusable: false,
             disabled: true,
             modal: self.modal,
         });
+    }
+
+    /// Keep logical controls in Tab and automation order, clipping only their hit rectangles.
+    /// A parent scroller records its viewport after its nested scroller does.
+    pub fn scroll_targets(&mut self, first: usize, target: ScrollTarget) {
+        for control in &mut self.ctls[first..] {
+            control.rect = within(control.rect, target.view);
+            if !control.disabled
+                && (control.focusable || matches!(control.role, Role::Segment { .. }))
+                && let Some(slot) = control
+                    .scroll_targets
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+            {
+                *slot = Some(target);
+            }
+        }
     }
 
     /// Gives the control `id` declared last what it stands for: its clicks act on `key`.
@@ -604,17 +644,20 @@ impl Ui<'_, '_, '_> {
         enabled: bool,
     ) {
         let pal = self.pal;
-        let ink = if !enabled {
-            // `.btn:disabled`: the field fill and the faint ink; the glyph stays, faded with
-            // the words (a subtle button keeps no fill).
-            self.reg_disabled(id, r, Role::Button, label);
-            push_face(self.p, &pal, r, style, false, false, false, self.hc);
-            pal.faint
-        } else {
+        if enabled {
             self.reg(id, r, Role::Button, label, true);
-            let (hot, down) = (self.hot(id), self.down(id));
-            push_face(self.p, &pal, r, style, hot, down, true, self.hc);
+        } else {
+            self.reg_disabled(id, r, Role::Button, label);
+        }
+        if !self.visible(r) {
+            return;
+        }
+        let (hot, down) = (enabled && self.hot(id), enabled && self.down(id));
+        push_face(self.p, &pal, r, style, hot, down, enabled, self.hc);
+        let ink = if enabled {
             push_ink(&pal, style, hot, self.hc)
+        } else {
+            pal.faint
         };
         let face = if style == Style::Accent {
             Face::Semibold
@@ -717,7 +760,9 @@ impl Ui<'_, '_, '_> {
         } else {
             self.reg_disabled(id, grow(r, 5.0), Role::Check(on), label);
         }
-        self.tick_mark(id, r, on, enabled, self.ringed(id));
+        if self.visible(grow(r, 5.0)) {
+            self.tick_mark(id, r, on, enabled, self.ringed(id));
+        }
     }
 
     /// A checkbox and its caption share the supplied target and focus outline.
@@ -789,6 +834,9 @@ impl Ui<'_, '_, '_> {
         } else {
             self.reg_disabled(id, grow(r, 4.0), Role::Switch(on), label);
         }
+        if !self.visible(grow(r, 4.0)) {
+            return;
+        }
         let look = toggle::Look {
             hovered: self.hot(id),
             pressed: self.down(id),
@@ -803,6 +851,9 @@ impl Ui<'_, '_, '_> {
         let pal = self.pal;
         let r = link::link_rect(self.p, x, y, text);
         self.reg(id, r, Role::Link, text, true);
+        if !self.visible(r) {
+            return r;
+        }
         let look = link::Look {
             hovered: self.hot(id),
             pressed: self.down(id),
@@ -828,6 +879,9 @@ impl Ui<'_, '_, '_> {
             label,
             true,
         );
+        if !self.visible(r) {
+            return;
+        }
         let look = dropdown::Look {
             hovered: self.hot(id),
             focused: self.ringed(id),

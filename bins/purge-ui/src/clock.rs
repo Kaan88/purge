@@ -19,7 +19,7 @@ pub fn programs() -> Clock {
     }
 }
 
-/// The History and Quarantine pages' clock: now, and the offset now.
+/// The History and Quarantine pages' clock: now, and the offset at each displayed time.
 pub fn now() -> local_time::Clock {
     let now = now_unix();
     let ticks = now
@@ -27,7 +27,7 @@ pub fn now() -> local_time::Clock {
         .saturating_add(UNIX_EPOCH_TICKS);
     local_time::Clock {
         now: FileTime(u64::try_from(ticks).unwrap_or(0)),
-        utc_offset_minutes: i32::try_from(offset_at(now) / 60).unwrap_or(0),
+        offset: LocalOffset::At(offset_at),
     }
 }
 
@@ -72,10 +72,9 @@ pub fn outbox_time(utc: &str) -> Option<String> {
         return None;
     }
     let time = FileTime((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime));
-    let offset = offset_at(time.to_unix_secs()) / 60;
     let clock = local_time::Clock {
         now: time,
-        utc_offset_minutes: i32::try_from(offset).ok()?,
+        offset: LocalOffset::At(offset_at),
     };
     Some(clock.today().d_mmm_yyyy_hh_mm())
 }

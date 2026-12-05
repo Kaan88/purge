@@ -1251,6 +1251,32 @@ fn broker_recovery_refresh_backfills_a_legacy_registry_only_index() {
     );
 }
 
+#[test]
+fn recovery_refresh_backfills_observed_backups_in_an_unfinished_legacy_session() {
+    let fx = Fx::new("unfinished-legacy-index");
+    let run = build_backups(&fx, at_day(0), false, false);
+    let state = journal::read_indexed(&run.session, None).unwrap().state;
+    assert!(!state.is_finished());
+    assert_eq!(state.open_intent_count(), 0);
+    assert!(state.unconfirmed().next().is_some());
+    let mut row = crate::report::summary_with_owner(&state, None, None);
+    row.held = None;
+    row.journal = None;
+    let mut legacy = SessionIndex::default();
+    legacy.upsert(row);
+    fx.roots.write_index(&legacy).unwrap();
+
+    let pending = crate::recover::pending_at_rest(&fx.roots, std::time::Duration::ZERO).unwrap();
+    assert!(
+        pending
+            .sessions
+            .iter()
+            .any(|p| p.session == *run.session.id())
+    );
+    let actual = fx.roots.read_index().unwrap();
+    assert_eq!(actual.sessions[0].held, Some(vec![RetentionClass::Backup]));
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Journal state
 // ---------------------------------------------------------------------------------------------------
