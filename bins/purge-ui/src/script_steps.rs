@@ -4799,6 +4799,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(assist_steps());
     s.extend(uninstall_step4_steps());
     s.extend(search_steps());
+    s.extend(prefs_notice_steps());
     s.extend(assist_service_conflict_steps());
     s.extend(program_identity::steps());
     s
@@ -14920,4 +14921,353 @@ fn search_steps() -> Vec<Step> {
             early: false,
         },
     ]
+}
+
+pub(crate) fn prefs_notice_frame(app: &PurgeApp, p: &Painter) -> Result<String, String> {
+    let notice = app
+        .ctl(id("PrefsSaveNotice"))
+        .ok_or("the notice was not drawn")?
+        .rect;
+    let (w, h) = app.view.drawn_size;
+    let retry = app.ctl(id("PrefsRetry")).ok_or("Retry was not drawn")?.rect;
+    want(
+        notice.x > 0.0 && notice.right() < w && notice.bottom() < h,
+        "notice leaves the page",
+    )?;
+    want(
+        notice.contains(retry.x, retry.y)
+            && retry.right() <= notice.right()
+            && retry.bottom() <= notice.bottom(),
+        "Retry leaves the notice",
+    )?;
+    want(
+        !crate::screens::prefs_notice().is_closable(),
+        "notice draws a close button",
+    )?;
+    let band_stops = app
+        .ctls
+        .iter()
+        .filter(|c| {
+            c.focusable
+                && c.rect.h > 0.0
+                && c.rect.w > 0.0
+                && c.rect.right() > notice.x
+                && c.rect.x < notice.right()
+                && c.rect.bottom() > notice.y
+                && c.rect.y < notice.bottom()
+        })
+        .map(|c| c.id)
+        .collect::<Vec<_>>();
+    want(
+        band_stops == [id("PrefsRetry")],
+        format!("unexpected focus stops in notice band: {band_stops:?}"),
+    )?;
+    // Sample the centre of the toolkit close glyph slot. It should be plain bar fill.
+    use mdshared_ui::infobar::{CLOSE_SIZE, PAD};
+    let x = ((notice.right() - PAD - CLOSE_SIZE / 2.0) * p.scale).floor() as usize;
+    let y = ((notice.y + PAD + CLOSE_SIZE / 2.0) * p.scale).floor() as usize;
+    let pixel = |x: usize, y: usize| {
+        let at = (y * p.bmp.width as usize + x) * 4;
+        p.bmp.pixels.get(at..at + 3)
+    };
+    let fill = pixel(x - 9, y);
+    want(
+        (y - 3..=y + 3).all(|y| (x - 3..=x + 3).all(|x| pixel(x, y) == fill)),
+        "a glyph was painted in the notice close slot",
+    )?;
+    let ink = app.pal.page;
+    for x in [notice.x - 5.0, notice.right() + 5.0] {
+        let x = (x * p.scale).floor() as usize;
+        let y = (notice.cy() * p.scale).floor() as usize;
+        let at = (y * p.bmp.width as usize + x) * 4;
+        want(
+            p.bmp.pixels.get(at..at + 3) == Some(&[ink[2], ink[1], ink[0]]),
+            format!(
+                "unpainted notice margin on {:?} at {x}, {y}",
+                app.model.page
+            ),
+        )?;
+    }
+    Ok(format!(
+        "{:?} fits, with painted notice margins at {w} × {h}",
+        app.model.page
+    ))
+}
+
+fn prefs_notice_check(app: &PurgeApp) -> Result<String, String> {
+    app.script_prefs_frame
+        .clone()
+        .ok_or("no notice frame was checked")?
+}
+
+fn prefs_notice_page(app: &mut PurgeApp, page: Page) {
+    app.script_prefs_frame = None;
+    app.note = format!("{page:?}");
+    app.go(page);
+}
+
+fn prefs_notice_page_checked(app: &PurgeApp) -> Result<String, String> {
+    want(
+        app.note == format!("{:?}", app.model.page),
+        "notice check is on the wrong page",
+    )?;
+    prefs_notice_check(app)
+}
+
+fn invoke_prefs_retry(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.event(
+        cx,
+        Event::Action(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: a11y::id("PrefsRetry"),
+            data: None,
+        }),
+    );
+}
+
+fn prefs_retry_exposed(app: &PurgeApp) -> bool {
+    let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+    tree.begin();
+    let focus = app.build_tree(&mut tree, "Purge", 1.0);
+    tree.end(focus).nodes.iter().any(|(key, node)| {
+        *key == a11y::id("PrefsRetry")
+            && node.label() == Some("Retry")
+            && node.supports_action(accesskit::Action::Click)
+            && !node.is_hidden()
+    })
+}
+
+fn prefs_tab_and_invoke(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.focus
+        .focus(crate::screens::nav_id(app.model.page.dest()));
+    for _ in 0..app.ctls.len() {
+        app.press_key(cx, KeyName::Tab, NONE);
+        if app.focus.is_focused(id("PrefsRetry")) {
+            break;
+        }
+    }
+    if !app.focus.is_focused(id("PrefsRetry")) {
+        app.note = "Tab did not reach Retry".into();
+        return;
+    }
+    app.script_prefs_retry = Some(false);
+    app.press_key(cx, KeyName::Enter, NONE);
+    app.note = if app.script_prefs_retry.is_none() {
+        String::new()
+    } else {
+        "Enter did not activate Retry".into()
+    };
+    app.script_prefs_retry = Some(false);
+    invoke_prefs_retry(app, cx);
+}
+
+fn prefs_retry_checked(app: &PurgeApp) -> Result<String, String> {
+    want(
+        app.note.is_empty() && app.focus.is_focused(id("PrefsRetry")),
+        &app.note,
+    )?;
+    want(
+        prefs_retry_exposed(app) && app.script_prefs_retry.is_none(),
+        "UIA could not invoke Retry",
+    )?;
+    want(
+        app.view
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text == "Still could not save your settings."),
+        "another failed Retry gave no feedback",
+    )?;
+    Ok("Tab reached Retry, and Enter and UIA invoked it. The repeat failure showed a toast".into())
+}
+
+fn prefs_notice_steps() -> Vec<Step> {
+    let mut steps = vec![Step {
+        name: "prefs-notice-populated-frame",
+        act: |app, cx| {
+            app.go(Page::Programs);
+            app.hc_forced = Some(false);
+            app.set_backdrop(cx, false);
+            app.set_theme(cx, ThemeChoice::Dark);
+        },
+        check: |app| {
+            want(
+                !app.view.prefs_save_failed
+                    && app.model.page == Page::Programs
+                    && app.ctl(LIST).is_some(),
+                "ordinary Programs frame was not populated",
+            )?;
+            Ok("Programs drawn before the notice".into())
+        },
+        settle: 350,
+        early: false,
+    }];
+    type NoticePage = (
+        &'static str,
+        &'static str,
+        fn(&mut PurgeApp, &mut Cx<'_, ()>),
+    );
+    let pages: [NoticePage; 5] = [
+        (
+            "prefs-notice-programs",
+            "prefs-retry-programs",
+            |app, cx| {
+                prefs_notice_page(app, Page::Programs);
+                app.set_theme(cx, ThemeChoice::Light);
+                app.prefs_save_result(cx, false);
+            },
+        ),
+        (
+            "prefs-notice-uninstall",
+            "prefs-retry-uninstall",
+            |app, _| prefs_notice_page(app, Page::Pipeline),
+        ),
+        (
+            "prefs-notice-quarantine",
+            "prefs-retry-quarantine",
+            |app, _| prefs_notice_page(app, Page::Quarantine),
+        ),
+        ("prefs-notice-history", "prefs-retry-history", |app, _| {
+            prefs_notice_page(app, Page::History)
+        }),
+        ("prefs-notice-settings", "prefs-retry-settings", |app, _| {
+            prefs_notice_page(app, Page::Settings)
+        }),
+    ];
+    for (page, retry, act) in pages {
+        steps.push(Step {
+            name: page,
+            act,
+            check: prefs_notice_page_checked,
+            settle: 450,
+            early: false,
+        });
+        steps.push(Step {
+            name: retry,
+            act: prefs_tab_and_invoke,
+            check: prefs_retry_checked,
+            settle: 350,
+            early: false,
+        });
+    }
+    steps.extend([
+        Step {
+            name: "prefs-notice-resize-and-theme",
+            act: |app, cx| {
+                app.script_prefs_size = Some(cx.size());
+                app.script_prefs_frame = None;
+                let mut size = cx.window().inner_size();
+                size.width += 24;
+                size.height += 24;
+                let _ = cx.window().request_inner_size(size);
+                app.set_theme(cx, ThemeChoice::Dark);
+            },
+            check: |app| {
+                want(
+                    app.script_prefs_size
+                        .is_some_and(|size| size != app.view.drawn_size),
+                    "the client did not resize",
+                )?;
+                prefs_notice_check(app)
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "prefs-notice-modal",
+            act: |app, cx| {
+                app.model.assist.dialog =
+                    Some(crate::link::assist::Dialog::Shutdown(Default::default()));
+                app.press_key(cx, KeyName::Tab, NONE);
+            },
+            check: |app| {
+                want(
+                    app.model.assist.shutdown_prompt()
+                        && !prefs_retry_exposed(app)
+                        && !app.focus.is_focused(id("PrefsRetry")),
+                    "Retry was exposed inside the dialog",
+                )?;
+                Ok("dialog kept Retry out of its keyboard and automation scope".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "prefs-retry-behind-modal-refused",
+            act: |app, cx| {
+                app.script_prefs_retry = Some(true);
+                invoke_prefs_retry(app, cx);
+            },
+            check: |app| {
+                want(
+                    app.view.prefs_save_failed && app.script_prefs_retry == Some(true),
+                    "UIA invoked Retry behind the dialog",
+                )?;
+                Ok("UIA could not invoke Retry behind the dialog".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "prefs-retry-success-restores-focus",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.focus.focus(id("PrefsRetry"));
+                invoke_prefs_retry(app, cx);
+            },
+            check: |app| {
+                want(
+                    !app.view.prefs_save_failed && app.ctl(id("PrefsSaveNotice")).is_none(),
+                    "saving did not clear the notice",
+                )?;
+                want(
+                    app.focus.is_focused(crate::screens::nav_id(Dest::Settings)),
+                    format!("focus after saving was {:?}", app.focus.focused()),
+                )?;
+                Ok("successful Retry cleared the notice and returned focus to Settings".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "prefs-close-surfaces-failure",
+            act: |app, cx| {
+                app.prefs_save_result(cx, false);
+                app.script_prefs_retry = Some(false);
+                app.script_prefs_exit = Some(false);
+                app.event(cx, Event::CloseRequested);
+            },
+            check: |app| {
+                want(
+                    app.script_prefs_retry.is_none(),
+                    "close did not retry the failed save",
+                )?;
+                want(
+                    app.script_prefs_exit == Some(false) && app.view.prefs_save_failed,
+                    "close hid the failure",
+                )?;
+                want(
+                    app.focus.is_focused(id("PrefsRetry")),
+                    "close failure did not focus Retry",
+                )?;
+                Ok("close retried and left the failure available".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "prefs-second-close-can-exit",
+            act: |app, cx| {
+                app.event(cx, Event::CloseRequested);
+                app.note = (app.script_prefs_exit.take() == Some(true)).to_string();
+            },
+            check: |app| {
+                want(app.note == "true", "a second close could not exit")?;
+                Ok("a second close exited with the settings still applied for this session".into())
+            },
+            settle: 350,
+            early: false,
+        },
+    ]);
+    steps
 }
