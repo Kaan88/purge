@@ -315,7 +315,13 @@ function Invoke-RecRecover {
     $afters = Get-RecAfters $RC.after
     Write-RigLog "calibration: N=$n lines; steps $($steps -join ','); afters $($afters -join ',')"
     $script:RecPlan = [ordered]@{ n = $n; steps = $steps; afters = $afters; ui = $ui; payload = $hash; subset = [bool]@($RC.steps).Count }
-    foreach ($k in $steps) { foreach ($a in $afters) { Invoke-RecRound $k $a $ui } }
+    foreach ($k in $steps) {
+        foreach ($a in $afters) {
+            if ($script:RigDiskStop) { throw 'Recovery stopped at the E: free-space reserve' }
+            if ($script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
+            Invoke-RecRound $k $a $ui
+        }
+    }
 }
 
 function Invoke-RecExtras {
@@ -389,8 +395,10 @@ try {
         Write-RigLog 'power off and restore rig-base (left off)'
         if ((Get-VmState) -in 'running', 'paused', 'stuck') { $null = Invoke-VBox @('controlvm', $M3Vm, 'poweroff'); $null = Wait-VmState @('poweroff', 'aborted') 120 }
         Start-Sleep -Seconds 3
-        $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', 'rig-base')
-        if ($r.code -ne 0) { Write-RigLog "  !! restore rig-base: $($r.out -join ' ')" }
+        if (-not $script:RigDiskStop) {
+            $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', 'rig-base')
+            if ($r.code -ne 0) { Write-RigLog "  !! restore rig-base: $($r.out -join ' ')" }
+        }
     } catch { Write-RigLog "  !! cleanup: $($_.Exception.Message)" }
 }
 if ($script:M3Fail -and $code -eq 0) { $code = 1 }

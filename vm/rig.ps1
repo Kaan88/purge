@@ -155,6 +155,17 @@ $script:PwFile    = $null
 $script:PwTemp    = $false
 $script:RigLogFile = $null
 $script:RigGuestPollCheck = $null
+$script:RigDiskStop = $false
+if ($script:OnWindows -and $env:RIG_E_RESERVE_GIB) {
+    $script:RigEReserve = [double]$env:RIG_E_RESERVE_GIB * 1GB
+    $script:RigGuestPollCheck = {
+        $free = (Get-PSDrive -Name E).Free
+        if ($free -lt $script:RigEReserve) {
+            $script:RigDiskStop = $true
+            throw "E: reached the VM run's free-space reserve ($free bytes remain)"
+        }
+    }
+}
 
 # --------------------------------------------------------------------------------------------- basics
 

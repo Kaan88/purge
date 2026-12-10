@@ -462,16 +462,6 @@ static partial class M3Sec {
     static AutomationElement UiFindId(AutomationElement root, string id) {
         return root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, id));
     }
-    static AutomationElement UiFindName(AutomationElement root, string name, ControlType type) {
-        foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, Condition.TrueCondition)) {
-            try {
-                if ((e.Current.Name ?? "") != name) continue;
-                if (type != null && e.Current.ControlType != type) continue;
-                return e;
-            } catch { }
-        }
-        return null;
-    }
     static string UiActivate(AutomationElement e) {
         object p;
         if (e.TryGetCurrentPattern(InvokePattern.Pattern, out p)) { ((InvokePattern)p).Invoke(); return "Invoke"; }
