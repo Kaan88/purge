@@ -231,11 +231,12 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
         let saved_endpoint = editor.stored_endpoint(&a.settings);
         let e = saved_endpoint.unwrap_or(&editor.original);
         let notice = editor
-            .conflict_notice(&a.settings)
+            .conflict_notice()
             .map_or(0.0, |msg| text_h(ui, w, msg));
         let stored = stored_draft_values(a, editor).map_or(0.0, |msg| text_h(ui, w, &msg));
-        let key = editor
-            .key_notice(v.assist.text(KEY).trim().is_empty())
+        let key = editor.key_notice().map_or(0.0, |msg| text_h(ui, w, msg));
+        let removal = editor
+            .key_removal_notice(&a.settings)
             .map_or(0.0, |msg| text_h(ui, w, msg));
         let title =
             ui.p.paragraph_height_wrapped(Face::Ui, 16.0, w, "Edit service", Wrap::Anywhere) + 8.0;
@@ -255,6 +256,7 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
             + notice
             + stored
             + key
+            + removal
             + message;
     }
     let details = active(a).map_or(0.0, |e| text_h(ui, w, &service_line(e)));
@@ -536,7 +538,7 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         16.0,
         ui.pal.text,
     );
-    if let Some(notice) = editor.conflict_notice(&a.settings) {
+    if let Some(notice) = editor.conflict_notice() {
         y += paragraph(ui, id("AssistDraftNotice"), x, y, w, notice);
     }
     if let Some(values) = stored_draft_values(a, editor) {
@@ -619,10 +621,13 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             "API key (optional)"
         };
         y = field_row(ui, v, KEY, label, y, w);
-        if let Some(notice) = editor.key_notice(v.assist.text(KEY).trim().is_empty()) {
+        if let Some(notice) = editor.key_notice() {
             y += paragraph(ui, id("AssistDraftKeyNotice"), x, y, w, notice);
         }
-        let removed = editor.remove_key;
+        if let Some(notice) = editor.key_removal_notice(&a.settings) {
+            y += paragraph(ui, id("AssistDraftRemovalNotice"), x, y, w, notice);
+        }
+        let removed = editor.removes_key();
         let mut draft_endpoint = e.clone();
         draft_endpoint.address = v.assist.text(ADDRESS).trim().to_owned();
         let saved =
@@ -763,10 +768,10 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         y += paragraph(ui, id("AssistTestText"), x, y, w, message);
     }
     let name = v.assist.text(NAME).trim();
-    let label = if let Some(action) = editor.conflict_action(&a.settings) {
+    let label = if let Some(action) = editor.conflict_action() {
         action.into()
     } else if e.kind == ProviderKind::Anthropic
-        && editor.remove_key
+        && editor.removes_key()
         && v.assist.text(KEY).trim().is_empty()
     {
         "Save changes".into()

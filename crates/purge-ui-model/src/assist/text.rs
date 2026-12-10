@@ -98,6 +98,9 @@ pub const DRAFT_SETTINGS_CHANGED: &str =
 pub const DRAFT_SERVICE_REMOVED: &str =
     "This service was removed in another Purge window. You can save your draft as a new service.";
 pub const DRAFT_KEY_REENTER: &str = "Re-enter the API key to include it when you save.";
+pub const DRAFT_KEY_REMOVAL_RESET: &str =
+    "Key removal was not applied. Choose Remove saved key again.";
+pub const DRAFT_KEY_REMOVAL_NOT_APPLIED: &str = "Key removal was not applied.";
 pub const DRAFT_KEY_CLEARED: &str = "The address changed. Enter the API key for this address.";
 
 pub fn test_answered(millis: u64) -> String {

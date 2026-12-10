@@ -309,7 +309,7 @@ impl PurgeApp {
                         self.model.assist.message = Some(text::DRAFT_KEY_CLEARED.into());
                         key.clear();
                     }
-                    editor.remove_key = false;
+                    editor.cancel_key_removal();
                     self.invalidate_catalogue();
                 }
             }
@@ -319,7 +319,7 @@ impl PurgeApp {
             if !self.view.assist.edit(KEY).field.text().is_empty()
                 && let Some(editor) = &mut self.model.assist.editor
             {
-                editor.remove_key = false;
+                editor.key_entered();
                 if self.model.assist.message.as_deref() == Some(text::DRAFT_KEY_CLEARED) {
                     self.model.assist.message = None;
                 }

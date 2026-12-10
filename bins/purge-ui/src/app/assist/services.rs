@@ -38,13 +38,8 @@ impl PurgeApp {
     fn open_editor(&mut self, endpoint: Endpoint, saved: bool) {
         self.model.assist.editor_generation += 1;
         self.view.assist.service_browse = None;
-        let editor = ServiceEditor {
-            destination: endpoint.consent_key(),
-            original: endpoint,
-            saved,
-            conflicted: false,
-            remove_key: false,
-        };
+        let identity = saved.then(|| self.model.assist.settings.service_identity());
+        let editor = ServiceEditor::new(endpoint, identity);
         let e = &editor.original;
         self.view.assist.cancel();
         self.view.assist.edit(ADDRESS).field.set_text(&e.address);
@@ -165,7 +160,7 @@ impl PurgeApp {
             return Err("Enter a model ID without hidden characters.");
         }
         next.set_model(id, model);
-        if editor.remove_key {
+        if editor.removes_key() {
             next.remove_key(id);
         }
         let value = self.view.assist.edit(KEY).field.text();
@@ -176,7 +171,10 @@ impl PurgeApp {
             next.on_key_stored(id);
         }
         let endpoint = next.endpoint(id).expect("editor endpoint").clone();
-        if kind == ProviderKind::Anthropic && !endpoint.has_key && (listing || !editor.remove_key) {
+        if kind == ProviderKind::Anthropic
+            && !endpoint.has_key
+            && (listing || !editor.removes_key())
+        {
             return Err("Enter an Anthropic API key.");
         }
         if !listing && let Some(problem) = endpoint.model_problem() {
@@ -307,12 +305,18 @@ impl PurgeApp {
         self.invalidate_catalogue();
     }
 
-    pub(in crate::app) fn finish_assist_settings_reload(&mut self) -> bool {
+    fn finish_assist_settings_reload(&mut self) -> bool {
         if !std::mem::take(&mut self.model.assist.settings_reloaded) {
             return false;
         }
         self.view.assist.cancel();
-        self.view.assist.edit(KEY).field.clear();
+        let key = &mut self.view.assist.edit(KEY).field;
+        if !key.text().is_empty()
+            && let Some(editor) = &mut self.model.assist.editor
+        {
+            editor.key_cleared();
+        }
+        key.clear();
         self.view.assist.service_browse = None;
         self.invalidate_catalogue();
         if self.model.page == Page::Settings && self.model.assist.editor.is_some() {
@@ -321,9 +325,19 @@ impl PurgeApp {
         true
     }
 
-    fn service_save_conflict(&mut self, settings: AssistSettings) {
-        self.model.assist.service_settings_changed(settings);
-        self.finish_assist_settings_reload();
+    pub(in crate::app) fn announce_assist_settings_reload(&mut self, cx: &mut Cx<'_, ()>) -> bool {
+        if !self.finish_assist_settings_reload() {
+            return false;
+        }
+        let notice = self
+            .model
+            .assist
+            .editor
+            .as_ref()
+            .and_then(ServiceEditor::conflict_notice)
+            .unwrap_or(text::SETTINGS_CHANGED_ELSEWHERE);
+        self.toast(cx, notice);
+        true
     }
 
     pub(super) fn show_assist_history(&mut self, cx: &mut Cx<'_, ()>, clear: bool) {
@@ -418,11 +432,9 @@ impl PurgeApp {
                     }
                 }
                 Err(ServiceSaveError::Stale(settings)) => {
-                    self.service_save_conflict(*settings);
-                    if !current || self.model.assist.editor.is_none() || self.shutdown.is_some() {
-                        self.toast(cx, text::SETTINGS_CHANGED_ELSEWHERE);
-                        self.hold_shutdown_notice(cx);
-                    }
+                    a.service_settings_changed(*settings);
+                    self.announce_assist_settings_reload(cx);
+                    self.hold_shutdown_notice(cx);
                 }
                 Err(ServiceSaveError::Unreadable(target, message)) => {
                     a.note_unreadable_settings(target);
@@ -652,7 +664,7 @@ impl PurgeApp {
             },
             "AssistKeyRemove" => {
                 if let Some(editor) = &mut a.editor {
-                    editor.remove_key = !editor.remove_key;
+                    editor.toggle_key_removal(&a.settings);
                     self.view.assist.edit(KEY).field.clear();
                     self.invalidate_catalogue();
                 }
@@ -1110,15 +1122,7 @@ mod tests {
             first.edit_saved_service(first_id, false);
             let mut second = editor_window(crate::prefs::Store::at(path.clone()), &path);
             second.edit_saved_service(second_id, false);
-            second.view.assist.edit(NAME).field.set_text(DRAFT_NAME);
-            second
-                .view
-                .assist
-                .edit(ADDRESS)
-                .field
-                .set_text(DRAFT_ADDRESS);
-            second.view.assist.model_combo.set_text(DRAFT_MODEL);
-            second.view.assist.edit(KEY).field.set_text("unsaved-key");
+            set_test_draft(&mut second);
             Self {
                 _profile: profile,
                 credentials,
@@ -1135,8 +1139,16 @@ mod tests {
             else {
                 panic!("the second window must receive a stale save");
             };
-            self.second.service_save_conflict(*latest);
+            self.second.model.assist.service_settings_changed(*latest);
+            assert!(self.second.finish_assist_settings_reload());
         }
+    }
+
+    fn set_test_draft(app: &mut PurgeApp) {
+        app.view.assist.edit(NAME).field.set_text(DRAFT_NAME);
+        app.view.assist.edit(ADDRESS).field.set_text(DRAFT_ADDRESS);
+        app.view.assist.model_combo.set_text(DRAFT_MODEL);
+        app.view.assist.edit(KEY).field.set_text("unsaved-key");
     }
 
     fn editor_window(store: crate::prefs::Store, path: &std::path::Path) -> PurgeApp {
@@ -1190,17 +1202,14 @@ mod tests {
         let a = &app.model.assist;
         let editor = a.editor.as_ref().expect("the unsaved editor stays open");
         assert_eq!(editor.original.id, id);
-        assert_eq!(editor.conflict_notice(&a.settings), Some(notice));
-        assert_eq!(editor.conflict_action(&a.settings), Some(action));
+        assert_eq!(editor.conflict_notice(), Some(notice));
+        assert_eq!(editor.conflict_action(), Some(action));
         assert_eq!(app.view.assist.text(NAME), DRAFT_NAME);
         assert_eq!(app.view.assist.text(ADDRESS), address);
         assert_eq!(app.view.assist.text(MODEL), DRAFT_MODEL);
         assert_eq!(app.view.assist.text(KEY), "");
-        assert_eq!(
-            editor.key_notice(app.view.assist.text(KEY).is_empty()),
-            Some(text::DRAFT_KEY_REENTER)
-        );
-        assert!(!editor.remove_key);
+        assert_eq!(editor.key_notice(), Some(text::DRAFT_KEY_REENTER));
+        assert!(!editor.removes_key());
         assert!(a.pending_settings.is_none());
         assert!(a.dialog.is_none());
     }
@@ -1229,7 +1238,7 @@ mod tests {
             race.second_id,
             DRAFT_ADDRESS,
             text::DRAFT_SETTINGS_CHANGED,
-            "Reapply",
+            "Reapply and use",
         );
         race.second.view.assist.edit(NAME).field.clear();
         assert!(matches!(
@@ -1311,7 +1320,7 @@ mod tests {
             race.second_id,
             online,
             text::DRAFT_SETTINGS_CHANGED,
-            "Reapply",
+            "Reapply and use",
         );
         let (next, key) = race.second.prepare_editor_save().unwrap();
         assert!(key.is_none());
@@ -1357,7 +1366,7 @@ mod tests {
             race.second_id,
             online,
             text::DRAFT_SETTINGS_CHANGED,
-            "Reapply",
+            "Reapply and use",
         );
         let a = &race.second.model.assist;
         let stored = a.editor.as_ref().unwrap().stored_endpoint(&a.settings);
@@ -1366,6 +1375,230 @@ mod tests {
         race.second.close_service_editor();
         assert!(race.second.model.assist.editor.is_none());
         assert_eq!(race.second.store.read_assistant().unwrap(), winner.settings);
+    }
+
+    #[test]
+    fn service_conflict_without_a_typed_key_has_no_reentry_notice() {
+        let mut race = ServiceRace::new();
+        race.second.view.assist.edit(KEY).field.clear();
+        assert!(save_editor(&mut race.first, &race.credentials, false).is_ok());
+
+        race.deliver_stale_save(false);
+
+        let editor = race.second.model.assist.editor.as_ref().unwrap();
+        assert_eq!(editor.key_notice(), None);
+    }
+
+    #[test]
+    fn service_conflict_accepts_a_reentered_key() {
+        let mut race = ServiceRace::new();
+        assert!(save_editor(&mut race.first, &race.credentials, false).is_ok());
+        race.deliver_stale_save(false);
+        assert_eq!(
+            race.second
+                .model
+                .assist
+                .editor
+                .as_ref()
+                .unwrap()
+                .key_notice(),
+            Some(text::DRAFT_KEY_REENTER)
+        );
+
+        race.second
+            .view
+            .assist
+            .edit(KEY)
+            .field
+            .set_text("replacement-test-key");
+        race.second.assist_edit_changed(KEY);
+
+        assert_eq!(
+            race.second
+                .model
+                .assist
+                .editor
+                .as_ref()
+                .unwrap()
+                .key_notice(),
+            None
+        );
+        let saved = save_editor(&mut race.second, &race.credentials, false)
+            .ok()
+            .unwrap();
+        let endpoint = saved.settings.endpoint(race.second_id).unwrap();
+        assert!(endpoint.has_key);
+        assert_eq!(
+            race.credentials.keys.borrow().get(&credential(endpoint)),
+            Some(&"test-key")
+        );
+    }
+
+    #[test]
+    fn service_conflict_reapplies_an_unsaved_service_under_a_fresh_id() {
+        let mut race = ServiceRace::new();
+        let mut first_draft = race.first.model.assist.settings.clone();
+        let first_id = first_draft.add_custom("Added by A", "http://localhost:1000/v1", "winner");
+        race.first
+            .open_editor(first_draft.endpoint(first_id).unwrap().clone(), false);
+        let mut second_draft = race.second.model.assist.settings.clone();
+        let second_id = second_draft.add_custom("Added by B", "http://localhost:2000/v1", "draft");
+        race.second
+            .open_editor(second_draft.endpoint(second_id).unwrap().clone(), false);
+        assert_eq!(first_id, second_id);
+        set_test_draft(&mut race.second);
+        let winner = save_editor(&mut race.first, &race.credentials, false)
+            .ok()
+            .unwrap();
+
+        race.deliver_stale_save(false);
+
+        assert_kept_draft(
+            &race.second,
+            second_id,
+            DRAFT_ADDRESS,
+            text::DRAFT_SETTINGS_CHANGED,
+            "Reapply and use",
+        );
+        let saved = save_editor(&mut race.second, &race.credentials, false)
+            .ok()
+            .unwrap();
+        assert_eq!(
+            saved.settings.endpoint(first_id),
+            winner.settings.endpoint(first_id)
+        );
+        let added = saved.settings.active().unwrap();
+        assert_ne!(added.id, second_id);
+        assert_eq!(added.name, DRAFT_NAME);
+    }
+
+    fn open_active_anthropic_removal(race: &mut ServiceRace) -> EndpointId {
+        let mut setup = race.first.model.assist.settings.clone();
+        let id = setup.add_anthropic();
+        setup.on_key_stored(id);
+        let binding = race.first.store.assistant_binding().unwrap();
+        let owner = setup.credential_profile(&binding).unwrap();
+        setup.set_credential_id(id, format!("profile-{owner:016x}/slot-previous"));
+        let previous_key = credential(setup.endpoint(id).unwrap());
+        race.credentials
+            .keys
+            .borrow_mut()
+            .insert(previous_key, "original-key");
+        setup.select(id);
+        setup.on_consent(true);
+        let saved = commit_saved(&race.first.store, setup, None, &race.credentials)
+            .ok()
+            .unwrap();
+        race.first.model.assist.settings = saved.settings.clone();
+        race.second.model.assist.settings = saved.settings;
+        race.second.edit_saved_service(id, false);
+        let a = &mut race.second.model.assist;
+        let editor = a.editor.as_mut().unwrap();
+        editor.toggle_key_removal(&a.settings);
+        assert!(editor.removes_key());
+        id
+    }
+
+    #[test]
+    fn service_conflict_keeps_key_removal_after_an_unrelated_edit() {
+        let mut race = ServiceRace::new();
+        let id = open_active_anthropic_removal(&mut race);
+        let key_name = credential(race.second.model.assist.settings.endpoint(id).unwrap());
+        let (normal, _) = race.second.prepare_editor_save().unwrap();
+        assert_eq!(normal.mode(), AssistMode::Off);
+        let mut renamed = race.first.model.assist.settings.clone();
+        renamed.set_name(race.first_id, "Renamed by A");
+        assert!(commit_saved(&race.first.store, renamed, None, &race.credentials).is_ok());
+
+        race.deliver_stale_save(false);
+
+        let a = &race.second.model.assist;
+        let editor = a.editor.as_ref().unwrap();
+        assert!(editor.removes_key());
+        assert_eq!(editor.conflict_action(), Some("Save changes"));
+        assert_eq!(editor.key_removal_notice(&a.settings), None);
+        let saved = save_editor(&mut race.second, &race.credentials, false)
+            .ok()
+            .unwrap();
+        assert_eq!(saved.settings.mode(), normal.mode());
+        assert!(!saved.settings.endpoint(id).unwrap().has_key);
+        assert!(!race.credentials.keys.borrow().contains_key(&key_name));
+        assert_eq!(
+            saved.settings.endpoint(race.first_id).unwrap().name,
+            "Renamed by A"
+        );
+    }
+
+    #[test]
+    fn service_conflict_reports_a_key_removal_reset_after_rotation() {
+        let mut race = ServiceRace::new();
+        let id = open_active_anthropic_removal(&mut race);
+        let mut rotated = race.first.model.assist.settings.clone();
+        rotated.on_key_stored(id);
+        let winner = commit_saved(
+            &race.first.store,
+            rotated,
+            Some((id, &"winning-key")),
+            &race.credentials,
+        )
+        .ok()
+        .unwrap();
+
+        race.deliver_stale_save(false);
+
+        let a = &mut race.second.model.assist;
+        let editor = a.editor.as_mut().unwrap();
+        assert!(!editor.removes_key());
+        assert_eq!(
+            editor.key_removal_notice(&a.settings),
+            Some(text::DRAFT_KEY_REMOVAL_RESET)
+        );
+        assert_eq!(editor.conflict_action(), Some("Reapply and use"));
+        let (reapply, _) = race.second.prepare_editor_save().unwrap();
+        assert_eq!(reapply.endpoint(id), winner.settings.endpoint(id));
+        assert_eq!(reapply.mode(), AssistMode::Online);
+        let a = &mut race.second.model.assist;
+        let editor = a.editor.as_mut().unwrap();
+        editor.toggle_key_removal(&a.settings);
+        assert!(editor.removes_key());
+        assert_eq!(editor.key_removal_notice(&a.settings), None);
+    }
+
+    #[test]
+    fn service_conflict_after_a_same_profile_reset_saves_as_new() {
+        let mut race = ServiceRace::new();
+        let binding = race.first.store.assistant_binding().unwrap();
+        let owner = race
+            .first
+            .model
+            .assist
+            .settings
+            .credential_profile(&binding)
+            .unwrap();
+        let mut reset = AssistSettings::reset_at(100);
+        reset.set_credential_profile(owner, binding);
+        reset.add_custom("New first service", DRAFT_ADDRESS, "first");
+        let replacement = reset.add_custom("New second service", DRAFT_ADDRESS, "second");
+        assert_eq!(replacement, race.second_id);
+        race.first.store.save_assistant(&reset).unwrap();
+
+        race.deliver_stale_save(false);
+
+        assert_kept_draft(
+            &race.second,
+            replacement,
+            DRAFT_ADDRESS,
+            text::DRAFT_SERVICE_REMOVED,
+            "Save as new",
+        );
+        let saved = save_editor(&mut race.second, &race.credentials, false)
+            .ok()
+            .unwrap();
+        assert_ne!(saved.settings.active().unwrap().id, replacement);
+        assert_eq!(
+            saved.settings.endpoint(replacement),
+            reset.endpoint(replacement)
+        );
     }
 
     #[derive(Default)]
@@ -2123,6 +2356,43 @@ mod tests {
         }
         assert!(credentials.keys.borrow().is_empty());
         assert_eq!(store.read_assistant().unwrap(), disk);
+
+        let path = root.outbox().with_file_name("ui-settings.ini");
+        let mut window = editor_window(store.clone(), &path);
+        window.edit_saved_service(id, false);
+        set_test_draft(&mut window);
+        let mut restored = disk.clone();
+        restored.set_credential_profile(2, binding);
+        restored.set_name(id, "Same ID from another profile");
+        restored.on_key_stored(id);
+        restored.set_credential_id(id, "profile-0000000000000002/slot-restored".into());
+        let restored_key_name = credential(restored.endpoint(id).unwrap());
+        credentials
+            .keys
+            .borrow_mut()
+            .insert(restored_key_name.clone(), "other-profile-key");
+        store.save_assistant(&restored).unwrap();
+
+        let Err(ServiceSaveError::Stale(latest)) = save_editor(&mut window, &credentials, false)
+        else {
+            panic!("the old profile's save must conflict");
+        };
+        window.model.assist.service_settings_changed(*latest);
+        assert!(window.finish_assist_settings_reload());
+        assert_kept_draft(
+            &window,
+            id,
+            DRAFT_ADDRESS,
+            text::DRAFT_SERVICE_REMOVED,
+            "Save as new",
+        );
+        let saved = save_editor(&mut window, &credentials, false).ok().unwrap();
+        assert_ne!(saved.settings.active().unwrap().id, id);
+        assert_eq!(saved.settings.endpoint(id), restored.endpoint(id));
+        assert_eq!(
+            credentials.keys.borrow()[&restored_key_name],
+            "other-profile-key"
+        );
     }
 
     #[test]
