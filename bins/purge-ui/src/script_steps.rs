@@ -9610,34 +9610,6 @@ fn assist_steps() -> Vec<Step> {
             early: true,
         },
         Step {
-            name: "assistant-model-undo-and-ime",
-            act: field_input::model,
-            check: field_input::checked,
-            settle: 200,
-            early: false,
-        },
-        Step {
-            name: "assistant-model-ime-scrolled-out",
-            act: field_input::model_scroll_out,
-            check: field_input::model_out_of_view,
-            settle: 450,
-            early: false,
-        },
-        Step {
-            name: "assistant-model-ime-hidden-commit",
-            act: field_input::model_commit_hidden,
-            check: field_input::model_committed,
-            settle: 450,
-            early: false,
-        },
-        Step {
-            name: "assistant-model-restore-after-ime",
-            act: field_input::restore_model,
-            check: field_input::checked,
-            settle: 250,
-            early: false,
-        },
-        Step {
             name: "assist-model-uia-noop-preserves-focus-and-scroll",
             act: |app, cx| {
                 let model = crate::screens::assist::MODEL;
@@ -9785,6 +9757,34 @@ fn assist_steps() -> Vec<Step> {
                 Ok(app.note.clone())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-undo-and-ime",
+            act: field_input::model,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-ime-scrolled-out",
+            act: field_input::model_scroll_out,
+            check: field_input::model_out_of_view,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-ime-hidden-commit",
+            act: field_input::model_commit_hidden,
+            check: field_input::model_committed,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-restore-after-ime",
+            act: field_input::restore_model,
+            check: field_input::checked,
+            settle: 250,
             early: false,
         },
         Step {

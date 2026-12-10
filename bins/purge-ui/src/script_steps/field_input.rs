@@ -529,7 +529,11 @@ fn scroll_editor_out(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, control: Id, whole
     let field = app.ctl(control).expect("the service field is drawn");
     let target = field.scroll_targets[0].expect("the service field belongs to Settings");
     let offset = if whole_card {
-        0.0
+        if app.view.script_assistant_card.y + target.offset >= target.view.bottom() {
+            0.0
+        } else {
+            target.content
+        }
     } else {
         target.offset + field.layout_rect.bottom() - target.view.y + 12.0
     };
@@ -544,7 +548,7 @@ pub(super) fn service_out_of_view<const ADDRESS_FIELD: bool>(
 ) -> Result<String, String> {
     let (control, _, _) = service_value::<ADDRESS_FIELD>();
     if !ADDRESS_FIELD {
-        assistant_card_below_view(app)?;
+        assistant_card_outside_view(app)?;
     }
     focus_is(app, control)?;
     want(
@@ -579,14 +583,12 @@ fn commit_and_return(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, committed: &str) {
     app.view.page_dirty = true;
 }
 
-fn assistant_card_below_view(app: &PurgeApp) -> Result<(), String> {
-    let title = app
-        .ctl(id("CardAssistant"))
-        .ok_or("the off-screen Assistant card was not declared")?;
+fn assistant_card_outside_view(app: &PurgeApp) -> Result<(), String> {
+    let card = app.view.script_assistant_card;
+    let viewport = app.view.page_area;
     want(
-        app.view.page_scroll.target() == 0.0
-            && title.layout_rect.y > app.view.page_area.bottom() + 32.0,
-        "the Assistant card must be entirely below the Settings viewport",
+        card.h > 0.0 && (card.y >= viewport.bottom() || card.bottom() <= viewport.y),
+        format!("the whole Assistant card {card:?} must be outside {viewport:?}"),
     )
 }
 
@@ -597,7 +599,7 @@ pub(super) fn model_scroll_out(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
 }
 
 pub(super) fn model_out_of_view(app: &PurgeApp) -> Result<String, String> {
-    assistant_card_below_view(app)?;
+    assistant_card_outside_view(app)?;
     focus_is(app, MODEL)?;
     want(
         app.view.assist.model_area.h <= 0.0
@@ -620,6 +622,7 @@ pub(super) fn model_committed(app: &PurgeApp) -> Result<String, String> {
 
 pub(super) fn restore_model(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
     app.press_key(cx, KeyName::Char('z'), CTRL);
+    app.press_key(cx, KeyName::Escape, NONE);
     record(app, equals(app, MODEL, ""));
 }
 

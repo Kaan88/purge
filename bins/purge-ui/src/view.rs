@@ -560,6 +560,7 @@ pub struct View {
     /// Settings: the section its index asked for, scrolled into view by the next frame; and the
     /// one it last chose with where that left the scroll (it stays current while the view is
     /// there).
+    pub script_assistant_card: Rect,
     pub settings_section: Option<usize>,
     pub settings_pick: Option<(usize, f32)>,
     /// Settings: the part a link asked for (`screens::settings::Anchor`), scrolled to the top of
@@ -710,6 +711,7 @@ impl View {
             pointer_newer: false,
             page_tip_shown: None,
             page_tip_hidden: None,
+            script_assistant_card: Rect::default(),
             settings_section: None,
             settings_pick: None,
             settings_anchor: None,
