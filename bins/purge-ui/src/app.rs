@@ -3,6 +3,7 @@
 //! or a key finds the control it is for in the list the last frame declared, and `activate`
 //! says what that control does.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -166,6 +167,7 @@ pub struct PurgeApp {
     /// What the last frame declared, as one number: the accessibility tree is asked for again
     /// when a frame declares something else.
     tree_sig: u64,
+    program_nodes: RefCell<programs::ProgramListNodes>,
     until: Option<Instant>,
     launched: Instant,
     frames: u32,
@@ -184,6 +186,10 @@ pub struct PurgeApp {
     pub(crate) script_ime_focus: Option<Rect>,
     /// The exact request the Copy action would put on the Windows clipboard.
     pub(crate) script_copied_body: Option<String>,
+    /// The uninstall command a scripted More action would copy.
+    pub(crate) script_copied_command: Option<String>,
+    /// The URL a scripted program web search would open.
+    pub(crate) script_web_search: Option<String>,
     /// The most recent composer shortcut result, separate from the walk's saved request body.
     pub(crate) script_review_shortcut_error: Option<&'static str>,
     /// For the script: the Windows page a hint's "Open Settings" would have opened (the walk
@@ -328,6 +334,95 @@ mod shutdown_tests {
     }
 }
 
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+    use purge_rpc::methods::RestorePoint;
+    use purge_ui_model::pipeline::AfterUninstall;
+
+    #[test]
+    fn merge_changed_copies_each_field_and_preserves_unchanged_overrides() {
+        let old = Prefs::default();
+        // Keep this exhaustive: adding a field requires adding a case below.
+        let Prefs {
+            theme: _,
+            preset: _,
+            backdrop: _,
+            sidebar_icons: _,
+            kept: _,
+            records_bar_seen: _,
+            prefer_quiet: _,
+            restore_point: _,
+            after_uninstall: _,
+            show_weak: _,
+            other_profiles: _,
+            watch: _,
+            sort: _,
+        } = old;
+        type Change = (&'static str, fn(&mut Prefs));
+        let changes: &[Change] = &[
+            ("theme", |p| p.theme = ThemeChoice::Light),
+            ("preset", |p| p.preset = Preset::Blue),
+            ("backdrop", |p| p.backdrop = true),
+            ("sidebar_icons", |p| p.sidebar_icons = Some(true)),
+            ("kept", |p| p.kept.strength = Some(42)),
+            ("records_bar_seen", |p| p.records_bar_seen = true),
+            ("prefer_quiet", |p| p.prefer_quiet = false),
+            ("restore_point", |p| p.restore_point = RestorePoint::Off),
+            ("after_uninstall", |p| {
+                p.after_uninstall = AfterUninstall::Ask
+            }),
+            ("show_weak", |p| p.show_weak = true),
+            ("other_profiles", |p| p.other_profiles = true),
+            ("watch", |p| p.watch = false),
+            ("sort", |p| p.sort = Some((SortKey::Size, true))),
+        ];
+        for (index, (name, change)) in changes.iter().enumerate() {
+            let mut new = old;
+            change(&mut new);
+            assert_ne!(new, old, "{name} must differ from the default");
+            let mut saved = old;
+            for (other, (_, change_other)) in changes.iter().enumerate() {
+                if other != index {
+                    change_other(&mut saved);
+                }
+            }
+            let mut expected = saved;
+            change(&mut expected);
+            merge_changed(&mut saved, &old, &new);
+            assert_eq!(saved, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn watch_survives_store_reload_in_both_directions() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        let mut store = Store::at(path.clone());
+        let mut old = store.load();
+        let mut saved = old;
+        assert!(old.watch);
+        for expected in [false, true] {
+            let mut new = old;
+            new.watch = expected;
+            merge_changed(&mut saved, &old, &new);
+            store.save(&saved);
+            let mut unrelated = new;
+            unrelated.show_weak = !new.show_weak;
+            merge_changed(&mut saved, &new, &unrelated);
+            store.save(&saved);
+            let mut fresh = Store::at(path.clone());
+            let loaded = fresh.load();
+            assert_eq!(loaded.watch, expected);
+            assert_eq!(loaded.start_values(true).watch, Some(expected));
+            old = loaded;
+            saved = loaded;
+            store = fresh;
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// The folder field of a forced removal (M4 F2).
 const FORCE_PATH: Id = screens::FORCE_PATH;
 
@@ -335,6 +430,32 @@ const FORCE_PATH: Id = screens::FORCE_PATH;
 const KEEP_UNREADABLE: &str = "keep.json could not be read, so Purge keeps it as it is and makes no rule. Fix or delete the file to make rules again.";
 const KEEP_FULL: &str = "There are too many \"Always keep\" rules. Remove some in Settings first.";
 const KEEP_NOT_SAVED: &str = "The rule applies now but could not be saved for next time.";
+
+/// Merge only choices changed in this run, leaving command-line overrides temporary.
+fn merge_changed(saved: &mut Prefs, old: &Prefs, new: &Prefs) {
+    macro_rules! merge {
+        ($($field:ident),+ $(,)?) => {
+            $(if new.$field != old.$field {
+                saved.$field = new.$field;
+            })+
+        };
+    }
+    merge!(
+        preset,
+        theme,
+        backdrop,
+        sidebar_icons,
+        kept,
+        records_bar_seen,
+        prefer_quiet,
+        restore_point,
+        after_uninstall,
+        show_weak,
+        watch,
+        other_profiles,
+        sort,
+    );
+}
 
 impl PurgeApp {
     pub fn new(o: Options) -> PurgeApp {
@@ -416,6 +537,7 @@ impl PurgeApp {
             pointer: (-1.0, -1.0),
             type_ahead: TypeAhead::new(),
             tree_sig: 0,
+            program_nodes: RefCell::default(),
             until: o.seconds.map(|s| o.launched + Duration::from_secs(s)),
             launched: o.launched,
             frames: 0,
@@ -428,6 +550,8 @@ impl PurgeApp {
             note: String::new(),
             script_ime_focus: None,
             script_copied_body: None,
+            script_copied_command: None,
+            script_web_search: None,
             script_review_shortcut_error: None,
             opened_page: None,
             scripted: o.script,
@@ -535,35 +659,7 @@ impl PurgeApp {
             (prefs.preset, prefs.theme, prefs.backdrop) != (old.preset, old.theme, old.backdrop);
         // Only what changed is written over the saved settings: what the command line chose
         // for this run stays this run's.
-        let s = &mut self.saved;
-        if prefs.preset != old.preset {
-            s.preset = prefs.preset;
-        }
-        if prefs.theme != old.theme {
-            s.theme = prefs.theme;
-        }
-        if prefs.backdrop != old.backdrop {
-            s.backdrop = prefs.backdrop;
-        }
-        if prefs.sidebar_icons != old.sidebar_icons {
-            s.sidebar_icons = prefs.sidebar_icons;
-        }
-        // M4-SETTINGS.
-        if prefs.prefer_quiet != old.prefer_quiet {
-            s.prefer_quiet = prefs.prefer_quiet;
-        }
-        if prefs.restore_point != old.restore_point {
-            s.restore_point = prefs.restore_point;
-        }
-        if prefs.after_uninstall != old.after_uninstall {
-            s.after_uninstall = prefs.after_uninstall;
-        }
-        if prefs.show_weak != old.show_weak {
-            s.show_weak = prefs.show_weak;
-        }
-        if prefs.other_profiles != old.other_profiles {
-            s.other_profiles = prefs.other_profiles;
-        }
+        merge_changed(&mut self.saved, &old, &prefs);
         self.model.prefs = prefs;
         let sample = self.model.sample();
         if prefs.start_values(sample) != old.start_values(sample) {
@@ -701,7 +797,7 @@ impl PurgeApp {
             !c.disabled
                 && (screens::holds_pointer(c.id)
                     || screens::shows_tip(c.id)
-                    || !matches!(c.role, Role::Text | Role::Progress(_)))
+                    || !matches!(c.role, Role::Text | Role::Live | Role::Progress(_)))
                 && c.rect.w > 0.0
                 && c.rect.h > 0.0
                 && c.rect.contains(x, y)
@@ -1827,19 +1923,29 @@ impl PurgeApp {
 
     fn press_list(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
         // A press on the list's scrollbar was the bar's (`bar_event`), before this.
-        let l = &mut self.view.list;
+        if self.model.page != Page::Programs || self.view.footprint {
+            return;
+        }
+        let l = &self.view.list;
         let mods = self.fake_mods.unwrap_or(cx.mods());
+        let pr = &mut self.model.programs;
         match l.row_at(x, y) {
-            Some(row) => {
+            Some(painted_row) => {
+                let Some(row) = l.painted.get(painted_row).and_then(|id| pr.row_of(id)) else {
+                    return;
+                };
+                if mods.shift && l.painted.iter().ne(pr.rows.iter().map(|&i| &pr.all[i].id)) {
+                    return;
+                }
                 // A click adds its row to the selection or takes it out, and the rows picked
                 // before stay picked (the user's choice, 2026-12-02: several programs are picked
                 // by clicking them one after another, no Ctrl needed). It is Ctrl+click, the
                 // check box's own meaning, anywhere on the row; Shift+click adds the run from
                 // the last click without dropping the rest. A press on empty space still clears.
                 let mods = Mods { ctrl: true, ..mods };
-                self.model.programs.click(row, mods);
+                pr.click(row, mods);
                 // The row clicked is the one inspected, ticked or unticked (step 3).
-                self.model.programs.inspect_row(row);
+                pr.inspect_row(row);
             }
             // A press under the last row clears; one on the group above the rows ("Needs
             // attention", the list's label) changes nothing.
@@ -1869,12 +1975,11 @@ impl PurgeApp {
                     pm.menu.pointer(x, y);
                     true
                 })
-                .then(|| pm.menu.chosen().map(|c| (pm.kind, c)))
+                .then(|| pm.menu.chosen())
                 .flatten()
             });
-            if let Some((kind, c)) = chosen {
-                self.close_menu(true);
-                self.menu_chosen(cx, kind, c);
+            if let Some(chosen) = chosen {
+                self.choose_menu(cx, chosen);
             }
             return;
         }
@@ -2722,17 +2827,24 @@ impl PurgeApp {
             return;
         }
         self.model.programs.commit_sel();
+        if self.scripted {
+            self.model.programs.out.retain(|req| {
+                if let purge_ui_model::programs::ProgramsRequest::OpenWeb { url } = req {
+                    self.script_web_search = Some(url.clone());
+                    return false;
+                }
+                true
+            });
+        }
         let Some(link) = &mut self.link else {
             return;
         };
         let had_assist_dialog = self.model.assist.dialog.is_some();
         let changed = link.pump(&mut self.model);
         let outside_retry_at = link.outside_retry_at();
-        if std::mem::take(&mut self.model.assist.settings_reloaded) {
-            self.leave_assist_settings();
-        }
+        let settings_reloaded = self.announce_assist_settings_reload(cx);
         self.sync_assist_page();
-        if changed {
+        if changed || settings_reloaded {
             screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
             cx.request_redraw_all();
@@ -3031,10 +3143,11 @@ impl PurgeApp {
                     scroll,
                     multiselect: true,
                 };
+                let mut nodes = self.program_nodes.borrow_mut();
                 let list = a11y::list(tree, &l, |i| {
                     let g = &pr.all[pr.rows[i]];
                     a11y::Row {
-                        key: pr.rows[i],
+                        key: nodes.key(&g.id),
                         label: g.accessible.clone(),
                         author: String::new(),
                         selected: pr.sel.contains(i),
@@ -3044,8 +3157,9 @@ impl PurgeApp {
                 // ("Name[  new]\nPublisher · Kind"): the rig finds a program's row by it.
                 for (i, at) in pr.rows.iter().enumerate() {
                     let g = &pr.all[*at];
-                    let row = a11y::item_id(list, *at);
-                    let text = a11y::id(&format!("{}.Text.{at}", LIST.0));
+                    let key = nodes.key(&g.id);
+                    let row = a11y::item_id(list, key);
+                    let text = a11y::id(&format!("{}.Text.{key}", LIST.0));
                     // In the list's own frame, as `a11y::list` places the row: the list node's
                     // transform moves its rows and their parts by the scroll together.
                     let r = Rect::new(
@@ -3058,7 +3172,7 @@ impl PurgeApp {
                     // The row's tick: a check box of its own, "Select <name>", whose Toggle adds
                     // or removes this one row (UI_TODO 24); the row's SelectionItem still selects
                     // it alone.
-                    let tick = a11y::id(&format!("{}.Tick.{at}", LIST.0));
+                    let tick = programs::ProgramListNodes::tick(key);
                     let mut t = a11y::check_box(
                         &format!("Select {}", g.name),
                         "",
@@ -3080,7 +3194,7 @@ impl PurgeApp {
                 }
                 if focused == Some(LIST) {
                     focus = match pr.sel.cursor().and_then(|r| pr.rows.get(r)) {
-                        Some(key) => a11y::item_id(list, *key),
+                        Some(&at) => a11y::item_id(list, nodes.key(&pr.all[at].id)),
                         None => list,
                     };
                 }
@@ -3560,9 +3674,7 @@ impl PurgeApp {
                     && lit
                     && let Some(chosen) = pm.menu.chosen()
                 {
-                    let kind = pm.kind;
-                    self.close_menu(true);
-                    self.menu_chosen(cx, kind, chosen);
+                    self.choose_menu(cx, chosen);
                 }
                 return true;
             }
@@ -3661,25 +3773,7 @@ impl PurgeApp {
             return;
         }
         let find = |app: &PurgeApp, node: accesskit::NodeId| app.ctl_of_node(node);
-        let row_of = |app: &PurgeApp, node: accesskit::NodeId| {
-            if app.model.page != Page::Programs {
-                return None;
-            }
-            let pr = &app.model.programs;
-            let key = a11y::key_of(LIST.0, pr.all.len(), node)?;
-            pr.rows.iter().position(|r| *r == key)
-        };
-        // A row's tick node ("Select <name>"): its Toggle adds or removes that row (UI_TODO 24).
-        let tick_of = |app: &PurgeApp, node: accesskit::NodeId| {
-            if app.model.page != Page::Programs {
-                return None;
-            }
-            let pr = &app.model.programs;
-            pr.rows
-                .iter()
-                .find(|at| a11y::id(&format!("{}.Tick.{at}", LIST.0)) == node)
-                .map(|at| pr.all[*at].id.clone())
-        };
+        let row_of = |app: &PurgeApp, node| app.program_row_for_node(node, false);
         cx.request_redraw_all();
         // The History timeline's points and its two buttons (TK-22's own nodes).
         if let (Some(layout), Page::History) = (self.view.hist.layout, self.model.page)
@@ -3716,15 +3810,12 @@ impl PurgeApp {
             return;
         }
         match req {
-            a11y::Request::Click(node) if tick_of(self, node).is_some() => {
-                if !self.overlay()
-                    && let Some(p) = tick_of(self, node)
-                {
-                    self.toggle_program(&p);
-                }
-            }
             a11y::Request::Click(node) => {
-                if let Some(c) = find(self, node) {
+                if !self.overlay()
+                    && let Some(row) = self.program_row_for_node(node, true)
+                {
+                    self.model.programs.with_sel(|s| s.toggle(row));
+                } else if let Some(c) = find(self, node) {
                     if c.disabled || (self.overlay() && !c.modal) {
                         return;
                     }
@@ -3753,7 +3844,9 @@ impl PurgeApp {
                         self.reveal_control(c.id);
                         self.focus.focus(c.id);
                     }
-                } else if let Some(row) = row_of(self, node) {
+                } else if let Some(row) =
+                    row_of(self, node).or_else(|| self.program_row_for_node(node, true))
+                {
                     self.focus.focus(LIST);
                     self.model.programs.sel.set_cursor(row);
                 }

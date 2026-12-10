@@ -19,6 +19,8 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod program_identity;
+
 const LIST: Id = Id("ProgramList", 0);
 
 /// B1's long command: the interactive one, and with " /SILENT" the quiet one.
@@ -4797,6 +4799,8 @@ pub fn steps() -> Vec<Step> {
     s.extend(assist_steps());
     s.extend(uninstall_step4_steps());
     s.extend(search_steps());
+    s.extend(assist_service_conflict_steps());
+    s.extend(program_identity::steps());
     s
 }
 
@@ -7173,15 +7177,17 @@ fn force_steps() -> Vec<Step> {
     vec![
         // F1: an entry with no uninstall command: its Uninstall runs nothing and offers Force
         // remove; from then on the Programs page says why it cannot be uninstalled.
+        page_step("force-show-unnamed-tab", |app, cx| {
+            app.press_key(cx, KeyName::Char('1'), CTRL);
+            // An empty search: Esc in the field clears what an earlier step left there.
+            app.focus_filter();
+            app.press_key(cx, KeyName::Escape, NONE);
+            app.click(cx, id("TabUnnamed"));
+            refocus(app, cx);
+        }),
         Step {
             name: "force-no-uninstaller",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('1'), CTRL);
-                // An empty search: Esc in the field clears what an earlier step left there.
-                app.focus_filter();
-                app.press_key(cx, KeyName::Escape, NONE);
-                app.click(cx, id("TabUnnamed"));
-                refocus(app, cx);
                 let pr = &app.model.programs;
                 let row = pr
                     .rows
@@ -7288,13 +7294,27 @@ fn force_steps() -> Vec<Step> {
             settle: 900,
             early: false,
         },
+        page_step("force-filter-to-keepass", |app, cx| {
+            app.click(cx, id("TabApps"));
+            retype_search(app, cx, "keepass");
+            refocus(app, cx);
+        }),
+        Step {
+            name: "force-show-keepass",
+            act: |app, cx| click_row(app, cx, 0),
+            check: |app| {
+                want(
+                    said(app, id("DName")) == "KeePassXC",
+                    "KeePassXC's pane did not paint",
+                )
+                .map(|()| "KeePassXC's More button is ready".into())
+            },
+            settle: 400,
+            early: false,
+        },
         Step {
             name: "force-dialog-opens",
             act: |app, cx| {
-                app.click(cx, id("TabApps"));
-                retype_search(app, cx, "keepass");
-                refocus(app, cx);
-                click_row(app, cx, 0);
                 menu_pick(app, cx, crate::screens::DMORE, "Force remove\u{2026}");
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
@@ -11314,6 +11334,124 @@ fn assist_steps() -> Vec<Step> {
     ]
 }
 
+fn assist_service_conflict_steps() -> Vec<Step> {
+    use crate::link::assist::{ServiceSave, ServiceSaveError};
+    use purge_ui_model::assist::{AssistSettings, Preset, text};
+
+    fn stale_result(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, mut latest: AssistSettings) {
+        latest.advance_revision();
+        let (tx, result) = std::sync::mpsc::channel();
+        tx.send(Err(ServiceSaveError::Stale(Box::new(latest))))
+            .ok()
+            .unwrap();
+        let a = &mut app.model.assist;
+        a.saving = true;
+        a.service_save = Some(ServiceSave {
+            generation: a.editor_generation,
+            close_editor: true,
+            reset: false,
+            result,
+        });
+        app.pump(cx);
+    }
+
+    fn visible_label(app: &PurgeApp, control: &'static str, label: &str) -> Result<(), String> {
+        let c = app
+            .ctl(id(control))
+            .ok_or_else(|| format!("no control {control}"))?;
+        want(
+            c.rect.w > 0.0 && c.rect.h > 0.0 && c.label == label,
+            format!("{control} should show {label}, got {}", c.label),
+        )
+    }
+
+    vec![
+        Step {
+            name: "assist-service-conflict-reapply",
+            act: |app, cx| {
+                app.go(Page::Settings);
+                let settings = &mut app.model.assist.settings;
+                let id = settings.add_preset(Preset::Ollama);
+                settings.set_name(id, "Draft Ollama");
+                settings.set_model(id, "draft-model");
+                app.edit_saved_service(id, false);
+
+                let mut latest = app.model.assist.settings.clone();
+                latest.set_name(id, "Saved Ollama");
+                latest.set_model(id, "saved-model");
+                stale_result(app, cx, latest);
+            },
+            check: |app| {
+                let a = &app.model.assist;
+                want(
+                    !a.saving && a.service_save.is_none() && a.editor.is_some(),
+                    "stale worker result should leave the editor open",
+                )?;
+                want(
+                    app.view.assist.text(crate::screens::assist::NAME) == "Draft Ollama"
+                        && app.view.assist.text(crate::screens::assist::MODEL) == "draft-model",
+                    "draft name and model should stay in the fields",
+                )?;
+                visible_label(app, "AssistDraftNotice", text::DRAFT_SETTINGS_CHANGED)?;
+                visible_label(
+                    app,
+                    "AssistStoredService",
+                    "Saved service: Saved Ollama · http://127.0.0.1:11434 · saved-model · On this PC · Ready",
+                )?;
+                visible_label(app, "AssistUse", "Reapply and use")?;
+                visible_label(app, "AssistEditorCancel", "Discard")?;
+                want(
+                    app.ctl(id("Toast")).is_some_and(|c| {
+                        matches!(c.role, Role::Live) && c.label == text::DRAFT_SETTINGS_CHANGED
+                    }),
+                    "the current editor's conflict must be announced by a live toast",
+                )?;
+                Ok("stale worker result keeps the draft and shows the saved values, Reapply and use, and Discard".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-service-conflict-save-as-new",
+            act: |app, cx| {
+                if let Some(editor) = &app.model.assist.editor {
+                    let mut latest = app.model.assist.settings.clone();
+                    latest.remove_endpoint(editor.original.id);
+                    stale_result(app, cx, latest);
+                }
+            },
+            check: |app| {
+                visible_label(app, "AssistDraftNotice", text::DRAFT_SERVICE_REMOVED)?;
+                want(
+                    app.ctl(id("AssistStoredService")).is_none(),
+                    "a removed service has no stored values",
+                )?;
+                visible_label(app, "AssistUse", "Save as new")?;
+                visible_label(app, "AssistEditorCancel", "Discard")?;
+                Ok("a removed service offers Save as new and Discard".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-service-conflict-discard",
+            act: |app, cx| {
+                app.click(cx, id("AssistEditorCancel"));
+            },
+            check: |app| {
+                want(
+                    app.model.assist.editor.is_none(),
+                    "Discard should close the draft",
+                )?;
+                has(app, "AssistServiceBox")?;
+                Ok("Discard returns to saved services".into())
+            },
+            settle: 350,
+            early: false,
+        },
+    ]
+}
+
 // ---- Programs step 3 (docs/DESIGN_1_0.md, "Programs and scan intake"; mockup rev 4) ----------------
 
 /// Back to the plain Apps list: Programs, no search, no filter, nothing ticked, the List view.
@@ -11471,10 +11609,10 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 600,
             early: false,
         },
+        page_step("p3-reset-filter-before-selecting", plain_programs),
         Step {
             name: "p3-hidden-by-filter",
             act: |app, cx| {
-                plain_programs(app, cx);
                 click_row_adding(app, cx, 0);
                 click_row_adding(app, cx, 1);
                 let pr = &app.model.programs;
@@ -11739,8 +11877,11 @@ fn programs_step3_steps() -> Vec<Step> {
                 // The row's tick node ("Select <name>") toggles that row alone (UI_TODO 24).
                 app.note.clear();
                 let pr = &app.model.programs;
-                let at = pr.rows[2];
-                let node = a11y::id(&format!("ProgramList.Tick.{at}"));
+                let name = &pr.all[pr.rows[2]].name;
+                let Some((_, node)) = program_identity::nodes(app, name) else {
+                    app.note = format!("no tick for {name}");
+                    return;
+                };
                 for _ in 0..2 {
                     app.event(
                         cx,
@@ -11764,14 +11905,14 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 400,
             early: false,
         },
+        page_step("p3-filter-to-docker", |app, cx| {
+            app.note.clear();
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-details",
-            act: |app, cx| {
-                app.note.clear();
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
-                click_row(app, cx, 0);
-            },
+            act: |app, cx| click_row(app, cx, 0),
             check: |app| {
                 let name = said(app, id("DName"));
                 let pr = &app.model.programs;
@@ -12563,12 +12704,14 @@ fn programs_step3_steps() -> Vec<Step> {
         },
         // UI_TODO 14 at every size (the compact walk runs it at 1080 x 700): the pane's body
         // scrolls to its end, where the last command line shows whole.
+        page_step("p3-filter-before-reading-command", |app, cx| {
+            plain_programs(app, cx);
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-last-command-line-open",
             act: |app, cx| {
-                plain_programs(app, cx);
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
                 click_row(app, cx, 0);
                 app.view.commands_open = false;
             },

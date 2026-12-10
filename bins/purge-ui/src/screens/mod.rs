@@ -343,7 +343,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     intake::menu(ui, v);
     if let Some(toast) = &v.toast {
         let t = ui.cx.anim().toggle("toast", true, fluent::ENTER);
-        Bubble::toast(ui.p, &toast.text, content).draw_presence(ui.p, &pal, t);
+        let bubble = Bubble::toast(ui.p, &toast.text, content);
+        bubble.draw_presence(ui.p, &pal, t);
+        ui.reg(id("Toast"), bubble.rect, Role::Live, &toast.text, false);
     }
 
     // The drop overlay (TK-13): the whole window, title row included, while files are dragged

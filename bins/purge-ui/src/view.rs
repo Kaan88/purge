@@ -11,6 +11,7 @@ use mdshared_ui::rows::Rows;
 use mdshared_ui::scroll::SmoothScroll;
 use mdshared_ui::table::{Align, Column, Table};
 use mdshared_ui::textfield::{EditLabels, FieldArea, FieldInput, TextField};
+use purge_model::ProgramId;
 
 use crate::look::ThemeChoice;
 use crate::model::{Model, Page};
@@ -23,7 +24,8 @@ pub struct ListView {
     /// The viewport, as last drawn.
     pub area: Rect,
     pub row_h: f32,
-    pub count: usize,
+    /// Program identities in the order drawn by the last frame.
+    pub painted: Vec<ProgramId>,
     /// The offset the last frame drew at.
     pub offset: f32,
     /// The scrollbar's track and thumb, as last drawn (its pointer: `bars::Pane::Programs`).
@@ -43,7 +45,7 @@ impl ListView {
             scroll: SmoothScroll::new(),
             area: Rect::default(),
             row_h: 40.0,
-            count: 0,
+            painted: Vec::new(),
             offset: 0.0,
             bar: None,
             bar_held: false,
@@ -53,7 +55,7 @@ impl ListView {
     }
 
     pub fn content(&self) -> f32 {
-        self.lead + self.count as f32 * self.row_h
+        self.lead + self.painted.len() as f32 * self.row_h
     }
 
     /// The rows as the last frame drew them: their scroll is the list's less the lead, so a row's
@@ -62,14 +64,15 @@ impl ListView {
         Rows {
             row_h: self.row_h,
             view: self.area.h,
-            count: self.count,
+            count: self.painted.len(),
             scroll: self.offset - self.lead,
         }
     }
 
     /// The rows the viewport shows, with the lead above them.
     pub fn visible(&self) -> std::ops::Range<usize> {
-        if self.count == 0 || self.row_h <= 0.0 {
+        let count = self.painted.len();
+        if count == 0 || self.row_h <= 0.0 {
             return 0..0;
         }
         let top = (self.offset - self.lead).max(0.0);
@@ -77,8 +80,8 @@ impl ListView {
         if bottom <= 0.0 {
             return 0..0;
         }
-        let first = ((top / self.row_h).floor() as usize).min(self.count);
-        let end = ((bottom / self.row_h).ceil() as usize).clamp(first, self.count);
+        let first = ((top / self.row_h).floor() as usize).min(count);
+        let end = ((bottom / self.row_h).ceil() as usize).clamp(first, count);
         first..end
     }
 
@@ -331,6 +334,8 @@ pub enum MenuKind {
 /// (which gets the keyboard back when it closes).
 pub struct PageMenu {
     pub kind: MenuKind,
+    /// The program the details pane's More button belonged to when opened.
+    pub program: Option<ProgramId>,
     pub menu: mdshared_ui::menu::Menu<u32>,
     pub anchor: Id,
 }
@@ -466,6 +471,8 @@ pub struct View {
     pub blink: Option<Duration>,
     pub table: Table,
     pub list: ListView,
+    /// Program shown by the last frame's details pane.
+    pub painted_details: Option<ProgramId>,
     pub dds: Dropdowns,
     /// "Commands and registry key" in the details pane.
     pub commands_open: bool,
@@ -653,6 +660,7 @@ impl View {
             blink: None,
             table,
             list: ListView::new(),
+            painted_details: None,
             dds: Dropdowns::new(),
             commands_open: true,
             left_scroll: SmoothScroll::new(),
