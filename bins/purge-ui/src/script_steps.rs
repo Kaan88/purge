@@ -20,6 +20,7 @@ use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
 mod program_identity;
+mod scroll_state;
 
 const LIST: Id = Id("ProgramList", 0);
 
@@ -2732,6 +2733,7 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "leftovers-many-holders",
             act: |app, cx| {
+                app.note = app.model.flow.leftovers.selected_count().to_string();
                 crate::sample_broker::MANY_HOLDERS
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 app.click(cx, id("MoveButton"));
@@ -4801,6 +4803,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(search_steps());
     s.extend(assist_service_conflict_steps());
     s.extend(program_identity::steps());
+    scroll_state::add_steps(&mut s);
     s
 }
 

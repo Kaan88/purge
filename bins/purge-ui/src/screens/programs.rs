@@ -1314,31 +1314,48 @@ pub fn wrap_path(ui: &mut Ui, size: f32, text: &str, max: f32) -> Vec<String> {
 }
 
 fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
-    let pal = ui.pal;
     let pr = &m.programs;
     ui.card(r);
+    let open_scan = super::assist::open_program_scan(m);
+    let program = pr
+        .view
+        .details
+        .as_ref()
+        .map(|d| &d.program_id)
+        .or_else(|| open_scan.and_then(|_| m.flow.leftovers.program_id()));
+    if v.details_program.as_ref() != program {
+        v.details_program = program.cloned();
+        v.details_scroll = Default::default();
+    }
+    const SCROLL: &str = "details-scroll";
     let (Some(g), Some(d)) = (pr.current().map(|i| &pr.all[i]), pr.view.details.as_ref()) else {
         ui.reg(id("DetailsCard"), r, Role::Text, "Details", false);
         v.details_area = Rect::default();
-        if let Some(program) = super::assist::open_program_scan(m) {
+        if let Some(program) = open_scan {
             let body = r.inset(1.0);
             let first = ui.ctls.len();
             v.details_area = body;
-            let off =
-                v.details_scroll
-                    .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+            let draw_body = |ui: &mut Ui, v: &mut View, off| {
+                ask_entry(
+                    ui,
+                    m,
+                    v,
+                    program,
+                    true,
+                    Rect::new(body.x + 12.0, body.y + 12.0 - off, body.w - 24.0, 0.0),
+                    body,
+                ) + off
+                    - body.y
+                    + 12.0
+            };
+            let content =
+                ui.measure_scrolled_body(v.details_scroll, SCROLL, |ui| draw_body(ui, v, 0.0));
+            let off = v
+                .details_scroll
+                .offset(ui.cx.anim(), SCROLL, content, body.h);
             let old = ui.clip(body);
-            let y = ask_entry(
-                ui,
-                m,
-                v,
-                program,
-                true,
-                Rect::new(body.x + 12.0, body.y + 12.0 - off, body.w - 24.0, 0.0),
-                body,
-            );
+            v.details_content = draw_body(ui, v, off);
             ui.p.restore(old);
-            v.details_content = (y + off - body.y + 12.0).max(0.0);
             super::reveal_ringed(
                 ui,
                 first,
@@ -1361,6 +1378,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             );
             return;
         }
+        let pal = ui.pal;
         let cy = r.y + (r.h / 2.0).min(160.0);
         ui.p.icon(glyph::INFO, 20.0, r.cx(), cy - 24.0, pal.faint);
         let t = "Select a program to see what uninstalling it involves.";
@@ -1380,13 +1398,51 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     // The body scrolls on its own (UI_TODO 14), its controls clipped to what shows.
     let body = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
     v.details_area = body;
+    let content = ui.measure_scrolled_body(v.details_scroll, SCROLL, |ui| {
+        details_body(ui, m, v, (g, d), r, body, 0.0)
+    });
     let off = v
         .details_scroll
-        .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+        .offset(ui.cx.anim(), SCROLL, content, body.h);
     let old = ui.clip(body);
     // The controls are declared whole, then brought into view when the keyboard is on one cut
     // off, then clipped to what shows (`reveal_ringed`).
     let first = ui.ctls.len();
+    v.details_content = details_body(ui, m, v, (g, d), r, body, off);
+    ui.p.restore(old);
+    super::reveal_ringed(
+        ui,
+        first,
+        body,
+        off,
+        &mut v.details_scroll,
+        v.details_content,
+    );
+    for c in &mut ui.ctls[first..] {
+        c.rect = within(c.rect, body);
+    }
+    ui.scrollbar(
+        Pane::Details,
+        "details-bar",
+        Rect::new(r.x, body.y + 4.0, r.w - 3.0, body.h - 8.0),
+        v.details_content,
+        body.h,
+        off,
+        false,
+    );
+}
+
+fn details_body(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    (g, d): (&Program, &purge_ui_model::programs::page::DetailsView),
+    r: Rect,
+    body: Rect,
+    off: f32,
+) -> f32 {
+    let pal = ui.pal;
+    let pr = &m.programs;
     let x = r.x + 16.0;
     let w = r.w - 32.0;
     let top = r.y + 14.0 - off;
@@ -1642,28 +1698,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         ) + 10.0;
     }
 
-    ui.p.restore(old);
-    v.details_content = (y + off) - r.y + 4.0;
-    super::reveal_ringed(
-        ui,
-        first,
-        body,
-        off,
-        &mut v.details_scroll,
-        v.details_content,
-    );
-    for c in &mut ui.ctls[first..] {
-        c.rect = within(c.rect, body);
-    }
-    ui.scrollbar(
-        Pane::Details,
-        "details-bar",
-        Rect::new(r.x, body.y + 4.0, r.w - 3.0, body.h - 8.0),
-        v.details_content,
-        body.h,
-        off,
-        false,
-    );
+    y + off - r.y + 4.0
 }
 
 /// "What Purge expects", its basis at the right, and the checklist; returns the y under it.

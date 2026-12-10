@@ -1309,6 +1309,7 @@ impl PurgeApp {
             page
         };
         if self.model.page != page {
+            let from = self.model.page;
             self.model.page = page;
             self.view.set_keep_error(&self.model, None);
             self.sync_assist_page();
@@ -1318,12 +1319,10 @@ impl PurgeApp {
             // Nothing held on the page left goes on over the next one: the list's scroll
             // thumb held through Ctrl+2, the search field's drag or its menu (review S2).
             self.let_go();
-            self.view.page_scroll = scroll::SmoothScroll::new();
+            self.view.switch_scroll_page(from, page);
             self.view.settings_anchor = None;
             // A question of the page left is not answered on the next one.
             self.view.ask = None;
-            // UI-PAGES2: History's and Quarantine's lists scroll with it too.
-            self.view.left_scroll = scroll::SmoothScroll::new();
             self.view.reveal_leftover = None;
             self.view.reveal_program = None;
             self.model.assist.scroll_to_settings = false;
@@ -1656,7 +1655,6 @@ impl PurgeApp {
             }
             "MoveButton" if !self.model.assist.refreshing => {
                 let r = self.model.flow.leftovers.click_move();
-                self.view.left_scroll = scroll::SmoothScroll::new();
                 self.view.page_scroll = scroll::SmoothScroll::new();
                 self.model.flow.ltake(r);
             }
@@ -4521,6 +4519,7 @@ impl App for PurgeApp {
                 bar_active: self.bar_ptrs.active(),
                 page: self.model.page,
                 hit_clip: None,
+                measuring_body: false,
             };
             screens::draw(&mut ui, &self.model, &mut self.view);
             self.bars_drawn = std::mem::take(&mut ui.bars);
@@ -4864,6 +4863,7 @@ impl PurgeApp {
                     bar_active: self.bar_ptrs.active(),
                     page: self.model.page,
                     hit_clip: None,
+                    measuring_body: false,
                 };
                 screens::draw(&mut ui, &self.model, &mut self.view);
                 self.focus.end_frame();

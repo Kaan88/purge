@@ -65,6 +65,9 @@ static FIREFOX_SEEN: AtomicBool = AtomicBool::new(false);
 /// open with a long reason, so the holder choice is taller than a compact window.
 pub static MANY_HOLDERS: AtomicBool = AtomicBool::new(false);
 
+/// Decline the next move's consent in the scripted walk.
+pub static DECLINE_NEXT_MOVE: AtomicBool = AtomicBool::new(false);
+
 /// The fixture of `stem`, as a JSON value (they are part of the build; a broken one is a test
 /// failure, see the tests below).
 fn fixture(stem: &str) -> Value {
@@ -596,6 +599,18 @@ impl SampleBroker {
                 (false, vec![], decode(v).map(Answer::Plan))
             }
             PipeCall::PlanExecute(p) => {
+                if DECLINE_NEXT_MOVE.swap(false, Ordering::Relaxed) {
+                    return (
+                        true,
+                        vec![],
+                        Err(ClientError::Rpc(RpcError {
+                            code: purge_rpc::error::SERVER_ERROR,
+                            kind: Some("consent_declined".into()),
+                            message: "Move declined".into(),
+                            data: Some(ErrorData::ConsentDeclined),
+                        })),
+                    );
+                }
                 let mut v = fixture("exec");
                 let state = self.lock();
                 let n = state.planned.max(1);

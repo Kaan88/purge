@@ -353,7 +353,13 @@ impl PurgeApp {
                 }
             }
             Target::History(session) => {
+                let entering = self.model.page != Page::History;
                 self.go(Page::History);
+                // A result for a specific cleanup keeps its cross-page entry at the top.
+                if entering {
+                    self.view.left_scroll = Default::default();
+                    self.view.page_scroll = Default::default();
+                }
                 self.history_select(&session);
                 self.focus.focus(nav_id(Dest::History));
                 if action == 0 {

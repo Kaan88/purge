@@ -348,9 +348,36 @@ pub struct Ui<'a, 'p, 'c> {
     /// While set, the controls declared take the pointer only inside it: the viewport of a
     /// scrolled pane (DESIGN_1_0 "Input and access": targets are clipped to the painted view).
     pub hit_clip: Option<Rect>,
+    /// An inspector is measuring its body before applying its scroll offset.
+    pub measuring_body: bool,
 }
 
 impl Ui<'_, '_, '_> {
+    /// Get the current extent before clamping a scrolled inspector. At the top the extent
+    /// cannot affect the offset, so the real drawing pass can measure it on its own.
+    pub fn measure_scrolled_body(
+        &mut self,
+        scroll: mdshared_ui::scroll::SmoothScroll,
+        anim: &'static str,
+        layout: impl FnOnce(&mut Self) -> f32,
+    ) -> f32 {
+        if scroll.target() == 0.0 && scroll.current(self.cx.anim(), anim) == 0.0 {
+            return 0.0;
+        }
+        let old = self.p.clip(Rect::default());
+        let first = self.ctls.len();
+        let descriptions = self.descs.len();
+        let hit_clip = self.hit_clip;
+        self.measuring_body = true;
+        let height = layout(self);
+        self.measuring_body = false;
+        self.ctls.truncate(first);
+        self.descs.truncate(descriptions);
+        self.hit_clip = hit_clip;
+        self.p.restore(old);
+        height
+    }
+
     /// Whether any of this rectangle is in the active viewport.
     pub fn visible(&self, rect: Rect) -> bool {
         self.hit_clip
@@ -413,7 +440,7 @@ impl Ui<'_, '_, '_> {
             Some(c) => within(rect, c),
             None => rect,
         };
-        if focusable {
+        if focusable && !self.measuring_body {
             if self.modal {
                 self.focus.add_in(SCOPE, id);
             } else {
