@@ -19,7 +19,9 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod field_input;
 mod program_identity;
+pub(crate) use field_input::field_selection_frame;
 
 const LIST: Id = Id("ProgramList", 0);
 
@@ -1087,8 +1089,25 @@ pub fn steps() -> Vec<Step> {
         },
         // The search field's whole input (`textfield::FieldInput`).
         Step {
+            name: "programs-filter-undo-and-ime",
+            act: field_input::programs,
+            check: field_input::programs_checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "programs-filter-high-contrast-selection",
+            act: field_input::select_in_contrast,
+            check: field_input::selection_checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "search-double-click-word",
             act: |app, cx| {
+                app.view.script_search_window_focused = false;
+                app.hc_forced = None;
+                app.event(cx, Event::Contrast(false));
                 refocus(app, cx);
                 retype_search(app, cx, "alpha beta");
                 let area = app.view.search_area;
@@ -6747,6 +6766,13 @@ fn shell_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "title-search-undo",
+            act: field_input::title,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "shell-search-field-keys",
             act: |app, cx| {
                 app.press_key(cx, KeyName::Escape, NONE);
@@ -7531,6 +7557,7 @@ fn force_steps() -> Vec<Step> {
         Step {
             name: "force-folder-opens",
             act: |app, cx| {
+                app.script_force_caret_mid = None;
                 menu_pick(
                     app,
                     cx,
@@ -7542,6 +7569,15 @@ fn force_steps() -> Vec<Step> {
                 has(app, "ForcePathField")?;
                 has(app, "ForceBrowseButton")?;
                 want(app.ctl(id("ForcePathError")).is_none(), "no error yet")?;
+                field_input::caret_inside(app, id("ForcePathField"))?;
+                let mid = app
+                    .script_force_caret_mid
+                    .ok_or("no IME caret sampled during the dialog entrance")?;
+                let settled = app.script_ime_focus.ok_or("no settled IME caret")?;
+                want(
+                    mid.y > settled.y && mid.x == settled.x && mid.h == settled.h,
+                    format!("IME caret should rise with the dialog: {mid:?} to {settled:?}"),
+                )?;
                 force_open(app, "Force remove a folder", "ForcePathField")
             },
             settle: 900,
@@ -7573,6 +7609,13 @@ fn force_steps() -> Vec<Step> {
             early: false,
         },
         // The button acts as the last frame drew it: each tick gets a frame before Enter.
+        Step {
+            name: "forced-folder-undo",
+            act: field_input::folder,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
         Step {
             name: "force-folder-typed",
             act: |app, cx| {
@@ -7617,13 +7660,15 @@ fn force_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "force-folder-ime-enter",
+            act: field_input::force_ime,
+            check: field_input::checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "force-folder-sent",
-            act: |app, cx| {
-                app.focus.focus(id("ForcePathField"));
-                app.press_key(cx, KeyName::Char('a'), CTRL);
-                app.type_text(cx, "c:/program files/7-zip");
-                app.press_key(cx, KeyName::Enter, NONE);
-            },
+            act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
             check: |app| {
                 // The forced review of KeePassXC holds the administrator part: the question
                 // before it ends comes first.
@@ -9411,6 +9456,13 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assistant-provider-filter-undo",
+            act: field_input::provider,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "assist-provider-filter-contrast",
             act: |app, cx| {
                 contrast(app, cx, true);
@@ -9426,6 +9478,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("keyboard filter finds Ollama".into())
             },
             settle: 290,
+            early: false,
+        },
+        Step {
+            name: "assistant-provider-enter-during-preedit",
+            act: field_input::provider_preedit,
+            check: field_input::checked,
+            settle: 200,
             early: false,
         },
         Step {
@@ -9456,6 +9515,62 @@ fn assist_steps() -> Vec<Step> {
                 Ok("moving from the service name to Load models clears IME".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assistant-service-fields-undo-and-ime",
+            act: field_input::service,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
+            name: "assistant-ime-editor-transfer",
+            act: field_input::focus_leaves_preedit,
+            check: field_input::checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assistant-name-ime-scrolled-out",
+            act: field_input::service_scroll_out::<false>,
+            check: field_input::service_out_of_view::<false>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-name-ime-hidden-commit",
+            act: field_input::service_commit_hidden::<false>,
+            check: field_input::service_committed::<false>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-name-restore-after-ime",
+            act: field_input::restore_service::<false>,
+            check: ok,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assistant-address-ime-scrolled-out",
+            act: field_input::service_scroll_out::<true>,
+            check: field_input::service_out_of_view::<true>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-address-ime-hidden-commit",
+            act: field_input::service_commit_hidden::<true>,
+            check: field_input::service_committed::<true>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-address-restore-after-ime",
+            act: field_input::restore_service::<true>,
+            check: ok,
+            settle: 250,
             early: false,
         },
         Step {
@@ -9646,6 +9761,34 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assistant-model-undo-and-ime",
+            act: field_input::model,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-ime-scrolled-out",
+            act: field_input::model_scroll_out,
+            check: field_input::model_out_of_view,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-ime-hidden-commit",
+            act: field_input::model_commit_hidden,
+            check: field_input::model_committed,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-restore-after-ime",
+            act: field_input::restore_model,
+            check: field_input::checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "assist-model-picker",
             act: |app, cx| {
                 app.click(cx, id("AssistModelBox"));
@@ -9662,6 +9805,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("model catalogue is keyboard reachable".into())
             },
             settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-preedit-keys",
+            act: field_input::model_preedit,
+            check: field_input::checked,
+            settle: 250,
             early: false,
         },
         Step {
@@ -9697,6 +9847,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("qwen2.5 selected in the draft".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-keyboard-choice-undo",
+            act: field_input::keyboard_choice_history,
+            check: field_input::checked,
+            settle: 250,
             early: false,
         },
         Step {
@@ -9744,19 +9901,25 @@ fn assist_steps() -> Vec<Step> {
                         data: None,
                     }),
                 );
-                let combo = &mut app.view.assist.model_combo;
-                app.note = format!("value {:?}, popup open {}", combo.text(), combo.is_open());
-                combo.close();
-                combo.set_text("qwen2.5");
+                let popup_open = app.view.assist.model_combo.is_open();
+                app.note = if popup_open {
+                    "the UIA choice left the model popup open".into()
+                } else {
+                    field_input::choice_history(app, cx)
+                        .err()
+                        .unwrap_or_default()
+                };
+                app.view.assist.model_combo.close();
+                app.view.assist.model_combo.set_text("qwen2.5");
                 app.model.assist.catalogue = crate::link::assist::Catalogue::Loaded(
                     ["llama3", "qwen2.5"].map(str::to_owned).into(),
                 );
             },
             check: |app| {
                 want(
-                    app.note == "value \"qwen2.5\", popup open false",
+                    app.note.is_empty(),
                     format!(
-                        "UIA should select the second displayed model, got {}",
+                        "UIA model choice should round-trip through Undo and Redo: {}",
                         app.note
                     ),
                 )?;
@@ -9998,6 +10161,13 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assistant-program-prompt-undo-and-ime",
+            act: field_input::prompt,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "assist-program-edit-menu-open",
             act: |app, cx| {
                 app.focus.focus(id("AssistPromptField"));
@@ -10090,12 +10260,24 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-program-copy-request-failure",
+            act: field_input::copy_failure::<false>,
+            check: field_input::copy_failed::<false>,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "assist-program-multiline-copy",
             act: |app, cx| {
+                app.script_clipboard_ok = true;
                 app.script_copied_body = None;
                 app.click(cx, id("AssistCopyBody"));
             },
             check: |app| {
+                want(
+                    app.ctl(id("AssistCopyFailed")).is_none(),
+                    "retry clears the failure",
+                )?;
                 let Some(copied) = &app.script_copied_body else {
                     return Err("Copy did not hand the text to the clipboard writer".into());
                 };
@@ -10186,6 +10368,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("IME is enabled for the inline item question".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assistant-item-prompt-undo",
+            act: field_input::item_prompt,
+            check: field_input::checked,
+            settle: 200,
             early: false,
         },
         Step {
@@ -10804,6 +10993,57 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-outbox-copy-failure",
+            act: field_input::copy_failure::<false>,
+            check: field_input::copy_failed::<false>,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-outbox-repeated-copy-failure",
+            act: field_input::copy_failure::<false>,
+            check: |app| {
+                field_input::live_copy_warning(app, "Still could not copy.")?;
+                Ok("the repeated failure changes the live status".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-outbox-clear-copy-warning",
+            act: |app, cx| {
+                app.script_clipboard_ok = true;
+                app.activate(cx, id("ClearOutboxButton"));
+            },
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.dialog,
+                        Some(crate::link::assist::Dialog::ClearOutbox)
+                    ),
+                    "Clear outbox confirmation opened from the entry",
+                )?;
+                want(
+                    app.ctl(id("AssistCopyFailed")).is_none()
+                        && app.view.assist.copy_warning.is_none(),
+                    "copy warning leaked into Clear outbox",
+                )?;
+                Ok("Clear outbox has no stale warning".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-outbox-cancel-clear",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                has(app, "OutboxList")?;
+                Ok("request history kept".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
             name: "assist-online-settings",
             act: |app, cx| {
                 assist_click::<6>(app, cx);
@@ -11242,6 +11482,33 @@ fn assist_steps() -> Vec<Step> {
                 Ok("full answer and its copy action are available".into())
             },
             settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-copy-answer-failure",
+            act: field_input::copy_failure::<true>,
+            check: field_input::copy_failed::<true>,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-copy-answer-retry",
+            act: |app, cx| {
+                app.script_clipboard_ok = true;
+                app.click(cx, id("AssistCopyAnswer"));
+            },
+            check: |app| {
+                want(
+                    app.ctl(id("AssistCopyFailed")).is_none(),
+                    "retry clears the failure",
+                )?;
+                want(
+                    app.script_copied_body.as_deref() == Some(&label_of(app, "AssistFullAnswer")),
+                    "the clipboard writer received the full answer",
+                )?;
+                Ok("the retry copied the full answer".into())
+            },
+            settle: 250,
             early: false,
         },
         Step {

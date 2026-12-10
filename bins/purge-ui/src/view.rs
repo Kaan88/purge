@@ -18,6 +18,12 @@ use crate::model::{Model, Page};
 use crate::transition::PageSwitch;
 use crate::ui::{Ctl, Id};
 
+fn ordinary_field() -> TextField {
+    let mut field = TextField::new();
+    field.set_undo(true);
+    field
+}
+
 /// A list of rows of one height, scrolled: the scroll on its way and the last frame's place.
 pub struct ListView {
     pub scroll: SmoothScroll,
@@ -451,6 +457,8 @@ fn keep_error_expires_when_the_item_scan_or_page_changes() {
 pub struct View {
     pub assist: crate::screens::assist::AssistView,
     pub search: TextField,
+    pub search_ime_caret: Option<Rect>,
+    pub script_search_window_focused: bool,
     /// All of the search field's input (`textfield::FieldInput`): click, drag with edge
     /// scrolling, double and triple click, Shift+click, the right-click edit menu, the keys, and
     /// letting go of a lost press.
@@ -462,6 +470,8 @@ pub struct View {
     /// The folder field of a forced removal (`ForcePathField`, M4 F2), wired whole like the
     /// search field (AGENTS.md rule 2): its text, all its input, and its frame as last drawn.
     pub force_path: TextField,
+    pub force_ime_caret: Option<Rect>,
+    pub force_rising: bool,
     pub force_input: FieldInput,
     pub force_field: Option<FieldArea>,
     /// The fonts and glyph caches the pointer's hits on text are measured with outside a draw
@@ -551,6 +561,7 @@ pub struct View {
     /// Settings: the section its index asked for, scrolled into view by the next frame; and the
     /// one it last chose with where that left the scroll (it stays current while the view is
     /// there).
+    pub script_assistant_card: Rect,
     pub settings_section: Option<usize>,
     pub settings_pick: Option<(usize, f32)>,
     /// Settings: the part a link asked for (`screens::settings::Anchor`), scrolled to the top of
@@ -646,13 +657,19 @@ impl View {
         let table = program_table(false);
         View {
             assist: crate::screens::assist::AssistView::default(),
-            search: TextField::new(),
+            search: ordinary_field(),
+            search_ime_caret: None,
+            script_search_window_focused: false,
             search_input: FieldInput::new()
+                .undo_rows(true)
                 .labels(EDIT_LABELS)
                 .timer_name(SEARCH_TIMER),
             search_field: None,
-            force_path: TextField::new(),
+            force_path: ordinary_field(),
+            force_ime_caret: None,
+            force_rising: false,
             force_input: FieldInput::new()
+                .undo_rows(true)
                 .labels(EDIT_LABELS)
                 .timer_name(FORCE_PATH_TIMER),
             force_field: None,
@@ -696,6 +713,7 @@ impl View {
             pointer_newer: false,
             page_tip_shown: None,
             page_tip_hidden: None,
+            script_assistant_card: Rect::default(),
             settings_section: None,
             settings_pick: None,
             settings_anchor: None,

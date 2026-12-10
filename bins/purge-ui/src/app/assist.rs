@@ -11,7 +11,7 @@ use mdshared_ui::textarea::Outcome as PromptOutcome;
 use mdshared_ui::textfield::FieldOutcome;
 use purge_ui_model::assist::{AssistRequest, Card, Reach, Task, text};
 
-use super::PurgeApp;
+use super::{FORCE_PATH, PurgeApp, SEARCH, ime_owns_key};
 use crate::link::assist::Dialog;
 use crate::model::Page;
 use crate::screens::assist::{
@@ -19,6 +19,18 @@ use crate::screens::assist::{
     picker_choice, picker_matches,
 };
 use crate::ui::{Id, Key, id};
+
+fn write_dialog_clipboard(text: &str, stub: Option<bool>, copied: &mut Option<String>) -> bool {
+    match stub {
+        Some(ok) => {
+            if ok {
+                *copied = Some(text.to_owned());
+            }
+            ok
+        }
+        None => platform::set_clipboard_text(text),
+    }
+}
 
 impl PurgeApp {
     pub(super) fn assist_review_shown(&self) -> bool {
@@ -113,12 +125,24 @@ impl PurgeApp {
             if self.model.assist.dialog.is_some() && edit.id != PICKER {
                 continue;
             }
-            let Some(area) = edit.area else {
+            let control = edit.id;
+            let focused = self.focus.is_focused(control);
+            let area = edit.area.or_else(|| {
+                (focused
+                    && matches!(
+                        event,
+                        Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::ImeDisabled
+                    ))
+                .then_some(edit.key_area)
+                .flatten()
+            });
+            let Some(area) = area else {
                 edit.input.cancel();
                 continue;
             };
-            let control = edit.id;
-            let focused = self.focus.is_focused(control);
+            if ime_owns_key(&edit.field, &edit.input, focused, event) {
+                return true;
+            }
             if focused
                 && let Event::Key(k) = event
                 && k.name == Some(KeyName::Enter)
@@ -185,12 +209,16 @@ impl PurgeApp {
             let focused = self.focus.is_focused(control);
             if focused
                 && let Event::Key(key) = event
-                && key.name == Some(KeyName::Enter)
+                && matches!(key.name, Some(KeyName::Enter | KeyName::Escape))
             {
-                if key.mods.alt {
+                // The edit menu takes its keys first. Otherwise composition owns both keys.
+                if !prompt.field.menu_open() && prompt.field.preedit().is_some() {
                     return true;
                 }
-                if !key.mods.shift && !prompt.field.menu_open() && prompt.field.preedit().is_none()
+                if key.name == Some(KeyName::Enter) && key.mods.alt {
+                    return true;
+                }
+                if key.name == Some(KeyName::Enter) && !key.mods.shift && !prompt.field.menu_open()
                 {
                     let action = if control == PROMPT {
                         "AssistSendButton"
@@ -258,13 +286,13 @@ impl PurgeApp {
     fn assist_model_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
         use mdshared_ui::combo::InputOutcome;
         let v = &mut self.view.assist;
-        let outcome = v.model_combo.on_event(
-            cx,
-            &mut v.model_input,
-            v.model_area,
-            self.focus.is_focused(MODEL),
-            event,
-        );
+        let focused = self.focus.is_focused(MODEL);
+        if ime_owns_key(v.model_combo.field(), &v.model_input, focused, event) {
+            return true;
+        }
+        let outcome = v
+            .model_combo
+            .on_event(cx, &mut v.model_input, v.model_area, focused, event);
         if !outcome.taken() {
             return false;
         }
@@ -410,27 +438,75 @@ impl PurgeApp {
                 }
             }
         }
-        let focused = self.focus.focused();
-        let prompt = self
-            .view
-            .assist
-            .prompts
-            .iter_mut()
-            .find(|p| Some(p.id) == focused);
-        // An empty placement keeps IME allowed until the other fields supply their own carets.
-        let unplaced = mdshared_ui::gfx::Rect::new(0.0, 0.0, -1.0, -1.0);
-        let caret = if let Some(prompt) = prompt.filter(|p| live && p.area.is_some()) {
-            Some(prompt.ime_caret.unwrap_or(unplaced))
-        } else {
-            let field = focused.and_then(|id| self.ctl(id)).filter(|c| {
-                matches!(c.role, crate::ui::Role::Edit(_)) && (!self.overlay() || c.modal)
-            });
-            field.map(|_| unplaced)
-        };
-        self.set_edit_ime_focus(cx, caret);
     }
 
-    fn set_edit_ime_focus(&mut self, cx: &mut Cx<'_, ()>, caret: Option<mdshared_ui::gfx::Rect>) {
+    pub(super) fn sync_edit_ime(&mut self, cx: &mut Cx<'_, ()>) {
+        // Logical editor focus survives window blur, so a commit delivered on blur still
+        // reaches this editor. Cancel the native composition when changing editors.
+        let editor = self.focus.focused().filter(|&id| {
+            self.ctl(id).is_some_and(|c| {
+                !c.disabled
+                    && matches!(c.role, crate::ui::Role::Edit(_))
+                    && (!self.overlay() || c.modal)
+            })
+        });
+        if self.ime_editor != editor {
+            if let Some(previous) = self.ime_editor {
+                cx.cancel_ime_composition();
+                let v = &mut self.view;
+                match previous {
+                    SEARCH => v.search.set_preedit(None),
+                    FORCE_PATH => v.force_path.set_preedit(None),
+                    MODEL => v.assist.model_combo.field_mut().set_preedit(None),
+                    crate::search_bar::FIELD => v
+                        .title_search
+                        .widget
+                        .field_mut()
+                        .field_mut()
+                        .set_preedit(None),
+                    _ => {
+                        if let Some(edit) =
+                            v.assist.edits.iter_mut().find(|edit| edit.id == previous)
+                        {
+                            edit.field.set_preedit(None)
+                        } else if let Some(prompt) = v
+                            .assist
+                            .prompts
+                            .iter_mut()
+                            .find(|prompt| prompt.id == previous)
+                        {
+                            prompt.field.set_preedit(None)
+                        } else {
+                            false
+                        }
+                    }
+                };
+            }
+            self.ime_editor = editor;
+        }
+        let v = &self.view;
+        let caret = editor.map(|id| {
+            let placed = match id {
+                SEARCH => v.search_ime_caret,
+                FORCE_PATH => v.force_ime_caret,
+                MODEL => v.assist.model_ime_caret,
+                _ => v
+                    .assist
+                    .edits
+                    .iter()
+                    .find(|e| e.id == id)
+                    .and_then(|e| e.ime_caret)
+                    .or_else(|| {
+                        v.assist
+                            .prompts
+                            .iter()
+                            .find(|p| p.id == id)
+                            .and_then(|p| p.ime_caret)
+                    }),
+            };
+            // A clipped editor, or a wrapper without caret placement, can still accept IME input.
+            placed.unwrap_or_else(|| mdshared_ui::gfx::Rect::new(0.0, 0.0, -1.0, -1.0))
+        });
         cx.set_ime_focus(caret);
         if self.scripted {
             self.script_ime_focus = caret;
@@ -520,6 +596,7 @@ impl PurgeApp {
                 CLOSE => self.assist_close_dialog(cx, false),
                 Id("ClearOutboxButton", _) if matches!(a.dialog, Some(Dialog::Outbox)) => {
                     a.dialog = Some(Dialog::ClearOutbox);
+                    self.view.assist.reset_modal();
                     self.focus.focus(CLOSE);
                 }
                 Id("OutboxEntry", n) if matches!(a.dialog, Some(Dialog::Outbox)) => {
@@ -563,18 +640,24 @@ impl PurgeApp {
                         _ => None,
                     };
                     if let Some(body) = body {
-                        if self.scripted {
-                            self.script_copied_body = Some(body.to_owned());
-                        } else {
-                            platform::set_clipboard_text(body);
-                        }
+                        let copied = write_dialog_clipboard(
+                            body,
+                            self.scripted.then_some(self.script_clipboard_ok),
+                            &mut self.script_copied_body,
+                        );
+                        self.view.assist.clipboard_result(copied);
                     }
                 }
                 Id("AssistCopyAnswer", _) => {
                     if let Some(Dialog::Answer(index)) = a.dialog
                         && let Some(Card::Answer { lines, .. }) = a.pane.cards().get(index)
                     {
-                        platform::set_clipboard_text(&lines.join("\n"));
+                        let copied = write_dialog_clipboard(
+                            &lines.join("\n"),
+                            self.scripted.then_some(self.script_clipboard_ok),
+                            &mut self.script_copied_body,
+                        );
+                        self.view.assist.clipboard_result(copied);
                     }
                 }
                 _ => return false,
