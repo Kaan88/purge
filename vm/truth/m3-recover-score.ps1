@@ -230,12 +230,21 @@ function Test-Recover([string]$Ev, $X) {
         $g = Join-Path $Ev "rounds\$nm\guest\round"
         $arm = Read-J (Join-Path $g 'arm.json'); $boot = Read-J (Join-Path $g 'boot.json')
         $why = @()
-        if ($rd.error) { $why += "rig: $($rd.error)" }
         if (-not $arm) { $why += 'no arm record' }
         elseif ($arm.watch.state -ne 'suspended' -or [int]$arm.watch.lines_seen_at_hit -lt $k) { $why += "watcher $($arm.watch.state) at $($arm.watch.lines_seen_at_hit) lines" }
-        if (-not $boot) { $why += 'no boot record'; Add-Row "round $nm" $why; continue }
+        if (-not $boot) {
+            if ($rd.error) { $why += "rig: $($rd.error)" }
+            $why += 'no boot record'; Add-Row "round $nm" $why; continue
+        }
         if ($boot.boot_changed -ne $true) { $why += 'the VM did not restart (boot time unchanged)' }
         $class = "$($boot.class)"
+        # Rollback before the first durable intent only aborts the session. It has no operations for consent.
+        $records = @(Arr $boot.store.journal_recs)
+        $abortOnly = ($class -eq 'pending' -and $a -eq 'rollback' -and $records.Count -gt 0 -and $records[0] -ceq 'header' -and
+            $records.Count -eq $boot.store.journal_lines -and $boot.store.torn_tail -eq 0 -and
+            -not @($records | Where-Object { $_ -cnotin 'header', 'settings', 'validated' }).Count -and
+            -not @(Arr $boot.store.quarantine_ops).Count)
+        if ($rd.error -and -not ($abortOnly -and "$($rd.error)" -ceq 'no recover dialog')) { $why += "rig: $($rd.error)" }
         if (@(Arr $xr.classes) -notcontains $class) { $why += "class $class" }
         $rpre = Read-J (Join-Path $g 'truth-rec-pre.json')
         if ((Get-TruthKey $rpre) -cne $preKey) { $why += "the round started from another state: $((Get-TruthDiff $rpre $pre) -join ', ')" }
@@ -247,29 +256,38 @@ function Test-Recover([string]$Ev, $X) {
         elseif ($ak -cne $preKey -and $ak -cne $completeKey) { $why += "half state on disk: neither the start nor the finished run ($((Get-TruthDiff $after $complete) -join ', ') differ from the finished run)" }
         elseif (($want -eq 'pre' -and $ak -cne $preKey) -or ($want -eq 'complete' -and $ak -cne $completeKey)) { $why += "disk at the $(if ($ak -ceq $preKey) { 'start' } else { 'finished run' }), expected the $(if ($want -eq 'pre') { 'start' } else { 'finished run' })" }
         if ($class -eq 'pending') {
-            $pendingPerAfter[$a] = 1 + [int]$pendingPerAfter[$a]
             $ui = Read-J (Join-Path $g 'ui.json'); $rs = Read-J (Join-Path $g 'recover-start.json'); $res = Read-J (Join-Path $g 'result.json')
             if ($xr.require_ui) {
                 if (-not ($ui -and $ui.banner -eq $true -and $ui.buttons -eq $true)) { $why += 'the UI''s History page did not show the interrupted session (banner, Resume, Roll back)' }
                 if ($shots -notcontains "$nm-1-banner") { $why += 'screenshot of the banner missing' }
                 if ($rs -and $rs.via -ne 'ui') { $why += "recovery started via $($rs.via), not the UI" }
             }
-            if (-not ($rs -and $rs.dialog -and $rs.dialog.found -eq $true)) { $why += 'no consent dialog' }
-            else {
-                if ($rs.dialog.broker_il -ne 'high') { $why += "dialog at $($rs.dialog.broker_il)" }
-                if ("$($rs.dialog.labels.primary)" -ne "$($xr.labels.$a)") { $why += "button '$($rs.dialog.labels.primary)', expected '$($xr.labels.$a)'" }
-                if (-not $rs.dialog.footer_code) { $why += 'no code in the footer' }
-            }
-            if ($shots -notcontains "$nm-2-dialog") { $why += 'screenshot of the consent dialog missing' }
             $keys = $(if ($sum.keys) { $sum.keys.$nm })
-            if (-not ($keys -and $keys.answered -eq $true)) { $why += 'the dialog was not answered by the host''s keys' }
-            elseif (@(Arr $keys.turns | Where-Object { $_.key -notin 'done', 'wait' -and $_.sent -ne $true }).Count) { $why += 'a scancode send failed' }
+            $expectStates = @($xr.index_states.$a)
+            if ($abortOnly) {
+                $expectStates = @('Aborted')
+                if (-not $rs -or $rs.dialog -or $keys) { $why += 'rollback before the first intent unexpectedly showed consent or lacks its start record' }
+                if (-not $res -or $res.store.journal_last_rec -cne 'aborted' -or $res.store.index_counts.done -ne 0) {
+                    $why += 'rollback before the first intent did not record an abort without completed operations'
+                }
+            } else {
+                if (-not ($rs -and $rs.dialog -and $rs.dialog.found -eq $true)) { $why += 'no consent dialog' }
+                else {
+                    $pendingPerAfter[$a] = 1 + [int]$pendingPerAfter[$a]
+                    if ($rs.dialog.broker_il -ne 'high') { $why += "dialog at $($rs.dialog.broker_il)" }
+                    if ("$($rs.dialog.labels.primary)" -ne "$($xr.labels.$a)") { $why += "button '$($rs.dialog.labels.primary)', expected '$($xr.labels.$a)'" }
+                    if (-not $rs.dialog.footer_code) { $why += 'no code in the footer' }
+                }
+                if ($shots -notcontains "$nm-2-dialog") { $why += 'screenshot of the consent dialog missing' }
+                if (-not ($keys -and $keys.answered -eq $true)) { $why += 'the dialog was not answered by the host''s keys' }
+                elseif (@(Arr $keys.turns | Where-Object { $_.key -notin 'done', 'wait' -and $_.sent -ne $true }).Count) { $why += 'a scancode send failed' }
+            }
             if (-not $res) { $why += 'no result record' }
             else {
                 if (@(Arr $res.pending_after.sessions).Count) { $why += "still pending after: $(@(Arr $res.pending_after.sessions) -join ',')" }
                 if (-not $res.store.index_listed) { $why += 'the index does not list the session' }
-                elseif (@(Arr $xr.index_states.$a) -notcontains "$($res.store.index_state)") { $why += "index state $($res.store.index_state)" }
-                if (@(Arr $xr.index_states.$a) -notcontains "$($res.pending_after.history_state)") { $why += "history state $($res.pending_after.history_state)" }
+                elseif ($expectStates -notcontains "$($res.store.index_state)") { $why += "index state $($res.store.index_state)" }
+                if ($expectStates -notcontains "$($res.pending_after.history_state)") { $why += "history state $($res.pending_after.history_state)" }
                 $qops = @(Arr $res.store.quarantine_ops)
                 if ($a -eq 'resume') {
                     if ($qops.Count -ne $calOps) { $why += "quarantine holds $($qops.Count) op folders, the finished run $calOps" }
@@ -626,6 +644,25 @@ function Invoke-SelfTest {
             Check "$m empty evidence fails" (-not (Invoke-Score $m $empty $X -Quiet).pass)
             Check "$m missing directory fails" (-not (Invoke-Score $m (Join-Path $root "none-$m") $X -Quiet).pass)
         }
+        $abortDir = & $build 'recover' $null
+        $g = Join-Path $abortDir 'rounds\k01-rollback\guest\round'
+        $boot = Read-J (Join-Path $g 'boot.json')
+        $store = [ordered]@{ journal_recs = @('header', 'settings', 'validated'); journal_lines = 3; torn_tail = 0; quarantine_ops = @() }
+        $boot | Add-Member -NotePropertyName store -NotePropertyValue $store
+        Write-J $boot (Join-Path $g 'boot.json')
+        Write-J @{ via = 'ui'; dialog = $null } (Join-Path $g 'recover-start.json')
+        Write-J @{ pending_after = @{ sessions = @(); history_state = 'Aborted' }; store = @{
+            index_listed = $true; index_state = 'Aborted'; journal_last_rec = 'aborted'; index_counts = @{ done = 0 }; quarantine_ops = @()
+        }; events = @() } (Join-Path $g 'result.json')
+        $sum = Read-J (Join-Path $abortDir 'summary.json')
+        ($sum.rounds | Where-Object name -eq 'k01-rollback').error = 'no recover dialog'
+        $sum.keys.PSObject.Properties.Remove('k01-rollback')
+        Write-J $sum (Join-Path $abortDir 'summary.json')
+        Check 'rollback before the first intent needs no consent' (Invoke-Score 'recover' $abortDir $X -Quiet).pass
+        $boot.store.journal_recs += 'intent'
+        $boot.store.journal_lines++
+        Write-J $boot (Join-Path $g 'boot.json')
+        Check 'rollback after a durable intent still requires consent' (-not (Invoke-Score 'recover' $abortDir $X -Quiet).pass)
         foreach ($d in Get-Defects) {
             $r = Invoke-Score $d.mode (& $build $d.mode $d) $X -Quiet
             Check "$($d.mode) defect '$($d.name)' fails" (-not $r.pass)
