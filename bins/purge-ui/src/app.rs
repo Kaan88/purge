@@ -797,7 +797,7 @@ impl PurgeApp {
             !c.disabled
                 && (screens::holds_pointer(c.id)
                     || screens::shows_tip(c.id)
-                    || !matches!(c.role, Role::Text | Role::Progress(_)))
+                    || !matches!(c.role, Role::Text | Role::Live | Role::Progress(_)))
                 && c.rect.w > 0.0
                 && c.rect.h > 0.0
                 && c.rect.contains(x, y)
@@ -2853,11 +2853,9 @@ impl PurgeApp {
         let had_assist_dialog = self.model.assist.dialog.is_some();
         let changed = link.pump(&mut self.model);
         let outside_retry_at = link.outside_retry_at();
-        if std::mem::take(&mut self.model.assist.settings_reloaded) {
-            self.leave_assist_settings();
-        }
+        let settings_reloaded = self.announce_assist_settings_reload(cx);
         self.sync_assist_page();
-        if changed {
+        if changed || settings_reloaded {
             screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
             cx.request_redraw_all();

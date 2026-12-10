@@ -13,6 +13,7 @@ use purge_assist::{
 };
 use purge_model::agent::{ProbeVerdict, plain_text};
 use purge_rpc::methods::{CandidateRow, CandidatesParams, PageLimit};
+use purge_ui_model::assist::settings::ServiceSettingsIdentity;
 use purge_ui_model::assist::{
     AssistPane, AssistRequest, AssistSettings, Card, Endpoint, EndpointId, FailReason, PaneState,
     ProviderKind, Reach, Ready, Task, text,
@@ -166,11 +167,20 @@ impl Dialog {
     }
 }
 
+enum ServiceTarget {
+    New,
+    Saved(ServiceSettingsIdentity),
+    Removed,
+}
+
 pub struct ServiceEditor {
-    pub settings: AssistSettings,
-    pub id: EndpointId,
-    pub remove_key: bool,
+    pub original: Endpoint,
+    target: ServiceTarget,
+    pub conflicted: bool,
     pub destination: String,
+    remove_key: Option<Endpoint>,
+    removal_reset: bool,
+    key_needs_reentry: bool,
 }
 
 pub type DraftKey = (EndpointId, Secret);
@@ -210,10 +220,118 @@ pub enum ServiceSaveError {
 }
 
 impl ServiceEditor {
-    pub fn endpoint(&self) -> &Endpoint {
-        self.settings
-            .endpoint(self.id)
-            .expect("the draft has an endpoint")
+    pub fn new(original: Endpoint, identity: Option<ServiceSettingsIdentity>) -> Self {
+        Self {
+            destination: original.consent_key(),
+            original,
+            target: identity.map_or(ServiceTarget::New, ServiceTarget::Saved),
+            conflicted: false,
+            remove_key: None,
+            removal_reset: false,
+            key_needs_reentry: false,
+        }
+    }
+
+    pub fn stored_endpoint<'a>(&self, settings: &'a AssistSettings) -> Option<&'a Endpoint> {
+        let ServiceTarget::Saved(identity) = &self.target else {
+            return None;
+        };
+        if !settings.continues_service_history(identity) {
+            return None;
+        }
+        settings.endpoint(self.original.id).filter(|endpoint| {
+            endpoint.kind == self.original.kind && endpoint.preset == self.original.preset
+        })
+    }
+
+    fn rebase(&mut self, settings: &AssistSettings) {
+        let stored = self.stored_endpoint(settings);
+        if matches!(self.target, ServiceTarget::Saved(_)) {
+            self.target = if stored.is_some() {
+                ServiceTarget::Saved(settings.service_identity())
+            } else {
+                ServiceTarget::Removed
+            };
+        }
+        if self.remove_key.as_ref().is_some_and(|selected| {
+            !stored.is_some_and(|saved| {
+                saved.has_key
+                    && saved.consent_key() == selected.consent_key()
+                    && saved.credential_id == selected.credential_id
+                    && saved.key_generation == selected.key_generation
+            })
+        }) {
+            self.remove_key = None;
+            self.removal_reset = true;
+        }
+        self.conflicted = true;
+    }
+
+    pub fn removes_key(&self) -> bool {
+        self.remove_key.is_some()
+    }
+
+    pub fn toggle_key_removal(&mut self, settings: &AssistSettings) {
+        if self.remove_key.take().is_none() {
+            self.remove_key = self
+                .stored_endpoint(settings)
+                .filter(|e| e.has_key && e.consent_key() == self.destination)
+                .cloned();
+        }
+        self.removal_reset = false;
+        self.key_needs_reentry = false;
+    }
+
+    pub fn cancel_key_removal(&mut self) {
+        self.remove_key = None;
+        self.removal_reset = false;
+    }
+
+    pub fn key_removal_notice(&self, settings: &AssistSettings) -> Option<&'static str> {
+        self.removal_reset.then(|| {
+            if self.stored_endpoint(settings).is_some_and(|e| {
+                e.has_key && e.credential_id.is_some() && e.consent_key() == self.destination
+            }) {
+                text::DRAFT_KEY_REMOVAL_RESET
+            } else {
+                text::DRAFT_KEY_REMOVAL_NOT_APPLIED
+            }
+        })
+    }
+
+    pub fn key_cleared(&mut self) {
+        self.key_needs_reentry = true;
+    }
+
+    pub fn key_entered(&mut self) {
+        self.key_needs_reentry = false;
+        self.cancel_key_removal();
+    }
+
+    pub fn conflict_notice(&self) -> Option<&'static str> {
+        self.conflicted.then_some({
+            if matches!(self.target, ServiceTarget::Removed) {
+                text::DRAFT_SERVICE_REMOVED
+            } else {
+                text::DRAFT_SETTINGS_CHANGED
+            }
+        })
+    }
+
+    pub fn conflict_action(&self) -> Option<&'static str> {
+        self.conflicted.then(|| {
+            if matches!(self.target, ServiceTarget::Removed) {
+                "Save as new"
+            } else if self.original.kind == ProviderKind::Anthropic && self.removes_key() {
+                "Save changes"
+            } else {
+                "Reapply and use"
+            }
+        })
+    }
+
+    pub fn key_notice(&self) -> Option<&'static str> {
+        self.key_needs_reentry.then_some(text::DRAFT_KEY_REENTER)
     }
 }
 
@@ -488,15 +606,27 @@ impl AssistantUi {
         )));
     }
 
-    fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+    pub(crate) fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+        if self.settings.same_revision(settings) {
+            self.clear_settings_failure();
+        } else {
+            self.service_settings_changed(settings.clone());
+        }
+    }
+
+    pub(crate) fn service_settings_changed(&mut self, settings: AssistSettings) {
+        self.settings = settings;
         self.clear_settings_failure();
-        if !self.settings.same_revision(settings) {
-            self.settings = settings.clone();
-            self.settings_reloaded = true;
-            self.editor = None;
-            self.pending_settings = None;
+        self.settings_reloaded = true;
+        self.pending_settings = None;
+        if !self.shutdown_prompt() {
             self.dialog = None;
-            self.editor_generation = self.editor_generation.wrapping_add(1);
+        }
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        if let Some(editor) = &mut self.editor {
+            editor.rebase(&self.settings);
+            self.message = None;
+        } else {
             self.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
         }
     }
@@ -1776,6 +1906,20 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_save_conflict_preserves_the_shutdown_prompt() {
+        let mut a = AssistantUi::new(true);
+        a.dialog = Some(Dialog::Shutdown(Default::default()));
+        a.pending_settings = Some((a.settings.clone(), None));
+        let mut latest = a.settings.clone();
+        latest.advance_revision();
+
+        a.service_settings_changed(latest);
+
+        assert!(a.shutdown_prompt());
+        assert!(a.pending_settings.is_none());
+    }
 
     #[test]
     fn a_failed_dispatch_refreshes_the_window_and_allows_a_fresh_preview() {

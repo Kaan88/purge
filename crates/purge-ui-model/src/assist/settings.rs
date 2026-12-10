@@ -401,6 +401,8 @@ pub struct AssistSettings {
     revision: u64,
     outside_generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    service_epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     credential_profile: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_binding: Option<String>,
@@ -416,6 +418,16 @@ pub struct AssistSettings {
     next_id: u32,
     #[serde(skip)]
     pending: Option<PendingConsent>,
+}
+
+/// The settings history in which an editor's service ID was assigned.
+pub struct ServiceSettingsIdentity {
+    epoch: Option<u64>,
+    profile: Option<u64>,
+    binding: Option<String>,
+    directory: Option<String>,
+    revision: u64,
+    digest: Option<[u8; 32]>,
 }
 
 /// A connection belongs to one enablement period in one settings profile.
@@ -445,6 +457,7 @@ impl AssistSettings {
         Self {
             revision: 0,
             outside_generation: 0,
+            service_epoch: None,
             credential_profile: None,
             credential_binding: None,
             disk_digest: None,
@@ -489,9 +502,32 @@ impl AssistSettings {
         }
     }
 
+    /// Records the namespace and revision of the service IDs the editor can use.
+    pub fn service_identity(&self) -> ServiceSettingsIdentity {
+        ServiceSettingsIdentity {
+            epoch: self.service_epoch,
+            profile: self.credential_profile,
+            binding: self.credential_binding.clone(),
+            directory: self.directory_binding.clone(),
+            revision: self.revision,
+            digest: self.disk_digest,
+        }
+    }
+
+    /// A newer revision can still refer to the same service IDs within this history.
+    pub fn continues_service_history(&self, identity: &ServiceSettingsIdentity) -> bool {
+        self.service_epoch == identity.epoch
+            && self.credential_profile == identity.profile
+            && self.credential_binding == identity.binding
+            && self.directory_binding == identity.directory
+            && (self.revision > identity.revision
+                || self.revision == identity.revision && self.disk_digest == identity.digest)
+    }
+
     /// The disk identity required for an edit to remain current.
     pub fn same_revision(&self, other: &Self) -> bool {
         self.revision == other.revision
+            && self.service_epoch == other.service_epoch
             && self.credential_profile == other.credential_profile
             && self.credential_binding == other.credential_binding
             && self.disk_digest == other.disk_digest
@@ -542,6 +578,7 @@ impl AssistSettings {
         Self {
             revision,
             outside_generation: revision,
+            service_epoch: Some(revision),
             ..Self::new()
         }
     }
