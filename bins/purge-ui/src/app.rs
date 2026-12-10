@@ -180,6 +180,12 @@ pub struct PurgeApp {
     pub hc_forced: Option<bool>,
     /// For the script: what a step's act leaves for its check.
     pub note: String,
+    /// The last caret request sent to the host during a scripted walk.
+    pub(crate) script_ime_focus: Option<Rect>,
+    /// The exact request the Copy action would put on the Windows clipboard.
+    pub(crate) script_copied_body: Option<String>,
+    /// The most recent composer shortcut result, separate from the walk's saved request body.
+    pub(crate) script_review_shortcut_error: Option<&'static str>,
     /// For the script: the Windows page a hint's "Open Settings" would have opened (the walk
     /// opens nothing).
     pub opened_page: Option<&'static str>,
@@ -420,6 +426,9 @@ impl PurgeApp {
             fake_mods: None,
             hc_forced: None,
             note: String::new(),
+            script_ime_focus: None,
+            script_copied_body: None,
+            script_review_shortcut_error: None,
             opened_page: None,
             scripted: o.script,
             visited: Vec::new(),
@@ -2193,7 +2202,7 @@ impl PurgeApp {
                 }
             }
             // The editing keys were the field's input's (`search_event`); these are the rest.
-            Role::Edit(_) if matches!(name, KeyName::Down | KeyName::Enter) => {
+            Role::Edit(_) if c.id == SEARCH && matches!(name, KeyName::Down | KeyName::Enter) => {
                 // Down the list from the search field.
                 self.focus.focus(LIST);
                 if self.model.programs.sel.cursor().is_none()
@@ -3535,16 +3544,15 @@ impl PurgeApp {
     fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
         let node = r.node();
         let click = matches!(r, a11y::Request::Click(_));
-        if !self.overlay()
-            && let Some(menu) = self.view.assist.model_combo.menu_mut()
-            && let Some(row) = a11y::key_of(ASSIST_MODELS, menu.items.len(), node)
+        let overlay = self.overlay();
+        let model_combo = &mut self.view.assist.model_combo;
+        if !overlay
+            && let Some(key) = a11y::key_of(ASSIST_MODELS, model_combo.suggestions().len(), node)
+            && let Some(row) = model_combo.shown().iter().position(|&shown| shown == key)
+            && let Some(menu) = model_combo.menu_mut()
         {
-            let lit = menu.highlight(row);
-            if click
-                && lit
-                && let Some(choice) = menu.chosen()
-            {
-                self.view.assist.model_combo.choose(choice);
+            if menu.highlight(row) && click {
+                model_combo.choose(key);
                 self.focus.focus(screens::assist::MODEL);
             }
             self.view.page_dirty = true;

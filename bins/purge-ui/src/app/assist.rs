@@ -184,30 +184,40 @@ impl PurgeApp {
             let control = prompt.id;
             let focused = self.focus.is_focused(control);
             if focused
-                && !prompt.field.menu_open()
-                && prompt.field.preedit().is_none()
                 && let Event::Key(key) = event
                 && key.name == Some(KeyName::Enter)
-                && !key.mods.shift
-                && !key.mods.ctrl
-                && !key.mods.alt
             {
-                let action = if control == PROMPT {
-                    "AssistSendButton"
-                } else {
-                    "AssistItemReview"
-                };
-                if !key.repeat {
-                    self.assist_action(cx, id(action));
+                if key.mods.alt {
+                    return true;
                 }
-                return true;
+                if !key.mods.shift && !prompt.field.menu_open() && prompt.field.preedit().is_none()
+                {
+                    let action = if control == PROMPT {
+                        "AssistSendButton"
+                    } else {
+                        "AssistItemReview"
+                    };
+                    if !key.repeat {
+                        self.assist_action(cx, id(action));
+                    }
+                    return true;
+                }
             }
             let outcome = prompt.field.on_event_in(cx, input, focused, event);
             if let Event::PointerMove { x, y } = event {
                 let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
-                if let Some(cursor) = prompt.field.cursor_at_in(gfx, input, (*x, *y)) {
-                    cx.set_cursor(cursor);
+                let cursor = prompt.field.cursor_at_in(gfx, input, (*x, *y));
+                if cursor.is_some() || outcome.taken() {
+                    if let Some(cursor) = cursor {
+                        cx.set_cursor(cursor);
+                    }
                     self.pointer = (*x, *y);
+                    let previous_row = self.view.list.hot.take();
+                    if self.hover != Some(control) || previous_row.is_some() || outcome.redraw() {
+                        self.hover = Some(control);
+                        self.view.page_dirty = true;
+                        cx.request_redraw_all();
+                    }
                     return true;
                 }
             }
@@ -407,17 +417,23 @@ impl PurgeApp {
             .prompts
             .iter_mut()
             .find(|p| Some(p.id) == focused);
-        if let Some(prompt) = prompt.filter(|p| live && p.area.is_some()) {
-            cx.set_ime_focus(
-                prompt
-                    .ime_caret
-                    .or(Some(mdshared_ui::gfx::Rect::new(0.0, 0.0, -1.0, -1.0))),
-            );
+        // An empty placement keeps IME allowed until the other fields supply their own carets.
+        let unplaced = mdshared_ui::gfx::Rect::new(0.0, 0.0, -1.0, -1.0);
+        let caret = if let Some(prompt) = prompt.filter(|p| live && p.area.is_some()) {
+            Some(prompt.ime_caret.unwrap_or(unplaced))
         } else {
             let field = focused.and_then(|id| self.ctl(id)).filter(|c| {
                 matches!(c.role, crate::ui::Role::Edit(_)) && (!self.overlay() || c.modal)
             });
-            cx.set_ime_focus(field.map(|_| mdshared_ui::gfx::Rect::new(0.0, 0.0, -1.0, -1.0)));
+            field.map(|_| unplaced)
+        };
+        self.set_edit_ime_focus(cx, caret);
+    }
+
+    fn set_edit_ime_focus(&mut self, cx: &mut Cx<'_, ()>, caret: Option<mdshared_ui::gfx::Rect>) {
+        cx.set_ime_focus(caret);
+        if self.scripted {
+            self.script_ime_focus = caret;
         }
     }
 
@@ -547,7 +563,11 @@ impl PurgeApp {
                         _ => None,
                     };
                     if let Some(body) = body {
-                        platform::set_clipboard_text(body);
+                        if self.scripted {
+                            self.script_copied_body = Some(body.to_owned());
+                        } else {
+                            platform::set_clipboard_text(body);
+                        }
                     }
                 }
                 Id("AssistCopyAnswer", _) => {
