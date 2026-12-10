@@ -51,6 +51,7 @@ param(
     [ValidateSet('both', 'resume', 'rollback')] [string] $After = 'both',
     [ValidatePattern('^[A-Za-z0-9_.-]+$')] [string] $RecoverySnapshot = 'm3-recover-base',
     [switch] $OfflineRecoverySnapshot,
+    [switch] $FreshFixture,
     [switch] $Rebuild,
     [switch] $NoUi,
     [string] $NppInstaller = ''
@@ -237,6 +238,17 @@ function Invoke-RecOwner {
 
 # The live snapshot m3-recover-base: rig-base + payload + fixture rec, agent running. Rebuilt when missing, on
 # -Rebuild, or when the payload hash recorded for it (vm\runs\m3-recover-base.json, beside the rig lock) is not this run's.
+function Restore-RecFixture([switch]$Prepare) {
+    if (-not $Prepare -and -not $FreshFixture) {
+        Restore-Base -Snapshot $RecBase -No3D
+        return
+    }
+    Restore-Base -Snapshot 'rig-base' -No3D
+    Initialize-RecGuest
+    $null = Invoke-RecPhase 'fixture' -Fix 'rec'
+    $null = Invoke-RecPhase 'flush'
+}
+
 function Initialize-RecBase([string]$Hash) {
     $note = Join-Path $script:RunsDir "$RecBase.json"
     $info = Invoke-VBox @('snapshot', $M3Vm, 'showvminfo', $RecBase)
@@ -253,10 +265,7 @@ function Initialize-RecBase([string]$Hash) {
         Write-RigLog "  deleted the old $RecBase$(if (-not $same) { ' (other payload)' })"
     }
     Write-RigLog "build snapshot $RecBase (payload $Hash)"
-    Restore-Base -Snapshot 'rig-base' -No3D
-    Initialize-RecGuest
-    $null = Invoke-RecPhase 'fixture' -Fix 'rec'
-    $null = Invoke-RecPhase 'flush'
+    Restore-RecFixture -Prepare
     $snapshotKind = 'live'
     $take = @('snapshot', $M3Vm, 'take', $RecBase)
     if ($OfflineRecoverySnapshot) {
@@ -280,7 +289,7 @@ function Invoke-RecRound([int]$K, [string]$After, [bool]$Ui) {
     Write-RigLog "round $name"
     $round = [ordered]@{ name = $name; k = $K; after = $After; t = (Get-Date).ToString('o'); arm = $null; boot = $null; class = $null; ui = $null; dialog = $null; keys = $null; result = $null; error = $null }
     try {
-        Restore-Base -Snapshot $RecBase -No3D
+        Restore-RecFixture
         $round.arm = Invoke-RecPhase 'crash-arm' "$K" -WaitSec 900
         if ((Get-RecField $round.arm 'state') -ne 'suspended') { $round.error = "not suspended at step ${K}: $($round.arm)"; return }
         Save-RecShot "$name-0-suspended" $name
@@ -319,16 +328,16 @@ function Invoke-RecRecover {
              @($RecGuestScripts | ForEach-Object { Join-Path $script:RigDir "guest\$_" })
     if ($ui) { $files += (Get-M3UiExe) }
     $hash = Get-RecPayloadHash $files
-    Initialize-RecBase $hash
+    if (-not $FreshFixture) { Initialize-RecBase $hash }
     # Calibration: one run, not cut; its journal is the list of steps.
-    Restore-Base -Snapshot $RecBase -No3D
+    Restore-RecFixture
     $cal = Invoke-RecPhase 'crash-arm' '0' -WaitSec 900
     Receive-RecGuest 'cal' (Join-Path $M3.evidence 'rounds\cal\guest')
     $n = [int](Get-RecField $cal 'lines')
     $steps = Get-RecStepList $n $RC.steps
     $afters = Get-RecAfters $RC.after
     Write-RigLog "calibration: N=$n lines; steps $($steps -join ','); afters $($afters -join ',')"
-    $script:RecPlan = [ordered]@{ n = $n; steps = $steps; afters = $afters; ui = $ui; payload = $hash; subset = [bool]@($RC.steps).Count }
+    $script:RecPlan = [ordered]@{ n = $n; steps = $steps; afters = $afters; ui = $ui; payload = $hash; fresh_fixture = [bool]$FreshFixture; subset = [bool]@($RC.steps).Count }
     foreach ($k in $steps) {
         foreach ($a in $afters) {
             if ($script:RigDiskStop) { throw 'Recovery stopped at the E: free-space reserve' }
