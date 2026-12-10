@@ -19,6 +19,8 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod program_identity;
+
 const LIST: Id = Id("ProgramList", 0);
 
 /// B1's long command: the interactive one, and with " /SILENT" the quiet one.
@@ -1865,6 +1867,52 @@ pub fn steps() -> Vec<Step> {
                 Ok(format!("'{}', keyboard on Not now", c.dialog.title))
             },
             settle: 1800,
+            early: false,
+        },
+        Step {
+            name: "confirm-restore-uia-expand",
+            act: |app, cx| {
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Expand,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: a11y::id(&crate::view::DD_RESTORE.author()),
+                        data: None,
+                    }),
+                );
+            },
+            check: |app| {
+                want(
+                    app.view.dds.restore.is_open(),
+                    "UIA Expand opens the modal restore dropdown",
+                )?;
+                Ok("modal restore dropdown opened".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "confirm-restore-uia-collapse",
+            act: |app, cx| {
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Collapse,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: a11y::id(&crate::view::DD_RESTORE.author()),
+                        data: None,
+                    }),
+                );
+            },
+            check: |app| {
+                want(
+                    !app.view.dds.restore.is_open(),
+                    "UIA Collapse closes the modal restore dropdown",
+                )?;
+                Ok("modal restore dropdown closed".into())
+            },
+            settle: 300,
             early: false,
         },
         Step {
@@ -4752,6 +4800,8 @@ pub fn steps() -> Vec<Step> {
     s.extend(uninstall_step4_steps());
     s.extend(search_steps());
     s.extend(prefs_notice_steps());
+    s.extend(assist_service_conflict_steps());
+    s.extend(program_identity::steps());
     s
 }
 
@@ -6099,6 +6149,79 @@ fn appearance_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "entrance-description-first",
+            act: |app, cx| {
+                app.view.entrance = Duration::from_millis(10000);
+                app.press_key(cx, KeyName::Char('4'), CTRL);
+            },
+            check: |app| {
+                let expected = "Whether a leftover list starts with the weak matches shown. They are never ticked for you.";
+                let first = app
+                    .view
+                    .page_descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                want(
+                    app.view.page_tx.running() && first == Some(expected),
+                    format!("first description: {first:?}"),
+                )?;
+                Ok("first frame description recorded".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "entrance-description-held",
+            act: |_, cx| cx.request_redraw_all(),
+            check: |app| {
+                let first = app
+                    .view
+                    .page_descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                let held = app
+                    .descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                want(
+                    app.view.page_tx.running() && !app.view.page_drawn,
+                    "held transition frame",
+                )?;
+                want(
+                    first.is_some() && held == first,
+                    format!("first {first:?}; held {held:?}"),
+                )?;
+                Ok("first and held frame descriptions match".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "entrance-description-settled",
+            act: |app, cx| {
+                app.view.page_tx.cancel(cx.anim());
+                app.view.entrance = crate::transition::ENTRANCE_TIME;
+            },
+            check: |app| {
+                let expected = "Whether a leftover list starts with the weak matches shown. They are never ticked for you.";
+                let text = app
+                    .descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                want(
+                    app.view.page_drawn && text == Some(expected),
+                    format!("settled description: {text:?}"),
+                )?;
+                Ok("settled frame description matches".into())
+            },
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "entrance-is-120-ms",
             act: |app, cx| app.press_key(cx, KeyName::Char('2'), CTRL),
             check: |app| {
@@ -7055,15 +7178,17 @@ fn force_steps() -> Vec<Step> {
     vec![
         // F1: an entry with no uninstall command: its Uninstall runs nothing and offers Force
         // remove; from then on the Programs page says why it cannot be uninstalled.
+        page_step("force-show-unnamed-tab", |app, cx| {
+            app.press_key(cx, KeyName::Char('1'), CTRL);
+            // An empty search: Esc in the field clears what an earlier step left there.
+            app.focus_filter();
+            app.press_key(cx, KeyName::Escape, NONE);
+            app.click(cx, id("TabUnnamed"));
+            refocus(app, cx);
+        }),
         Step {
             name: "force-no-uninstaller",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('1'), CTRL);
-                // An empty search: Esc in the field clears what an earlier step left there.
-                app.focus_filter();
-                app.press_key(cx, KeyName::Escape, NONE);
-                app.click(cx, id("TabUnnamed"));
-                refocus(app, cx);
                 let pr = &app.model.programs;
                 let row = pr
                     .rows
@@ -7170,13 +7295,27 @@ fn force_steps() -> Vec<Step> {
             settle: 900,
             early: false,
         },
+        page_step("force-filter-to-keepass", |app, cx| {
+            app.click(cx, id("TabApps"));
+            retype_search(app, cx, "keepass");
+            refocus(app, cx);
+        }),
+        Step {
+            name: "force-show-keepass",
+            act: |app, cx| click_row(app, cx, 0),
+            check: |app| {
+                want(
+                    said(app, id("DName")) == "KeePassXC",
+                    "KeePassXC's pane did not paint",
+                )
+                .map(|()| "KeePassXC's More button is ready".into())
+            },
+            settle: 400,
+            early: false,
+        },
         Step {
             name: "force-dialog-opens",
             act: |app, cx| {
-                app.click(cx, id("TabApps"));
-                retype_search(app, cx, "keepass");
-                refocus(app, cx);
-                click_row(app, cx, 0);
                 menu_pick(app, cx, crate::screens::DMORE, "Force remove\u{2026}");
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
@@ -8058,6 +8197,49 @@ fn settings_steps() -> Vec<Step> {
                 ] {
                     has(app, name)?;
                 }
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let tree = tree.end(focus);
+                for (name, detail) in [
+                    (
+                        "ConfirmEach",
+                        "Nothing reaches the uninstaller without the confirmation.",
+                    ),
+                    (
+                        "PrefRestorePoint",
+                        "Where the confirmation's restore-point choice starts. A forced removal and a program removed outside Purge have no choice of their own: \"Always\" applies to them, \"Off\" does not.",
+                    ),
+                    (
+                        "PrefWeakSwitch",
+                        "Whether a leftover list starts with the weak matches shown. They are never ticked for you.",
+                    ),
+                ] {
+                    let node = tree
+                        .nodes
+                        .iter()
+                        .find(|(i, _)| *i == a11y::id(name))
+                        .map(|(_, node)| node)
+                        .ok_or_else(|| format!("missing UIA node {name}"))?;
+                    want(
+                        node.description() == Some(detail),
+                        format!("{name} description: {:?}", node.description()),
+                    )?;
+                    if name == "ConfirmEach" {
+                        want(
+                            node.value().is_some_and(|s| s.contains("Always required")),
+                            "locked value is announced",
+                        )?;
+                        want(
+                            !node.supports_action(accesskit::Action::Click),
+                            "locked value cannot toggle",
+                        )?;
+                        want(
+                            !app.ctl(id(name)).unwrap().focusable,
+                            "locked value is skipped by Tab",
+                        )?;
+                    }
+                }
                 // While the broker does not serve other profiles the row is absent.
                 want(
                     app.ctl(id("PrefOtherProfilesSwitch")).is_some()
@@ -8075,6 +8257,26 @@ fn settings_steps() -> Vec<Step> {
                 Ok("the rows, at their defaults".to_string())
             },
             settle: 700,
+            early: false,
+        },
+        Step {
+            name: "prefs-confirm-skipped-by-tab",
+            act: |app, cx| {
+                let before = app.view.page_scroll.target();
+                let seen = tab_round(app, cx, false);
+                let v = &mut app.view;
+                v.page_scroll.jump_to(before, v.page_content, v.page_area.h);
+                app.note = format!(
+                    "{}|{}",
+                    seen.contains(&id("ConfirmEach")),
+                    seen.contains(&id("PrefQuietSwitch"))
+                );
+            },
+            check: |app| {
+                want(app.note == "false|true", format!("Tab cycle: {}", app.note))?;
+                Ok("Tab skips the required confirmation value".into())
+            },
+            settle: 300,
             early: false,
         },
         Step {
@@ -9284,10 +9486,164 @@ fn assist_steps() -> Vec<Step> {
                     "two canned models returned",
                 )?;
                 has(app, "AssistModelBox")?;
+                want(
+                    app.view.assist.model_combo.suggestions().len() == 2,
+                    "loaded models reached the live picker",
+                )?;
                 Ok("draft catalogue loaded with no network".into())
             },
             settle: 650,
             early: true,
+        },
+        Step {
+            name: "assist-model-uia-noop-preserves-focus-and-scroll",
+            act: |app, cx| {
+                let model = crate::screens::assist::MODEL;
+                let other = crate::screens::assist::ADDRESS;
+                let node = a11y::id(&model.author());
+                let index = app.ctls.iter().position(|c| c.id == model).unwrap();
+                let saved = app.ctls[index].clone();
+                let area = app.view.page_area;
+                app.ctls[index].layout_rect.y = area.bottom() + 500.0;
+                app.ctls[index].scroll_targets[0] = Some(crate::ui::ScrollTarget {
+                    pane: crate::bars::Pane::Page,
+                    view: area,
+                    offset: 0.0,
+                    content: area.h + 2000.0,
+                });
+                app.focus.focus(other);
+                let before = app.view.page_scroll.target();
+                let text = app.view.assist.model_combo.text().to_string();
+                let request = |action| {
+                    Event::Action(accesskit::ActionRequest {
+                        action,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: node,
+                        data: None,
+                    })
+                };
+                app.event(cx, request(accesskit::Action::Collapse));
+                let closed = app.focus.is_focused(other)
+                    && app.view.page_scroll.target() == before
+                    && app.view.assist.model_combo.text() == text;
+                let models = match &app.model.assist.catalogue {
+                    crate::link::assist::Catalogue::Loaded(models) => models.clone(),
+                    _ => Vec::new(),
+                };
+                let page = app.model.page;
+                let reveal_settings = app.view.assist.reveal_settings;
+                app.model.page = Page::Programs;
+                app.model.assist.saving = true;
+                app.event(cx, request(accesskit::Action::Expand));
+                let saving = app.focus.is_focused(other)
+                    && app.view.page_scroll.target() == before
+                    && app.view.assist.model_combo.text() == text
+                    && !app.view.assist.model_combo.is_open();
+                app.model.assist.saving = false;
+                app.model.page = page;
+                app.model.assist.catalogue = crate::link::assist::Catalogue::Loaded(models);
+                app.view.assist.reveal_settings = reveal_settings;
+                app.ctls[index] = saved;
+                app.note = format!("{closed}|{saving}");
+            },
+            check: |app| {
+                want(
+                    app.note == "true|true",
+                    format!("no-op focus and scroll: {}", app.note),
+                )?;
+                Ok(
+                    "closed Collapse and saving Expand leave focus, scroll and text unchanged"
+                        .into(),
+                )
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-model-uia-expand-collapse",
+            act: |app, cx| {
+                let node = a11y::id(&crate::screens::assist::MODEL.author());
+                let before = app.view.assist.model_combo.text().to_string();
+                let mut states = Vec::new();
+                let mut published = Vec::new();
+                for action in [
+                    accesskit::Action::Expand,
+                    accesskit::Action::Expand,
+                    accesskit::Action::Collapse,
+                    accesskit::Action::Collapse,
+                ] {
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: node,
+                            data: None,
+                        }),
+                    );
+                    states.push(app.view.assist.model_combo.is_open());
+                    if states.len() == 1 {
+                        app.note = app
+                            .focus
+                            .is_focused(crate::screens::assist::MODEL)
+                            .to_string();
+                    }
+                    let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                    tree.begin();
+                    let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                    let tree = tree.end(focus);
+                    published.push(
+                        tree.nodes
+                            .iter()
+                            .find(|(id, _)| *id == node)
+                            .and_then(|(_, node)| node.is_expanded()),
+                    );
+                }
+                let previous_dialog = app.model.assist.dialog.take();
+                app.model.assist.dialog = Some(crate::link::assist::Dialog::Outbox);
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Expand,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: node,
+                        data: None,
+                    }),
+                );
+                let blocked = !app.view.assist.model_combo.is_open();
+                app.model.assist.dialog = previous_dialog;
+                app.model.assist.saving = true;
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Expand,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: node,
+                        data: None,
+                    }),
+                );
+                let blocked_saving = !app.view.assist.model_combo.is_open();
+                app.model.assist.saving = false;
+                app.note = format!(
+                    "{}|{:?}|{:?}|{}|{}|{}",
+                    app.note,
+                    states,
+                    published,
+                    app.view.assist.model_combo.text() == before,
+                    blocked,
+                    blocked_saving
+                );
+            },
+            check: |app| {
+                want(
+                    app.note
+                        == "true|[true, true, false, false]|[Some(true), Some(true), Some(false), Some(false)]|true|true|true",
+                    format!("UIA model states: {}", app.note),
+                )?;
+                Ok(app.note.clone())
+            },
+            settle: 300,
+            early: false,
         },
         Step {
             name: "assist-model-picker",
@@ -10979,6 +11335,124 @@ fn assist_steps() -> Vec<Step> {
     ]
 }
 
+fn assist_service_conflict_steps() -> Vec<Step> {
+    use crate::link::assist::{ServiceSave, ServiceSaveError};
+    use purge_ui_model::assist::{AssistSettings, Preset, text};
+
+    fn stale_result(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, mut latest: AssistSettings) {
+        latest.advance_revision();
+        let (tx, result) = std::sync::mpsc::channel();
+        tx.send(Err(ServiceSaveError::Stale(Box::new(latest))))
+            .ok()
+            .unwrap();
+        let a = &mut app.model.assist;
+        a.saving = true;
+        a.service_save = Some(ServiceSave {
+            generation: a.editor_generation,
+            close_editor: true,
+            reset: false,
+            result,
+        });
+        app.pump(cx);
+    }
+
+    fn visible_label(app: &PurgeApp, control: &'static str, label: &str) -> Result<(), String> {
+        let c = app
+            .ctl(id(control))
+            .ok_or_else(|| format!("no control {control}"))?;
+        want(
+            c.rect.w > 0.0 && c.rect.h > 0.0 && c.label == label,
+            format!("{control} should show {label}, got {}", c.label),
+        )
+    }
+
+    vec![
+        Step {
+            name: "assist-service-conflict-reapply",
+            act: |app, cx| {
+                app.go(Page::Settings);
+                let settings = &mut app.model.assist.settings;
+                let id = settings.add_preset(Preset::Ollama);
+                settings.set_name(id, "Draft Ollama");
+                settings.set_model(id, "draft-model");
+                app.edit_saved_service(id, false);
+
+                let mut latest = app.model.assist.settings.clone();
+                latest.set_name(id, "Saved Ollama");
+                latest.set_model(id, "saved-model");
+                stale_result(app, cx, latest);
+            },
+            check: |app| {
+                let a = &app.model.assist;
+                want(
+                    !a.saving && a.service_save.is_none() && a.editor.is_some(),
+                    "stale worker result should leave the editor open",
+                )?;
+                want(
+                    app.view.assist.text(crate::screens::assist::NAME) == "Draft Ollama"
+                        && app.view.assist.text(crate::screens::assist::MODEL) == "draft-model",
+                    "draft name and model should stay in the fields",
+                )?;
+                visible_label(app, "AssistDraftNotice", text::DRAFT_SETTINGS_CHANGED)?;
+                visible_label(
+                    app,
+                    "AssistStoredService",
+                    "Saved service: Saved Ollama · http://127.0.0.1:11434 · saved-model · On this PC · Ready",
+                )?;
+                visible_label(app, "AssistUse", "Reapply and use")?;
+                visible_label(app, "AssistEditorCancel", "Discard")?;
+                want(
+                    app.ctl(id("Toast")).is_some_and(|c| {
+                        matches!(c.role, Role::Live) && c.label == text::DRAFT_SETTINGS_CHANGED
+                    }),
+                    "the current editor's conflict must be announced by a live toast",
+                )?;
+                Ok("stale worker result keeps the draft and shows the saved values, Reapply and use, and Discard".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-service-conflict-save-as-new",
+            act: |app, cx| {
+                if let Some(editor) = &app.model.assist.editor {
+                    let mut latest = app.model.assist.settings.clone();
+                    latest.remove_endpoint(editor.original.id);
+                    stale_result(app, cx, latest);
+                }
+            },
+            check: |app| {
+                visible_label(app, "AssistDraftNotice", text::DRAFT_SERVICE_REMOVED)?;
+                want(
+                    app.ctl(id("AssistStoredService")).is_none(),
+                    "a removed service has no stored values",
+                )?;
+                visible_label(app, "AssistUse", "Save as new")?;
+                visible_label(app, "AssistEditorCancel", "Discard")?;
+                Ok("a removed service offers Save as new and Discard".into())
+            },
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assist-service-conflict-discard",
+            act: |app, cx| {
+                app.click(cx, id("AssistEditorCancel"));
+            },
+            check: |app| {
+                want(
+                    app.model.assist.editor.is_none(),
+                    "Discard should close the draft",
+                )?;
+                has(app, "AssistServiceBox")?;
+                Ok("Discard returns to saved services".into())
+            },
+            settle: 350,
+            early: false,
+        },
+    ]
+}
+
 // ---- Programs step 3 (docs/DESIGN_1_0.md, "Programs and scan intake"; mockup rev 4) ----------------
 
 /// Back to the plain Apps list: Programs, no search, no filter, nothing ticked, the List view.
@@ -11136,10 +11610,10 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 600,
             early: false,
         },
+        page_step("p3-reset-filter-before-selecting", plain_programs),
         Step {
             name: "p3-hidden-by-filter",
             act: |app, cx| {
-                plain_programs(app, cx);
                 click_row_adding(app, cx, 0);
                 click_row_adding(app, cx, 1);
                 let pr = &app.model.programs;
@@ -11404,8 +11878,11 @@ fn programs_step3_steps() -> Vec<Step> {
                 // The row's tick node ("Select <name>") toggles that row alone (UI_TODO 24).
                 app.note.clear();
                 let pr = &app.model.programs;
-                let at = pr.rows[2];
-                let node = a11y::id(&format!("ProgramList.Tick.{at}"));
+                let name = &pr.all[pr.rows[2]].name;
+                let Some((_, node)) = program_identity::nodes(app, name) else {
+                    app.note = format!("no tick for {name}");
+                    return;
+                };
                 for _ in 0..2 {
                     app.event(
                         cx,
@@ -11429,14 +11906,14 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 400,
             early: false,
         },
+        page_step("p3-filter-to-docker", |app, cx| {
+            app.note.clear();
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-details",
-            act: |app, cx| {
-                app.note.clear();
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
-                click_row(app, cx, 0);
-            },
+            act: |app, cx| click_row(app, cx, 0),
             check: |app| {
                 let name = said(app, id("DName"));
                 let pr = &app.model.programs;
@@ -12228,12 +12705,14 @@ fn programs_step3_steps() -> Vec<Step> {
         },
         // UI_TODO 14 at every size (the compact walk runs it at 1080 x 700): the pane's body
         // scrolls to its end, where the last command line shows whole.
+        page_step("p3-filter-before-reading-command", |app, cx| {
+            plain_programs(app, cx);
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-last-command-line-open",
             act: |app, cx| {
-                plain_programs(app, cx);
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
                 click_row(app, cx, 0);
                 app.view.commands_open = false;
             },
