@@ -1609,10 +1609,6 @@ impl PurgeApp {
             name if self.pages_activate(cx, name, n) => {}
 
             // Settings.
-            "SendNothing" => self.toast(
-                cx,
-                "Purge sends nothing and has nothing to send: there is no switch.",
-            ),
             "OpenQuarantine" => self.go(Page::Quarantine),
             // The sidebar's collapse control: the keyboard stays on it.
             "NavCollapse" => self.toggle_sidebar(cx),
@@ -3774,22 +3770,26 @@ impl PurgeApp {
                 // already open (or a Collapse of what is shut) does nothing.
                 let expand = matches!(req, a11y::Request::Expand(_));
                 if let Some(c) = find(self, node) {
-                    if c.disabled || (self.overlay() && !c.modal) {
+                    if c.disabled {
                         return;
                     }
-                    let rect = self.reveal_control(c.id).unwrap_or(c.rect);
                     if c.id == screens::assist::MODEL {
-                        if !self.assist_fields_live() || self.model.assist.saving {
+                        if !self.assist_fields_live()
+                            || self.model.assist.saving
+                            || self.view.assist.model_combo.is_open() == expand
+                        {
                             return;
                         }
+                        let rect = self.reveal_control(c.id).unwrap_or(c.rect);
                         self.focus.focus(c.id);
-                        if expand && !self.view.assist.model_combo.is_open() {
+                        if expand {
                             self.view.assist.model_combo.open(rect);
-                        } else if !expand && self.view.assist.model_combo.is_open() {
+                        } else {
                             self.view.assist.model_combo.close();
                         }
                         return;
                     }
+                    let rect = self.reveal_control(c.id).unwrap_or(c.rect);
                     match c.role {
                         Role::Expander(open) if open != expand => self.activate(cx, c.id),
                         Role::Combo { open, .. } if open != expand => {

@@ -1868,6 +1868,52 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "confirm-restore-uia-expand",
+            act: |app, cx| {
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Expand,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: a11y::id(&crate::view::DD_RESTORE.author()),
+                        data: None,
+                    }),
+                );
+            },
+            check: |app| {
+                want(
+                    app.view.dds.restore.is_open(),
+                    "UIA Expand opens the modal restore dropdown",
+                )?;
+                Ok("modal restore dropdown opened".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "confirm-restore-uia-collapse",
+            act: |app, cx| {
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Collapse,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: a11y::id(&crate::view::DD_RESTORE.author()),
+                        data: None,
+                    }),
+                );
+            },
+            check: |app| {
+                want(
+                    !app.view.dds.restore.is_open(),
+                    "UIA Collapse closes the modal restore dropdown",
+                )?;
+                Ok("modal restore dropdown closed".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
             name: "tab-stays-in-dialog",
             act: |app, cx| {
                 app.visited = tab_round(app, cx, false);
@@ -6098,6 +6144,79 @@ fn appearance_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "entrance-description-first",
+            act: |app, cx| {
+                app.view.entrance = Duration::from_millis(10000);
+                app.press_key(cx, KeyName::Char('4'), CTRL);
+            },
+            check: |app| {
+                let expected = "Whether a leftover list starts with the weak matches shown. They are never ticked for you.";
+                let first = app
+                    .view
+                    .page_descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                want(
+                    app.view.page_tx.running() && first == Some(expected),
+                    format!("first description: {first:?}"),
+                )?;
+                Ok("first frame description recorded".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "entrance-description-held",
+            act: |_, cx| cx.request_redraw_all(),
+            check: |app| {
+                let first = app
+                    .view
+                    .page_descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                let held = app
+                    .descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                want(
+                    app.view.page_tx.running() && !app.view.page_drawn,
+                    "held transition frame",
+                )?;
+                want(
+                    first.is_some() && held == first,
+                    format!("first {first:?}; held {held:?}"),
+                )?;
+                Ok("first and held frame descriptions match".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "entrance-description-settled",
+            act: |app, cx| {
+                app.view.page_tx.cancel(cx.anim());
+                app.view.entrance = crate::transition::ENTRANCE_TIME;
+            },
+            check: |app| {
+                let expected = "Whether a leftover list starts with the weak matches shown. They are never ticked for you.";
+                let text = app
+                    .descs
+                    .iter()
+                    .find(|(key, _)| *key == id("PrefWeakSwitch"))
+                    .map(|(_, text)| text.as_str());
+                want(
+                    app.view.page_drawn && text == Some(expected),
+                    format!("settled description: {text:?}"),
+                )?;
+                Ok("settled frame description matches".into())
+            },
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "entrance-is-120-ms",
             act: |app, cx| app.press_key(cx, KeyName::Char('2'), CTRL),
             check: |app| {
@@ -8064,7 +8183,7 @@ fn settings_steps() -> Vec<Step> {
                 for (name, detail) in [
                     (
                         "ConfirmEach",
-                        "Always on: nothing reaches the uninstaller without the confirmation.",
+                        "Nothing reaches the uninstaller without the confirmation.",
                     ),
                     (
                         "PrefRestorePoint",
@@ -9346,10 +9465,78 @@ fn assist_steps() -> Vec<Step> {
                     "two canned models returned",
                 )?;
                 has(app, "AssistModelBox")?;
+                want(
+                    app.view.assist.model_combo.suggestions().len() == 2,
+                    "loaded models reached the live picker",
+                )?;
                 Ok("draft catalogue loaded with no network".into())
             },
             settle: 650,
             early: true,
+        },
+        Step {
+            name: "assist-model-uia-noop-preserves-focus-and-scroll",
+            act: |app, cx| {
+                let model = crate::screens::assist::MODEL;
+                let other = crate::screens::assist::ADDRESS;
+                let node = a11y::id(&model.author());
+                let index = app.ctls.iter().position(|c| c.id == model).unwrap();
+                let saved = app.ctls[index].clone();
+                let area = app.view.page_area;
+                app.ctls[index].layout_rect.y = area.bottom() + 500.0;
+                app.ctls[index].scroll_targets[0] = Some(crate::ui::ScrollTarget {
+                    pane: crate::bars::Pane::Page,
+                    view: area,
+                    offset: 0.0,
+                    content: area.h + 2000.0,
+                });
+                app.focus.focus(other);
+                let before = app.view.page_scroll.target();
+                let text = app.view.assist.model_combo.text().to_string();
+                let request = |action| {
+                    Event::Action(accesskit::ActionRequest {
+                        action,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: node,
+                        data: None,
+                    })
+                };
+                app.event(cx, request(accesskit::Action::Collapse));
+                let closed = app.focus.is_focused(other)
+                    && app.view.page_scroll.target() == before
+                    && app.view.assist.model_combo.text() == text;
+                let models = match &app.model.assist.catalogue {
+                    crate::link::assist::Catalogue::Loaded(models) => models.clone(),
+                    _ => Vec::new(),
+                };
+                let page = app.model.page;
+                let reveal_settings = app.view.assist.reveal_settings;
+                app.model.page = Page::Programs;
+                app.model.assist.saving = true;
+                app.event(cx, request(accesskit::Action::Expand));
+                let saving = app.focus.is_focused(other)
+                    && app.view.page_scroll.target() == before
+                    && app.view.assist.model_combo.text() == text
+                    && !app.view.assist.model_combo.is_open();
+                app.model.assist.saving = false;
+                app.model.page = page;
+                app.model.assist.catalogue = crate::link::assist::Catalogue::Loaded(models);
+                app.view.assist.reveal_settings = reveal_settings;
+                app.ctls[index] = saved;
+                app.note = format!("{closed}|{saving}");
+            },
+            check: |app| {
+                want(
+                    app.note == "true|true",
+                    format!("no-op focus and scroll: {}", app.note),
+                )?;
+                Ok(
+                    "closed Collapse and saving Expand leave focus, scroll and text unchanged"
+                        .into(),
+                )
+            },
+            settle: 300,
+            early: false,
         },
         Step {
             name: "assist-model-uia-expand-collapse",
@@ -9374,6 +9561,12 @@ fn assist_steps() -> Vec<Step> {
                         }),
                     );
                     states.push(app.view.assist.model_combo.is_open());
+                    if states.len() == 1 {
+                        app.note = app
+                            .focus
+                            .is_focused(crate::screens::assist::MODEL)
+                            .to_string();
+                    }
                     let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
                     tree.begin();
                     let focus = app.build_tree(&mut tree, "Purge", 1.0);
@@ -9411,7 +9604,8 @@ fn assist_steps() -> Vec<Step> {
                 let blocked_saving = !app.view.assist.model_combo.is_open();
                 app.model.assist.saving = false;
                 app.note = format!(
-                    "{:?}|{:?}|{}|{}|{}",
+                    "{}|{:?}|{:?}|{}|{}|{}",
+                    app.note,
                     states,
                     published,
                     app.view.assist.model_combo.text() == before,
@@ -9422,7 +9616,7 @@ fn assist_steps() -> Vec<Step> {
             check: |app| {
                 want(
                     app.note
-                        == "[true, true, false, false]|[Some(true), Some(true), Some(false), Some(false)]|true|true|true",
+                        == "true|[true, true, false, false]|[Some(true), Some(true), Some(false), Some(false)]|true|true|true",
                     format!("UIA model states: {}", app.note),
                 )?;
                 Ok(app.note.clone())

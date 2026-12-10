@@ -2389,6 +2389,7 @@ name = "purge-ui"
 version = "1.0.0"
 dependencies = [
  "mdshared-app",
+ "mdshared-text",
  "mdshared-ui",
  "purge-assist",
  "purge-client",

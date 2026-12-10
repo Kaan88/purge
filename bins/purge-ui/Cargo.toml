@@ -39,6 +39,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+mdshared-text.workspace = true
 purge-mcp = { path = "../purge-mcp" }
 
 [lints]
