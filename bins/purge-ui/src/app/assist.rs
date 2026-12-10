@@ -299,7 +299,7 @@ impl PurgeApp {
         if control == ADDRESS {
             self.view.assist.service_browse = None;
             if let Some(editor) = &mut self.model.assist.editor {
-                let mut endpoint = editor.endpoint().clone();
+                let mut endpoint = editor.original.clone();
                 endpoint.address = self.view.assist.text(ADDRESS).to_owned();
                 let destination = endpoint.consent_key();
                 if destination != editor.destination {

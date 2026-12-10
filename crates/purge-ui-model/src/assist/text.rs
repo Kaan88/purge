@@ -93,6 +93,11 @@ pub const KEY_REMOVAL_PENDING: &str =
     "Assistant settings saved. Removing saved keys is pending and will retry later.";
 pub const SETTINGS_CHANGED_ELSEWHERE: &str =
     "Assistant settings changed in another Purge window. Try again with the latest settings.";
+pub const DRAFT_SETTINGS_CHANGED: &str =
+    "Assistant settings changed in another Purge window. Your draft is still open.";
+pub const DRAFT_SERVICE_REMOVED: &str =
+    "This service was removed in another Purge window. You can save your draft as a new service.";
+pub const DRAFT_KEY_REENTER: &str = "Re-enter the API key to include it when you save.";
 pub const DRAFT_KEY_CLEARED: &str = "The address changed. Enter the API key for this address.";
 
 pub fn test_answered(millis: u64) -> String {

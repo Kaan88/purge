@@ -167,8 +167,9 @@ impl Dialog {
 }
 
 pub struct ServiceEditor {
-    pub settings: AssistSettings,
-    pub id: EndpointId,
+    pub original: Endpoint,
+    pub saved: bool,
+    pub conflicted: bool,
     pub remove_key: bool,
     pub destination: String,
 }
@@ -210,10 +211,42 @@ pub enum ServiceSaveError {
 }
 
 impl ServiceEditor {
-    pub fn endpoint(&self) -> &Endpoint {
-        self.settings
-            .endpoint(self.id)
-            .expect("the draft has an endpoint")
+    pub fn stored_endpoint<'a>(&self, settings: &'a AssistSettings) -> Option<&'a Endpoint> {
+        if !self.saved {
+            return None;
+        }
+        settings.endpoint(self.original.id).filter(|endpoint| {
+            endpoint.kind == self.original.kind && endpoint.preset == self.original.preset
+        })
+    }
+
+    fn target_removed(&self, settings: &AssistSettings) -> bool {
+        self.saved && self.stored_endpoint(settings).is_none()
+    }
+
+    pub fn conflict_notice(&self, settings: &AssistSettings) -> Option<&'static str> {
+        self.conflicted.then(|| {
+            if self.target_removed(settings) {
+                text::DRAFT_SERVICE_REMOVED
+            } else {
+                text::DRAFT_SETTINGS_CHANGED
+            }
+        })
+    }
+
+    pub fn conflict_action(&self, settings: &AssistSettings) -> Option<&'static str> {
+        self.conflicted.then(|| {
+            if self.target_removed(settings) {
+                "Save as new"
+            } else {
+                "Reapply"
+            }
+        })
+    }
+
+    pub fn key_notice(&self, key_empty: bool) -> Option<&'static str> {
+        (self.conflicted && self.original.kind.takes_key() && key_empty)
+            .then_some(text::DRAFT_KEY_REENTER)
     }
 }
 
@@ -488,15 +521,26 @@ impl AssistantUi {
         )));
     }
 
-    fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+    pub(crate) fn accept_disk_settings(&mut self, settings: &AssistSettings) {
+        if self.settings.same_revision(settings) {
+            self.clear_settings_failure();
+        } else {
+            self.service_settings_changed(settings.clone());
+        }
+    }
+
+    pub(crate) fn service_settings_changed(&mut self, settings: AssistSettings) {
+        self.settings = settings;
         self.clear_settings_failure();
-        if !self.settings.same_revision(settings) {
-            self.settings = settings.clone();
-            self.settings_reloaded = true;
-            self.editor = None;
-            self.pending_settings = None;
-            self.dialog = None;
-            self.editor_generation = self.editor_generation.wrapping_add(1);
+        self.settings_reloaded = true;
+        self.pending_settings = None;
+        self.dialog = None;
+        self.editor_generation = self.editor_generation.wrapping_add(1);
+        if let Some(editor) = &mut self.editor {
+            editor.conflicted = true;
+            editor.remove_key = false;
+            self.message = None;
+        } else {
             self.message = Some(text::SETTINGS_CHANGED_ELSEWHERE.into());
         }
     }
