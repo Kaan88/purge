@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidatePattern('^(seed-1|install-022|read-022|save-022|scale-(125|150)|page-(125|150)-(Programs|Uninstall|History|Settings)|close-scaling)$')][string]$Phase,
+    [Parameter(Mandatory)][ValidatePattern('^(seed-1|record-quarantine|install-022|read-022|save-022|scale-(125|150)|page-(125|150)-(Programs|Uninstall|History|Settings)|close-scaling)$')][string]$Phase,
     [string]$Sha256,
     [string]$BaseSha
 )
@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 . C:\cr\guest\riglib.ps1
 . C:\cr\guest\inno-setup.ps1
 . C:\cr\guest\m3-e2e-ui.ps1
+$ErrorActionPreference = 'Stop'
 Initialize-E2eUia
 $out = 'C:\cr\out\post-1.0'
 $null = New-Item -ItemType Directory -Force $out
@@ -71,12 +72,16 @@ function Find-PostControl([string]$Id, [switch]$Scroll) {
 }
 
 function Invoke-PostControl([string]$Id, [switch]$Scroll) {
+    $record.last_control = $Id
+    Write-Host "POST CONTROL $Id"
     $el = Find-PostControl $Id -Scroll:$Scroll
     if (-not (Invoke-E2eElement $el)) { throw "Could not activate $Id" }
     Start-Sleep -Milliseconds 600
 }
 
 function Set-PostField([string]$Id, [string]$Text, [switch]$Scroll) {
+    $record.last_control = $Id
+    Write-Host "POST CONTROL $Id"
     $el = Find-PostControl $Id -Scroll:$Scroll
     $value = $null
     if ($Id -ne 'AssistKeyField' -and $el.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$value)) {
@@ -90,8 +95,22 @@ function Set-PostField([string]$Id, [string]$Text, [switch]$Scroll) {
     }
 }
 
+function Stop-PostUi($Launch) {
+    if ($Launch.pid) {
+        $proc = Get-Process -Id ([int]$Launch.pid) -ErrorAction SilentlyContinue
+        if ($proc -and $proc.Path -ieq "$appRoot\Purge.exe" -and
+            $proc.StartTime.Ticks -eq [long]$Launch.process_ticks) {
+            $null = $proc.CloseMainWindow()
+            if (-not $proc.WaitForExit(10000)) { Stop-Process -Id $proc.Id -Force }
+        }
+    }
+    Unregister-ScheduledTask -TaskName 'PurgeRigPostRelease' -Confirm:$false -ErrorAction SilentlyContinue
+}
+
 function Open-PostUi([string]$Page) {
     $launch = LaunchMedium -Exe "$appRoot\Purge.exe" -Arguments "--page $Page" -TaskName 'PurgeRigPostRelease'
+    $proc = if ($launch.pid) { Get-Process -Id ([int]$launch.pid) -ErrorAction SilentlyContinue }
+    $launchState = [ordered]@{ pid = $launch.pid; process_ticks = $(if ($proc) { $proc.StartTime.Ticks }) }
     try {
         $window = Get-E2eWindow ([int]$launch.pid) 30
         if (-not $window) { throw 'Installed Purge did not open a window' }
@@ -99,9 +118,9 @@ function Open-PostUi([string]$Page) {
         $null = [PurgePostDesktop]::ShowWindowAsync($hwnd, 3)
         $null = [PurgePostDesktop]::SetForegroundWindow($hwnd)
         Start-Sleep -Milliseconds 700
-        [pscustomobject]@{ launch = $launch; win = $window }
+        [pscustomobject]@{ launch = $launchState; win = $window }
     } catch {
-        $null = Stop-Launch $launch
+        Stop-PostUi $launchState
         throw
     }
 }
@@ -151,19 +170,30 @@ $ui = $null
 try {
     switch -Regex ($Phase) {
         '^seed-1$' {
-            $record.quarantine = Get-PostQuarantine
             $ui = Open-PostUi 'settings'
             $win = $ui.win
             Invoke-PostControl 'ThemeChoice_3'
-            $record.theme = @(Get-Content -LiteralPath $prefs | Where-Object { $_ -match '^(theme|design)=' })
+            $record.theme = @([IO.File]::ReadAllLines($prefs) | Where-Object { $_ -match '^(theme|design)=' })
             if ('theme=dark' -notin $record.theme -or 'design=standard' -notin $record.theme) { throw '1.0.0 did not save the Dark theme' }
             Invoke-PostControl 'SettingsSection_3'
             Invoke-PostControl 'AssistServiceBox' -Scroll
             Invoke-PostControl 'AssistProvider_2'
             Set-PostField 'AssistServiceNameField' $profileName
+            $endpointAddress = 'http://127.0.0.1:11438'
+            Set-PostField 'AssistAddressField' $endpointAddress
             Set-PostField 'AssistKeyField' $dummy -Scroll
             Set-PostField 'AssistModelBox' 'purge-vm-fixture-model' -Scroll
             Invoke-PostControl 'AssistUse' -Scroll
+            $allow = Find-E2eById $win 'DialogPrimaryButton'
+            if ((Get-E2eName $allow) -eq 'Allow') {
+                $title = Get-E2eName (Find-E2eById $win 'DialogTitle')
+                $texts = @(Get-E2eTexts $win)
+                if ($title -notlike "*$profileName*" -or -not ($texts -like "*$endpointAddress*")) {
+                    throw 'Assistant consent did not name the disposable service and loopback address'
+                }
+                Invoke-PostControl 'DialogPrimaryButton'
+                $record.local_consent = $true
+            }
             $deadline = (Get-Date).AddSeconds(15)
             do {
                 if (Test-Path -LiteralPath $settings) { $profile = Read-PostJson $settings; break }
@@ -179,6 +209,9 @@ try {
             }
             $record.settings_sha256 = (Get-FileHash -LiteralPath $settings).Hash
             Copy-Item -LiteralPath $settings -Destination (Join-Path $out 'assistant-settings-1.0.0.json')
+        }
+        '^record-quarantine$' {
+            $record.quarantine = Get-PostQuarantine
         }
         '^install-022$' {
             $setup = 'C:\cr\ui-run\downgrade.exe'
@@ -214,7 +247,7 @@ try {
             if ($record.assistant_text -like "*$profileName*") { throw '0.2.2 unexpectedly displays the 1.0 profile' }
             $record.settings_unchanged = (Get-FileHash -LiteralPath $settings).Hash -eq $seed.settings_sha256
             $record.key_matches = [PurgePostDesktop]::MatchesKey($seed.credential_target, $dummy)
-            $record.quarantine = Assert-PostQuarantine $seed.quarantine
+            $record.quarantine = Assert-PostQuarantine (Read-PostJson (Join-Path $out 'record-quarantine.json')).quarantine
             if (-not ($record.settings_unchanged -and $record.key_matches)) { throw '0.2.2 startup changed the 1.0 Assistant profile or key' }
             Invoke-PostControl 'NavHistory'
             $record.history = @(Get-E2eTexts $win | Where-Object { $_ -match '7-Zip' })
@@ -227,7 +260,7 @@ try {
             $seed = Read-PostJson $statePath
             $ui = Open-PostUi 'settings'
             $win = $ui.win
-            Invoke-PostControl 'AssistModeOnline' -Scroll
+            Invoke-PostControl 'AssistModeOff' -Scroll
             $deadline = (Get-Date).AddSeconds(15)
             do {
                 $record.settings_sha256 = (Get-FileHash -LiteralPath $settings).Hash
@@ -237,7 +270,7 @@ try {
             $old = Read-PostJson $settings
             $record.legacy_endpoints = @($old.endpoints | ForEach-Object name)
             $record.key_matches = [PurgePostDesktop]::MatchesKey($seed.credential_target, $dummy)
-            $record.quarantine = Assert-PostQuarantine $seed.quarantine
+            $record.quarantine = Assert-PostQuarantine (Read-PostJson (Join-Path $out 'record-quarantine.json')).quarantine
             if ($record.settings_sha256 -eq $seed.settings_sha256 -or $old.credential_profile -or
                 $profileName -in $record.legacy_endpoints -or -not $record.key_matches) {
                 throw 'Expected a legacy settings overwrite while the original scoped key survived'
@@ -284,18 +317,22 @@ try {
         '^close-scaling$' {
             if (Test-Path -LiteralPath $launchPath) {
                 $launch = Read-PostJson $launchPath
-                $null = Stop-Launch $launch
+                Stop-PostUi $launch
                 Remove-Item -LiteralPath $launchPath
             }
         }
     }
     $record.ok = $true
-    "POST OK $Phase"
 } catch {
     $record.error = $_.Exception.Message
-    if ($win) { $record.visible = @(Get-E2eTexts $win) }
+    Write-Warning $record.error
     throw
 } finally {
-    if ($ui) { $null = Stop-Launch $ui.launch }
-    Write-JsonFile $record (Join-Path $out "$Phase.json") 14
+    Write-Host "POST writing $Phase evidence"
+    Write-JsonFile $record (Join-Path $out "$Phase.json") 8
+    if ($ui -and $record.ok) {
+        Write-Host "POST closing $Phase UI"
+        Stop-PostUi $ui.launch
+    }
+    if ($record.ok) { "POST OK $Phase" }
 }

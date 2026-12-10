@@ -1392,6 +1392,7 @@ switch ($Phase) {
                             @{ op = 'plan_execute'; select = 'all'; repeat = 1; restore_point = 'off' })
         } else { $spec.steps = @(@{ op = 'shutdown' }) }
         $before = @(Get-TreeList $DataRoot)
+        Set-ConsentArgs $spec
         $s = Start-Client $Tag $spec
         $c = Wait-Consent 45
         Start-Sleep -Seconds 2

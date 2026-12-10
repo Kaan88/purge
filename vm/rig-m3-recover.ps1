@@ -49,6 +49,7 @@ param(
     [string] $UiPublish = '',
     [int[]] $Steps = @(),
     [ValidateSet('both', 'resume', 'rollback')] [string] $After = 'both',
+    [ValidatePattern('^[A-Za-z0-9_.-]+$')] [string] $RecoverySnapshot = 'm3-recover-base',
     [switch] $Rebuild,
     [switch] $NoUi,
     [string] $NppInstaller = ''
@@ -63,7 +64,7 @@ if (-not $RC.evidence -and $RC.mode) { $RC.evidence = "E:\purge-build\gate-evide
 $M3.mode = $RC.mode
 $M3.evidence = $RC.evidence
 
-$RecBase = 'm3-recover-base'
+$RecBase = $RecoverySnapshot
 $RecGuestScripts = @('riglib.ps1', 'm3-recover.ps1', 'm3sec.cs', 'm3rec.cs')
 # Set 1 scancodes besides rig-m3.ps1's: Shift+Tab and Space.
 $M3Keys['shift-tab'] = @('2a', '0f', '8f', 'aa')
@@ -242,6 +243,7 @@ function Initialize-RecBase([string]$Hash) {
         $was = $(if (Test-Path -LiteralPath $note) { try { "$((Get-Content -LiteralPath $note -Raw | ConvertFrom-Json).payload)" } catch { '' } } else { '' })
         $same = ($was -eq $Hash)
         if ($same -and -not $RC.rebuild) { Write-RigLog "snapshot $RecBase exists for payload $Hash; kept"; return }
+        if ($RecBase -ne 'm3-recover-base') { throw "Existing recovery snapshot $RecBase has different inputs; choose a fresh name" }
         $null = Invoke-VBox @('controlvm', $M3Vm, 'poweroff')
         $null = Wait-VmState @('poweroff', 'aborted', 'saved') 120
         $null = Invoke-VBox @('snapshot', $M3Vm, 'restore', 'rig-base')

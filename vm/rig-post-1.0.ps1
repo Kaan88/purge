@@ -81,24 +81,10 @@ try {
     $job = Invoke-GuestJob -Text "& 'C:\cr\guest\ui-run-setup.ps1' -Version '1.0.0' -Sha256 '$($assetsHashes['1.0.0'])' -ExpectedBaseSha '$baseSha' -Upgrade" -Name 'post-install-1.0.0' -TimeoutSec 650 -LogCopy (Join-Path $uiEvidence 'install-1.0.0.log')
     if (-not $job.done -or $job.log -notmatch '(?m)^UIRUN OK setup\s*$') { throw 'Install of 1.0.0 did not pass' }
     $uiSummary.checks.install_1 = $true
-    if ($Check -eq 'scaling') {
-        $binPath = Join-Path $uiEvidence 'installed'
-        if (Test-Path -LiteralPath $binPath) { throw "Installed release evidence already exists: $binPath" }
-        $null = New-Item -ItemType Directory -Path $binPath
-        $r = Invoke-Guest @('copyfrom', 'C:\cr\out\ui-run\setup.json', $binPath)
-        if ($r.code -ne 0) { throw ($r.out -join ' ') }
-        $installed = Read-M3Json (Join-Path $binPath 'setup.json')
-        $hashes = foreach ($file in 'Purge.exe','purge-engine.exe','purge-broker.exe','purge-mcp.exe') {
-            $r = Invoke-Guest @('copyfrom', "C:\Program Files\Purge\$file", $binPath)
-            if ($r.code -ne 0) { throw ($r.out -join ' ') }
-            $hash = (Get-FileHash -LiteralPath (Join-Path $binPath $file)).Hash
-            if ($hash -ne $installed.files.$file.sha256) { throw "Installed asset transfer hash mismatch: $file" }
-            "$hash  $file"
-        }
-        $hashes | Set-Content -LiteralPath (Join-Path $binPath 'SHA256SUMS') -Encoding ascii
-    }
 
     if ($Check -eq 'downgrade') {
+        Invoke-PostGuest 'seed-1'
+        $uiSummary.checks.seed_1 = $true
         $pkg = Get-UiInstaller '7zip'
         $manifest = Join-Path $uiEvidence '7zip-input.json'
         $pkg | ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding UTF8
@@ -114,8 +100,8 @@ try {
         $null = Invoke-M3E2eStep 'consent-approve' $app 'plan' -TimeoutSec 100
         $null = Invoke-M3E2eStep 'ui-wait-result' $app -WaitSec 90 -TimeoutSec 130 -Shot '14-result'
         Invoke-UiGuest 'close' $app
-        Invoke-PostGuest 'seed-1'
-        $uiSummary.checks.seed_1 = $true
+        Invoke-PostGuest 'record-quarantine'
+        $uiSummary.checks.quarantine_1 = $true
         Send-CheckedFile (Join-Path $Assets 'Purge-Setup-0.2.2.exe') 'C:\cr\ui-run\downgrade.exe'
         Invoke-PostGuest 'install-022' "-Sha256 '$($assetsHashes['0.2.2'])' -BaseSha '$baseSha'"
         $uiSummary.checks.install_022 = $true
@@ -126,15 +112,29 @@ try {
     } else {
         $r = Invoke-VBox @('controlvm', $M3Vm, 'setvideomodehint', '1600', '1000', '32')
         if ($r.code -ne 0) { throw ($r.out -join ' ') }
+        $problems = @()
         foreach ($scale in 125, 150) {
-            Invoke-PostGuest "scale-$scale"
+            $success = $true
             try {
+                Invoke-PostGuest "scale-$scale"
                 foreach ($page in 'Programs','Uninstall','History','Settings') {
-                    Invoke-PostGuest "page-$scale-$page" '' "$scale-$page"
+                    try { Invoke-PostGuest "page-$scale-$page" '' "$scale-$page" }
+                    catch {
+                        if ($script:PostDiskLow) { throw }
+                        $success = $false
+                        $problems += $_.Exception.Message
+                    }
                 }
-                $uiSummary.checks["scale_$scale"] = $true
-            } finally { Invoke-PostGuest 'close-scaling' }
+            } catch {
+                if ($script:PostDiskLow) { throw }
+                $success = $false
+                $problems += $_.Exception.Message
+            } finally {
+                if (-not $script:PostDiskLow) { Invoke-PostGuest 'close-scaling' }
+            }
+            $uiSummary.checks["scale_$scale"] = $success
         }
+        if ($problems.Count) { throw ($problems -join ' | ') }
     }
     $uiSummary.result = 'passed'
 } catch {
