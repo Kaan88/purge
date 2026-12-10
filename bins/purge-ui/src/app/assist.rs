@@ -11,7 +11,7 @@ use mdshared_ui::textarea::Outcome as PromptOutcome;
 use mdshared_ui::textfield::FieldOutcome;
 use purge_ui_model::assist::{AssistRequest, Card, Reach, Task, text};
 
-use super::{FORCE_PATH, PurgeApp, SEARCH};
+use super::{FORCE_PATH, PurgeApp, SEARCH, ime_owns_key};
 use crate::link::assist::Dialog;
 use crate::model::Page;
 use crate::screens::assist::{
@@ -125,12 +125,24 @@ impl PurgeApp {
             if self.model.assist.dialog.is_some() && edit.id != PICKER {
                 continue;
             }
-            let Some(area) = edit.area else {
+            let control = edit.id;
+            let focused = self.focus.is_focused(control);
+            let area = edit.area.or_else(|| {
+                (focused
+                    && matches!(
+                        event,
+                        Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::ImeDisabled
+                    ))
+                .then_some(edit.key_area)
+                .flatten()
+            });
+            let Some(area) = area else {
                 edit.input.cancel();
                 continue;
             };
-            let control = edit.id;
-            let focused = self.focus.is_focused(control);
+            if ime_owns_key(&edit.field, &edit.input, focused, event) {
+                return true;
+            }
             if focused
                 && let Event::Key(k) = event
                 && k.name == Some(KeyName::Enter)
@@ -138,9 +150,6 @@ impl PurgeApp {
                 && !k.mods.alt
                 && !edit.input.menu_open()
             {
-                if edit.field.preedit().is_some() {
-                    return true;
-                }
                 if control == PICKER {
                     if let Some(choice) = picker_choice(&self.model.assist, edit.field.text()) {
                         self.assist_action(cx, choice);
@@ -273,13 +282,13 @@ impl PurgeApp {
     fn assist_model_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
         use mdshared_ui::combo::InputOutcome;
         let v = &mut self.view.assist;
-        let outcome = v.model_combo.on_event(
-            cx,
-            &mut v.model_input,
-            v.model_area,
-            self.focus.is_focused(MODEL),
-            event,
-        );
+        let focused = self.focus.is_focused(MODEL);
+        if ime_owns_key(v.model_combo.field(), &v.model_input, focused, event) {
+            return true;
+        }
+        let outcome = v
+            .model_combo
+            .on_event(cx, &mut v.model_input, v.model_area, focused, event);
         if !outcome.taken() {
             return false;
         }
@@ -583,6 +592,7 @@ impl PurgeApp {
                 CLOSE => self.assist_close_dialog(cx, false),
                 Id("ClearOutboxButton", _) if matches!(a.dialog, Some(Dialog::Outbox)) => {
                     a.dialog = Some(Dialog::ClearOutbox);
+                    self.view.assist.reset_modal();
                     self.focus.focus(CLOSE);
                 }
                 Id("OutboxEntry", n) if matches!(a.dialog, Some(Dialog::Outbox)) => {
@@ -626,22 +636,24 @@ impl PurgeApp {
                         _ => None,
                     };
                     if let Some(body) = body {
-                        self.view.assist.copy_failed = !write_dialog_clipboard(
+                        let copied = write_dialog_clipboard(
                             body,
                             self.scripted.then_some(self.script_clipboard_ok),
                             &mut self.script_copied_body,
                         );
+                        self.view.assist.clipboard_result(copied);
                     }
                 }
                 Id("AssistCopyAnswer", _) => {
                     if let Some(Dialog::Answer(index)) = a.dialog
                         && let Some(Card::Answer { lines, .. }) = a.pane.cards().get(index)
                     {
-                        self.view.assist.copy_failed = !write_dialog_clipboard(
+                        let copied = write_dialog_clipboard(
                             &lines.join("\n"),
                             self.scripted.then_some(self.script_clipboard_ok),
                             &mut self.script_copied_body,
                         );
+                        self.view.assist.clipboard_result(copied);
                     }
                 }
                 _ => return false,

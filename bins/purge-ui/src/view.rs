@@ -471,6 +471,7 @@ pub struct View {
     /// search field (AGENTS.md rule 2): its text, all its input, and its frame as last drawn.
     pub force_path: TextField,
     pub force_ime_caret: Option<Rect>,
+    pub force_rising: bool,
     pub force_input: FieldInput,
     pub force_field: Option<FieldArea>,
     /// The fonts and glyph caches the pointer's hits on text are measured with outside a draw
@@ -663,6 +664,7 @@ impl View {
             search_field: None,
             force_path: ordinary_field(),
             force_ime_caret: None,
+            force_rising: false,
             force_input: FieldInput::new()
                 .undo_rows(true)
                 .labels(EDIT_LABELS)

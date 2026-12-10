@@ -184,6 +184,7 @@ pub struct PurgeApp {
     pub note: String,
     /// The last caret request sent to the host during a scripted walk.
     pub(crate) script_ime_focus: Option<Rect>,
+    pub(crate) script_force_caret_mid: Option<Rect>,
     /// The exact request the Copy action would put on the Windows clipboard.
     pub(crate) script_copied_body: Option<String>,
     pub(crate) script_clipboard_ok: bool,
@@ -552,6 +553,7 @@ impl PurgeApp {
             hc_forced: None,
             note: String::new(),
             script_ime_focus: None,
+            script_force_caret_mid: None,
             script_copied_body: None,
             script_clipboard_ok: true,
             script_hc_selection: false,
@@ -1107,6 +1109,9 @@ impl PurgeApp {
         }
         let focused = self.focus.is_focused(FORCE_PATH);
         let v = &mut self.view;
+        if ime_owns_key(&v.force_path, &v.force_input, focused, event) {
+            return true;
+        }
         let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
         let o = v
             .force_input
@@ -1256,6 +1261,9 @@ impl PurgeApp {
         }
         let focused = self.focus.is_focused(SEARCH);
         let v = &mut self.view;
+        if ime_owns_key(&v.search, &v.search_input, focused, event) {
+            return true;
+        }
         let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
         let o = v
             .search_input
@@ -3740,8 +3748,9 @@ impl PurgeApp {
                 && let Some((level, row)) =
                     a11y::cascade_row(&prompt_menu_author(prompt.id), menu, node)
             {
-                menu.highlight(level, row);
-                self.edit_menu_action(cx, r);
+                if menu.highlight(level, row) {
+                    self.edit_menu_action(cx, r);
+                }
             }
             return true;
         }
@@ -3769,12 +3778,7 @@ impl PurgeApp {
         author: &str,
         node: a11y::accesskit::NodeId,
     ) -> bool {
-        if let Some((level, row)) = a11y::cascade_row(author, menu, node) {
-            menu.highlight(level, row);
-            true
-        } else {
-            false
-        }
+        a11y::cascade_row(author, menu, node).is_some_and(|(level, row)| menu.highlight(level, row))
     }
 
     fn edit_menu_action(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) {
@@ -4563,6 +4567,11 @@ impl App for PurgeApp {
         self.ctls = ctls;
         self.assist_prompts_drawn(cx, previous_prompt_areas);
         self.sync_edit_ime(cx);
+        if self.script.is_some() && self.force_live() && self.view.force_rising {
+            if let Some(caret) = self.script_ime_focus.filter(|rect| rect.h > 0.0) {
+                self.script_force_caret_mid = Some(caret);
+            }
+        }
         if self.script.is_some() && self.paint_check.is_none() {
             self.paint_check = Some(crate::paint::self_check(p));
         }
@@ -4905,4 +4914,17 @@ impl PurgeApp {
         }
         cx.request_redraw_all();
     }
+}
+
+fn ime_owns_key(
+    field: &mdshared_ui::textfield::TextField,
+    input: &mdshared_ui::textfield::FieldInput,
+    focused: bool,
+    event: &Event,
+) -> bool {
+    // The IME reports the resulting commit or cancel separately. The edit menu takes priority.
+    focused
+        && !input.menu_open()
+        && field.preedit().is_some()
+        && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Enter | KeyName::Escape)))
 }

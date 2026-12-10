@@ -47,6 +47,7 @@ pub struct Edit {
     pub field: TextField,
     pub input: FieldInput,
     pub area: Option<FieldArea>,
+    pub key_area: Option<FieldArea>,
     pub ime_caret: Option<Rect>,
 }
 
@@ -68,7 +69,7 @@ pub struct AssistView {
     pub modal_height: f32,
     pub reveal_settings: bool,
     pub show_exact: bool,
-    pub copy_failed: bool,
+    pub copy_warning: Option<&'static str>,
     pub service_browse: Option<std::sync::mpsc::Receiver<ExeReply>>,
     pub model_combo: mdshared_ui::combo::ComboBox,
     pub model_input: FieldInput,
@@ -104,12 +105,13 @@ impl Default for AssistView {
                     .labels(EDIT_LABELS)
                     .timer_name(timer),
                 area: None,
+                key_area: None,
                 ime_caret: None,
             }
         });
-        let mut model_combo =
-            mdshared_ui::combo::ComboBox::new(Vec::<String>::new()).with_placeholder("Model ID");
-        model_combo.field_mut().set_undo(true);
+        let model_combo = mdshared_ui::combo::ComboBox::new(Vec::<String>::new())
+            .with_placeholder("Model ID")
+            .with_undo();
         Self {
             edits,
             prompts: [(PROMPT, "assist-prompt"), (ITEM_PROMPT, "assist-item")].map(
@@ -132,7 +134,7 @@ impl Default for AssistView {
             modal_height: 0.0,
             reveal_settings: false,
             show_exact: false,
-            copy_failed: false,
+            copy_warning: None,
             service_browse: None,
             model_combo,
             model_input: FieldInput::new()
@@ -185,8 +187,18 @@ impl AssistView {
         ended
     }
 
+    pub fn clipboard_result(&mut self, copied: bool) {
+        self.copy_warning = if copied {
+            None
+        } else if self.copy_warning == Some("Purge could not copy the text.") {
+            Some("Still could not copy.")
+        } else {
+            Some("Purge could not copy the text.")
+        };
+    }
+
     pub fn reset_modal(&mut self) {
-        self.copy_failed = false;
+        self.copy_warning = None;
         self.modal = SmoothScroll::new();
         self.modal_area = Rect::default();
         self.modal_height = 0.0;
@@ -217,6 +229,14 @@ fn field(
         label,
         true,
     );
+    let area = Rect::new(r.x + 10.0, r.y + 1.0, r.w - 20.0, r.h - 2.0);
+    let text = FieldHit {
+        area,
+        face: Face::Ui,
+        size: 13.0,
+        scale: ui.p.scale,
+    };
+    edit.key_area = Some(FieldArea::new(r, text));
     let Some(hit) = within(r, viewport) else {
         return;
     };
@@ -226,16 +246,7 @@ fn field(
         pal.field,
         if focused { pal.accent } else { pal.popup_line },
     );
-    let area = Rect::new(r.x + 10.0, r.y + 1.0, r.w - 20.0, r.h - 2.0);
-    edit.area = Some(FieldArea::new(
-        hit,
-        FieldHit {
-            area,
-            face: Face::Ui,
-            size: 13.0,
-            scale: ui.p.scale,
-        },
-    ));
+    edit.area = Some(FieldArea::new(hit, text));
     let active = focused && ui.cx.focused();
     let caret_on = edit
         .field
@@ -256,7 +267,7 @@ fn field(
         focused,
         caret_on,
     );
-    edit.ime_caret = within(caret, hit);
+    edit.ime_caret = within(caret, hit).map(|r| super::client_rect(ui.p, r));
     ui.ring(edit.id, r, 5.0);
 }
 
@@ -1263,8 +1274,11 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         ui.pal.text,
     );
     let mut body_y = y + heading + 12.0;
-    if v.copy_failed {
-        let message = "Purge could not copy the text.";
+    let offers_copy = matches!(
+        dialog,
+        Dialog::Preview { .. } | Dialog::ShareScan { .. } | Dialog::Answer(_)
+    ) || matches!(dialog, Dialog::Outbox) && a.entry.is_some();
+    if offers_copy && let Some(message) = v.copy_warning {
         let h = ui.p.paragraph_wrapped(
             Face::Ui,
             13.0,

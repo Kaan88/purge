@@ -701,8 +701,8 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         },
     );
     if ui.focus.is_focused(MODEL) && !a.saving {
-        // The combo's painter does not return a caret. Measure it with the same field,
-        // text area and toolkit layout, under an empty clip.
+        // Toolkit workaround until combo drawing returns its caret rectangle.
+        // Measure it with the same field and layout under an empty clip.
         let hit = combo.input_area(model_field, ui.p.scale).text();
         let clip = ui.clip(Rect::default());
         let caret = combo.field_mut().draw_with_caret(

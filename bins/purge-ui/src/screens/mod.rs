@@ -232,6 +232,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     if v.page_drawn {
         for edit in &mut v.assist.edits {
             edit.area = None;
+            edit.key_area = None;
             edit.ime_caret = None;
         }
         for prompt in &mut v.assist.prompts {
@@ -1067,6 +1068,14 @@ pub(super) fn open_dialog(ui: &mut Ui, key: &'static str, cw: f32, ch: f32) -> O
         origin,
         t,
     }
+}
+
+/// Converts a drawn rectangle to logical client coordinates, including the entrance offset.
+fn client_rect(p: &mdshared_ui::gfx::Painter, mut rect: Rect) -> Rect {
+    let (x, y) = p.origin();
+    rect.x += x as f32 / p.scale;
+    rect.y += y as f32 / p.scale;
+    rect
 }
 
 pub(super) fn close_dialog(ui: &mut Ui, o: Opened) {

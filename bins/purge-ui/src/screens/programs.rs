@@ -1947,6 +1947,7 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
         + super::DIALOG_PAD
         + super::DIALOG_FOOTER;
     let o = super::open_dialog(ui, "force", cw, ch);
+    v.force_rising = o.t < 1.0 && ui.p.origin().1 > 0;
     let x = o.card.x + super::DIALOG_PAD;
     let mut y = o.card.y + super::DIALOG_PAD;
     ui.p.paragraph(Face::Semibold, 20.0, x, y, cw, &title, pal.text);
@@ -2092,7 +2093,7 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
     let caret_on = v
         .force_path
         .blink_caret(ui.cx.anim(), "force-path-caret", v.blink, active);
-    v.force_ime_caret = Some(v.force_path.draw_highlighted(
+    let caret = v.force_path.draw_highlighted(
         ui.p,
         area,
         Face::Ui,
@@ -2102,7 +2103,8 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
         s::FORCE_PATH_PLACEHOLDER,
         focused,
         caret_on,
-    ));
+    );
+    v.force_ime_caret = Some(super::client_rect(ui.p, caret));
     ui.ring(FORCE_PATH, r, 5.0);
 }
 
