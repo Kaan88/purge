@@ -561,6 +561,9 @@ impl PurgeApp {
         if prefs.show_weak != old.show_weak {
             s.show_weak = prefs.show_weak;
         }
+        if prefs.watch != old.watch {
+            s.watch = prefs.watch;
+        }
         if prefs.other_profiles != old.other_profiles {
             s.other_profiles = prefs.other_profiles;
         }
