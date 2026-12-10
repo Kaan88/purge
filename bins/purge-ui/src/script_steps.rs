@@ -11038,7 +11038,7 @@ fn assist_service_conflict_steps() -> Vec<Step> {
                 let id = settings.add_preset(Preset::Ollama);
                 settings.set_name(id, "Draft Ollama");
                 settings.set_model(id, "draft-model");
-                app.menu_chosen(cx, crate::view::MenuKind::AssistService(id.0), 1);
+                app.edit_saved_service(id, false);
 
                 let mut latest = app.model.assist.settings.clone();
                 latest.set_name(id, "Saved Ollama");

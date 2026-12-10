@@ -74,7 +74,7 @@ impl PurgeApp {
         );
     }
 
-    pub(in crate::app) fn edit_saved_service(&mut self, id: EndpointId, rename: bool) {
+    pub(crate) fn edit_saved_service(&mut self, id: EndpointId, rename: bool) {
         if let Some(endpoint) = self.model.assist.settings.endpoint(id) {
             self.open_editor(endpoint.clone(), true);
             if rename {
