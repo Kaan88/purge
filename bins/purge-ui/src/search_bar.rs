@@ -9,13 +9,13 @@ use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::tooltip::Tooltip;
 use purge_model::ProgramId;
 use purge_model::exec::session::SessionId;
-use purge_rpc::casefold::{eq_ignore_case, fold, to_upper_invariant};
+use purge_rpc::casefold::{fold, to_upper_invariant};
 use purge_rpc::methods::CandidateRef;
 use purge_ui_model::leftovers::{LeftoversPhase, format_size};
 use purge_ui_model::programs::row::initial_of;
 
 use crate::model::{Dest, Model, Page, SELECT_FIRST, STILL_RUNNING};
-use crate::prefs::{RECENT_SEARCH_LIMIT, recent_search_text};
+use crate::prefs::recent_search_text;
 use crate::ui::{Id, Role, Ui, id};
 
 pub const FIELD: Id = id("CommandField");
@@ -112,15 +112,9 @@ impl TitleSearch {
             .map(|(_, target)| target)
     }
 
-    pub fn remember(&mut self) -> bool {
+    pub fn query_to_remember(&self) -> Option<String> {
         let query = recent_search_text(self.widget.text().trim()).trim_end();
-        if query.is_empty() || self.recent.first().is_some_and(|s| s == query) {
-            return false;
-        }
-        self.recent.retain(|s| !eq_ignore_case(s, query));
-        self.recent.insert(0, query.to_owned());
-        self.recent.truncate(RECENT_SEARCH_LIMIT);
-        true
+        (!query.is_empty()).then(|| query.to_owned())
     }
 
     pub fn update(&mut self, model: &Model) {

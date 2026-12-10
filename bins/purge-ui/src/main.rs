@@ -406,7 +406,13 @@ fn main() {
         args: argv,
         level,
     };
-    if let Err(e) = host::run(config, PurgeApp::new(o)) {
+    let (settings, settings_thread) = prefs::worker::Worker::start(o.store.clone()).unzip();
+    let result = host::run(config, PurgeApp::new(o, settings));
+    // The window and event loop are closed. Finish any queued saves before exiting.
+    if let Some(thread) = settings_thread {
+        let _ = thread.join();
+    }
+    if let Err(e) = result {
         eprintln!("Purge: {e}");
         std::process::exit(1);
     }

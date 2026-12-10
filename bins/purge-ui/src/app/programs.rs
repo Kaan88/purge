@@ -341,7 +341,7 @@ impl PurgeApp {
             (MenuKind::PageMore, item::RECORD_NOW) => {
                 let r = self.model.records.page.record_now();
                 self.model.records.take(r);
-                self.records_bar_answered();
+                self.records_bar_answered(cx);
                 // The card in Settings shows the run's progress.
                 self.go(Page::Settings);
             }
@@ -349,7 +349,7 @@ impl PurgeApp {
                 let key = SortKey::ALL[(n - item::SORT) as usize];
                 if self.model.programs.sort != key {
                     self.model.programs.sort_menu(key);
-                    self.sort_changed();
+                    self.sort_changed(cx);
                 }
             }
             (MenuKind::DetailMore, item::WEB) => self.model.programs.command(ProgramCommand::Web),

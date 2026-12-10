@@ -180,7 +180,20 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     let (w, h) = ui.size;
     let pal = ui.pal;
     let lk = ui.look;
-    let content = content_rect(ui);
+    let card = content_rect(ui);
+    let mut content = card;
+    let notice = v.prefs_save_failed.then(|| {
+        mdshared_ui::infobar::InfoBar::new(
+            mdshared_ui::infobar::Severity::Warning,
+            "Applied for this session",
+            "Purge could not save your settings for next time.",
+        )
+        .action(0, "Retry")
+    });
+    let notice_width = card.w - 2.0 * lk.margin;
+    if let Some(bar) = &notice {
+        content.h -= bar.height(ui.p, notice_width) + 16.0;
+    }
     let page_area = page_rect(content);
     v.dds.sync(m);
 
@@ -263,7 +276,23 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         v.page_ctls.clear();
     }
     // The status strip under the page: chrome, drawn every frame and never moved by a switch.
-    status_strip(ui, m, content);
+    status_strip(ui, m, card);
+    if let Some(bar) = &notice {
+        let id = id("PrefsSaveNotice");
+        let y = page_area.bottom() + 8.0;
+        ui.infobar_with(
+            id,
+            card.x + lk.margin,
+            y,
+            notice_width,
+            bar,
+            None,
+            &[Id("PrefsRetry", 0)],
+        );
+        if let Some(ctl) = ui.ctls.iter_mut().rev().find(|ctl| ctl.id == id) {
+            ctl.role = Role::Live;
+        }
+    }
     // UI-FULLFROST: the page is laid (drawn, or the switch's pictures blended): its opaque
     // surfaces become the glass's second layer. What follows (the sidebar's labels, dialogs,
     // menus, the palette, toasts) stays opaque.

@@ -35,7 +35,8 @@ use purge_ui_model::keep::KeepRefused;
 
 use crate::model::DeleteFlyout;
 use crate::model::{Dest, Model, Page, Programs, SortKey, Tab};
-use crate::prefs::{Prefs, Store};
+use crate::prefs::worker::{Done as SettingsDone, Work as SettingsWork, Worker as SettingsWorker};
+use crate::prefs::{PrefChanges, Prefs, Store};
 use crate::screens::{self, nav_id};
 use crate::script::Script;
 use crate::ui::{Ctl, Id, Key, Look, Role, SCOPE, Ui, id};
@@ -193,6 +194,7 @@ pub struct PurgeApp {
     scripted: bool,
     pub visited: Vec<Id>,
     store: Store,
+    settings_worker: Option<SettingsWorker>,
     /// M4-LEFTOVERS-UI: where the "Always keep" rules are saved.
     keep_file: crate::keep_file::KeepFile,
     saved: Prefs,
@@ -383,7 +385,7 @@ mod prefs_tests {
             }
             let mut expected = saved;
             change(&mut expected);
-            merge_changed(&mut saved, &old, &new);
+            PrefChanges::between(&old, &new).apply(&mut saved);
             assert_eq!(saved, expected, "{name}");
         }
     }
@@ -394,23 +396,19 @@ mod prefs_tests {
         let path = profile.outbox().with_file_name("ui-settings.ini");
         let mut store = Store::at(path.clone());
         let mut old = store.load();
-        let mut saved = old;
         assert!(old.watch);
         for expected in [false, true] {
             let mut new = old;
             new.watch = expected;
-            merge_changed(&mut saved, &old, &new);
-            store.save(&saved);
+            store.save(PrefChanges::between(&old, &new)).unwrap();
             let mut unrelated = new;
             unrelated.show_weak = !new.show_weak;
-            merge_changed(&mut saved, &new, &unrelated);
-            store.save(&saved);
+            store.save(PrefChanges::between(&new, &unrelated)).unwrap();
             let mut fresh = Store::at(path.clone());
             let loaded = fresh.load();
             assert_eq!(loaded.watch, expected);
             assert_eq!(loaded.start_values(true).watch, Some(expected));
             old = loaded;
-            saved = loaded;
             store = fresh;
         }
         std::fs::remove_file(path).unwrap();
@@ -425,34 +423,8 @@ const KEEP_UNREADABLE: &str = "keep.json could not be read, so Purge keeps it as
 const KEEP_FULL: &str = "There are too many \"Always keep\" rules. Remove some in Settings first.";
 const KEEP_NOT_SAVED: &str = "The rule applies now but could not be saved for next time.";
 
-/// Merge only choices changed in this run, leaving command-line overrides temporary.
-fn merge_changed(saved: &mut Prefs, old: &Prefs, new: &Prefs) {
-    macro_rules! merge {
-        ($($field:ident),+ $(,)?) => {
-            $(if new.$field != old.$field {
-                saved.$field = new.$field;
-            })+
-        };
-    }
-    merge!(
-        preset,
-        theme,
-        backdrop,
-        sidebar_icons,
-        kept,
-        records_bar_seen,
-        prefer_quiet,
-        restore_point,
-        after_uninstall,
-        show_weak,
-        watch,
-        other_profiles,
-        sort,
-    );
-}
-
 impl PurgeApp {
-    pub fn new(o: Options) -> PurgeApp {
+    pub fn new(o: Options, settings_worker: Option<SettingsWorker>) -> PurgeApp {
         let sample = matches!(o.source, Source::Sample { .. });
         // The fingerprint-store probe of the removed-program check and the records card (M4
         // F3); the sample's made-up records stand in for the store under `--sample`.
@@ -550,6 +522,7 @@ impl PurgeApp {
             store: o.store,
             keep_file: o.keep,
             saved: o.saved,
+            settings_worker,
             remember_place: o.remember_place,
             place: None,
             shutdown: None,
@@ -640,6 +613,42 @@ impl PurgeApp {
         cx.request_redraw_all();
     }
 
+    fn take_settings_results(&mut self, cx: &mut Cx<'_, ()>) {
+        let Some(worker) = &self.settings_worker else {
+            return;
+        };
+        let mut clear = None;
+        for result in worker.completed() {
+            match result {
+                SettingsDone::Saved(result) => {
+                    if let Err(error) = &result {
+                        eprintln!("Purge: the settings could not be saved ({error})");
+                    }
+                    if self.view.prefs_save_failed != result.is_err() {
+                        self.view.prefs_save_failed = result.is_err();
+                        self.view.page_dirty = true;
+                        cx.request_redraw_all();
+                    }
+                }
+                SettingsDone::Recent(Ok(searches)) => self.view.title_search.recent = searches,
+                SettingsDone::Recent(Err(error)) => {
+                    eprintln!("Purge: recent searches could not be read or saved ({error})");
+                }
+                SettingsDone::Cleared(Ok(searches)) => {
+                    self.view.title_search.recent = searches;
+                    clear = Some("Recent searches cleared.");
+                }
+                SettingsDone::Cleared(Err(error)) => {
+                    eprintln!("Purge: recent searches could not be cleared ({error})");
+                    clear = Some("Could not clear recent searches.");
+                }
+            }
+        }
+        if let Some(message) = clear {
+            self.toast(cx, message);
+        }
+    }
+
     /// Changes the user's choices, applies them at once and saves them.
     pub fn set_prefs(&mut self, cx: &mut Cx<'_, ()>, prefs: Prefs) {
         if self.model.prefs == prefs {
@@ -650,7 +659,8 @@ impl PurgeApp {
             (prefs.preset, prefs.theme, prefs.backdrop) != (old.preset, old.theme, old.backdrop);
         // Only what changed is written over the saved settings: what the command line chose
         // for this run stays this run's.
-        merge_changed(&mut self.saved, &old, &prefs);
+        let changes = PrefChanges::between(&old, &prefs);
+        changes.apply(&mut self.saved);
         self.model.prefs = prefs;
         let sample = self.model.sample();
         if prefs.start_values(sample) != old.start_values(sample) {
@@ -659,7 +669,9 @@ impl PurgeApp {
                 .page
                 .set_start_values(prefs.start_values(sample));
         }
-        self.store.save(&self.saved);
+        if let Some(worker) = &self.settings_worker {
+            worker.send(SettingsWork::Save(changes));
+        }
         if looks {
             self.retheme(cx);
         }
@@ -1385,7 +1397,7 @@ impl PurgeApp {
                     _ => SortKey::Date,
                 };
                 self.model.programs.sort_by(key);
-                self.sort_changed();
+                self.sort_changed(cx);
             }
             "UninstallButton" => self.ask_uninstall(cx),
             "DUninstallButton" => self.ask_uninstall_shown(cx),
@@ -1521,11 +1533,11 @@ impl PurgeApp {
                     self.go(Page::Settings);
                     self.view.settings_anchor = Some(screens::Anchor::Records);
                 }
-                self.records_bar_answered();
+                self.records_bar_answered(cx);
             }
             "BarClose" if self.records_bar_shown() => {
                 self.model.records.page.close_programs_bar();
-                self.records_bar_answered();
+                self.records_bar_answered(cx);
             }
             // The bars and groups act on what they showed (`Ctl::key`), never on a place.
             "BarButton" => {
@@ -1713,6 +1725,11 @@ impl PurgeApp {
             // The segmented row of Theme: option n (from 1) of the choice's list.
             THEME_CHOICE if n > 0 => self.set_theme(cx, ThemeChoice::at(n - 1)),
             "BackdropSwitch" => self.set_backdrop(cx, !self.model.prefs.backdrop),
+            "PrefsRetry" if self.view.prefs_save_failed => {
+                if let Some(worker) = &self.settings_worker {
+                    worker.send(SettingsWork::Retry);
+                }
+            }
             // The Settings page's index: its section into view.
             "SettingsSection" if n > 0 => self.view.settings_section = Some(n - 1),
             // M4-SETTINGS: the switches.
@@ -1749,7 +1766,7 @@ impl PurgeApp {
             "RecordNowButton" => {
                 let r = self.model.records.page.record_now();
                 self.model.records.take(r);
-                self.records_bar_answered();
+                self.records_bar_answered(cx);
             }
             "RecordCancelButton" => {
                 let r = self.model.records.page.cancel();
@@ -2678,8 +2695,10 @@ impl PurgeApp {
             }
             Shutdown::Exit => {}
         }
-        if let Some(state) = self.place.take().and_then(|mut p| p.close(cx)) {
-            self.store.save_window(&self.saved, state);
+        if let Some(state) = self.place.take().and_then(|mut p| p.close(cx))
+            && let Some(worker) = &self.settings_worker
+        {
+            worker.send(SettingsWork::Place(self.saved, state));
         }
         cx.exit();
     }
@@ -2720,8 +2739,10 @@ impl PurgeApp {
         if self.shutdown.is_some() {
             return;
         }
-        if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now)) {
-            self.store.save_window(&self.saved, state);
+        if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now))
+            && let Some(worker) = &self.settings_worker
+        {
+            worker.send(SettingsWork::Place(self.saved, state));
         }
         if self.view.hist.wheel_deadline.is_some_and(|at| at <= now) {
             self.view.hist.wheel_deadline = None;
@@ -3981,20 +4002,26 @@ impl PurgeApp {
     }
 
     /// The Programs list's sort changed: it is saved, so the next run starts sorted the same way.
-    fn sort_changed(&mut self) {
-        let now = Some((self.model.programs.sort, self.model.programs.descending));
-        if self.saved.sort != now {
-            self.saved.sort = now;
-            self.model.prefs.sort = now;
-            self.store.save(&self.saved);
-        }
+    fn sort_changed(&mut self, cx: &mut Cx<'_, ()>) {
+        let sort = Some((self.model.programs.sort, self.model.programs.descending));
+        self.set_prefs(
+            cx,
+            Prefs {
+                sort,
+                ..self.model.prefs
+            },
+        );
     }
 
-    fn records_bar_answered(&mut self) {
-        if self.model.records.page.bar_seen() && !self.saved.records_bar_seen {
-            self.saved.records_bar_seen = true;
-            self.model.prefs.records_bar_seen = true;
-            self.store.save(&self.saved);
+    fn records_bar_answered(&mut self, cx: &mut Cx<'_, ()>) {
+        if self.model.records.page.bar_seen() {
+            self.set_prefs(
+                cx,
+                Prefs {
+                    records_bar_seen: true,
+                    ..self.model.prefs
+                },
+            );
         }
     }
 }
@@ -4286,6 +4313,12 @@ impl App for PurgeApp {
         markers::mark("window_ctor");
         // The engine starts with the window: its events wake the loop with an empty message.
         let proxy = cx.proxy();
+        if let Some(worker) = &self.settings_worker {
+            let settings_proxy = proxy.clone();
+            worker.send(SettingsWork::Notify(Box::new(move || {
+                settings_proxy.send(());
+            })));
+        }
         let mut link = Link::new(move || {
             proxy.send(());
         });
@@ -4303,6 +4336,7 @@ impl App for PurgeApp {
 
     fn message(&mut self, cx: &mut Cx<'_, ()>, _: ()) {
         self.take_picked_folder();
+        self.take_settings_results(cx);
         self.pump(cx);
         // The link's answer may have opened a dialog or moved the flow off the page.
         self.title_search_settle(cx);
