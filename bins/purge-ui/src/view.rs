@@ -495,6 +495,7 @@ pub struct View {
     pub reveal_program: Option<purge_model::ProgramId>,
     /// A page's own scroll (Settings, History's detail), by page.
     pub page_scroll: SmoothScroll,
+    pub prefs_save_failed: bool,
     keep_error: Option<(KeepErrorContext, &'static str)>,
     pub page_area: Rect,
     pub page_content: f32,
@@ -686,6 +687,7 @@ impl View {
             reveal_leftover: None,
             reveal_program: None,
             page_scroll: SmoothScroll::new(),
+            prefs_save_failed: false,
             keep_error: None,
             items_revealed: None,
             delete_revealed: None,
