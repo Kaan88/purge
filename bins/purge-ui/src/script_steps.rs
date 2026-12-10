@@ -19,6 +19,7 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+pub(crate) mod layout;
 mod program_identity;
 
 const LIST: Id = Id("ProgramList", 0);
@@ -4802,6 +4803,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(prefs_notice_steps());
     s.extend(assist_service_conflict_steps());
     s.extend(program_identity::steps());
+    s.extend(layout::steps());
     s
 }
 
@@ -5568,6 +5570,8 @@ fn flow_steps() -> Vec<Step> {
             settle: 5000,
             early: true,
         },
+        layout::receipt_step(),
+        layout::receipt_end_step(),
         Step {
             name: "flow-done",
             act: |app, cx| {

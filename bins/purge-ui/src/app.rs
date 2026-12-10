@@ -252,6 +252,7 @@ pub struct PurgeApp {
     /// For the walk: the last frame's reading of the open title-row search (every text whole,
     /// the card inside the window, the contrast frame), from `script_steps::search_frame`.
     pub search_frame_check: Option<Result<String, String>>,
+    pub details_wrap_check: Option<Result<String, String>>,
     pub(crate) script_prefs_retry: Option<bool>,
     pub(crate) script_prefs_frame: Option<Result<String, String>>,
     pub(crate) script_prefs_size: Option<(f32, f32)>,
@@ -684,6 +685,7 @@ impl PurgeApp {
             review_bounds_check: None,
             delete_outline_check: None,
             search_frame_check: None,
+            details_wrap_check: None,
             script_prefs_retry: None,
             script_prefs_frame: None,
             script_prefs_size: None,
@@ -4791,6 +4793,9 @@ impl App for PurgeApp {
         }
         if self.script.is_some() && self.view.title_search.widget.is_open() {
             self.search_frame_check = Some(crate::script_steps::search_frame(self, p));
+        }
+        if self.script.is_some() {
+            self.details_wrap_check = crate::script_steps::layout::details_frame(self, p);
         }
         // The pointer was not followed over the page while it came in (`blocked`): what is
         // under it now is hot.

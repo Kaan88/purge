@@ -16,7 +16,7 @@ use mdshared_ui::controls::display::{
 };
 use mdshared_ui::expander;
 use mdshared_ui::focus::draw_ring;
-use mdshared_ui::gfx::{Face, Rect, Rgb, mix, rgb};
+use mdshared_ui::gfx::{Face, Rect, Rgb, Wrap, mix, rgb};
 use mdshared_ui::glyph;
 use mdshared_ui::infobar::{InfoBar, InfoFill, Severity};
 use mdshared_ui::picture::Picture;
@@ -1298,21 +1298,6 @@ pub fn name_tile(ui: &mut Ui, r: Rect, name: &str, publisher: &str) {
 
 // ---- the details pane ------------------------------------------------------------------------
 
-/// Breaks a path or a command after a backslash or a space, so that no line is wider than `max`.
-pub fn wrap_path(ui: &mut Ui, size: f32, text: &str, max: f32) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for part in text.split_inclusive(['\\', ' ']) {
-        let line = lines.last().cloned().unwrap_or_default();
-        if !line.is_empty() && ui.p.measure(Face::Mono, size, &format!("{line}{part}")) > max {
-            lines.push(String::new());
-        }
-        if let Some(last) = lines.last_mut() {
-            last.push_str(part);
-        }
-    }
-    lines
-}
-
 fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let pal = ui.pal;
     let pr = &m.programs;
@@ -1490,28 +1475,41 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     ui.p.text(Face::Ui, 12.5, x, y + 9.0, "Location", pal.muted, 86.0);
     if d.location_tooltip.is_some() {
         // The folder opens in File Explorer; a long path wraps anywhere.
-        let lines = wrap_path(ui, 12.0, &d.location, w - label_w);
-        let lh = 18.0 * lines.len() as f32;
+        let lh = ui.p.paragraph_height_wrapped(
+            Face::Mono,
+            12.0,
+            w - label_w,
+            &d.location,
+            Wrap::Anywhere,
+        );
         let lr = Rect::new(x + label_w, y, w - label_w, lh);
         let lid = id("DLocationText");
         ui.reg(lid, lr, Role::Link, &d.location, true);
         let ink = ui.link_ink.unwrap_or(pal.accent);
-        for (k, line) in lines.iter().enumerate() {
-            ui.p.text(
+        ui.p.paragraph_wrapped(
+            Face::Mono,
+            12.0,
+            lr.x,
+            lr.y,
+            lr.w,
+            &d.location,
+            ink,
+            Wrap::Anywhere,
+        );
+        if ui.hot(lid) {
+            let px = ui.p.px();
+            for line in ui.p.paragraph_lines_wrapped(
                 Face::Mono,
                 12.0,
-                lr.x,
-                y + 9.0 + 18.0 * k as f32,
-                line,
-                ink,
                 lr.w,
-            );
-        }
-        if ui.hot(lid) {
-            let uw = lr.w.min(ui.p.measure(Face::Mono, 12.0, &lines[0]));
-            let px = ui.p.px();
-            let uy = y + 17.0 + 18.0 * (lines.len() - 1) as f32;
-            ui.p.fill(Rect::new(lr.x, uy, uw, px), ink);
+                &d.location,
+                ink,
+                Wrap::Anywhere,
+            ) {
+                let uw = line.stops.iter().copied().fold(0.0, f32::max).min(lr.w);
+                let uy = lr.y + line.y + line.height - px;
+                ui.p.fill(Rect::new(lr.x, uy, uw, px), ink);
+            }
         }
         ui.ring(lid, lr, 3.0);
         y += lh + 5.0;
@@ -1541,28 +1539,30 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
 
     // "Commands and registry key" (TK-18): the commands in wells, wrapping anywhere.
     let cmd = id("Commands.Expander");
-    let mut lines: Vec<(&str, &str, String)> = vec![(
+    let mut lines = vec![(
         "Uninstall command",
         "DUninstall",
-        d.uninstall_command.clone(),
+        d.uninstall_command.as_str(),
     )];
     if !d.quiet_command.is_empty() && d.quiet_command != "None" {
-        lines.push(("Quiet command", "DQuiet", d.quiet_command.clone()));
+        lines.push(("Quiet command", "DQuiet", d.quiet_command.as_str()));
     }
     if let Some(code) = &d.product_code {
-        lines.push(("Product code", "DProductCode", code.clone()));
+        lines.push(("Product code", "DProductCode", code.as_str()));
     }
-    lines.push(("Registry key", "DKey", d.key_path.clone()));
-    let wrapped: Vec<(&str, &str, String, Vec<String>)> = lines
+    lines.push(("Registry key", "DKey", d.key_path.as_str()));
+    let text_w = w - 40.0;
+    let wrapped: Vec<_> = lines
         .into_iter()
         .map(|(l, n, t)| {
-            let parts = wrap_path(ui, 12.0, &t, w - 20.0 - 20.0);
-            (l, n, t, parts)
+            let h =
+                ui.p.paragraph_height_wrapped(Face::Mono, 12.0, text_w, t, Wrap::Anywhere);
+            (l, n, t, h)
         })
         .collect();
     let full: f32 = wrapped
         .iter()
-        .map(|l| 18.0 + 6.0 + 16.0 + 18.0 * l.3.len() as f32 + 6.0)
+        .map(|l| 18.0 + 6.0 + 16.0 + l.3 + 6.0)
         .sum::<f32>()
         + 4.0;
     let area = Rect::new(x, y, w, 34.0 + full);
@@ -1596,7 +1596,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     if body_r.h > 0.5 {
         let inner = ui.clip(body_r);
         let mut cy = body_r.y + 2.0;
-        for (label, name, text, parts) in &wrapped {
+        for &(label, name, text, height) in &wrapped {
             ui.p.text(
                 Face::Ui,
                 12.0,
@@ -1607,19 +1607,18 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
                 w - 20.0,
             );
             cy += 18.0 + 6.0;
-            let well = Rect::new(x + 10.0, cy, w - 20.0, 16.0 + 18.0 * parts.len() as f32);
+            let well = Rect::new(x + 10.0, cy, w - 20.0, 16.0 + height);
             ui.well(well);
-            for (k, line) in parts.iter().enumerate() {
-                ui.p.text(
-                    Face::Mono,
-                    12.0,
-                    well.x + 10.0,
-                    well.y + 8.0 + 9.0 + 18.0 * k as f32,
-                    line,
-                    pal.text,
-                    well.w - 20.0,
-                );
-            }
+            ui.p.paragraph_wrapped(
+                Face::Mono,
+                12.0,
+                well.x + 10.0,
+                well.y + 8.0,
+                text_w,
+                text,
+                pal.text,
+                Wrap::Anywhere,
+            );
             ui.reg(id(name), well, Role::Text, text, false);
             cy = well.bottom() + 6.0;
         }

@@ -852,7 +852,41 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: boo
     {
         body += ui.p.paragraph_height(Face::Ui, 13.0, w, text) + 6.0;
     }
-    let actions_h = BUTTON_H + 28.0;
+    let mut list = vec![
+        (
+            id("OpenHistory"),
+            "View in History",
+            Style::Standard,
+            Some(glyph::RECENT),
+            true,
+        ),
+        (
+            id("UndoAllButton"),
+            l.undo_text(),
+            Style::Standard,
+            Some(glyph::UNDO),
+            l.can_undo(),
+        ),
+    ];
+    if l.can_retry_held() {
+        list.push((
+            id("RetryHeldButton"),
+            "Try the held items again",
+            Style::Standard,
+            Some(glyph::RELOAD),
+            true,
+        ));
+    }
+    list.push((id("DoneButton"), "Done", primary, Some(glyph::CHECK), true));
+    // Use the same row break to reserve the footer and to draw its actions.
+    let total: f32 = list.iter().map(|b| ui.button_w(b.1, b.3) + 8.0).sum();
+    let split = if total - 8.0 <= w { list.len() } else { 2 };
+    let second_row_h = if split < list.len() {
+        BUTTON_H + 8.0
+    } else {
+        0.0
+    };
+    let actions_h = BUTTON_H + second_row_h + 28.0;
     let need = body + actions_h;
     let top = area.y + (0.06 * ui.size.1).round().min((area.h - need).max(0.0));
     let card = Rect::new(
@@ -948,42 +982,11 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: boo
         off,
         false,
     );
-    let mut list = vec![(
-        id("OpenHistory"),
-        "View in History",
-        Style::Standard,
-        Some(glyph::RECENT),
-        true,
-    )];
-    list.push((
-        id("UndoAllButton"),
-        l.undo_text(),
-        Style::Standard,
-        Some(glyph::UNDO),
-        l.can_undo(),
-    ));
-    if l.can_retry_held() {
-        list.push((
-            id("RetryHeldButton"),
-            "Try the held items again",
-            Style::Standard,
-            Some(glyph::RELOAD),
-            true,
-        ));
-    }
-    list.push((id("DoneButton"), "Done", primary, Some(glyph::CHECK), true));
-    // The actions wrap to two rows in a narrow card.
-    let mut total = 0.0;
-    for b in &list {
-        total += ui.button_w(b.1, b.3) + 8.0;
-    }
     let by = card.bottom() - 14.0 - BUTTON_H;
-    if total - 8.0 <= card.w - 56.0 {
-        centred_buttons(ui, card, by, &list);
-    } else {
-        let (a, b) = list.split_at(2);
-        centred_buttons(ui, card, by - BUTTON_H - 8.0, a);
-        centred_buttons(ui, card, by, b);
+    let (first, second) = list.split_at(split);
+    centred_buttons(ui, card, by - second_row_h, first);
+    if !second.is_empty() {
+        centred_buttons(ui, card, by, second);
     }
 }
 

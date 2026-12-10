@@ -185,6 +185,63 @@ fn text_h(ui: &mut Ui, w: f32, text: &str) -> f32 {
     ui.p.paragraph_height_wrapped(Face::Ui, 12.0, w, text, Wrap::Anywhere) + 8.0
 }
 
+const KEY_STATE_PAD: f32 = 6.0;
+const LEGACY_GUIDANCE_GAP: f32 = 8.0;
+
+struct KeyState {
+    text: &'static str,
+    action: Option<(&'static str, f32)>,
+    width: f32,
+    height: f32,
+    legacy: bool,
+}
+
+fn key_state(
+    ui: &mut Ui,
+    a: &AssistantUi,
+    editor: &ServiceEditor,
+    v: &View,
+    e: &Endpoint,
+    stored: bool,
+    w: f32,
+) -> KeyState {
+    let mut draft = e.clone();
+    draft.address = v.assist.text(ADDRESS).trim().to_owned();
+    let saved = stored && e.has_key && e.consent_key() == draft.consent_key();
+    let legacy = !a.sample && saved && e.credential_id.is_none();
+    let removed = editor.removes_key();
+    let text = if removed && legacy {
+        "This profile will forget the key on save."
+    } else if removed {
+        "Key will be removed on save."
+    } else if saved {
+        text::KEY_SAVED
+    } else if stored && !e.has_key && e.credential_id.is_some() {
+        text::KEY_REENTER_PROFILE
+    } else {
+        text::KEY_NONE
+    };
+    let action = saved.then(|| {
+        let label = if removed {
+            "Keep saved key"
+        } else if legacy {
+            text::KEY_FORGET_PROFILE
+        } else {
+            "Remove saved key"
+        };
+        (label, ui.button_w(label, Some(glyph::KEY)))
+    });
+    let width = w - action.map_or(0.0, |(_, button_w)| button_w + 12.0);
+    let height = ROW.max(text_h(ui, width, text) + 2.0 * KEY_STATE_PAD);
+    KeyState {
+        text,
+        action,
+        width,
+        height,
+        legacy,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "a positioned button with the same drawing inputs as Ui::button"
@@ -251,7 +308,17 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
             } else {
                 text_h(ui, w, status(a, e.kind.is_cli()))
             }
-            + if e.kind.takes_key() { 61.0 + ROW } else { 0.0 }
+            + if e.kind.takes_key() {
+                let state = key_state(ui, a, editor, v, e, saved_endpoint.is_some(), w);
+                61.0 + state.height
+                    + if state.legacy {
+                        text_h(ui, w, text::KEY_LEGACY_GUIDANCE) + LEGACY_GUIDANCE_GAP
+                    } else {
+                        0.0
+                    }
+            } else {
+                0.0
+            }
             + text_h(ui, w, &endpoint_hint(v, e, saved_endpoint.is_some()))
             + notice
             + stored
@@ -627,34 +694,8 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         if let Some(notice) = editor.key_removal_notice(&a.settings) {
             y += paragraph(ui, id("AssistDraftRemovalNotice"), x, y, w, notice);
         }
-        let removed = editor.removes_key();
-        let mut draft_endpoint = e.clone();
-        draft_endpoint.address = v.assist.text(ADDRESS).trim().to_owned();
-        let saved =
-            stored.is_some() && e.has_key && e.consent_key() == draft_endpoint.consent_key();
-        let legacy = !a.sample && saved && e.credential_id.is_none();
-        let state = if removed && legacy {
-            "This profile will forget the key on save."
-        } else if removed {
-            "Key will be removed on save."
-        } else if saved {
-            text::KEY_SAVED
-        } else if stored.is_some() && !e.has_key && e.credential_id.is_some() {
-            text::KEY_REENTER_PROFILE
-        } else {
-            text::KEY_NONE
-        };
-        let mut state_w = w;
-        if saved {
-            let label = if removed {
-                "Keep saved key"
-            } else if legacy {
-                text::KEY_FORGET_PROFILE
-            } else {
-                "Remove saved key"
-            };
-            let button_w = ui.button_w(label, Some(glyph::KEY));
-            state_w -= button_w + 12.0;
+        let state = key_state(ui, a, editor, v, e, stored.is_some(), w);
+        if let Some((label, button_w)) = state.action {
             action(
                 ui,
                 id("AssistKeyRemove"),
@@ -666,8 +707,16 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
                 true,
             );
         }
-        y += ROW.max(paragraph(ui, id("AssistKeyState"), x, y + 6.0, state_w, state) + 12.0);
-        if legacy {
+        paragraph(
+            ui,
+            id("AssistKeyState"),
+            x,
+            y + KEY_STATE_PAD,
+            state.width,
+            state.text,
+        );
+        y += state.height;
+        if state.legacy {
             y += paragraph(
                 ui,
                 id("AssistLegacyKey"),
@@ -675,7 +724,7 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
                 y,
                 w,
                 text::KEY_LEGACY_GUIDANCE,
-            ) + 8.0;
+            ) + LEGACY_GUIDANCE_GAP;
         }
     }
     let load = match a.catalogue {
