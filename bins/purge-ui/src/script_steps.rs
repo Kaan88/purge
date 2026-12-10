@@ -19,6 +19,8 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod program_identity;
+
 const LIST: Id = Id("ProgramList", 0);
 
 /// B1's long command: the interactive one, and with " /SILENT" the quiet one.
@@ -4751,6 +4753,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(assist_steps());
     s.extend(uninstall_step4_steps());
     s.extend(search_steps());
+    s.extend(program_identity::steps());
     s
 }
 
@@ -7054,15 +7057,17 @@ fn force_steps() -> Vec<Step> {
     vec![
         // F1: an entry with no uninstall command: its Uninstall runs nothing and offers Force
         // remove; from then on the Programs page says why it cannot be uninstalled.
+        page_step("force-show-unnamed-tab", |app, cx| {
+            app.press_key(cx, KeyName::Char('1'), CTRL);
+            // An empty search: Esc in the field clears what an earlier step left there.
+            app.focus_filter();
+            app.press_key(cx, KeyName::Escape, NONE);
+            app.click(cx, id("TabUnnamed"));
+            refocus(app, cx);
+        }),
         Step {
             name: "force-no-uninstaller",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('1'), CTRL);
-                // An empty search: Esc in the field clears what an earlier step left there.
-                app.focus_filter();
-                app.press_key(cx, KeyName::Escape, NONE);
-                app.click(cx, id("TabUnnamed"));
-                refocus(app, cx);
                 let pr = &app.model.programs;
                 let row = pr
                     .rows
@@ -7169,13 +7174,27 @@ fn force_steps() -> Vec<Step> {
             settle: 900,
             early: false,
         },
+        page_step("force-filter-to-keepass", |app, cx| {
+            app.click(cx, id("TabApps"));
+            retype_search(app, cx, "keepass");
+            refocus(app, cx);
+        }),
+        Step {
+            name: "force-show-keepass",
+            act: |app, cx| click_row(app, cx, 0),
+            check: |app| {
+                want(
+                    said(app, id("DName")) == "KeePassXC",
+                    "KeePassXC's pane did not paint",
+                )
+                .map(|()| "KeePassXC's More button is ready".into())
+            },
+            settle: 400,
+            early: false,
+        },
         Step {
             name: "force-dialog-opens",
             act: |app, cx| {
-                app.click(cx, id("TabApps"));
-                retype_search(app, cx, "keepass");
-                refocus(app, cx);
-                click_row(app, cx, 0);
                 menu_pick(app, cx, crate::screens::DMORE, "Force remove\u{2026}");
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
@@ -11135,10 +11154,10 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 600,
             early: false,
         },
+        page_step("p3-reset-filter-before-selecting", plain_programs),
         Step {
             name: "p3-hidden-by-filter",
             act: |app, cx| {
-                plain_programs(app, cx);
                 click_row_adding(app, cx, 0);
                 click_row_adding(app, cx, 1);
                 let pr = &app.model.programs;
@@ -11403,8 +11422,11 @@ fn programs_step3_steps() -> Vec<Step> {
                 // The row's tick node ("Select <name>") toggles that row alone (UI_TODO 24).
                 app.note.clear();
                 let pr = &app.model.programs;
-                let at = pr.rows[2];
-                let node = a11y::id(&format!("ProgramList.Tick.{at}"));
+                let name = &pr.all[pr.rows[2]].name;
+                let Some((_, node)) = program_identity::nodes(app, name) else {
+                    app.note = format!("no tick for {name}");
+                    return;
+                };
                 for _ in 0..2 {
                     app.event(
                         cx,
@@ -11428,14 +11450,14 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 400,
             early: false,
         },
+        page_step("p3-filter-to-docker", |app, cx| {
+            app.note.clear();
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-details",
-            act: |app, cx| {
-                app.note.clear();
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
-                click_row(app, cx, 0);
-            },
+            act: |app, cx| click_row(app, cx, 0),
             check: |app| {
                 let name = said(app, id("DName"));
                 let pr = &app.model.programs;
@@ -12227,12 +12249,14 @@ fn programs_step3_steps() -> Vec<Step> {
         },
         // UI_TODO 14 at every size (the compact walk runs it at 1080 x 700): the pane's body
         // scrolls to its end, where the last command line shows whole.
+        page_step("p3-filter-before-reading-command", |app, cx| {
+            plain_programs(app, cx);
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-last-command-line-open",
             act: |app, cx| {
-                plain_programs(app, cx);
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
                 click_row(app, cx, 0);
                 app.view.commands_open = false;
             },

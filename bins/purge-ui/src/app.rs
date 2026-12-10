@@ -3,6 +3,7 @@
 //! or a key finds the control it is for in the list the last frame declared, and `activate`
 //! says what that control does.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -166,6 +167,7 @@ pub struct PurgeApp {
     /// What the last frame declared, as one number: the accessibility tree is asked for again
     /// when a frame declares something else.
     tree_sig: u64,
+    program_nodes: RefCell<programs::ProgramListNodes>,
     until: Option<Instant>,
     launched: Instant,
     frames: u32,
@@ -184,6 +186,10 @@ pub struct PurgeApp {
     pub(crate) script_ime_focus: Option<Rect>,
     /// The exact request the Copy action would put on the Windows clipboard.
     pub(crate) script_copied_body: Option<String>,
+    /// The uninstall command a scripted More action would copy.
+    pub(crate) script_copied_command: Option<String>,
+    /// The URL a scripted program web search would open.
+    pub(crate) script_web_search: Option<String>,
     /// The most recent composer shortcut result, separate from the walk's saved request body.
     pub(crate) script_review_shortcut_error: Option<&'static str>,
     /// For the script: the Windows page a hint's "Open Settings" would have opened (the walk
@@ -531,6 +537,7 @@ impl PurgeApp {
             pointer: (-1.0, -1.0),
             type_ahead: TypeAhead::new(),
             tree_sig: 0,
+            program_nodes: RefCell::default(),
             until: o.seconds.map(|s| o.launched + Duration::from_secs(s)),
             launched: o.launched,
             frames: 0,
@@ -543,6 +550,8 @@ impl PurgeApp {
             note: String::new(),
             script_ime_focus: None,
             script_copied_body: None,
+            script_copied_command: None,
+            script_web_search: None,
             script_review_shortcut_error: None,
             opened_page: None,
             scripted: o.script,
@@ -1925,19 +1934,29 @@ impl PurgeApp {
 
     fn press_list(&mut self, cx: &mut Cx<'_, ()>, x: f32, y: f32) {
         // A press on the list's scrollbar was the bar's (`bar_event`), before this.
-        let l = &mut self.view.list;
+        if self.model.page != Page::Programs || self.view.footprint {
+            return;
+        }
+        let l = &self.view.list;
         let mods = self.fake_mods.unwrap_or(cx.mods());
+        let pr = &mut self.model.programs;
         match l.row_at(x, y) {
-            Some(row) => {
+            Some(painted_row) => {
+                let Some(row) = l.painted.get(painted_row).and_then(|id| pr.row_of(id)) else {
+                    return;
+                };
+                if mods.shift && l.painted.iter().ne(pr.rows.iter().map(|&i| &pr.all[i].id)) {
+                    return;
+                }
                 // A click adds its row to the selection or takes it out, and the rows picked
                 // before stay picked (the user's choice, 2026-12-02: several programs are picked
                 // by clicking them one after another, no Ctrl needed). It is Ctrl+click, the
                 // check box's own meaning, anywhere on the row; Shift+click adds the run from
                 // the last click without dropping the rest. A press on empty space still clears.
                 let mods = Mods { ctrl: true, ..mods };
-                self.model.programs.click(row, mods);
+                pr.click(row, mods);
                 // The row clicked is the one inspected, ticked or unticked (step 3).
-                self.model.programs.inspect_row(row);
+                pr.inspect_row(row);
             }
             // A press under the last row clears; one on the group above the rows ("Needs
             // attention", the list's label) changes nothing.
@@ -1967,12 +1986,11 @@ impl PurgeApp {
                     pm.menu.pointer(x, y);
                     true
                 })
-                .then(|| pm.menu.chosen().map(|c| (pm.kind, c)))
+                .then(|| pm.menu.chosen())
                 .flatten()
             });
-            if let Some((kind, c)) = chosen {
-                self.close_menu(true);
-                self.menu_chosen(cx, kind, c);
+            if let Some(chosen) = chosen {
+                self.choose_menu(cx, chosen);
             }
             return;
         }
@@ -2820,6 +2838,15 @@ impl PurgeApp {
             return;
         }
         self.model.programs.commit_sel();
+        if self.scripted {
+            self.model.programs.out.retain(|req| {
+                if let purge_ui_model::programs::ProgramsRequest::OpenWeb { url } = req {
+                    self.script_web_search = Some(url.clone());
+                    return false;
+                }
+                true
+            });
+        }
         let Some(link) = &mut self.link else {
             return;
         };
@@ -3129,10 +3156,11 @@ impl PurgeApp {
                     scroll,
                     multiselect: true,
                 };
+                let mut nodes = self.program_nodes.borrow_mut();
                 let list = a11y::list(tree, &l, |i| {
                     let g = &pr.all[pr.rows[i]];
                     a11y::Row {
-                        key: pr.rows[i],
+                        key: nodes.key(&g.id),
                         label: g.accessible.clone(),
                         author: String::new(),
                         selected: pr.sel.contains(i),
@@ -3142,8 +3170,9 @@ impl PurgeApp {
                 // ("Name[  new]\nPublisher · Kind"): the rig finds a program's row by it.
                 for (i, at) in pr.rows.iter().enumerate() {
                     let g = &pr.all[*at];
-                    let row = a11y::item_id(list, *at);
-                    let text = a11y::id(&format!("{}.Text.{at}", LIST.0));
+                    let key = nodes.key(&g.id);
+                    let row = a11y::item_id(list, key);
+                    let text = a11y::id(&format!("{}.Text.{key}", LIST.0));
                     // In the list's own frame, as `a11y::list` places the row: the list node's
                     // transform moves its rows and their parts by the scroll together.
                     let r = Rect::new(
@@ -3156,7 +3185,7 @@ impl PurgeApp {
                     // The row's tick: a check box of its own, "Select <name>", whose Toggle adds
                     // or removes this one row (UI_TODO 24); the row's SelectionItem still selects
                     // it alone.
-                    let tick = a11y::id(&format!("{}.Tick.{at}", LIST.0));
+                    let tick = programs::ProgramListNodes::tick(key);
                     let mut t = a11y::check_box(
                         &format!("Select {}", g.name),
                         "",
@@ -3178,7 +3207,7 @@ impl PurgeApp {
                 }
                 if focused == Some(LIST) {
                     focus = match pr.sel.cursor().and_then(|r| pr.rows.get(r)) {
-                        Some(key) => a11y::item_id(list, *key),
+                        Some(&at) => a11y::item_id(list, nodes.key(&pr.all[at].id)),
                         None => list,
                     };
                 }
@@ -3658,9 +3687,7 @@ impl PurgeApp {
                     && lit
                     && let Some(chosen) = pm.menu.chosen()
                 {
-                    let kind = pm.kind;
-                    self.close_menu(true);
-                    self.menu_chosen(cx, kind, chosen);
+                    self.choose_menu(cx, chosen);
                 }
                 return true;
             }
@@ -3759,25 +3786,7 @@ impl PurgeApp {
             return;
         }
         let find = |app: &PurgeApp, node: accesskit::NodeId| app.ctl_of_node(node);
-        let row_of = |app: &PurgeApp, node: accesskit::NodeId| {
-            if app.model.page != Page::Programs {
-                return None;
-            }
-            let pr = &app.model.programs;
-            let key = a11y::key_of(LIST.0, pr.all.len(), node)?;
-            pr.rows.iter().position(|r| *r == key)
-        };
-        // A row's tick node ("Select <name>"): its Toggle adds or removes that row (UI_TODO 24).
-        let tick_of = |app: &PurgeApp, node: accesskit::NodeId| {
-            if app.model.page != Page::Programs {
-                return None;
-            }
-            let pr = &app.model.programs;
-            pr.rows
-                .iter()
-                .find(|at| a11y::id(&format!("{}.Tick.{at}", LIST.0)) == node)
-                .map(|at| pr.all[*at].id.clone())
-        };
+        let row_of = |app: &PurgeApp, node| app.program_row_for_node(node, false);
         cx.request_redraw_all();
         // The History timeline's points and its two buttons (TK-22's own nodes).
         if let (Some(layout), Page::History) = (self.view.hist.layout, self.model.page)
@@ -3814,15 +3823,12 @@ impl PurgeApp {
             return;
         }
         match req {
-            a11y::Request::Click(node) if tick_of(self, node).is_some() => {
-                if !self.overlay()
-                    && let Some(p) = tick_of(self, node)
-                {
-                    self.toggle_program(&p);
-                }
-            }
             a11y::Request::Click(node) => {
-                if let Some(c) = find(self, node) {
+                if !self.overlay()
+                    && let Some(row) = self.program_row_for_node(node, true)
+                {
+                    self.model.programs.with_sel(|s| s.toggle(row));
+                } else if let Some(c) = find(self, node) {
                     if c.disabled || (self.overlay() && !c.modal) {
                         return;
                     }
@@ -3851,7 +3857,9 @@ impl PurgeApp {
                         self.reveal_control(c.id);
                         self.focus.focus(c.id);
                     }
-                } else if let Some(row) = row_of(self, node) {
+                } else if let Some(row) =
+                    row_of(self, node).or_else(|| self.program_row_for_node(node, true))
+                {
                     self.focus.focus(LIST);
                     self.model.programs.sel.set_cursor(row);
                 }
