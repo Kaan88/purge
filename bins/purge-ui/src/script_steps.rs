@@ -19,9 +19,11 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod field_input;
 mod program_identity;
 mod scroll_review;
 mod scroll_state;
+pub(crate) use field_input::field_selection_frame;
 
 const LIST: Id = Id("ProgramList", 0);
 
@@ -1095,8 +1097,25 @@ pub fn steps() -> Vec<Step> {
         },
         // The search field's whole input (`textfield::FieldInput`).
         Step {
+            name: "programs-filter-undo-and-ime",
+            act: field_input::programs,
+            check: field_input::programs_checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "programs-filter-high-contrast-selection",
+            act: field_input::select_in_contrast,
+            check: field_input::selection_checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "search-double-click-word",
             act: |app, cx| {
+                app.view.script_search_window_focused = false;
+                app.hc_forced = None;
+                app.event(cx, Event::Contrast(false));
                 refocus(app, cx);
                 retype_search(app, cx, "alpha beta");
                 let area = app.view.search_area;
@@ -4810,6 +4829,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(assist_steps());
     s.extend(uninstall_step4_steps());
     s.extend(search_steps());
+    s.extend(prefs_notice_steps());
     s.extend(assist_service_conflict_steps());
     s.extend(program_identity::steps());
     scroll_state::add_steps(&mut s);
@@ -6759,6 +6779,13 @@ fn shell_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "title-search-undo",
+            act: field_input::title,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "shell-search-field-keys",
             act: |app, cx| {
                 app.press_key(cx, KeyName::Escape, NONE);
@@ -7543,6 +7570,7 @@ fn force_steps() -> Vec<Step> {
         Step {
             name: "force-folder-opens",
             act: |app, cx| {
+                app.script_force_caret_mid = None;
                 menu_pick(
                     app,
                     cx,
@@ -7554,6 +7582,15 @@ fn force_steps() -> Vec<Step> {
                 has(app, "ForcePathField")?;
                 has(app, "ForceBrowseButton")?;
                 want(app.ctl(id("ForcePathError")).is_none(), "no error yet")?;
+                field_input::caret_inside(app, id("ForcePathField"))?;
+                let mid = app
+                    .script_force_caret_mid
+                    .ok_or("no IME caret sampled during the dialog entrance")?;
+                let settled = app.script_ime_focus.ok_or("no settled IME caret")?;
+                want(
+                    mid.y > settled.y && mid.x == settled.x && mid.h == settled.h,
+                    format!("IME caret should rise with the dialog: {mid:?} to {settled:?}"),
+                )?;
                 force_open(app, "Force remove a folder", "ForcePathField")
             },
             settle: 900,
@@ -7585,6 +7622,13 @@ fn force_steps() -> Vec<Step> {
             early: false,
         },
         // The button acts as the last frame drew it: each tick gets a frame before Enter.
+        Step {
+            name: "forced-folder-undo",
+            act: field_input::folder,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
         Step {
             name: "force-folder-typed",
             act: |app, cx| {
@@ -7629,13 +7673,15 @@ fn force_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "force-folder-ime-enter",
+            act: field_input::force_ime,
+            check: field_input::checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "force-folder-sent",
-            act: |app, cx| {
-                app.focus.focus(id("ForcePathField"));
-                app.press_key(cx, KeyName::Char('a'), CTRL);
-                app.type_text(cx, "c:/program files/7-zip");
-                app.press_key(cx, KeyName::Enter, NONE);
-            },
+            act: |app, cx| app.press_key(cx, KeyName::Enter, NONE),
             check: |app| {
                 // The forced review of KeePassXC holds the administrator part: the question
                 // before it ends comes first.
@@ -9423,6 +9469,13 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assistant-provider-filter-undo",
+            act: field_input::provider,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "assist-provider-filter-contrast",
             act: |app, cx| {
                 contrast(app, cx, true);
@@ -9438,6 +9491,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("keyboard filter finds Ollama".into())
             },
             settle: 290,
+            early: false,
+        },
+        Step {
+            name: "assistant-provider-enter-during-preedit",
+            act: field_input::provider_preedit,
+            check: field_input::checked,
+            settle: 200,
             early: false,
         },
         Step {
@@ -9468,6 +9528,62 @@ fn assist_steps() -> Vec<Step> {
                 Ok("moving from the service name to Load models clears IME".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assistant-service-fields-undo-and-ime",
+            act: field_input::service,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
+            name: "assistant-ime-editor-transfer",
+            act: field_input::focus_leaves_preedit,
+            check: field_input::checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assistant-name-ime-scrolled-out",
+            act: field_input::service_scroll_out::<false>,
+            check: field_input::service_out_of_view::<false>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-name-ime-hidden-commit",
+            act: field_input::service_commit_hidden::<false>,
+            check: field_input::service_committed::<false>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-name-restore-after-ime",
+            act: field_input::restore_service::<false>,
+            check: ok,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assistant-address-ime-scrolled-out",
+            act: field_input::service_scroll_out::<true>,
+            check: field_input::service_out_of_view::<true>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-address-ime-hidden-commit",
+            act: field_input::service_commit_hidden::<true>,
+            check: field_input::service_committed::<true>,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-address-restore-after-ime",
+            act: field_input::restore_service::<true>,
+            check: ok,
+            settle: 250,
             early: false,
         },
         Step {
@@ -9653,6 +9769,34 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assistant-model-undo-and-ime",
+            act: field_input::model,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-ime-scrolled-out",
+            act: field_input::model_scroll_out,
+            check: field_input::model_out_of_view,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-ime-hidden-commit",
+            act: field_input::model_commit_hidden,
+            check: field_input::model_committed,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-restore-after-ime",
+            act: field_input::restore_model,
+            check: field_input::checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "assist-model-picker",
             act: |app, cx| {
                 app.click(cx, id("AssistModelBox"));
@@ -9669,6 +9813,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("model catalogue is keyboard reachable".into())
             },
             settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-preedit-keys",
+            act: field_input::model_preedit,
+            check: field_input::checked,
+            settle: 250,
             early: false,
         },
         Step {
@@ -9704,6 +9855,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("qwen2.5 selected in the draft".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-keyboard-choice-undo",
+            act: field_input::keyboard_choice_history,
+            check: field_input::checked,
+            settle: 250,
             early: false,
         },
         Step {
@@ -9751,19 +9909,25 @@ fn assist_steps() -> Vec<Step> {
                         data: None,
                     }),
                 );
-                let combo = &mut app.view.assist.model_combo;
-                app.note = format!("value {:?}, popup open {}", combo.text(), combo.is_open());
-                combo.close();
-                combo.set_text("qwen2.5");
+                let popup_open = app.view.assist.model_combo.is_open();
+                app.note = if popup_open {
+                    "the UIA choice left the model popup open".into()
+                } else {
+                    field_input::choice_history(app, cx)
+                        .err()
+                        .unwrap_or_default()
+                };
+                app.view.assist.model_combo.close();
+                app.view.assist.model_combo.set_text("qwen2.5");
                 app.model.assist.catalogue = crate::link::assist::Catalogue::Loaded(
                     ["llama3", "qwen2.5"].map(str::to_owned).into(),
                 );
             },
             check: |app| {
                 want(
-                    app.note == "value \"qwen2.5\", popup open false",
+                    app.note.is_empty(),
                     format!(
-                        "UIA should select the second displayed model, got {}",
+                        "UIA model choice should round-trip through Undo and Redo: {}",
                         app.note
                     ),
                 )?;
@@ -10005,6 +10169,13 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assistant-program-prompt-undo-and-ime",
+            act: field_input::prompt,
+            check: field_input::checked,
+            settle: 200,
+            early: false,
+        },
+        Step {
             name: "assist-program-edit-menu-open",
             act: |app, cx| {
                 app.focus.focus(id("AssistPromptField"));
@@ -10097,12 +10268,24 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-program-copy-request-failure",
+            act: field_input::copy_failure::<false>,
+            check: field_input::copy_failed::<false>,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "assist-program-multiline-copy",
             act: |app, cx| {
+                app.script_clipboard_ok = true;
                 app.script_copied_body = None;
                 app.click(cx, id("AssistCopyBody"));
             },
             check: |app| {
+                want(
+                    app.ctl(id("AssistCopyFailed")).is_none(),
+                    "retry clears the failure",
+                )?;
                 let Some(copied) = &app.script_copied_body else {
                     return Err("Copy did not hand the text to the clipboard writer".into());
                 };
@@ -10193,6 +10376,13 @@ fn assist_steps() -> Vec<Step> {
                 Ok("IME is enabled for the inline item question".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assistant-item-prompt-undo",
+            act: field_input::item_prompt,
+            check: field_input::checked,
+            settle: 200,
             early: false,
         },
         Step {
@@ -10811,6 +11001,57 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-outbox-copy-failure",
+            act: field_input::copy_failure::<false>,
+            check: field_input::copy_failed::<false>,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-outbox-repeated-copy-failure",
+            act: field_input::copy_failure::<false>,
+            check: |app| {
+                field_input::live_copy_warning(app, "Still could not copy.")?;
+                Ok("the repeated failure changes the live status".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-outbox-clear-copy-warning",
+            act: |app, cx| {
+                app.script_clipboard_ok = true;
+                app.activate(cx, id("ClearOutboxButton"));
+            },
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.dialog,
+                        Some(crate::link::assist::Dialog::ClearOutbox)
+                    ),
+                    "Clear outbox confirmation opened from the entry",
+                )?;
+                want(
+                    app.ctl(id("AssistCopyFailed")).is_none()
+                        && app.view.assist.copy_warning.is_none(),
+                    "copy warning leaked into Clear outbox",
+                )?;
+                Ok("Clear outbox has no stale warning".into())
+            },
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-outbox-cancel-clear",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                has(app, "OutboxList")?;
+                Ok("request history kept".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
             name: "assist-online-settings",
             act: |app, cx| {
                 assist_click::<6>(app, cx);
@@ -11249,6 +11490,33 @@ fn assist_steps() -> Vec<Step> {
                 Ok("full answer and its copy action are available".into())
             },
             settle: 500,
+            early: false,
+        },
+        Step {
+            name: "assist-copy-answer-failure",
+            act: field_input::copy_failure::<true>,
+            check: field_input::copy_failed::<true>,
+            settle: 250,
+            early: false,
+        },
+        Step {
+            name: "assist-copy-answer-retry",
+            act: |app, cx| {
+                app.script_clipboard_ok = true;
+                app.click(cx, id("AssistCopyAnswer"));
+            },
+            check: |app| {
+                want(
+                    app.ctl(id("AssistCopyFailed")).is_none(),
+                    "retry clears the failure",
+                )?;
+                want(
+                    app.script_copied_body.as_deref() == Some(&label_of(app, "AssistFullAnswer")),
+                    "the clipboard writer received the full answer",
+                )?;
+                Ok("the retry copied the full answer".into())
+            },
+            settle: 250,
             early: false,
         },
         Step {
@@ -14928,4 +15196,353 @@ fn search_steps() -> Vec<Step> {
             early: false,
         },
     ]
+}
+
+pub(crate) fn prefs_notice_frame(app: &PurgeApp, p: &Painter) -> Result<String, String> {
+    let notice = app
+        .ctl(id("PrefsSaveNotice"))
+        .ok_or("the notice was not drawn")?
+        .rect;
+    let (w, h) = app.view.drawn_size;
+    let retry = app.ctl(id("PrefsRetry")).ok_or("Retry was not drawn")?.rect;
+    want(
+        notice.x > 0.0 && notice.right() < w && notice.bottom() < h,
+        "notice leaves the page",
+    )?;
+    want(
+        notice.contains(retry.x, retry.y)
+            && retry.right() <= notice.right()
+            && retry.bottom() <= notice.bottom(),
+        "Retry leaves the notice",
+    )?;
+    want(
+        !crate::screens::prefs_notice().is_closable(),
+        "notice draws a close button",
+    )?;
+    let band_stops = app
+        .ctls
+        .iter()
+        .filter(|c| {
+            c.focusable
+                && c.rect.h > 0.0
+                && c.rect.w > 0.0
+                && c.rect.right() > notice.x
+                && c.rect.x < notice.right()
+                && c.rect.bottom() > notice.y
+                && c.rect.y < notice.bottom()
+        })
+        .map(|c| c.id)
+        .collect::<Vec<_>>();
+    want(
+        band_stops == [id("PrefsRetry")],
+        format!("unexpected focus stops in notice band: {band_stops:?}"),
+    )?;
+    // Sample the centre of the toolkit close glyph slot. It should be plain bar fill.
+    use mdshared_ui::infobar::{CLOSE_SIZE, PAD};
+    let x = ((notice.right() - PAD - CLOSE_SIZE / 2.0) * p.scale).floor() as usize;
+    let y = ((notice.y + PAD + CLOSE_SIZE / 2.0) * p.scale).floor() as usize;
+    let pixel = |x: usize, y: usize| {
+        let at = (y * p.bmp.width as usize + x) * 4;
+        p.bmp.pixels.get(at..at + 3)
+    };
+    let fill = pixel(x - 9, y);
+    want(
+        (y - 3..=y + 3).all(|y| (x - 3..=x + 3).all(|x| pixel(x, y) == fill)),
+        "a glyph was painted in the notice close slot",
+    )?;
+    let ink = app.pal.page;
+    for x in [notice.x - 5.0, notice.right() + 5.0] {
+        let x = (x * p.scale).floor() as usize;
+        let y = (notice.cy() * p.scale).floor() as usize;
+        let at = (y * p.bmp.width as usize + x) * 4;
+        want(
+            p.bmp.pixels.get(at..at + 3) == Some(&[ink[2], ink[1], ink[0]]),
+            format!(
+                "unpainted notice margin on {:?} at {x}, {y}",
+                app.model.page
+            ),
+        )?;
+    }
+    Ok(format!(
+        "{:?} fits, with painted notice margins at {w} × {h}",
+        app.model.page
+    ))
+}
+
+fn prefs_notice_check(app: &PurgeApp) -> Result<String, String> {
+    app.script_prefs_frame
+        .clone()
+        .ok_or("no notice frame was checked")?
+}
+
+fn prefs_notice_page(app: &mut PurgeApp, page: Page) {
+    app.script_prefs_frame = None;
+    app.note = format!("{page:?}");
+    app.go(page);
+}
+
+fn prefs_notice_page_checked(app: &PurgeApp) -> Result<String, String> {
+    want(
+        app.note == format!("{:?}", app.model.page),
+        "notice check is on the wrong page",
+    )?;
+    prefs_notice_check(app)
+}
+
+fn invoke_prefs_retry(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.event(
+        cx,
+        Event::Action(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: a11y::id("PrefsRetry"),
+            data: None,
+        }),
+    );
+}
+
+fn prefs_retry_exposed(app: &PurgeApp) -> bool {
+    let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+    tree.begin();
+    let focus = app.build_tree(&mut tree, "Purge", 1.0);
+    tree.end(focus).nodes.iter().any(|(key, node)| {
+        *key == a11y::id("PrefsRetry")
+            && node.label() == Some("Retry")
+            && node.supports_action(accesskit::Action::Click)
+            && !node.is_hidden()
+    })
+}
+
+fn prefs_tab_and_invoke(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.focus
+        .focus(crate::screens::nav_id(app.model.page.dest()));
+    for _ in 0..app.ctls.len() {
+        app.press_key(cx, KeyName::Tab, NONE);
+        if app.focus.is_focused(id("PrefsRetry")) {
+            break;
+        }
+    }
+    if !app.focus.is_focused(id("PrefsRetry")) {
+        app.note = "Tab did not reach Retry".into();
+        return;
+    }
+    app.script_prefs_retry = Some(false);
+    app.press_key(cx, KeyName::Enter, NONE);
+    app.note = if app.script_prefs_retry.is_none() {
+        String::new()
+    } else {
+        "Enter did not activate Retry".into()
+    };
+    app.script_prefs_retry = Some(false);
+    invoke_prefs_retry(app, cx);
+}
+
+fn prefs_retry_checked(app: &PurgeApp) -> Result<String, String> {
+    want(
+        app.note.is_empty() && app.focus.is_focused(id("PrefsRetry")),
+        &app.note,
+    )?;
+    want(
+        prefs_retry_exposed(app) && app.script_prefs_retry.is_none(),
+        "UIA could not invoke Retry",
+    )?;
+    want(
+        app.view
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text == "Still could not save your settings."),
+        "another failed Retry gave no feedback",
+    )?;
+    Ok("Tab reached Retry, and Enter and UIA invoked it. The repeat failure showed a toast".into())
+}
+
+fn prefs_notice_steps() -> Vec<Step> {
+    let mut steps = vec![Step {
+        name: "prefs-notice-populated-frame",
+        act: |app, cx| {
+            app.go(Page::Programs);
+            app.hc_forced = Some(false);
+            app.set_backdrop(cx, false);
+            app.set_theme(cx, ThemeChoice::Dark);
+        },
+        check: |app| {
+            want(
+                !app.view.prefs_save_failed
+                    && app.model.page == Page::Programs
+                    && app.ctl(LIST).is_some(),
+                "ordinary Programs frame was not populated",
+            )?;
+            Ok("Programs drawn before the notice".into())
+        },
+        settle: 350,
+        early: false,
+    }];
+    type NoticePage = (
+        &'static str,
+        &'static str,
+        fn(&mut PurgeApp, &mut Cx<'_, ()>),
+    );
+    let pages: [NoticePage; 5] = [
+        (
+            "prefs-notice-programs",
+            "prefs-retry-programs",
+            |app, cx| {
+                prefs_notice_page(app, Page::Programs);
+                app.set_theme(cx, ThemeChoice::Light);
+                app.prefs_save_result(cx, false);
+            },
+        ),
+        (
+            "prefs-notice-uninstall",
+            "prefs-retry-uninstall",
+            |app, _| prefs_notice_page(app, Page::Pipeline),
+        ),
+        (
+            "prefs-notice-quarantine",
+            "prefs-retry-quarantine",
+            |app, _| prefs_notice_page(app, Page::Quarantine),
+        ),
+        ("prefs-notice-history", "prefs-retry-history", |app, _| {
+            prefs_notice_page(app, Page::History)
+        }),
+        ("prefs-notice-settings", "prefs-retry-settings", |app, _| {
+            prefs_notice_page(app, Page::Settings)
+        }),
+    ];
+    for (page, retry, act) in pages {
+        steps.push(Step {
+            name: page,
+            act,
+            check: prefs_notice_page_checked,
+            settle: 450,
+            early: false,
+        });
+        steps.push(Step {
+            name: retry,
+            act: prefs_tab_and_invoke,
+            check: prefs_retry_checked,
+            settle: 350,
+            early: false,
+        });
+    }
+    steps.extend([
+        Step {
+            name: "prefs-notice-resize-and-theme",
+            act: |app, cx| {
+                app.script_prefs_size = Some(cx.size());
+                app.script_prefs_frame = None;
+                let mut size = cx.window().inner_size();
+                size.width += 24;
+                size.height += 24;
+                let _ = cx.window().request_inner_size(size);
+                app.set_theme(cx, ThemeChoice::Dark);
+            },
+            check: |app| {
+                want(
+                    app.script_prefs_size
+                        .is_some_and(|size| size != app.view.drawn_size),
+                    "the client did not resize",
+                )?;
+                prefs_notice_check(app)
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "prefs-notice-modal",
+            act: |app, cx| {
+                app.model.assist.dialog =
+                    Some(crate::link::assist::Dialog::Shutdown(Default::default()));
+                app.press_key(cx, KeyName::Tab, NONE);
+            },
+            check: |app| {
+                want(
+                    app.model.assist.shutdown_prompt()
+                        && !prefs_retry_exposed(app)
+                        && !app.focus.is_focused(id("PrefsRetry")),
+                    "Retry was exposed inside the dialog",
+                )?;
+                Ok("dialog kept Retry out of its keyboard and automation scope".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "prefs-retry-behind-modal-refused",
+            act: |app, cx| {
+                app.script_prefs_retry = Some(true);
+                invoke_prefs_retry(app, cx);
+            },
+            check: |app| {
+                want(
+                    app.view.prefs_save_failed && app.script_prefs_retry == Some(true),
+                    "UIA invoked Retry behind the dialog",
+                )?;
+                Ok("UIA could not invoke Retry behind the dialog".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "prefs-retry-success-restores-focus",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.focus.focus(id("PrefsRetry"));
+                invoke_prefs_retry(app, cx);
+            },
+            check: |app| {
+                want(
+                    !app.view.prefs_save_failed && app.ctl(id("PrefsSaveNotice")).is_none(),
+                    "saving did not clear the notice",
+                )?;
+                want(
+                    app.focus.is_focused(crate::screens::nav_id(Dest::Settings)),
+                    format!("focus after saving was {:?}", app.focus.focused()),
+                )?;
+                Ok("successful Retry cleared the notice and returned focus to Settings".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "prefs-close-surfaces-failure",
+            act: |app, cx| {
+                app.prefs_save_result(cx, false);
+                app.script_prefs_retry = Some(false);
+                app.script_prefs_exit = Some(false);
+                app.event(cx, Event::CloseRequested);
+            },
+            check: |app| {
+                want(
+                    app.script_prefs_retry.is_none(),
+                    "close did not retry the failed save",
+                )?;
+                want(
+                    app.script_prefs_exit == Some(false) && app.view.prefs_save_failed,
+                    "close hid the failure",
+                )?;
+                want(
+                    app.focus.is_focused(id("PrefsRetry")),
+                    "close failure did not focus Retry",
+                )?;
+                Ok("close retried and left the failure available".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "prefs-second-close-can-exit",
+            act: |app, cx| {
+                app.event(cx, Event::CloseRequested);
+                app.note = (app.script_prefs_exit.take() == Some(true)).to_string();
+            },
+            check: |app| {
+                want(app.note == "true", "a second close could not exit")?;
+                Ok("a second close exited with the settings still applied for this session".into())
+            },
+            settle: 350,
+            early: false,
+        },
+    ]);
+    steps
 }

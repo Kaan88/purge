@@ -39,6 +39,9 @@ impl PurgeApp {
         self.pressed = None;
         self.hover = None;
         self.view.list.hot = None;
+        if !self.view.title_search.widget.is_open() {
+            self.refresh_recent_searches();
+        }
         let title = &mut self.view.title_search;
         if from != Some(FIELD) {
             title.previous_focus = from;
@@ -219,6 +222,9 @@ impl PurgeApp {
         match outcome {
             Outcome::Focus => self.open_title_search(cx),
             Outcome::Opened | Outcome::Edited => {
+                if outcome == Outcome::Opened {
+                    self.refresh_recent_searches();
+                }
                 if !self.focus.is_focused(FIELD) {
                     self.open_title_search(cx);
                 }
@@ -246,17 +252,26 @@ impl PurgeApp {
         }
     }
 
+    fn refresh_recent_searches(&mut self) {
+        if let Some(worker) = &self.settings_worker {
+            worker.send(SettingsWork::RefreshRecent);
+        }
+    }
+
     fn remember_search(&mut self) {
-        if self.view.title_search.remember() {
-            self.store
-                .save_recent_searches(&self.view.title_search.recent);
+        let title = &mut self.view.title_search;
+        if let Some(query) = title.query_to_remember() {
+            if let Some(worker) = &self.settings_worker {
+                worker.send(SettingsWork::Remember(query));
+            } else {
+                crate::prefs::remember_recent(&mut title.recent, query);
+            }
         }
     }
 
     pub(super) fn clear_recent_searches(&mut self, cx: &mut Cx<'_, ()>) {
-        if self.store.save_recent_searches(&[]) {
-            self.view.title_search.recent.clear();
-            self.toast(cx, "Recent searches cleared.");
+        if let Some(worker) = &self.settings_worker {
+            worker.send(SettingsWork::ClearRecent);
         } else {
             self.toast(cx, "Could not clear recent searches.");
         }

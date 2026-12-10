@@ -170,6 +170,16 @@ fn covered_outside_dialogs_rearm_on_the_next_draw() {
 }
 
 /// Draws the whole window and declares its controls.
+pub(crate) fn prefs_notice() -> mdshared_ui::infobar::InfoBar {
+    mdshared_ui::infobar::InfoBar::new(
+        mdshared_ui::infobar::Severity::Warning,
+        "Applied for this session",
+        "Purge could not save your settings for next time.",
+    )
+    .closable(false)
+    .action(0, "Retry")
+}
+
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // The sidebar's rail takes the page, its counts and the collapsed state, and gives the width
     // it has this frame: it moves between its two on the animator, and jumps under Windows'
@@ -180,8 +190,14 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     let (w, h) = ui.size;
     let pal = ui.pal;
     let lk = ui.look;
-    let content = content_rect(ui);
-    let page_area = page_rect(content);
+    let card = content_rect(ui);
+    let content = card;
+    let notice = v.prefs_save_failed.then(prefs_notice);
+    let notice_width = card.w - 2.0 * lk.margin;
+    let mut page_area = page_rect(content);
+    if let Some(bar) = &notice {
+        page_area.h = (page_area.h - bar.height(ui.p, notice_width) - 16.0).max(0.0);
+    }
     v.dds.sync(m);
 
     // The sidebar's width moved (collapsed or expanded): the content card moved under any
@@ -232,6 +248,8 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     if v.page_drawn {
         for edit in &mut v.assist.edits {
             edit.area = None;
+            edit.key_area = None;
+            edit.ime_caret = None;
         }
         for prompt in &mut v.assist.prompts {
             prompt.area = None;
@@ -239,8 +257,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         }
         v.assist.cards_area = Rect::default();
         v.assist.model_area = Rect::default();
+        v.assist.model_ime_caret = None;
         let first = ui.ctls.len();
-        page(ui, m, v, content);
+        page(ui, m, v, content, page_area);
         if running {
             v.page_tx.hold(ui.p);
             v.page_ctls = ui.ctls[first..].to_vec();
@@ -271,12 +290,28 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         v.page_descs.clear();
     }
     // The status strip under the page: chrome, drawn every frame and never moved by a switch.
-    status_strip(ui, m, content);
+    status_strip(ui, m, card);
     // UI-FULLFROST: the page is laid (drawn, or the switch's pictures blended): its opaque
     // surfaces become the glass's second layer. What follows (the sidebar's labels, dialogs,
     // menus, the palette, toasts) stays opaque.
     if whole_glass(ui, m, v) {
         crate::glass::raise(ui.p, content);
+    }
+    if let Some(bar) = &notice {
+        let id = id("PrefsSaveNotice");
+        let y = page_area.bottom() + 8.0;
+        ui.infobar_with(
+            id,
+            card.x + lk.margin,
+            y,
+            notice_width,
+            bar,
+            None,
+            &[Id("PrefsRetry", 0)],
+        );
+        if let Some(ctl) = ui.ctls.iter_mut().rev().find(|ctl| ctl.id == id) {
+            ctl.role = Role::Live;
+        }
     }
     rail_tips(ui, m, v);
     page_tip(ui, v);
@@ -390,7 +425,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
 
 /// The content card and the page in it, clipped to the page's part of it, then the pipeline's
 /// stage push over its body (`flow`).
-fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
+fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, area: Rect) {
     let pal = ui.pal;
     let lk = ui.look;
     // The scrolled areas are the ones this frame draws: a page left behind keeps none, or the
@@ -422,7 +457,6 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     if whole_glass(ui, m, v) {
         ui.cx.frost(ui.p, content);
     }
-    let area = page_rect(content);
     let old = ui.clip(area);
     match m.page {
         Page::Programs => programs::draw(ui, m, v, area),
@@ -1075,6 +1109,14 @@ pub(super) fn open_dialog(ui: &mut Ui, key: &'static str, cw: f32, ch: f32) -> O
         origin,
         t,
     }
+}
+
+/// Converts a drawn rectangle to logical client coordinates, including the entrance offset.
+fn client_rect(p: &mdshared_ui::gfx::Painter, mut rect: Rect) -> Rect {
+    let (x, y) = p.origin();
+    rect.x += x as f32 / p.scale;
+    rect.y += y as f32 / p.scale;
+    rect
 }
 
 pub(super) fn close_dialog(ui: &mut Ui, o: Opened) {

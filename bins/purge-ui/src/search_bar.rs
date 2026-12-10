@@ -9,13 +9,13 @@ use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::tooltip::Tooltip;
 use purge_model::ProgramId;
 use purge_model::exec::session::SessionId;
-use purge_rpc::casefold::{eq_ignore_case, fold, to_upper_invariant};
+use purge_rpc::casefold::{fold, to_upper_invariant};
 use purge_rpc::methods::CandidateRef;
 use purge_ui_model::leftovers::{LeftoversPhase, format_size};
 use purge_ui_model::programs::row::initial_of;
 
 use crate::model::{Dest, Model, Page, SELECT_FIRST, STILL_RUNNING};
-use crate::prefs::{RECENT_SEARCH_LIMIT, recent_search_text};
+use crate::prefs::recent_search_text;
 use crate::ui::{Id, Role, Ui, id};
 
 pub const FIELD: Id = id("CommandField");
@@ -48,6 +48,7 @@ pub struct TitleSearch {
     pub area: Option<Rect>,
     pub previous_focus: Option<Id>,
     pub recent: Vec<String>,
+    session_recent: Vec<String>,
     targets: Vec<(u32, Target)>,
     next: u32,
 }
@@ -55,6 +56,7 @@ pub struct TitleSearch {
 impl TitleSearch {
     pub fn new() -> Self {
         let field = FramedField::new()
+            .with_undo()
             .with_icon(glyph::SEARCH)
             .with_placeholder(PLACEHOLDER)
             .with_round_ends()
@@ -93,6 +95,7 @@ impl TitleSearch {
         Self {
             widget,
             input: FieldInput::new()
+                .undo_rows(true)
                 .labels(crate::view::EDIT_LABELS)
                 .timer_name(TIMER),
             cut_tip: Tooltip::new(),
@@ -100,6 +103,7 @@ impl TitleSearch {
             area: None,
             previous_focus: None,
             recent: Vec::new(),
+            session_recent: Vec::new(),
             targets: Vec::new(),
             next: 1,
         }
@@ -112,15 +116,44 @@ impl TitleSearch {
             .map(|(_, target)| target)
     }
 
-    pub fn remember(&mut self) -> bool {
-        let query = recent_search_text(self.widget.text().trim()).trim_end();
-        if query.is_empty() || self.recent.first().is_some_and(|s| s == query) {
-            return false;
+    pub fn recent_read(&mut self, result: std::io::Result<Vec<String>>) {
+        match result {
+            Ok(stored) => self.recent_refreshed(stored),
+            Err(error) => eprintln!("Purge: recent searches could not be read ({error})"),
         }
-        self.recent.retain(|s| !eq_ignore_case(s, query));
-        self.recent.insert(0, query.to_owned());
-        self.recent.truncate(RECENT_SEARCH_LIMIT);
-        true
+    }
+
+    fn recent_refreshed(&mut self, mut stored: Vec<String>) {
+        for query in self.session_recent.iter().rev() {
+            crate::prefs::remember_recent(&mut stored, query.clone());
+        }
+        self.recent = stored;
+    }
+
+    pub fn recent_remembered(&mut self, query: String, result: std::io::Result<Vec<String>>) {
+        match result {
+            Ok(stored) => {
+                self.session_recent
+                    .retain(|old| !purge_rpc::casefold::eq_ignore_case(old, &query));
+                self.recent_refreshed(stored);
+                crate::prefs::remember_recent(&mut self.recent, query);
+            }
+            Err(error) => {
+                eprintln!("Purge: recent search could not be saved ({error})");
+                crate::prefs::remember_recent(&mut self.session_recent, query.clone());
+                crate::prefs::remember_recent(&mut self.recent, query);
+            }
+        }
+    }
+
+    pub fn recent_cleared(&mut self, stored: Vec<String>) {
+        self.session_recent.clear();
+        self.recent = stored;
+    }
+
+    pub fn query_to_remember(&self) -> Option<String> {
+        let query = recent_search_text(self.widget.text().trim()).trim_end();
+        (!query.is_empty()).then(|| query.to_owned())
     }
 
     pub fn update(&mut self, model: &Model) {

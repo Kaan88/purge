@@ -1153,7 +1153,7 @@ mod tests {
 
     fn editor_window(store: crate::prefs::Store, path: &std::path::Path) -> PurgeApp {
         let settings = store.read_assistant().unwrap();
-        let mut app = PurgeApp::new(crate::app::Options {
+        let options = crate::app::Options {
             prefs: Default::default(),
             saved: Default::default(),
             store,
@@ -1173,7 +1173,8 @@ mod tests {
             launched: std::time::Instant::now(),
             args: Vec::new(),
             level: None,
-        });
+        };
+        let mut app = PurgeApp::new(options, None);
         app.model.assist.settings = settings;
         app
     }

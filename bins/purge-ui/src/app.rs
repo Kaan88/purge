@@ -36,7 +36,8 @@ use purge_ui_model::keep::KeepRefused;
 
 use crate::model::DeleteFlyout;
 use crate::model::{Dest, Model, Page, Programs, SortKey, Tab};
-use crate::prefs::{Prefs, Store};
+use crate::prefs::worker::{Done as SettingsDone, Work as SettingsWork, Worker as SettingsWorker};
+use crate::prefs::{PrefChanges, Prefs, Store};
 use crate::screens::{self, nav_id};
 use crate::script::Script;
 use crate::ui::{Ctl, Id, Key, Look, Role, SCOPE, Ui, id};
@@ -184,8 +185,12 @@ pub struct PurgeApp {
     pub note: String,
     /// The last caret request sent to the host during a scripted walk.
     pub(crate) script_ime_focus: Option<Rect>,
+    pub(crate) script_force_caret_mid: Option<Rect>,
     /// The exact request the Copy action would put on the Windows clipboard.
     pub(crate) script_copied_body: Option<String>,
+    pub(crate) script_clipboard_ok: bool,
+    pub(crate) script_hc_selection: bool,
+    ime_editor: Option<Id>,
     /// The uninstall command a scripted More action would copy.
     pub(crate) script_copied_command: Option<String>,
     /// The URL a scripted program web search would open.
@@ -202,6 +207,7 @@ pub struct PurgeApp {
     scripted: bool,
     pub visited: Vec<Id>,
     store: Store,
+    settings_worker: Option<SettingsWorker>,
     /// M4-LEFTOVERS-UI: where the "Always keep" rules are saved.
     keep_file: crate::keep_file::KeepFile,
     saved: Prefs,
@@ -209,6 +215,8 @@ pub struct PurgeApp {
     remember_place: bool,
     place: Option<Placer>,
     shutdown: Option<Shutdown>,
+    prefs_close_offered: bool,
+    close_quiesced: bool,
     timed_watchdog: Option<std::sync::Arc<crate::TimedWatchdog>>,
     shutdown_notice_until: Option<Instant>,
     assist_settings_active: bool,
@@ -251,6 +259,10 @@ pub struct PurgeApp {
     /// For the walk: the last frame's reading of the open title-row search (every text whole,
     /// the card inside the window, the contrast frame), from `script_steps::search_frame`.
     pub search_frame_check: Option<Result<String, String>>,
+    pub(crate) script_prefs_retry: Option<bool>,
+    pub(crate) script_prefs_frame: Option<Result<String, String>>,
+    pub(crate) script_prefs_size: Option<(f32, f32)>,
+    pub(crate) script_prefs_exit: Option<bool>,
     /// UI-FULLFROST: the keys of the look in force and what they were made for (the palette,
     /// Bold's wash).
     glass_keys: Option<(Palette, bool, crate::glass::Keys)>,
@@ -276,12 +288,32 @@ enum Shutdown {
         interactive: bool,
     },
     Confirm,
+    PrefsFailure,
     Exit,
 }
 
+#[derive(Default)]
+struct PrefsShutdown {
+    saving: bool,
+    failed: bool,
+}
+
 impl Shutdown {
-    fn advance(self, now: Instant, pending: bool, notice: Option<Instant>) -> Self {
+    fn advance(
+        self,
+        now: Instant,
+        pending: bool,
+        notice: Option<Instant>,
+        prefs: PrefsShutdown,
+    ) -> Self {
         match self {
+            // The settings worker reports its bounded attempt even after the Assistant deadline.
+            Self::Waiting {
+                interactive: true, ..
+            } if prefs.saving => self,
+            Self::Waiting {
+                interactive: true, ..
+            } if prefs.failed => Self::PrefsFailure,
             Self::Waiting {
                 deadline,
                 interactive,
@@ -311,6 +343,87 @@ mod shutdown_tests {
     use super::*;
 
     #[test]
+    fn final_preference_failure_keeps_interactive_close_open_for_retry_or_exit() {
+        use std::fs::{self, OpenOptions};
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = crate::mcp_bridge::tests::Profile::new();
+        let path = temp.outbox().with_file_name("ui-settings.ini");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = Prefs::default();
+        fs::write(&path, old.text()).unwrap();
+        let changed = Prefs {
+            backdrop: !old.backdrop,
+            ..old
+        };
+        let blocked = OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(&path)
+            .unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("ini.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let (worker, thread) = SettingsWorker::start(Store::at(path.clone())).unwrap();
+        worker.send(SettingsWork::Save(PrefChanges::between(&old, &changed)));
+        let waiting = Shutdown::Waiting {
+            deadline: Instant::now(),
+            interactive: true,
+        };
+        let decision = |failed| {
+            waiting.advance(
+                Instant::now(),
+                false,
+                None,
+                PrefsShutdown {
+                    saving: worker.saving(),
+                    failed,
+                },
+            )
+        };
+        assert_eq!(
+            decision(false),
+            waiting,
+            "close must wait for the final save result"
+        );
+        drop(lock);
+        let await_save = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(SettingsDone::Saved { result, .. }) = worker.completed().next() {
+                    return result;
+                }
+                assert!(Instant::now() < deadline, "no final result");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert!(await_save().is_err());
+        assert_eq!(
+            decision(true),
+            Shutdown::PrefsFailure,
+            "show the failure before closing"
+        );
+        assert_eq!(
+            decision(false),
+            Shutdown::Exit,
+            "a second close can leave the failed save"
+        );
+        assert_eq!(Store::at(path.clone()).load(), old);
+        drop(blocked);
+        worker.send(SettingsWork::Retry);
+        assert_eq!(decision(true), waiting);
+        await_save().unwrap();
+        assert_eq!(decision(false), Shutdown::Exit);
+        assert_eq!(Store::at(path).load(), changed);
+        drop(worker);
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn close_waits_for_save_or_clear_and_only_explicit_confirmation_can_exit_at_the_deadline() {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(8);
@@ -318,22 +431,39 @@ mod shutdown_tests {
             deadline,
             interactive: true,
         };
-        assert_eq!(waiting.advance(now, true, None), waiting);
-        let prompt = waiting.advance(deadline, true, None);
+        assert_eq!(
+            waiting.advance(now, true, None, PrefsShutdown::default()),
+            waiting
+        );
+        let prompt = waiting.advance(deadline, true, None, PrefsShutdown::default());
         assert_eq!(prompt, Shutdown::Confirm);
         assert_eq!(
-            prompt.advance(deadline + Duration::from_secs(1), true, None),
+            prompt.advance(
+                deadline + Duration::from_secs(1),
+                true,
+                None,
+                PrefsShutdown::default()
+            ),
             prompt
         );
         assert_eq!(Shutdown::choose(false), None);
         assert_eq!(Shutdown::choose(true), Some(Shutdown::Exit));
-        assert_eq!(waiting.advance(now, false, None), Shutdown::Exit);
+        assert_eq!(
+            waiting.advance(now, false, None, PrefsShutdown::default()),
+            Shutdown::Exit
+        );
         let automatic = Shutdown::Waiting {
             deadline,
             interactive: false,
         };
-        assert_eq!(automatic.advance(now, true, None), automatic);
-        assert_eq!(automatic.advance(deadline, true, None), Shutdown::Exit);
+        assert_eq!(
+            automatic.advance(now, true, None, PrefsShutdown::default()),
+            automatic
+        );
+        assert_eq!(
+            automatic.advance(deadline, true, None, PrefsShutdown::default()),
+            Shutdown::Exit
+        );
     }
 }
 
@@ -392,7 +522,7 @@ mod prefs_tests {
             }
             let mut expected = saved;
             change(&mut expected);
-            merge_changed(&mut saved, &old, &new);
+            PrefChanges::between(&old, &new).apply(&mut saved);
             assert_eq!(saved, expected, "{name}");
         }
     }
@@ -403,23 +533,19 @@ mod prefs_tests {
         let path = profile.outbox().with_file_name("ui-settings.ini");
         let mut store = Store::at(path.clone());
         let mut old = store.load();
-        let mut saved = old;
         assert!(old.watch);
         for expected in [false, true] {
             let mut new = old;
             new.watch = expected;
-            merge_changed(&mut saved, &old, &new);
-            store.save(&saved);
+            store.save(PrefChanges::between(&old, &new)).unwrap();
             let mut unrelated = new;
             unrelated.show_weak = !new.show_weak;
-            merge_changed(&mut saved, &new, &unrelated);
-            store.save(&saved);
+            store.save(PrefChanges::between(&new, &unrelated)).unwrap();
             let mut fresh = Store::at(path.clone());
             let loaded = fresh.load();
             assert_eq!(loaded.watch, expected);
             assert_eq!(loaded.start_values(true).watch, Some(expected));
             old = loaded;
-            saved = loaded;
             store = fresh;
         }
         std::fs::remove_file(path).unwrap();
@@ -434,34 +560,8 @@ const KEEP_UNREADABLE: &str = "keep.json could not be read, so Purge keeps it as
 const KEEP_FULL: &str = "There are too many \"Always keep\" rules. Remove some in Settings first.";
 const KEEP_NOT_SAVED: &str = "The rule applies now but could not be saved for next time.";
 
-/// Merge only choices changed in this run, leaving command-line overrides temporary.
-fn merge_changed(saved: &mut Prefs, old: &Prefs, new: &Prefs) {
-    macro_rules! merge {
-        ($($field:ident),+ $(,)?) => {
-            $(if new.$field != old.$field {
-                saved.$field = new.$field;
-            })+
-        };
-    }
-    merge!(
-        preset,
-        theme,
-        backdrop,
-        sidebar_icons,
-        kept,
-        records_bar_seen,
-        prefer_quiet,
-        restore_point,
-        after_uninstall,
-        show_weak,
-        watch,
-        other_profiles,
-        sort,
-    );
-}
-
 impl PurgeApp {
-    pub fn new(o: Options) -> PurgeApp {
+    pub fn new(o: Options, settings_worker: Option<SettingsWorker>) -> PurgeApp {
         let sample = matches!(o.source, Source::Sample { .. });
         // The fingerprint-store probe of the removed-program check and the records card (M4
         // F3); the sample's made-up records stand in for the store under `--sample`.
@@ -553,7 +653,11 @@ impl PurgeApp {
             hc_forced: None,
             note: String::new(),
             script_ime_focus: None,
+            script_force_caret_mid: None,
             script_copied_body: None,
+            script_clipboard_ok: true,
+            script_hc_selection: false,
+            ime_editor: None,
             script_copied_command: None,
             script_web_search: None,
             script_review_shortcut_error: None,
@@ -566,9 +670,12 @@ impl PurgeApp {
             store: o.store,
             keep_file: o.keep,
             saved: o.saved,
+            settings_worker,
             remember_place: o.remember_place,
             place: None,
             shutdown: None,
+            prefs_close_offered: false,
+            close_quiesced: false,
             timed_watchdog: o.timed_watchdog,
             shutdown_notice_until: None,
             assist_settings_active: o.page == Page::Settings,
@@ -592,6 +699,10 @@ impl PurgeApp {
             review_bounds_check: None,
             delete_outline_check: None,
             search_frame_check: None,
+            script_prefs_retry: None,
+            script_prefs_frame: None,
+            script_prefs_size: None,
+            script_prefs_exit: None,
             // UI-FULLFROST.
             glass_keys: None,
             picked_folder: Default::default(),
@@ -656,6 +767,58 @@ impl PurgeApp {
         cx.request_redraw_all();
     }
 
+    fn take_settings_results(&mut self, cx: &mut Cx<'_, ()>) {
+        let Some(worker) = &self.settings_worker else {
+            return;
+        };
+        let results: Vec<_> = worker.completed().collect();
+        for result in results {
+            match result {
+                SettingsDone::Saved { result, .. } => self.prefs_save_result(cx, result.is_ok()),
+                SettingsDone::Recent(result) => self.view.title_search.recent_read(result),
+                SettingsDone::Remembered { query, result } => {
+                    self.view.title_search.recent_remembered(query, result);
+                }
+                SettingsDone::Cleared(Ok(searches)) => {
+                    self.view.title_search.recent_cleared(searches);
+                    self.toast(cx, "Recent searches cleared.");
+                }
+                SettingsDone::Cleared(Err(error)) => {
+                    eprintln!("Purge: recent searches could not be cleared ({error})");
+                    self.toast(cx, "Could not clear recent searches.");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn prefs_save_result(&mut self, cx: &mut Cx<'_, ()>, saved: bool) {
+        let failed = !saved;
+        let was_failed = std::mem::replace(&mut self.view.prefs_save_failed, failed);
+        if saved {
+            self.prefs_close_offered = false;
+            if self.focus.is_focused(id("PrefsRetry")) {
+                self.focus.focus(nav_id(self.model.page.dest()));
+            }
+        } else if was_failed {
+            self.toast(cx, "Still could not save your settings.");
+        }
+        if failed != was_failed {
+            self.view.page_dirty = true;
+            cx.request_redraw_all();
+        }
+    }
+
+    fn retry_prefs(&mut self, cx: &mut Cx<'_, ()>) {
+        self.prefs_close_offered = false;
+        if let Some(worker) = &self.settings_worker {
+            worker.send(SettingsWork::Retry);
+        } else if self.scripted
+            && let Some(saved) = self.script_prefs_retry.take()
+        {
+            self.prefs_save_result(cx, saved);
+        }
+    }
+
     /// Changes the user's choices, applies them at once and saves them.
     pub fn set_prefs(&mut self, cx: &mut Cx<'_, ()>, prefs: Prefs) {
         if self.model.prefs == prefs {
@@ -666,7 +829,8 @@ impl PurgeApp {
             (prefs.preset, prefs.theme, prefs.backdrop) != (old.preset, old.theme, old.backdrop);
         // Only what changed is written over the saved settings: what the command line chose
         // for this run stays this run's.
-        merge_changed(&mut self.saved, &old, &prefs);
+        let changes = PrefChanges::between(&old, &prefs);
+        changes.apply(&mut self.saved);
         self.model.prefs = prefs;
         let sample = self.model.sample();
         if prefs.start_values(sample) != old.start_values(sample) {
@@ -675,7 +839,10 @@ impl PurgeApp {
                 .page
                 .set_start_values(prefs.start_values(sample));
         }
-        self.store.save(&self.saved);
+        if let Some(worker) = &self.settings_worker {
+            self.prefs_close_offered = false;
+            worker.send(SettingsWork::Save(changes));
+        }
         if looks {
             self.retheme(cx);
         }
@@ -1108,6 +1275,9 @@ impl PurgeApp {
         }
         let focused = self.focus.is_focused(FORCE_PATH);
         let v = &mut self.view;
+        if ime_owns_key(&v.force_path, &v.force_input, focused, event) {
+            return true;
+        }
         let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
         let o = v
             .force_input
@@ -1257,6 +1427,9 @@ impl PurgeApp {
         }
         let focused = self.focus.is_focused(SEARCH);
         let v = &mut self.view;
+        if ime_owns_key(&v.search, &v.search_input, focused, event) {
+            return true;
+        }
         let gfx = v.hit_gfx.get_or_insert_with(Gfx::new);
         let o = v
             .search_input
@@ -1473,7 +1646,7 @@ impl PurgeApp {
                     _ => SortKey::Date,
                 };
                 self.model.programs.sort_by(key);
-                self.sort_changed();
+                self.sort_changed(cx);
             }
             "UninstallButton" => self.ask_uninstall(cx),
             "DUninstallButton" => self.ask_uninstall_shown(cx),
@@ -1609,11 +1782,11 @@ impl PurgeApp {
                     self.go(Page::Settings);
                     self.view.settings_anchor = Some(screens::Anchor::Records);
                 }
-                self.records_bar_answered();
+                self.records_bar_answered(cx);
             }
             "BarClose" if self.records_bar_shown() => {
                 self.model.records.page.close_programs_bar();
-                self.records_bar_answered();
+                self.records_bar_answered(cx);
             }
             // The bars and groups act on what they showed (`Ctl::key`), never on a place.
             "BarButton" => {
@@ -1795,6 +1968,7 @@ impl PurgeApp {
             // The segmented row of Theme: option n (from 1) of the choice's list.
             THEME_CHOICE if n > 0 => self.set_theme(cx, ThemeChoice::at(n - 1)),
             "BackdropSwitch" => self.set_backdrop(cx, !self.model.prefs.backdrop),
+            "PrefsRetry" if self.view.prefs_save_failed => self.retry_prefs(cx),
             // The Settings page's index: its section into view.
             "SettingsSection" if n > 0 => self.view.settings_section = Some(n - 1),
             // M4-SETTINGS: the switches.
@@ -1831,7 +2005,7 @@ impl PurgeApp {
             "RecordNowButton" => {
                 let r = self.model.records.page.record_now();
                 self.model.records.take(r);
-                self.records_bar_answered();
+                self.records_bar_answered(cx);
             }
             "RecordCancelButton" => {
                 let r = self.model.records.page.cancel();
@@ -2719,12 +2893,12 @@ impl PurgeApp {
                 interactive,
             });
             self.until = None;
-            if let Some(link) = &mut self.link {
-                link.quiesce_assist(&mut self.model.assist);
+            self.close_quiesced = false;
+            if self.view.prefs_save_failed && (!interactive || !self.prefs_close_offered) {
+                self.retry_prefs(cx);
             }
-            self.leave_assist_settings();
-            if self.assist_has_persistence() {
-                self.toast(cx, purge_ui_model::assist::text::SAVING_BEFORE_CLOSE);
+            if interactive && self.prefs_saving() {
+                self.toast(cx, "Saving settings before closing…");
             }
         }
         self.finish_close(cx);
@@ -2732,6 +2906,12 @@ impl PurgeApp {
 
     fn assist_has_persistence(&self) -> bool {
         self.model.assist.saving || self.model.assist.history_clear.is_some()
+    }
+
+    fn prefs_saving(&self) -> bool {
+        self.settings_worker
+            .as_ref()
+            .is_some_and(SettingsWorker::saving)
     }
 
     fn refresh_timed_watchdog(&self) {
@@ -2742,18 +2922,56 @@ impl PurgeApp {
     }
 
     fn finish_close(&mut self, cx: &mut Cx<'_, ()>) {
-        let Some(current) = self.shutdown else {
+        let Some(mut current) = self.shutdown else {
             return;
         };
+        // A preference failure can leave the window open. Wait for it before cancelling
+        // an active Assistant request or clearing the service editor.
+        let prefs = PrefsShutdown {
+            saving: self.prefs_saving(),
+            failed: self.view.prefs_save_failed && !self.prefs_close_offered,
+        };
+        let waiting_for_prefs = matches!(
+            current,
+            Shutdown::Waiting {
+                interactive: true,
+                ..
+            }
+        ) && (prefs.saving || prefs.failed);
+        if !waiting_for_prefs && !std::mem::replace(&mut self.close_quiesced, true) {
+            if let Some(link) = &mut self.link {
+                link.quiesce_assist(&mut self.model.assist);
+            }
+            self.leave_assist_settings();
+            if self.assist_has_persistence() {
+                if let Shutdown::Waiting { interactive, .. } = current {
+                    current = Shutdown::Waiting {
+                        deadline: cx.now() + Duration::from_secs(8),
+                        interactive,
+                    };
+                }
+                self.toast(cx, purge_ui_model::assist::text::SAVING_BEFORE_CLOSE);
+            }
+        }
         let next = current.advance(
             cx.now(),
             self.assist_has_persistence(),
             self.shutdown_notice_until,
+            prefs,
         );
         self.shutdown = Some(next);
         self.refresh_timed_watchdog();
         match next {
             Shutdown::Waiting { .. } => return,
+            Shutdown::PrefsFailure => {
+                self.shutdown = None;
+                self.prefs_close_offered = true;
+                self.toast(cx, "Settings could not be saved. Retry or close again.");
+                if !self.overlay() {
+                    self.focus.focus(id("PrefsRetry"));
+                }
+                return;
+            }
             Shutdown::Confirm => {
                 if matches!(current, Shutdown::Waiting { .. }) {
                     self.model.assist.dialog =
@@ -2769,10 +2987,18 @@ impl PurgeApp {
             }
             Shutdown::Exit => {}
         }
-        if let Some(state) = self.place.take().and_then(|mut p| p.close(cx)) {
-            self.store.save_window(&self.saved, state);
+        if let Some(state) = self.place.take().and_then(|mut p| p.close(cx))
+            && let Some(worker) = &self.settings_worker
+        {
+            worker.send(SettingsWork::Place(self.saved, state));
         }
-        cx.exit();
+        // The walk observes the exit decision and then lets its own final step close the host.
+        if let Some(exit) = &mut self.script_prefs_exit {
+            *exit = true;
+            self.shutdown = None;
+        } else {
+            cx.exit();
+        }
     }
 
     fn choose_close_anyway(&mut self, cx: &mut Cx<'_, ()>, close: bool) {
@@ -2785,7 +3011,16 @@ impl PurgeApp {
     }
 
     fn timers(&mut self, cx: &mut Cx<'_, ()>) {
-        if let Some(Shutdown::Waiting { deadline, .. }) = self.shutdown {
+        if let Some(Shutdown::Waiting {
+            deadline,
+            interactive,
+        }) = self.shutdown
+        {
+            if interactive && deadline <= cx.now() && self.prefs_saving() {
+                // Work::Notify posts the host message that reports the bounded save result.
+                // As with the other close wait, page and animation timers stay suspended.
+                return;
+            }
             cx.wake_at(
                 self.shutdown_notice_until
                     .map_or(deadline, |until| until.min(deadline)),
@@ -2811,8 +3046,10 @@ impl PurgeApp {
         if self.shutdown.is_some() {
             return;
         }
-        if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now)) {
-            self.store.save_window(&self.saved, state);
+        if let Some(state) = self.place.as_mut().and_then(|p| p.wake(cx, now))
+            && let Some(worker) = &self.settings_worker
+        {
+            worker.send(SettingsWork::Place(self.saved, state));
         }
         if self.view.hist.wheel_deadline.is_some_and(|at| at <= now) {
             self.view.hist.wheel_deadline = None;
@@ -3671,10 +3908,15 @@ impl PurgeApp {
             }
         }
         for which in self.edit_menus() {
-            let Some(menu) = self.edit_input(which).menu() else {
+            let input = self.edit_input(which);
+            let author = which.author();
+            let n = if let Some(menu) = input.edit_menu() {
+                a11y::cascade(tree, menu, EDIT_MENU_LABEL, &author)
+            } else if let Some(menu) = input.menu() {
+                a11y::cascade(tree, menu, EDIT_MENU_LABEL, &author)
+            } else {
                 continue;
             };
-            let n = a11y::cascade(tree, menu, EDIT_MENU_LABEL, &which.author());
             top.push(n.popup);
             tree.hide_behind(n.popup);
             focus = n.active.unwrap_or(n.popup);
@@ -3688,17 +3930,17 @@ impl PurgeApp {
         if self.view.title_search.input.menu_open() && !self.overlay() {
             out.push(EditMenu::TitleSearch);
         }
-        if self.view.search_input.menu().is_some() {
+        if self.view.search_input.menu_open() {
             out.push(EditMenu::Search);
         }
-        if self.view.force_input.menu().is_some() {
+        if self.view.force_input.menu_open() {
             out.push(EditMenu::Force);
         }
         if self.view.assist.model_input.menu_open() {
             out.push(EditMenu::AssistModel);
         }
         for (i, e) in self.view.assist.edits.iter().enumerate() {
-            if e.input.menu().is_some() {
+            if e.input.menu_open() {
                 out.push(EditMenu::Assist(i));
             }
         }
@@ -3800,25 +4042,37 @@ impl PurgeApp {
                 && let Some((level, row)) =
                     a11y::cascade_row(&prompt_menu_author(prompt.id), menu, node)
             {
-                menu.highlight(level, row);
-                self.edit_menu_action(cx, r);
+                if menu.highlight(level, row) {
+                    self.edit_menu_action(cx, r);
+                }
             }
             return true;
         }
         let menus = self.edit_menus();
         for which in menus.iter().copied() {
             let author = which.author();
-            let Some(menu) = self.edit_input_mut(which).menu_mut() else {
-                continue;
+            let input = self.edit_input_mut(which);
+            let matched = if let Some(menu) = input.edit_menu_mut() {
+                Self::highlight_edit_row(menu, &author, node)
+            } else if let Some(menu) = input.menu_mut() {
+                Self::highlight_edit_row(menu, &author, node)
+            } else {
+                false
             };
-            let Some((level, row)) = a11y::cascade_row(&author, menu, node) else {
-                continue;
-            };
-            menu.highlight(level, row);
-            self.edit_menu_action(cx, r);
-            return true;
+            if matched {
+                self.edit_menu_action(cx, r);
+                return true;
+            }
         }
         !menus.is_empty()
+    }
+
+    fn highlight_edit_row<T: Copy>(
+        menu: &mut mdshared_ui::submenu::Cascade<T>,
+        author: &str,
+        node: a11y::accesskit::NodeId,
+    ) -> bool {
+        a11y::cascade_row(author, menu, node).is_some_and(|(level, row)| menu.highlight(level, row))
     }
 
     fn edit_menu_action(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) {
@@ -4076,20 +4330,26 @@ impl PurgeApp {
     }
 
     /// The Programs list's sort changed: it is saved, so the next run starts sorted the same way.
-    fn sort_changed(&mut self) {
-        let now = Some((self.model.programs.sort, self.model.programs.descending));
-        if self.saved.sort != now {
-            self.saved.sort = now;
-            self.model.prefs.sort = now;
-            self.store.save(&self.saved);
-        }
+    fn sort_changed(&mut self, cx: &mut Cx<'_, ()>) {
+        let sort = Some((self.model.programs.sort, self.model.programs.descending));
+        self.set_prefs(
+            cx,
+            Prefs {
+                sort,
+                ..self.model.prefs
+            },
+        );
     }
 
-    fn records_bar_answered(&mut self) {
-        if self.model.records.page.bar_seen() && !self.saved.records_bar_seen {
-            self.saved.records_bar_seen = true;
-            self.model.prefs.records_bar_seen = true;
-            self.store.save(&self.saved);
+    fn records_bar_answered(&mut self, cx: &mut Cx<'_, ()>) {
+        if self.model.records.page.bar_seen() {
+            self.set_prefs(
+                cx,
+                Prefs {
+                    records_bar_seen: true,
+                    ..self.model.prefs
+                },
+            );
         }
     }
 }
@@ -4385,6 +4645,12 @@ impl App for PurgeApp {
         markers::mark("window_ctor");
         // The engine starts with the window: its events wake the loop with an empty message.
         let proxy = cx.proxy();
+        if let Some(worker) = &self.settings_worker {
+            let settings_proxy = proxy.clone();
+            worker.send(SettingsWork::Notify(Box::new(move || {
+                settings_proxy.send(());
+            })));
+        }
         let mut link = Link::new(move || {
             proxy.send(());
         });
@@ -4402,6 +4668,7 @@ impl App for PurgeApp {
 
     fn message(&mut self, cx: &mut Cx<'_, ()>, _: ()) {
         self.take_picked_folder();
+        self.take_settings_results(cx);
         self.pump(cx);
         // The link's answer may have opened a dialog or moved the flow off the page.
         self.title_search_settle(cx);
@@ -4559,6 +4826,7 @@ impl App for PurgeApp {
         self.search_settle(cx);
         self.assist_settle();
         self.sync_scope();
+        self.sync_edit_ime(cx);
         if let Some(place) = &mut self.place {
             place.watch(cx, cx.now());
         }
@@ -4648,8 +4916,17 @@ impl App for PurgeApp {
             self.script_history_capture = None;
         }
         self.assist_prompts_drawn(cx, previous_prompt_areas);
+        self.sync_edit_ime(cx);
+        if self.script.is_some() && self.force_live() && self.view.force_rising {
+            if let Some(caret) = self.script_ime_focus.filter(|rect| rect.h > 0.0) {
+                self.script_force_caret_mid = Some(caret);
+            }
+        }
         if self.script.is_some() && self.paint_check.is_none() {
             self.paint_check = Some(crate::paint::self_check(p));
+        }
+        if self.script.is_some() && self.hc && self.model.page == Page::Programs {
+            self.script_hc_selection = crate::script_steps::field_selection_frame(self, p);
         }
         if self.script.is_some() && self.hc && self.model.page == Page::History {
             self.history_contrast_check =
@@ -4660,6 +4937,9 @@ impl App for PurgeApp {
         }
         if self.script.is_some() {
             self.delete_outline_check = crate::script_steps::delete_outline_frame(self, p);
+        }
+        if self.script.is_some() && self.view.prefs_save_failed {
+            self.script_prefs_frame = Some(crate::script_steps::prefs_notice_frame(self, p));
         }
         if self.script.is_some() && self.view.title_search.widget.is_open() {
             self.search_frame_check = Some(crate::script_steps::search_frame(self, p));
@@ -4988,4 +5268,17 @@ impl PurgeApp {
         }
         cx.request_redraw_all();
     }
+}
+
+fn ime_owns_key(
+    field: &mdshared_ui::textfield::TextField,
+    input: &mdshared_ui::textfield::FieldInput,
+    focused: bool,
+    event: &Event,
+) -> bool {
+    // The IME reports the resulting commit or cancel separately. The edit menu takes priority.
+    focused
+        && !input.menu_open()
+        && field.preedit().is_some()
+        && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Enter | KeyName::Escape)))
 }

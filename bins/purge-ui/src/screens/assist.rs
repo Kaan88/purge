@@ -47,6 +47,8 @@ pub struct Edit {
     pub field: TextField,
     pub input: FieldInput,
     pub area: Option<FieldArea>,
+    pub key_area: Option<FieldArea>,
+    pub ime_caret: Option<Rect>,
 }
 
 pub struct PromptEdit {
@@ -67,10 +69,12 @@ pub struct AssistView {
     pub modal_height: f32,
     pub reveal_settings: bool,
     pub show_exact: bool,
+    pub copy_warning: Option<&'static str>,
     pub service_browse: Option<std::sync::mpsc::Receiver<ExeReply>>,
     pub model_combo: mdshared_ui::combo::ComboBox,
     pub model_input: FieldInput,
     pub model_area: Rect,
+    pub model_ime_caret: Option<Rect>,
     body: SelectableText,
     long: LongText,
 }
@@ -89,17 +93,25 @@ impl Default for AssistView {
                 // TK-26 wipes the field's released storage. Enable it before entering a key.
                 field.set_secret(true);
             }
-            if id == ADDRESS {
+            if id != KEY {
                 field.set_undo(true);
             }
             Edit {
                 id,
                 timer,
                 field,
-                input: FieldInput::new().labels(EDIT_LABELS).timer_name(timer),
+                input: FieldInput::new()
+                    .undo_rows(id != KEY)
+                    .labels(EDIT_LABELS)
+                    .timer_name(timer),
                 area: None,
+                key_area: None,
+                ime_caret: None,
             }
         });
+        let model_combo = mdshared_ui::combo::ComboBox::new(Vec::<String>::new())
+            .with_placeholder("Model ID")
+            .with_undo();
         Self {
             edits,
             prompts: [(PROMPT, "assist-prompt"), (ITEM_PROMPT, "assist-item")].map(
@@ -122,13 +134,15 @@ impl Default for AssistView {
             modal_height: 0.0,
             reveal_settings: false,
             show_exact: false,
+            copy_warning: None,
             service_browse: None,
-            model_combo: mdshared_ui::combo::ComboBox::new(Vec::<String>::new())
-                .with_placeholder("Model ID"),
+            model_combo,
             model_input: FieldInput::new()
+                .undo_rows(true)
                 .labels(EDIT_LABELS)
                 .timer_name(MODEL_TIMER),
             model_area: Rect::default(),
+            model_ime_caret: None,
             body: SelectableText::new().with_windowed_wrap(),
             long: LongText::new(),
         }
@@ -173,7 +187,18 @@ impl AssistView {
         ended
     }
 
+    pub fn clipboard_result(&mut self, copied: bool) {
+        self.copy_warning = if copied {
+            None
+        } else if self.copy_warning == Some("Purge could not copy the text.") {
+            Some("Still could not copy.")
+        } else {
+            Some("Purge could not copy the text.")
+        };
+    }
+
     pub fn reset_modal(&mut self) {
+        self.copy_warning = None;
         self.modal = SmoothScroll::new();
         self.modal_area = Rect::default();
         self.modal_height = 0.0;
@@ -204,6 +229,14 @@ fn field(
         label,
         true,
     );
+    let area = Rect::new(r.x + 10.0, r.y + 1.0, r.w - 20.0, r.h - 2.0);
+    let text = FieldHit {
+        area,
+        face: Face::Ui,
+        size: 13.0,
+        scale: ui.p.scale,
+    };
+    edit.key_area = Some(FieldArea::new(r, text));
     let Some(hit) = within(r, viewport) else {
         return;
     };
@@ -213,21 +246,13 @@ fn field(
         pal.field,
         if focused { pal.accent } else { pal.popup_line },
     );
-    let area = Rect::new(r.x + 10.0, r.y + 1.0, r.w - 20.0, r.h - 2.0);
-    edit.area = Some(FieldArea::new(
-        hit,
-        FieldHit {
-            area,
-            face: Face::Ui,
-            size: 13.0,
-            scale: ui.p.scale,
-        },
-    ));
-    edit.field.draw_blinking(
+    edit.area = Some(FieldArea::new(hit, text));
+    let active = focused && ui.cx.focused();
+    let caret_on = edit
+        .field
+        .blink_caret(ui.cx.anim(), (edit.id, "caret"), blink, active);
+    let caret = edit.field.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        (edit.id, "caret"),
-        blink,
         area,
         Face::Ui,
         13.0,
@@ -237,9 +262,12 @@ fn field(
             selection: pal.selection,
             caret: pal.text,
         },
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         label,
         focused,
+        caret_on,
     );
+    edit.ime_caret = within(caret, hit).map(|r| super::client_rect(ui.p, r));
     ui.ring(edit.id, r, 5.0);
 }
 
@@ -1248,7 +1276,31 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
         16.0,
         ui.pal.text,
     );
-    let body_y = y + heading + 12.0;
+    let mut body_y = y + heading + 12.0;
+    let offers_copy = matches!(
+        dialog,
+        Dialog::Preview { .. } | Dialog::ShareScan { .. } | Dialog::Answer(_)
+    ) || matches!(dialog, Dialog::Outbox) && a.entry.is_some();
+    if offers_copy && let Some(message) = v.copy_warning {
+        let h = ui.p.paragraph_wrapped(
+            Face::Ui,
+            13.0,
+            x,
+            body_y,
+            cw,
+            message,
+            ui.pal.text,
+            Wrap::Anywhere,
+        );
+        ui.reg(
+            id("AssistCopyFailed"),
+            Rect::new(x, body_y, cw, h),
+            Role::Live,
+            message,
+            false,
+        );
+        body_y += h + 16.0;
+    }
     let body = Rect::new(x, body_y, cw, (o.footer.y - body_y - 15.0).max(1.0));
     let mut buttons = Vec::new();
     let mut close = text::CLOSE;

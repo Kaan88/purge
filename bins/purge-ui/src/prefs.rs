@@ -5,7 +5,7 @@
 //! A value that is missing or not understood is the default, and a file of a newer version is
 //! read for the keys this build knows; it is never refused, so a settings file can never keep the
 //! window from opening. A file that cannot be read for any other reason (locked, no access) is
-//! left alone: the defaults are used and nothing is written over it this run.
+//! left alone until a later transaction can read it successfully.
 //!
 //! The same file keeps where the window was (`window`, the toolkit's
 //! [`WindowState::to_setting`]): not a choice shown on the Settings page, so it is kept apart from
@@ -20,6 +20,7 @@
 //! window offers anyway, and it reaches the broker only through the typed request fields.
 
 mod assistant_dir;
+pub(crate) mod worker;
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -201,6 +202,67 @@ pub struct Prefs {
     /// (`sort=`, `sort_order=`); `None` until they change it, so the list starts by name.
     pub sort: Option<(crate::model::SortKey, bool)>,
 }
+
+// Effective values may include CLI overrides. Only copy fields the user changed.
+macro_rules! preference_changes {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Default)]
+        pub(crate) struct PrefChanges {
+            $($field: Option<$ty>,)+
+            legacy_theme: Option<ThemeChoice>,
+            legacy_backdrop: Option<OldBackdrop>,
+        }
+
+        impl PrefChanges {
+            pub(crate) fn between(old: &Prefs, new: &Prefs) -> Self {
+                // Adding a preference requires adding its change here too.
+                let Prefs { $($field: _,)+ } = old;
+                Self {
+                    $($field: (old.$field != new.$field).then_some(new.$field),)+
+                    legacy_theme: new.kept.theme.filter(|_| {
+                        old.theme != new.theme && new.theme == ThemeChoice::Bold
+                    }),
+                    legacy_backdrop: new.kept.backdrop.filter(|_| !old.backdrop && new.backdrop),
+                }
+            }
+
+            pub(crate) fn apply(self, prefs: &mut Prefs) {
+                $(if let Some(value) = self.$field {
+                    prefs.$field = value;
+                })+
+                // An earlier save can omit these values while the feature is off.
+                prefs.kept.theme = prefs.kept.theme.or(self.legacy_theme);
+                prefs.kept.backdrop = prefs.kept.backdrop.or(self.legacy_backdrop);
+            }
+
+            fn extend(&mut self, newer: Self) {
+                if newer.theme.is_some() {
+                    self.legacy_theme = newer.legacy_theme;
+                }
+                if newer.backdrop.is_some() {
+                    self.legacy_backdrop = newer.legacy_backdrop;
+                }
+                $(self.$field = newer.$field.or(self.$field);)+
+            }
+        }
+    };
+}
+
+preference_changes!(
+    theme: ThemeChoice,
+    preset: Preset,
+    backdrop: bool,
+    sidebar_icons: Option<bool>,
+    kept: Kept,
+    records_bar_seen: bool,
+    prefer_quiet: bool,
+    restore_point: RestorePoint,
+    after_uninstall: AfterUninstall,
+    show_weak: bool,
+    other_profiles: bool,
+    watch: bool,
+    sort: Option<(crate::model::SortKey, bool)>,
+);
 
 impl Default for Prefs {
     fn default() -> Prefs {
@@ -428,7 +490,8 @@ pub struct Store {
     path: Option<PathBuf>,
     assistant: Arc<Mutex<Option<Arc<AssistantRoot>>>>,
     writable: bool,
-    /// The window's place, as read and as last saved: written with every save.
+    assistant_blocked: bool,
+    /// The window's place at startup.
     window: Option<WindowState>,
 }
 
@@ -440,6 +503,28 @@ pub(crate) fn recent_search_text(text: &str) -> &str {
         Some((end, _)) => &text[..end],
         None => text,
     }
+}
+
+pub(crate) enum RecentSearch {
+    Remember(String),
+    Clear,
+}
+
+pub(crate) fn remember_recent(searches: &mut Vec<String>, query: String) {
+    searches.retain(|s| !purge_rpc::casefold::eq_ignore_case(s, &query));
+    searches.insert(0, query);
+    searches.truncate(RECENT_SEARCH_LIMIT);
+}
+
+fn parse_recent(text: Option<String>) -> Vec<String> {
+    let mut searches = text
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default();
+    searches.truncate(RECENT_SEARCH_LIMIT);
+    for search in &mut searches {
+        search.truncate(recent_search_text(search).len());
+    }
+    searches
 }
 
 const ASSISTANT_FILE: &str = "assistant-settings.json";
@@ -778,44 +863,32 @@ impl std::error::Error for InvalidAssistantSettings {}
 
 impl Store {
     pub fn load_recent_searches(&self) -> Vec<String> {
-        self.path
-            .as_ref()
-            .and_then(|path| {
-                settings::read_patiently(&path.with_file_name("recent-searches.json"))
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-            .map(|mut searches| {
-                searches.truncate(RECENT_SEARCH_LIMIT);
-                for search in &mut searches {
-                    search.truncate(recent_search_text(search).len());
-                }
-                searches
-            })
-            .unwrap_or_default()
+        self.read_recent_searches().unwrap_or_default()
     }
 
-    pub fn save_recent_searches(&self, searches: &[String]) -> bool {
-        let Some(path) = self.writable_path() else {
-            return false;
-        };
-        let path = path.with_file_name("recent-searches.json");
-        let searches: Vec<&str> = searches
-            .iter()
-            .take(RECENT_SEARCH_LIMIT)
-            .map(|search| recent_search_text(search))
-            .collect();
-        match settings::read_patiently(&path).and_then(|_| {
-            let text = serde_json::to_string(&searches).map_err(std::io::Error::other)?;
-            settings::write_atomic(&path, &text)
-        }) {
-            Ok(()) => true,
-            Err(e) => {
-                eprintln!("Purge: {} could not be saved ({e})", path.display());
-                false
+    fn read_recent_searches(&self) -> io::Result<Vec<String>> {
+        let path = self.path.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        settings::read_patiently(&path.with_file_name("recent-searches.json")).map(parse_recent)
+    }
+
+    fn change_recent_searches(&self, change: RecentSearch) -> io::Result<Vec<String>> {
+        self.with_write_lock(|path| {
+            let path = path.with_file_name("recent-searches.json");
+            let mut searches = parse_recent(settings::read_patiently(&path)?);
+            match change {
+                RecentSearch::Remember(query) => {
+                    let query = recent_search_text(query.trim()).trim_end();
+                    if query.is_empty() || searches.first().is_some_and(|first| first == query) {
+                        return Ok(searches);
+                    }
+                    remember_recent(&mut searches, query.to_owned());
+                }
+                RecentSearch::Clear => searches.clear(),
             }
-        }
+            let text = serde_json::to_string(&searches).map_err(io::Error::other)?;
+            settings::write_atomic(&path, &text)?;
+            Ok(searches)
+        })
     }
 
     #[cfg(test)]
@@ -840,7 +913,7 @@ impl Store {
                 .path
                 .as_deref()
                 .and_then(Path::parent)
-                .filter(|_| self.writable)
+                .filter(|_| !self.assistant_blocked)
                 .ok_or_else(|| AssistantFolderUnavailable::Access.error())?;
             std::fs::create_dir_all(path)?;
             AssistantRoot::open(path)
@@ -877,27 +950,9 @@ impl Store {
         let root = self.assistant_directory()?;
         root.check_current()?;
         let lock = root.dir.lock_file("assistant-settings.lock")?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let result = if exclusive {
-                lock.try_lock()
-            } else {
-                lock.try_lock_shared()
-            };
-            match result {
-                Ok(()) => {
-                    root.check_current()?;
-                    return Ok(AssistantLease { root, _lock: lock });
-                }
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            }
-        }
+        lock_for(&lock, exclusive, timeout)?;
+        root.check_current()?;
+        Ok(AssistantLease { root, _lock: lock })
     }
 
     #[cfg(test)]
@@ -916,6 +971,7 @@ impl Store {
             path: settings::data_dir("Purge").map(|d| d.join("ui-settings.ini")),
             assistant: Arc::default(),
             writable: true,
+            assistant_blocked: false,
             window: None,
         }
     }
@@ -926,6 +982,7 @@ impl Store {
             path: None,
             assistant: Arc::default(),
             writable: false,
+            assistant_blocked: false,
             window: None,
         }
     }
@@ -937,12 +994,12 @@ impl Store {
             path: Some(path),
             assistant: Arc::default(),
             writable: true,
+            assistant_blocked: false,
             window: None,
         }
     }
 
-    /// The settings, or the defaults. A file that exists but cannot be read is not written
-    /// over later.
+    /// The settings, or the defaults. Every save reads the file again.
     pub fn load(&mut self) -> Prefs {
         let Some(path) = &self.path else {
             return Prefs::default();
@@ -958,61 +1015,68 @@ impl Store {
                     "Purge: {} could not be read ({e}); the defaults are used",
                     path.display()
                 );
-                self.writable = false;
+                // Keep the Assistant's existing startup guard independent of settings retries.
+                self.assistant_blocked = true;
                 Prefs::default()
             }
         }
     }
 
-    /// Writes the settings `p`. The window's place is the file's as it is now, when it has
-    /// one: another Purge window may have saved its place since this one read the file, and a
-    /// change of a setting here must not put an older place back. A failure is said on stderr
-    /// and changes nothing else: the window goes on with what was chosen.
-    ///
-    /// A file that is there but cannot be read is not written over (review S3): it may hold
-    /// what another window saved. Nothing more is written this run either, so a slider drag
-    /// does not wait out the two-second patient read on every step.
-    pub fn save(&mut self, p: &Prefs) {
-        let Some(path) = self.writable_path() else {
-            return;
-        };
-        match settings::read_patiently(&path) {
-            Ok(Some(text)) => {
-                if let Some(theirs) = window_of(&text) {
-                    self.window = Some(theirs);
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!(
-                    "Purge: {} could not be read ({e}); the settings are not saved this run",
-                    path.display()
-                );
-                self.writable = false;
-                return;
-            }
-        }
-        write(&path, &p.text_with(self.window.as_ref()));
+    /// Apply explicit edits to the latest settings while holding the lock across replacement.
+    pub(crate) fn save(&self, changes: PrefChanges) -> io::Result<()> {
+        self.update_settings(|text| {
+            let mut prefs = text.map_or_else(Prefs::default, Prefs::parse);
+            changes.apply(&mut prefs);
+            prefs.text_with(text.and_then(window_of).as_ref())
+        })
     }
 
-    /// The file, when it may be written and its folder is there.
-    fn writable_path(&self) -> Option<PathBuf> {
-        let (Some(path), true) = (&self.path, self.writable) else {
-            return None;
-        };
-        if let Some(dir) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(dir)
-        {
-            eprintln!("Purge: {} could not be made ({e})", dir.display());
-            return None;
+    fn update_settings(&self, update: impl FnOnce(Option<&str>) -> String) -> io::Result<()> {
+        self.with_write_lock(|path| {
+            let latest = settings::read_patiently(path)?;
+            settings::write_atomic(path, &update(latest.as_deref()))
+        })
+    }
+
+    fn with_write_lock<T>(&self, work: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        let path = self.path.as_deref().ok_or(io::ErrorKind::NotFound)?;
+        // Lock the sidecar, which stays in place when the settings file is replaced.
+        let lock = path.with_extension("ini.lock");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
         }
-        Some(path.clone())
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock)?;
+        lock_for(&lock, true, SETTINGS_LOCK_TIMEOUT)?;
+        work(path)
     }
 }
 
-fn write(path: &std::path::Path, text: &str) {
-    if let Err(e) = settings::write_atomic(path, text) {
-        eprintln!("Purge: {} could not be written ({e})", path.display());
+const SETTINGS_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn lock_for(lock: &std::fs::File, exclusive: bool, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let result = if exclusive {
+            lock.try_lock()
+        } else {
+            lock.try_lock_shared()
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
     }
 }
 
@@ -1056,27 +1120,12 @@ impl Store {
     /// its settings are kept as they are now, so another Purge window's later change is not
     /// written over with this one's older settings. `p` (this run's file settings) is written
     /// only when there is no file yet; a file that cannot be read is left alone.
-    pub fn save_window(&mut self, p: &Prefs, state: WindowState) {
-        let Some(path) = self.writable_path() else {
-            self.window = Some(state);
-            return;
-        };
-        let text = match settings::read_patiently(&path) {
-            // A damaged file (no `[purge-ui]` header: cut short, emptied, written by something
-            // else) is written whole, so place saves heal it (review N3).
-            Ok(Some(text)) if has_section(&text) => with_window(&text, &state),
-            Ok(_) => p.text_with(Some(&state)),
-            Err(e) => {
-                eprintln!(
-                    "Purge: {} could not be read ({e}); the window's place is not saved",
-                    path.display()
-                );
-                self.window = Some(state);
-                return;
-            }
-        };
-        self.window = Some(state);
-        write(&path, &text);
+    fn save_window(&self, p: &Prefs, state: WindowState) -> io::Result<()> {
+        self.update_settings(|text| match text {
+            // A damaged file (no section header) is healed on a placement save.
+            Some(text) if has_section(text) => with_window(text, &state),
+            _ => p.text_with(Some(&state)),
+        })
     }
 }
 
@@ -1110,16 +1159,39 @@ mod tests {
     }
 
     #[test]
-    fn recent_search_save_replaces_and_clears_the_file() {
-        let (store, dir) = recent_search_store("save");
-        let path = dir.join("recent-searches.json");
-        let searches = ["git", "docker"].map(str::to_owned);
-        assert!(store.save_recent_searches(&searches));
-        assert_eq!(store.load_recent_searches(), searches);
-        assert!(store.save_recent_searches(&[]));
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "[]");
-        assert!(store.load_recent_searches().is_empty());
-        assert!(!Store::none().save_recent_searches(&[]));
+    fn clearing_history_in_one_window_survives_a_search_in_another() {
+        let (a, dir) = recent_search_store("clear-across-windows");
+        let path = dir.join("ui-settings.ini");
+        a.change_recent_searches(RecentSearch::Remember("git".into()))
+            .unwrap();
+        let b = Store::at(path.clone());
+        assert_eq!(a.load_recent_searches(), ["git"]);
+        assert_eq!(b.load_recent_searches(), ["git"]);
+
+        assert!(
+            a.change_recent_searches(RecentSearch::Clear)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("recent-searches.json")).unwrap(),
+            "[]"
+        );
+        assert!(
+            b.read_recent_searches().unwrap().is_empty(),
+            "refresh on opening"
+        );
+        assert_eq!(
+            b.change_recent_searches(RecentSearch::Remember("docker".into()))
+                .unwrap(),
+            ["docker"]
+        );
+        assert_eq!(Store::at(path).load_recent_searches(), ["docker"]);
+        assert!(
+            Store::none()
+                .change_recent_searches(RecentSearch::Clear)
+                .is_err()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1129,7 +1201,9 @@ mod tests {
         let path = dir.join("recent-searches.json");
         std::fs::write(path, r#"["git", "#).unwrap();
         assert!(store.load_recent_searches().is_empty());
-        assert!(store.save_recent_searches(&["history".into()]));
+        store
+            .change_recent_searches(RecentSearch::Remember("history".into()))
+            .unwrap();
         assert_eq!(store.load_recent_searches(), ["history"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1532,6 +1606,50 @@ theme=dark
     }
 
     #[test]
+    fn separate_disables_and_reenables_keep_the_older_build_values() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[purge-ui]\nversion=1\ndesign=bold\ntheme=dark\nbackdrop=acrylic\n",
+        )
+        .unwrap();
+        let mut store = Store::at(path.clone());
+        let original = store.load();
+        let off = Prefs {
+            backdrop: false,
+            ..original
+        };
+        store.save(PrefChanges::between(&original, &off)).unwrap();
+        let (_, _, old) = older_build_round_trip(&std::fs::read_to_string(&path).unwrap());
+        assert!(old.contains("backdrop=off\n"));
+        store.save(PrefChanges::between(&off, &original)).unwrap();
+        let reenabled = std::fs::read_to_string(&path).unwrap();
+        // The older reader defaults to Acrylic, so also verify the file carries it explicitly.
+        assert!(reenabled.contains("backdrop=acrylic\n"), "{reenabled}");
+        let (_, _, old) = older_build_round_trip(&reenabled);
+        assert!(old.contains("backdrop=acrylic\n"), "{old}");
+        let standard = Prefs {
+            theme: ThemeChoice::Light,
+            ..original
+        };
+        store
+            .save(PrefChanges::between(&original, &standard))
+            .unwrap();
+        let (design, theme, _) = older_build_round_trip(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            (design, theme),
+            (Design::Standard, Some(ThemeChoice::Light))
+        );
+        store
+            .save(PrefChanges::between(&standard, &original))
+            .unwrap();
+        let (design, theme, _) = older_build_round_trip(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!((design, theme), (Design::Bold, Some(ThemeChoice::Dark)));
+    }
+
+    #[test]
     fn saved_and_loaded_from_a_file() {
         let dir = std::env::temp_dir().join(format!("purge-ui-prefs-{}", std::process::id()));
         let path = dir.join("sub").join("ui-settings.ini");
@@ -1541,7 +1659,9 @@ theme=dark
             theme: ThemeChoice::Dark,
             ..Prefs::default()
         };
-        store.save(&p);
+        store
+            .save(PrefChanges::between(&Prefs::default(), &p))
+            .unwrap();
         assert_eq!(Store::at(path).load(), p);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1599,11 +1719,13 @@ theme=dark
             preset: Preset::Rose,
             ..Prefs::default()
         };
-        store.save_window(&p, state());
+        store.save_window(&p, state()).unwrap();
         let mut again = Store::at(path.clone());
         assert_eq!(again.load(), p);
         assert_eq!(again.window(), Some(state()));
-        again.save(&Prefs::default());
+        again
+            .save(PrefChanges::between(&p, &Prefs::default()))
+            .unwrap();
         let mut third = Store::at(path);
         assert_eq!(third.load(), Prefs::default());
         assert_eq!(third.window(), Some(state()), "kept by a prefs save");
@@ -1682,12 +1804,16 @@ theme=dark
         ];
         let dir = std::env::temp_dir().join(format!("purge-ui-start-{}", std::process::id()));
         let path = dir.join("ui-settings.ini");
+        std::fs::create_dir_all(&dir).unwrap();
         for (prefs, line) in cases {
             let text = prefs.text();
             assert!(text.contains(line), "{line}: {text}");
             assert!(!text.lines().any(|line| line.starts_with("watch=")));
             assert_eq!(Prefs::parse(&text), prefs, "{line}");
-            Store::at(path.clone()).save(&prefs);
+            std::fs::write(&path, Prefs::default().text()).unwrap();
+            Store::at(path.clone())
+                .save(PrefChanges::between(&Prefs::default(), &prefs))
+                .unwrap();
             assert_eq!(Store::at(path.clone()).load(), prefs, "{line}");
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -1796,65 +1922,118 @@ theme=dark
 
     #[test]
     fn two_windows_on_one_file_keep_each_others_changes() {
-        let dir = std::env::temp_dir().join(format!("purge-ui-two-{}", std::process::id()));
-        let path = dir.join("ui-settings.ini");
-        let _ = std::fs::remove_dir_all(&dir);
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
         let mut a = Store::at(path.clone());
         let mut b = Store::at(path.clone());
         let a_prefs = a.load();
-        b.load();
-        // B changes a setting; then A closes and saves its place with its older settings.
-        let b_prefs = Prefs {
+        let b_prefs = b.load();
+
+        let b_change = Prefs {
             preset: Preset::Teal,
-            ..Prefs::default()
-        };
-        b.save(&b_prefs);
-        a.save_window(&a_prefs, state());
-        let mut read = Store::at(path.clone());
-        assert_eq!(read.load(), b_prefs, "A's place save kept B's setting");
-        assert_eq!(read.window(), Some(state()));
-        // B moves and saves its place; then A changes a setting: B's place stays.
-        b.save_window(&b_prefs, other_state());
-        let a_change = Prefs {
-            theme: ThemeChoice::Light,
             ..b_prefs
         };
-        a.save(&a_change);
+        b.save(PrefChanges::between(&b_prefs, &b_change)).unwrap();
+        a.save_window(&a_prefs, state()).unwrap();
         let mut read = Store::at(path.clone());
-        assert_eq!(read.load(), a_change);
+        assert_eq!(read.load(), b_change, "A’s place save kept B’s setting");
+        assert_eq!(read.window(), Some(state()));
+
+        b.save_window(&b_change, other_state()).unwrap();
+        let a_effective = Prefs {
+            backdrop: true,
+            ..a_prefs
+        }; // Temporary --backdrop override.
+        let a_change = Prefs {
+            theme: ThemeChoice::Light,
+            ..a_effective
+        };
+        a.save(PrefChanges::between(&a_effective, &a_change))
+            .unwrap();
+        let mut read = Store::at(path.clone());
         assert_eq!(
-            read.window(),
-            Some(other_state()),
-            "A's prefs save kept B's place"
+            read.load(),
+            Prefs {
+                theme: ThemeChoice::Light,
+                ..b_change
+            }
         );
+        assert_eq!(read.window(), Some(other_state()));
+
+        let b_later = Prefs {
+            theme: ThemeChoice::Dark,
+            sort: Some((crate::model::SortKey::Size, true)),
+            records_bar_seen: true,
+            ..b_change
+        };
+        b.save(PrefChanges::between(&b_change, &b_later)).unwrap();
+        assert_eq!(
+            Store::at(path.clone()).load(),
+            b_later,
+            "last explicit theme wins"
+        );
+
         // A key this build does not know survives a place save.
         let text = std::fs::read_to_string(&path).unwrap() + "later_key=7\n";
         std::fs::write(&path, text).unwrap();
-        a.save_window(&a_change, state());
+        a.save_window(&a_prefs, state()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("later_key=7\n"), "{text}");
         assert_eq!(text.matches("window=").count(), 1, "{text}");
         assert_eq!(window_of(&text), Some(state()));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_file_that_cannot_be_read_is_not_written_over() {
-        // A folder where the file should be: every read fails, as for a locked file.
-        let dir = std::env::temp_dir().join(format!("purge-ui-unread-{}", std::process::id()));
-        let path = dir.join("ui-settings.ini");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(path.join("inside")).unwrap();
-        let mut store = Store::at(path.clone());
-        store.save(&Prefs::default());
-        assert!(!store.writable, "no more saves this run");
-        assert!(path.join("inside").is_dir(), "left alone");
-        assert!(!dir.join("ui-settings.ini.tmp").exists(), "not even tried");
-        // The next save (a slider's next step) returns at once.
-        let began = std::time::Instant::now();
-        store.save(&Prefs::default());
-        assert!(began.elapsed() < std::time::Duration::from_millis(500));
-        let _ = std::fs::remove_dir_all(dir);
+    fn overlapping_preference_and_placement_writes_use_the_latest_file() {
+        use std::sync::mpsc;
+
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        let mut a = Store::at(path.clone());
+        let mut b = Store::at(path.clone());
+        let a_prefs = a.load();
+        let b_prefs = b.load();
+        let (read, at_read) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (started, at_start) = mpsc::channel();
+        let (done, at_done) = mpsc::channel();
+        let first = std::thread::spawn(move || {
+            a.update_settings(|text| {
+                read.send(()).unwrap();
+                wait.recv().unwrap();
+                let mut prefs = text.map_or_else(Prefs::default, Prefs::parse);
+                prefs.prefer_quiet = false;
+                prefs.text()
+            })
+            .unwrap();
+        });
+        at_read.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            b.save_window(&b_prefs, other_state()).unwrap();
+            let changed = Prefs {
+                preset: Preset::Teal,
+                ..b_prefs
+            };
+            b.save(PrefChanges::between(&b_prefs, &changed)).unwrap();
+            done.send(()).unwrap();
+        });
+        at_start.recv_timeout(Duration::from_secs(5)).unwrap();
+        let while_first_is_held = at_done.recv_timeout(Duration::from_millis(250));
+        resume.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        let mut fresh = Store::at(path);
+        assert_eq!(
+            fresh.load(),
+            Prefs {
+                prefer_quiet: false,
+                preset: Preset::Teal,
+                ..a_prefs
+            }
+        );
+        assert_eq!(fresh.window(), Some(other_state()));
+        assert_eq!(while_first_is_held, Err(mpsc::RecvTimeoutError::Timeout));
     }
 
     #[test]
@@ -1869,8 +2048,8 @@ theme=dark
         };
         for damaged in ["", "garbage \u{0}\n", "design=standard\nwindow=garbage\n"] {
             std::fs::write(&path, damaged).unwrap();
-            let mut store = Store::at(path.clone());
-            store.save_window(&p, state());
+            let store = Store::at(path.clone());
+            store.save_window(&p, state()).unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(
                 text.starts_with("[purge-ui]\nversion=2\n"),
@@ -1883,7 +2062,9 @@ theme=dark
         }
         // A whole file keeps its other lines through a place save, as before.
         std::fs::write(&path, p.text() + "later_key=7\n").unwrap();
-        Store::at(path.clone()).save_window(&Prefs::default(), state());
+        Store::at(path.clone())
+            .save_window(&Prefs::default(), state())
+            .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("later_key=7\n"), "{text}");
         assert!(text.contains("colour=amber\n"), "{text}");
@@ -1894,6 +2075,6 @@ theme=dark
     fn no_store_saves_nothing() {
         let mut s = Store::none();
         assert_eq!(s.load(), Prefs::default());
-        s.save(&Prefs::default());
+        assert!(worker::Worker::start(s).is_none());
     }
 }
