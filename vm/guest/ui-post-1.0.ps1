@@ -319,9 +319,11 @@ try {
             $r = $win.Current.BoundingRectangle
             $record.bounds = @{ x = $r.X; y = $r.Y; width = $r.Width; height = $r.Height }
             $record.texts = @(Get-E2eTexts $win)
-            $marker = @{ Programs = 'PageTitle'; Uninstall = 'QueueTitle'; History = 'CheckInterrupted'; Settings = 'SettingsSection_1' }
-            $record.page_marker = Get-E2eName (Find-E2eById $win $marker[$page])
-            if ($record.window_dpi -ne (96 * $percent / 100) -or -not $record.page_marker) {
+            $marker = @{ Programs = 'ProgramList'; Uninstall = 'GoPrograms'; History = 'CheckInterrupted'; Settings = 'SettingsSection_1' }
+            $pageControl = Find-E2eById $win $marker[$page]
+            $record.page_marker = Get-E2eName $pageControl
+            $record.page_marker_id = $marker[$page]
+            if ($record.window_dpi -ne (96 * $percent / 100) -or -not $pageControl) {
                 throw "The $page page or its requested DPI was not observed"
             }
         }
