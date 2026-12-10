@@ -8057,6 +8057,49 @@ fn settings_steps() -> Vec<Step> {
                 ] {
                     has(app, name)?;
                 }
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let tree = tree.end(focus);
+                for (name, detail) in [
+                    (
+                        "ConfirmEach",
+                        "Always on: nothing reaches the uninstaller without the confirmation.",
+                    ),
+                    (
+                        "PrefRestorePoint",
+                        "Where the confirmation's restore-point choice starts. A forced removal and a program removed outside Purge have no choice of their own: \"Always\" applies to them, \"Off\" does not.",
+                    ),
+                    (
+                        "PrefWeakSwitch",
+                        "Whether a leftover list starts with the weak matches shown. They are never ticked for you.",
+                    ),
+                ] {
+                    let node = tree
+                        .nodes
+                        .iter()
+                        .find(|(i, _)| *i == a11y::id(name))
+                        .map(|(_, node)| node)
+                        .ok_or_else(|| format!("missing UIA node {name}"))?;
+                    want(
+                        node.description() == Some(detail),
+                        format!("{name} description: {:?}", node.description()),
+                    )?;
+                    if name == "ConfirmEach" {
+                        want(
+                            node.value().is_some_and(|s| s.contains("Always required")),
+                            "locked value is announced",
+                        )?;
+                        want(
+                            !node.supports_action(accesskit::Action::Click),
+                            "locked value cannot toggle",
+                        )?;
+                        want(
+                            !app.ctl(id(name)).unwrap().focusable,
+                            "locked value is skipped by Tab",
+                        )?;
+                    }
+                }
                 // While the broker does not serve other profiles the row is absent.
                 want(
                     app.ctl(id("PrefOtherProfilesSwitch")).is_some()
@@ -8074,6 +8117,26 @@ fn settings_steps() -> Vec<Step> {
                 Ok("the rows, at their defaults".to_string())
             },
             settle: 700,
+            early: false,
+        },
+        Step {
+            name: "prefs-confirm-skipped-by-tab",
+            act: |app, cx| {
+                let before = app.view.page_scroll.target();
+                let seen = tab_round(app, cx, false);
+                let v = &mut app.view;
+                v.page_scroll.jump_to(before, v.page_content, v.page_area.h);
+                app.note = format!(
+                    "{}|{}",
+                    seen.contains(&id("ConfirmEach")),
+                    seen.contains(&id("PrefQuietSwitch"))
+                );
+            },
+            check: |app| {
+                want(app.note == "false|true", format!("Tab cycle: {}", app.note))?;
+                Ok("Tab skips the required confirmation value".into())
+            },
+            settle: 300,
             early: false,
         },
         Step {
@@ -9287,6 +9350,85 @@ fn assist_steps() -> Vec<Step> {
             },
             settle: 650,
             early: true,
+        },
+        Step {
+            name: "assist-model-uia-expand-collapse",
+            act: |app, cx| {
+                let node = a11y::id(&crate::screens::assist::MODEL.author());
+                let before = app.view.assist.model_combo.text().to_string();
+                let mut states = Vec::new();
+                let mut published = Vec::new();
+                for action in [
+                    accesskit::Action::Expand,
+                    accesskit::Action::Expand,
+                    accesskit::Action::Collapse,
+                    accesskit::Action::Collapse,
+                ] {
+                    app.event(
+                        cx,
+                        Event::Action(accesskit::ActionRequest {
+                            action,
+                            target_tree: accesskit::TreeId::ROOT,
+                            target_node: node,
+                            data: None,
+                        }),
+                    );
+                    states.push(app.view.assist.model_combo.is_open());
+                    let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                    tree.begin();
+                    let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                    let tree = tree.end(focus);
+                    published.push(
+                        tree.nodes
+                            .iter()
+                            .find(|(id, _)| *id == node)
+                            .and_then(|(_, node)| node.is_expanded()),
+                    );
+                }
+                let previous_dialog = app.model.assist.dialog.take();
+                app.model.assist.dialog = Some(crate::link::assist::Dialog::Outbox);
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Expand,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: node,
+                        data: None,
+                    }),
+                );
+                let blocked = !app.view.assist.model_combo.is_open();
+                app.model.assist.dialog = previous_dialog;
+                app.model.assist.saving = true;
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Expand,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: node,
+                        data: None,
+                    }),
+                );
+                let blocked_saving = !app.view.assist.model_combo.is_open();
+                app.model.assist.saving = false;
+                app.note = format!(
+                    "{:?}|{:?}|{}|{}|{}",
+                    states,
+                    published,
+                    app.view.assist.model_combo.text() == before,
+                    blocked,
+                    blocked_saving
+                );
+            },
+            check: |app| {
+                want(
+                    app.note
+                        == "[true, true, false, false]|[Some(true), Some(true), Some(false), Some(false)]|true|true|true",
+                    format!("UIA model states: {}", app.note),
+                )?;
+                Ok(app.note.clone())
+            },
+            settle: 300,
+            early: false,
         },
         Step {
             name: "assist-model-picker",

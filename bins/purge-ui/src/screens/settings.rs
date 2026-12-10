@@ -63,7 +63,7 @@ enum Control {
     /// M4-SETTINGS: a switch, and its position.
     Switch(Id, bool),
     /// A switch the user cannot turn: what it says is a fact of this version.
-    Locked(Id, bool),
+    Locked(Id),
     Button(Id, &'static str),
     /// Lines of text under the title instead of a control.
     Facts(&'static [&'static str]),
@@ -196,7 +196,8 @@ fn control_room(ui: &mut Ui, row: &Row, w: f32) -> f32 {
 fn control_w(ui: &mut Ui, row: &Row, w: f32) -> f32 {
     match &row.control {
         Control::Dropdown(_) => DD_W.min(w * 0.4),
-        Control::Locked(..) | Control::Switch(..) => TOGGLE_W,
+        Control::Locked(..) => ui.p.measure(Face::Ui, 13.0, "Always required"),
+        Control::Switch(..) => TOGGLE_W,
         Control::Button(_, label) => ui.button_w(label, None),
         Control::Segments(_, labels, _) => segments::switch_width(ui.p, labels).min(w * 0.55),
         Control::Swatches => swatches_w(),
@@ -854,7 +855,7 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
         row(
             "Ask before every uninstall",
             "Always on: nothing reaches the uninstaller without the confirmation.",
-            Control::Locked(id("ConfirmEach"), true),
+            Control::Locked(id("ConfirmEach")),
         ),
         row(
             "Prefer quiet uninstall",
@@ -1112,9 +1113,23 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
                 _ => &v.dds.pref_restore,
             };
             ui.dropdown(*did, field, dd, row.title);
+            ui.describe(&row.detail);
         }
-        Control::Switch(sid, on) | Control::Locked(sid, on) => {
+        Control::Switch(sid, on) => {
             ui.switch(*sid, cx, r.cy(), *on, row.title);
+            ui.describe(&row.detail);
+        }
+        Control::Locked(sid) => {
+            let value = "Always required";
+            ui.p.text(Face::Ui, 13.0, cx, r.cy(), value, pal.muted, control_w);
+            ui.reg(
+                *sid,
+                r,
+                Role::Text,
+                &format!("{}: {value}", row.title),
+                false,
+            );
+            ui.describe(&row.detail);
         }
         Control::Button(bid, label) => {
             let b = Rect::new(cx, r.cy() - BUTTON_H / 2.0, control_w, BUTTON_H);

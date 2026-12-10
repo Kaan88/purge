@@ -28,7 +28,7 @@ impl PurgeApp {
                     && self.ctl(Id("AssistantToggle", 0)).is_some()))
     }
 
-    fn assist_fields_live(&self) -> bool {
+    pub(super) fn assist_fields_live(&self) -> bool {
         matches!(self.model.assist.dialog, Some(Dialog::ProviderPicker))
             && !self.model.flow.dialog_open()
             || !self.overlay()
