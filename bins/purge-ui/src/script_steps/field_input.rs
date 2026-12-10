@@ -94,7 +94,7 @@ fn undo_walk(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, control: Id) -> Result<(),
     app.press_key(cx, KeyName::F(10), SHIFT);
     let undo = menu_row(app, "Undo", true)?;
     let disabled_redo = menu_row(app, "Redo", false)?;
-    if control == PROGRAMS {
+    if matches!(control, PROGRAMS | PROMPT | ITEM_PROMPT) {
         app.event(
             cx,
             Event::Action(accesskit::ActionRequest {
@@ -165,6 +165,29 @@ fn preedit_enter(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, control: Id) -> Result
     )
 }
 
+fn preedit_escape(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, control: Id) -> Result<(), String> {
+    let original = text(app, control).to_owned();
+    app.focus.focus(control);
+    app.focus.pointer_used();
+    start_preedit(app, cx);
+    app.press_key(cx, KeyName::Escape, NONE);
+    let still_composing = app.view.assist.prompt(control).field.preedit().is_some();
+    let ring_unchanged = !app.focus.ring_visible(control);
+    app.event(cx, Event::Preedit(None));
+    focus_is(app, control)?;
+    equals(app, control, &original)?;
+    want(
+        still_composing
+            && app.view.assist.prompt(control).field.preedit().is_none()
+            && app.model.assist.dialog.is_none(),
+        "Escape must leave the draft alone and let the IME cancel the composition",
+    )?;
+    want(
+        ring_unchanged,
+        "the IME's Escape must preserve pointer focus styling",
+    )
+}
+
 fn record(app: &mut PurgeApp, result: Result<(), String>) {
     app.note = result.err().unwrap_or_default();
 }
@@ -186,7 +209,11 @@ macro_rules! undo_step {
 undo_step!(title, TITLE);
 undo_step!(folder, FOLDER);
 undo_step!(provider, PICKER);
-undo_step!(item_prompt, ITEM_PROMPT);
+pub(super) fn item_prompt(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    let result =
+        undo_walk(app, cx, ITEM_PROMPT).and_then(|()| preedit_escape(app, cx, ITEM_PROMPT));
+    record(app, result);
+}
 
 pub(super) fn provider_preedit(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
     let result = (|| {
@@ -274,6 +301,7 @@ pub(super) fn prompt(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
         undo_walk(app, cx, PROMPT)?;
         replace(app, cx, "a question");
         preedit_enter(app, cx, PROMPT)?;
+        preedit_escape(app, cx, PROMPT)?;
         app.press_key(cx, KeyName::Char('z'), CTRL);
         Ok(())
     })();
@@ -490,16 +518,24 @@ pub(super) fn service_scroll_out<const ADDRESS_FIELD: bool>(
     cx: &mut Cx<'_, ()>,
 ) {
     let (control, _, _) = service_value::<ADDRESS_FIELD>();
+    scroll_editor_out(app, cx, control, !ADDRESS_FIELD);
+}
+
+fn scroll_editor_out(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, control: Id, whole_card: bool) {
     app.focus.focus(control);
     app.press_key(cx, KeyName::Char('a'), CTRL);
     start_preedit(app, cx);
     app.note = app.view.page_scroll.target().to_string();
     let field = app.ctl(control).expect("the service field is drawn");
     let target = field.scroll_targets[0].expect("the service field belongs to Settings");
-    let below = target.offset + field.layout_rect.bottom() - target.view.y + 12.0;
+    let offset = if whole_card {
+        0.0
+    } else {
+        target.offset + field.layout_rect.bottom() - target.view.y + 12.0
+    };
     app.view
         .page_scroll
-        .jump_to(below, target.content, target.view.h);
+        .jump_to(offset, target.content, target.view.h);
     app.view.page_dirty = true;
 }
 
@@ -507,6 +543,9 @@ pub(super) fn service_out_of_view<const ADDRESS_FIELD: bool>(
     app: &PurgeApp,
 ) -> Result<String, String> {
     let (control, _, _) = service_value::<ADDRESS_FIELD>();
+    if !ADDRESS_FIELD {
+        assistant_card_below_view(app)?;
+    }
     focus_is(app, control)?;
     want(
         app.view
@@ -528,10 +567,60 @@ pub(super) fn service_commit_hidden<const ADDRESS_FIELD: bool>(
     cx: &mut Cx<'_, ()>,
 ) {
     let (_, _, committed) = service_value::<ADDRESS_FIELD>();
+    commit_and_return(app, cx, committed);
+}
+
+fn commit_and_return(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, committed: &str) {
     let offset: f64 = app.note.parse().expect("saved settings scroll position");
-    app.event(cx, Event::Text(committed.to_string()));
+    if app.script_ime_focus.is_some() {
+        app.event(cx, Event::Text(committed.to_string()));
+    }
     app.view.page_scroll.jump_to(offset, 100_000.0, 1.0);
     app.view.page_dirty = true;
+}
+
+fn assistant_card_below_view(app: &PurgeApp) -> Result<(), String> {
+    let title = app
+        .ctl(id("CardAssistant"))
+        .ok_or("the off-screen Assistant card was not declared")?;
+    want(
+        app.view.page_scroll.target() == 0.0
+            && title.layout_rect.y > app.view.page_area.bottom() + 32.0,
+        "the Assistant card must be entirely below the Settings viewport",
+    )
+}
+
+const COMPOSED_MODEL: &str = "composed-model";
+
+pub(super) fn model_scroll_out(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    scroll_editor_out(app, cx, MODEL, true);
+}
+
+pub(super) fn model_out_of_view(app: &PurgeApp) -> Result<String, String> {
+    assistant_card_below_view(app)?;
+    focus_is(app, MODEL)?;
+    want(
+        app.view.assist.model_area.h <= 0.0
+            && app.view.assist.model_combo.field().preedit().is_some()
+            && app.script_ime_focus.is_some_and(|caret| caret.h < 0.0),
+        "Model ID must keep composition and IME permission while the card is off-screen",
+    )?;
+    Ok("Model ID is clipped and still owns the composition".into())
+}
+
+pub(super) fn model_commit_hidden(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    commit_and_return(app, cx, COMPOSED_MODEL);
+}
+
+pub(super) fn model_committed(app: &PurgeApp) -> Result<String, String> {
+    equals(app, MODEL, COMPOSED_MODEL)?;
+    caret_inside(app, MODEL)?;
+    Ok("the hidden model field received exactly one replacement".into())
+}
+
+pub(super) fn restore_model(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    app.press_key(cx, KeyName::Char('z'), CTRL);
+    record(app, equals(app, MODEL, ""));
 }
 
 pub(super) fn service_committed<const ADDRESS_FIELD: bool>(

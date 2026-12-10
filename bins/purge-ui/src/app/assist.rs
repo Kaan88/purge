@@ -209,12 +209,16 @@ impl PurgeApp {
             let focused = self.focus.is_focused(control);
             if focused
                 && let Event::Key(key) = event
-                && key.name == Some(KeyName::Enter)
+                && matches!(key.name, Some(KeyName::Enter | KeyName::Escape))
             {
-                if key.mods.alt {
+                // The edit menu takes its keys first. Otherwise composition owns both keys.
+                if !prompt.field.menu_open() && prompt.field.preedit().is_some() {
                     return true;
                 }
-                if !key.mods.shift && !prompt.field.menu_open() && prompt.field.preedit().is_none()
+                if key.name == Some(KeyName::Enter) && key.mods.alt {
+                    return true;
+                }
+                if key.name == Some(KeyName::Enter) && !key.mods.shift && !prompt.field.menu_open()
                 {
                     let action = if control == PROMPT {
                         "AssistSendButton"

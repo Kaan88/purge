@@ -9430,6 +9430,27 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assistant-model-ime-scrolled-out",
+            act: field_input::model_scroll_out,
+            check: field_input::model_out_of_view,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-ime-hidden-commit",
+            act: field_input::model_commit_hidden,
+            check: field_input::model_committed,
+            settle: 450,
+            early: false,
+        },
+        Step {
+            name: "assistant-model-restore-after-ime",
+            act: field_input::restore_model,
+            check: field_input::checked,
+            settle: 250,
+            early: false,
+        },
+        Step {
             name: "assist-model-picker",
             act: |app, cx| {
                 app.click(cx, id("AssistModelBox"));
