@@ -8,7 +8,7 @@ use mdshared_ui::host::{App, Cx, Event};
 use mdshared_ui::keys::KeyName;
 use purge_model::{InstallScope, ProgramId, View};
 use purge_rpc::methods::{ProgramPatch, ProgramRow, ProgramSize};
-use purge_ui_model::programs::{ProgramEntry, ProgramsRequest};
+use purge_ui_model::programs::{EngineState, ProgramEntry, ProgramsRequest};
 
 const A: &str = "Identity Alfa";
 const B: &str = "Identity Bravo";
@@ -20,22 +20,24 @@ fn id(name: &str) -> ProgramId {
     ProgramId::machine(View::K64, name).unwrap()
 }
 
+fn entry(name: &str, command: Option<String>) -> ProgramEntry {
+    let mut entry = ProgramEntry::from_row(&ProgramRow {
+        program_id: id(name),
+        name: name.into(),
+        publisher: None,
+        version: None,
+        scope: InstallScope::Machine,
+        size_bytes: None,
+        install_time: None,
+    });
+    entry.entry.uninstall_string = command;
+    entry
+}
+
 fn inventory(pr: &mut Programs, names: &[&str]) -> Option<u64> {
     let entries = names
         .iter()
-        .map(|&name| {
-            let mut entry = ProgramEntry::from_row(&ProgramRow {
-                program_id: id(name),
-                name: name.into(),
-                publisher: None,
-                version: None,
-                scope: InstallScope::Machine,
-                size_bytes: None,
-                install_time: None,
-            });
-            entry.entry.uninstall_string = Some(format!("{name}-uninstall"));
-            entry
-        })
+        .map(|&name| entry(name, Some(format!("{name}-uninstall"))))
         .collect();
     let generation = pr
         .page
@@ -369,6 +371,126 @@ fn copy_from_other_tab(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), St
     )
 }
 
+fn paint_before_refresh(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
+    ready_list(app);
+    let pr = &mut app.model.programs;
+    pr.restore_sort(SortKey::Name, false);
+    inventory(pr, &[A, B, C]);
+    set_ticks(pr, &[]);
+    pr.sel.reset();
+    pr.inspect(&id(B));
+    app.focus.focus(LIST);
+}
+
+fn refresh_same_indices(app: &mut PurgeApp) -> Result<(), String> {
+    let pr = &mut app.model.programs;
+    let before = pr.rows.clone();
+    inventory(pr, &[B, C, D]);
+    want(
+        before == pr.rows && pr.rows == [0, 1, 2],
+        "the fixture changed the inventory indices instead of replacing their identities",
+    )
+}
+
+fn checkbox_focus(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    ready_list(app);
+    inventory(&mut app.model.programs, &[A, B]);
+    set_ticks(&mut app.model.programs, &[]);
+    app.model.programs.inspect(&id(B));
+    let (_, tick) = nodes(app, A).ok_or("A's checkbox node is missing")?;
+    app.focus_filter();
+    request(app, cx, tick, accesskit::Action::Focus);
+    let pr = &app.model.programs;
+    let mut failures = Vec::new();
+    if !app.focus.is_focused(LIST) || pr.sel.cursor() != pr.row_of(&id(A)) || !ticks_are(pr, &[]) {
+        failures.push(
+            "Focus on A's shown checkbox did not move the list cursor to A without ticking it",
+        );
+    }
+
+    for removed in [false, true] {
+        if removed {
+            inventory(&mut app.model.programs, &[B]);
+        } else {
+            filter_out_a(&mut app.model.programs);
+        }
+        app.model.programs.inspect(&id(B));
+        app.focus_filter();
+        let focus = app.focus.focused();
+        let cursor = app.model.programs.sel.cursor();
+        request(app, cx, tick, accesskit::Action::Focus);
+        if app.focus.focused() != focus || app.model.programs.sel.cursor() != cursor {
+            failures.push(if removed {
+                "Focus on A's removed checkbox changed the focus or cursor"
+            } else {
+                "Focus on A's filtered checkbox changed the focus or cursor"
+            });
+        }
+    }
+    want(failures.is_empty(), failures.join("; "))
+}
+
+fn copy_after_details_change(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    let more = crate::screens::DMORE;
+    let mut failures = Vec::new();
+    for (description, command, loading, expected) in [
+        (
+            "replaced",
+            Some("new-uninstall"),
+            false,
+            Some("new-uninstall"),
+        ),
+        ("absent", None, false, None),
+        ("empty", Some(""), false, None),
+        ("loading", Some("new-uninstall"), true, None),
+    ] {
+        inventory(&mut app.model.programs, &[A, B]);
+        app.model.programs.inspect(&id(A));
+        app.script_copied_command = None;
+        app.view.toast = None;
+        app.click(cx, more);
+        select_menu_row(app, "Copy uninstall command")?;
+
+        let pr = &mut app.model.programs;
+        if loading {
+            // Leave the sample row reading, with a details request that this fixture owns.
+            pr.page.set_engine(EngineState {
+                live: true,
+                can_change_pc: false,
+            });
+        }
+        pr.page.on_list(Ok(vec![
+            entry(A, command.map(str::to_owned)),
+            entry(B, Some("bravo-uninstall".to_owned())),
+        ]));
+        if loading {
+            pr.page.set_engine(EngineState::default());
+        }
+        pr.sync();
+        want(
+            pr.page.current() == Some(&id(A)),
+            "the fixture changed the inspected program",
+        )?;
+        app.press_key(cx, KeyName::Enter, NONE);
+
+        let copied = app.script_copied_command.as_deref();
+        let toasted = app
+            .view
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text == "Uninstall command copied");
+        if copied != expected || toasted != expected.is_some() {
+            failures.push(format!(
+                "{description} command copied {copied:?}, success toast {toasted}"
+            ));
+        }
+    }
+    inventory(&mut app.model.programs, &[A, B]);
+    set_ticks(&mut app.model.programs, &[B]);
+    app.model.programs.inspect(&id(A));
+    want(failures.is_empty(), failures.join("; "))
+}
+
 fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
     let more = crate::screens::DMORE;
     app.script_copied_command = None;
@@ -426,7 +548,7 @@ fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
     want(failures.is_empty(), failures.join("; "))
 }
 
-pub(super) fn steps() -> [Step; 10] {
+pub(super) fn steps() -> [Step; 18] {
     [
         Step {
             name: "program-identity-show-components",
@@ -543,6 +665,116 @@ pub(super) fn steps() -> [Step; 10] {
             early: false,
         },
         Step {
+            name: "program-identity-paint-before-cursor-refresh",
+            act: paint_before_refresh,
+            check: |app| {
+                want(
+                    app.view.list.painted == [id(A), id(B), id(C)]
+                        && app.view.painted_details == Some(id(B))
+                        && ticks_are(&app.model.programs, &[]),
+                    "B was not painted in Details with no ticks",
+                )
+                .map(|()| "B is inspected with no ticks".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "program-identity-refresh-before-space",
+            act: |app, _| app.note = refresh_same_indices(app).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                want(
+                    app.view.list.painted == [id(B), id(C), id(D)]
+                        && app.view.painted_details == Some(id(B)),
+                    "the refreshed rows or B's details did not paint",
+                )?;
+                Ok("the same indices now display B, C and D".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "program-identity-refresh-space",
+            act: |app, cx| app.press_key(cx, KeyName::Space, NONE),
+            check: |app| {
+                want(
+                    ticks_are(&app.model.programs, &[B]),
+                    format!("Space ticked {:?}", app.model.programs.page.ticked()),
+                )
+                .map(|()| "Space ticked the inspected program B after refresh".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "program-identity-paint-before-anchor-refresh",
+            act: paint_before_refresh,
+            check: |app| {
+                want(
+                    app.view.list.painted == [id(A), id(B), id(C)],
+                    "the three original rows did not paint",
+                )
+                .map(|()| "A, B and C are on screen".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "program-identity-refresh-after-anchor-click",
+            act: |app, cx| {
+                click_row_adding(app, cx, 1);
+                click_row_adding(app, cx, 1);
+                app.press_key(cx, KeyName::Down, NONE);
+                let pr = &app.model.programs;
+                app.note = want(
+                    ticks_are(pr, &[]) && pr.sel.anchor() == Some(1) && pr.sel.cursor() == Some(2),
+                    "B was not the click anchor with the cursor separately on C",
+                )
+                .and_then(|()| refresh_same_indices(app))
+                .err()
+                .unwrap_or_default();
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                want(
+                    app.view.list.painted == [id(B), id(C), id(D)],
+                    "B, C and D did not paint",
+                )?;
+                Ok("B was the click anchor before the refresh".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "program-identity-refresh-shift-anchor",
+            act: |app, cx| {
+                app.fake_mods = Some(SHIFT);
+                click_row_adding(app, cx, 2);
+                app.fake_mods = None;
+            },
+            check: |app| {
+                want(
+                    ticks_are(&app.model.programs, &[B, C, D]),
+                    format!("Shift-click ticked {:?}", app.model.programs.page.ticked()),
+                )
+                .map(|()| "Shift-click ranged from the last clicked program B through D".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "program-identity-checkbox-focus",
+            act: |app, cx| app.note = checkbox_focus(app, cx).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note).map(|()| {
+                    "checkbox Focus moved the cursor only while the program was shown".into()
+                })
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
             name: "program-identity-paint-details",
             act: |app, _| {
                 ready_list(app);
@@ -559,6 +791,16 @@ pub(super) fn steps() -> [Step; 10] {
                 .map(|()| "ticked B, inspected A".into())
             },
             settle: 500,
+            early: false,
+        },
+        Step {
+            name: "program-identity-copy-after-details-change",
+            act: |app, cx| app.note = copy_after_details_change(app, cx).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note)
+                .map(|()| "Copy used the replacement command; empty, absent and loading values did nothing".into())
+            },
+            settle: 300,
             early: false,
         },
         Step {

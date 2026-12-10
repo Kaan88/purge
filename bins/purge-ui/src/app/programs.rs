@@ -20,7 +20,7 @@ use purge_ui_model::programs::intake::{self, DropFs, IntakeMatch};
 use purge_ui_model::programs::{Filter, ProgramCommand};
 
 use super::PurgeApp;
-use crate::model::{Page, SortKey};
+use crate::model::{Page, Programs, SortKey};
 use crate::screens;
 use crate::ui::{Id, Key};
 use crate::view::{MenuKind, PageMenu, ProgramsModal};
@@ -48,6 +48,16 @@ impl ProgramListNodes {
 
     pub(super) fn tick(key: usize) -> NodeId {
         a11y::id(&format!("{}.Tick.{key}", super::LIST.0))
+    }
+}
+
+fn loaded_uninstall_command(programs: &Programs) -> Option<&str> {
+    use purge_ui_model::programs::strings::details::{ELLIPSIS, NONE};
+
+    let command = programs.view.details.as_ref()?.uninstall_command.as_str();
+    match command {
+        "" | NONE | ELLIPSIS => None,
+        _ => Some(command),
     }
 }
 
@@ -255,11 +265,7 @@ impl PurgeApp {
                 v
             }
             MenuKind::DetailMore => {
-                let has_command = pr.view.details.as_ref().is_some_and(|d| {
-                    !d.uninstall_command.is_empty()
-                        && d.uninstall_command != "None"
-                        && d.uninstall_command != "\u{2026}"
-                });
+                let has_command = loaded_uninstall_command(pr).is_some();
                 vec![
                     Item::new(item::WEB, "Look up on the web")
                         .icon(glyph::GLOBE)
@@ -414,18 +420,14 @@ impl PurgeApp {
             }
             (MenuKind::DetailMore, item::WEB) => self.model.programs.command(ProgramCommand::Web),
             (MenuKind::DetailMore, item::COPY_COMMAND) => {
-                let command = self
-                    .model
-                    .programs
-                    .view
-                    .details
-                    .as_ref()
-                    .map(|d| d.uninstall_command.clone())
-                    .unwrap_or_default();
-                if !command.is_empty() {
-                    if self.scripted {
-                        self.script_copied_command = Some(command);
-                    } else if platform::set_clipboard_text(&command) {
+                if let Some(command) = loaded_uninstall_command(&self.model.programs) {
+                    let copied = if self.scripted {
+                        self.script_copied_command = Some(command.to_owned());
+                        true
+                    } else {
+                        platform::set_clipboard_text(command)
+                    };
+                    if copied {
                         self.toast(cx, "Uninstall command copied");
                     }
                 }

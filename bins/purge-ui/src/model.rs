@@ -394,19 +394,19 @@ impl Programs {
         self.sync();
     }
 
-    /// Copies the model's view into what the screens read. The toolkit's selection is drawn again
-    /// from the model's ticked rows only when they differ, so a Shift run keeps its anchor.
+    /// Copies the model's view into what the screens read, preserving the cursor and Shift
+    /// anchor by program identity when the shown rows change.
     pub fn sync(&mut self) {
         self.view = self.page.view();
-        let cursor_id = self.cursor_id();
         let icons = &self.icons;
         let gone = &self.gone;
-        self.all = self
+        let all = self
             .page
             .rows()
             .iter()
             .map(|r| Program::of(r, icons.get(r.id()).cloned(), gone.contains(r.id())))
             .collect();
+        let old_all = std::mem::replace(&mut self.all, all);
         self.by_id = self
             .all
             .iter()
@@ -422,16 +422,22 @@ impl Programs {
             .filter_map(|id| by_id.get(id).copied())
             .collect();
         let row_of: HashMap<usize, usize> = rows.iter().enumerate().map(|(r, i)| (*i, r)).collect();
+        let new_row = |id: &ProgramId| by_id.get(id).and_then(|i| row_of.get(i).copied());
         let ticked = self.page.ticked();
-        let mut want: Vec<usize> = rows
+        let want: Vec<usize> = rows
             .iter()
             .enumerate()
             .filter(|(_, i)| ticked.contains(&self.all[**i].id))
             .map(|(r, _)| r)
             .collect();
-        want.sort_unstable();
-        let same_rows = rows == self.rows;
-        let have: Vec<usize> = self.sel.iter().collect();
+        let old_rows = &self.rows;
+        let same_rows = old_rows
+            .iter()
+            .map(|&i| &old_all[i].id)
+            .eq(rows.iter().map(|&i| &self.all[i].id));
+        if !same_rows {
+            self.sel.remap(|r| new_row(&old_all[*old_rows.get(r)?].id));
+        }
         self.rows = rows;
         self.tree_sig = {
             use std::hash::{Hash, Hasher};
@@ -444,24 +450,18 @@ impl Programs {
             }
             h.finish()
         };
-        if !same_rows || have != want {
-            self.sel.reset();
-            for r in &want {
-                self.sel.toggle(*r);
+        if !same_rows || self.sel.iter().ne(want.iter().copied()) {
+            let cursor = self
+                .sel
+                .cursor()
+                .or_else(|| self.page.current().and_then(new_row))
+                .or_else(|| want.last().copied());
+            self.sel.clear();
+            for r in want {
+                self.sel.toggle(r);
             }
-            let cursor = cursor_id
-                .and_then(|id| self.by_id.get(&id))
-                .and_then(|i| row_of.get(i).copied())
-                .or_else(|| {
-                    self.page
-                        .current()
-                        .and_then(|id| self.by_id.get(id))
-                        .and_then(|i| row_of.get(i).copied())
-                });
-            match cursor {
-                Some(c) => self.sel.set_cursor(c),
-                None if !want.is_empty() => self.sel.set_cursor(want[want.len() - 1]),
-                None => {}
+            if let Some(c) = cursor {
+                self.sel.set_cursor(c);
             }
         }
         let v = &self.view;

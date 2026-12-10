@@ -3770,7 +3770,9 @@ impl PurgeApp {
                         self.reveal_control(c.id);
                         self.focus.focus(c.id);
                     }
-                } else if let Some(row) = row_of(self, node) {
+                } else if let Some(row) =
+                    row_of(self, node).or_else(|| self.program_row_for_node(node, true))
+                {
                     self.focus.focus(LIST);
                     self.model.programs.sel.set_cursor(row);
                 }
