@@ -74,6 +74,7 @@ $M3Keys['space'] = @('39', 'b9')
 $script:RecShots = New-Object System.Collections.ArrayList
 $script:RecRounds = New-Object System.Collections.ArrayList
 $script:RecKeys = [ordered]@{}
+$script:RecFixtureBinary = $null
 
 # ------------------------------------------------------------------------------------------------ pure
 
@@ -169,7 +170,25 @@ function Push-RecFiles {
 # uac-check then records the silent state the modes run with. The scancode answers of the broker dialogs stay as they are.
 function Initialize-RecGuest {
     Push-RecFiles
-    $b = Invoke-RecPhase 'build'
+    $guestExe = 'C:\cr\m3rec\m3rec.exe'
+    if ($script:RecFixtureBinary) {
+        $copy = Invoke-Guest @('copyto', $script:RecFixtureBinary, $guestExe)
+        if ($copy.code -ne 0) { throw "could not restore the calibrated fixture binary: $($copy.out -join ' ')" }
+        $b = Invoke-RecPhase 'build' 'reuse'
+        $fixtureSha = (Get-FileHash -LiteralPath $script:RecFixtureBinary -Algorithm SHA256).Hash
+        if ((Get-RecField $b 'sha') -cne $fixtureSha) { throw "the restored fixture binary hash differed: $b" }
+    } else {
+        $b = Invoke-RecPhase 'build'
+        if ($FreshFixture -and "$b" -match '^M3R BUILD OK') {
+            # The guest compiler stamps each build. Keep the same fixture data across fresh installs and reboots.
+            $localExe = Join-Path $M3.evidence 'm3rec-fixture.exe'
+            $copy = Invoke-Guest @('copyfrom', $guestExe, $localExe)
+            if ($copy.code -ne 0) { throw "could not save the calibrated fixture binary: $($copy.out -join ' ')" }
+            $fixtureSha = (Get-FileHash -LiteralPath $localExe -Algorithm SHA256).Hash
+            if ((Get-RecField $b 'sha') -cne $fixtureSha) { throw 'the saved fixture binary hash differed' }
+            $script:RecFixtureBinary = $localExe
+        }
+    }
     if ("$b" -notmatch '^M3R BUILD OK') { throw "the guest build of m3rec.exe failed: $b" }
     $i = Invoke-RecPhase 'install' -WaitSec 600
     if ("$i" -notmatch '^M3R INSTALL OK') { throw "install failed: $i" }

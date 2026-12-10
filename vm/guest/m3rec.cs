@@ -53,6 +53,7 @@ static partial class M3Sec {
     static extern int RegOpenKeyEx(UIntPtr root, string sub, int options, int access, out IntPtr key);
     [DllImport("advapi32.dll", SetLastError = true)] static extern int RegSetKeySecurity(IntPtr key, uint info, IntPtr sd);
     [DllImport("advapi32.dll", SetLastError = true)] static extern int RegCloseKey(IntPtr key);
+    [DllImport("advapi32.dll")] static extern int RegFlushKey(Microsoft.Win32.SafeHandles.SafeRegistryHandle key);
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string sddl, uint rev, out IntPtr sd, IntPtr size);
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
@@ -583,12 +584,24 @@ static partial class M3Sec {
         if (!Regex.IsMatch(key, "^PurgeRig[A-Za-z0-9]+$")) return 2;
         var rec = new Dictionary<string, object> { { "t", Now() }, { "key", key }, { "pid", (long)Process.GetCurrentProcess().Id }, { "il", MyIl() }, { "args", string.Join(" ", a) } };
         using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64)) {
-            try { hklm.DeleteSubKeyTree(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + key, false); rec["arp_deleted"] = true; } catch (Exception e) { rec["arp_error"] = e.Message; }
+            try {
+                const string arp = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+                hklm.DeleteSubKeyTree(arp + "\\" + key, false);
+                rec["arp_deleted"] = true;
+                if (key == "PurgeRigRec") {
+                    // Make the fixture's vendor uninstall durable before the cleanup starts and power can be cut.
+                    using (var parent = hklm.OpenSubKey(arp)) {
+                        int code = RegFlushKey(parent.Handle);
+                        rec["arp_flush_code"] = code;
+                        if (code != 0) throw new IOException("RegFlushKey failed: " + code);
+                    }
+                }
+            } catch (Exception e) { rec["arp_error"] = e.Message; }
         }
         string dir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
         try { File.Delete(Path.Combine(dir, "app.exe")); rec["app_deleted"] = true; } catch (Exception e) { rec["app_error"] = e.Message; }
         try { WriteJson(Path.Combine(RecOut, "uninstalled-" + key + ".json"), rec); } catch { }
-        return 0;
+        return key == "PurgeRigRec" && rec.ContainsKey("arp_error") ? 1 : 0;
     }
 
     // --------------------------------------------------------------------------------------- client steps
