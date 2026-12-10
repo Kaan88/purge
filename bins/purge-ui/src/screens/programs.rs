@@ -154,12 +154,14 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     let mut tips = Vec::new();
     if v.footprint {
         v.list.area = Rect::default();
+        v.list.painted.clear();
         tips = super::footprint::draw(ui, m, v, list);
     } else {
         v.tiles.clear();
         v.tiles_labelled.clear();
         program_list(ui, m, v, list, fit);
     }
+    v.painted_details = None;
     if let Some(pane) = pane {
         details(ui, m, v, pane);
     } else {
@@ -695,7 +697,10 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     let empty_h = if count == 0 { 220.0 } else { 0.0 };
     v.list.area = view;
     v.list.row_h = ROW_H;
-    v.list.count = count;
+    v.list.painted.clear();
+    v.list
+        .painted
+        .extend(pr.rows.iter().map(|&i| pr.all[i].id.clone()));
     v.list.lead = lead;
     if let Some(id) = v.reveal_program.take()
         && let Some(row) = pr.row_of(&id)
@@ -1363,6 +1368,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         ui.para(Face::Ui, 13.0, r.x + 24.0, cy, r.w - 48.0, t, pal.muted);
         return;
     };
+    v.painted_details = Some(d.program_id.clone());
     ui.reg(
         id("DetailsCard"),
         r,

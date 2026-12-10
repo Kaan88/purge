@@ -438,6 +438,7 @@ impl Programs {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.rows.hash(&mut h);
             for &i in &self.rows {
+                self.all[i].id.hash(&mut h);
                 self.all[i].accessible.hash(&mut h);
                 self.all[i].row_text.hash(&mut h);
             }

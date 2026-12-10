@@ -4,8 +4,10 @@
 //! inspect), the List | Footprint choice and the Footprint's tiles, the drop of a file on the
 //! window (TK-13) and "Scan a folder…".
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use mdshared_ui::a11y::{self, accesskit::NodeId};
 use mdshared_ui::controls::checkbox::State;
 use mdshared_ui::gfx::Rect;
 use mdshared_ui::host::Cx;
@@ -22,6 +24,32 @@ use crate::model::{Page, SortKey};
 use crate::screens;
 use crate::ui::{Id, Key};
 use crate::view::{MenuKind, PageMenu, ProgramsModal};
+
+/// Keys assigned when the window exposes a program. Keep them across refreshes, including when
+/// the program leaves the inventory, so an old node can never address a different program.
+#[derive(Default)]
+pub(super) struct ProgramListNodes {
+    keys: HashMap<ProgramId, usize>,
+    by_node: HashMap<NodeId, (ProgramId, bool)>,
+}
+
+impl ProgramListNodes {
+    pub(super) fn key(&mut self, id: &ProgramId) -> usize {
+        if let Some(&key) = self.keys.get(id) {
+            return key;
+        }
+        let key = self.keys.len();
+        self.keys.insert(id.clone(), key);
+        let row = a11y::item_id(a11y::id(super::LIST.0), key);
+        self.by_node.insert(row, (id.clone(), false));
+        self.by_node.insert(Self::tick(key), (id.clone(), true));
+        key
+    }
+
+    pub(super) fn tick(key: usize) -> NodeId {
+        a11y::id(&format!("{}.Tick.{key}", super::LIST.0))
+    }
+}
 
 /// The menus' item ids.
 mod item {
@@ -188,6 +216,17 @@ impl PurgeApp {
             return;
         };
         let pr = &self.model.programs;
+        let program = if kind == MenuKind::DetailMore {
+            let Some(id) = self.view.painted_details.as_ref() else {
+                return;
+            };
+            if !self.detail_menu_target_is_current(id) {
+                return;
+            }
+            Some(id.clone())
+        } else {
+            None
+        };
         let c = &pr.view.commands;
         let items: Vec<MarkedItem<u32>> = match kind {
             MenuKind::PageMore => {
@@ -266,7 +305,12 @@ impl PurgeApp {
             .around(at)
             .min_width(at.w.max(200.0));
         menu.step(true);
-        self.view.menu = Some(PageMenu { kind, menu, anchor });
+        self.view.menu = Some(PageMenu {
+            kind,
+            program,
+            menu,
+            anchor,
+        });
     }
 
     /// Closes the open menu; `refocus` gives the keyboard back to its button.
@@ -307,9 +351,7 @@ impl PurgeApp {
             }
             KeyName::Enter | KeyName::Space | KeyName::Char(' ') => {
                 if let Some(chosen) = pm.menu.chosen() {
-                    let kind = pm.kind;
-                    self.close_menu(true);
-                    self.menu_chosen(cx, kind, chosen);
+                    self.choose_menu(cx, chosen);
                 }
             }
             KeyName::Escape => {
@@ -325,9 +367,27 @@ impl PurgeApp {
         true
     }
 
-    /// A menu row was chosen.
-    pub(crate) fn menu_chosen(&mut self, cx: &mut Cx<'_, ()>, kind: MenuKind, chosen: u32) {
-        match (kind, chosen) {
+    fn detail_menu_target_is_current(&self, id: &ProgramId) -> bool {
+        let pr = &self.model.programs;
+        self.model.page == Page::Programs
+            && pr.page.current() == Some(id)
+            && pr.row_of(id).is_some()
+    }
+
+    /// Closes the menu and runs its chosen row if the details still show its program.
+    pub(super) fn choose_menu(&mut self, cx: &mut Cx<'_, ()>, chosen: u32) {
+        let Some(pm) = self.view.menu.take() else {
+            return;
+        };
+        self.focus.focus(pm.anchor);
+        cx.request_redraw_all();
+        if let Some(id) = &pm.program {
+            self.model.programs.commit_sel();
+            if !self.detail_menu_target_is_current(id) {
+                return;
+            }
+        }
+        match (pm.kind, chosen) {
             (MenuKind::AssistService(id), 1 | 2) => {
                 self.edit_saved_service(purge_ui_model::assist::EndpointId(id), chosen == 2)
             }
@@ -362,8 +422,12 @@ impl PurgeApp {
                     .as_ref()
                     .map(|d| d.uninstall_command.clone())
                     .unwrap_or_default();
-                if !command.is_empty() && platform::set_clipboard_text(&command) {
-                    self.toast(cx, "Uninstall command copied");
+                if !command.is_empty() {
+                    if self.scripted {
+                        self.script_copied_command = Some(command);
+                    } else if platform::set_clipboard_text(&command) {
+                        self.toast(cx, "Uninstall command copied");
+                    }
                 }
             }
             (MenuKind::DetailMore, item::FORCE_REMOVE) => self.ask_force(cx, false),
@@ -386,7 +450,6 @@ impl PurgeApp {
             }
             _ => {}
         }
-        cx.request_redraw_all();
     }
 
     // ---- the page's own controls ----------------------------------------------------------------
@@ -713,11 +776,16 @@ impl PurgeApp {
         true
     }
 
-    /// The program a row's tick node stands for (UIA Toggle on "Select <name>").
-    pub(crate) fn toggle_program(&mut self, program: &ProgramId) {
-        let pr = &mut self.model.programs;
-        if let Some(row) = pr.row_of(program) {
-            pr.with_sel(|s| s.toggle(row));
+    /// Resolves a row or checkbox node only while the program is in the shown list.
+    pub(super) fn program_row_for_node(&self, node: NodeId, tick: bool) -> Option<usize> {
+        if self.model.page != Page::Programs || self.view.footprint {
+            return None;
         }
+        let nodes = self.program_nodes.borrow();
+        let (id, is_tick) = nodes.by_node.get(&node)?;
+        if tick != *is_tick {
+            return None;
+        }
+        self.model.programs.row_of(id)
     }
 }

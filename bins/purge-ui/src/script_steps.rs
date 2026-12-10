@@ -19,6 +19,8 @@ use crate::model::{Dest, Page, SortKey, Tab};
 use crate::script::{CTRL, NONE, SHIFT, Step};
 use crate::ui::{BUTTON_H, Id, Role, id};
 
+mod program_identity;
+
 const LIST: Id = Id("ProgramList", 0);
 
 /// B1's long command: the interactive one, and with " /SILENT" the quiet one.
@@ -141,6 +143,20 @@ const LONG_QUERY: &str = "a query far too long for the search field so that its 
 fn click_row(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
     app.model.programs.sel.clear();
     click_row_adding(app, cx, row);
+}
+
+/// Sets up a selection after changing the model in the same step, before its rows can paint.
+fn pick_programs(app: &mut PurgeApp, rows: &[usize]) {
+    let pr = &mut app.model.programs;
+    pr.with_sel(|sel| {
+        sel.clear();
+        for &row in rows {
+            sel.toggle(row);
+        }
+    });
+    if let Some(&row) = rows.last() {
+        pr.inspect_row(row);
+    }
 }
 
 /// A plain click on `row`, as the user makes it: the row joins the selection, or leaves it when
@@ -4751,6 +4767,7 @@ pub fn steps() -> Vec<Step> {
     s.extend(assist_steps());
     s.extend(uninstall_step4_steps());
     s.extend(search_steps());
+    s.extend(program_identity::steps());
     s
 }
 
@@ -7069,7 +7086,7 @@ fn force_steps() -> Vec<Step> {
                     .iter()
                     .position(|&n| pr.all[n].name.starts_with("{E7F8"))
                     .unwrap_or(0);
-                click_row(app, cx, row);
+                pick_programs(app, &[row]);
             },
             check: |app| {
                 let shown = label_of(app, "DName");
@@ -7170,12 +7187,26 @@ fn force_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "force-dialog-opens",
+            name: "force-show-keepass",
             act: |app, cx| {
                 app.click(cx, id("TabApps"));
                 retype_search(app, cx, "keepass");
                 refocus(app, cx);
-                click_row(app, cx, 0);
+                pick_programs(app, &[0]);
+            },
+            check: |app| {
+                want(
+                    said(app, id("DName")) == "KeePassXC",
+                    "KeePassXC's pane did not paint",
+                )
+                .map(|()| "KeePassXC's More button is ready".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "force-dialog-opens",
+            act: |app, cx| {
                 menu_pick(app, cx, crate::screens::DMORE, "Force remove\u{2026}");
             },
             check: |app| force_open(app, "Force remove KeePassXC?", "DialogCloseButton"),
@@ -11139,8 +11170,7 @@ fn programs_step3_steps() -> Vec<Step> {
             name: "p3-hidden-by-filter",
             act: |app, cx| {
                 plain_programs(app, cx);
-                click_row_adding(app, cx, 0);
-                click_row_adding(app, cx, 1);
+                pick_programs(app, &[0, 1]);
                 let pr = &app.model.programs;
                 let first = pr.all[pr.rows[0]].name.clone();
                 retype_search(app, cx, &first);
@@ -11403,8 +11433,11 @@ fn programs_step3_steps() -> Vec<Step> {
                 // The row's tick node ("Select <name>") toggles that row alone (UI_TODO 24).
                 app.note.clear();
                 let pr = &app.model.programs;
-                let at = pr.rows[2];
-                let node = a11y::id(&format!("ProgramList.Tick.{at}"));
+                let name = &pr.all[pr.rows[2]].name;
+                let Some((_, node)) = program_identity::nodes(app, name) else {
+                    app.note = format!("no tick for {name}");
+                    return;
+                };
                 for _ in 0..2 {
                     app.event(
                         cx,
@@ -11434,7 +11467,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 app.note.clear();
                 retype_search(app, cx, "docker");
                 refocus(app, cx);
-                click_row(app, cx, 0);
+                pick_programs(app, &[0]);
             },
             check: |app| {
                 let name = said(app, id("DName"));
@@ -12233,7 +12266,7 @@ fn programs_step3_steps() -> Vec<Step> {
                 plain_programs(app, cx);
                 retype_search(app, cx, "docker");
                 refocus(app, cx);
-                click_row(app, cx, 0);
+                pick_programs(app, &[0]);
                 app.view.commands_open = false;
             },
             check: |app| has(app, "Commands.Expander").map(|()| said(app, id("DName"))),
