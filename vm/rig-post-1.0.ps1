@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('downgrade', 'scaling')][string]$Check,
     [Parameter(Mandatory)][string]$Assets,
-    [Parameter(Mandatory)][string]$Evidence
+    [Parameter(Mandatory)][string]$Evidence,
+    [switch]$KeepFailedState
 )
 $ErrorActionPreference = 'Stop'
 $postEvidence = $Evidence
@@ -152,7 +153,7 @@ try {
                 }
             } finally {
                 Stop-UiVm
-                if (-not $script:PostDiskLow) {
+                if (-not $script:PostDiskLow -and (-not $KeepFailedState -or $uiSummary.result -eq 'passed')) {
                     $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', $UiSnapshot)
                     if ($r.code -ne 0) { throw ($r.out -join ' ') }
                 }

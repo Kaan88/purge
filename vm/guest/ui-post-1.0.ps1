@@ -79,6 +79,15 @@ function Invoke-PostControl([string]$Id, [switch]$Scroll) {
     Start-Sleep -Milliseconds 600
 }
 
+function Wait-PostTexts([string]$Pattern) {
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        $hits = @(Get-E2eTexts $win | Where-Object { $_ -match $Pattern })
+        if ($hits.Count) { return $hits }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+}
+
 function Set-PostField([string]$Id, [string]$Text, [switch]$Scroll) {
     $record.last_control = $Id
     Write-Host "POST CONTROL $Id"
@@ -242,7 +251,8 @@ try {
             $pattern = $null
             $record.dark_selected = $theme.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern) -and $pattern.Current.IsSelected
             if (-not $record.dark_selected) { throw '0.2.2 did not select the saved Dark theme' }
-            $null = Find-PostControl 'AssistModeOff' -Scroll
+            Invoke-PostControl 'OpenAssistantSettings'
+            $null = Find-PostControl 'AssistModeOff'
             $record.assistant_text = @(Get-E2eTexts $win | Where-Object { $_ -match 'Assistant|service' })
             if ($record.assistant_text -like "*$profileName*") { throw '0.2.2 unexpectedly displays the 1.0 profile' }
             $record.settings_unchanged = (Get-FileHash -LiteralPath $settings).Hash -eq $seed.settings_sha256
@@ -250,17 +260,18 @@ try {
             $record.quarantine = Assert-PostQuarantine (Read-PostJson (Join-Path $out 'record-quarantine.json')).quarantine
             if (-not ($record.settings_unchanged -and $record.key_matches)) { throw '0.2.2 startup changed the 1.0 Assistant profile or key' }
             Invoke-PostControl 'NavHistory'
-            $record.history = @(Get-E2eTexts $win | Where-Object { $_ -match '7-Zip' })
+            $record.history = @(Wait-PostTexts '7-Zip')
             if (-not $record.history.Count) { throw '0.2.2 did not display the 1.0 cleanup in History' }
             Invoke-PostControl 'NavVault'
-            $record.vault = @(Get-E2eTexts $win | Where-Object { $_ -match '7-Zip' })
+            $record.vault = @(Wait-PostTexts '7-Zip')
             if (-not $record.vault.Count) { throw '0.2.2 did not display the 1.0 quarantine batch' }
         }
         '^save-022$' {
             $seed = Read-PostJson $statePath
             $ui = Open-PostUi 'settings'
             $win = $ui.win
-            Invoke-PostControl 'AssistModeOff' -Scroll
+            Invoke-PostControl 'OpenAssistantSettings'
+            Invoke-PostControl 'AssistModeOff'
             $deadline = (Get-Date).AddSeconds(15)
             do {
                 $record.settings_sha256 = (Get-FileHash -LiteralPath $settings).Hash
