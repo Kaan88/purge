@@ -500,6 +500,7 @@ static partial class M3Sec {
         const string OldBanner = "The session was not recorded completely.";
         const string RecoveryInstructions = "Resume finishes what it started; Roll back puts back what it changed.";
         const string NoneText = "No cleanup was interrupted.";
+        const string StillStarting = "Purge is still starting its engine. Try again in a moment.";
         if (action == "check") {
             AutomationElement nav = null;
             while (nav == null && DateTime.Now < end) { nav = UiFindId(win, "NavHistory"); if (nav == null) Thread.Sleep(1000); }
@@ -513,6 +514,7 @@ static partial class M3Sec {
             steps.Add(new Dictionary<string, object> { { "step", "invoke Check" }, { "how", UiActivate(check) }, { "t", Now() } });
             List<string> texts = null;
             bool banner = false, none = false, continued = false;
+            var retryAt = DateTime.Now.AddSeconds(5);
             while (!banner && !none && DateTime.Now < end) {
                 Thread.Sleep(1000);
                 if (!continued) {
@@ -523,6 +525,13 @@ static partial class M3Sec {
                     }
                 }
                 texts = UiTexts(win);
+                if (!continued && DateTime.Now >= retryAt && texts.Exists(s => s.IndexOf(StillStarting, StringComparison.Ordinal) >= 0)) {
+                    check = UiFindId(win, "CheckInterrupted");
+                    if (check != null && check.Current.IsEnabled) {
+                        steps.Add(new Dictionary<string, object> { { "step", "retry Check after engine startup" }, { "how", UiActivate(check) }, { "t", Now() } });
+                    }
+                    retryAt = DateTime.Now.AddSeconds(5);
+                }
                 foreach (string s in texts) {
                     if (s.IndexOf(OldBanner, StringComparison.Ordinal) >= 0 ||
                         s.IndexOf(RecoveryInstructions, StringComparison.Ordinal) >= 0) banner = true;
