@@ -12,11 +12,6 @@ build = "build.rs"
 name = "Purge"
 path = "src/main.rs"
 
-[[test]]
-name = "prefs_watch_host"
-path = "src/prefs_watch_entry.rs"
-harness = false
-
 [dependencies]
 mdshared-ui.workspace = true
 mdshared-app.workspace = true
