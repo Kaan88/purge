@@ -328,6 +328,95 @@ mod shutdown_tests {
     }
 }
 
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+    use purge_rpc::methods::RestorePoint;
+    use purge_ui_model::pipeline::AfterUninstall;
+
+    #[test]
+    fn merge_changed_copies_each_field_and_preserves_unchanged_overrides() {
+        let old = Prefs::default();
+        // Keep this exhaustive: adding a field requires adding a case below.
+        let Prefs {
+            theme: _,
+            preset: _,
+            backdrop: _,
+            sidebar_icons: _,
+            kept: _,
+            records_bar_seen: _,
+            prefer_quiet: _,
+            restore_point: _,
+            after_uninstall: _,
+            show_weak: _,
+            other_profiles: _,
+            watch: _,
+            sort: _,
+        } = old;
+        type Change = (&'static str, fn(&mut Prefs));
+        let changes: &[Change] = &[
+            ("theme", |p| p.theme = ThemeChoice::Light),
+            ("preset", |p| p.preset = Preset::Blue),
+            ("backdrop", |p| p.backdrop = true),
+            ("sidebar_icons", |p| p.sidebar_icons = Some(true)),
+            ("kept", |p| p.kept.strength = Some(42)),
+            ("records_bar_seen", |p| p.records_bar_seen = true),
+            ("prefer_quiet", |p| p.prefer_quiet = false),
+            ("restore_point", |p| p.restore_point = RestorePoint::Off),
+            ("after_uninstall", |p| {
+                p.after_uninstall = AfterUninstall::Ask
+            }),
+            ("show_weak", |p| p.show_weak = true),
+            ("other_profiles", |p| p.other_profiles = true),
+            ("watch", |p| p.watch = false),
+            ("sort", |p| p.sort = Some((SortKey::Size, true))),
+        ];
+        for (index, (name, change)) in changes.iter().enumerate() {
+            let mut new = old;
+            change(&mut new);
+            assert_ne!(new, old, "{name} must differ from the default");
+            let mut saved = old;
+            for (other, (_, change_other)) in changes.iter().enumerate() {
+                if other != index {
+                    change_other(&mut saved);
+                }
+            }
+            let mut expected = saved;
+            change(&mut expected);
+            merge_changed(&mut saved, &old, &new);
+            assert_eq!(saved, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn watch_survives_store_reload_in_both_directions() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        let mut store = Store::at(path.clone());
+        let mut old = store.load();
+        let mut saved = old;
+        assert!(old.watch);
+        for expected in [false, true] {
+            let mut new = old;
+            new.watch = expected;
+            merge_changed(&mut saved, &old, &new);
+            store.save(&saved);
+            let mut unrelated = new;
+            unrelated.show_weak = !new.show_weak;
+            merge_changed(&mut saved, &new, &unrelated);
+            store.save(&saved);
+            let mut fresh = Store::at(path.clone());
+            let loaded = fresh.load();
+            assert_eq!(loaded.watch, expected);
+            assert_eq!(loaded.start_values(true).watch, Some(expected));
+            old = loaded;
+            saved = loaded;
+            store = fresh;
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 /// The folder field of a forced removal (M4 F2).
 const FORCE_PATH: Id = screens::FORCE_PATH;
 
@@ -335,6 +424,32 @@ const FORCE_PATH: Id = screens::FORCE_PATH;
 const KEEP_UNREADABLE: &str = "keep.json could not be read, so Purge keeps it as it is and makes no rule. Fix or delete the file to make rules again.";
 const KEEP_FULL: &str = "There are too many \"Always keep\" rules. Remove some in Settings first.";
 const KEEP_NOT_SAVED: &str = "The rule applies now but could not be saved for next time.";
+
+/// Merge only choices changed in this run, leaving command-line overrides temporary.
+fn merge_changed(saved: &mut Prefs, old: &Prefs, new: &Prefs) {
+    macro_rules! merge {
+        ($($field:ident),+ $(,)?) => {
+            $(if new.$field != old.$field {
+                saved.$field = new.$field;
+            })+
+        };
+    }
+    merge!(
+        preset,
+        theme,
+        backdrop,
+        sidebar_icons,
+        kept,
+        records_bar_seen,
+        prefer_quiet,
+        restore_point,
+        after_uninstall,
+        show_weak,
+        watch,
+        other_profiles,
+        sort,
+    );
+}
 
 impl PurgeApp {
     pub fn new(o: Options) -> PurgeApp {
@@ -535,35 +650,7 @@ impl PurgeApp {
             (prefs.preset, prefs.theme, prefs.backdrop) != (old.preset, old.theme, old.backdrop);
         // Only what changed is written over the saved settings: what the command line chose
         // for this run stays this run's.
-        let s = &mut self.saved;
-        if prefs.preset != old.preset {
-            s.preset = prefs.preset;
-        }
-        if prefs.theme != old.theme {
-            s.theme = prefs.theme;
-        }
-        if prefs.backdrop != old.backdrop {
-            s.backdrop = prefs.backdrop;
-        }
-        if prefs.sidebar_icons != old.sidebar_icons {
-            s.sidebar_icons = prefs.sidebar_icons;
-        }
-        // M4-SETTINGS.
-        if prefs.prefer_quiet != old.prefer_quiet {
-            s.prefer_quiet = prefs.prefer_quiet;
-        }
-        if prefs.restore_point != old.restore_point {
-            s.restore_point = prefs.restore_point;
-        }
-        if prefs.after_uninstall != old.after_uninstall {
-            s.after_uninstall = prefs.after_uninstall;
-        }
-        if prefs.show_weak != old.show_weak {
-            s.show_weak = prefs.show_weak;
-        }
-        if prefs.other_profiles != old.other_profiles {
-            s.other_profiles = prefs.other_profiles;
-        }
+        merge_changed(&mut self.saved, &old, &prefs);
         self.model.prefs = prefs;
         let sample = self.model.sample();
         if prefs.start_values(sample) != old.start_values(sample) {
