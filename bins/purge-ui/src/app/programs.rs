@@ -410,6 +410,7 @@ impl PurgeApp {
                 self.records_bar_answered();
                 // The card in Settings shows the run's progress.
                 self.go(Page::Settings);
+                self.view.settings_anchor = Some(screens::Anchor::Records);
             }
             (MenuKind::PageMore, n) if (item::SORT..item::SORT + 5).contains(&n) => {
                 let key = SortKey::ALL[(n - item::SORT) as usize];
@@ -479,7 +480,7 @@ impl PurgeApp {
                     _ => pr.with_sel(|s| s.clear()),
                 }
             }
-            "StatQuarantine" => self.go(Page::History),
+            "StatQuarantine" => self.open_history_top(),
             "SelectionLink" => self.open_modal(ProgramsModal::Selected),
             "ClearFiltersButton" => {
                 self.view.search.clear();
@@ -494,7 +495,7 @@ impl PurgeApp {
                 let r = pr.page.show_all_removed(on);
                 pr.take(r);
             }
-            "RetentionReview" => self.go(Page::History),
+            "RetentionReview" => self.open_history_top(),
             "RetentionDismiss" => {
                 if let Some(Key::Bar(name)) = self.key_of(cid) {
                     self.model.programs.attn_dismissed.push(name);

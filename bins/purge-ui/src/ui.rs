@@ -348,7 +348,7 @@ pub struct Ui<'a, 'p, 'c> {
     /// While set, the controls declared take the pointer only inside it: the viewport of a
     /// scrolled pane (DESIGN_1_0 "Input and access": targets are clipped to the painted view).
     pub hit_clip: Option<Rect>,
-    /// An inspector is measuring its body before applying its scroll offset.
+    /// A scrollable body is measuring its extent before painting.
     pub measuring_body: bool,
 }
 
@@ -364,6 +364,10 @@ impl Ui<'_, '_, '_> {
         if scroll.target() == 0.0 && scroll.current(self.cx.anim(), anim) == 0.0 {
             return 0.0;
         }
+        self.measure_body(layout)
+    }
+
+    pub fn measure_body(&mut self, layout: impl FnOnce(&mut Self) -> f32) -> f32 {
         let old = self.p.clip(Rect::default());
         let first = self.ctls.len();
         let descriptions = self.descs.len();
@@ -526,18 +530,9 @@ impl Ui<'_, '_, '_> {
     }
 
     /// Restricts drawing to `r` within the clip there already is, and returns that one for
-    /// `Painter::restore`. (`Painter::clip` alone replaces the clip, so a list inside a page
-    /// inside the frame's damage would draw outside the damage.)
+    /// `Painter::restore`. The toolkit intersects the requested rectangle with the current clip.
     pub fn clip(&mut self, r: Rect) -> (i32, i32, i32, i32) {
-        let old = self.p.clip(r);
-        let new = self.p.clip(r);
-        self.p.restore((
-            new.0.max(old.0),
-            new.1.max(old.1),
-            new.2.min(old.2),
-            new.3.min(old.3),
-        ));
-        old
+        self.p.clip(r)
     }
 
     // -- text --

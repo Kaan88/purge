@@ -1317,16 +1317,6 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let pr = &m.programs;
     ui.card(r);
     let open_scan = super::assist::open_program_scan(m);
-    let program = pr
-        .view
-        .details
-        .as_ref()
-        .map(|d| &d.program_id)
-        .or_else(|| open_scan.and_then(|_| m.flow.leftovers.program_id()));
-    if v.details_program.as_ref() != program {
-        v.details_program = program.cloned();
-        v.details_scroll = Default::default();
-    }
     const SCROLL: &str = "details-scroll";
     let (Some(g), Some(d)) = (pr.current().map(|i| &pr.all[i]), pr.view.details.as_ref()) else {
         ui.reg(id("DetailsCard"), r, Role::Text, "Details", false);

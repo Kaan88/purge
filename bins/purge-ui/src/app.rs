@@ -192,6 +192,9 @@ pub struct PurgeApp {
     pub(crate) script_web_search: Option<String>,
     /// The most recent composer shortcut result, separate from the walk's saved request body.
     pub(crate) script_review_shortcut_error: Option<&'static str>,
+    pub(crate) script_history_frame: Option<(f32, f32, f32)>,
+    pub(crate) script_history_capture: Option<f32>,
+    pub(crate) script_saved_review: Option<purge_ui_model::leftovers::LeftoversModel>,
     /// For the script: the Windows page a hint's "Open Settings" would have opened (the walk
     /// opens nothing).
     pub opened_page: Option<&'static str>,
@@ -507,6 +510,7 @@ impl PurgeApp {
         let keep = o.keep.load();
         model.flow.leftovers.set_keep_rules(keep);
         let mut view = View::new();
+        view.scroll_page = Some(model.page);
         view.title_search.recent = o.store.load_recent_searches();
         if let Some(e) = model.assist.settings.active() {
             view.assist
@@ -553,6 +557,9 @@ impl PurgeApp {
             script_copied_command: None,
             script_web_search: None,
             script_review_shortcut_error: None,
+            script_history_frame: None,
+            script_history_capture: None,
+            script_saved_review: None,
             opened_page: None,
             scripted: o.script,
             visited: Vec::new(),
@@ -1308,9 +1315,18 @@ impl PurgeApp {
         } else {
             page
         };
-        if self.model.page != page {
-            let from = self.model.page;
-            self.model.page = page;
+        self.model.page = page;
+        self.sync_navigation();
+    }
+
+    fn sync_navigation(&mut self) {
+        if self.model.page == Page::Leftovers {
+            self.model.page = Page::Pipeline;
+        }
+        let page = self.model.page;
+        if let Some(from) = self.view.scroll_page.replace(page)
+            && from != page
+        {
             self.view.set_keep_error(&self.model, None);
             self.sync_assist_page();
             self.close_title_search(true);
@@ -1320,6 +1336,13 @@ impl PurgeApp {
             // thumb held through Ctrl+2, the search field's drag or its menu (review S2).
             self.let_go();
             self.view.switch_scroll_page(from, page);
+            self.view.page_dirty = true;
+            self.view.left_area = Rect::default();
+            self.view.page_area = Rect::default();
+            self.view.ev_area = Rect::default();
+            self.view.details_area = Rect::default();
+            self.view.run.log_area = Rect::default();
+            self.view.history_reveal = None;
             self.view.settings_anchor = None;
             // A question of the page left is not answered on the next one.
             self.view.ask = None;
@@ -1327,6 +1350,63 @@ impl PurgeApp {
             self.view.reveal_program = None;
             self.model.assist.scroll_to_settings = false;
         }
+        if page == Page::History
+            && let Some(session) = self.model.history.open_cleanup.take()
+        {
+            self.view.history_reveal = Some(session);
+            self.view.page_dirty = true;
+        }
+    }
+
+    fn sync_inspectors(&mut self) {
+        use crate::bars::Pane;
+        if self.model.page == Page::Programs {
+            let program = self
+                .model
+                .programs
+                .view
+                .details
+                .as_ref()
+                .map(|d| &d.program_id)
+                .or_else(|| {
+                    screens::assist::open_program_scan(&self.model)
+                        .and_then(|_| self.model.flow.leftovers.program_id())
+                });
+            if self.view.details_program.as_ref() != program {
+                self.view.details_program = program.cloned();
+                self.view.details_scroll = Default::default();
+                self.bar_ptrs.get_mut(Pane::Details).cancel();
+            }
+        } else if self.model.page == Page::Pipeline {
+            let leftovers = &self.model.flow.leftovers;
+            let generation = leftovers.scan_generation();
+            if self.view.review_scan != generation {
+                self.view.review_scan = generation;
+                self.view.left_scroll = Default::default();
+                self.bar_ptrs.get_mut(Pane::Left).cancel();
+            }
+            let item = generation.zip(leftovers.selected().copied());
+            if self.view.evidence_item != item {
+                self.view.evidence_item = item;
+                self.view.ev_scroll = Default::default();
+                self.bar_ptrs.get_mut(Pane::Evidence).cancel();
+            }
+        }
+    }
+
+    fn open_history_top(&mut self) {
+        self.go(Page::History);
+        self.view.history_reveal = None;
+        self.view.left_scroll = Default::default();
+        self.view.page_scroll = Default::default();
+        self.view.page_dirty = true;
+    }
+
+    fn open_history_cleanup(&mut self, session: purge_model::exec::session::SessionId) {
+        self.open_history_top();
+        self.history_select(&session);
+        self.model.history.page.select_when_loaded(&session);
+        self.view.history_reveal = Some(session);
     }
 
     fn ask_uninstall(&mut self, cx: &mut Cx<'_, ()>) {
@@ -1696,7 +1776,13 @@ impl PurgeApp {
                     self.go(Page::Programs);
                 }
             }
-            "OpenHistory" => self.go(Page::History),
+            "OpenHistory" => {
+                if let Some(Key::Session(session)) = self.key_of(id) {
+                    self.open_history_cleanup(session);
+                } else {
+                    self.open_history_top();
+                }
+            }
             "OpenVault" | "OpenStorage" => self.go(Page::Quarantine),
 
             // History and Quarantine (UI-PAGES2).
@@ -2817,7 +2903,7 @@ impl PurgeApp {
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
-        self.sync_assist_page();
+        self.sync_navigation();
         self.take_assist_jobs(cx);
         self.refresh_timed_watchdog();
         if self.shutdown.is_some() {
@@ -2841,7 +2927,7 @@ impl PurgeApp {
         let changed = link.pump(&mut self.model);
         let outside_retry_at = link.outside_retry_at();
         let settings_reloaded = self.announce_assist_settings_reload(cx);
-        self.sync_assist_page();
+        self.sync_navigation();
         if changed || settings_reloaded {
             screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
@@ -4103,7 +4189,6 @@ impl PurgeApp {
                 if id.is_some() && id != q.selected {
                     q.selected = id;
                     q.flyout = None;
-                    self.view.page_scroll = scroll::SmoothScroll::new();
                     if q.page.items_for() != q.selected.as_ref() {
                         q.page.close_items();
                     }
@@ -4160,7 +4245,12 @@ impl PurgeApp {
                 let r = q.page.review_expired();
                 q.take(r);
             }
-            "VDetails" | "BarOpenHistory" => self.go(Page::History),
+            "VDetails" => {
+                if let Some(Key::Session(session)) = key {
+                    self.open_history_cleanup(session);
+                }
+            }
+            "BarOpenHistory" => self.open_history_top(),
             _ => return false,
         }
         cx.request_redraw_all();
@@ -4362,6 +4452,8 @@ impl App for PurgeApp {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, ()>, event: Event) {
+        self.sync_navigation();
+        self.sync_inspectors();
         if matches!(
             self.shutdown,
             Some(Shutdown::Waiting { .. } | Shutdown::Exit)
@@ -4478,6 +4570,8 @@ impl App for PurgeApp {
         // TK-13: the files of a drop come one event each with nothing marking the last; the
         // frame after them takes them together.
         self.take_drop(cx);
+        self.sync_navigation();
+        self.sync_inspectors();
         self.view.clear_stale_keep_error(&self.model);
         if let Some(place) = &mut self.place {
             place.drawn(cx);
@@ -4535,6 +4629,24 @@ impl App for PurgeApp {
             }
         }
         self.ctls = ctls;
+        if self.model.page == Page::History
+            && self
+                .script_history_capture
+                .is_some_and(|height| size.1 >= height)
+            && let Some(target) = self
+                .ctls
+                .iter()
+                .flat_map(|c| c.scroll_targets)
+                .flatten()
+                .find(|t| t.pane == crate::bars::Pane::Page)
+        {
+            self.script_history_frame = Some((
+                target.offset,
+                (target.content - target.view.h).max(0.0),
+                self.view.page_scroll.target(),
+            ));
+            self.script_history_capture = None;
+        }
         self.assist_prompts_drawn(cx, previous_prompt_areas);
         if self.script.is_some() && self.paint_check.is_none() {
             self.paint_check = Some(crate::paint::self_check(p));

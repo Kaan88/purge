@@ -482,14 +482,17 @@ pub struct View {
     pub left_area: Rect,
     pub left_content: f32,
     /// Which scan owns the review list offset, including while a move is pending.
-    pub review_scan: Option<purge_ui_model::leftovers::ScanInfo>,
+    pub review_scan: Option<u64>,
     pub reveal_leftover: Option<purge_rpc::methods::CandidateRef>,
     /// A search result to reveal once the Programs list has its new layout.
     pub reveal_program: Option<purge_model::ProgramId>,
     /// A page's own scroll (Settings, History's detail), by page.
     pub page_scroll: SmoothScroll,
     /// The list and body offsets of pages other than the one currently open.
-    page_scrolls: HashMap<Page, (SmoothScroll, SmoothScroll, f32)>,
+    page_scrolls: HashMap<Page, (SmoothScroll, SmoothScroll)>,
+    pub scroll_page: Option<Page>,
+    pub storage_session: Option<purge_model::exec::session::SessionId>,
+    pub history_reveal: Option<purge_model::exec::session::SessionId>,
     keep_error: Option<(KeepErrorContext, &'static str)>,
     pub page_area: Rect,
     pub page_content: f32,
@@ -515,10 +518,7 @@ pub struct View {
     pub ev_scroll: SmoothScroll,
     pub ev_area: Rect,
     pub ev_content: f32,
-    pub evidence_item: Option<(
-        purge_ui_model::leftovers::ScanInfo,
-        purge_rpc::methods::CandidateRef,
-    )>,
+    pub evidence_item: Option<(u64, purge_rpc::methods::CandidateRef)>,
     /// The page and theme the last frame drew, to start the entrance when the page changes.
     pub shown: Option<(Page, ThemeChoice)>,
     /// The sidebar's width the last frame drew: while it moves, a page switch ends.
@@ -640,13 +640,11 @@ impl View {
             (
                 std::mem::take(&mut self.left_scroll),
                 std::mem::take(&mut self.page_scroll),
-                std::mem::take(&mut self.page_content),
             ),
         );
-        if let Some((left, body, content)) = self.page_scrolls.remove(&to) {
+        if let Some((left, body)) = self.page_scrolls.remove(&to) {
             self.left_scroll = left;
             self.page_scroll = body;
-            self.page_content = content;
         }
     }
 
@@ -697,6 +695,9 @@ impl View {
             reveal_program: None,
             page_scroll: SmoothScroll::new(),
             page_scrolls: HashMap::new(),
+            scroll_page: None,
+            storage_session: None,
+            history_reveal: None,
             keep_error: None,
             items_revealed: None,
             delete_revealed: None,

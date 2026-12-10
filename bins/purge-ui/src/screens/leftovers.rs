@@ -985,6 +985,9 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: boo
         centred_buttons(ui, card, by - BUTTON_H - 8.0, a);
         centred_buttons(ui, card, by, b);
     }
+    if let Some(result) = l.result() {
+        ui.key(id("OpenHistory"), Key::Session(result.session.clone()));
+    }
 }
 
 fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect, queued: bool) {
@@ -1028,6 +1031,9 @@ fn undone(ui: &mut Ui, l: &LeftoversModel, area: Rect, queued: bool) {
         (id("DoneButton"), "Done", primary, Some(glyph::CHECK), true),
     ];
     centred_buttons(ui, card, y, &list);
+    if let Some(result) = l.result() {
+        ui.key(id("OpenHistory"), Key::Session(result.session.clone()));
+    }
 }
 
 // ---- the review --------------------------------------------------------------------------------
@@ -1455,11 +1461,6 @@ enum ListRow {
 fn items(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let pal = ui.pal;
     let l = &m.flow.leftovers;
-    let scan = l.scan().copied();
-    if v.review_scan != scan {
-        v.review_scan = scan;
-        v.left_scroll = Default::default();
-    }
     ui.card(r);
     let view = Rect::new(r.x + 6.0, r.y + 6.0, r.w - 12.0, r.h - 12.0);
     let row_w = view.w - 10.0;
@@ -1894,11 +1895,6 @@ fn unbroken(name: &str) -> String {
 /// Always keep, and the assistant's entry. It scrolls on its own (audit P1 12).
 fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     let l = &m.flow.leftovers;
-    let item = l.scan().copied().zip(l.selected().copied());
-    if v.evidence_item != item {
-        v.evidence_item = item;
-        v.ev_scroll = Default::default();
-    }
     let pal = ui.pal;
     ui.card(r);
     let x = r.x + 16.0;

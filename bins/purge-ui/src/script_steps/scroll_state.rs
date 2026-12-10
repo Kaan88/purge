@@ -352,12 +352,12 @@ pub(super) fn add_steps(steps: &mut Vec<Step>) {
     );
 }
 
-fn insert_after<const N: usize>(steps: &mut Vec<Step>, name: &str, new: [Step; N]) {
+pub(super) fn insert_after<const N: usize>(steps: &mut Vec<Step>, name: &str, new: [Step; N]) {
     let at = steps.iter().position(|step| step.name == name).expect(name);
     steps.splice(at + 1..at + 1, new);
 }
 
-fn step(
+pub(super) fn step(
     name: &'static str,
     act: fn(&mut PurgeApp, &mut Cx<'_, ()>),
     check: fn(&PurgeApp) -> Result<String, String>,
@@ -371,7 +371,7 @@ fn step(
     }
 }
 
-fn long_details(app: &mut PurgeApp, row: usize, segments: usize) {
+pub(super) fn long_details(app: &mut PurgeApp, row: usize, segments: usize) {
     app.model.programs.inspect_row(row);
     if let Some(d) = app.model.programs.view.details.as_mut() {
         d.location = format!(r"C:\{}", r"Sample Folder\".repeat(segments));
@@ -379,7 +379,7 @@ fn long_details(app: &mut PurgeApp, row: usize, segments: usize) {
     }
 }
 
-fn evidence(app: &mut PurgeApp, index: usize, lines: usize) {
+pub(super) fn evidence(app: &mut PurgeApp, index: usize, lines: usize) {
     let l = &mut app.model.flow.leftovers;
     let candidate_id = l.items()[index].candidate_id;
     l.select(candidate_id);
@@ -397,14 +397,14 @@ fn evidence(app: &mut PurgeApp, index: usize, lines: usize) {
 
 // Grow the viewport and the body together. A clamp against the previous height loses part
 // of the offset even though the new body still has room for it.
-fn grow_viewport(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, offset: f32) {
+pub(super) fn grow_viewport(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, offset: f32) {
     let mut size = cx.window().inner_size();
     app.note = format!("{offset} {} {}", size.height, app.view.drawn_size.1);
     size.height += 72;
     let _ = cx.window().request_inner_size(size);
 }
 
-fn restore_viewport(app: &PurgeApp, cx: &mut Cx<'_, ()>) {
+pub(super) fn restore_viewport(app: &PurgeApp, cx: &mut Cx<'_, ()>) {
     let mut size = cx.window().inner_size();
     size.height = app
         .note
@@ -433,7 +433,11 @@ fn refresh_kept(app: &PurgeApp, offset: f32) -> Result<String, String> {
     Ok(format!("kept {offset} after refresh and resize"))
 }
 
-fn heading_at_top(app: &PurgeApp, heading: &'static str, offset: f32) -> Result<String, String> {
+pub(super) fn heading_at_top(
+    app: &PurgeApp,
+    heading: &'static str,
+    offset: f32,
+) -> Result<String, String> {
     want(
         offset == 0.0,
         format!("different object inherited offset {offset}"),
