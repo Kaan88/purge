@@ -68,7 +68,10 @@ purge-rpc = { path = "crates/purge-rpc" }
 purge-trace = { path = "crates/purge-trace" }
 purge-assist = { path = "crates/purge-assist" }
 
-# The shared Rust UI toolkit (markdown-shared-rs), pinned to 729ff3d: TK-23c cut tooltip (#293),
+# The shared Rust UI toolkit (markdown-shared-rs), pinned to c75980851: TK-28 clipped TextArea
+# input (#297), TK-29 named combo groups (#298), indexed focus/accessibility (#299), a macOS
+# picker test adjustment (#300), and LongText scroll glide corrections (#301).
+# Before it: 729ff3d TK-23c cut tooltip (#293),
 # TK-26 secret-field wiping (#294), search action column alignment opt-in (#296), and
 # TK-27 SelectableText::with_windowed_wrap (#295). It retains 53e4009's timeline fixes,
 # Information badges and InfoBar action bounds. Before it: 34a3da2 timeline snapping and
@@ -80,11 +83,11 @@ purge-assist = { path = "crates/purge-assist" }
 # TK-5 popup nodes; before it f70174e, and aff4312: TK-1 fixed font files, textfield::FieldInput,
 # host::Event::PressLost, Palette::cancel). The approved mockup used main 294d330 (feat/anim
 # merged, DECISIONS 2026-11-25). Pin history: docs/UI_RUST_PLAN.md.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "729ff3d40e455396908e13c4b889c2c93a8a6439", features = ["host", "a11y"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "729ff3d40e455396908e13c4b889c2c93a8a6439" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c75980851c86b87a1179f2b5293f41a98e0826ba", features = ["host", "a11y"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c75980851c86b87a1179f2b5293f41a98e0826ba" }
 # The toolkit's bitmap, named by the broker's consent dialog where it draws without a window (its
 # preview pictures and tests). The same crate mdshared-ui draws with.
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "729ff3d40e455396908e13c4b889c2c93a8a6439" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c75980851c86b87a1179f2b5293f41a98e0826ba" }
 # The window crate under the toolkit's host, at the toolkit's own version and features: named by the
 # broker's consent dialog for its window's handle and size (mdshared-ui does not re-export it).
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
