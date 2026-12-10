@@ -10,6 +10,7 @@ use mdshared_ui::gfx::{Face, Rect, Wrap};
 use mdshared_ui::glyph;
 use mdshared_ui::scroll::SmoothScroll;
 use mdshared_ui::seltext::{LongText, SelectableText};
+use mdshared_ui::textarea::{Area, AreaColors, InputArea, TabKey, TextArea};
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit, FieldInput, TextField};
 use purge_ui_model::assist::{Card, MAX_QUESTION_CHARS, PaneState, Reach, text};
 
@@ -20,6 +21,8 @@ use crate::ui::{BUTTON_H, Id, Key, Role, Style, Tone, Ui, id};
 use crate::view::{EDIT_LABELS, View};
 
 const ROW: f32 = 42.0;
+const PROMPT_H: f32 = 50.0;
+const MODAL_SCROLL: &str = "assist-modal";
 
 fn within(a: Rect, b: Rect) -> Option<Rect> {
     let hit = crate::ui::within(a, b);
@@ -46,8 +49,16 @@ pub struct Edit {
     pub area: Option<FieldArea>,
 }
 
+pub struct PromptEdit {
+    pub id: Id,
+    pub field: TextArea,
+    pub area: Option<InputArea>,
+    pub ime_caret: Option<Rect>,
+}
+
 pub struct AssistView {
-    pub edits: [Edit; 6],
+    pub edits: [Edit; 4],
+    pub prompts: [PromptEdit; 2],
     pub cards: SmoothScroll,
     pub cards_area: Rect,
     pub cards_height: f32,
@@ -67,12 +78,10 @@ pub struct AssistView {
 impl Default for AssistView {
     fn default() -> Self {
         let edits = [
-            (PROMPT, "assist-prompt"),
             (ADDRESS, "assist-address"),
             (KEY, "assist-key"),
             (NAME, "assist-name"),
             (PICKER, "assist-picker"),
-            (ITEM_PROMPT, "assist-item"),
         ]
         .map(|(id, timer)| {
             let mut field = TextField::new();
@@ -93,6 +102,18 @@ impl Default for AssistView {
         });
         Self {
             edits,
+            prompts: [(PROMPT, "assist-prompt"), (ITEM_PROMPT, "assist-item")].map(
+                |(id, timer)| PromptEdit {
+                    id,
+                    field: TextArea::new()
+                        .wrap(true)
+                        .tab_key(TabKey::MoveFocus)
+                        .labels(EDIT_LABELS)
+                        .timer_name(timer),
+                    area: None,
+                    ime_caret: None,
+                },
+            ),
             cards: SmoothScroll::new(),
             cards_area: Rect::default(),
             cards_height: 0.0,
@@ -117,12 +138,11 @@ impl Default for AssistView {
 impl AssistView {
     fn edit_index(id: Id) -> usize {
         match id {
-            ADDRESS => 1,
-            KEY => 2,
-            NAME => 3,
-            PICKER => 4,
-            ITEM_PROMPT => 5,
-            _ => 0,
+            ADDRESS => 0,
+            KEY => 1,
+            NAME => 2,
+            PICKER => 3,
+            _ => unreachable!("not an assistant service field"),
         }
     }
 
@@ -130,17 +150,25 @@ impl AssistView {
         &mut self.edits[Self::edit_index(id)]
     }
 
+    pub fn prompt(&mut self, id: Id) -> &mut PromptEdit {
+        &mut self.prompts[usize::from(id == ITEM_PROMPT)]
+    }
+
     pub fn text(&self, id: Id) -> &str {
-        if id == MODEL {
-            return self.model_combo.text();
+        match id {
+            MODEL => self.model_combo.text(),
+            PROMPT | ITEM_PROMPT => self.prompts[usize::from(id == ITEM_PROMPT)].field.text(),
+            _ => self.edits[Self::edit_index(id)].field.text(),
         }
-        self.edits[Self::edit_index(id)].field.text()
     }
 
     pub fn cancel(&mut self) -> bool {
         let mut ended = self.model_combo.focus_lost() | self.model_input.cancel();
         for edit in &mut self.edits {
             ended |= edit.input.is_dragging() | edit.input.cancel();
+        }
+        for prompt in &mut self.prompts {
+            ended |= prompt.field.is_dragging() | prompt.field.cancel();
         }
         ended
     }
@@ -213,6 +241,68 @@ fn field(
         focused,
     );
     ui.ring(edit.id, r, 5.0);
+}
+
+fn prompt_field(
+    ui: &mut Ui,
+    edit: &mut PromptEdit,
+    r: Rect,
+    viewport: Rect,
+    label: &str,
+    blink: Option<std::time::Duration>,
+) {
+    let pal = ui.pal;
+    let focused = ui.focus.is_focused(edit.id);
+    if !focused {
+        edit.field.set_preedit(None);
+    }
+    let layout = Area::new(
+        Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0),
+        Face::Ui,
+        13.0,
+        ui.p.scale,
+    );
+    let input = layout.with_hit_clip(viewport);
+    edit.area = Some(input);
+    edit.ime_caret = None;
+    ui.reg(
+        edit.id,
+        r,
+        Role::Edit(edit.field.text().to_owned()),
+        label,
+        true,
+    );
+    if within(r, viewport).is_none() {
+        return;
+    }
+    let active = focused && ui.cx.focused();
+    let old = ui.clip(viewport);
+    ui.p.frame(
+        r,
+        5.0,
+        pal.field,
+        if active { pal.accent } else { pal.popup_line },
+    );
+    edit.field.set_placeholder(label);
+    let caret_on = edit
+        .field
+        .blink_caret(ui.cx.anim(), (edit.id, "caret"), blink, active);
+    let highlight = mdshared_ui::tokens::highlight_pair(&pal, ui.hc);
+    let caret = edit.field.draw_highlighted(
+        ui.p,
+        layout,
+        &AreaColors::from_palette(&pal),
+        highlight,
+        active,
+        caret_on,
+    );
+    if focused {
+        edit.ime_caret = caret.and_then(|caret| input.visible_caret(caret));
+    }
+    let hot = ui.hot(edit.id);
+    edit.field.draw_bars(ui.p, &pal, layout, hot);
+    ui.ring(edit.id, r, 5.0);
+    ui.p.restore(old);
 }
 
 fn button(ui: &mut Ui, id: Id, x: f32, y: f32, label: &str, selected: bool, enabled: bool) -> f32 {
@@ -295,15 +385,15 @@ pub fn open_program_scan(m: &Model) -> Option<&str> {
 
 pub fn program_question(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, viewport: Rect) -> f32 {
     let used = v.assist.text(PROMPT).chars().count();
-    field(
+    prompt_field(
         ui,
-        v.assist.edit(PROMPT),
-        Rect::new(r.x, r.y, r.w, BUTTON_H),
+        v.assist.prompt(PROMPT),
+        Rect::new(r.x, r.y, r.w, PROMPT_H),
         viewport,
         "Question",
         v.blink,
     );
-    let y = r.y + BUTTON_H + 6.0;
+    let y = r.y + PROMPT_H + 6.0;
     let height = wrapped(
         ui,
         id("AssistProgramCapacity"),
@@ -406,15 +496,15 @@ pub fn ask_item(ui: &mut Ui, m: &Model, v: &mut View, area: Rect, viewport: Rect
         12.0,
         ui.pal.muted,
     );
-    field(
+    prompt_field(
         ui,
-        v.assist.edit(ITEM_PROMPT),
-        Rect::new(x, y, w, BUTTON_H),
+        v.assist.prompt(ITEM_PROMPT),
+        Rect::new(x, y, w, PROMPT_H),
         viewport,
         "Question (optional)",
         v.blink,
     );
-    y += BUTTON_H + 4.0;
+    y += PROMPT_H + 4.0;
     let used = v.assist.text(ITEM_PROMPT).chars().count();
     let cap = MAX_QUESTION_CHARS;
     y += wrapped(
@@ -638,7 +728,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     } else {
         &status
     };
-    let foot = r.bottom() - if outside { 14.0 } else { 77.0 };
+    let foot = r.bottom() - if outside { 14.0 } else { PROMPT_H + 45.0 };
     let cards = Rect::new(x, y, w, (foot - y - 6.0).max(0.0));
     request_results(ui, m, &mut v.assist, cards, status);
     if outside {
@@ -657,10 +747,10 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     );
     let foot = foot + 23.0;
     let aw = ui.button_w("Review request", None);
-    field(
+    prompt_field(
         ui,
-        v.assist.edit(PROMPT),
-        Rect::new(x, foot, w - aw - 7.0, BUTTON_H),
+        v.assist.prompt(PROMPT),
+        Rect::new(x, foot, w - aw - 7.0, PROMPT_H),
         r,
         text::PROMPT_PLACEHOLDER,
         v.blink,
@@ -672,9 +762,7 @@ pub fn pane(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         foot,
         "Review request",
         false,
-        ready
-            && used <= MAX_QUESTION_CHARS
-            && !v.assist.edit(PROMPT).field.text().trim().is_empty(),
+        ready && used <= MAX_QUESTION_CHARS && !v.assist.text(PROMPT).trim().is_empty(),
     );
     ui.p.restore(clip);
 }
@@ -1449,7 +1537,7 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
                     v.modal_height = labels.iter().map(|(_, h)| h + 6.0).sum();
                     let off = v
                         .modal
-                        .offset(ui.cx.anim(), "assist-modal", v.modal_height, body.h);
+                        .offset(ui.cx.anim(), MODAL_SCROLL, v.modal_height, body.h);
                     let old = ui.clip(body);
                     let first = ui.ctls.len();
                     let mut y = body.y - off;
@@ -1609,12 +1697,14 @@ fn dialog_text(
         (Face::Ui, 13.0)
     };
     v.modal_area = area;
-    let offset = v.modal.offset(
+    let offset = v.modal.offset_f64(
         ui.cx.anim(),
-        "assist-modal",
-        v.modal_height.max(head),
-        area.h,
+        MODAL_SCROLL,
+        f64::from(v.modal_height.max(head)),
+        f64::from(area.h),
     );
+    let head_offset = f64::from(head);
+    let asked_top = (offset - head_offset).max(0.0);
     let frame = v.long.frame(
         ui.p,
         &ui.pal,
@@ -1622,19 +1712,17 @@ fn dialog_text(
         face,
         size,
         &v.body,
-        f64::from((offset - head).max(0.0)),
+        asked_top,
         f64::from(area.h),
     );
     v.modal_height = head + frame.height as f32;
-    let offset = if offset < head {
+    let offset = if offset < head_offset {
         offset
     } else {
-        let corrected = head + frame.top as f32;
-        if corrected != offset {
-            v.modal.jump_to(corrected, v.modal_height, area.h);
-        }
-        corrected
-    };
+        v.modal
+            .shift_by(ui.cx.anim(), MODAL_SCROLL, frame.top - asked_top);
+        head_offset + frame.top
+    } as f32;
     let old = ui.clip(area);
     let mut y = area.y - offset;
     for ((control, message), height) in header.iter().zip(heights) {

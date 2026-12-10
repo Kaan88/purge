@@ -7,6 +7,7 @@ use mdshared_ui::gfx::Gfx;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::platform;
+use mdshared_ui::textarea::Outcome as PromptOutcome;
 use mdshared_ui::textfield::FieldOutcome;
 use purge_ui_model::assist::{AssistRequest, Card, Reach, Task, text};
 
@@ -48,13 +49,24 @@ impl PurgeApp {
             self.view.page_dirty = true;
             return;
         }
-        if self.assist_fields_live()
-            && let Some(edit) = self
-                .view
-                .assist
-                .edits
-                .iter_mut()
-                .find(|e| e.area.is_some() && mdshared_ui::a11y::id(&e.id.author()) == node)
+        if !self.assist_fields_live() {
+            return;
+        }
+        if self.model.assist.dialog.is_none()
+            && let Some(prompt) = self.view.assist.prompts.iter_mut().find(|prompt| {
+                prompt.area.is_some() && mdshared_ui::a11y::id(&prompt.id.author()) == node
+            })
+        {
+            prompt.field.set_text(text);
+            self.view.page_dirty = true;
+            return;
+        }
+        if let Some(edit) = self
+            .view
+            .assist
+            .edits
+            .iter_mut()
+            .find(|e| e.area.is_some() && mdshared_ui::a11y::id(&e.id.author()) == node)
         {
             let control = edit.id;
             edit.field.set_text(text);
@@ -84,6 +96,9 @@ impl PurgeApp {
             return true;
         }
         // Give the popup its events first; a press dismissing it never reaches another field.
+        if self.model.assist.dialog.is_none() && self.assist_prompt_event(cx, event) {
+            return true;
+        }
         let active = self
             .view
             .assist
@@ -111,22 +126,12 @@ impl PurgeApp {
                 && !k.mods.alt
                 && !edit.input.menu_open()
             {
-                let action = match control {
-                    PROMPT => "AssistSendButton",
-                    ITEM_PROMPT => "AssistItemReview",
-                    PICKER => {
-                        if let Some(choice) = picker_choice(&self.model.assist, edit.field.text()) {
-                            self.assist_action(cx, choice);
-                        }
-                        return true;
+                if control == PICKER {
+                    if let Some(choice) = picker_choice(&self.model.assist, edit.field.text()) {
+                        self.assist_action(cx, choice);
                     }
-                    _ => "AssistUse",
-                };
-                let action = Id(action, 0);
-                if matches!(control, PROMPT | ITEM_PROMPT)
-                    || self.ctl(action).is_some_and(|c| !c.disabled)
-                {
-                    self.assist_action(cx, action);
+                } else if self.ctl(id("AssistUse")).is_some_and(|c| !c.disabled) {
+                    self.assist_action(cx, id("AssistUse"));
                 }
                 return true;
             }
@@ -162,6 +167,89 @@ impl PurgeApp {
             }
             self.view.page_dirty = true;
             cx.request_redraw_all();
+            return true;
+        }
+        false
+    }
+
+    fn assist_prompt_event(&mut self, cx: &mut Cx<'_, ()>, event: &Event) -> bool {
+        let prompts = &mut self.view.assist.prompts;
+        let first = usize::from(prompts[1].field.menu_open() || prompts[1].field.is_dragging());
+        for i in [first, 1 - first] {
+            let prompt = &mut prompts[i];
+            let Some(input) = prompt.area else {
+                prompt.field.cancel();
+                continue;
+            };
+            let control = prompt.id;
+            let focused = self.focus.is_focused(control);
+            if focused
+                && let Event::Key(key) = event
+                && key.name == Some(KeyName::Enter)
+            {
+                if key.mods.alt {
+                    return true;
+                }
+                if !key.mods.shift && !prompt.field.menu_open() && prompt.field.preedit().is_none()
+                {
+                    let action = if control == PROMPT {
+                        "AssistSendButton"
+                    } else {
+                        "AssistItemReview"
+                    };
+                    if !key.repeat {
+                        self.assist_action(cx, id(action));
+                    }
+                    return true;
+                }
+            }
+            let outcome = prompt.field.on_event_in(cx, input, focused, event);
+            if let Event::PointerMove { x, y } = event {
+                let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
+                let cursor = prompt.field.cursor_at_in(gfx, input, (*x, *y));
+                if cursor.is_some() || outcome.taken() {
+                    if let Some(cursor) = cursor {
+                        cx.set_cursor(cursor);
+                    }
+                    self.pointer = (*x, *y);
+                    let previous_row = self.view.list.hot.take();
+                    if self.hover != Some(control) || previous_row.is_some() || outcome.redraw() {
+                        self.hover = Some(control);
+                        self.view.page_dirty = true;
+                        cx.request_redraw_all();
+                    }
+                    return true;
+                }
+            }
+            if !outcome.taken() {
+                continue;
+            }
+            match event {
+                Event::Press { x, y, .. } => {
+                    self.pointer = (*x, *y);
+                    self.focus.pointer_used();
+                    self.pressed = None;
+                }
+                Event::Key(_) => self.focus.key_used(),
+                _ => {}
+            }
+            if outcome == PromptOutcome::Focus {
+                self.focus.focus(control);
+            }
+            if focused
+                && outcome.redraw()
+                && !prompt.field.menu_open()
+                && matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_))
+            {
+                let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
+                if let Some(line) = prompt.field.caret_line_box(gfx, input.layout()) {
+                    self.reveal_control_rect(control, Some(line));
+                }
+            }
+            if outcome.redraw() {
+                self.view.page_dirty = true;
+                cx.request_redraw_all();
+            }
             return true;
         }
         false
@@ -253,6 +341,26 @@ impl PurgeApp {
             }
             return true;
         }
+        if let Some(prompt) = self
+            .view
+            .assist
+            .prompts
+            .iter_mut()
+            .find(|p| p.field.timer() == name)
+        {
+            if live
+                && self.model.assist.dialog.is_none()
+                && let Some(area) = prompt.area
+            {
+                if prompt.field.on_timer_in(cx, area, name).redraw() {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+            } else {
+                prompt.field.cancel();
+            }
+            return true;
+        }
         let Some(edit) = self.view.assist.edits.iter_mut().find(|e| e.timer == name) else {
             return false;
         };
@@ -270,6 +378,63 @@ impl PurgeApp {
             edit.input.cancel();
         }
         true
+    }
+
+    pub(super) fn assist_prompts_drawn(
+        &mut self,
+        cx: &mut Cx<'_, ()>,
+        previous: [Option<mdshared_ui::textarea::InputArea>; 2],
+    ) {
+        let live = self.assist_fields_live() && self.model.assist.dialog.is_none();
+        for (prompt, before) in self.view.assist.prompts.iter_mut().zip(previous) {
+            if !live || prompt.area.is_none() {
+                prompt.field.cancel();
+            } else if let Some(input) = prompt.area
+                && Some(input) != before
+                && prompt.field.is_dragging()
+            {
+                let gfx = self.view.hit_gfx.get_or_insert_with(Gfx::new);
+                let now = cx.now();
+                if prompt
+                    .field
+                    .pointer_move_in(gfx, input, self.pointer, now)
+                    .redraw()
+                {
+                    self.view.page_dirty = true;
+                    cx.request_redraw_all();
+                }
+                if let Some(at) = prompt.field.deadline() {
+                    cx.timer_at(prompt.field.timer(), at);
+                } else {
+                    cx.cancel_timer(prompt.field.timer());
+                }
+            }
+        }
+        let focused = self.focus.focused();
+        let prompt = self
+            .view
+            .assist
+            .prompts
+            .iter_mut()
+            .find(|p| Some(p.id) == focused);
+        // An empty placement keeps IME allowed until the other fields supply their own carets.
+        let unplaced = mdshared_ui::gfx::Rect::new(0.0, 0.0, -1.0, -1.0);
+        let caret = if let Some(prompt) = prompt.filter(|p| live && p.area.is_some()) {
+            Some(prompt.ime_caret.unwrap_or(unplaced))
+        } else {
+            let field = focused.and_then(|id| self.ctl(id)).filter(|c| {
+                matches!(c.role, crate::ui::Role::Edit(_)) && (!self.overlay() || c.modal)
+            });
+            field.map(|_| unplaced)
+        };
+        self.set_edit_ime_focus(cx, caret);
+    }
+
+    fn set_edit_ime_focus(&mut self, cx: &mut Cx<'_, ()>, caret: Option<mdshared_ui::gfx::Rect>) {
+        cx.set_ime_focus(caret);
+        if self.scripted {
+            self.script_ime_focus = caret;
+        }
     }
 
     pub(super) fn assist_wheel(&mut self, dy: f32) -> bool {
@@ -398,7 +563,11 @@ impl PurgeApp {
                         _ => None,
                     };
                     if let Some(body) = body {
-                        platform::set_clipboard_text(body);
+                        if self.scripted {
+                            self.script_copied_body = Some(body.to_owned());
+                        } else {
+                            platform::set_clipboard_text(body);
+                        }
                     }
                 }
                 Id("AssistCopyAnswer", _) => {
@@ -576,8 +745,7 @@ impl PurgeApp {
                     && self.view.assist.text(PROMPT).chars().count()
                         <= purge_ui_model::assist::MAX_QUESTION_CHARS =>
             {
-                a.pane
-                    .ask(self.view.assist.edit(PROMPT).field.text(), &a.settings)
+                a.pane.ask(self.view.assist.text(PROMPT), &a.settings)
             }
             "DAskButton" if !a.refreshing && !a.testing => {
                 let Some(Key::Candidate(id)) = key else {
@@ -587,7 +755,7 @@ impl PurgeApp {
                     return true;
                 }
                 if a.item_question != Some(id) {
-                    self.view.assist.edit(ITEM_PROMPT).field.clear();
+                    self.view.assist.prompt(ITEM_PROMPT).field.set_text("");
                 }
                 a.item_question = Some(id);
                 a.pane.check_item(&a.settings)
@@ -602,11 +770,8 @@ impl PurgeApp {
                 {
                     return true;
                 }
-                a.pane.ask_item_question(
-                    &id,
-                    self.view.assist.edit(ITEM_PROMPT).field.text(),
-                    &a.settings,
-                )
+                a.pane
+                    .ask_item_question(&id, self.view.assist.text(ITEM_PROMPT), &a.settings)
             }
             "AssistAskScan" => {
                 a.open = true;
@@ -646,7 +811,7 @@ impl PurgeApp {
                         question,
                         item: None,
                     }) => {
-                        self.view.assist.edit(PROMPT).field.set_text(question);
+                        self.view.assist.prompt(PROMPT).field.set_text(question);
                         self.focus.focus(PROMPT);
                         self.focus.key_used();
                         Vec::new()
@@ -659,7 +824,11 @@ impl PurgeApp {
                         self.model.flow.ltake(calls);
                         a.item_question = Some(*item);
                         a.evidence_tab = true;
-                        self.view.assist.edit(ITEM_PROMPT).field.set_text(question);
+                        self.view
+                            .assist
+                            .prompt(ITEM_PROMPT)
+                            .field
+                            .set_text(question);
                         self.focus.focus(ITEM_PROMPT);
                         self.focus.key_used();
                         a.pane.check_item(&a.settings)

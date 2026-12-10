@@ -41,6 +41,18 @@ fn want(cond: bool, what: impl Into<String>) -> Result<(), String> {
     if cond { Ok(()) } else { Err(what.into()) }
 }
 
+fn ime_focus_is(app: &PurgeApp, control: Id, enabled: bool) -> Result<(), String> {
+    want(
+        app.focus.is_focused(control) && app.script_ime_focus.is_some() == enabled,
+        format!(
+            "expected IME permission {enabled} at {}, got focus {:?} and IME {:?}",
+            control.author(),
+            app.focus.focused(),
+            app.script_ime_focus,
+        ),
+    )
+}
+
 fn has_id(app: &PurgeApp, i: Id) -> Result<(), String> {
     want(app.ctl(i).is_some(), format!("no control {}", i.author()))
 }
@@ -961,6 +973,7 @@ pub fn steps() -> Vec<Step> {
                     app.focus.focused() == Some(id("SearchBox")),
                     "the filter field has the keyboard",
                 )?;
+                ime_focus_is(app, id("SearchBox"), true)?;
                 want(pr.query == "fire", format!("query is {:?}", pr.query))?;
                 want(
                     !pr.rows.is_empty()
@@ -976,8 +989,25 @@ pub fn steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "ime-focus-programs-list",
+            act: |app, cx| {
+                let selection = app.model.programs.sel.clone();
+                app.press_key(cx, KeyName::Down, NONE);
+                app.model.programs.sel = selection;
+            },
+            check: |app| {
+                ime_focus_is(app, LIST, false)?;
+                Ok("Down from the filter focuses the Programs list and clears IME".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
             name: "search-no-match",
-            act: |app, cx| app.type_text(cx, "zzz"),
+            act: |app, cx| {
+                app.focus.focus(id("SearchBox"));
+                app.type_text(cx, "zzz");
+            },
             check: |app| {
                 want(app.model.programs.rows.is_empty(), "no rows")?;
                 has(app, "NoMatchText")?;
@@ -1254,6 +1284,7 @@ pub fn steps() -> Vec<Step> {
             check: |app| {
                 let search = &app.view.title_search.widget;
                 want(search.is_open(), "the search did not open")?;
+                ime_focus_is(app, id("CommandField"), true)?;
                 want(
                     search
                         .results()
@@ -7488,6 +7519,7 @@ fn force_steps() -> Vec<Step> {
                     app.focus.focused() == Some(id("ForcePathField")),
                     "the keyboard is in the field",
                 )?;
+                ime_focus_is(app, id("ForcePathField"), true)?;
                 let f = app.model.flow.page.force_controller();
                 want(
                     !f.is_busy() && f.completed_outcome().is_none(),
@@ -9038,6 +9070,8 @@ fn assist_steps() -> Vec<Step> {
     use purge_ui_model::assist::{AssistMode, Card, FailReason, PaneState, WarningState};
 
     const QUESTION: &str = "why keep these?";
+    const PROGRAM_QUESTION: &str = "what would i keep?\nwhich files?";
+    const ALT: mdshared_ui::keys::Mods = mdshared_ui::keys::Mods { alt: true, ..NONE };
 
     fn assist_click<const N: usize>(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
         const CONTROLS: [&str; 9] = [
@@ -9100,14 +9134,8 @@ fn assist_steps() -> Vec<Step> {
             .map_or(0, |e| e.len())
     }
 
-    fn question_field(app: &PurgeApp) -> Result<&str, String> {
-        app.view
-            .assist
-            .edits
-            .iter()
-            .find(|edit| edit.id == id("AssistPromptField"))
-            .map(|edit| edit.field.text())
-            .ok_or_else(|| "no question field".into())
+    fn question_field(app: &PurgeApp) -> &str {
+        app.view.assist.text(id("AssistPromptField"))
     }
 
     fn contrast(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, on: bool) {
@@ -9120,6 +9148,29 @@ fn assist_steps() -> Vec<Step> {
             app.focus.is_focused(control),
             format!("expected keyboard focus on {}", control.0),
         )
+    }
+
+    fn review_with_ctrl_enter(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, control: Id) {
+        let selection = app.model.programs.sel.clone();
+        app.press_key(cx, KeyName::Enter, CTRL);
+        let a = &app.model.assist;
+        let reviewing = matches!(
+            a.pane.state(&a.settings),
+            PaneState::Waiting | PaneState::Preview
+        );
+        app.script_review_shortcut_error = if !reviewing {
+            Some("Ctrl+Enter did not start review")
+        } else if app.model.programs.sel != selection {
+            Some("Ctrl+Enter changed the Programs selection")
+        } else {
+            None
+        };
+        if !reviewing {
+            // Keep the rest of the walk usable when this shortcut regresses.
+            app.model.programs.sel = selection;
+            app.focus.focus(control);
+            app.press_key(cx, KeyName::Enter, NONE);
+        }
     }
 
     fn address(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, value: &str) {
@@ -9150,6 +9201,7 @@ fn assist_steps() -> Vec<Step> {
                 has(app, "AssistPickerQuery")?;
                 has_id(app, Id("AssistProvider", 0))?;
                 focus_is(app, id("AssistPickerQuery"))?;
+                ime_focus_is(app, id("AssistPickerQuery"), true)?;
                 Ok("one grouped provider picker with initial keyboard focus".into())
             },
             settle: 330,
@@ -9181,6 +9233,7 @@ fn assist_steps() -> Vec<Step> {
             },
             check: |app| {
                 has(app, "AssistAddressField")?;
+                ime_focus_is(app, id("AssistServiceNameField"), true)?;
                 want(
                     app.model.assist.settings.endpoints().is_empty(),
                     "setup has not saved a service",
@@ -9188,6 +9241,18 @@ fn assist_steps() -> Vec<Step> {
                 Ok("Ollama is an unsaved draft".into())
             },
             settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-ime-focus-button",
+            act: |app, _| {
+                app.focus.focus(id("AssistLoadModels"));
+            },
+            check: |app| {
+                ime_focus_is(app, id("AssistLoadModels"), false)?;
+                Ok("moving from the service name to Load models clears IME".into())
+            },
+            settle: 300,
             early: false,
         },
         Step {
@@ -9231,6 +9296,7 @@ fn assist_steps() -> Vec<Step> {
             },
             check: |app| {
                 focus_is(app, id("AssistModelBox"))?;
+                ime_focus_is(app, id("AssistModelBox"), true)?;
                 want(
                     app.view.assist.model_combo.is_open()
                         && app.view.assist.model_combo.shown() == [0, 1],
@@ -9274,6 +9340,73 @@ fn assist_steps() -> Vec<Step> {
                 Ok("qwen2.5 selected in the draft".into())
             },
             settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-filter-grouped-catalogue",
+            act: |app, cx| {
+                app.model.assist.catalogue = crate::link::assist::Catalogue::Loaded(
+                    ["llama3", "qwen2", "qwen2.5"].map(str::to_owned).into(),
+                );
+                app.press_key(cx, KeyName::Char('a'), CTRL);
+                app.type_text(cx, "qwen");
+            },
+            check: |app| {
+                want(
+                    app.view.assist.model_combo.shown() == [1, 2],
+                    "the filtered catalogue should show suggestion keys 1 and 2",
+                )?;
+                let mut tree = a11y::Tree::new(a11y::id("PurgeWindow"));
+                tree.begin();
+                let focus = app.build_tree(&mut tree, "Purge", 1.0);
+                let tree = tree.end(focus);
+                let key = a11y::item_id(a11y::id("AssistModelList"), 2);
+                want(
+                    tree.nodes.iter().any(|(id, node)| {
+                        *id == key
+                            && node.role() == accesskit::Role::ListBoxOption
+                            && node.label() == Some("qwen2.5")
+                            && node.supports_action(accesskit::Action::Click)
+                    }),
+                    "the second displayed option is exposed by suggestion key 2",
+                )?;
+                Ok("the filtered grouped list exposes its second option to automation".into())
+            },
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-model-choice-by-automation",
+            act: |app, cx| {
+                app.event(
+                    cx,
+                    Event::Action(accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node: a11y::item_id(a11y::id("AssistModelList"), 2),
+                        data: None,
+                    }),
+                );
+                let combo = &mut app.view.assist.model_combo;
+                app.note = format!("value {:?}, popup open {}", combo.text(), combo.is_open());
+                combo.close();
+                combo.set_text("qwen2.5");
+                app.model.assist.catalogue = crate::link::assist::Catalogue::Loaded(
+                    ["llama3", "qwen2.5"].map(str::to_owned).into(),
+                );
+            },
+            check: |app| {
+                want(
+                    app.note == "value \"qwen2.5\", popup open false",
+                    format!(
+                        "UIA should select the second displayed model, got {}",
+                        app.note
+                    ),
+                )?;
+                focus_is(app, id("AssistModelBox"))?;
+                Ok("UIA chose qwen2.5 by suggestion key".into())
+            },
+            settle: 350,
             early: false,
         },
         Step {
@@ -9508,23 +9641,119 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
-            name: "assist-program-request",
+            name: "assist-program-edit-menu-open",
             act: |app, cx| {
                 app.focus.focus(id("AssistPromptField"));
-                app.type_text(cx, "what would i keep?");
-                app.press_key(cx, KeyName::Enter, NONE);
+                app.type_text(cx, "draft before review");
+                app.press_key(cx, KeyName::F(10), SHIFT);
+            },
+            check: |app| {
+                want(
+                    app.view.assist.prompts[0].field.menu_open(),
+                    "the program composer's edit menu did not open",
+                )?;
+                ime_focus_is(app, id("AssistPromptField"), true)?;
+                Ok(
+                    "the program composer holds keyboard and IME focus with its edit menu open"
+                        .into(),
+                )
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-program-edit-menu-escape",
+            act: |app, cx| app.press_key(cx, KeyName::Escape, NONE),
+            check: |app| {
+                focus_is(app, id("AssistPromptField"))?;
+                let a = &app.model.assist;
+                want(
+                    !app.view.assist.prompts[0].field.menu_open()
+                        && app.model.page == Page::Programs
+                        && a.dialog.is_none()
+                        && !a.program_preview
+                        && outbox_count(app) == 0
+                        && question_field(app) == "draft before review",
+                    "Escape should close only the edit menu and preserve the unsent draft",
+                )?;
+                Ok(
+                    "Escape closed the menu; focus and the unsent draft stayed in the composer"
+                        .into(),
+                )
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-program-request",
+            act: |app, cx| {
+                let control = id("AssistPromptField");
+                app.focus.focus(control);
+                app.press_key(cx, KeyName::Char('a'), CTRL);
+                let (first, second) = PROGRAM_QUESTION.split_once('\n').unwrap();
+                app.type_text(cx, first);
+                app.press_key(cx, KeyName::Enter, SHIFT);
+                app.type_text(cx, second);
+                review_with_ctrl_enter(app, cx, control);
+            },
+            check: |app| {
+                preview(app)?;
+                if let Some(error) = app.script_review_shortcut_error {
+                    return Err(error.into());
+                }
+                want(
+                    outbox_count(app) == 0,
+                    "the program request is still unsent",
+                )?;
+                Ok("Ctrl+Enter reviews the inline Programs question".into())
+            },
+            settle: 850,
+            early: true,
+        },
+        Step {
+            name: "assist-program-multiline-exact-preview",
+            act: |app, cx| {
+                app.click(cx, id("AssistViewBody"));
             },
             check: |app| {
                 preview(app)?;
                 want(
-                    label_of(app, "AssistPreviewQuestion") == "what would i keep?"
-                        && outbox_count(app) == 0,
-                    "verbatim question awaits approval",
+                    app.view.assist.show_exact,
+                    "the exact request is still hidden",
                 )?;
-                Ok("inline Program request prepares the matching scan".into())
+                let text = label_of(app, "AssistPreviewText");
+                let question = format!("BEGIN QUESTION\n{PROGRAM_QUESTION}\nEND QUESTION");
+                want(
+                    text.contains(&question),
+                    "the exact request lost the typed line break",
+                )?;
+                Ok("the exact request body has both question lines".into())
             },
-            settle: 850,
-            early: true,
+            settle: 350,
+            early: false,
+        },
+        Step {
+            name: "assist-program-multiline-copy",
+            act: |app, cx| {
+                app.script_copied_body = None;
+                app.click(cx, id("AssistCopyBody"));
+            },
+            check: |app| {
+                let Some(copied) = &app.script_copied_body else {
+                    return Err("Copy did not hand the text to the clipboard writer".into());
+                };
+                let question = format!("BEGIN QUESTION\n{PROGRAM_QUESTION}\nEND QUESTION");
+                want(
+                    copied == &label_of(app, "AssistPreviewText") && copied.contains(&question),
+                    "Copy should hand the clipboard the exact multiline body",
+                )?;
+                Ok(
+                    "the clipboard writer received the preview's bytes, including the line break"
+                        .into(),
+                )
+            },
+            settle: 300,
+            early: false,
         },
         Step {
             name: "assist-program-back-to-edit",
@@ -9591,17 +9820,32 @@ fn assist_steps() -> Vec<Step> {
             early: true,
         },
         Step {
+            name: "assist-ime-focus-item-question",
+            act: |app, _| {
+                app.focus.focus(id("AssistItemQuestion"));
+            },
+            check: |app| {
+                ime_focus_is(app, id("AssistItemQuestion"), true)?;
+                Ok("IME is enabled for the inline item question".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
             name: "assist-item-approval",
             act: |app, cx| {
                 app.focus.focus(id("AssistItemQuestion"));
                 app.type_text(cx, "what is this?");
+                app.press_key(cx, KeyName::Enter, SHIFT);
+                app.type_text(cx, "can i keep it?");
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
                 preview(app)?;
                 want(
-                    label_of(app, "AssistPreviewQuestion").ends_with("what is this?"),
-                    "item question appears before the exact body",
+                    label_of(app, "AssistPreviewQuestion")
+                        .ends_with("what is this?\ncan i keep it?"),
+                    "the item question keeps both lines in the preview",
                 )?;
                 Ok("item question awaits review".into())
             },
@@ -9639,6 +9883,91 @@ fn assist_steps() -> Vec<Step> {
                 Ok("local assistant pane".into())
             },
             settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-composer-hover",
+            act: |app, cx| {
+                let prompt = id("AssistPromptField");
+                let review = id("AssistSendButton");
+                app.note.clear();
+                if let Some(rect) = app.ctl(review).map(|c| c.rect) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: rect.cx(),
+                            y: rect.cy(),
+                        },
+                    );
+                }
+                if app.hover != Some(review) {
+                    app.note = "the pointer did not start on Review request".into();
+                    return;
+                }
+                app.view.list.hot = Some(0);
+                if let Some(rect) = app.ctl(prompt).map(|c| c.rect) {
+                    app.event(
+                        cx,
+                        Event::PointerMove {
+                            x: rect.cx(),
+                            y: rect.cy(),
+                        },
+                    );
+                }
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                want(
+                    app.hover == Some(id("AssistPromptField")) && app.view.list.hot.is_none(),
+                    format!("the composer should own hover, got {:?}", app.hover),
+                )?;
+                Ok(
+                    "moving into the composer cleared Review request and the stale list hover"
+                        .into(),
+                )
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
+            name: "assist-composer-nonreview-enter",
+            act: |app, cx| {
+                let control = id("AssistPromptField");
+                let selection = std::mem::take(&mut app.model.programs.sel);
+                let a = &app.model.assist;
+                let before = a.pane.state(&a.settings);
+                app.note.clear();
+                for (label, mods) in [
+                    ("Alt", ALT),
+                    (
+                        "Ctrl+Shift",
+                        mdshared_ui::keys::Mods {
+                            shift: true,
+                            ..CTRL
+                        },
+                    ),
+                ] {
+                    app.focus.focus(control);
+                    app.press_key(cx, KeyName::Enter, mods);
+                    let a = &app.model.assist;
+                    if a.dialog.is_some()
+                        || a.pane.state(&a.settings) != before
+                        || !app.focus.is_focused(control)
+                        || app.model.programs.sel != Default::default()
+                    {
+                        app.note =
+                            format!("{label}+Enter leaked from the composer or started review");
+                        break;
+                    }
+                }
+                app.model.programs.sel = selection;
+            },
+            check: |app| {
+                want(app.note.is_empty(), &app.note)?;
+                ime_focus_is(app, id("AssistPromptField"), true)?;
+                Ok("modified Enter kept the Leftovers composer focused and Programs selection intact".into())
+            },
+            settle: 300,
             early: false,
         },
         Step {
@@ -9925,11 +10254,14 @@ fn assist_steps() -> Vec<Step> {
                 app.click(cx, id("AssistPromptField"));
                 app.press_key(cx, KeyName::Char('a'), CTRL);
                 app.type_text(cx, QUESTION);
-                app.press_key(cx, KeyName::Enter, NONE);
+                review_with_ctrl_enter(app, cx, id("AssistPromptField"));
             },
             check: |app| {
+                if let Some(error) = app.script_review_shortcut_error {
+                    return Err(error.into());
+                }
                 want(
-                    question_field(app)? == QUESTION,
+                    question_field(app) == QUESTION,
                     "preview keeps the typed question",
                 )?;
                 preview(app)
@@ -9946,7 +10278,7 @@ fn assist_steps() -> Vec<Step> {
                     "declining a preview neither sends nor records a request",
                 )?;
                 want(
-                    question_field(app)? == QUESTION,
+                    question_field(app) == QUESTION,
                     "Don't send keeps the typed question",
                 )?;
                 Ok("question kept; outbox still has two requests".into())
@@ -9980,7 +10312,7 @@ fn assist_steps() -> Vec<Step> {
                 want(
                     app.note != "approval was already armed or missing"
                         && outbox_count(app) == 2
-                        && question_field(app)? == QUESTION,
+                        && question_field(app) == QUESTION,
                     "an early Send leaves the question and outbox as they were",
                 )?;
                 Ok("Send is disabled and the outbox is unchanged".into())
@@ -10012,7 +10344,7 @@ fn assist_steps() -> Vec<Step> {
                     "the scan stays available",
                 )?;
                 want(
-                    question_field(app)? == QUESTION,
+                    question_field(app) == QUESTION,
                     "an offline request keeps its draft",
                 )?;
                 Ok(a.pane.state_text(&a.settings))
@@ -10025,14 +10357,14 @@ fn assist_steps() -> Vec<Step> {
             act: |app, cx| {
                 app.view
                     .assist
-                    .edit(crate::screens::assist::PROMPT)
+                    .prompt(crate::screens::assist::PROMPT)
                     .field
                     .set_text("another draft");
                 app.activate(cx, Id("AssistRetry", 3));
             },
             check: |app| {
                 want(
-                    question_field(app)? == QUESTION
+                    question_field(app) == QUESTION
                         && app.model.assist.dialog.is_none()
                         && outbox_count(app) == 3,
                     "Edit and retry restores the original question without dispatch",
@@ -10197,6 +10529,18 @@ fn assist_steps() -> Vec<Step> {
             early: false,
         },
         Step {
+            name: "assist-ime-focus-key",
+            act: |app, _| {
+                app.focus.focus(id("AssistKeyField"));
+            },
+            check: |app| {
+                ime_focus_is(app, id("AssistKeyField"), true)?;
+                Ok("IME is enabled while the masked credential field has focus".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
             name: "assist-address-clears-draft-key",
             act: |app, cx| {
                 app.click(cx, id("AssistKeyField"));
@@ -10206,6 +10550,7 @@ fn assist_steps() -> Vec<Step> {
                 app.type_text(cx, "/alternate");
             },
             check: |app| {
+                ime_focus_is(app, id("AssistAddressField"), true)?;
                 want(
                     app.view.assist.text(crate::screens::assist::KEY).is_empty()
                         && app.model.assist.message.as_deref()

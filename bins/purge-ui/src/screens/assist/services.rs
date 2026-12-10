@@ -663,7 +663,15 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
     };
     let combo = &mut v.assist.model_combo;
     if combo.suggestions() != models {
-        combo.set_suggestions(models.iter().cloned());
+        let heading = if is_cli {
+            "Suggested models"
+        } else {
+            "Discovered models"
+        };
+        combo.set_suggestions_with_groups([(
+            heading,
+            models.iter().map(|model| (model.as_str(), "")),
+        )]);
     }
     combo.set_high_contrast(ui.hc);
     let focused = ui.focus.is_focused(MODEL) && ui.cx.focused();

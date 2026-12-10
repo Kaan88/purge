@@ -24,7 +24,7 @@ mod tests;
 
 use std::collections::HashMap;
 
-use purge_model::agent::{AssistOut, Flag, FlagReason, ProbeAnswer, ViewId, plain_text};
+use purge_model::agent::{AssistOut, Flag, FlagReason, ProbeAnswer, ViewId, is_hidden_char};
 use purge_model::{AdviceReason, AdviceVerdict, Band, Category};
 use purge_rpc::assist::{
     AdviceRef, AgentViewParams, AgentViewResult, AnnotateParams, AnnotateResult, Bounded,
@@ -40,6 +40,15 @@ pub use settings::{
 
 /// Most characters of a typed question.
 pub const MAX_QUESTION_CHARS: usize = 500;
+
+fn question_text(question: &str) -> String {
+    question
+        .trim()
+        .chars()
+        .filter(|&c| c == '\n' || !is_hidden_char(c))
+        .take(MAX_QUESTION_CHARS)
+        .collect()
+}
 
 /// What the user asked the assistant to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,7 +407,7 @@ impl AssistPane {
         if question.trim().is_empty() {
             return self.start(Pending::Prepare(Task::Explain { item: *id }), settings);
         }
-        let (question, _) = plain_text(question.trim(), MAX_QUESTION_CHARS);
+        let question = question_text(question);
         self.start(
             Pending::Prepare(Task::Ask {
                 question,
@@ -411,7 +420,7 @@ impl AssistPane {
     /// "Ask" with a typed question. Hidden characters are removed and the question is cut; an empty
     /// one sends nothing.
     pub fn ask(&mut self, question: &str, settings: &AssistSettings) -> Vec<AssistRequest> {
-        let (question, _) = plain_text(question.trim(), MAX_QUESTION_CHARS);
+        let question = question_text(question);
         if question.trim().is_empty() {
             return Vec::new();
         }
