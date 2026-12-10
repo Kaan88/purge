@@ -576,6 +576,7 @@ pub struct View {
     pub page_dirty: bool,
     pub page_drawn: bool,
     pub page_ctls: Vec<Ctl>,
+    pub page_descs: Vec<(Id, String)>,
     /// UI-FULLFROST: the frame as drawn while the window shows it keyed (`glass`).
     pub glass: crate::glass::Glass,
     /// A development run (a debug build, or `--script`): the launch markers' expander shows.
@@ -717,6 +718,7 @@ impl View {
             page_dirty: false,
             page_drawn: true,
             page_ctls: Vec::new(),
+            page_descs: Vec::new(),
             glass: crate::glass::Glass::default(),
             dev: cfg!(debug_assertions),
             toast: None,

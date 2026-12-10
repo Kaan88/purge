@@ -805,7 +805,7 @@ impl PurgeApp {
             !c.disabled
                 && (screens::holds_pointer(c.id)
                     || screens::shows_tip(c.id)
-                    || !matches!(c.role, Role::Text | Role::Progress(_)))
+                    || !matches!(c.role, Role::Text | Role::Live | Role::Progress(_)))
                 && c.rect.w > 0.0
                 && c.rect.h > 0.0
                 && c.rect.contains(x, y)
@@ -1719,17 +1719,6 @@ impl PurgeApp {
             name if self.pages_activate(cx, name, n) => {}
 
             // Settings.
-            "ConfirmEach" => {
-                // The confirmation cannot be switched off: the switch says so and stays on.
-                self.toast(
-                    cx,
-                    "Purge always asks before an uninstall. This cannot be turned off.",
-                );
-            }
-            "SendNothing" => self.toast(
-                cx,
-                "Purge sends nothing and has nothing to send: there is no switch.",
-            ),
             "OpenQuarantine" => self.go(Page::Quarantine),
             // The sidebar's collapse control: the keyboard stays on it.
             "NavCollapse" => self.toggle_sidebar(cx),
@@ -2867,11 +2856,9 @@ impl PurgeApp {
         let had_assist_dialog = self.model.assist.dialog.is_some();
         let changed = link.pump(&mut self.model);
         let outside_retry_at = link.outside_retry_at();
-        if std::mem::take(&mut self.model.assist.settings_reloaded) {
-            self.leave_assist_settings();
-        }
+        let settings_reloaded = self.announce_assist_settings_reload(cx);
         self.sync_assist_page();
-        if changed {
+        if changed || settings_reloaded {
             screens::pipeline::stamp_now(&self.model, &mut self.view);
             self.view.page_dirty = true;
             cx.request_redraw_all();
@@ -3908,6 +3895,22 @@ impl PurgeApp {
                 let expand = matches!(req, a11y::Request::Expand(_));
                 if let Some(c) = find(self, node) {
                     if c.disabled {
+                        return;
+                    }
+                    if c.id == screens::assist::MODEL {
+                        if !self.assist_fields_live()
+                            || self.model.assist.saving
+                            || self.view.assist.model_combo.is_open() == expand
+                        {
+                            return;
+                        }
+                        let rect = self.reveal_control(c.id).unwrap_or(c.rect);
+                        self.focus.focus(c.id);
+                        if expand {
+                            self.view.assist.model_combo.open(rect);
+                        } else {
+                            self.view.assist.model_combo.close();
+                        }
                         return;
                     }
                     let rect = self.reveal_control(c.id).unwrap_or(c.rect);

@@ -6,7 +6,7 @@ use purge_ui_model::assist::{AssistMode, Endpoint, Preset, ProviderKind, text};
 
 use super::{ADDRESS, AssistView, KEY, MODEL, NAME, PICKER, ROW, bar, field, wrapped};
 use crate::bars::Pane;
-use crate::link::assist::{AssistantUi, Catalogue, Dialog, test_ready};
+use crate::link::assist::{AssistantUi, Catalogue, Dialog, ServiceEditor, test_ready};
 use crate::model::Model;
 use crate::ui::{BUTTON_H, Id, Style, Tone, Ui, id, within};
 use crate::view::View;
@@ -112,6 +112,18 @@ fn service_line(e: &Endpoint) -> String {
     )
 }
 
+fn stored_draft_values(a: &AssistantUi, editor: &ServiceEditor) -> Option<String> {
+    if !editor.conflicted {
+        return None;
+    }
+    let stored = editor.stored_endpoint(&a.settings)?;
+    Some(format!(
+        "Saved service: {} · {}",
+        stored.name,
+        service_line(stored)
+    ))
+}
+
 fn active(a: &AssistantUi) -> Option<&Endpoint> {
     matches!(a.settings.mode(), AssistMode::Local | AssistMode::Online)
         .then(|| a.settings.active())
@@ -133,7 +145,7 @@ fn status(a: &AssistantUi, cli: bool) -> &str {
     }
 }
 
-fn endpoint_hint(v: &View, e: &Endpoint) -> String {
+fn endpoint_hint(v: &View, e: &Endpoint, stored: bool) -> String {
     let address = v.assist.text(ADDRESS);
     if e.kind.is_cli() {
         return "Uses your existing sign-in. Approved requests go to the CLI's online service."
@@ -146,7 +158,7 @@ fn endpoint_hint(v: &View, e: &Endpoint) -> String {
     };
     let mut endpoint = e.clone();
     endpoint.address = address.trim().to_owned();
-    let effect = if endpoint.consent_key() != e.consent_key() && e.has_key {
+    let effect = if stored && endpoint.consent_key() != e.consent_key() && e.has_key {
         " Saving this address removes the old destination’s saved key. Enter a new key if required."
     } else {
         ""
@@ -216,7 +228,16 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
         return 70.0 + text_h(ui, w, text::SETTINGS_UNREADABLE) + message;
     }
     if let Some(editor) = &a.editor {
-        let e = editor.endpoint();
+        let saved_endpoint = editor.stored_endpoint(&a.settings);
+        let e = saved_endpoint.unwrap_or(&editor.original);
+        let notice = editor
+            .conflict_notice()
+            .map_or(0.0, |msg| text_h(ui, w, msg));
+        let stored = stored_draft_values(a, editor).map_or(0.0, |msg| text_h(ui, w, &msg));
+        let key = editor.key_notice().map_or(0.0, |msg| text_h(ui, w, msg));
+        let removal = editor
+            .key_removal_notice(&a.settings)
+            .map_or(0.0, |msg| text_h(ui, w, msg));
         let title =
             ui.p.paragraph_height_wrapped(Face::Ui, 16.0, w, "Edit service", Wrap::Anywhere) + 8.0;
         return 13.0
@@ -231,7 +252,11 @@ pub fn settings_height(ui: &mut Ui, m: &Model, v: &View, width: f32) -> f32 {
                 text_h(ui, w, status(a, e.kind.is_cli()))
             }
             + if e.kind.takes_key() { 61.0 + ROW } else { 0.0 }
-            + text_h(ui, w, &endpoint_hint(v, e))
+            + text_h(ui, w, &endpoint_hint(v, e, saved_endpoint.is_some()))
+            + notice
+            + stored
+            + key
+            + removal
             + message;
     }
     let details = active(a).map_or(0.0, |e| text_h(ui, w, &service_line(e)));
@@ -501,7 +526,9 @@ pub fn settings(ui: &mut Ui, m: &Model, v: &mut View, card: Rect, viewport: Rect
 
 fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, viewport: Rect) {
     let a = &m.assist;
-    let e = a.editor.as_ref().expect("editor").endpoint();
+    let editor = a.editor.as_ref().expect("editor");
+    let stored = editor.stored_endpoint(&a.settings);
+    let e = stored.unwrap_or(&editor.original);
     let is_cli = e.kind.is_cli();
     y += wrapped(
         ui,
@@ -511,6 +538,12 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         16.0,
         ui.pal.text,
     );
+    if let Some(notice) = editor.conflict_notice() {
+        y += paragraph(ui, id("AssistDraftNotice"), x, y, w, notice);
+    }
+    if let Some(values) = stored_draft_values(a, editor) {
+        y += paragraph(ui, id("AssistStoredService"), x, y, w, &values);
+    }
     let field_row = |ui: &mut Ui, v: &mut View, control, label, y, width| {
         paragraph(
             ui,
@@ -573,7 +606,14 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         );
         y += ROW;
     }
-    y += paragraph(ui, id("AssistEndpointHint"), x, y, w, &endpoint_hint(v, e));
+    y += paragraph(
+        ui,
+        id("AssistEndpointHint"),
+        x,
+        y,
+        w,
+        &endpoint_hint(v, e, stored.is_some()),
+    );
     if e.kind.takes_key() {
         let label = if e.kind == ProviderKind::Anthropic {
             "API key (required)"
@@ -581,10 +621,17 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             "API key (optional)"
         };
         y = field_row(ui, v, KEY, label, y, w);
-        let removed = a.editor.as_ref().is_some_and(|e| e.remove_key);
+        if let Some(notice) = editor.key_notice() {
+            y += paragraph(ui, id("AssistDraftKeyNotice"), x, y, w, notice);
+        }
+        if let Some(notice) = editor.key_removal_notice(&a.settings) {
+            y += paragraph(ui, id("AssistDraftRemovalNotice"), x, y, w, notice);
+        }
+        let removed = editor.removes_key();
         let mut draft_endpoint = e.clone();
         draft_endpoint.address = v.assist.text(ADDRESS).trim().to_owned();
-        let saved = e.has_key && e.consent_key() == draft_endpoint.consent_key();
+        let saved =
+            stored.is_some() && e.has_key && e.consent_key() == draft_endpoint.consent_key();
         let legacy = !a.sample && saved && e.credential_id.is_none();
         let state = if removed && legacy {
             "This profile will forget the key on save."
@@ -592,7 +639,7 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             "Key will be removed on save."
         } else if saved {
             text::KEY_SAVED
-        } else if !e.has_key && e.credential_id.is_some() {
+        } else if stored.is_some() && !e.has_key && e.credential_id.is_some() {
             text::KEY_REENTER_PROFILE
         } else {
             text::KEY_NONE
@@ -745,8 +792,10 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         y += paragraph(ui, id("AssistTestText"), x, y, w, message);
     }
     let name = v.assist.text(NAME).trim();
-    let label = if e.kind == ProviderKind::Anthropic
-        && a.editor.as_ref().is_some_and(|editor| editor.remove_key)
+    let label = if let Some(action) = editor.conflict_action() {
+        action.into()
+    } else if e.kind == ProviderKind::Anthropic
+        && editor.removes_key()
         && v.assist.text(KEY).trim().is_empty()
     {
         "Save changes".into()
@@ -756,19 +805,24 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             if name.is_empty() { "service" } else { name }
         )
     };
-    let cancel = ui.button_w("Cancel", Some(glyph::CLOSE));
+    let cancel_label = if editor.conflicted {
+        "Discard"
+    } else {
+        "Cancel"
+    };
+    let cancel = ui.button_w(cancel_label, Some(glyph::CLOSE));
     action(
         ui,
         id("AssistEditorCancel"),
         x,
         y,
-        "Cancel",
+        cancel_label,
         Style::Subtle,
         glyph::CLOSE,
-        true,
+        !a.saving,
     );
     let width = w - cancel - 8.0;
-    let show = if ui.button_w(&label, Some(glyph::SAVE)) <= width {
+    let show = if editor.conflicted || ui.button_w(&label, Some(glyph::SAVE)) <= width {
         &label
     } else {
         "Save and use"
@@ -781,7 +835,7 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
         show,
         Style::Accent,
         glyph::SAVE,
-        true,
+        !a.saving,
     );
     ui.say_whole(&label);
 }

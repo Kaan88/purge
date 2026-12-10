@@ -247,8 +247,15 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         if running {
             v.page_tx.hold(ui.p);
             v.page_ctls = ui.ctls[first..].to_vec();
+            v.page_descs = ui
+                .descs
+                .iter()
+                .filter(|(id, _)| v.page_ctls.iter().any(|ctl| ctl.id == *id))
+                .cloned()
+                .collect();
         }
     } else {
+        ui.descs.extend(v.page_descs.iter().cloned());
         for c in &v.page_ctls {
             if c.focusable {
                 if c.modal {
@@ -264,6 +271,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         v.page_tx.lay(ui.p);
     } else {
         v.page_ctls.clear();
+        v.page_descs.clear();
     }
     // The status strip under the page: chrome, drawn every frame and never moved by a switch.
     status_strip(ui, m, content);
@@ -338,7 +346,9 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     intake::menu(ui, v);
     if let Some(toast) = &v.toast {
         let t = ui.cx.anim().toggle("toast", true, fluent::ENTER);
-        Bubble::toast(ui.p, &toast.text, content).draw_presence(ui.p, &pal, t);
+        let bubble = Bubble::toast(ui.p, &toast.text, content);
+        bubble.draw_presence(ui.p, &pal, t);
+        ui.reg(id("Toast"), bubble.rect, Role::Live, &toast.text, false);
     }
 
     // The drop overlay (TK-13): the whole window, title row included, while files are dragged
