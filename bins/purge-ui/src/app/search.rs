@@ -254,7 +254,6 @@ impl PurgeApp {
 
     fn refresh_recent_searches(&mut self) {
         if let Some(worker) = &self.settings_worker {
-            self.view.title_search.recent.clear();
             worker.send(SettingsWork::RefreshRecent);
         }
     }

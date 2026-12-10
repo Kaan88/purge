@@ -170,6 +170,16 @@ fn covered_outside_dialogs_rearm_on_the_next_draw() {
 }
 
 /// Draws the whole window and declares its controls.
+pub(crate) fn prefs_notice() -> mdshared_ui::infobar::InfoBar {
+    mdshared_ui::infobar::InfoBar::new(
+        mdshared_ui::infobar::Severity::Warning,
+        "Applied for this session",
+        "Purge could not save your settings for next time.",
+    )
+    .closable(false)
+    .action(0, "Retry")
+}
+
 pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     // The sidebar's rail takes the page, its counts and the collapsed state, and gives the width
     // it has this frame: it moves between its two on the animator, and jumps under Windows'
@@ -181,20 +191,13 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     let pal = ui.pal;
     let lk = ui.look;
     let card = content_rect(ui);
-    let mut content = card;
-    let notice = v.prefs_save_failed.then(|| {
-        mdshared_ui::infobar::InfoBar::new(
-            mdshared_ui::infobar::Severity::Warning,
-            "Applied for this session",
-            "Purge could not save your settings for next time.",
-        )
-        .action(0, "Retry")
-    });
+    let content = card;
+    let notice = v.prefs_save_failed.then(prefs_notice);
     let notice_width = card.w - 2.0 * lk.margin;
+    let mut page_area = page_rect(content);
     if let Some(bar) = &notice {
-        content.h -= bar.height(ui.p, notice_width) + 16.0;
+        page_area.h = (page_area.h - bar.height(ui.p, notice_width) - 16.0).max(0.0);
     }
-    let page_area = page_rect(content);
     v.dds.sync(m);
 
     // The sidebar's width moved (collapsed or expanded): the content card moved under any
@@ -253,7 +256,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         v.assist.cards_area = Rect::default();
         v.assist.model_area = Rect::default();
         let first = ui.ctls.len();
-        page(ui, m, v, content);
+        page(ui, m, v, content, page_area);
         if running {
             v.page_tx.hold(ui.p);
             v.page_ctls = ui.ctls[first..].to_vec();
@@ -277,6 +280,12 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     }
     // The status strip under the page: chrome, drawn every frame and never moved by a switch.
     status_strip(ui, m, card);
+    // UI-FULLFROST: the page is laid (drawn, or the switch's pictures blended): its opaque
+    // surfaces become the glass's second layer. What follows (the sidebar's labels, dialogs,
+    // menus, the palette, toasts) stays opaque.
+    if whole_glass(ui, m, v) {
+        crate::glass::raise(ui.p, content);
+    }
     if let Some(bar) = &notice {
         let id = id("PrefsSaveNotice");
         let y = page_area.bottom() + 8.0;
@@ -292,12 +301,6 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         if let Some(ctl) = ui.ctls.iter_mut().rev().find(|ctl| ctl.id == id) {
             ctl.role = Role::Live;
         }
-    }
-    // UI-FULLFROST: the page is laid (drawn, or the switch's pictures blended): its opaque
-    // surfaces become the glass's second layer. What follows (the sidebar's labels, dialogs,
-    // menus, the palette, toasts) stays opaque.
-    if whole_glass(ui, m, v) {
-        crate::glass::raise(ui.p, content);
     }
     rail_tips(ui, m, v);
     page_tip(ui, v);
@@ -409,7 +412,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
 
 /// The content card and the page in it, clipped to the page's part of it, then the pipeline's
 /// stage push over its body (`flow`).
-fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
+fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect, area: Rect) {
     let pal = ui.pal;
     let lk = ui.look;
     // The scrolled areas are the ones this frame draws: a page left behind keeps none, or the
@@ -441,7 +444,6 @@ fn page(ui: &mut Ui, m: &Model, v: &mut View, content: Rect) {
     if whole_glass(ui, m, v) {
         ui.cx.frost(ui.p, content);
     }
-    let area = page_rect(content);
     let old = ui.clip(area);
     match m.page {
         Page::Programs => programs::draw(ui, m, v, area),

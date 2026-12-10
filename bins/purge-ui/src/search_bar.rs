@@ -48,6 +48,7 @@ pub struct TitleSearch {
     pub area: Option<Rect>,
     pub previous_focus: Option<Id>,
     pub recent: Vec<String>,
+    session_recent: Vec<String>,
     targets: Vec<(u32, Target)>,
     next: u32,
 }
@@ -100,6 +101,7 @@ impl TitleSearch {
             area: None,
             previous_focus: None,
             recent: Vec::new(),
+            session_recent: Vec::new(),
             targets: Vec::new(),
             next: 1,
         }
@@ -110,6 +112,41 @@ impl TitleSearch {
             .iter()
             .find(|(id, _)| *id == found)
             .map(|(_, target)| target)
+    }
+
+    pub fn recent_read(&mut self, result: std::io::Result<Vec<String>>) {
+        match result {
+            Ok(stored) => self.recent_refreshed(stored),
+            Err(error) => eprintln!("Purge: recent searches could not be read ({error})"),
+        }
+    }
+
+    fn recent_refreshed(&mut self, mut stored: Vec<String>) {
+        for query in self.session_recent.iter().rev() {
+            crate::prefs::remember_recent(&mut stored, query.clone());
+        }
+        self.recent = stored;
+    }
+
+    pub fn recent_remembered(&mut self, query: String, result: std::io::Result<Vec<String>>) {
+        match result {
+            Ok(stored) => {
+                self.session_recent
+                    .retain(|old| !purge_rpc::casefold::eq_ignore_case(old, &query));
+                self.recent_refreshed(stored);
+                crate::prefs::remember_recent(&mut self.recent, query);
+            }
+            Err(error) => {
+                eprintln!("Purge: recent search could not be saved ({error})");
+                crate::prefs::remember_recent(&mut self.session_recent, query.clone());
+                crate::prefs::remember_recent(&mut self.recent, query);
+            }
+        }
+    }
+
+    pub fn recent_cleared(&mut self, stored: Vec<String>) {
+        self.session_recent.clear();
+        self.recent = stored;
     }
 
     pub fn query_to_remember(&self) -> Option<String> {

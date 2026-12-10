@@ -209,6 +209,8 @@ macro_rules! preference_changes {
         #[derive(Clone, Copy, Debug, Default)]
         pub(crate) struct PrefChanges {
             $($field: Option<$ty>,)+
+            legacy_theme: Option<ThemeChoice>,
+            legacy_backdrop: Option<OldBackdrop>,
         }
 
         impl PrefChanges {
@@ -217,6 +219,10 @@ macro_rules! preference_changes {
                 let Prefs { $($field: _,)+ } = old;
                 Self {
                     $($field: (old.$field != new.$field).then_some(new.$field),)+
+                    legacy_theme: new.kept.theme.filter(|_| {
+                        old.theme != new.theme && new.theme == ThemeChoice::Bold
+                    }),
+                    legacy_backdrop: new.kept.backdrop.filter(|_| !old.backdrop && new.backdrop),
                 }
             }
 
@@ -224,9 +230,18 @@ macro_rules! preference_changes {
                 $(if let Some(value) = self.$field {
                     prefs.$field = value;
                 })+
+                // An earlier save can omit these values while the feature is off.
+                prefs.kept.theme = prefs.kept.theme.or(self.legacy_theme);
+                prefs.kept.backdrop = prefs.kept.backdrop.or(self.legacy_backdrop);
             }
 
             fn extend(&mut self, newer: Self) {
+                if newer.theme.is_some() {
+                    self.legacy_theme = newer.legacy_theme;
+                }
+                if newer.backdrop.is_some() {
+                    self.legacy_backdrop = newer.legacy_backdrop;
+                }
                 $(self.$field = newer.$field.or(self.$field);)+
             }
         }
@@ -935,27 +950,9 @@ impl Store {
         let root = self.assistant_directory()?;
         root.check_current()?;
         let lock = root.dir.lock_file("assistant-settings.lock")?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            let result = if exclusive {
-                lock.try_lock()
-            } else {
-                lock.try_lock_shared()
-            };
-            match result {
-                Ok(()) => {
-                    root.check_current()?;
-                    return Ok(AssistantLease { root, _lock: lock });
-                }
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            }
-        }
+        lock_for(&lock, exclusive, timeout)?;
+        root.check_current()?;
+        Ok(AssistantLease { root, _lock: lock })
     }
 
     #[cfg(test)]
@@ -1054,8 +1051,32 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(lock)?;
-        lock.lock()?;
+        lock_for(&lock, true, SETTINGS_LOCK_TIMEOUT)?;
         work(path)
+    }
+}
+
+const SETTINGS_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn lock_for(lock: &std::fs::File, exclusive: bool, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let result = if exclusive {
+            lock.try_lock()
+        } else {
+            lock.try_lock_shared()
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
     }
 }
 
@@ -1582,6 +1603,50 @@ theme=dark
             ..Prefs::default()
         };
         assert_eq!(fresh.text().matches("backdrop=").count(), 1);
+    }
+
+    #[test]
+    fn separate_disables_and_reenables_keep_the_older_build_values() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[purge-ui]\nversion=1\ndesign=bold\ntheme=dark\nbackdrop=acrylic\n",
+        )
+        .unwrap();
+        let mut store = Store::at(path.clone());
+        let original = store.load();
+        let off = Prefs {
+            backdrop: false,
+            ..original
+        };
+        store.save(PrefChanges::between(&original, &off)).unwrap();
+        let (_, _, old) = older_build_round_trip(&std::fs::read_to_string(&path).unwrap());
+        assert!(old.contains("backdrop=off\n"));
+        store.save(PrefChanges::between(&off, &original)).unwrap();
+        let reenabled = std::fs::read_to_string(&path).unwrap();
+        // The older reader defaults to Acrylic, so also verify the file carries it explicitly.
+        assert!(reenabled.contains("backdrop=acrylic\n"), "{reenabled}");
+        let (_, _, old) = older_build_round_trip(&reenabled);
+        assert!(old.contains("backdrop=acrylic\n"), "{old}");
+        let standard = Prefs {
+            theme: ThemeChoice::Light,
+            ..original
+        };
+        store
+            .save(PrefChanges::between(&original, &standard))
+            .unwrap();
+        let (design, theme, _) = older_build_round_trip(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            (design, theme),
+            (Design::Standard, Some(ThemeChoice::Light))
+        );
+        store
+            .save(PrefChanges::between(&standard, &original))
+            .unwrap();
+        let (design, theme, _) = older_build_round_trip(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!((design, theme), (Design::Bold, Some(ThemeChoice::Dark)));
     }
 
     #[test]
