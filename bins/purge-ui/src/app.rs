@@ -396,7 +396,7 @@ impl PurgeApp {
         PurgeApp {
             model,
             view,
-            focus: Focus::new(),
+            focus: Focus::new_indexed(),
             ctls: Vec::new(),
             descs: Vec::new(),
             bars_drawn: Vec::new(),
@@ -2358,9 +2358,13 @@ impl PurgeApp {
     }
 
     fn reveal_control(&mut self, id: Id) -> Option<Rect> {
+        self.reveal_control_rect(id, None)
+    }
+
+    fn reveal_control_rect(&mut self, id: Id, caret: Option<Rect>) -> Option<Rect> {
         use mdshared_ui::viewport::Viewport;
         let ctl = self.ctl(id)?;
-        let mut rect = ctl.layout_rect;
+        let mut rect = caret.unwrap_or(ctl.layout_rect);
         let targets = ctl.scroll_targets;
         for target in targets.into_iter().flatten() {
             let mut viewport = Viewport::new(
@@ -2373,7 +2377,13 @@ impl PurgeApp {
                 (0.0, f64::from(rect.h + 6.0)),
             );
             let offset = offset as f32;
-            pane_scroll(&mut self.view, target.pane).jump_to(offset, target.content, target.view.h);
+            if caret.is_none() || offset != target.offset {
+                pane_scroll(&mut self.view, target.pane).jump_to(
+                    offset,
+                    target.content,
+                    target.view.h,
+                );
+            }
             rect.y += target.offset - offset;
             rect = crate::ui::within(rect, target.view);
         }
@@ -3088,6 +3098,14 @@ impl PurgeApp {
                     combo.text(),
                     combo.is_open(),
                 )
+            } else if matches!(c.id, screens::assist::PROMPT | screens::assist::ITEM_PROMPT) {
+                a11y::text_area(
+                    &c.label,
+                    &c.id.author(),
+                    c.rect,
+                    self.view.assist.text(c.id),
+                    false,
+                )
             } else {
                 Self::node_of(c)
             };
@@ -3448,6 +3466,14 @@ impl PurgeApp {
             a11y::set_controls(tree, field, nodes.popup);
             a11y::set_active_descendant(tree, field, nodes.active);
         }
+        for prompt in &self.view.assist.prompts {
+            if let Some(menu) = prompt.field.menu() {
+                let n = a11y::cascade(tree, menu, EDIT_MENU_LABEL, &prompt_menu_author(prompt.id));
+                top.push(n.popup);
+                tree.hide_behind(n.popup);
+                focus = n.active.unwrap_or(n.popup);
+            }
+        }
         for which in self.edit_menus() {
             let Some(menu) = self.edit_input(which).menu() else {
                 continue;
@@ -3570,6 +3596,22 @@ impl PurgeApp {
         }
         // A text field's edit menu: the row is lit, then Enter (or Right, for a submenu) goes
         // to the field's input as the key would. Nothing behind it is acted on while it is open.
+        if let Some(prompt) = self
+            .view
+            .assist
+            .prompts
+            .iter_mut()
+            .find(|p| p.field.menu_open())
+        {
+            if let Some(menu) = prompt.field.menu_mut()
+                && let Some((level, row)) =
+                    a11y::cascade_row(&prompt_menu_author(prompt.id), menu, node)
+            {
+                menu.highlight(level, row);
+                self.edit_menu_action(cx, r);
+            }
+            return true;
+        }
         let menus = self.edit_menus();
         for which in menus.iter().copied() {
             let author = which.author();
@@ -3580,26 +3622,30 @@ impl PurgeApp {
                 continue;
             };
             menu.highlight(level, row);
-            cx.request_redraw_all();
-            let key = match r {
-                a11y::Request::Click(_) => Some(KeyName::Enter),
-                a11y::Request::Expand(_) => Some(KeyName::Right),
-                _ => None,
-            };
-            if let Some(name) = key {
-                self.event(
-                    cx,
-                    Event::Key(KeyPress {
-                        name: Some(name),
-                        mods: Mods::default(),
-                        text: None,
-                        repeat: false,
-                    }),
-                );
-            }
+            self.edit_menu_action(cx, r);
             return true;
         }
         !menus.is_empty()
+    }
+
+    fn edit_menu_action(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) {
+        cx.request_redraw_all();
+        let key = match r {
+            a11y::Request::Click(_) => Some(KeyName::Enter),
+            a11y::Request::Expand(_) => Some(KeyName::Right),
+            _ => None,
+        };
+        if let Some(name) = key {
+            self.event(
+                cx,
+                Event::Key(KeyPress {
+                    name: Some(name),
+                    mods: Mods::default(),
+                    text: None,
+                    repeat: false,
+                }),
+            );
+        }
     }
 
     fn request(&mut self, cx: &mut Cx<'_, ()>, req: accesskit::ActionRequest) {
@@ -4344,6 +4390,12 @@ impl App for PurgeApp {
             .get(crate::bars::Pane::Programs)
             .held()
             .is_some();
+        let previous_prompt_areas = self
+            .view
+            .assist
+            .prompts
+            .each_ref()
+            .map(|prompt| prompt.area);
         let ctls = {
             let mut ui = Ui {
                 p: &mut *p,
@@ -4378,6 +4430,7 @@ impl App for PurgeApp {
             }
         }
         self.ctls = ctls;
+        self.assist_prompts_drawn(cx, previous_prompt_areas);
         if self.script.is_some() && self.paint_check.is_none() {
             self.paint_check = Some(crate::paint::self_check(p));
         }
@@ -4592,6 +4645,14 @@ fn dd_list_author(dd: Id) -> String {
     format!("{}List", dd.author())
 }
 
+fn prompt_menu_author(id: Id) -> String {
+    if id == screens::assist::PROMPT {
+        "AssistEditMenu0".to_owned()
+    } else {
+        "AssistEditMenu5".to_owned()
+    }
+}
+
 /// A text field with an edit menu (`textfield::FieldInput`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditMenu {
@@ -4610,7 +4671,7 @@ impl EditMenu {
             EditMenu::Search => "SearchEditMenu".to_string(),
             EditMenu::Force => "ForcePathEditMenu".to_string(),
             EditMenu::AssistModel => "AssistModelEditMenu".to_string(),
-            EditMenu::Assist(i) => format!("AssistEditMenu{i}"),
+            EditMenu::Assist(i) => format!("AssistEditMenu{}", i + 1),
         }
     }
 }

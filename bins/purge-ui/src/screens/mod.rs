@@ -233,6 +233,10 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         for edit in &mut v.assist.edits {
             edit.area = None;
         }
+        for prompt in &mut v.assist.prompts {
+            prompt.area = None;
+            prompt.ime_caret = None;
+        }
         v.assist.cards_area = Rect::default();
         v.assist.model_area = Rect::default();
         let first = ui.ctls.len();
@@ -350,6 +354,11 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         if !v.dialog_opened && v.assist.model_area.w > 0.0 {
             mdshared_ui::combo::draw_combo_menu(ui.p, &pal, &mut v.assist.model_combo, window);
             v.assist.model_input.draw_menu(ui.p, &pal, window);
+        }
+        if !v.dialog_opened {
+            for prompt in &mut v.assist.prompts {
+                prompt.field.draw_menu(ui.p, &pal, window);
+            }
         }
         for edit in &mut v.assist.edits {
             if edit.area.is_some()

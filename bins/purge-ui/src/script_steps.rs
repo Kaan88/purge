@@ -9100,14 +9100,8 @@ fn assist_steps() -> Vec<Step> {
             .map_or(0, |e| e.len())
     }
 
-    fn question_field(app: &PurgeApp) -> Result<&str, String> {
-        app.view
-            .assist
-            .edits
-            .iter()
-            .find(|edit| edit.id == id("AssistPromptField"))
-            .map(|edit| edit.field.text())
-            .ok_or_else(|| "no question field".into())
+    fn question_field(app: &PurgeApp) -> &str {
+        app.view.assist.text(id("AssistPromptField"))
     }
 
     fn contrast(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, on: bool) {
@@ -9595,13 +9589,16 @@ fn assist_steps() -> Vec<Step> {
             act: |app, cx| {
                 app.focus.focus(id("AssistItemQuestion"));
                 app.type_text(cx, "what is this?");
+                app.press_key(cx, KeyName::Enter, SHIFT);
+                app.type_text(cx, "can i keep it?");
                 app.press_key(cx, KeyName::Enter, NONE);
             },
             check: |app| {
                 preview(app)?;
                 want(
-                    label_of(app, "AssistPreviewQuestion").ends_with("what is this?"),
-                    "item question appears before the exact body",
+                    label_of(app, "AssistPreviewQuestion")
+                        .ends_with("what is this?\ncan i keep it?"),
+                    "the item question keeps both lines in the preview",
                 )?;
                 Ok("item question awaits review".into())
             },
@@ -9929,7 +9926,7 @@ fn assist_steps() -> Vec<Step> {
             },
             check: |app| {
                 want(
-                    question_field(app)? == QUESTION,
+                    question_field(app) == QUESTION,
                     "preview keeps the typed question",
                 )?;
                 preview(app)
@@ -9946,7 +9943,7 @@ fn assist_steps() -> Vec<Step> {
                     "declining a preview neither sends nor records a request",
                 )?;
                 want(
-                    question_field(app)? == QUESTION,
+                    question_field(app) == QUESTION,
                     "Don't send keeps the typed question",
                 )?;
                 Ok("question kept; outbox still has two requests".into())
@@ -9980,7 +9977,7 @@ fn assist_steps() -> Vec<Step> {
                 want(
                     app.note != "approval was already armed or missing"
                         && outbox_count(app) == 2
-                        && question_field(app)? == QUESTION,
+                        && question_field(app) == QUESTION,
                     "an early Send leaves the question and outbox as they were",
                 )?;
                 Ok("Send is disabled and the outbox is unchanged".into())
@@ -10012,7 +10009,7 @@ fn assist_steps() -> Vec<Step> {
                     "the scan stays available",
                 )?;
                 want(
-                    question_field(app)? == QUESTION,
+                    question_field(app) == QUESTION,
                     "an offline request keeps its draft",
                 )?;
                 Ok(a.pane.state_text(&a.settings))
@@ -10025,14 +10022,14 @@ fn assist_steps() -> Vec<Step> {
             act: |app, cx| {
                 app.view
                     .assist
-                    .edit(crate::screens::assist::PROMPT)
+                    .prompt(crate::screens::assist::PROMPT)
                     .field
                     .set_text("another draft");
                 app.activate(cx, Id("AssistRetry", 3));
             },
             check: |app| {
                 want(
-                    question_field(app)? == QUESTION
+                    question_field(app) == QUESTION
                         && app.model.assist.dialog.is_none()
                         && outbox_count(app) == 3,
                     "Edit and retry restores the original question without dispatch",

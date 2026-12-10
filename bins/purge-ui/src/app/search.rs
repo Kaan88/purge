@@ -35,9 +35,7 @@ impl PurgeApp {
         self.close_dropdowns();
         self.close_menu(false);
         self.view.search_input.cancel();
-        for edit in &mut self.view.assist.edits {
-            edit.input.cancel();
-        }
+        self.view.assist.cancel();
         self.pressed = None;
         self.hover = None;
         self.view.list.hot = None;
