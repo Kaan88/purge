@@ -90,14 +90,14 @@ Check 'every client step the guest asks for has a case' ($missing.Count -eq 0) (
 $view = [IO.File]::ReadAllText((Join-Path $Repo 'bins\purge-broker\src\consent\view.rs'))
 Check 'labels: resume and rollback buttons as the broker draws them' ($view.Contains('"' + $x.recover.labels.resume + '"') -and $view.Contains('"' + $x.recover.labels.rollback + '"') -and $x.owner.resume_label -eq $x.recover.labels.resume)
 foreach ($source in @(
-    @{ path = 'bins\purge-ui\src\link.rs'; labels = @('History & undo') },
+    @{ path = 'bins\purge-ui\src\rail.rs'; labels = @('NavHistory') },
     @{ path = 'bins\purge-ui\src\screens\history.rs'; labels = @('Check for interrupted cleanups') },
     @{ path = 'crates\purge-ui-model\src\history\text.rs'; labels = @('The session was not recorded completely.', 'No cleanup was interrupted.', 'Resume', 'Roll back') }
 )) {
     $text = [IO.File]::ReadAllText((Join-Path $Repo $source.path))
     foreach ($label in $source.labels) { Check "ui string $label" ($text.Contains('"' + $label + '"')) $source.path }
 }
-Check 'cs: the UI strings uihist looks for' ($cs.Contains('"History & undo"') -and $cs.Contains('"Check for interrupted cleanups"') -and $cs.Contains('"The session was not recorded completely."'))
+Check 'cs: the UI strings uihist looks for' ($cs.Contains('"NavHistory"') -and $cs.Contains('"Check for interrupted cleanups"') -and $cs.Contains('"The session was not recorded completely."'))
 $fault = [IO.File]::ReadAllText((Join-Path $Repo 'crates\purge-exec\src\fault.rs'))
 Check 'journal record names the watcher matches (undo_intent)' ($fault.Contains('`undo_intent`') -and $guestText.Contains('"rec":"undo_intent"'))
 

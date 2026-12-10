@@ -78,7 +78,7 @@ param(
     [string] $UiPublish = '',
     [string[]] $Cases = @(),
     [string] $Base = '',
-    [ValidateSet('password', 'user-tab-password')] [string] $StdUserKeys = 'password',
+    [ValidateSet('password', 'user-tab-password', 'fixture-admin')] [string] $StdUserKeys = 'password',
     [string[]] $Apps = @(),
     [string[]] $UndoApps = @(),
     [string] $RunName = '',
@@ -741,14 +741,23 @@ function Invoke-M3SecUac {
     Save-M3SecShot 'u3-yes-c02-approved'
     $null = Invoke-M3SecPhase 'client-end' 'yes' -WaitSec 300
     # 4. A standard user: administrator credentials typed at the prompt; the broker must not serve that client.
-    $null = Invoke-M3SecPhase 'std-start' -WaitSec 120
+    $standardTag = if ($M3.std_keys -eq 'fixture-admin') { 'fixture-admin' } else { '' }
+    $standard = @(Invoke-M3SecPhase 'std-start' -Tag $standardTag -WaitSec 120)
     Save-M3SecShot 'u4-std-1-prompt'
-    if ($M3.std_keys -eq 'user-tab-password') {
+    if ($M3.std_keys -eq 'fixture-admin') {
+        if ("$standard" -notmatch 'fixture_admin=True.*consent=\d+' -or -not (Test-M3ConsentUp)) {
+            throw 'The disposable credential fixture or its secure desktop prompt was not observed'
+        }
+        $user = Invoke-VBox @('controlvm', $M3Vm, 'keyboardputstring', '.\PurgeRigUacAdmin')
+        if ($user.code -ne 0 -or -not (Send-M3Keys 'tab')) { throw 'Could not enter the disposable UAC account name' }
+        $password = Invoke-VBox @('controlvm', $M3Vm, 'keyboardputstring', 'PurgeRigOnly489x')
+        if ($password.code -ne 0 -or -not (Send-M3Keys 'enter')) { throw 'Could not submit the disposable UAC credentials' }
+    } elseif ($M3.std_keys -eq 'user-tab-password') {
         $r = Invoke-VBox @('controlvm', $M3Vm, 'keyboardputstring', $script:GuestUser)
         Write-RigLog "  keyboardputstring (user name): exit $($r.code)"
         $null = Send-M3Keys 'tab'
     }
-    Send-M3Password
+    if ($M3.std_keys -ne 'fixture-admin') { Send-M3Password }
     Start-Sleep -Seconds 5
     Save-M3SecShot 'u4-std-2-after'
     $keys.std = @($M3.std_keys, 'enter')

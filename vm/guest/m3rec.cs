@@ -459,6 +459,9 @@ static partial class M3Sec {
 
     // ------------------------------------------------------------------------------------------ uihist
 
+    static AutomationElement UiFindId(AutomationElement root, string id) {
+        return root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, id));
+    }
     static AutomationElement UiFindName(AutomationElement root, string name, ControlType type) {
         foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, Condition.TrueCondition)) {
             try {
@@ -507,29 +510,36 @@ static partial class M3Sec {
         const string NoneText = "No cleanup was interrupted.";
         if (action == "check") {
             AutomationElement nav = null;
-            while (nav == null && DateTime.Now < end) { nav = UiFindName(win, "History & undo", null); if (nav == null) Thread.Sleep(1000); }
-            steps.Add(new Dictionary<string, object> { { "step", "find History & undo" }, { "ok", nav != null } });
+            while (nav == null && DateTime.Now < end) { nav = UiFindId(win, "NavHistory"); if (nav == null) Thread.Sleep(1000); }
+            steps.Add(new Dictionary<string, object> { { "step", "find History" }, { "ok", nav != null } });
             if (nav == null) { rec["texts"] = UiTexts(win); WriteJson(outPath, rec); return 0; }
-            steps.Add(new Dictionary<string, object> { { "step", "open History & undo" }, { "how", UiActivate(nav) } });
+            steps.Add(new Dictionary<string, object> { { "step", "open History" }, { "how", UiActivate(nav) } });
             AutomationElement check = null;
-            while (check == null && DateTime.Now < end) { check = UiFindName(win, "Check for interrupted cleanups", ControlType.Button); if (check == null) Thread.Sleep(1000); }
+            while (check == null && DateTime.Now < end) { check = UiFindId(win, "CheckInterrupted"); if (check == null) Thread.Sleep(1000); }
             steps.Add(new Dictionary<string, object> { { "step", "find Check for interrupted cleanups" }, { "ok", check != null } });
             if (check == null) { rec["texts"] = UiTexts(win); WriteJson(outPath, rec); return 0; }
             steps.Add(new Dictionary<string, object> { { "step", "invoke Check" }, { "how", UiActivate(check) }, { "t", Now() } });
             List<string> texts = null;
-            bool banner = false, none = false;
+            bool banner = false, none = false, continued = false;
             while (!banner && !none && DateTime.Now < end) {
                 Thread.Sleep(1000);
+                if (!continued) {
+                    var button = UiFindId(win, "DialogPrimaryButton");
+                    if (button != null && button.Current.IsEnabled && button.Current.Name == "Continue") {
+                        steps.Add(new Dictionary<string, object> { { "step", "invoke Continue" }, { "how", UiActivate(button) }, { "t", Now() } });
+                        continued = true;
+                    }
+                }
                 texts = UiTexts(win);
                 foreach (string s in texts) { if (s.IndexOf(Banner, StringComparison.Ordinal) >= 0) banner = true; if (s.IndexOf(NoneText, StringComparison.Ordinal) >= 0) none = true; }
             }
             rec["banner"] = banner; rec["no_interrupted"] = none; rec["texts"] = texts;
-            rec["resume_button"] = UiFindName(win, "Resume", ControlType.Button) != null;
-            rec["rollback_button"] = UiFindName(win, "Roll back", ControlType.Button) != null;
+            rec["resume_button"] = UiFindId(win, "RecoverResume") != null;
+            rec["rollback_button"] = UiFindId(win, "RecoverRollBack") != null;
         } else if (action == "resume" || action == "rollback") {
             string label = action == "resume" ? "Resume" : "Roll back";
             AutomationElement b = null;
-            while (b == null && DateTime.Now < end) { b = UiFindName(win, label, ControlType.Button); if (b == null) Thread.Sleep(1000); }
+            while (b == null && DateTime.Now < end) { b = UiFindId(win, action == "resume" ? "RecoverResume" : "RecoverRollBack"); if (b == null) Thread.Sleep(1000); }
             steps.Add(new Dictionary<string, object> { { "step", "find " + label }, { "ok", b != null } });
             if (b != null) steps.Add(new Dictionary<string, object> { { "step", "invoke " + label }, { "how", UiActivate(b) }, { "t", Now() } });
             rec["invoked"] = b != null;

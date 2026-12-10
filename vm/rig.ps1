@@ -154,6 +154,7 @@ $script:CacheDir  = $(if ($env:RIG_CACHE_DIR) { $env:RIG_CACHE_DIR } else { Join
 $script:PwFile    = $null
 $script:PwTemp    = $false
 $script:RigLogFile = $null
+$script:RigGuestPollCheck = $null
 
 # --------------------------------------------------------------------------------------------- basics
 
@@ -408,6 +409,7 @@ function Invoke-GuestJob {
     $deadline = $t.AddSeconds($TimeoutSec)
     $done = $false
     while (-not $done -and (Get-Date) -lt $deadline) {
+        if ($script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
         Start-Sleep -Seconds 5
         $done = ((Invoke-Guest @('stat', "C:\cr\jobs\$job.done")).code -eq 0)
     }

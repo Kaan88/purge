@@ -1465,8 +1465,20 @@ switch ($Phase) {
         "M3S ARM $k renavigated=$($a.renavigated) early_ms=$($a.early_click_ms) alive_after_early=$($a.dialog_alive_after_early) enabled_after_early=$($a.primary_enabled_after_early) enabled_late=$($a.primary_enabled_late) $(Format-Dialog $d)"
     }
     'std-start' {
-        # T8: a standard user (purgestd) runs the rig client; the host types the administrator's password at the
-        # credential prompt. The password of purgestd is random, used once here and never written anywhere.
+        # T8: a standard user runs the rig client. The disposable admin lets the host test credentials
+        # while the guestcontrol password stays in its original password file.
+        $fixtureAdmin = $false
+        if ($Tag -eq 'fixture-admin') {
+            $name = 'PurgeRigUacAdmin'
+            if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw 'The UAC fixture admin already exists' }
+            $secret = ConvertTo-SecureString 'PurgeRigOnly489x' -AsPlainText -Force
+            $user = New-LocalUser -Name $name -Password $secret -PasswordNeverExpires
+            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
+            $credUi = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI'
+            $null = New-Item -Path $credUi -Force
+            $null = New-ItemProperty -LiteralPath $credUi -Name EnumerateAdministrators -Value 0 -PropertyType DWord -Force
+            $fixtureAdmin = $true
+        }
         $dir = Get-ConsentDir 'std'
         if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
         Grant-UsersModify $dir
@@ -1492,7 +1504,7 @@ switch ($Phase) {
         Start-Sleep -Seconds 2
         $rec.inputdesk = Get-InputDesk (Join-Path $dir 'inputdesk-prompt.json')
         Write-JsonFile $rec (Join-Path $dir 'start.json') 8
-        "M3S STD-START user_created=$($rec.user_created) client=$($rec.client_pid) consent=$(if ($c) { $c.Id } else { 'none' }) error=$($rec.start_error)"
+        "M3S STD-START fixture_admin=$fixtureAdmin user_created=$($rec.user_created) client=$($rec.client_pid) consent=$(if ($c) { $c.Id } else { 'none' }) error=$($rec.start_error)"
     }
     'std-result' {
         Use-CurrentClient
