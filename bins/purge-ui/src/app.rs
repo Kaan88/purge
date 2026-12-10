@@ -1705,17 +1705,6 @@ impl PurgeApp {
             name if self.pages_activate(cx, name, n) => {}
 
             // Settings.
-            "ConfirmEach" => {
-                // The confirmation cannot be switched off: the switch says so and stays on.
-                self.toast(
-                    cx,
-                    "Purge always asks before an uninstall. This cannot be turned off.",
-                );
-            }
-            "SendNothing" => self.toast(
-                cx,
-                "Purge sends nothing and has nothing to send: there is no switch.",
-            ),
             "OpenQuarantine" => self.go(Page::Quarantine),
             // The sidebar's collapse control: the keyboard stays on it.
             "NavCollapse" => self.toggle_sidebar(cx),
@@ -3875,6 +3864,22 @@ impl PurgeApp {
                 let expand = matches!(req, a11y::Request::Expand(_));
                 if let Some(c) = find(self, node) {
                     if c.disabled {
+                        return;
+                    }
+                    if c.id == screens::assist::MODEL {
+                        if !self.assist_fields_live()
+                            || self.model.assist.saving
+                            || self.view.assist.model_combo.is_open() == expand
+                        {
+                            return;
+                        }
+                        let rect = self.reveal_control(c.id).unwrap_or(c.rect);
+                        self.focus.focus(c.id);
+                        if expand {
+                            self.view.assist.model_combo.open(rect);
+                        } else {
+                            self.view.assist.model_combo.close();
+                        }
                         return;
                     }
                     let rect = self.reveal_control(c.id).unwrap_or(c.rect);

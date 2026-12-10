@@ -244,8 +244,15 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         if running {
             v.page_tx.hold(ui.p);
             v.page_ctls = ui.ctls[first..].to_vec();
+            v.page_descs = ui
+                .descs
+                .iter()
+                .filter(|(id, _)| v.page_ctls.iter().any(|ctl| ctl.id == *id))
+                .cloned()
+                .collect();
         }
     } else {
+        ui.descs.extend(v.page_descs.iter().cloned());
         for c in &v.page_ctls {
             if c.focusable {
                 if c.modal {
@@ -261,6 +268,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         v.page_tx.lay(ui.p);
     } else {
         v.page_ctls.clear();
+        v.page_descs.clear();
     }
     // The status strip under the page: chrome, drawn every frame and never moved by a switch.
     status_strip(ui, m, content);

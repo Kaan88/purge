@@ -63,7 +63,7 @@ enum Control {
     /// M4-SETTINGS: a switch, and its position.
     Switch(Id, bool),
     /// A switch the user cannot turn: what it says is a fact of this version.
-    Locked(Id, bool),
+    Locked(Id),
     Button(Id, &'static str),
     /// Lines of text under the title instead of a control.
     Facts(&'static [&'static str]),
@@ -196,7 +196,8 @@ fn control_room(ui: &mut Ui, row: &Row, w: f32) -> f32 {
 fn control_w(ui: &mut Ui, row: &Row, w: f32) -> f32 {
     match &row.control {
         Control::Dropdown(_) => DD_W.min(w * 0.4),
-        Control::Locked(..) | Control::Switch(..) => TOGGLE_W,
+        Control::Locked(..) => ui.p.measure(Face::Ui, 13.0, "Always required"),
+        Control::Switch(..) => TOGGLE_W,
         Control::Button(_, label) => ui.button_w(label, None),
         Control::Segments(_, labels, _) => segments::switch_width(ui.p, labels).min(w * 0.55),
         Control::Swatches => swatches_w(),
@@ -853,8 +854,8 @@ fn uninstalling_rows(m: &Model) -> Vec<Row> {
     let mut rows = vec![
         row(
             "Ask before every uninstall",
-            "Always on: nothing reaches the uninstaller without the confirmation.",
-            Control::Locked(id("ConfirmEach"), true),
+            "Nothing reaches the uninstaller without the confirmation.",
+            Control::Locked(id("ConfirmEach")),
         ),
         row(
             "Prefer quiet uninstall",
@@ -1112,9 +1113,25 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
                 _ => &v.dds.pref_restore,
             };
             ui.dropdown(*did, field, dd, row.title);
+            ui.describe(&row.detail);
         }
-        Control::Switch(sid, on) | Control::Locked(sid, on) => {
+        Control::Switch(sid, on) => {
             ui.switch(*sid, cx, r.cy(), *on, row.title);
+            ui.describe(&row.detail);
+        }
+        Control::Locked(sid) => {
+            let value = "Always required";
+            if visible {
+                draw_locked_value(ui.p, r, cx, pal.muted);
+            }
+            ui.reg(
+                *sid,
+                r,
+                Role::Text,
+                &format!("{}: {value}", row.title),
+                false,
+            );
+            ui.describe(&row.detail);
         }
         Control::Button(bid, label) => {
             let b = Rect::new(cx, r.cy() - BUTTON_H / 2.0, control_w, BUTTON_H);
@@ -1129,6 +1146,67 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
             swatches(ui, m, v, field);
         }
         Control::Facts(_) => {}
+    }
+}
+
+/// Draw the reserved static value without losing a fractional pixel to row-width arithmetic.
+fn draw_locked_value(
+    p: &mut mdshared_ui::gfx::Painter<'_>,
+    r: Rect,
+    x: f32,
+    colour: mdshared_ui::gfx::Rgb,
+) {
+    let value = "Always required";
+    let width = p.measure(Face::Ui, 13.0, value);
+    p.text(Face::Ui, 13.0, x, r.cy(), value, colour, width);
+}
+
+#[cfg(test)]
+mod locked_value_tests {
+    use super::*;
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::{Gfx, Painter};
+
+    #[test]
+    fn fractional_widths_draw_the_complete_value() {
+        let mut gfx = Gfx::new();
+        for scale in [1.25, 1.5, 1.3333] {
+            let mut measured_bitmap = Bitmap::new(1000, 100);
+            let mut probe = Painter::new(&mut measured_bitmap, &mut gfx, scale);
+            let width = probe.measure(Face::Ui, 13.0, "Always required");
+            assert!(width > 0.0, "measurement at {scale}: {width}");
+            assert_ne!(
+                probe.elide(Face::Ui, 13.0, "Always required", width.next_down()),
+                "Always required"
+            );
+            let row_width = 487.371;
+            let r = Rect::new(0.0, 0.0, row_width, 40.0);
+            let mut actual = Bitmap::new(1000, 100);
+            let mut expected = Bitmap::new(1000, 100);
+            draw_locked_value(
+                &mut Painter::new(&mut actual, &mut gfx, scale),
+                r,
+                10.0,
+                [255, 255, 255],
+            );
+            Painter::new(&mut expected, &mut gfx, scale).text(
+                Face::Ui,
+                13.0,
+                10.0,
+                r.cy(),
+                "Always required",
+                [255, 255, 255],
+                f32::INFINITY,
+            );
+            assert!(
+                actual.pixels.iter().any(|p| *p != 0),
+                "the value must draw visible pixels"
+            );
+            assert_eq!(
+                actual.pixels, expected.pixels,
+                "value was elided at scale {scale} and width {row_width}"
+            );
+        }
     }
 }
 
