@@ -1293,9 +1293,9 @@ static partial class M3Sec {
         // A test of the toolkit dialog's own rules is not made on a TaskDialog (the broker fell back): it is left alone.
         if (B(spec, "toolkit_only", false)) { rec["not_toolkit"] = true; WriteJson(outPath, rec); return 0; }
         if (B(spec, "renavigate", false)) {
-            IntPtr back = Child(h, ID_BACK);
-            rec["renavigated"] = back != IntPtr.Zero;
-            if (back != IntPtr.Zero) {
+            bool hasBack = Child(h, ID_BACK) != IntPtr.Zero || TaskDialogTarget(h, "back", "Back") != null;
+            rec["renavigated"] = hasBack;
+            if (hasBack) {
                 SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_BACK, IntPtr.Zero);
                 Thread.Sleep(400);
                 SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_NEXT, IntPtr.Zero);
@@ -1311,6 +1311,14 @@ static partial class M3Sec {
         }
         while (shown.ElapsedMilliseconds < early) Thread.Sleep(5);
         IntPtr primary = Child(h, ID_PRIMARY);
+        if (primary == IntPtr.Zero) {
+            // Like Press, account for TaskDialog buttons whose native control ID is zero on Windows 11.
+            IntPtr first = FirstVisibleButton(h);
+            if (first != IntPtr.Zero) {
+                string label = S(WindowInfo(first), "text", "");
+                if (label.Length > 0 && TaskDialogButtonTarget(label, "", label) == "primary") primary = first;
+            }
+        }
         rec["has_primary"] = primary != IntPtr.Zero;
         if (primary == IntPtr.Zero) { WriteJson(outPath, rec); return 0; }
         rec["primary_enabled_before_early"] = IsWindowEnabled(primary);

@@ -375,7 +375,7 @@ function New-M3SecPayload {
 function Push-M3SecFiles {
     foreach ($d in 'C:\cr\guest', 'C:\cr\m3sec', 'C:\cr\out') { $null = Invoke-Guest @('mkdir', '--parents', $d) }
     # m3rec.cs too: a toolkit run's S-G phases build m3sec.exe with the recovery modes' watcher and client steps.
-    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs', 'ccprobe.cs', 'ccime.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
+    $files = @('riglib.ps1', 'm3-sec.ps1', 'm3sec.cs', 'm3rec.cs', 'ccprobe.cs', 'ccime.ps1', 'm3-e2e-ui.ps1') | ForEach-Object { Join-Path $script:RigDir "guest\$_" }
     $r = Invoke-Guest (@('copyto', '--target-directory', 'C:\cr\guest\') + $files)
     if ($r.code -ne 0) { throw "copy guest scripts failed: $($r.out -join ' ')" }
     Push-M2Install
@@ -473,17 +473,24 @@ function Initialize-M3Ime([string]$Layout) {
 }
 
 function Complete-M3Sec([string]$Base, [hashtable]$Extra = @{}) {
-    $null = Invoke-M3SecPhase 'pack' -WaitSec 300
-    $zip = Join-Path $M3.evidence 'guest.zip'
-    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-    $c = Invoke-Guest @('copyfrom', 'C:\cr\out\m3-sec.zip', $zip)
-    if ($c.code -eq 0 -and (Test-Path -LiteralPath $zip)) {
-        $g = Join-Path $M3.evidence 'guest'
-        if (Test-Path -LiteralPath $g) { Remove-Item -LiteralPath $g -Recurse -Force }
-        Expand-Archive -LiteralPath $zip -DestinationPath $g
-        Remove-Item -LiteralPath $zip -Force
-        Write-RigLog "  guest outputs in $g"
-    } else { Write-RigLog "  !! copyfrom of the guest zip failed: $($c.out -join ' ')"; $script:M3Fail = $true }
+    $g = Join-Path $M3.evidence 'guest'
+    if ($Extra.ContainsKey('aborted')) {
+        # A timed-out job can keep the guest agent from running another phase. Read its existing files directly.
+        $c = Invoke-Guest @('copyfrom', '--recursive', 'C:\cr\out\m3-sec', $g)
+        if ($c.code -ne 0) { Write-RigLog "  !! partial guest copy: $($c.out -join ' ')" }
+        else { Write-RigLog "  partial guest outputs in $g" }
+    } else {
+        $null = Invoke-M3SecPhase 'pack' -WaitSec 300
+        $zip = Join-Path $M3.evidence 'guest.zip'
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+        $c = Invoke-Guest @('copyfrom', 'C:\cr\out\m3-sec.zip', $zip)
+        if ($c.code -eq 0 -and (Test-Path -LiteralPath $zip)) {
+            if (Test-Path -LiteralPath $g) { Remove-Item -LiteralPath $g -Recurse -Force }
+            Expand-Archive -LiteralPath $zip -DestinationPath $g
+            Remove-Item -LiteralPath $zip -Force
+            Write-RigLog "  guest outputs in $g"
+        } else { Write-RigLog "  !! copyfrom of the guest zip failed: $($c.out -join ' ')"; $script:M3Fail = $true }
+    }
     $sum = [ordered]@{ schema = 'purge.rig.m3sec.summary/1'; mode = $M3.mode; consent_ui = $ConsentUi; vm = $M3Vm; snapshot = $Base; started = $script:M3Started
                        ended = (Get-Date).ToString('o'); failed_step = $script:M3Fail; shots = $script:M3Shots; lines = $script:M3Lines }
     foreach ($k in $Extra.Keys) { $sum[$k] = $Extra[$k] }
@@ -710,9 +717,17 @@ function Invoke-M3SecUac {
     $base = Start-M3Sec 'lookalike45'
     $keys = [ordered]@{}
     # 1. The real UI: No at the prompt -> the cancelled bar, nothing runs.
-    $ui = @(Invoke-M3SecPhase 'ui-start' -WaitSec 180) | Select-Object -First 1
-    if ("$ui" -match 'present=True') {
-        $keys.ui = Send-M3SecAnswer 'u1-ui' @('alt-n', 'esc') { Test-M3ConsentUp }
+    $ui = @(Invoke-M3SecPhase 'ui-start' -WaitSec 240) | Select-Object -First 1
+    if ((Get-M3Field "$ui" 'continue_focused') -eq 'True') {
+        $null = Send-M3Keys 'space'
+    }
+    if ((Get-M3Field "$ui" 'selected') -eq 'True') {
+        $prompt = @(Invoke-M3SecPhase 'ui-prompt' -WaitSec 45) | Select-Object -First 1
+        if ((Get-M3Field "$prompt" 'consent') -match '^[0-9]+$') {
+            $keys.ui = Send-M3SecAnswer 'u1-ui' @('alt-n', 'esc') { Test-M3ConsentUp }
+        }
+    }
+    if ((Get-M3Field "$ui" 'present') -eq 'True') {
         $null = Invoke-M3SecPhase 'ui-result' -WaitSec 120
         Save-M3SecShot 'u1-ui-9-bar'
     }

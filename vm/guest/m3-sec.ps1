@@ -68,7 +68,7 @@
                 sf-start, sf-shown, sf-panic, sf-next, sf-end, sg-start, sg-run, sg-exec, sg-recover, sg-recover-end
                 (-Tag client | rollback | resume), consent-probe -Tag k, consent-arm -Tag k, consent-enter -Tag k, and on the plan dialog consent-unseen -Tag k,
                 consent-tabspace -Tag k, consent-tabearly -Tag k
-    m3-uac:     ui-start, ui-result, flow-start -Tag no|yes, flow-launch -Tag no|yes, arm-next -Tag k, consent-next,
+    m3-uac:     ui-start, ui-prompt, ui-result, flow-start -Tag no|yes, flow-launch -Tag no|yes, arm-next -Tag k, consent-next,
                 page-next -Tag k, arm-current -Tag k, consent-approve, client-end -Tag yes, std-start, std-result
   Methods: sendinput-key, sendinput-mouse, postmessage, uia; titlebar-close is a TaskDialog control only.
 #>
@@ -79,7 +79,7 @@ param(
                  'kill-start', 'kill-run', 'consent-probe', 'consent-arm', 'consent-enter', 'consent-unseen', 'consent-tabspace',
                  'consent-tabearly', 'sf-start', 'sf-shown', 'sf-panic', 'sf-next', 'sf-end',
                  'sg-start', 'sg-run', 'sg-exec', 'sg-recover', 'sg-recover-end',
-                 'ui-start', 'ui-result', 'flow-start', 'flow-launch', 'arm-next', 'page-next', 'arm-current',
+                 'ui-start', 'ui-prompt', 'ui-result', 'flow-start', 'flow-launch', 'arm-next', 'page-next', 'arm-current',
                  'std-start', 'std-result', 'uac-summary',
                  'ime-setup', 'ime-check', 'ime-attack', 'ime-stash', 'dpi-setup', 'dpi-arrange', 'dpi-measure')]
     [string] $Phase,
@@ -1345,20 +1345,44 @@ switch ($Phase) {
         $exe = Join-Path $PFUI 'Purge.exe'
         $rec = [ordered]@{ t = (NowIso); ui_exe = $exe; present = (Test-Path -LiteralPath $exe); data_root_before = @(Get-TreeList $DataRoot); since = (Get-Date).AddSeconds(-2).ToString('o') }
         if (-not $rec.present) { Write-JsonFile $rec (Join-Path $Out 'ui-start.json') 8; 'M3S UI-START present=False'; break }
-        $l = LaunchMedium -Exe $exe -TaskName $Tasks.ui -StartTimeoutSec 60
+        . C:\cr\guest\m3-e2e-ui.ps1
+        $l = LaunchMedium -Exe $exe -Arguments '--page programs' -TaskName $Tasks.ui -StartTimeoutSec 60
         $rec.ui_pid = $l.pid
-        Start-Sleep -Seconds 8
-        if ($l.pid) { $null = Invoke-Sec @('focuswin', "$($l.pid)", (Join-Path $Out 'ui-focus.json')) 60 }
-        $spec = [ordered]@{ out = (Join-Path $Out 'ui-drive-start.json'); pid = $l.pid; action = 'start-uninstall'; program = $FixName; wait_ms = 90000 }
-        Write-Spec $spec (Join-Path $Out 'ui-spec-start.json')
-        $null = Invoke-Sec @('ui', (Join-Path $Out 'ui-spec-start.json')) 180
-        $rec.drive = Read-Json $spec.out
-        $c = Wait-Consent 45
-        $rec.consent_pid = $(if ($c) { $c.Id })
-        Start-Sleep -Seconds 2
-        $rec.inputdesk = Get-InputDesk (Join-Path $Out 'ui-inputdesk.json')
+        if ($l.pid) {
+            $null = Invoke-Sec @('focuswin', "$($l.pid)", (Join-Path $Out 'ui-focus.json')) 60
+            $win = Get-E2eWindow ([int]$l.pid) 45
+            $rec.window = [bool]$win
+            if ($win) {
+                $rec.select = Select-E2eProgramRow $win $FixName '' 45
+                if ($rec.select.ok) {
+                    $button = (Wait-E2eElement { Find-E2eById $win 'UninstallButton' } 15 -Enabled).el
+                    if ($button) {
+                        $rec.uninstall = Invoke-E2eElement $button
+                        $cont = (Wait-E2eElement { Find-E2eDialogButton $win 'Continue' } 15).el
+                        if ($cont) {
+                            # The host presses Space so Windows treats the elevation as interactive.
+                            try {
+                                $cont.SetFocus()
+                                $rec.continue_focused = $true
+                            } catch {
+                                $rec.focus_error = $_.Exception.Message
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Write-JsonFile $rec (Join-Path $Out 'ui-start.json') 8
-        "M3S UI-START present=True ui_pid=$($l.pid) consent=$(if ($c) { $c.Id } else { 'none' }) steps=$(@($rec.drive.steps).Count)"
+        "M3S UI-START present=True ui_pid=$($l.pid) selected=$($rec.select.ok) continue_focused=$([bool]$rec.continue_focused)"
+    }
+    'ui-prompt' {
+        $path = Join-Path $Out 'ui-start.json'
+        $rec = Read-Json $path
+        $c = Wait-Consent 30
+        $rec | Add-Member -NotePropertyName consent_pid -NotePropertyValue $(if ($c) { $c.Id })
+        $rec | Add-Member -NotePropertyName inputdesk -NotePropertyValue (Get-InputDesk (Join-Path $Out 'ui-inputdesk.json'))
+        Write-JsonFile $rec $path 8
+        "M3S UI-PROMPT consent=$(if ($c) { $c.Id } else { 'none' })"
     }
     'ui-result' {
         $st = Read-Json (Join-Path $Out 'ui-start.json')
@@ -1471,10 +1495,14 @@ switch ($Phase) {
         $fixtureAdmin = $false
         if ($Tag -eq 'fixture-admin') {
             $name = 'PurgeRigUacAdmin'
-            if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw 'The UAC fixture admin already exists' }
-            $secret = ConvertTo-SecureString 'PurgeRigOnly489x' -AsPlainText -Force
-            $user = New-LocalUser -Name $name -Password $secret -PasswordNeverExpires
-            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member $user
+            Log '  creating the disposable local UAC administrator'
+            $null = & net.exe user $name 'PurgeRigOnly489x' /add /passwordchg:no /expires:never 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Could not create the disposable UAC administrator (net exit $LASTEXITCODE)" }
+            $sid = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+            $group = ($sid.Translate([Security.Principal.NTAccount]).Value -split '\\', 2)[-1]
+            Log '  adding the disposable account to the local administrators group'
+            $null = & net.exe localgroup $group "$env:COMPUTERNAME\$name" /add 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Could not add the disposable account to Administrators (net exit $LASTEXITCODE)" }
             $credUi = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\CredUI'
             $null = New-Item -Path $credUi -Force
             $null = New-ItemProperty -LiteralPath $credUi -Name EnumerateAdministrators -Value 0 -PropertyType DWord -Force
