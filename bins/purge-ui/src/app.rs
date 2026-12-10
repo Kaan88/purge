@@ -186,6 +186,9 @@ pub struct PurgeApp {
     pub(crate) script_ime_focus: Option<Rect>,
     /// The exact request the Copy action would put on the Windows clipboard.
     pub(crate) script_copied_body: Option<String>,
+    pub(crate) script_clipboard_ok: bool,
+    pub(crate) script_hc_selection: bool,
+    ime_editor: Option<Id>,
     /// The uninstall command a scripted More action would copy.
     pub(crate) script_copied_command: Option<String>,
     /// The URL a scripted program web search would open.
@@ -550,6 +553,9 @@ impl PurgeApp {
             note: String::new(),
             script_ime_focus: None,
             script_copied_body: None,
+            script_clipboard_ok: true,
+            script_hc_selection: false,
+            ime_editor: None,
             script_copied_command: None,
             script_web_search: None,
             script_review_shortcut_error: None,
@@ -3600,10 +3606,15 @@ impl PurgeApp {
             }
         }
         for which in self.edit_menus() {
-            let Some(menu) = self.edit_input(which).menu() else {
+            let input = self.edit_input(which);
+            let author = which.author();
+            let n = if let Some(menu) = input.edit_menu() {
+                a11y::cascade(tree, menu, EDIT_MENU_LABEL, &author)
+            } else if let Some(menu) = input.menu() {
+                a11y::cascade(tree, menu, EDIT_MENU_LABEL, &author)
+            } else {
                 continue;
             };
-            let n = a11y::cascade(tree, menu, EDIT_MENU_LABEL, &which.author());
             top.push(n.popup);
             tree.hide_behind(n.popup);
             focus = n.active.unwrap_or(n.popup);
@@ -3617,17 +3628,17 @@ impl PurgeApp {
         if self.view.title_search.input.menu_open() && !self.overlay() {
             out.push(EditMenu::TitleSearch);
         }
-        if self.view.search_input.menu().is_some() {
+        if self.view.search_input.menu_open() {
             out.push(EditMenu::Search);
         }
-        if self.view.force_input.menu().is_some() {
+        if self.view.force_input.menu_open() {
             out.push(EditMenu::Force);
         }
         if self.view.assist.model_input.menu_open() {
             out.push(EditMenu::AssistModel);
         }
         for (i, e) in self.view.assist.edits.iter().enumerate() {
-            if e.input.menu().is_some() {
+            if e.input.menu_open() {
                 out.push(EditMenu::Assist(i));
             }
         }
@@ -3737,17 +3748,33 @@ impl PurgeApp {
         let menus = self.edit_menus();
         for which in menus.iter().copied() {
             let author = which.author();
-            let Some(menu) = self.edit_input_mut(which).menu_mut() else {
-                continue;
+            let input = self.edit_input_mut(which);
+            let matched = if let Some(menu) = input.edit_menu_mut() {
+                Self::highlight_edit_row(menu, &author, node)
+            } else if let Some(menu) = input.menu_mut() {
+                Self::highlight_edit_row(menu, &author, node)
+            } else {
+                false
             };
-            let Some((level, row)) = a11y::cascade_row(&author, menu, node) else {
-                continue;
-            };
-            menu.highlight(level, row);
-            self.edit_menu_action(cx, r);
-            return true;
+            if matched {
+                self.edit_menu_action(cx, r);
+                return true;
+            }
         }
         !menus.is_empty()
+    }
+
+    fn highlight_edit_row<T: Copy>(
+        menu: &mut mdshared_ui::submenu::Cascade<T>,
+        author: &str,
+        node: a11y::accesskit::NodeId,
+    ) -> bool {
+        if let Some((level, row)) = a11y::cascade_row(author, menu, node) {
+            menu.highlight(level, row);
+            true
+        } else {
+            false
+        }
     }
 
     fn edit_menu_action(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) {
@@ -4466,6 +4493,7 @@ impl App for PurgeApp {
         self.search_settle(cx);
         self.assist_settle();
         self.sync_scope();
+        self.sync_edit_ime(cx);
         if let Some(place) = &mut self.place {
             place.watch(cx, cx.now());
         }
@@ -4534,8 +4562,12 @@ impl App for PurgeApp {
         }
         self.ctls = ctls;
         self.assist_prompts_drawn(cx, previous_prompt_areas);
+        self.sync_edit_ime(cx);
         if self.script.is_some() && self.paint_check.is_none() {
             self.paint_check = Some(crate::paint::self_check(p));
+        }
+        if self.script.is_some() && self.hc && self.model.page == Page::Programs {
+            self.script_hc_selection = crate::script_steps::field_selection_frame(self, p);
         }
         if self.script.is_some() && self.hc && self.model.page == Page::History {
             self.history_contrast_check =

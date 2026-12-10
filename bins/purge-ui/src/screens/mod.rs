@@ -232,6 +232,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
     if v.page_drawn {
         for edit in &mut v.assist.edits {
             edit.area = None;
+            edit.ime_caret = None;
         }
         for prompt in &mut v.assist.prompts {
             prompt.area = None;
@@ -239,6 +240,7 @@ pub fn draw(ui: &mut Ui, m: &Model, v: &mut View) {
         }
         v.assist.cards_area = Rect::default();
         v.assist.model_area = Rect::default();
+        v.assist.model_ime_caret = None;
         let first = ui.ctls.len();
         page(ui, m, v, content);
         if running {

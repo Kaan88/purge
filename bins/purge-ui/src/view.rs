@@ -18,6 +18,12 @@ use crate::model::{Model, Page};
 use crate::transition::PageSwitch;
 use crate::ui::{Ctl, Id};
 
+fn ordinary_field() -> TextField {
+    let mut field = TextField::new();
+    field.set_undo(true);
+    field
+}
+
 /// A list of rows of one height, scrolled: the scroll on its way and the last frame's place.
 pub struct ListView {
     pub scroll: SmoothScroll,
@@ -451,6 +457,7 @@ fn keep_error_expires_when_the_item_scan_or_page_changes() {
 pub struct View {
     pub assist: crate::screens::assist::AssistView,
     pub search: TextField,
+    pub search_ime_caret: Option<Rect>,
     /// All of the search field's input (`textfield::FieldInput`): click, drag with edge
     /// scrolling, double and triple click, Shift+click, the right-click edit menu, the keys, and
     /// letting go of a lost press.
@@ -462,6 +469,7 @@ pub struct View {
     /// The folder field of a forced removal (`ForcePathField`, M4 F2), wired whole like the
     /// search field (AGENTS.md rule 2): its text, all its input, and its frame as last drawn.
     pub force_path: TextField,
+    pub force_ime_caret: Option<Rect>,
     pub force_input: FieldInput,
     pub force_field: Option<FieldArea>,
     /// The fonts and glyph caches the pointer's hits on text are measured with outside a draw
@@ -644,13 +652,17 @@ impl View {
         let table = program_table(false);
         View {
             assist: crate::screens::assist::AssistView::default(),
-            search: TextField::new(),
+            search: ordinary_field(),
+            search_ime_caret: None,
             search_input: FieldInput::new()
+                .undo_rows(true)
                 .labels(EDIT_LABELS)
                 .timer_name(SEARCH_TIMER),
             search_field: None,
-            force_path: TextField::new(),
+            force_path: ordinary_field(),
+            force_ime_caret: None,
             force_input: FieldInput::new()
+                .undo_rows(true)
                 .labels(EDIT_LABELS)
                 .timer_name(FORCE_PATH_TIMER),
             force_field: None,

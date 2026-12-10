@@ -549,18 +549,21 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.search.draw_blinking(
+    let active = focused && ui.cx.focused();
+    let caret_on = v
+        .search
+        .blink_caret(ui.cx.anim(), "search-caret", v.blink, active);
+    v.search_ime_caret = Some(v.search.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "search-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         "Filter this list",
         focused,
-    );
+        caret_on,
+    ));
     ui.ring(SEARCH, r, 4.0);
 }
 
@@ -2085,18 +2088,21 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.force_path.draw_blinking(
+    let active = focused && ui.cx.focused();
+    let caret_on = v
+        .force_path
+        .blink_caret(ui.cx.anim(), "force-path-caret", v.blink, active);
+    v.force_ime_caret = Some(v.force_path.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "force-path-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         s::FORCE_PATH_PLACEHOLDER,
         focused,
-    );
+        caret_on,
+    ));
     ui.ring(FORCE_PATH, r, 5.0);
 }
 
