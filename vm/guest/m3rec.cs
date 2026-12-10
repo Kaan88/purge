@@ -496,7 +496,8 @@ static partial class M3Sec {
         }
         rec["window_found"] = win != null;
         if (win == null) { WriteJson(outPath, rec); return 0; }
-        const string Banner = "The session was not recorded completely.";
+        const string OldBanner = "The session was not recorded completely.";
+        const string RecoveryInstructions = "Resume finishes what it started; Roll back puts back what it changed.";
         const string NoneText = "No cleanup was interrupted.";
         if (action == "check") {
             AutomationElement nav = null;
@@ -521,7 +522,11 @@ static partial class M3Sec {
                     }
                 }
                 texts = UiTexts(win);
-                foreach (string s in texts) { if (s.IndexOf(Banner, StringComparison.Ordinal) >= 0) banner = true; if (s.IndexOf(NoneText, StringComparison.Ordinal) >= 0) none = true; }
+                foreach (string s in texts) {
+                    if (s.IndexOf(OldBanner, StringComparison.Ordinal) >= 0 ||
+                        s.IndexOf(RecoveryInstructions, StringComparison.Ordinal) >= 0) banner = true;
+                    if (s.IndexOf(NoneText, StringComparison.Ordinal) >= 0) none = true;
+                }
             }
             rec["banner"] = banner; rec["no_interrupted"] = none; rec["texts"] = texts;
             rec["resume_button"] = UiFindId(win, "RecoverResume") != null;

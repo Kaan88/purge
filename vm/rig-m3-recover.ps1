@@ -343,6 +343,7 @@ function Invoke-RecRecover {
             if ($script:RigDiskStop) { throw 'Recovery stopped at the E: free-space reserve' }
             if ($script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
             Invoke-RecRound $k $a $ui
+            Write-RecSummary @{ in_progress = $true }
         }
     }
 }
