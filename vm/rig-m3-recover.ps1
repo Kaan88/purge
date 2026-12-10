@@ -50,6 +50,7 @@ param(
     [int[]] $Steps = @(),
     [ValidateSet('both', 'resume', 'rollback')] [string] $After = 'both',
     [ValidatePattern('^[A-Za-z0-9_.-]+$')] [string] $RecoverySnapshot = 'm3-recover-base',
+    [switch] $OfflineRecoverySnapshot,
     [switch] $Rebuild,
     [switch] $NoUi,
     [string] $NppInstaller = ''
@@ -256,10 +257,21 @@ function Initialize-RecBase([string]$Hash) {
     Initialize-RecGuest
     $null = Invoke-RecPhase 'fixture' -Fix 'rec'
     $null = Invoke-RecPhase 'flush'
-    $desc = "M3 m3-recover base: rig-base + payload + fixture PurgeRigRec, live, agent running. payload=$Hash. Built by vm\rig-m3-recover.ps1."
-    $r = Invoke-VBox @('snapshot', $M3Vm, 'take', $RecBase, '--live', '--description', $desc)
+    $snapshotKind = 'live'
+    $take = @('snapshot', $M3Vm, 'take', $RecBase)
+    if ($OfflineRecoverySnapshot) {
+        $power = Invoke-VBox @('controlvm', $M3Vm, 'acpipowerbutton')
+        if ($power.code -ne 0) { throw "Could not shut down recovery fixture: $($power.out -join ' ')" }
+        . (Join-Path $PSScriptRoot 'rig-ui-run.ps1')
+        Wait-UiPoweroff
+        $snapshotKind = 'offline'
+    } else {
+        $take += '--live'
+    }
+    $desc = "M3 recovery base: rig-base + payload + fixture PurgeRigRec, $snapshotKind. payload=$Hash. Built by vm\rig-m3-recover.ps1."
+    $r = Invoke-VBox ($take + @('--description', $desc))
     if ($r.code -ne 0) { throw "snapshot take $RecBase failed: $($r.out -join ' ')" }
-    [IO.File]::WriteAllText($note, (ConvertTo-Json ([ordered]@{ snapshot = $RecBase; payload = $Hash; taken = (Get-Date).ToString('o') })), (New-Object System.Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($note, (ConvertTo-Json ([ordered]@{ snapshot = $RecBase; kind = $snapshotKind; payload = $Hash; taken = (Get-Date).ToString('o') })), (New-Object System.Text.UTF8Encoding($false)))
     Write-RigLog "snapshot $RecBase taken"
 }
 
