@@ -1,8 +1,8 @@
 //! Regression walks that deliver inventory updates between a frame and its input.
 
-use super::{LIST, NONE, SHIFT, Step, want};
+use super::{LIST, NONE, SHIFT, Step, click_row_adding, confirming, run_search_action, want};
 use crate::app::PurgeApp;
-use crate::model::{Page, Programs, SortKey};
+use crate::model::{Page, Programs, SortKey, Tab};
 use mdshared_ui::a11y::{self, accesskit};
 use mdshared_ui::host::{App, Cx, Event};
 use mdshared_ui::keys::KeyName;
@@ -14,6 +14,7 @@ const A: &str = "Identity Alfa";
 const B: &str = "Identity Bravo";
 const C: &str = "Identity Charlie";
 const D: &str = "Identity Delta";
+const DOCKER: &str = "Docker Desktop";
 
 fn id(name: &str) -> ProgramId {
     ProgramId::machine(View::K64, name).unwrap()
@@ -104,6 +105,35 @@ fn ready_list(app: &mut PurgeApp) {
     app.view.page_dirty = true;
     app.model.programs.clear_filters();
     app.view.search.clear();
+}
+
+fn show_components(app: &mut PurgeApp) {
+    ready_list(app);
+    // The preceding search walk leaves a sample scan pending. Start after the explanation.
+    app.model.flow = crate::flow::Flow::new();
+    app.model.flow.elevation.explained = true;
+    let pr = &mut app.model.programs;
+    // The sample list carries the basic ARP row. Supply the command from its sample record.
+    let docker = id(DOCKER);
+    let sample = purge_client::sample::sample_entry(&docker).expect("Docker Desktop sample entry");
+    let entries = pr
+        .page
+        .rows()
+        .iter()
+        .map(|row| {
+            let mut entry = row.entry().clone();
+            if row.id() == &docker {
+                entry
+                    .entry
+                    .uninstall_string
+                    .clone_from(&sample.uninstall_string);
+            }
+            entry
+        })
+        .collect();
+    pr.page.on_list(Ok(entries));
+    pr.sync();
+    pr.set_tab(Tab::Components);
 }
 
 fn painted_presses(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
@@ -209,10 +239,19 @@ pub(super) fn nodes(app: &PurgeApp, name: &str) -> Option<(accesskit::NodeId, ac
 
 /// AccessKit carries UIA Select and checkbox Toggle as Click on their respective nodes.
 fn invoke(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, node: accesskit::NodeId) {
+    request(app, cx, node, accesskit::Action::Click);
+}
+
+fn request(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+    node: accesskit::NodeId,
+    action: accesskit::Action,
+) {
     app.event(
         cx,
         Event::Action(accesskit::ActionRequest {
-            action: accesskit::Action::Click,
+            action,
             target_tree: accesskit::TreeId::ROOT,
             target_node: node,
             data: None,
@@ -238,6 +277,35 @@ fn automation_refresh(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), Str
     if new_b != b {
         failures.push("B's IDs changed when B moved to index 0".into());
     }
+
+    app.focus_filter();
+    let focus = app.focus.focused();
+    let cursor = app.model.programs.sel.cursor();
+    request(app, cx, a.0, accesskit::Action::Focus);
+    if app.focus.focused() != focus || app.model.programs.sel.cursor() != cursor {
+        failures.push("A's old Focus moved focus or the cursor".into());
+    }
+    request(app, cx, b.0, accesskit::Action::Focus);
+    if !app.focus.is_focused(LIST) || app.model.programs.sel.cursor() != Some(0) {
+        failures.push("B's original Focus failed".into());
+    }
+
+    // Give B a viewport short enough that revealing its row changes the scroll target.
+    let area = app.view.list.area;
+    app.view.list.area.h = app.view.list.row_h;
+    app.view.list.jump_top();
+    request(app, cx, a.0, accesskit::Action::ScrollIntoView);
+    if app.view.list.scroll.target() != 0.0 {
+        failures.push("A's old ScrollIntoView scrolled to B".into());
+    }
+    app.view.list.jump_top();
+    request(app, cx, b.0, accesskit::Action::ScrollIntoView);
+    if app.view.list.scroll.target() <= 0.0 {
+        failures.push("B's original ScrollIntoView failed".into());
+    }
+    app.view.list.area = area;
+    app.view.list.jump_top();
+
     set_ticks(&mut app.model.programs, &[]);
     invoke(app, cx, b.0);
     if !ticks_are(&app.model.programs, &[B]) {
@@ -270,6 +338,37 @@ fn select_menu_row(app: &mut PurgeApp, label: &str) -> Result<(), String> {
     want(pm.menu.highlight(row), format!("{label} is disabled"))
 }
 
+fn copy_from_other_tab(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    let pr = &app.model.programs;
+    let details = pr
+        .view
+        .details
+        .as_ref()
+        .ok_or("no details after cancelling Uninstall")?;
+    want(
+        pr.tab == Tab::Components
+            && pr.row_of(&details.program_id).is_none()
+            && details.name == DOCKER
+            && app.view.painted_details.as_ref() == Some(&details.program_id),
+        "Docker Desktop was not painted in Details while absent from the Components list",
+    )?;
+    let command = details.uninstall_command.clone();
+    let sample =
+        purge_client::sample::sample_entry(&id(DOCKER)).expect("Docker Desktop sample entry");
+    want(
+        sample.uninstall_string.as_deref() == Some(command.as_str()),
+        "Details does not show Docker Desktop's sample uninstall command",
+    )?;
+    app.script_copied_command = None;
+    app.click(cx, crate::screens::DMORE);
+    select_menu_row(app, "Copy uninstall command")?;
+    app.press_key(cx, KeyName::Enter, NONE);
+    want(
+        app.script_copied_command.as_ref() == Some(&command),
+        "Copy did not capture Docker Desktop's uninstall command",
+    )
+}
+
 fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
     let more = crate::screens::DMORE;
     app.script_copied_command = None;
@@ -280,13 +379,28 @@ fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
         app.script_copied_command.as_deref() == Some("Identity Alfa-uninstall"),
         "Copy did not address the inspected program while A was shown",
     )?;
+    app.script_web_search = None;
+    app.click(cx, more);
+    select_menu_row(app, "Look up on the web")?;
+    app.press_key(cx, KeyName::Enter, NONE);
+    want(
+        app.script_web_search
+            .as_ref()
+            .is_some_and(|url| url.ends_with("Identity%20Alfa")),
+        "Web search did not use the inspected program while A was shown",
+    )?;
 
     let mut failures = Vec::new();
-    for label in ["Copy uninstall command", "Force remove…"] {
+    for label in [
+        "Copy uninstall command",
+        "Look up on the web",
+        "Force remove…",
+    ] {
         inventory(&mut app.model.programs, &[A, B]);
         set_ticks(&mut app.model.programs, &[B]);
         app.model.programs.inspect(&id(A));
         app.script_copied_command = None;
+        app.script_web_search = None;
         app.click(cx, more);
         select_menu_row(app, label)?;
         filter_out_a(&mut app.model.programs);
@@ -302,6 +416,9 @@ fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
         if let Some(command) = &app.script_copied_command {
             failures.push(format!("stale Copy would write {command:?}"));
         }
+        if let Some(url) = &app.script_web_search {
+            failures.push(format!("stale web search would open {url:?}"));
+        }
         if app.model.flow.force.is_some() {
             failures.push("stale Force opened a confirmation after B replaced A".into());
         }
@@ -309,8 +426,55 @@ fn detail_more(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
     want(failures.is_empty(), failures.join("; "))
 }
 
-pub(super) fn steps() -> [Step; 5] {
+pub(super) fn steps() -> [Step; 10] {
     [
+        Step {
+            name: "program-identity-show-components",
+            act: |app, _| show_components(app),
+            check: |app| {
+                want(
+                    app.model.programs.tab == Tab::Components,
+                    "not on Components",
+                )
+                .map(|()| "Components is active".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "program-identity-uninstall-from-another-tab",
+            act: |app, cx| run_search_action(app, cx, "docker desktop", 0, "Uninstall…"),
+            check: |app| confirming(app, DOCKER),
+            settle: 4500,
+            early: true,
+        },
+        Step {
+            name: "program-identity-cancel-off-tab-uninstall",
+            act: |app, cx| {
+                app.press_key(cx, KeyName::Escape, NONE);
+                app.go(Page::Programs);
+            },
+            check: |app| {
+                want(
+                    app.model.page == Page::Programs && !app.model.flow.dialog_open(),
+                    "the Uninstall confirmation did not return to Programs",
+                )
+                .map(|()| "cancelled before running".into())
+            },
+            settle: 500,
+            early: false,
+        },
+        Step {
+            name: "program-identity-more-copies-off-tab-command",
+            act: |app, cx| app.note = copy_from_other_tab(app, cx).err().unwrap_or_default(),
+            check: |app| {
+                want(app.note.is_empty(), &app.note).map(|()| {
+                    "More copied Docker Desktop's command from Details on Components".into()
+                })
+            },
+            settle: 300,
+            early: false,
+        },
         Step {
             name: "program-identity-paint-a-before-b",
             act: |app, _| {
@@ -333,6 +497,30 @@ pub(super) fn steps() -> [Step; 5] {
             early: false,
         },
         Step {
+            name: "program-identity-shift-range",
+            act: |app, cx| {
+                set_ticks(&mut app.model.programs, &[D]);
+                click_row_adding(app, cx, 0);
+                app.fake_mods = Some(SHIFT);
+                click_row_adding(app, cx, 2);
+                app.fake_mods = None;
+            },
+            check: |app| {
+                let pr = &app.model.programs;
+                want(
+                    ticks_are(pr, &[A, B, C, D]) && pr.page.current() == Some(&id(C)),
+                    format!(
+                        "Shift range left {:?} with {:?} inspected",
+                        pr.page.ticked(),
+                        pr.page.current()
+                    ),
+                )
+                .map(|()| "Shift added A through C and kept D ticked".into())
+            },
+            settle: 300,
+            early: false,
+        },
+        Step {
             name: "program-identity-painted-presses",
             act: |app, cx| app.note = painted_presses(app, cx).err().unwrap_or_default(),
             check: |app| {
@@ -348,7 +536,7 @@ pub(super) fn steps() -> [Step; 5] {
             act: |app, cx| app.note = automation_refresh(app, cx).err().unwrap_or_default(),
             check: |app| {
                 want(app.note.is_empty(), &app.note).map(|()| {
-                    "removed A's nodes did nothing; B kept both IDs after moving to index 0".into()
+                    "stale Select, Toggle, Focus and ScrollIntoView did nothing; B kept both IDs".into()
                 })
             },
             settle: 300,
@@ -358,8 +546,6 @@ pub(super) fn steps() -> [Step; 5] {
             name: "program-identity-paint-details",
             act: |app, _| {
                 ready_list(app);
-                // The preceding search walk deliberately leaves a sample scan pending.
-                app.model.flow = crate::flow::Flow::new();
                 let pr = &mut app.model.programs;
                 inventory(pr, &[A, B]);
                 set_ticks(pr, &[B]);
@@ -380,7 +566,7 @@ pub(super) fn steps() -> [Step; 5] {
             act: |app, cx| app.note = detail_more(app, cx).err().unwrap_or_default(),
             check: |app| {
                 want(app.note.is_empty(), &app.note).map(|()| {
-                    "stale Copy and Force both closed the popup without acting on B".into()
+                    "stale Copy, Web and Force closed the popup without acting on B".into()
                 })
             },
             settle: 300,

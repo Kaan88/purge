@@ -145,20 +145,6 @@ fn click_row(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
     click_row_adding(app, cx, row);
 }
 
-/// Sets up a selection after changing the model in the same step, before its rows can paint.
-fn pick_programs(app: &mut PurgeApp, rows: &[usize]) {
-    let pr = &mut app.model.programs;
-    pr.with_sel(|sel| {
-        sel.clear();
-        for &row in rows {
-            sel.toggle(row);
-        }
-    });
-    if let Some(&row) = rows.last() {
-        pr.inspect_row(row);
-    }
-}
-
 /// A plain click on `row`, as the user makes it: the row joins the selection, or leaves it when
 /// it was in. The row is brought wholly into view first, as the user scrolls to a row before
 /// clicking it (at 1080 x 700 "Needs attention" pushes row 6 below the list's bottom). A jump,
@@ -7071,22 +7057,24 @@ fn force_steps() -> Vec<Step> {
     vec![
         // F1: an entry with no uninstall command: its Uninstall runs nothing and offers Force
         // remove; from then on the Programs page says why it cannot be uninstalled.
+        page_step("force-show-unnamed-tab", |app, cx| {
+            app.press_key(cx, KeyName::Char('1'), CTRL);
+            // An empty search: Esc in the field clears what an earlier step left there.
+            app.focus_filter();
+            app.press_key(cx, KeyName::Escape, NONE);
+            app.click(cx, id("TabUnnamed"));
+            refocus(app, cx);
+        }),
         Step {
             name: "force-no-uninstaller",
             act: |app, cx| {
-                app.press_key(cx, KeyName::Char('1'), CTRL);
-                // An empty search: Esc in the field clears what an earlier step left there.
-                app.focus_filter();
-                app.press_key(cx, KeyName::Escape, NONE);
-                app.click(cx, id("TabUnnamed"));
-                refocus(app, cx);
                 let pr = &app.model.programs;
                 let row = pr
                     .rows
                     .iter()
                     .position(|&n| pr.all[n].name.starts_with("{E7F8"))
                     .unwrap_or(0);
-                pick_programs(app, &[row]);
+                click_row(app, cx, row);
             },
             check: |app| {
                 let shown = label_of(app, "DName");
@@ -7186,14 +7174,14 @@ fn force_steps() -> Vec<Step> {
             settle: 900,
             early: false,
         },
+        page_step("force-filter-to-keepass", |app, cx| {
+            app.click(cx, id("TabApps"));
+            retype_search(app, cx, "keepass");
+            refocus(app, cx);
+        }),
         Step {
             name: "force-show-keepass",
-            act: |app, cx| {
-                app.click(cx, id("TabApps"));
-                retype_search(app, cx, "keepass");
-                refocus(app, cx);
-                pick_programs(app, &[0]);
-            },
+            act: |app, cx| click_row(app, cx, 0),
             check: |app| {
                 want(
                     said(app, id("DName")) == "KeePassXC",
@@ -11166,11 +11154,12 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 600,
             early: false,
         },
+        page_step("p3-reset-filter-before-selecting", plain_programs),
         Step {
             name: "p3-hidden-by-filter",
             act: |app, cx| {
-                plain_programs(app, cx);
-                pick_programs(app, &[0, 1]);
+                click_row_adding(app, cx, 0);
+                click_row_adding(app, cx, 1);
                 let pr = &app.model.programs;
                 let first = pr.all[pr.rows[0]].name.clone();
                 retype_search(app, cx, &first);
@@ -11461,14 +11450,14 @@ fn programs_step3_steps() -> Vec<Step> {
             settle: 400,
             early: false,
         },
+        page_step("p3-filter-to-docker", |app, cx| {
+            app.note.clear();
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-details",
-            act: |app, cx| {
-                app.note.clear();
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
-                pick_programs(app, &[0]);
-            },
+            act: |app, cx| click_row(app, cx, 0),
             check: |app| {
                 let name = said(app, id("DName"));
                 let pr = &app.model.programs;
@@ -12260,13 +12249,15 @@ fn programs_step3_steps() -> Vec<Step> {
         },
         // UI_TODO 14 at every size (the compact walk runs it at 1080 x 700): the pane's body
         // scrolls to its end, where the last command line shows whole.
+        page_step("p3-filter-before-reading-command", |app, cx| {
+            plain_programs(app, cx);
+            retype_search(app, cx, "docker");
+            refocus(app, cx);
+        }),
         Step {
             name: "p3-last-command-line-open",
             act: |app, cx| {
-                plain_programs(app, cx);
-                retype_search(app, cx, "docker");
-                refocus(app, cx);
-                pick_programs(app, &[0]);
+                click_row(app, cx, 0);
                 app.view.commands_open = false;
             },
             check: |app| has(app, "Commands.Expander").map(|()| said(app, id("DName"))),

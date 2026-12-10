@@ -188,6 +188,8 @@ pub struct PurgeApp {
     pub(crate) script_copied_body: Option<String>,
     /// The uninstall command a scripted More action would copy.
     pub(crate) script_copied_command: Option<String>,
+    /// The URL a scripted program web search would open.
+    pub(crate) script_web_search: Option<String>,
     /// The most recent composer shortcut result, separate from the walk's saved request body.
     pub(crate) script_review_shortcut_error: Option<&'static str>,
     /// For the script: the Windows page a hint's "Open Settings" would have opened (the walk
@@ -434,6 +436,7 @@ impl PurgeApp {
             script_ime_focus: None,
             script_copied_body: None,
             script_copied_command: None,
+            script_web_search: None,
             script_review_shortcut_error: None,
             opened_page: None,
             scripted: o.script,
@@ -2748,6 +2751,15 @@ impl PurgeApp {
             return;
         }
         self.model.programs.commit_sel();
+        if self.scripted {
+            self.model.programs.out.retain(|req| {
+                if let purge_ui_model::programs::ProgramsRequest::OpenWeb { url } = req {
+                    self.script_web_search = Some(url.clone());
+                    return false;
+                }
+                true
+            });
+        }
         let Some(link) = &mut self.link else {
             return;
         };

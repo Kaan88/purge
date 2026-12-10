@@ -697,10 +697,11 @@ fn program_list(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, fit: Fit) {
     let empty_h = if count == 0 { 220.0 } else { 0.0 };
     v.list.area = view;
     v.list.row_h = ROW_H;
-    v.list.painted.clear();
-    v.list
-        .painted
-        .extend(pr.rows.iter().map(|&i| pr.all[i].id.clone()));
+    let shown = pr.rows.iter().map(|&i| &pr.all[i].id);
+    if v.list.painted.iter().ne(shown.clone()) {
+        v.list.painted.clear();
+        v.list.painted.extend(shown.cloned());
+    }
     v.list.lead = lead;
     if let Some(id) = v.reveal_program.take()
         && let Some(row) = pr.row_of(&id)

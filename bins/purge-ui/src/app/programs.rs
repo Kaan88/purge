@@ -371,7 +371,7 @@ impl PurgeApp {
         let pr = &self.model.programs;
         self.model.page == Page::Programs
             && pr.page.current() == Some(id)
-            && pr.row_of(id).is_some()
+            && pr.index_of(id).is_some()
     }
 
     /// Closes the menu and runs its chosen row if the details still show its program.
