@@ -518,7 +518,8 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
 /// The filter field: 32 high, radius 4, the search glyph, no shortcut.
 fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
     let pal = ui.pal;
-    let focused = ui.focus.is_focused(SEARCH) && ui.cx.focused();
+    let focused =
+        ui.focus.is_focused(SEARCH) && (ui.cx.focused() || v.script_search_window_focused);
     ui.reg(
         SEARCH,
         r,
@@ -549,10 +550,9 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    let active = focused && ui.cx.focused();
     let caret_on = v
         .search
-        .blink_caret(ui.cx.anim(), "search-caret", v.blink, active);
+        .blink_caret(ui.cx.anim(), "search-caret", v.blink, focused);
     v.search_ime_caret = Some(v.search.draw_highlighted(
         ui.p,
         area,

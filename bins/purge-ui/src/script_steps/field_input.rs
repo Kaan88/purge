@@ -187,6 +187,8 @@ pub(super) fn programs(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
 }
 
 pub(super) fn select_in_contrast(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    // The hidden desktop cannot take Windows focus. Model it for this field's paint check.
+    app.view.script_search_window_focused = true;
     app.hc_forced = Some(true);
     app.event(cx, Event::Contrast(true));
     app.focus.focus(PROGRAMS);
@@ -285,11 +287,12 @@ pub(super) fn copy_failed<const ANSWER: bool>(app: &PurgeApp) -> Result<String, 
     )?;
     let warning = a11y::id(&warning.author());
     want(
-        tree(app)
-            .nodes
-            .iter()
-            .any(|(id, node)| *id == warning && node.label() == Some(message)),
-        "the dialog exposes the failure to accessibility",
+        tree(app).nodes.iter().any(|(id, node)| {
+            *id == warning
+                && node.value() == Some(message)
+                && node.live() == Some(accesskit::Live::Polite)
+        }),
+        "the dialog exposes the failure as a live status",
     )?;
     Ok("the dialog shows the accessible failure and keeps Copy available".into())
 }

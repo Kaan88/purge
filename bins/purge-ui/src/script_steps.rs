@@ -1105,6 +1105,7 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "search-double-click-word",
             act: |app, cx| {
+                app.view.script_search_window_focused = false;
                 app.hc_forced = None;
                 app.event(cx, Event::Contrast(false));
                 refocus(app, cx);

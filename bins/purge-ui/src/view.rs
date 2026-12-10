@@ -458,6 +458,7 @@ pub struct View {
     pub assist: crate::screens::assist::AssistView,
     pub search: TextField,
     pub search_ime_caret: Option<Rect>,
+    pub script_search_window_focused: bool,
     /// All of the search field's input (`textfield::FieldInput`): click, drag with edge
     /// scrolling, double and triple click, Shift+click, the right-click edit menu, the keys, and
     /// letting go of a lost press.
@@ -654,6 +655,7 @@ impl View {
             assist: crate::screens::assist::AssistView::default(),
             search: ordinary_field(),
             search_ime_caret: None,
+            script_search_window_focused: false,
             search_input: FieldInput::new()
                 .undo_rows(true)
                 .labels(EDIT_LABELS)

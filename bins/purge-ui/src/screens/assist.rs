@@ -1264,14 +1264,25 @@ pub fn dialog(ui: &mut Ui, a: &AssistantUi, v: &mut AssistView) {
     );
     let mut body_y = y + heading + 12.0;
     if v.copy_failed {
-        body_y += wrapped(
-            ui,
-            id("AssistCopyFailed"),
-            Rect::new(x, body_y, cw, 0.0),
-            "Purge could not copy the text.",
+        let message = "Purge could not copy the text.";
+        let h = ui.p.paragraph_wrapped(
+            Face::Ui,
             13.0,
+            x,
+            body_y,
+            cw,
+            message,
             ui.pal.text,
-        ) + 8.0;
+            Wrap::Anywhere,
+        );
+        ui.reg(
+            id("AssistCopyFailed"),
+            Rect::new(x, body_y, cw, h),
+            Role::Live,
+            message,
+            false,
+        );
+        body_y += h + 16.0;
     }
     let body = Rect::new(x, body_y, cw, (o.footer.y - body_y - 15.0).max(1.0));
     let mut buttons = Vec::new();
