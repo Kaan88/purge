@@ -2114,10 +2114,11 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   (`m3-recover` presses its dialogs by TaskDialog messages). Not in the rig at all: a per-user font planted under
   one of the families the window asks for (review B1; nothing to test until the toolkit can load fixed font files),
   Windows 10 beside Windows 11, a contrast theme, and a second monitor of another scale.
-- **`m3-uac`** (G5, T8, 8.1; from `m3-uac-on`, fixture `lookalike45`). (1) The real UI from `C:\Program Files\PurgeUI`
-  at medium; `m3sec ui` (UI Automation from high) selects "Purge Rig App", invokes Uninstall and Continue; the host
-  answers the secure desktop with Alt+N (Esc only while `consent.exe` is still up); the agent reads the bar "You
-  cancelled the Windows prompt." and checks that no broker process exists, no `Purge` event was written, the data root
+- **`m3-uac`** (G5, T8, 8.1, from `m3-uac-on`). Fixture `uac-paged` plants 45 independent shortcuts in Quick
+  Launch so the scanner's install-directory item cannot absorb them. (1) The medium UI from `C:\Program Files\PurgeUI`
+  uses the end-to-end UI Automation helper to select "Purge Rig App", invoke Uninstall and focus Continue. The host
+  presses Space to bring up the Windows prompt and answers Alt+N (Esc only while `consent.exe` is still up). The
+  agent reads the cancellation bar and checks that no broker process exists, no `Purge` event was written, the data root
   and the program are unchanged. (2) The rig client, No: `runas` fails with 1223, no broker. (3) The rig client, Yes
   (Alt+Y): the broker runs at high (`m3sec procinfo`); the uninstall dialog's first appearance is polled every 30 ms
   and clicked with real input (SendInput) about 300 ms later (`arm`: must do nothing; the button is enabled after 1.8
@@ -2130,7 +2131,9 @@ powershell -NoProfile -File vm\truth\m3-sec-score.ps1 --self-test
   password from `VMPWFILE` at the credential prompt (`controlvm keyboardputfile` of a temporary copy without a line
   end, then Enter; `-StdUserKeys user-tab-password` types `tester` and Tab first); the client's pre-check says
   `standard_user`, the broker runs as `tester` at high and serves nothing (the pipe's DACL refuses another account's
-  open with 5, or the broker refuses the client as `other_account`), it exits 0 (parent gone) or 25. Output
+  open with 5, or the broker refuses the client as `other_account`), it exits 0 (parent gone) or 25.
+  To keep the guest-control password file solely for VirtualBox authentication, use `-StdUserKeys fixture-admin`.
+  It provisions a disposable administrator inside the guest and supplies that account to the Windows prompt. Output
   `guest\m3-uac.json`; screenshots `u1-ui-*`, `u2-no-*`, `u3-yes-*`, `u4-std-*`.
 - **Scorer** (`m3-sec-score.ps1`, fail-closed: a missing file, case, record, field or screenshot fails its row).
   broker: every case of the list with its exit code (and the broker exited), an event with id = exit code naming the

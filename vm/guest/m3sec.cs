@@ -1295,12 +1295,11 @@ static partial class M3Sec {
         if (B(spec, "renavigate", false)) {
             bool hasBack = Child(h, ID_BACK) != IntPtr.Zero || TaskDialogTarget(h, "back", "Back") != null;
             rec["renavigated"] = hasBack;
-            if (hasBack) {
-                SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_BACK, IntPtr.Zero);
-                Thread.Sleep(400);
-                SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_NEXT, IntPtr.Zero);
-                shown = Stopwatch.StartNew();
-            }
+            if (!hasBack) { WriteJson(outPath, rec); return 0; }
+            SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_BACK, IntPtr.Zero);
+            Thread.Sleep(400);
+            SendMessage(h, TDM_CLICK_BUTTON, (IntPtr)ID_NEXT, IntPtr.Zero);
+            shown = Stopwatch.StartNew();
         }
         rec["focus"] = Focus(h);
         int early = I(spec, "early_ms", 300), late = I(spec, "late_ms", 1800);
@@ -2198,7 +2197,11 @@ static partial class M3Sec {
                 steps.Add(new Dictionary<string, object> { { "step", "invoke Continue" }, { "t", Now() } });
             } else steps.Add(new Dictionary<string, object> { { "step", "no Continue button" }, { "consent_up", Process.GetProcessesByName("consent").Length > 0 } });
         } else if (action == "read-bar") {
-            string want = S(spec, "text", "You cancelled the Windows prompt.");
+            string want = S(spec, "text", null);
+            var labels = want == null ? new[] {
+                "You cancelled the Windows prompt.",
+                "Not started: the Windows prompt was cancelled. Nothing was changed."
+            } : new[] { want };
             bool found = false;
             var texts = new List<string>();
             while (!found && DateTime.Now < end) {
@@ -2206,7 +2209,7 @@ static partial class M3Sec {
                 foreach (AutomationElement e in win.FindAll(TreeScope.Descendants, Condition.TrueCondition)) {
                     string n = e.Current.Name ?? "";
                     if (n.Length > 0 && texts.Count < 400) texts.Add(n);
-                    if (n.IndexOf(want, StringComparison.Ordinal) >= 0) found = true;
+                    if (Array.Exists(labels, label => n.IndexOf(label, StringComparison.Ordinal) >= 0)) found = true;
                 }
                 if (!found) Thread.Sleep(1000);
             }

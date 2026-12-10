@@ -714,7 +714,7 @@ function Test-M3ConsentUp {
 }
 
 function Invoke-M3SecUac {
-    $base = Start-M3Sec 'lookalike45'
+    $base = Start-M3Sec 'uac-paged'
     $keys = [ordered]@{}
     # 1. The real UI: No at the prompt -> the cancelled bar, nothing runs.
     $ui = @(Invoke-M3SecPhase 'ui-start' -WaitSec 240) | Select-Object -First 1
@@ -755,9 +755,11 @@ function Invoke-M3SecUac {
     $null = Invoke-M3SecPhase 'consent-approve' '2' -WaitSec 1200
     Save-M3SecShot 'u3-yes-c02-approved'
     $null = Invoke-M3SecPhase 'client-end' 'yes' -WaitSec 300
+    # Keep the completed rows scoreable even if the standard-user setup stalls the guest agent.
+    $null = Invoke-M3SecPhase 'uac-summary'
     # 4. A standard user: administrator credentials typed at the prompt; the broker must not serve that client.
     $standardTag = if ($M3.std_keys -eq 'fixture-admin') { 'fixture-admin' } else { '' }
-    $standard = @(Invoke-M3SecPhase 'std-start' -Tag $standardTag -WaitSec 120)
+    $standard = @(Invoke-M3SecPhase 'std-start' -Tag $standardTag -WaitSec 120 -TimeoutSec 180)
     Save-M3SecShot 'u4-std-1-prompt'
     if ($M3.std_keys -eq 'fixture-admin') {
         if ("$standard" -notmatch 'fixture_admin=True.*consent=\d+' -or -not (Test-M3ConsentUp)) {

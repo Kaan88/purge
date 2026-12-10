@@ -53,8 +53,8 @@
   C:\Program Files\PurgeUI with the real UI (m3-uac's cancelled-bar row only). Then the fixture program
   "Purge Rig App" (HKLM ARP key PurgeRigApp, program id HKLM|64|PurgeRigApp; its uninstaller is a copy of m3sec.exe
   that removes only its ARP key and app.exe, so the rest stays as leftovers). -Tag picks the leftover data files:
-  plain3 | lookalike3 | lookalike45 (a Cyrillic letter inside an ASCII name: each is an attention entry of the
-  consent dialog, 45 of them make it page).
+  plain3 | lookalike3 | lookalike45 | uac-paged. The UAC fixture puts 45 independent mixed-script shortcuts
+  in Quick Launch so they appear separately in the paged consent dialog.
 
   Phases:
     build, install -Tag <fixture>, uac-check, uac-silent, pack
@@ -263,7 +263,7 @@ function Get-OffVolume {
 
 function Install-Fixture([string]$Variant) {
     $n = 3; $look = $true
-    switch ($Variant) { 'plain3' { $look = $false } 'lookalike3' { } 'lookalike45' { $n = 45 } default { throw "unknown fixture '$Variant'" } }
+    switch ($Variant) { 'plain3' { $look = $false } 'lookalike3' { } 'lookalike45' { $n = 45 } 'uac-paged' { } default { throw "unknown fixture '$Variant'" } }
     if (Test-Path -LiteralPath $FixDir) { Remove-Item -LiteralPath $FixDir -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $FixDir 'data') | Out-Null
     Copy-Item -LiteralPath $Exe -Destination (Join-Path $FixDir 'app.exe') -Force
@@ -273,6 +273,16 @@ function Install-Fixture([string]$Variant) {
     for ($i = 1; $i -le $n; $i++) {
         $name = $(if ($look) { "Purge${cy}pp-data-{0:D2}.dat" -f $i } else { 'data-{0:D2}.dat' -f $i })
         [IO.File]::WriteAllText((Join-Path (Join-Path $FixDir 'data') $name), "fixture $i`r`n")
+    }
+    if ($Variant -eq 'uac-paged') {
+        # Put these outside the install root so the scanner does not fold them into its directory item.
+        $quickLaunch = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch'
+        $null = New-Item -ItemType Directory -Force $quickLaunch
+        $target = ([uri](Join-Path $FixDir 'app.exe')).AbsoluteUri
+        for ($i = 1; $i -le 45; $i++) {
+            $name = '{0} - D{1}ta {2:D2}.url' -f $FixName, $cy, $i
+            [IO.File]::WriteAllText((Join-Path $quickLaunch $name), "[InternetShortcut]" + [Environment]::NewLine + "URL=$target" + [Environment]::NewLine)
+        }
     }
     New-Item -ItemType Directory -Force 'C:\ProgramData\PurgeRigApp' | Out-Null
     [IO.File]::WriteAllText('C:\ProgramData\PurgeRigApp\settings.ini', "[rig]`r`nfixture=1`r`n")
