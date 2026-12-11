@@ -244,7 +244,15 @@ function Test-Recover([string]$Ev, $X) {
             $records.Count -eq $boot.store.journal_lines -and $boot.store.torn_tail -eq 0 -and
             -not @($records | Where-Object { $_ -cnotin 'header', 'settings', 'validated' }).Count -and
             -not @(Arr $boot.store.quarantine_ops).Count)
-        if ($rd.error -and -not ($abortOnly -and "$($rd.error)" -ceq 'no recover dialog')) { $why += "rig: $($rd.error)" }
+        # A crash after the last completed group can leave just the commit record, report and index to write.
+        $bootItems = @(Arr $boot.pending.history.result.items)
+        $commitOnly = ($class -eq 'pending' -and $a -eq 'resume' -and $boot.store.journal_last_rec -ceq 'group_end' -and
+            $records.Count -eq $boot.store.journal_lines -and $records.Count -eq ([int]$plan.n - 1) -and $boot.store.torn_tail -eq 0 -and
+            $bootItems.Count -gt 0 -and $bootItems.Count -eq @($records | Where-Object { $_ -ceq 'validated' }).Count -and
+            $bootItems.Count -eq @($records | Where-Object { $_ -ceq 'done' }).Count -and
+            -not @($bootItems | Where-Object { $_.outcome.kind -cne 'Done' }).Count -and
+            (Get-TruthKey (Read-J (Join-Path $g 'truth-rec-boot.json'))) -ceq $completeKey)
+        if ($rd.error -and -not (($abortOnly -or $commitOnly) -and "$($rd.error)" -ceq 'no recover dialog')) { $why += "rig: $($rd.error)" }
         if (@(Arr $xr.classes) -notcontains $class) { $why += "class $class" }
         $rpre = Read-J (Join-Path $g 'truth-rec-pre.json')
         if ((Get-TruthKey $rpre) -cne $preKey) { $why += "the round started from another state: $((Get-TruthDiff $rpre $pre) -join ', ')" }
@@ -269,6 +277,16 @@ function Test-Recover([string]$Ev, $X) {
                 if (-not $rs -or $rs.dialog -or $keys) { $why += 'rollback before the first intent unexpectedly showed consent or lacks its start record' }
                 if (-not $res -or $res.store.journal_last_rec -cne 'aborted' -or $res.store.index_counts.done -ne 0) {
                     $why += 'rollback before the first intent did not record an abort without completed operations'
+                }
+            } elseif ($commitOnly) {
+                if (-not $rs -or $rs.dialog -or $keys) { $why += 'resume of completed operations unexpectedly showed consent or lacks its start record' }
+                $beforeOps = ConvertTo-Json -InputObject @(Arr $boot.store.quarantine_ops) -Compress
+                $afterOps = ConvertTo-Json -InputObject @(Arr $res.store.quarantine_ops) -Compress
+                if (-not $res -or $res.store.journal_last_rec -cne 'commit' -or
+                    ($res.store.journal_recs -join ',') -cne (($records + 'commit') -join ',') -or
+                    $res.store.report -ne $true -or $res.store.index_counts.done -ne $bootItems.Count -or
+                    $res.store.reg_backups -ne $boot.store.reg_backups -or $afterOps -cne $beforeOps) {
+                    $why += 'resume changed more than the completed journal and its bookkeeping, or the bookkeeping record is incomplete'
                 }
             } else {
                 if (-not ($rs -and $rs.dialog -and $rs.dialog.found -eq $true)) { $why += 'no consent dialog' }
