@@ -1302,29 +1302,33 @@ o\such\purge-engine.exe",
     }
 
     fn run_removed_check(link: &mut Link, model: &mut Model, program_id: &ProgramId) {
+        let before = model.flow.leftovers.scan_generation();
         let r = model.programs.page.check_removed(program_id);
         model.programs.take(r);
         link.pump(model);
+        let ready = |m: &Model| {
+            m.flow.leftovers.phase() == LeftoversPhase::Review
+                && m.flow.leftovers.scan_generation() != before
+                && m.flow
+                    .leftovers
+                    .scan()
+                    .is_some_and(|s| s.mode == purge_model::ScanMode::External)
+        };
         until(link, model, "the external review or broker dialog", |m| {
-            m.flow.elevation.showing().is_some()
-                || m.flow.takeover.is_some()
-                || (m.flow.external_shown && m.flow.leftovers.phase() == LeftoversPhase::Review)
+            m.flow.elevation.showing().is_some() || m.flow.takeover.is_some() || ready(m)
         });
         if model.flow.elevation.showing().is_some() {
             model.flow_elevation(true);
             link.pump(model);
         }
         until(link, model, "takeover or external review", |m| {
-            m.flow.takeover.is_some()
-                || (m.flow.external_shown && m.flow.leftovers.phase() == LeftoversPhase::Review)
+            m.flow.takeover.is_some() || ready(m)
         });
         if model.flow.takeover.is_some() {
             model.flow_takeover(true);
             link.pump(model);
         }
-        until(link, model, "the external review", |m| {
-            m.flow.external_shown && m.flow.leftovers.phase() == LeftoversPhase::Review
-        });
+        until(link, model, "the external review", ready);
     }
 
     #[test]
@@ -1351,10 +1355,10 @@ o\such\purge-engine.exe",
             model.flow.page.target().is_none(),
             "still no uninstall target"
         );
-        assert!(model.flow.showing_external());
         let pv = model.flow.page.view(model.flow_env());
         let n = pv.steps.len();
         assert_eq!(pipeline::stage(&model), n + 1, "at review, never idle");
+        assert!(model.flow.showing_external());
         assert_eq!(
             page_status(&model, Dest::Uninstall),
             "Notion \u{b7} External scan"
@@ -1486,8 +1490,8 @@ o\such\purge-engine.exe",
         assert_eq!(model.flow.leftovers.phase(), LeftoversPhase::Scanning);
         let pv = model.flow.page.view(model.flow_env());
         let n = pv.steps.len();
-        assert!(model.flow.showing_external());
         assert_eq!(pipeline::stage(&model), n + 1);
+        assert!(model.flow.showing_external());
         let (title, subtitle, initial, _) = leftovers::header_content(&model, &view, &pv);
         assert_eq!(title, "Leftovers of Notion");
         assert!(subtitle.contains("Scanning"), "{subtitle}");
@@ -1578,12 +1582,12 @@ o\such\purge-engine.exe",
         run_removed_check(&mut link, &mut model, &notion);
         let pv = model.flow.page.view(model.flow_env());
         let n = pv.steps.len();
-        assert!(model.flow.showing_external());
         assert_eq!(
             pipeline::stage(&model),
             n + 1,
             "external review overrides incomplete uninstall"
         );
+        assert!(model.flow.showing_external());
         let (title, subtitle, initial, tile) = leftovers::header_content(&model, &view, &pv);
         assert_eq!(title, "Leftovers of Notion");
         assert!(subtitle.contains("External scan"), "{subtitle}");
@@ -1689,6 +1693,10 @@ o\such\purge-engine.exe",
         // Run a first external review (Notion) while 7-Zip is still queued, then skip Notion.
         let notion = purge_client::sample::sample_removed()[0].program_id.clone();
         run_removed_check(&mut link, &mut model, &notion);
+        let pv = model.flow.page.view(model.flow_env());
+        let (title, _, initial, _) = leftovers::header_content(&model, &view, &pv);
+        assert_eq!(title, "Leftovers of Notion");
+        assert_eq!(initial, "N");
         assert!(model.flow.showing_external());
         assert!(model.flow.leftovers.skip_review());
 
