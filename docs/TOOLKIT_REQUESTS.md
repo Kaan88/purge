@@ -1121,3 +1121,9 @@ draw does not, so the Assistant model field measures it with a second clipped dr
 frame (`bins/purge-ui/src/screens/assist/services.rs`, marked as a workaround; PR #24).
 Wanted: the combo's normal draw returns the caret rectangle in logical client coordinates,
 like `draw_highlighted`, so Purge can drop the second draw.
+
+## TK-31: A coalesced work wake that lets input and paint run between slices
+
+Purge's link pump (`bins/purge-ui/src/link.rs`, PR #28) now handles a bounded slice of client events per call and asks for a continuation when work remains. Each wake goes through the host proxy as a posted message to winit's helper window (`host.rs` proxy send, winit `PostMessageW(USER_EVENT_MSG_ID)`), and winit's `PeekMessageW(PM_REMOVE)` loop returns posted messages ahead of hardware input and `WM_PAINT`; the host presents on `RedrawRequested` after `about_to_wait`. A sustained burst of wakes therefore still delays keyboard, pointer and the first updated frame until it drains (gpt-6.2-astra review of PR #28, 2026-12-11).
+
+Wanted: an opt-in coalesced work notification. The first producer wakes a sleeping host; while work remains the notification stays pending across slices (producers and continuations don't post more); after each slice the host lets winit dispatch pending input and presents a dirty frame, then resumes from a host-scheduled turn (a timer path when no frame is due or the window is hidden). Clearing and rechecking the pending state must be atomic with respect to producers. Immediately reposting one outstanding message after each slice is not enough: it still outranks input and paint.
