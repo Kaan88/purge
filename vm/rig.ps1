@@ -156,6 +156,7 @@ $script:PwTemp    = $false
 $script:RigLogFile = $null
 $script:RigGuestPollCheck = $null
 $script:RigDiskStop = $false
+$script:RigRamStop = $false
 if ($script:OnWindows -and $env:RIG_E_RESERVE_GIB) {
     $script:RigEReserve = [double]$env:RIG_E_RESERVE_GIB * 1GB
     $script:RigGuestPollCheck = {
@@ -212,6 +213,15 @@ function Remove-PwTemp {
 # Runs VBoxManage with an argument array; never throws on a non-zero exit. Output lines are returned as
 # strings; stderr is merged.
 function Invoke-VBox([string[]]$A) {
+    if ($A[0] -eq 'startvm' -and $script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
+    if ($A[0] -eq 'startvm' -and $script:OnWindows -and $env:RIG_RAM_RESERVE_GIB) {
+        $free = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory / 1MB
+        Write-RigLog ("  laptop RAM before boot: {0:N2} GiB free" -f $free)
+        if ($free -lt [double]$env:RIG_RAM_RESERVE_GIB) {
+            $script:RigRamStop = $true
+            throw ("Free laptop RAM {0:N2} GiB is below the boot reserve of {1} GiB" -f $free, $env:RIG_RAM_RESERVE_GIB)
+        }
+    }
     $ErrorActionPreference = 'Continue'
     $out = & $script:VBox @A 2>&1
     $code = $LASTEXITCODE

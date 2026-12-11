@@ -48,6 +48,7 @@ param(
     [string] $Broker = '',
     [string] $UiPublish = '',
     [int[]] $Steps = @(),
+    [ValidatePattern('^k[0-9]{2}-(?:resume|rollback)(?:,k[0-9]{2}-(?:resume|rollback))*$')] [string] $Rounds,
     [ValidateSet('both', 'resume', 'rollback')] [string] $After = 'both',
     [ValidatePattern('^[A-Za-z0-9_.-]+$')] [string] $RecoverySnapshot = 'm3-recover-base',
     [switch] $OfflineRecoverySnapshot,
@@ -59,7 +60,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # rig-m3.ps1 and rig.ps1 have parameters of their own ($Mode, $Engine, $Evidence, ...): ours are kept here first.
-$RC = [ordered]@{ mode = $Mode; evidence = $Evidence; engine = $Engine; broker = $Broker; ui = $UiPublish; steps = @($Steps); after = $After
+$RC = [ordered]@{ mode = $Mode; evidence = $Evidence; engine = $Engine; broker = $Broker; ui = $UiPublish; steps = @($Steps); after = $After; rounds = $Rounds
                   rebuild = [bool]$Rebuild; no_ui = [bool]$NoUi; npp = $NppInstaller; run = (Get-Date -Format 'yyyyMMdd-HHmmss') }
 if (-not $RC.evidence -and $RC.mode) { $RC.evidence = "E:\purge-build\gate-evidence\$($RC.mode)\$($RC.run)" }
 . (Join-Path $PSScriptRoot 'rig-m3.ps1') -Engine $RC.engine -Broker $RC.broker -UiPublish $RC.ui -Evidence $(if ($RC.evidence) { $RC.evidence } else { 'unused' })
@@ -333,7 +334,17 @@ function Invoke-RecRound([int]$K, [string]$After, [bool]$Ui) {
         }
     } catch { $round.error = $_.Exception.Message; Write-RigLog "  !! round ${name}: $($round.error)" }
     finally {
-        try { if ((Get-VmState) -eq 'running') { Receive-RecGuest $name (Join-Path $M3.evidence "rounds\$name\guest") } } catch { Write-RigLog "  !! pull ${name}: $($_.Exception.Message)" }
+        try {
+            if ((Get-VmState) -eq 'running') {
+                $dest = Join-Path $M3.evidence "rounds\$name\guest"
+                if ($script:RigDiskStop) {
+                    $null = New-Item -ItemType Directory -Force (Split-Path -Parent $dest)
+                    $copy = Invoke-Guest @('copyfrom', '--recursive', 'C:\cr\out\m3-recover', $dest)
+                    if ($copy.code -ne 0) { throw "partial guest copy failed: $($copy.out -join ' ')" }
+                    Write-RigLog "  copied partial guest evidence to $dest"
+                } else { Receive-RecGuest $name $dest }
+            }
+        } catch { Write-RigLog "  !! pull ${name}: $($_.Exception.Message)" }
         $round.t_end = (Get-Date).ToString('o')
         [void]$script:RecRounds.Add($round)
         if ($round.error) { $script:M3Fail = $true }
@@ -355,15 +366,19 @@ function Invoke-RecRecover {
     $n = [int](Get-RecField $cal 'lines')
     $steps = Get-RecStepList $n $RC.steps
     $afters = Get-RecAfters $RC.after
-    Write-RigLog "calibration: N=$n lines; steps $($steps -join ','); afters $($afters -join ',')"
-    $script:RecPlan = [ordered]@{ n = $n; steps = $steps; afters = $afters; ui = $ui; payload = $hash; fresh_fixture = [bool]$FreshFixture; subset = [bool]@($RC.steps).Count }
-    foreach ($k in $steps) {
-        foreach ($a in $afters) {
-            if ($script:RigDiskStop) { throw 'Recovery stopped at the E: free-space reserve' }
-            if ($script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
-            Invoke-RecRound $k $a $ui
-            Write-RecSummary @{ in_progress = $true }
-        }
+    $requested = @(if ($RC.rounds) { $RC.rounds -split ',' } else {
+        foreach ($k in $steps) { foreach ($a in $afters) { Get-RecRoundName $k $a } }
+    })
+    if (@($requested | Select-Object -Unique).Count -ne $requested.Count) { throw 'Duplicate recovery round' }
+    foreach ($name in $requested) { $null = Get-RecStepList $n @([int]$name.Substring(1, 2)) }
+    Write-RigLog "calibration: N=$n lines; rounds $($requested -join ',')"
+    $script:RecPlan = [ordered]@{ n = $n; steps = $steps; afters = $afters; requested = $requested; ui = $ui; payload = $hash
+                                 fresh_fixture = [bool]$FreshFixture; subset = ([bool]$RC.rounds -or [bool]@($RC.steps).Count) }
+    foreach ($name in $requested) {
+        if ($script:RigGuestPollCheck) { & $script:RigGuestPollCheck }
+        Invoke-RecRound ([int]$name.Substring(1, 2)) ($name.Substring(4)) $ui
+        Write-RecSummary @{ in_progress = $true }
+        if ($script:RigDiskStop -or $script:RigRamStop) { throw 'Recovery stopped at the laptop resource reserve' }
     }
 }
 
@@ -438,7 +453,7 @@ try {
         Write-RigLog 'power off and restore rig-base (left off)'
         if ((Get-VmState) -in 'running', 'paused', 'stuck') { $null = Invoke-VBox @('controlvm', $M3Vm, 'poweroff'); $null = Wait-VmState @('poweroff', 'aborted') 120 }
         Start-Sleep -Seconds 3
-        if (-not $script:RigDiskStop) {
+        if (-not ($script:RigDiskStop -or $script:RigRamStop)) {
             $r = Invoke-VBox @('snapshot', $M3Vm, 'restore', 'rig-base')
             if ($r.code -ne 0) { Write-RigLog "  !! restore rig-base: $($r.out -join ' ')" }
         }
