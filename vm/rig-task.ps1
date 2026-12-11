@@ -9,9 +9,9 @@
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
       -RunName ui-m4-run1 `
       -Driver vm\rig-ui-m4.ps1 `
-      -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-run1') `
+      -DriverArgLine "-Setup C:\purge-build\setup\Purge-Setup-1.0.0.exe -Evidence C:\purge-build\m4m6\ui-m4-run1" `
       -Scorer vm\truth\ui-m4-score.ps1 `
-      -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-run1')
+      -ScorerArgLine "-Evidence C:\purge-build\m4m6\ui-m4-run1"
 #>
 [CmdletBinding()]
 param(
@@ -19,8 +19,10 @@ param(
     [ValidatePattern('^$|^[a-z0-9-]+$')] [string] $RunName = '',
     [string] $Driver = '',
     [string[]] $DriverArgs = @(),
+    [string] $DriverArgLine = '',
     [string] $Scorer = '',
     [string[]] $ScorerArgs = @(),
+    [string] $ScorerArgLine = '',
     [string] $EvidenceRoot = 'C:\purge-build\m4m6',
     [string] $Checkout = '',
     [string] $PrincipalTask = 'PurgePost10-downgrade-01',
@@ -48,10 +50,62 @@ function Find-VBoxManage {
 
 function Format-CmdArg([string]$Arg) {
     if ([string]::IsNullOrEmpty($Arg)) { throw 'Empty launcher argument is not supported' }
-    if ($Arg -match '["%&|<>^]') { throw "Unsupported cmd metacharacter in launcher argument: $Arg" }
+    if ($Arg -match '[\r\n"%&|<>^!]') { throw "Unsupported cmd metacharacter in launcher argument: $Arg" }
     if ($Arg.EndsWith('\')) { throw "Trailing backslash in launcher argument is not supported: $Arg" }
-    if ($Arg -match '\s') { return ('"{0}"' -f $Arg) }
+    if ($Arg -match '[\s();,=]') { return ('"{0}"' -f $Arg) }
     return $Arg
+}
+
+function Split-RigArgLine([string]$Line) {
+    if ([string]::IsNullOrWhiteSpace($Line)) { return @() }
+    if ($Line -match '[\r\n"%&|<>^!]') { throw "Unsupported cmd metacharacter in argument line: $Line" }
+    $tokens = New-Object 'System.Collections.Generic.List[string]'
+    $buf = New-Object 'System.Text.StringBuilder'
+    $inSingle = $false
+    $hasToken = $false
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($inSingle) {
+            if ($ch -eq "'") {
+                $inSingle = $false
+            } else {
+                [void]$buf.Append($ch)
+            }
+        } else {
+            if ($ch -eq "'") {
+                $inSingle = $true
+                $hasToken = $true
+            } elseif ([char]::IsWhiteSpace($ch)) {
+                if ($hasToken) {
+                    [void]$tokens.Add($buf.ToString())
+                    [void]$buf.Clear()
+                    $hasToken = $false
+                }
+            } else {
+                [void]$buf.Append($ch)
+                $hasToken = $true
+            }
+        }
+    }
+    if ($inSingle) { throw "Unterminated single quote in argument line: $Line" }
+    if ($hasToken) { [void]$tokens.Add($buf.ToString()) }
+    ,@($tokens)
+}
+
+function Resolve-RigArgList([string[]]$List, [string]$Line, [string]$Name) {
+    $arr = @($List)
+    if ($arr.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($Line)) {
+        throw "Specify either -${Name}Args or -${Name}ArgLine, not both"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Line)) {
+        return ,(Split-RigArgLine $Line)
+    }
+    ,$arr
+}
+
+function Test-RigLauncherPath([string]$PathValue) {
+    if (-not $PathValue) { return $true }
+    return (-not ($PathValue -match '[\r\n"%&|<>^!]' -or $PathValue.EndsWith('\')))
 }
 
 function Invoke-Preflight {
@@ -116,6 +170,8 @@ function Invoke-Preflight {
     return 1
 }
 
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 if ($Require19GiB -and $MinEGiB -lt 19) { $MinEGiB = 19 }
 if ($CReserveGiB -lt 1 -or $EReserveGiB -lt 1 -or $RamReserveGiB -lt 1 -or $TimeoutHours -lt 1) {
     throw 'Reserves (CReserveGiB, EReserveGiB, RamReserveGiB) and TimeoutHours must be >= 1'
@@ -123,8 +179,8 @@ if ($CReserveGiB -lt 1 -or $EReserveGiB -lt 1 -or $RamReserveGiB -lt 1 -or $Time
 if ($MinEGiB -lt $EReserveGiB) {
     throw "MinEGiB ($MinEGiB) must be >= EReserveGiB ($EReserveGiB)"
 }
-if (-not [IO.Path]::IsPathRooted($EvidenceRoot)) {
-    throw "EvidenceRoot must be an absolute path: $EvidenceRoot"
+if ($EvidenceRoot -notmatch '^[A-Za-z]:\\') {
+    throw "EvidenceRoot must be a drive-rooted absolute path: $EvidenceRoot"
 }
 
 if ($Preflight) {
@@ -150,8 +206,13 @@ if ($Scorer) {
 }
 
 foreach ($p in $CheckoutPath, $EvidenceRoot, $driverPath, $scorerPath, $PasswordFile) {
-    if ($p -and ($p -match '["%&|<>^]' -or $p.EndsWith('\'))) { throw "Unsupported launcher path: $p" }
+    if (-not (Test-RigLauncherPath $p)) { throw "Unsupported launcher path: $p" }
 }
+
+$driverArgList = @(Resolve-RigArgList $DriverArgs $DriverArgLine 'Driver')
+$scorerArgList = @(Resolve-RigArgList $ScorerArgs $ScorerArgLine 'Scorer')
+$driverArgStr = (@($driverArgList) | ForEach-Object { Format-CmdArg $_ }) -join ' '
+$scorerArgStr = if ($scorerPath) { (@($scorerArgList) | ForEach-Object { Format-CmdArg $_ }) -join ' ' } else { '' }
 
 if (Get-ScheduledTask -TaskName 'Purge*' -ErrorAction SilentlyContinue | Where-Object State -eq 'Running') {
     throw 'A Purge task is active'
@@ -192,7 +253,6 @@ if ([IO.File]::ReadAllText($PasswordFile) -match '(?im)^\s*password\s*=') {
 
 $null = New-Item -ItemType Directory -Force -Path $EvidenceRoot
 
-$driverArgStr = (@($DriverArgs) | ForEach-Object { Format-CmdArg $_ }) -join ' '
 $driverCmd = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" {1} >"{2}-console.log" 2>&1' -f $driverPath, $driverArgStr, $evidence).Trim()
 
 $lines = New-Object 'System.Collections.Generic.List[string]'
@@ -205,7 +265,6 @@ $lines = New-Object 'System.Collections.Generic.List[string]'
 [void]$lines.Add($driverCmd)
 [void]$lines.Add('set "DRIVER=%ERRORLEVEL%"')
 if ($scorerPath) {
-    $scorerArgStr = (@($ScorerArgs) | ForEach-Object { Format-CmdArg $_ }) -join ' '
     [void]$lines.Add(('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}" {1} >"{2}-score.log" 2>&1' -f $scorerPath, $scorerArgStr, $evidence))
     [void]$lines.Add(('>"{0}.exit" echo driver=%DRIVER% score=%ERRORLEVEL%' -f $evidence))
 } else {
@@ -213,8 +272,13 @@ if ($scorerPath) {
 }
 
 $lines | Set-Content -LiteralPath $launcher -Encoding ASCII
-$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c ""{0}""' -f $launcher)
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours $TimeoutHours)
-$null = Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings
+try {
+    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/d /c ""{0}""' -f $launcher)
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours $TimeoutHours)
+    $null = Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Settings $settings
+} catch {
+    Remove-Item -LiteralPath $launcher -Force -ErrorAction SilentlyContinue
+    throw
+}
 Start-ScheduledTask -TaskName $task
 Get-ScheduledTask -TaskName $task | Select-Object TaskName, State
