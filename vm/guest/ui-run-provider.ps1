@@ -1,6 +1,12 @@
-# A loopback-only Ollama-shaped fixture for one real request from the installed UI.
-param([Parameter(Mandatory)][string]$Out)
+# A loopback-only Ollama-shaped fixture for real requests from the installed UI.
+param(
+    [Parameter(Mandatory)][string]$Out,
+    [string]$AnswerFile = ''
+)
 $ErrorActionPreference = 'Stop'
+if ($AnswerFile -and -not (Test-Path -LiteralPath $AnswerFile -PathType Leaf)) {
+    throw "Scripted answer file not found: $AnswerFile"
+}
 $listener = New-Object Net.HttpListener
 $listener.Prefixes.Add('http://127.0.0.1:11438/')
 $listener.Start()
@@ -21,10 +27,15 @@ try {
                     $reader = New-Object IO.StreamReader($ctx.Request.InputStream)
                     try { $request = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
                     if ($request.model -ne 'purge-rig-fake' -or $request.stream) { throw 'Unexpected request to the rig provider' }
-                    $answer = '{"opinions":[],"places":[],"warnings":[],"answer":"Purge VM rig fake provider answered this request."}'
+                    $answer = if ($AnswerFile) {
+                        [IO.File]::ReadAllText($AnswerFile, [Text.Encoding]::UTF8).Trim()
+                    } else {
+                        '{"opinions":[],"places":[],"warnings":[],"answer":"Purge VM rig fake provider answered this request."}'
+                    }
                     $body = @{ message = @{ content = $answer }; done = $true } | ConvertTo-Json -Compress
-                    @{ provider = 'Purge VM rig fake provider'; route = $route; model = $request.model; requests = $requests } |
-                        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Out 'provider.json') -Encoding UTF8
+                    $rec = [ordered]@{ provider = 'Purge VM rig fake provider'; route = $route; model = $request.model; requests = $requests }
+                    if ($AnswerFile) { $rec.answer_file = $AnswerFile }
+                    $rec | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Out 'provider.json') -Encoding UTF8
                 }
                 default { $ctx.Response.StatusCode = 404; $body = '{}' }
             }

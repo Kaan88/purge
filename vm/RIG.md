@@ -2897,3 +2897,81 @@ There are phase logs, screenshots, installed-file hashes, copied guest records a
 the failed step's log and any partial evidence. The driver validates screenshot size and pixel variation.
 It attempts ACPI shutdown, uses VirtualBox poweroff if needed, and restores the offline snapshot in
 either case. Budget about 16–25 minutes on the laptop for the release run, plus evidence review.
+
+## 21. M4/M6 UI run (Package A) and task wrapper
+
+Package A tests the second half of the M4/M6 UI flows on `Inbound-Win11-Test` starting and ending powered off
+at `purge-022-base`: force remove of a listed program (Notepad++ via `DMoreButton` -> More menu -> `ForceUnderstandBox`),
+force remove of a folder (Windows and installed-app refusals via `ForcePathError`, then a portable folder under
+`C:\Tools\PurgeRigPortable`), external removal (`RecordNowButton` -> `RecordStateText` -> vendor uninstall of 7-Zip
+outside Purge -> `RemovedCheck_0` -> "Removed outside Purge."), Assistant offline (`127.0.0.1:11438` with no server),
+and Assistant suggestion (loopback `vm/guest/ui-run-provider.ps1 -AnswerFile` with one accepted place matching
+`crates/purge-scan/tests/probe/main.rs` and one refused place, verifying the `AI` badge, refusal reason, `requests == 1`,
+and `"suggested by the assistant"` in the broker consent prompt).
+
+### Building the setup under test on the PC (no upload or release)
+
+Build `Purge-Setup-<version>.exe` from the current head on the PC with Inno Setup 6 (`ISCC.exe`) and record its
+SHA-256 in `SHA256SUMS.txt` before copying it to the laptop (never set `CARGO_TARGET_DIR`):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File install\inno\build-installer.ps1
+$setup = Get-ChildItem -LiteralPath target\installer -Filter 'Purge-Setup-*.exe' | Select-Object -First 1
+'{0}  {1}' -f (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash, $setup.Name |
+    Set-Content -LiteralPath target\installer\SHA256SUMS.txt -Encoding ASCII
+```
+
+### P0 task wrapper (`vm/rig-task.ps1`)
+
+`vm/rig-task.ps1` generalises `vm/rig-post-recover-task.ps1` for any driver + scorer on `Inbound-Win11-Test`
+(it never references `Purge-CleanPro`). It enforces the reserves (`RIG_C_RESERVE_GIB=8`, `RIG_E_RESERVE_GIB=5`,
+`RIG_RAM_RESERVE_GIB=6`), checks free disk (C: >= 8 GiB, E: >= `-MinEGiB`, default 8 GiB or 19 GiB with `-Require19GiB`)
+and RAM (>= 6 GiB), refuses active Purge tasks or running VMs, refuses an existing evidence directory, looks up the
+scheduled-task principal before writing any launcher `.cmd`, and writes `<EvidenceRoot>\<RunName>.exit`.
+
+- **Preflight (read-only on the laptop):**
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 -Preflight
+  ```
+- **§20 rerun on the current-head setup:**
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
+    -RunName ui-run-head-01 `
+    -Driver vm\rig-m3.ps1 `
+    -DriverArgs @('-Mode', 'ui-run', '-RunName', 'head-01', '-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe')
+  ```
+- **Package A dry runs (2x, fresh run names) and scored run:**
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
+    -RunName ui-m4-dry-01 `
+    -Driver vm\rig-ui-m4.ps1 `
+    -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-01', '-DryRun') `
+    -Scorer vm\truth\ui-m4-score.ps1 `
+    -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-01')
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
+    -RunName ui-m4-dry-02 `
+    -Driver vm\rig-ui-m4.ps1 `
+    -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-02', '-DryRun') `
+    -Scorer vm\truth\ui-m4-score.ps1 `
+    -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-dry-02')
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File vm\rig-task.ps1 `
+    -RunName ui-m4-scored-01 `
+    -Driver vm\rig-ui-m4.ps1 `
+    -DriverArgs @('-Setup', 'C:\purge-build\setup\Purge-Setup-1.0.0.exe', '-Evidence', 'C:\purge-build\m4m6\ui-m4-scored-01') `
+    -Scorer vm\truth\ui-m4-score.ps1 `
+    -ScorerArgs @('-Evidence', 'C:\purge-build\m4m6\ui-m4-scored-01')
+  ```
+
+### Evidence layout
+
+Each run writes to `C:\purge-build\m4m6\<run>\`:
+- `summary.json`: run mode, setup version/SHA-256, disk samples, consent records, screenshots, final VM state, result.
+- `SHA256SUMS.txt`: SHA-256 of every file in the evidence directory.
+- `host.log`, `setup.log`, `<phase>.log`: host and guest phase logs.
+- `*.png`: screenshots validated for size (>= 4096 bytes) and pixel variation.
+- `ui-m4\*.json`, `ui-run\`, `m3-e2e\`: guest records, scripted provider logs, and copied journals.
+- `score-ui-m4.json`: output of `vm/truth/ui-m4-score.ps1` (rows: `evidence`, `forced_program`, `forced_folder`,
+  `external`, `assist_offline`, `assist_suggest`, `safety`).
+
