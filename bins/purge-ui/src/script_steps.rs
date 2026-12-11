@@ -16657,7 +16657,19 @@ fn removed_review_idle_steps() -> Vec<Step> {
                     bars.iter().any(|b| b.starts_with("Uninstall cancelled.")),
                     format!("cancelled run bar missing: {bars:?}"),
                 )?;
-                has_id(app, Id("BarButton", 1))?;
+                want(
+                    app.ctls
+                        .iter()
+                        .any(|c| c.id.0 == "BarButton" && c.label == "Start over"),
+                    format!(
+                        "Start over button missing: {:?}",
+                        app.ctls
+                            .iter()
+                            .filter(|c| c.id.0 == "BarButton")
+                            .map(|c| (c.id, &c.label))
+                            .collect::<Vec<_>>()
+                    ),
+                )?;
                 Ok("skipping external review returned to incomplete uninstall run".into())
             },
             settle: 500,
