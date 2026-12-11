@@ -367,6 +367,16 @@ impl HistoryModel {
         }
     }
 
+    /// Selects a linked cleanup when it is already listed, or on the next index reply.
+    pub fn select_when_loaded(&mut self, id: &SessionId) {
+        if self.sessions.iter().any(|session| &session.id == id) {
+            self.select_after_load = None;
+            self.select(id);
+        } else {
+            self.select_after_load = Some(id.clone());
+        }
+    }
+
     /// Shows this session in the detail pane.
     pub fn select(&mut self, id: &SessionId) {
         if self.selected.as_ref() == Some(id) || !self.sessions.iter().any(|s| &s.id == id) {

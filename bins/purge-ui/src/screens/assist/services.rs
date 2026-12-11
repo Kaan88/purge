@@ -808,6 +808,30 @@ fn editor(ui: &mut Ui, m: &Model, v: &mut View, x: f32, mut y: f32, w: f32, view
             high_contrast: ui.hc,
         },
     );
+    if ui.focus.is_focused(MODEL) && !a.saving {
+        // Toolkit workaround until combo drawing returns its caret rectangle.
+        // Measure it with the same field and layout under an empty clip.
+        let hit = combo.input_area(model_field, ui.p.scale).text();
+        let clip = ui.clip(Rect::default());
+        let caret = combo.field_mut().draw_with_caret(
+            ui.p,
+            hit.area,
+            hit.face,
+            hit.size,
+            &mdshared_ui::textfield::FieldColors {
+                text: ui.pal.text,
+                placeholder: ui.pal.muted,
+                selection: ui.pal.selection,
+                caret: ui.pal.text,
+            },
+            "Model ID",
+            focused,
+            false,
+        );
+        ui.p.restore(clip);
+        let caret = within(caret, viewport);
+        v.assist.model_ime_caret = (caret.w > 0.0 && caret.h > 0.0).then_some(caret);
+    }
     y += 61.0;
     if !is_cli {
         action(

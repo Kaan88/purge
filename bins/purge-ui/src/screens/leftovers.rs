@@ -989,6 +989,9 @@ fn result(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: boo
     if !second.is_empty() {
         centred_buttons(ui, card, by, second);
     }
+    if let Some(result) = l.result() {
+        ui.key(id("OpenHistory"), Key::Session(result.session.clone()));
+    }
 }
 
 fn receipt_frame(
@@ -1092,6 +1095,9 @@ fn undone(ui: &mut Ui, l: &LeftoversModel, v: &mut View, area: Rect, queued: boo
         (id("DoneButton"), "Done", primary, Some(glyph::CHECK), true),
     ];
     centred_buttons(ui, card, card.bottom() - 14.0 - BUTTON_H, &list);
+    if let Some(result) = l.result() {
+        ui.key(id("OpenHistory"), Key::Session(result.session.clone()));
+    }
 }
 
 // ---- the review --------------------------------------------------------------------------------
@@ -1970,21 +1976,55 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         );
         return;
     };
+    let view = r.inset(1.0);
+    v.ev_area = view;
+    const SCROLL: &str = "leftovers-evidence-scroll";
+    let content = ui.measure_scrolled_body(v.ev_scroll, SCROLL, |ui| {
+        evidence_body(ui, m, v, &d, r, view, 0.0)
+    });
+    let off = v.ev_scroll.offset(ui.cx.anim(), SCROLL, content, view.h);
+    let old = ui.clip(view);
+    let first = ui.ctls.len();
+    v.ev_content = evidence_body(ui, m, v, &d, r, view, off);
+    ui.hit_clip = None;
+    ui.p.restore(old);
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Evidence,
+            view,
+            offset: off,
+            content: v.ev_content,
+        },
+    );
+    ui.scrollbar(
+        Pane::Evidence,
+        "leftovers-evidence-bar",
+        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
+        v.ev_content,
+        view.h,
+        off,
+        false,
+    );
+}
+
+fn evidence_body(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    d: &purge_ui_model::leftovers::DetailPane,
+    r: Rect,
+    view: Rect,
+    off: f32,
+) -> f32 {
+    let l = &m.flow.leftovers;
+    let pal = ui.pal;
+    let x = r.x + 16.0;
+    let w = r.w - 32.0;
     let kind = l
         .selected()
         .and_then(|c| l.item(c))
-        .map(|i| i.kind)
-        .unwrap_or(ItemKind::Unknown);
-    let view = r.inset(1.0);
-    v.ev_area = view;
-    let off = v.ev_scroll.offset(
-        ui.cx.anim(),
-        "leftovers-evidence-scroll",
-        v.ev_content,
-        view.h,
-    );
-    let old = ui.clip(view);
-    let first = ui.ctls.len();
+        .map_or(ItemKind::Unknown, |i| i.kind);
     let top0 = r.y + 14.0;
     let mut y = top0 - off;
     ui.p.text(
@@ -2237,25 +2277,5 @@ fn evidence(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         }
         y += super::assist::ask_item(ui, m, v, Rect::new(x, y, w, 0.0), view);
     }
-    ui.hit_clip = None;
-    ui.p.restore(old);
-    v.ev_content = y + off - top0 + 14.0;
-    ui.scroll_targets(
-        first,
-        crate::ui::ScrollTarget {
-            pane: Pane::Evidence,
-            view,
-            offset: off,
-            content: v.ev_content,
-        },
-    );
-    ui.scrollbar(
-        Pane::Evidence,
-        "leftovers-evidence-bar",
-        Rect::new(view.x, view.y + 2.0, view.w - 3.0, view.h - 4.0),
-        v.ev_content,
-        view.h,
-        off,
-        false,
-    );
+    y + off - top0 + 14.0
 }

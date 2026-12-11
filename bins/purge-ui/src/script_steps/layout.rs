@@ -72,6 +72,7 @@ pub(crate) fn assistant_frame(
         bar_active: Default::default(),
         page: Page::Settings,
         hit_clip: None,
+        measuring_body: false,
     };
     Some(if case == "services" {
         check_assistant_services(&mut ui)

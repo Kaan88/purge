@@ -518,7 +518,8 @@ fn toolbar(ui: &mut Ui, m: &Model, v: &mut View, left: f32, right: f32, y: f32, 
 /// The filter field: 32 high, radius 4, the search glyph, no shortcut.
 fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
     let pal = ui.pal;
-    let focused = ui.focus.is_focused(SEARCH) && ui.cx.focused();
+    let focused =
+        ui.focus.is_focused(SEARCH) && (ui.cx.focused() || v.script_search_window_focused);
     ui.reg(
         SEARCH,
         r,
@@ -549,18 +550,20 @@ fn search_box(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.search.draw_blinking(
+    let caret_on = v
+        .search
+        .blink_caret(ui.cx.anim(), "search-caret", v.blink, focused);
+    v.search_ime_caret = Some(v.search.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "search-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         "Filter this list",
         focused,
-    );
+        caret_on,
+    ));
     ui.ring(SEARCH, r, 4.0);
 }
 
@@ -1299,31 +1302,38 @@ pub fn name_tile(ui: &mut Ui, r: Rect, name: &str, publisher: &str) {
 // ---- the details pane ------------------------------------------------------------------------
 
 fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
-    let pal = ui.pal;
     let pr = &m.programs;
     ui.card(r);
+    let open_scan = super::assist::open_program_scan(m);
+    const SCROLL: &str = "details-scroll";
     let (Some(g), Some(d)) = (pr.current().map(|i| &pr.all[i]), pr.view.details.as_ref()) else {
         ui.reg(id("DetailsCard"), r, Role::Text, "Details", false);
         v.details_area = Rect::default();
-        if let Some(program) = super::assist::open_program_scan(m) {
+        if let Some(program) = open_scan {
             let body = r.inset(1.0);
             let first = ui.ctls.len();
             v.details_area = body;
-            let off =
-                v.details_scroll
-                    .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+            let draw_body = |ui: &mut Ui, v: &mut View, off| {
+                ask_entry(
+                    ui,
+                    m,
+                    v,
+                    program,
+                    true,
+                    Rect::new(body.x + 12.0, body.y + 12.0 - off, body.w - 24.0, 0.0),
+                    body,
+                ) + off
+                    - body.y
+                    + 12.0
+            };
+            let content =
+                ui.measure_scrolled_body(v.details_scroll, SCROLL, |ui| draw_body(ui, v, 0.0));
+            let off = v
+                .details_scroll
+                .offset(ui.cx.anim(), SCROLL, content, body.h);
             let old = ui.clip(body);
-            let y = ask_entry(
-                ui,
-                m,
-                v,
-                program,
-                true,
-                Rect::new(body.x + 12.0, body.y + 12.0 - off, body.w - 24.0, 0.0),
-                body,
-            );
+            v.details_content = draw_body(ui, v, off);
             ui.p.restore(old);
-            v.details_content = (y + off - body.y + 12.0).max(0.0);
             reveal_details_focus(ui, v, first, body, off);
             ui.scroll_targets(
                 first,
@@ -1345,6 +1355,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             );
             return;
         }
+        let pal = ui.pal;
         let cy = r.y + (r.h / 2.0).min(160.0);
         ui.p.icon(glyph::INFO, 20.0, r.cx(), cy - 24.0, pal.faint);
         let t = "Select a program to see what uninstalling it involves.";
@@ -1364,12 +1375,49 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     // The body scrolls on its own (UI_TODO 14), its controls clipped to what shows.
     let body = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
     v.details_area = body;
+    let content = ui.measure_scrolled_body(v.details_scroll, SCROLL, |ui| {
+        details_body(ui, m, v, (g, d), r, body, 0.0)
+    });
     let off = v
         .details_scroll
-        .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
+        .offset(ui.cx.anim(), SCROLL, content, body.h);
     let old = ui.clip(body);
     // Keep the full rectangles for keyboard reveal and clip pointer hits to the pane.
     let first = ui.ctls.len();
+    v.details_content = details_body(ui, m, v, (g, d), r, body, off);
+    ui.p.restore(old);
+    reveal_details_focus(ui, v, first, body, off);
+    ui.scroll_targets(
+        first,
+        crate::ui::ScrollTarget {
+            pane: Pane::Details,
+            view: body,
+            offset: off,
+            content: v.details_content,
+        },
+    );
+    ui.scrollbar(
+        Pane::Details,
+        "details-bar",
+        Rect::new(r.x, body.y + 4.0, r.w - 3.0, body.h - 8.0),
+        v.details_content,
+        body.h,
+        off,
+        false,
+    );
+}
+
+fn details_body(
+    ui: &mut Ui,
+    m: &Model,
+    v: &mut View,
+    (g, d): (&Program, &purge_ui_model::programs::page::DetailsView),
+    r: Rect,
+    body: Rect,
+    off: f32,
+) -> f32 {
+    let pal = ui.pal;
+    let pr = &m.programs;
     let x = r.x + 16.0;
     let w = r.w - 32.0;
     let top = r.y + 14.0 - off;
@@ -1644,27 +1692,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         ) + 10.0;
     }
 
-    ui.p.restore(old);
-    v.details_content = (y + off) - r.y + 4.0;
-    reveal_details_focus(ui, v, first, body, off);
-    ui.scroll_targets(
-        first,
-        crate::ui::ScrollTarget {
-            pane: Pane::Details,
-            view: body,
-            offset: off,
-            content: v.details_content,
-        },
-    );
-    ui.scrollbar(
-        Pane::Details,
-        "details-bar",
-        Rect::new(r.x, body.y + 4.0, r.w - 3.0, body.h - 8.0),
-        v.details_content,
-        body.h,
-        off,
-        false,
-    );
+    y + off - r.y + 4.0
 }
 
 fn reveal_details_focus(ui: &mut Ui, v: &mut View, first: usize, body: Rect, off: f32) {
@@ -1967,6 +1995,7 @@ pub fn force_dialog(ui: &mut Ui, m: &Model, v: &mut View) {
         + super::DIALOG_PAD
         + super::DIALOG_FOOTER;
     let o = super::open_dialog(ui, "force", cw, ch);
+    v.force_rising = o.t < 1.0 && ui.p.origin().1 > 0;
     let x = o.card.x + super::DIALOG_PAD;
     let mut y = o.card.y + super::DIALOG_PAD;
     ui.p.paragraph(Face::Semibold, 20.0, x, y, cw, &title, pal.text);
@@ -2108,18 +2137,22 @@ fn path_field(ui: &mut Ui, v: &mut View, r: Rect) {
             scale: ui.p.scale,
         },
     ));
-    v.force_path.draw_blinking(
+    let active = focused && ui.cx.focused();
+    let caret_on = v
+        .force_path
+        .blink_caret(ui.cx.anim(), "force-path-caret", v.blink, active);
+    let caret = v.force_path.draw_highlighted(
         ui.p,
-        ui.cx.anim(),
-        "force-path-caret",
-        v.blink,
         area,
         Face::Ui,
         13.0,
         &colors,
+        mdshared_ui::tokens::highlight_pair(&pal, ui.hc),
         s::FORCE_PATH_PLACEHOLDER,
         focused,
+        caret_on,
     );
+    v.force_ime_caret = Some(super::client_rect(ui.p, caret));
     ui.ring(FORCE_PATH, r, 5.0);
 }
 

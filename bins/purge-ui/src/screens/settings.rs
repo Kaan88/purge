@@ -622,7 +622,15 @@ fn draw_part(
             }
         }
         Part::Assistant => {
-            if seen(card) {
+            v.script_assistant_card = card;
+            // Keep declaring the focused editor when its whole card is scrolled away.
+            let editing = m.assist.editor.is_some()
+                && (ui.focus.is_focused(super::assist::MODEL)
+                    || v.assist
+                        .edits
+                        .iter()
+                        .any(|edit| ui.focus.is_focused(edit.id)));
+            if seen(card) || editing {
                 super::assist::settings(ui, m, v, card, view);
             }
         }

@@ -408,6 +408,21 @@ The real Claude and Codex executables each answered one short question through P
 2. **Trace-only rows keep their own tick.** Verified in step 8. The broker puts `NewScanner` on
    trace-only rows and the group box excludes them before inspection. See the batch outcome above.
 
+## From the post-1.0 audit, PR #26 reviews (2026-12-11)
+
+1. **Long identifiers outside Details and the receipt are still cut or word-wrapped.** Evidence
+   sentences, refusals and notes (`screens/leftovers.rs` ~2015, 2040, 2080) wrap by words only; History
+   rows elide filename, parent and reconcile alerts (`screens/history.rs` ~1210, 1226, 1365); Stored-on
+   facts and locker outcomes wrap by words (`ui.rs` ~995, `history.rs` ~1388); Storage elides volume
+   labels and batch summaries (`screens/quarantine.rs` ~314, 537); the drop preview elides its target
+   (`screens/intake.rs` ~82); footprint paths, saved keep rules and waiting-for-consent lines are elided;
+   a toast paints one capped line of a long diagnostic. Wanted: dense rows may stay elided if a full
+   value is reachable; decision text and expanded detail wrap identifiers anywhere. Two paths that differ
+   only at the suffix must be distinguishable where the user decides.
+2. **Accessible bounds ignore clips.** Wells inside an opening expander and receipt lines hidden behind the
+   footer are registered at full size (`screens/programs.rs` ~1596, `screens/leftovers.rs` ~913,
+   `ui.rs` ~410). Intersect the exposed bounds with the visible body; keep the full value.
+
 ## Future (unlikely races, deferred by user 2026-12-05)
 
 - Fable's Assistant follow-ups F3 and F4 are deferred here.

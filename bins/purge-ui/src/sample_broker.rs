@@ -65,6 +65,15 @@ static FIREFOX_SEEN: AtomicBool = AtomicBool::new(false);
 /// open with a long reason, so the holder choice is taller than a compact window.
 pub static MANY_HOLDERS: AtomicBool = AtomicBool::new(false);
 
+/// Decline the next move's consent in the scripted walk.
+pub static DECLINE_NEXT_MOVE: AtomicBool = AtomicBool::new(false);
+
+/// A receipt that overflows at both scripted window sizes.
+pub static LONG_MOVE_RECEIPT: AtomicBool = AtomicBool::new(false);
+
+/// The keyboard-and-scrollbar walk keeps both inspectors scrollable.
+pub static LONG_EXPLANATION: AtomicBool = AtomicBool::new(false);
+
 /// The fixture of `stem`, as a JSON value (they are part of the build; a broken one is a test
 /// failure, see the tests below).
 fn fixture(stem: &str) -> Value {
@@ -537,6 +546,14 @@ impl SampleBroker {
             | PipeCall::AgentAnnotate(_)
             | PipeCall::AgentProbesSubmit(_) => (false, vec![], self.agent_answer(request)),
             PipeCall::CandidateExplain(p) => {
+                if LONG_EXPLANATION.load(Ordering::Relaxed) {
+                    let v = json!({
+                        "candidate_id": p.candidate_id,
+                        "evidence": (0..60).map(|n| format!("Sample evidence {n}")).collect::<Vec<_>>(),
+                        "blockers": [],
+                    });
+                    return (false, vec![], decode(v).map(Answer::Explanation));
+                }
                 let traced = self.lock().traced.get(&p.candidate_id.to_string()).cloned();
                 if let Some(lines) = traced {
                     let v = json!({
@@ -596,6 +613,18 @@ impl SampleBroker {
                 (false, vec![], decode(v).map(Answer::Plan))
             }
             PipeCall::PlanExecute(p) => {
+                if DECLINE_NEXT_MOVE.swap(false, Ordering::Relaxed) {
+                    return (
+                        true,
+                        vec![],
+                        Err(ClientError::Rpc(RpcError {
+                            code: purge_rpc::error::SERVER_ERROR,
+                            kind: Some("consent_declined".into()),
+                            message: "Move declined".into(),
+                            data: Some(ErrorData::ConsentDeclined),
+                        })),
+                    );
+                }
                 let mut v = fixture("exec");
                 let state = self.lock();
                 let n = state.planned.max(1);
@@ -608,6 +637,18 @@ impl SampleBroker {
                 if state.planned_holder && p.close_lockers {
                     v["locker_actions"] = json!([{"locker": sample_locker(), "start_time": 1,
                         "ts_session": 0, "disposition": {"kind": "graceful"}}]);
+                }
+                if LONG_MOVE_RECEIPT.swap(false, Ordering::Relaxed) {
+                    v["locker_actions"] = json!(
+                        (0..24)
+                            .map(|n| json!({
+                                "locker": sample_locker(),
+                                "start_time": n + 1,
+                                "ts_session": 0,
+                                "disposition": {"kind": "graceful"},
+                            }))
+                            .collect::<Vec<_>>()
+                    );
                 }
                 v["delete_after"] = if p.delete_after {
                     json!({"kept": 0, "outcome": "complete", "purged": n})

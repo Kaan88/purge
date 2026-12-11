@@ -1112,3 +1112,12 @@ scrolling their options. Keyboard movement skips the headings and users can type
 
 The choose-only provider picker keeps its existing group headings and controls. Grouped
 accessibility is still open because the toolkit exposes combo suggestions in a flat list.
+
+## TK-30: Return the hosted combo's drawn caret rectangle
+
+Purge reports the IME caret for every editable field so the candidate window sits at the
+text. `TextField::draw_highlighted` returns the caret, but the hosted searchable combo's
+draw does not, so the Assistant model field measures it with a second clipped draw each
+frame (`bins/purge-ui/src/screens/assist/services.rs`, marked as a workaround; PR #24).
+Wanted: the combo's normal draw returns the caret rectangle in logical client coordinates,
+like `draw_highlighted`, so Purge can drop the second draw.
