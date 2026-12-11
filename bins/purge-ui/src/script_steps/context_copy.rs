@@ -267,6 +267,29 @@ pub(super) fn service_menu_from_use(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> 
     want(
         app.focus.is_focused(button),
         "Escape from the service menu did not return to Use",
+    )?;
+
+    // Use, like the menu, acts on the painted list: a reset that reused the ID since the paint
+    // is refused instead of selecting the new service.
+    use purge_ui_model::assist::AssistSettings;
+    let original = app.model.assist.settings.clone();
+    let message = app.model.assist.message.clone();
+    let mut reset = AssistSettings::reset_at(original.revision().saturating_add(100));
+    let replacement = reset.add_custom("Replacement", "http://localhost:1234", "model");
+    want(
+        replacement.0 == row.1,
+        "the service reset did not reuse the saved ID",
+    )?;
+    app.model.assist.service_settings_changed(reset.clone());
+    app.press_key(cx, KeyName::Enter, NONE);
+    let a = &app.model.assist;
+    let refused =
+        !a.saving && a.pending_settings.is_none() && a.dialog.is_none() && a.settings == reset;
+    app.model.assist.service_settings_changed(original);
+    app.model.assist.message = message;
+    want(
+        refused,
+        "Use selected the replacement from a reset since the paint",
     )
 }
 

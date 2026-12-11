@@ -120,8 +120,10 @@ pub const COULD_NOT_READ_HISTORY: &str = "Couldn't read the history.";
 pub const COULD_NOT_FINISH: &str = "Couldn't finish that.";
 /// The recovery banner.
 pub const RECOVERY_TITLE: &str = "The session was not recorded completely.";
-/// Its text.
-pub const RECOVERY_TEXT: &str = "Resume finishes what it started; Roll back puts back what it changed. Both ask in the Purge security prompt first.";
+/// Its text. A recovery that changes nothing on the PC (only Purge's own records are missing) runs
+/// without the prompt, so the prompt is promised only before a change. The VM rig finds the banner
+/// by its first sentence: keep that one as it is.
+pub const RECOVERY_TEXT: &str = "Resume finishes what it started; Roll back puts back what it changed. Both ask in the Purge security prompt before changing anything on this PC.";
 /// The recovery banner's buttons.
 pub const RESUME: &str = "Resume";
 /// The second one.

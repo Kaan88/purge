@@ -134,6 +134,32 @@ fn failed_delete_does_not_promise_recovery() {
 }
 
 #[test]
+fn failed_delete_reports_the_failure_before_what_was_deleted() {
+    let failed = |purged| {
+        text::describe_delete_after(
+            Some(&DeleteAfter {
+                outcome: DeleteAfterOutcome::Failed,
+                purged,
+                kept: 1,
+            }),
+            false,
+        )
+    };
+    assert_eq!(
+        failed(0),
+        "The delete did not complete. Nothing was deleted; see History for each item's outcome."
+    );
+    assert_eq!(
+        failed(1),
+        "The delete did not complete. 1 item deleted for good; see History for each item's outcome."
+    );
+    assert_eq!(
+        failed(3),
+        "The delete did not complete. 3 items deleted for good; see History for each item's outcome."
+    );
+}
+
+#[test]
 fn vanished_only_result_is_not_undoable_or_described_as_moved() {
     let mut broker = Broker::with_rows(vec![safe(1, true)]);
     broker.execute = Box::new(|| Ok(complete(0, 1)));
@@ -1096,7 +1122,7 @@ fn a_declined_or_failed_delete_step_leaves_the_items_in_quarantine_and_says_so()
             DeleteAfterOutcome::Failed,
             0,
             2,
-            "Finished deleting 0 items for good. The delete did not complete. See History for each item",
+            "The delete did not complete. Nothing was deleted; see History for each item's outcome.",
         ),
         (
             DeleteAfterOutcome::Nothing,

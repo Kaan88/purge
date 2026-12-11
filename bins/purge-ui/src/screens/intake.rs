@@ -352,8 +352,10 @@ fn sheet(ui: &mut Ui, p: &intake::DropPlan, model: Option<&mut Sheet<Id>>, conte
             } else {
                 (Face::Ui, 12.5)
             };
-            let width = if k == 3 { value_width(k) } else { vw - 4.0 };
-            let h = ui.p.paragraph_height(face, size, width, v).max(18.0);
+            // Measured at the width the row is drawn at, so the next row starts below it.
+            let h =
+                ui.p.paragraph_height(face, size, value_width(k), v)
+                    .max(18.0);
             if k == 0 && !suffix.is_empty() && !one_line {
                 h + 18.0
             } else {

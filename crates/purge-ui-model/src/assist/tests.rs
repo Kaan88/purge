@@ -1219,3 +1219,96 @@ fn outside_answers_require_outside_mode_and_consent() {
     pane.on_outside(&settings, &answer);
     assert_eq!(pane.cards().len(), 1);
 }
+
+// -----------------------------------------------------------------------------------------------
+// Service history: which saved service IDs a painted list or an editor may still act on
+// -----------------------------------------------------------------------------------------------
+
+const DIR: &str = r"C:\Users\Test\AppData\Local\Purge";
+
+/// A settings file written by 1.0.0, which has no service epoch, as it was read from `DIR`.
+fn legacy_file(revision: u64, digest: u8) -> AssistSettings {
+    let mut s: AssistSettings =
+        serde_json::from_value(json!({ "revision": revision, "mode": "Off" })).unwrap();
+    s.mark_persisted([digest; 32], DIR);
+    s
+}
+
+/// A file written after a reset at `epoch`, `later` revisions on, as it was read from `DIR`.
+fn reset_file(epoch: u64, later: u64, digest: u8) -> AssistSettings {
+    let mut s = AssistSettings::reset_at(epoch);
+    for _ in 0..later {
+        s.advance_revision();
+    }
+    let mut s: AssistSettings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+    s.mark_persisted([digest; 32], DIR);
+    s
+}
+
+#[test]
+fn a_legacy_file_has_no_service_epoch_on_disk() {
+    let legacy = serde_json::to_value(legacy_file(4, 1)).unwrap();
+    assert!(legacy.get("service_epoch").is_none(), "{legacy}");
+    let reset = serde_json::to_value(reset_file(9, 0, 1)).unwrap();
+    assert_eq!(reset.get("service_epoch"), Some(&json!(9)), "{reset}");
+}
+
+#[test]
+fn service_identity_continues_into_later_revisions_of_the_same_history() {
+    for s in [legacy_file(4, 1), reset_file(4, 2, 1)] {
+        let identity = s.service_identity();
+        assert!(s.continues_service_history(&identity));
+
+        let mut later = s.clone();
+        later.advance_revision();
+        later.mark_persisted([2; 32], DIR);
+        assert!(later.continues_service_history(&identity));
+        // A newer identity does not describe an older snapshot.
+        assert!(!s.continues_service_history(&later.service_identity()));
+
+        // The same revision with other bytes is another history.
+        let mut rewritten = s.clone();
+        rewritten.mark_persisted([3; 32], DIR);
+        assert!(!rewritten.continues_service_history(&identity));
+
+        // So is the same file read from another folder or for another profile.
+        let mut moved = s.clone();
+        moved.mark_persisted([1; 32], r"D:\Elsewhere\Purge");
+        assert!(!moved.continues_service_history(&identity));
+        let mut owned = s.clone();
+        owned.set_credential_profile(7, DIR.into());
+        assert!(!owned.continues_service_history(&identity));
+    }
+}
+
+#[test]
+fn a_reset_starts_a_service_history_that_earlier_identities_do_not_continue() {
+    let legacy = legacy_file(4, 1);
+    let first = reset_file(100, 0, 1);
+    let second = reset_file(200, 0, 1);
+    // A reset at any later revision is not the 1.0.0 file's history, nor the reverse.
+    assert!(!first.continues_service_history(&legacy.service_identity()));
+    assert!(!legacy_file(500, 1).continues_service_history(&first.service_identity()));
+    // Nor is a second reset the first one's, though its revision is later.
+    assert!(!second.continues_service_history(&first.service_identity()));
+    // Within one reset's history, later revisions continue it.
+    assert!(reset_file(100, 3, 2).continues_service_history(&first.service_identity()));
+}
+
+#[test]
+fn same_revision_compares_the_service_epoch() {
+    // Two 1.0.0 files without an epoch: the same snapshot.
+    assert!(legacy_file(5, 1).same_revision(&legacy_file(5, 1)));
+    assert!(!legacy_file(5, 1).same_revision(&legacy_file(5, 2)));
+    assert!(!legacy_file(5, 1).same_revision(&legacy_file(6, 1)));
+    // A reset to revision 5 is not the 1.0.0 file at revision 5, in either direction.
+    let reset = reset_file(5, 0, 1);
+    assert_eq!(reset.revision(), 5);
+    assert!(!reset.same_revision(&legacy_file(5, 1)));
+    assert!(!legacy_file(5, 1).same_revision(&reset));
+    // Two resets that reach revision 5 from different epochs differ; the same epoch agrees.
+    let other = reset_file(3, 2, 1);
+    assert_eq!(other.revision(), 5);
+    assert!(!reset.same_revision(&other));
+    assert!(reset.same_revision(&reset_file(5, 0, 1)));
+}

@@ -1060,3 +1060,13 @@ fn closing_the_page_ends_the_broker_it_started() {
     assert_eq!(model.close(), [HistoryCall::DropBroker]);
     assert!(!model.broker_is_live());
 }
+
+#[test]
+fn the_recovery_banner_promises_the_prompt_only_before_a_change() {
+    // The VM rig finds the banner by its first sentence.
+    assert_eq!(
+        text::RECOVERY_TEXT,
+        "Resume finishes what it started; Roll back puts back what it changed. \
+         Both ask in the Purge security prompt before changing anything on this PC."
+    );
+}

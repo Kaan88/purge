@@ -206,7 +206,67 @@ macro_rules! undo_step {
     };
 }
 
-undo_step!(title, TITLE);
+pub(super) fn title(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {
+    let result = undo_walk(app, cx, TITLE).and_then(|()| title_preedit(app, cx));
+    record(app, result);
+}
+
+/// Enter and Escape while an input method composes in the title search are the IME's: Enter
+/// does not open the recent searches and Escape neither closes the list nor reaches the page.
+fn title_preedit(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    let original = text(app, TITLE).to_owned();
+    let selected = app.model.programs.sel().clone();
+    let result = (|| {
+        for open in [false, true] {
+            if open {
+                app.open_title_search(cx);
+            } else {
+                app.view.title_search.widget.close();
+            }
+            app.focus.focus(TITLE);
+            app.focus.pointer_used();
+            start_preedit(app, cx);
+            want(
+                app.view
+                    .title_search
+                    .widget
+                    .field()
+                    .field()
+                    .preedit()
+                    .is_some(),
+                "the title search did not take the composition",
+            )?;
+            for key in [KeyName::Enter, KeyName::Escape] {
+                app.press_key(cx, key.clone(), NONE);
+                focus_is(app, TITLE)?;
+                equals(app, TITLE, &original)?;
+                want(
+                    app.view.title_search.widget.is_open() == open,
+                    format!("{key:?} while composing changed the title search list (open: {open})"),
+                )?;
+                want(
+                    app.view
+                        .title_search
+                        .widget
+                        .field()
+                        .field()
+                        .preedit()
+                        .is_some(),
+                    format!("{key:?} while composing ended the composition"),
+                )?;
+                want(
+                    *app.model.programs.sel() == selected && !app.focus.ring_visible(TITLE),
+                    format!("{key:?} while composing reached the page"),
+                )?;
+            }
+            app.event(cx, Event::Preedit(None));
+        }
+        Ok(())
+    })();
+    app.open_title_search(cx);
+    app.focus.focus(TITLE);
+    result
+}
 undo_step!(folder, FOLDER);
 undo_step!(provider, PICKER);
 pub(super) fn item_prompt(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) {

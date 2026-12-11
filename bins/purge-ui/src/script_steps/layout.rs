@@ -532,16 +532,43 @@ fn check_keep_name(app: &PurgeApp, p: &mut Painter) -> Result<String, String> {
 fn intake_folder_width_step() -> Step {
     Step {
         name: "layout-intake-folder-reserves-drawn-height",
-        act: |app, _| {
+        act: |app, cx| {
+            // A Match value that fits the drawn width on one line but would wrap a few DIP
+            // narrower: a row measured at any other width than it is drawn leaves a gap.
+            let room = app.ctl(Id("SheetFact", 2)).map(|c| c.layout_rect.w);
+            let matched = room.and_then(|room| edge_of_wrap(cx, Face::Ui, 12.5, room));
+            app.note = if matched.is_some() {
+                String::new()
+            } else {
+                "no Match value fits the drawn width only".into()
+            };
             if let Some(crate::view::ProgramsModal::Drop(plan)) = &mut app.view.pmodal {
                 plan.folder = Some(format!(r"C:\{}last", "folder ".repeat(7)));
+                if let Some(matched) = matched {
+                    plan.match_fact = matched;
+                }
             }
         },
         check: |app| {
-            let folder = app
-                .ctl(Id("SheetFact", 3))
-                .ok_or("no Folder line")?
-                .layout_rect;
+            want(app.note.is_empty(), &app.note)?;
+            let rows = (0..4)
+                .map(|k| {
+                    app.ctl(Id("SheetFact", k))
+                        .map(|c| c.layout_rect)
+                        .ok_or(format!("no fact row {k}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for (k, pair) in rows.windows(2).enumerate() {
+                let gap = pair[1].y - pair[0].bottom();
+                want(
+                    (gap - 5.0).abs() < 0.5,
+                    format!(
+                        "fact row {k} draws {:.1} DIP but leaves {gap:.1} DIP before the next row",
+                        pair[0].h
+                    ),
+                )?;
+            }
+            let folder = rows[3];
             let notice = app
                 .ctl(id("SheetNotice"))
                 .ok_or("no notice after Folder")?
@@ -554,11 +581,31 @@ fn intake_folder_width_step() -> Step {
                     folder.h
                 ),
             )?;
-            Ok("Folder and the next row agree on the wrapped height".into())
+            Ok("every fact row and the next one agree on the drawn height".into())
         },
         settle: 500,
         early: false,
     }
+}
+
+/// Text that is one line at `width` but wraps 4 DIP narrower, or `None` if none was found.
+fn edge_of_wrap(cx: &mut Cx<'_, ()>, face: Face, size: f32, width: f32) -> Option<String> {
+    let scale = cx.scale();
+    let gfx = cx.gfx()?;
+    let mut bmp = mdshared_text::Bitmap::new(1, 1);
+    let mut p = mdshared_ui::gfx::Painter::new(&mut bmp, gfx, scale);
+    let mut text = String::from("Matched");
+    for k in 0..400 {
+        text.push(if k % 6 == 5 { ' ' } else { 'i' });
+        let one = p.paragraph_height(face, size, width, &text);
+        if p.measure(face, size, &text) > width {
+            return None;
+        }
+        if !text.ends_with(' ') && p.paragraph_height(face, size, width - 4.0, &text) > one {
+            return Some(text);
+        }
+    }
+    None
 }
 
 pub(super) fn receipt_step() -> Step {

@@ -133,6 +133,11 @@ impl PurgeApp {
         // always reach the toolkit so it can cancel its own presses and edit menu.
         let focused = self.focus.is_focused(FIELD);
         let title = &mut self.view.title_search;
+        // Enter and Escape while an input method composes are the IME's, as in the other fields:
+        // Enter must not open the recent searches and Escape must not reach the page.
+        if ime_owns_key(title.widget.field().field(), &title.input, focused, event) {
+            return true;
+        }
         let tip_was_shown = title.cut_tip.shown().is_some();
         match event {
             Event::Press { .. } => title

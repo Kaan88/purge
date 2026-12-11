@@ -425,9 +425,13 @@ pub fn describe_delete_after(step: Option<&DeleteAfter>, other_changes: bool) ->
             "Nothing was deleted: this cleanup left nothing in quarantine that can be deleted now."
                 .into()
         }
+        DeleteAfterOutcome::Failed if n == 0 => {
+            "The delete did not complete. Nothing was deleted; see History for each item's outcome."
+                .into()
+        }
         DeleteAfterOutcome::Failed => format!(
-            "Finished deleting {n} {} for good. The delete did not complete. See History for each item's outcome.",
-            if n == 1 { "item" } else { "items" }
+            "The delete did not complete. {} deleted for good; see History for each item's outcome.",
+            crate::vault::text::items(n)
         ),
     }
 }

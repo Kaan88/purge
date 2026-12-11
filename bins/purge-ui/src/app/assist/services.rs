@@ -614,6 +614,27 @@ impl PurgeApp {
         }
     }
 
+    /// The settings that select a saved service's Use button, if the painted list still
+    /// describes it. Like the service menu, a reset or another history that reused the ID
+    /// since the last paint refuses the click instead of selecting the new service.
+    fn use_saved_service(&self, id: EndpointId) -> Option<AssistSettings> {
+        let a = &self.model.assist;
+        let painted = self.view.assist.painted_service_history.as_ref()?;
+        if !a.settings.continues_service_history(painted) {
+            return None;
+        }
+        let usable = a.settings.endpoint(id).is_some_and(|e| {
+            e.address_problem().is_none()
+                && e.model_problem().is_none()
+                && (e.kind != ProviderKind::Anthropic || e.has_key)
+        });
+        usable.then(|| {
+            let mut next = a.settings.clone();
+            next.select(id);
+            next
+        })
+    }
+
     pub(super) fn assist_setting(&mut self, cx: &mut Cx<'_, ()>, control: Id) -> bool {
         let a = &mut self.model.assist;
         if a.saving && control.0.starts_with("Assist") {
@@ -651,14 +672,7 @@ impl PurgeApp {
                 self.focus.focus(id("AssistServiceBox"));
             }
             "AssistUseSaved" => {
-                let mut next = a.settings.clone();
-                let id = EndpointId(control.1);
-                if next.endpoint(id).is_some_and(|e| {
-                    e.address_problem().is_none()
-                        && e.model_problem().is_none()
-                        && (e.kind != ProviderKind::Anthropic || e.has_key)
-                }) {
-                    next.select(id);
+                if let Some(next) = self.use_saved_service(EndpointId(control.1)) {
                     self.apply_or_ask(cx, next, None);
                 }
             }
@@ -1620,6 +1634,59 @@ mod tests {
         assert_eq!(
             saved.settings.endpoint(replacement),
             reset.endpoint(replacement)
+        );
+    }
+
+    #[test]
+    fn use_refuses_a_same_id_service_from_a_reset_since_the_paint() {
+        let profile = crate::mcp_bridge::tests::Profile::new();
+        let path = profile.outbox().with_file_name("ui-settings.ini");
+        let store = crate::prefs::Store::at(path.clone());
+        let mut initial = store.load_assistant();
+        let id = initial.add_custom("First", "http://localhost:1234/v1", "first");
+        commit_saved(&store, initial, None, &MemoryStore::default())
+            .ok()
+            .expect("seed settings");
+        let mut app = editor_window(store, &path);
+        app.view.assist.painted_service_history =
+            Some(app.model.assist.settings.service_identity());
+        assert!(
+            app.use_saved_service(id).is_some(),
+            "Use must work on the painted service"
+        );
+
+        let binding = app.store.assistant_binding().unwrap();
+        let owner = app
+            .model
+            .assist
+            .settings
+            .credential_profile(&binding)
+            .unwrap();
+        let mut reset = AssistSettings::reset_at(app.model.assist.settings.revision() + 100);
+        reset.set_credential_profile(owner, binding);
+        let replacement = reset.add_custom("Replacement", DRAFT_ADDRESS, "replacement");
+        assert_eq!(replacement, id);
+        app.store.save_assistant(&reset).unwrap();
+        let reloaded = app.store.read_assistant().unwrap();
+        app.model.assist.service_settings_changed(reloaded.clone());
+
+        assert!(
+            app.use_saved_service(id).is_none(),
+            "Use acted on the replacement painted under the old history"
+        );
+        assert_eq!(app.model.assist.settings, reloaded);
+        assert_eq!(
+            app.model.assist.message.as_deref(),
+            Some(text::SETTINGS_CHANGED_ELSEWHERE)
+        );
+
+        app.view.assist.painted_service_history =
+            Some(app.model.assist.settings.service_identity());
+        assert!(
+            app.use_saved_service(id)
+                .is_some_and(|next| next.active().is_some_and(|e| e.id == replacement)
+                    || next.consent_pending()),
+            "Use must work once the replacement is painted"
         );
     }
 

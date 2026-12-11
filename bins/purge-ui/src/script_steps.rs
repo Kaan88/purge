@@ -10245,7 +10245,7 @@ fn assist_steps() -> Vec<Step> {
             },
             check: |app| {
                 want(app.note.is_empty(), &app.note)?;
-                Ok("Escape returned focus to the Use button".into())
+                Ok("Escape returned focus to Use, and Use refused a same-ID reset".into())
             },
             settle: 250,
             early: false,
