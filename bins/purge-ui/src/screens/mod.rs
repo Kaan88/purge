@@ -1497,7 +1497,13 @@ fn ask(ui: &mut Ui, a: &crate::view::Ask) {
     let th =
         ui.p.paragraph_height(Face::Semibold, 20.0, cw, &title)
             .max(24.0);
-    let bh = ui.p.paragraph_height(Face::Ui, 14.0, cw, &body);
+    let wrap = if matches!(a, crate::view::Ask::KeepItem(..)) {
+        Wrap::Anywhere
+    } else {
+        Wrap::Words
+    };
+    let bh =
+        ui.p.paragraph_height_wrapped(Face::Ui, 14.0, cw, &body, wrap);
     let ch = DIALOG_PAD + th + 14.0 + bh + DIALOG_PAD + DIALOG_FOOTER;
     let o = open_dialog(ui, "uninstall-ask", cw, ch);
     let x = o.card.x + DIALOG_PAD;
@@ -1511,7 +1517,8 @@ fn ask(ui: &mut Ui, a: &crate::view::Ask) {
         false,
     );
     y += th + 14.0;
-    let h = ui.p.paragraph(Face::Ui, 14.0, x, y, cw, &body, pal.text);
+    let h =
+        ui.p.paragraph_wrapped(Face::Ui, 14.0, x, y, cw, &body, pal.text, wrap);
     ui.reg(
         id("DialogText"),
         Rect::new(x, y, cw, h),
