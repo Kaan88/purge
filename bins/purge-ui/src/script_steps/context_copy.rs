@@ -376,9 +376,14 @@ pub(super) fn select_answer(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(
         accesskit::Action::Click,
     );
     want(
-        app.view.menu.is_some() && matches!(app.model.assist.dialog, Some(Dialog::Answer { .. })),
+        matches!(app.model.assist.dialog, Some(Dialog::Answer { .. })),
         "an accessibility action escaped the text menu",
     )?;
+    want(
+        app.view.menu.is_none(),
+        "an unmatched accessibility action did not dismiss the text menu",
+    )?;
+    press_at(app, cx, area.hit.cx(), area.hit.cy(), Button::Right);
     app.press_key(cx, KeyName::Enter, NONE);
     want(
         app.script_copied_body.as_deref() == Some(&first),
@@ -387,6 +392,17 @@ pub(super) fn select_answer(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(
 }
 
 pub(super) fn reading_boundaries(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {
+    for key in [KeyName::Home, KeyName::End] {
+        app.press_key(cx, key.clone(), CTRL);
+        let av = &mut app.view.assist;
+        av.modal.jump_to(75.0, av.modal_height, av.modal_area.h);
+        let before = av.modal.target();
+        app.press_key(cx, key.clone(), NONE);
+        want(
+            app.view.assist.modal.target() == before,
+            format!("{key:?} at a line edge scrolled the dialog"),
+        )?;
+    }
     app.press_key(cx, KeyName::Home, CTRL);
     let av = &mut app.view.assist;
     av.modal.jump_to(75.0, av.modal_height, av.modal_area.h);

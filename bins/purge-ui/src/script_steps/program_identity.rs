@@ -563,7 +563,24 @@ fn row_context_menu(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), Strin
     super::press_at(app, cx, bravo_bounds.cx(), bravo_bounds.cy(), Button::Right);
     let first = app.view.menu.as_ref().ok_or("no Bravo menu")?;
     let stale = a11y::item_id(a11y::id(&first.author), 1);
-    super::press_at(app, cx, bounds.cx(), bounds.cy(), Button::Right);
+    let author = first.author.clone();
+    let overlap = crate::ui::within(place_page_menu(app, cx)?, bounds);
+    want(
+        overlap.w > 0.0
+            && overlap.h > 0.0
+            && app
+                .hit(overlap.cx(), overlap.cy())
+                .is_some_and(|c| c.id == LIST),
+        "the menu fixture must cover Charlie",
+    )?;
+    super::press_at(app, cx, overlap.cx(), overlap.cy(), Button::Right);
+    want(
+        app.view.menu.as_ref().is_some_and(|m| m.author == author)
+            && app.model.programs.page.current() == Some(&id(B)),
+        "a right press inside the menu replaced it or changed the inspected row",
+    )?;
+    let outside = bounds.x + 8.0;
+    super::press_at(app, cx, outside, bounds.cy(), Button::Right);
     want(
         app.view.menu.as_ref().and_then(|m| m.program.as_ref()) == Some(&id(C)),
         "a second right-click did not replace Bravo's menu",
@@ -571,9 +588,14 @@ fn row_context_menu(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), Strin
     app.script_copied_command = None;
     super::context_copy::invoke(app, cx, stale, accesskit::Action::Click);
     want(
-        app.view.menu.is_some() && app.script_copied_command.is_none(),
+        app.script_copied_command.is_none(),
         "a node from Bravo's menu acted on Charlie",
     )?;
+    want(
+        app.view.menu.is_none(),
+        "the unmatched accessibility request left Charlie's menu open",
+    )?;
+    super::press_at(app, cx, outside, bounds.cy(), Button::Right);
     select_menu_row(app, "Copy uninstall command")?;
     app.script_clipboard_ok = false;
     app.press_key(cx, KeyName::Enter, NONE);
@@ -653,20 +675,27 @@ fn button_menu_width(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), Stri
     ctl.rect.w = 350.0;
     app.open_button_menu(crate::view::MenuKind::PageMore, button);
     app.ctls.iter_mut().find(|c| c.id == button).unwrap().rect = rect;
-    let scale = cx.scale();
-    let (w, h) = cx.size();
-    let gfx = cx.gfx().ok_or("no graphics context")?;
-    let mut bitmap = mdshared_text::Bitmap::new(1, 1);
-    let mut p = mdshared_ui::gfx::Painter::new(&mut bitmap, gfx, scale);
-    let menu = app.view.menu.as_mut().ok_or("no anchored menu")?;
-    menu.menu
-        .place_in(&mut p, mdshared_ui::gfx::Rect::new(0.0, 0.0, w, h));
-    let width = menu.menu.rect().w;
+    let width = place_page_menu(app, cx)?.w;
     app.close_menu(false);
     want(
         width >= 350.0,
         format!("the menu shrank below the button width: {width}"),
     )
+}
+
+fn place_page_menu(
+    app: &mut PurgeApp,
+    cx: &mut Cx<'_, ()>,
+) -> Result<mdshared_ui::gfx::Rect, String> {
+    let scale = cx.scale();
+    let (w, h) = cx.size();
+    let gfx = cx.gfx().ok_or("no graphics context")?;
+    let mut bitmap = mdshared_text::Bitmap::new(1, 1);
+    let mut p = mdshared_ui::gfx::Painter::new(&mut bitmap, gfx, scale);
+    let menu = app.view.menu.as_mut().ok_or("no page menu")?;
+    menu.menu
+        .place_in(&mut p, mdshared_ui::gfx::Rect::new(0.0, 0.0, w, h));
+    Ok(menu.menu.rect())
 }
 
 fn row_context_same_id_refresh(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> {

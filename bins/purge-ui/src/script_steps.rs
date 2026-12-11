@@ -11801,6 +11801,39 @@ fn assist_steps() -> Vec<Step> {
         },
         Step {
             name: "assist-answer-close",
+            act: assist_click::<6>,
+            check: |app| {
+                want(
+                    app.model.assist.dialog.is_none(),
+                    "the Answer Close button did not dismiss the dialog",
+                )?;
+                Ok("the Answer Close button returned to the cards".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-answer-reopen-before-scan-change",
+            act: |app, cx| {
+                if let Some(control) = app.ctls.iter().find(|c| c.id.0 == "AssistReadAnswer") {
+                    app.activate(cx, control.id);
+                }
+            },
+            check: |app| {
+                want(
+                    matches!(
+                        app.model.assist.dialog,
+                        Some(crate::link::assist::Dialog::Answer { .. })
+                    ) && app.view.assist.body_area.is_some(),
+                    "no answer to invalidate on a scan change",
+                )?;
+                Ok("the answer is open again".into())
+            },
+            settle: 400,
+            early: false,
+        },
+        Step {
+            name: "assist-answer-scan-change",
             act: |app, cx| {
                 app.note = context_copy::answer_scan_changed(app, cx)
                     .err()

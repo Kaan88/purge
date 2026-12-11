@@ -1919,6 +1919,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_answer_closes_when_the_same_scan_id_is_loaded_again() {
+        use purge_client::Sink;
+        use purge_model::ScanMode;
+
+        let (tx, _rx) = channel();
+        let sample = Arc::new(crate::sample_broker::SampleBroker::new(
+            Sink::new(tx, Arc::new(|| {})),
+            HashMap::new(),
+            Default::default(),
+        ));
+        let mut link = Link::new(|| {});
+        link.broker.adopt(Owner::Leftovers, sample);
+        let mut model = Model::new(
+            crate::prefs::Prefs::default(),
+            crate::model::tests::sample_programs(),
+            true,
+        );
+        let scan_id = ScanId::from_bits(42);
+        let load_scan = |model: &mut Model| {
+            model
+                .flow
+                .leftovers
+                .show_scan(scan_id, ScanMode::Forced, "Sample", None);
+            model
+                .flow
+                .leftovers
+                .on_candidates(Ok(purge_rpc::methods::CandidatesPage {
+                    total: 0,
+                    offset: 0,
+                    items: Vec::new(),
+                }));
+        };
+        load_scan(&mut model);
+        link.assist_pump(&mut model);
+        let scan = link.assist.scan.expect("the link adopted the first scan");
+        let first = model.flow.leftovers.scan_identity().unwrap();
+        model.assist.dialog = Some(Dialog::Answer {
+            index: 0,
+            scan: Some(first),
+        });
+        link.assist_pump(&mut model);
+        assert!(matches!(model.assist.dialog, Some(Dialog::Answer { .. })));
+
+        load_scan(&mut model);
+        let next = model.flow.leftovers.scan_identity().unwrap();
+        assert_eq!(first.0, next.0);
+        assert_ne!(first.1, next.1);
+        link.assist_pump(&mut model);
+
+        assert_eq!(
+            link.assist.scan,
+            Some(scan),
+            "the ScanId and broker session were reused"
+        );
+        assert!(
+            model.assist.dialog.is_none(),
+            "the old answer remained open"
+        );
+    }
+
+    #[test]
     fn a_service_save_conflict_preserves_the_shutdown_prompt() {
         let mut a = AssistantUi::new(true);
         a.dialog = Some(Dialog::Shutdown(Default::default()));

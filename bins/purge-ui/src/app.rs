@@ -4116,18 +4116,20 @@ impl PurgeApp {
     fn popup_request(&mut self, cx: &mut Cx<'_, ()>, r: &a11y::Request) -> bool {
         let node = r.node();
         let click = matches!(r, a11y::Request::Click(_));
-        // An open page menu owns the accessible actions, including unmatched requests.
+        // An open page menu owns accessible actions. An outside request dismisses it.
         if let Some(pm) = &mut self.view.menu {
             if let Some(row) = a11y::key_of(&pm.author, pm.menu.items.len(), node) {
                 let lit = pm.menu.highlight(row);
-                cx.request_redraw_all();
                 if click
                     && lit
                     && let Some(chosen) = pm.menu.chosen()
                 {
                     self.choose_menu(cx, chosen);
                 }
+            } else {
+                self.close_menu(true);
             }
+            cx.request_redraw_all();
             return true;
         }
         let overlay = self.overlay();
@@ -4245,6 +4247,9 @@ impl PurgeApp {
         // sends its actions with none connected, when that tree is the first frame's, so it
         // relies on the refusals below and in `popup_request` alone.
         if !self.scripted && !cx.accessibility_accepts(req.node()) {
+            if self.close_menu(true) {
+                cx.request_redraw_all();
+            }
             return;
         }
         if self.popup_request(cx, &req) || self.title_search_request(cx, &req) {
@@ -4909,21 +4914,31 @@ impl App for PurgeApp {
         // Then the scrollbars: a press on one, and everything while one is held, is the bar's
         // and reaches nothing under it (TK-4).
         let body_drag = self.view.assist.body_drag;
-        let right_press = matches!(
-            event,
-            Event::Press {
-                button: Button::Right,
-                ..
-            }
-        );
         let menu_closed = self.close_stale_menu();
         let stale_menu_key = menu_closed && matches!(event, Event::Key(_) | Event::MenuKey { .. });
-        if menu_closed || right_press && !blocked && self.close_menu(false) {
+        let mut menu_right_press = false;
+        let mut outside_menu_closed = false;
+        if !blocked
+            && let Event::Press {
+                x,
+                y,
+                button: Button::Right,
+                ..
+            } = event
+            && let Some(pm) = &self.view.menu
+        {
+            menu_right_press = pm.menu.contains(x, y);
+            if !menu_right_press {
+                outside_menu_closed = self.close_menu(false);
+            }
+        }
+        if menu_closed || outside_menu_closed {
             self.view.page_dirty = true;
             cx.request_redraw_all();
         }
         let taken = title_taken
             || stale_menu_key
+            || menu_right_press
             || !blocked
                 && (self.force_event(cx, &event)
                     || self.assist_field_event(cx, &event)

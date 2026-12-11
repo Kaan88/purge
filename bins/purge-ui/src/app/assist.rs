@@ -261,9 +261,11 @@ impl PurgeApp {
                             )
                             && before == (v.body.caret(), v.body.selection())
                         {
-                            return false;
-                        }
-                        if *name != KeyName::Char('a')
+                            // A vertical arrow can keep reading past the caret's range.
+                            if matches!(name, KeyName::Up | KeyName::Down) {
+                                return false;
+                            }
+                        } else if *name != KeyName::Char('a')
                             && let Some(caret) = v.long.caret_rect(
                                 &mut p,
                                 &self.pal,
