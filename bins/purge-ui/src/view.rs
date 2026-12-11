@@ -607,6 +607,8 @@ pub struct View {
     pub tiles_labelled: Vec<bool>,
     /// The details pane's own scroll, its viewport and its content's height.
     pub details_scroll: SmoothScroll,
+    /// The Details control that last paged the pane, until keyboard focus moves.
+    pub details_paging_focus: Option<Id>,
     pub details_area: Rect,
     pub details_content: f32,
     /// The list of the dialog open over Programs ("Selected programs", a list of programs to
@@ -725,6 +727,7 @@ impl View {
             tiles: Vec::new(),
             tiles_labelled: Vec::new(),
             details_scroll: SmoothScroll::new(),
+            details_paging_focus: None,
             details_area: Rect::default(),
             details_content: 0.0,
             pdialog_scroll: SmoothScroll::new(),

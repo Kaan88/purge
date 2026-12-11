@@ -3,7 +3,7 @@
 mod services;
 
 pub use services::{
-    PROVIDERS, ProviderChoice, picker_choice, picker_matches, settings, settings_height,
+    CARD_INSET, PROVIDERS, ProviderChoice, picker_choice, picker_matches, settings, settings_height,
 };
 
 use mdshared_ui::gfx::{Face, Rect, Wrap};

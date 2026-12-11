@@ -62,6 +62,8 @@ pub enum Role {
     Expander(bool),
     /// Text a test reads (a result's title, a count). Takes no keyboard.
     Text,
+    /// A labelled reading region that takes the keyboard for scrolling.
+    ScrollRegion,
     Edit(String),
     Progress(Option<f32>),
     /// A list whose rows the application adds to the tree itself (`Ctl::rect` is its viewport).

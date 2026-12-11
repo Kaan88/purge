@@ -1324,17 +1324,16 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
             );
             ui.p.restore(old);
             v.details_content = (y + off - body.y + 12.0).max(0.0);
-            super::reveal_ringed(
-                ui,
+            reveal_details_focus(ui, v, first, body, off);
+            ui.scroll_targets(
                 first,
-                body,
-                off,
-                &mut v.details_scroll,
-                v.details_content,
+                crate::ui::ScrollTarget {
+                    pane: Pane::Details,
+                    view: body,
+                    offset: off,
+                    content: v.details_content,
+                },
             );
-            for ctl in &mut ui.ctls[first..] {
-                ctl.rect = within(ctl.rect, body);
-            }
             ui.scrollbar(
                 Pane::Details,
                 "details-bar",
@@ -1369,8 +1368,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         .details_scroll
         .offset(ui.cx.anim(), "details-scroll", v.details_content, body.h);
     let old = ui.clip(body);
-    // The controls are declared whole, then brought into view when the keyboard is on one cut
-    // off, then clipped to what shows (`reveal_ringed`).
+    // Keep the full rectangles for keyboard reveal and clip pointer hits to the pane.
     let first = ui.ctls.len();
     let x = r.x + 16.0;
     let w = r.w - 32.0;
@@ -1473,7 +1471,7 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
     // The mockup's `.fact`: an 86 label column, then 10 to the value.
     let label_w = 86.0 + 10.0;
     ui.p.text(Face::Ui, 12.5, x, y + 9.0, "Location", pal.muted, 86.0);
-    if d.location_tooltip.is_some() {
+    if d.location_tooltip.is_some() && !d.location.trim().is_empty() {
         // The folder opens in File Explorer; a long path wraps anywhere.
         let lh = ui.p.paragraph_height_wrapped(
             Face::Mono,
@@ -1514,7 +1512,12 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         ui.ring(lid, lr, 3.0);
         y += lh + 5.0;
     } else {
-        y = ui.fact(id("DLocation"), x, y, label_w, w, "", &d.location) - 1.0;
+        let location = if d.location.trim().is_empty() {
+            purge_ui_model::programs::strings::details::NOT_RECORDED
+        } else {
+            &d.location
+        };
+        y = ui.fact(id("DLocation"), x, y, label_w, w, "", location) - 1.0;
     }
     y = ui.fact(
         id("DInstalled"),
@@ -1643,17 +1646,16 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
 
     ui.p.restore(old);
     v.details_content = (y + off) - r.y + 4.0;
-    super::reveal_ringed(
-        ui,
+    reveal_details_focus(ui, v, first, body, off);
+    ui.scroll_targets(
         first,
-        body,
-        off,
-        &mut v.details_scroll,
-        v.details_content,
+        crate::ui::ScrollTarget {
+            pane: Pane::Details,
+            view: body,
+            offset: off,
+            content: v.details_content,
+        },
     );
-    for c in &mut ui.ctls[first..] {
-        c.rect = within(c.rect, body);
-    }
     ui.scrollbar(
         Pane::Details,
         "details-bar",
@@ -1663,6 +1665,28 @@ fn details(ui: &mut Ui, m: &Model, v: &mut View, r: Rect) {
         off,
         false,
     );
+}
+
+fn reveal_details_focus(ui: &mut Ui, v: &mut View, first: usize, body: Rect, off: f32) {
+    if v.details_paging_focus != ui.focus.focused() {
+        v.details_paging_focus = None;
+    }
+    // The keyboard's focus event aligns a tall control once. A page key also lets the
+    // reader pass a short focused control without bringing it back on each frame.
+    if v.details_paging_focus.is_none()
+        && ui.ctls[first..]
+            .iter()
+            .any(|c| c.focusable && ui.ringed(c.id) && c.layout_rect.h <= body.h)
+    {
+        super::reveal_ringed(
+            ui,
+            first,
+            body,
+            off,
+            &mut v.details_scroll,
+            v.details_content,
+        );
+    }
 }
 
 /// "What Purge expects", its basis at the right, and the checklist; returns the y under it.
