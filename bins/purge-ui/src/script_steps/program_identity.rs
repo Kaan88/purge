@@ -285,13 +285,13 @@ fn automation_refresh(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), Str
 
     app.focus_filter();
     let focus = app.focus.focused();
-    let cursor = app.model.programs.sel.cursor();
+    let cursor = app.model.programs.sel().cursor();
     request(app, cx, a.0, accesskit::Action::Focus);
-    if app.focus.focused() != focus || app.model.programs.sel.cursor() != cursor {
+    if app.focus.focused() != focus || app.model.programs.sel().cursor() != cursor {
         failures.push("A's old Focus moved focus or the cursor".into());
     }
     request(app, cx, b.0, accesskit::Action::Focus);
-    if !app.focus.is_focused(LIST) || app.model.programs.sel.cursor() != Some(0) {
+    if !app.focus.is_focused(LIST) || app.model.programs.sel().cursor() != Some(0) {
         failures.push("B's original Focus failed".into());
     }
 
@@ -380,7 +380,7 @@ fn paint_before_refresh(app: &mut PurgeApp, _: &mut Cx<'_, ()>) {
     pr.restore_sort(SortKey::Name, false);
     inventory(pr, &[A, B, C]);
     set_ticks(pr, &[]);
-    pr.sel.reset();
+    pr.sel_mut().reset();
     pr.inspect(&id(B));
     app.focus.focus(LIST);
 }
@@ -405,7 +405,8 @@ fn checkbox_focus(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String>
     request(app, cx, tick, accesskit::Action::Focus);
     let pr = &app.model.programs;
     let mut failures = Vec::new();
-    if !app.focus.is_focused(LIST) || pr.sel.cursor() != pr.row_of(&id(A)) || !ticks_are(pr, &[]) {
+    if !app.focus.is_focused(LIST) || pr.sel().cursor() != pr.row_of(&id(A)) || !ticks_are(pr, &[])
+    {
         failures.push(
             "Focus on A's shown checkbox did not move the list cursor to A without ticking it",
         );
@@ -420,9 +421,9 @@ fn checkbox_focus(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String>
         app.model.programs.inspect(&id(B));
         app.focus_filter();
         let focus = app.focus.focused();
-        let cursor = app.model.programs.sel.cursor();
+        let cursor = app.model.programs.sel().cursor();
         request(app, cx, tick, accesskit::Action::Focus);
-        if app.focus.focused() != focus || app.model.programs.sel.cursor() != cursor {
+        if app.focus.focused() != focus || app.model.programs.sel().cursor() != cursor {
             failures.push(if removed {
                 "Focus on A's removed checkbox changed the focus or cursor"
             } else {
@@ -729,7 +730,7 @@ fn row_menu_keys(app: &mut PurgeApp, cx: &mut Cx<'_, ()>) -> Result<(), String> 
         )?;
         app.press_key(cx, KeyName::Escape, NONE);
         want(
-            app.focus.is_focused(LIST) && app.model.programs.sel.cursor() == Some(row),
+            app.focus.is_focused(LIST) && app.model.programs.sel().cursor() == Some(row),
             "Escape lost the invoking row",
         )?;
     }
@@ -919,7 +920,9 @@ pub(super) fn steps() -> [Step; 23] {
                 app.press_key(cx, KeyName::Down, NONE);
                 let pr = &app.model.programs;
                 app.note = want(
-                    ticks_are(pr, &[]) && pr.sel.anchor() == Some(1) && pr.sel.cursor() == Some(2),
+                    ticks_are(pr, &[])
+                        && pr.sel().anchor() == Some(1)
+                        && pr.sel().cursor() == Some(2),
                     "B was not the click anchor with the cursor separately on C",
                 )
                 .and_then(|()| refresh_same_indices(app))

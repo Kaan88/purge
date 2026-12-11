@@ -389,7 +389,7 @@ impl PurgeApp {
                     Some((x, y)) => list.row_at(x, y).and_then(|i| list.painted.get(i)),
                     None => {
                         let current = pr
-                            .sel
+                            .sel()
                             .cursor()
                             .and_then(|i| pr.rows.get(i))
                             .map(|&i| &pr.all[i].id);
@@ -696,7 +696,7 @@ impl PurgeApp {
                 // TK-7: mixed and off become on (every shown row), on becomes off.
                 let pr = &mut self.model.programs;
                 let all = pr.rows.len();
-                let now = screens::tick_state(pr.sel.len().min(all), all);
+                let now = screens::tick_state(pr.sel().len().min(all), all);
                 match now.toggled() {
                     State::Checked => pr.with_sel(|s| s.select_all(all)),
                     _ => pr.with_sel(|s| s.clear()),

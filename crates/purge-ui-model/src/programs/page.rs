@@ -654,6 +654,11 @@ impl ProgramsModel {
         &self.all
     }
 
+    /// Program identities in current display order.
+    pub fn shown(&self) -> &[ProgramId] {
+        &self.shown
+    }
+
     /// The tab.
     pub fn tab(&self) -> ProgramTab {
         self.tab
@@ -1070,16 +1075,14 @@ impl ProgramsModel {
         added: &[ProgramId],
         removed: &[ProgramId],
     ) -> Vec<ProgramsRequest> {
-        for id in removed {
-            self.selected.retain(|s| s != id);
-            self.ticked.remove(id);
+        let removed: HashSet<_> = removed.iter().collect();
+        for id in &removed {
+            self.ticked.remove(*id);
         }
-        for id in added {
-            if !self.selected.contains(id) {
-                self.selected.push(id.clone());
-            }
-            self.ticked.insert(id.clone());
+        if !added.is_empty() {
+            self.ticked.extend(added.iter().cloned());
         }
+        update_selection_order(&mut self.selected, added, &removed);
         if let Some(last) = added.last() {
             self.current = Some(last.clone());
         } else if self.current.as_ref().is_some_and(|c| removed.contains(c)) {
@@ -2186,6 +2189,24 @@ impl ProgramsModel {
     }
 }
 
+fn update_selection_order<T: Clone + Eq + std::hash::Hash>(
+    selected: &mut Vec<T>,
+    added: &[T],
+    removed: &HashSet<&T>,
+) {
+    // The ordered view can include an inspected row and omit hidden ticks. Track the
+    // additions against this view while retaining survivors, then append in input order.
+    let mut new: HashSet<_> = added.iter().collect();
+    selected.retain(|id| {
+        if removed.contains(id) {
+            return false;
+        }
+        new.remove(id);
+        true
+    });
+    selected.extend(added.iter().filter(|id| new.remove(*id)).cloned());
+}
+
 /// `Uri.EscapeDataString`: everything but the RFC 3986 unreserved characters is percent-encoded (UTF-8).
 pub fn escape_data(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -2197,4 +2218,60 @@ pub fn escape_data(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod selection_order_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::hash::{Hash, Hasher};
+
+    thread_local! {
+        static ID_OPERATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Clone, Debug, Eq)]
+    struct Id(usize);
+
+    impl PartialEq for Id {
+        fn eq(&self, other: &Self) -> bool {
+            ID_OPERATIONS.update(|n| n + 1);
+            self.0 == other.0
+        }
+    }
+
+    impl Hash for Id {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            ID_OPERATIONS.update(|n| n + 1);
+            self.0.hash(state);
+        }
+    }
+
+    #[test]
+    fn bulk_selection_order_uses_linear_id_operations() {
+        for count in [300, 2_000] {
+            let ids: Vec<_> = (0..count).map(Id).collect();
+            for initial in [3, count] {
+                let mut selected = ids[..initial].to_vec();
+                ID_OPERATIONS.set(0);
+                update_selection_order(&mut selected, &ids, &HashSet::new());
+                let operations = ID_OPERATIONS.get();
+                assert!(
+                    operations <= 12 * count,
+                    "select-all: {operations} operations for {count} IDs"
+                );
+                assert_eq!(selected, ids);
+
+                ID_OPERATIONS.set(0);
+                let removed = ids.iter().collect();
+                update_selection_order(&mut selected, &[], &removed);
+                let operations = ID_OPERATIONS.get();
+                assert!(
+                    operations <= 12 * count,
+                    "clear: {operations} operations for {count} IDs"
+                );
+                assert!(selected.is_empty());
+            }
+        }
+    }
 }

@@ -244,6 +244,7 @@ impl PurgeApp {
         reset: bool,
         save: impl FnOnce() -> Result<SavedServices, ServiceSaveError> + Send + 'static,
     ) {
+        let wake = self.worker_wake(cx);
         let a = &mut self.model.assist;
         if a.saving {
             self.toast(cx, text::SAVING_SETTINGS);
@@ -257,7 +258,7 @@ impl PurgeApp {
         if let Some(watchdog) = &self.timed_watchdog {
             watchdog.pause(true);
         }
-        match job(cx, "purge-service-save", save) {
+        match job(wake, "purge-service-save", save) {
             Ok(result) => {
                 a.saving = true;
                 a.message = Some(text::SAVING_SETTINGS.into());
@@ -341,6 +342,7 @@ impl PurgeApp {
     }
 
     pub(super) fn show_assist_history(&mut self, cx: &mut Cx<'_, ()>, clear: bool) {
+        let wake = self.worker_wake(cx);
         let a = &mut self.model.assist;
         a.entry = None;
         a.history_attempt = None;
@@ -357,7 +359,7 @@ impl PurgeApp {
         if clear && let Some(watchdog) = &self.timed_watchdog {
             watchdog.pause(true);
         }
-        match job(cx, "purge-request-history", move || {
+        match job(wake, "purge-request-history", move || {
             let outbox = outbox.ok_or(if clear {
                 text::OUTBOX_CLEAR_FAILED
             } else {
@@ -564,14 +566,14 @@ impl PurgeApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let proxy = cx.proxy();
+        let wake = self.worker_wake(cx);
         if mdshared_ui::platform::pick_files_async(
             None,
             "Windows executables",
             &["exe"],
             move |files| {
                 let _ = tx.send(Ok(files.into_iter().next()));
-                proxy.send(());
+                wake();
             },
         ) {
             self.view.assist.service_browse = Some(rx);
@@ -680,7 +682,7 @@ impl PurgeApp {
                     };
                     let sample = a.sample;
                     self.invalidate_catalogue();
-                    match job(cx, "purge-find-cli", move || {
+                    match job(self.worker_wake(cx), "purge-find-cli", move || {
                         (!sample)
                             .then(|| purge_assist::find_on_path(kind))
                             .flatten()
@@ -742,18 +744,17 @@ impl PurgeApp {
 }
 
 fn job<T: Send + 'static>(
-    cx: &Cx<'_, ()>,
+    wake: purge_client::Wake,
     name: &str,
     run: impl FnOnce() -> T + Send + 'static,
 ) -> std::io::Result<Receiver<T>> {
     let (sender, receiver) = channel();
-    let proxy = cx.proxy();
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
             let _ = sender.send(run());
             drop(sender);
-            proxy.send(());
+            wake();
         })?;
     Ok(receiver)
 }
