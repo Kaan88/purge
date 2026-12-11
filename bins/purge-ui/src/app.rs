@@ -1334,13 +1334,13 @@ impl PurgeApp {
             self.take_picked_folder();
             return;
         }
-        let proxy = cx.proxy();
+        let wake = self.worker_wake(cx);
         let slot = self.picked_folder.clone();
         let started = platform::pick_folder_async(None, move |picked| {
             if let Ok(mut s) = slot.lock() {
                 *s = Some(picked);
             }
-            proxy.send(());
+            wake();
         });
         if !started {
             self.toast(cx, "A folder dialog is open already.");
@@ -3211,6 +3211,22 @@ impl PurgeApp {
         }
     }
 
+    /// All worker messages share the same outstanding post. The window installs the link
+    /// at startup, before any input that can start these workers.
+    fn worker_wake(&self, cx: &Cx<'_, ()>) -> purge_client::Wake {
+        self.link.as_ref().map_or_else(
+            || {
+                let proxy = std::sync::Mutex::new(cx.proxy());
+                std::sync::Arc::new(move || {
+                    if let Ok(proxy) = proxy.lock() {
+                        proxy.send(());
+                    }
+                }) as purge_client::Wake
+            },
+            Link::worker_wake,
+        )
+    }
+
     /// Hands what the selection did to the Programs model, then routes the engine's events and
     /// the models' requests (`link`). Called after each event and each wake of a client.
     pub fn pump(&mut self, cx: &mut Cx<'_, ()>) {
@@ -4722,17 +4738,17 @@ impl App for PurgeApp {
 
     fn start(&mut self, cx: &mut Cx<'_, ()>) {
         markers::mark("window_ctor");
-        // The engine starts with the window: its events wake the loop with an empty message.
+        // All workers wake the loop through the link's coalesced empty message.
         let proxy = cx.proxy();
-        if let Some(worker) = &self.settings_worker {
-            let settings_proxy = proxy.clone();
-            worker.send(SettingsWork::Notify(Box::new(move || {
-                settings_proxy.send(());
-            })));
-        }
         let mut link = Link::new(move || {
             proxy.send(());
         });
+        if let Some(worker) = &self.settings_worker {
+            let wake = link.worker_wake();
+            worker.send(SettingsWork::Notify(Box::new(move || {
+                wake();
+            })));
+        }
         link.broker.consent = self.broker_consent;
         link.scripted = self.scripted;
         link.start(&self.source);
@@ -4746,6 +4762,9 @@ impl App for PurgeApp {
     }
 
     fn message(&mut self, cx: &mut Cx<'_, ()>, _: ()) {
+        if let Some(link) = &self.link {
+            link.acknowledge_wake();
+        }
         self.take_picked_folder();
         self.take_settings_results(cx);
         self.pump(cx);

@@ -337,7 +337,8 @@ pub struct Programs {
     pub rows: Vec<usize>,
     /// The selection, in row numbers of `rows`.
     sel: Selection,
-    sel_dirty: bool,
+    /// The cursor before the first pending selection write. The outer option marks pending work.
+    sel_before_cursor: Option<Option<ProgramId>>,
     #[cfg(test)]
     pub(crate) sel_reconciliations: usize,
     #[cfg(test)]
@@ -377,7 +378,7 @@ impl Programs {
             all: Vec::new(),
             rows: Vec::new(),
             sel: Selection::new(),
-            sel_dirty: false,
+            sel_before_cursor: None,
             #[cfg(test)]
             sel_reconciliations: 0,
             #[cfg(test)]
@@ -519,9 +520,9 @@ impl Programs {
     /// after each event; every change of the model calls it first. Ticked rows that are not
     /// shown stay ticked ("1 not shown").
     pub fn commit_sel(&mut self) {
-        if !std::mem::take(&mut self.sel_dirty) {
+        let Some(before_cursor) = self.sel_before_cursor.take() else {
             return;
-        }
+        };
         #[cfg(test)]
         {
             self.sel_reconciliations += 1;
@@ -552,10 +553,11 @@ impl Programs {
             let c = added.remove(at);
             added.push(c);
         }
-        // The cursor moved onto a row that was already ticked (a click on one of several
-        // selected): the details pane goes with it.
+        // Follow an actual cursor move onto the only shown tick. A write that leaves the
+        // cursor in place must keep a program explicitly inspected outside the filter.
         let moved = added.is_empty()
             && removed.is_empty()
+            && cursor != before_cursor
             && self.sel.cursor().is_some_and(|r| after.contains(&r))
             && cursor.as_ref() != self.page.current()
             && after.len() == 1;
@@ -574,7 +576,9 @@ impl Programs {
 
     /// Marks user changes for reconciliation against the program IDs in the current list.
     pub fn sel_mut(&mut self) -> &mut Selection {
-        self.sel_dirty = true;
+        if self.sel_before_cursor.is_none() {
+            self.sel_before_cursor = Some(self.cursor_id());
+        }
         &mut self.sel
     }
 
@@ -651,7 +655,7 @@ impl Programs {
         let r = self.page.inspect(id);
         self.take(r);
         if let Some(row) = self.row_of(id) {
-            self.sel_mut().set_cursor(row);
+            self.sel.set_cursor(row);
         }
     }
 
@@ -1314,6 +1318,27 @@ pub mod tests {
         programs.take(requests);
         assert_eq!(programs.rows.len(), count);
         programs
+    }
+
+    #[test]
+    fn writing_selection_without_moving_the_cursor_keeps_a_hidden_inspection() {
+        let mut programs = numbered_programs(3);
+        let hidden = programs.view.shown[0].clone();
+        programs.set_query("Visible");
+        let ticked = programs.view.shown[0].clone();
+        programs.with_sel(|s| s.select_only(0));
+        programs.inspect(&hidden);
+        assert_eq!(programs.page.current(), Some(&hidden));
+        assert_eq!(programs.sel().cursor(), Some(0));
+
+        programs.with_sel(|s| s.set_cursor(0));
+        assert_eq!(programs.page.current(), Some(&hidden));
+        assert_eq!(programs.page.ticked(), &HashSet::from([ticked.clone()]));
+
+        programs.with_sel(|s| s.set_cursor(1));
+        assert_eq!(programs.page.current(), Some(&hidden));
+        programs.with_sel(|s| s.set_cursor(0));
+        assert_eq!(programs.page.current(), Some(&ticked));
     }
 
     #[test]
