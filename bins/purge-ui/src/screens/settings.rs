@@ -181,8 +181,10 @@ fn privacy_rows() -> Vec<Row> {
         },
         Row {
             title: "Purge sends no telemetry",
-            detail: "You review built-in requests before sending. Outside clients need permission to read the current scan and control onward sharing.".into(),
-            control: Control::Facts(&[]),
+            detail: String::new(),
+            control: Control::Facts(&[
+                "You review built-in requests before sending. Outside clients need permission to read the current scan and control onward sharing.",
+            ]),
         },
     ]
 }
@@ -1093,7 +1095,12 @@ fn setting(ui: &mut Ui, m: &Model, v: &mut View, r: Rect, row: &Row) {
                 ui.p.paragraph_height(Face::Ui, 13.0, tw, line)
             };
             let at = Rect::new(x, y, tw, h);
-            ui.reg(Id("TickRule", i as u32 + 1), at, Role::Text, line, false);
+            let name = if row.title == "Purge sends no telemetry" {
+                "PrivacyFact"
+            } else {
+                "TickRule"
+            };
+            ui.reg(Id(name, i as u32 + 1), at, Role::Text, line, false);
             y += h + 8.0;
         }
         return;

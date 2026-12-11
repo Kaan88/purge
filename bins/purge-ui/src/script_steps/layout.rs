@@ -574,8 +574,8 @@ pub(super) fn receipt_step() -> Step {
                 .clone()
                 .ok_or("held path not measured")??;
             want(
-                label_of_id(app, id("UndoAllButton")) == ltext::UNDO_KEPT,
-                "the longest undo label is absent",
+                label_of_id(app, id("UndoAllButton")) == ltext::UNDO_REGISTRY,
+                "the History review label is absent",
             )?;
             let mut rows = Vec::new();
             for name in [

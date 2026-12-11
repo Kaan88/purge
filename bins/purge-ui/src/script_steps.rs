@@ -6006,6 +6006,12 @@ fn appearance_steps() -> Vec<Step> {
                     privacy == "Privacy",
                     format!("the next caption reads {privacy:?}"),
                 )?;
+                let fact = app.ctl(id("PrivacyFact")).ok_or("no privacy guidance")?;
+                want(
+                    fact.label.contains("Outside clients need permission")
+                        && fact.rect.bottom() <= app.view.page_area.bottom(),
+                    "the privacy guidance is visible",
+                )?;
                 // The link's section stays current, though the next section's title is near.
                 want(
                     app.ctl(crate::screens::section_id(
