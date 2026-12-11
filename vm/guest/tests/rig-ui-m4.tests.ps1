@@ -58,10 +58,15 @@ foreach ($f in $targets) {
     Expect-Throw 'Format-CmdArg rejects newline' { Format-CmdArg "a`nb" }
     Expect-Throw 'Format-CmdArg rejects trailing backslash' { Format-CmdArg 'C:\dir\' }
 
-    $toks = Split-RigArgLine "-Setup 'C:\dir with space\Purge-Setup.exe' -Evidence C:\purge-build\m4m6\run1 -DryRun"
+    $toks = @(Split-RigArgLine "-Setup 'C:\dir with space\Purge-Setup.exe' -Evidence C:\purge-build\m4m6\run1 -DryRun")
     Check 'Split-RigArgLine parses 5 tokens with single-quoted path' (
         $toks.Count -eq 5 -and $toks[0] -ceq '-Setup' -and $toks[1] -ceq 'C:\dir with space\Purge-Setup.exe' -and $toks[4] -ceq '-DryRun'
     ) ($toks -join ' | ')
+    $resolved = @(Resolve-RigArgList @() "-Setup 'C:\dir with space\Purge-Setup.exe' -Evidence C:\purge-build\m4m6\run1 -DryRun" 'Driver')
+    $formatted = (@($resolved) | ForEach-Object { Format-CmdArg $_ }) -join ' '
+    Check 'Resolve-RigArgList + Format-CmdArg emits separate tokens without wrapping all args in one quote' (
+        $resolved.Count -eq 5 -and $formatted -ceq '-Setup "C:\dir with space\Purge-Setup.exe" -Evidence C:\purge-build\m4m6\run1 -DryRun'
+    ) $formatted
     Expect-Throw 'Split-RigArgLine rejects unterminated quote' { Split-RigArgLine "-Setup 'C:\unterminated" }
     Expect-Throw 'Split-RigArgLine rejects cmd metacharacter' { Split-RigArgLine '-Setup a&b' }
     Expect-Throw 'Resolve-RigArgList rejects both Args and ArgLine' { Resolve-RigArgList @('-DryRun') '-DryRun' 'Driver' }

@@ -89,7 +89,7 @@ function Split-RigArgLine([string]$Line) {
     }
     if ($inSingle) { throw "Unterminated single quote in argument line: $Line" }
     if ($hasToken) { [void]$tokens.Add($buf.ToString()) }
-    ,@($tokens)
+    return [string[]]$tokens.ToArray()
 }
 
 function Resolve-RigArgList([string[]]$List, [string]$Line, [string]$Name) {
@@ -98,9 +98,9 @@ function Resolve-RigArgList([string[]]$List, [string]$Line, [string]$Name) {
         throw "Specify either -${Name}Args or -${Name}ArgLine, not both"
     }
     if (-not [string]::IsNullOrWhiteSpace($Line)) {
-        return ,(Split-RigArgLine $Line)
+        return [string[]](Split-RigArgLine $Line)
     }
-    ,$arr
+    return [string[]]$arr
 }
 
 function Test-RigLauncherPath([string]$PathValue) {
