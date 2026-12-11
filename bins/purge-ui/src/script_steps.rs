@@ -143,7 +143,7 @@ const LONG_QUERY: &str = "a query far too long for the search field so that its 
 /// Selects `row` alone: the selection is emptied, then the row is clicked. A click adds to the
 /// selection (2026-12-02), and most steps want one program picked, as a first click picks it.
 fn click_row(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, row: usize) {
-    app.model.programs.sel.clear();
+    app.model.programs.sel_mut().clear();
     click_row_adding(app, cx, row);
 }
 
@@ -736,7 +736,7 @@ pub fn steps() -> Vec<Step> {
             check: |app| {
                 let pr = &app.model.programs;
                 want(
-                    pr.sel.len() == 1 && pr.sel.contains(3),
+                    pr.sel().len() == 1 && pr.sel().contains(3),
                     "row 3 alone is selected",
                 )?;
                 let name = &pr.all[pr.rows[3]].name;
@@ -764,7 +764,7 @@ pub fn steps() -> Vec<Step> {
             act: |app, cx| {
                 click_row_adding(app, cx, 5);
                 click_row_adding(app, cx, 8);
-                app.note = format!("{:?}", app.model.programs.sel.iter().collect::<Vec<_>>());
+                app.note = format!("{:?}", app.model.programs.sel().iter().collect::<Vec<_>>());
                 click_row_adding(app, cx, 3);
             },
             check: |app| {
@@ -772,7 +772,7 @@ pub fn steps() -> Vec<Step> {
                     app.note == "[3, 5, 8]",
                     format!("clicks on 5 and 8 after 3 gave {}", app.note),
                 )?;
-                let got: Vec<usize> = app.model.programs.sel.iter().collect();
+                let got: Vec<usize> = app.model.programs.sel().iter().collect();
                 want(
                     got == vec![5, 8],
                     format!("a second click on 3 gave {got:?}"),
@@ -793,7 +793,7 @@ pub fn steps() -> Vec<Step> {
                 app.fake_mods = Some(SHIFT);
                 click_row_adding(app, cx, 8);
                 app.fake_mods = None;
-                app.note = format!("{:?}", app.model.programs.sel.iter().collect::<Vec<_>>());
+                app.note = format!("{:?}", app.model.programs.sel().iter().collect::<Vec<_>>());
                 click_row_adding(app, cx, 1);
             },
             check: |app| {
@@ -801,7 +801,7 @@ pub fn steps() -> Vec<Step> {
                     app.note == "[1, 5, 6, 7, 8]",
                     format!("1, Ctrl 5, Shift 8 gave {}", app.note),
                 )?;
-                let got: Vec<usize> = app.model.programs.sel.iter().collect();
+                let got: Vec<usize> = app.model.programs.sel().iter().collect();
                 want(
                     got == vec![5, 6, 7, 8],
                     format!("then a click on 1 gave {got:?}"),
@@ -825,7 +825,7 @@ pub fn steps() -> Vec<Step> {
                 }
             },
             check: |app| {
-                let got: Vec<usize> = app.model.programs.sel.iter().collect();
+                let got: Vec<usize> = app.model.programs.sel().iter().collect();
                 want(
                     got == vec![2, 5, 7, 8],
                     format!("the boxes of rows 2 and 6 gave {got:?}"),
@@ -848,8 +848,8 @@ pub fn steps() -> Vec<Step> {
                 let want_name = pr.rows.get(3).map(|i| pr.all[*i].name.clone());
                 app.note = format!(
                     "{:?} {:?} {}",
-                    pr.sel.iter().collect::<Vec<_>>(),
-                    pr.sel.cursor(),
+                    pr.sel().iter().collect::<Vec<_>>(),
+                    pr.sel().cursor(),
                     shown == want_name
                 );
                 app.press_key(cx, KeyName::Space, NONE);
@@ -866,7 +866,7 @@ pub fn steps() -> Vec<Step> {
                         app.note
                     ),
                 )?;
-                let got: Vec<usize> = app.model.programs.sel.iter().collect();
+                let got: Vec<usize> = app.model.programs.sel().iter().collect();
                 want(
                     got == vec![1, 3, 5],
                     format!("arrows and Space gave {got:?}"),
@@ -877,7 +877,7 @@ pub fn steps() -> Vec<Step> {
                 )?;
                 Ok(format!(
                     "selection {got:?}, cursor {:?}",
-                    app.model.programs.sel.cursor()
+                    app.model.programs.sel().cursor()
                 ))
             },
             settle: 300,
@@ -887,7 +887,7 @@ pub fn steps() -> Vec<Step> {
             name: "end-key-scrolls",
             act: |app, cx| {
                 app.press_key(cx, KeyName::Char('a'), CTRL);
-                app.note = app.model.programs.sel.len().to_string();
+                app.note = app.model.programs.sel().len().to_string();
                 app.press_key(cx, KeyName::End, NONE);
             },
             check: |app| {
@@ -897,7 +897,7 @@ pub fn steps() -> Vec<Step> {
                     format!("Ctrl+A selected {}", app.note),
                 )?;
                 want(
-                    pr.sel.cursor() == Some(pr.rows.len() - 1),
+                    pr.sel().cursor() == Some(pr.rows.len() - 1),
                     "End put the cursor on the last row",
                 )?;
                 want(
@@ -995,9 +995,9 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "ime-focus-programs-list",
             act: |app, cx| {
-                let selection = app.model.programs.sel.clone();
+                let selection = app.model.programs.sel().clone();
                 app.press_key(cx, KeyName::Down, NONE);
-                app.model.programs.sel = selection;
+                *app.model.programs.sel_mut() = selection;
             },
             check: |app| {
                 ime_focus_is(app, LIST, false)?;
@@ -1755,11 +1755,11 @@ pub fn steps() -> Vec<Step> {
             check: |app| {
                 let pr = &app.model.programs;
                 want(
-                    pr.rows.len() == 1 && pr.sel.len() == 1 && pr.page.ticked().len() == 1,
+                    pr.rows.len() == 1 && pr.sel().len() == 1 && pr.page.ticked().len() == 1,
                     format!(
                         "{} row(s), {} selected, {} ticked",
                         pr.rows.len(),
-                        pr.sel.len(),
+                        pr.sel().len(),
                         pr.page.ticked().len()
                     ),
                 )?;
@@ -5426,8 +5426,8 @@ fn flow_steps() -> Vec<Step> {
             act: |app, cx| click_row(app, cx, 4),
             check: |app| {
                 want(
-                    app.model.programs.sel.len() == 1,
-                    format!("{} selected", app.model.programs.sel.len()),
+                    app.model.programs.sel().len() == 1,
+                    format!("{} selected", app.model.programs.sel().len()),
                 )?;
                 Ok("one program selected".to_string())
             },
@@ -7038,7 +7038,7 @@ fn shell_steps() -> Vec<Step> {
             check: |app| {
                 on(app, Page::Programs, ThemeChoice::Bold)?;
                 want(
-                    !app.model.programs.sel.is_empty()
+                    !app.model.programs.sel().is_empty()
                         && app.note == format!("{:?}", app.model.programs.selected()),
                     "the selection is kept",
                 )?;
@@ -8580,7 +8580,7 @@ fn select_found(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, query: &str) {
     let pr = &mut app.model.programs;
     let ticked: Vec<_> = pr.page.ticked().iter().cloned().collect();
     let _ = pr.page.on_selection_changed(&[], &ticked);
-    pr.sel.clear();
+    pr.sel_mut().clear();
     retype_search(app, cx, query);
     app.press_key(cx, KeyName::Down, NONE);
 }
@@ -8590,10 +8590,10 @@ fn selected_alone(app: &PurgeApp, name: &str) -> Result<String, String> {
     let pr = &app.model.programs;
     let shown = label_of(app, "DName");
     want(
-        shown.starts_with(name) && pr.sel.len() == 1 && pr.page.ticked().len() == 1,
+        shown.starts_with(name) && pr.sel().len() == 1 && pr.page.ticked().len() == 1,
         format!(
             "the pane shows {shown:?}, {} selected, {} ticked",
-            pr.sel.len(),
+            pr.sel().len(),
             pr.page.ticked().len()
         ),
     )?;
@@ -8872,7 +8872,7 @@ fn level_steps() -> Vec<Step> {
                 let pr = &mut app.model.programs;
                 let ticked: Vec<_> = pr.page.ticked().iter().cloned().collect();
                 let _ = pr.page.on_selection_changed(&[], &ticked);
-                pr.sel.reset();
+                pr.sel_mut().reset();
             },
             check: |app| {
                 want(app.model.page == Page::Programs, "on Programs")?;
@@ -9399,7 +9399,7 @@ fn assist_steps() -> Vec<Step> {
     }
 
     fn review_with_ctrl_enter(app: &mut PurgeApp, cx: &mut Cx<'_, ()>, control: Id) {
-        let selection = app.model.programs.sel.clone();
+        let selection = app.model.programs.sel().clone();
         app.press_key(cx, KeyName::Enter, CTRL);
         let a = &app.model.assist;
         let reviewing = matches!(
@@ -9408,14 +9408,14 @@ fn assist_steps() -> Vec<Step> {
         );
         app.script_review_shortcut_error = if !reviewing {
             Some("Ctrl+Enter did not start review")
-        } else if app.model.programs.sel != selection {
+        } else if app.model.programs.sel() != &selection {
             Some("Ctrl+Enter changed the Programs selection")
         } else {
             None
         };
         if !reviewing {
             // Keep the rest of the walk usable when this shortcut regresses.
-            app.model.programs.sel = selection;
+            *app.model.programs.sel_mut() = selection;
             app.focus.focus(control);
             app.press_key(cx, KeyName::Enter, NONE);
         }
@@ -10479,7 +10479,7 @@ fn assist_steps() -> Vec<Step> {
             name: "assist-composer-nonreview-enter",
             act: |app, cx| {
                 let control = id("AssistPromptField");
-                let selection = std::mem::take(&mut app.model.programs.sel);
+                let selection = std::mem::take(app.model.programs.sel_mut());
                 let a = &app.model.assist;
                 let before = a.pane.state(&a.settings);
                 app.note.clear();
@@ -10499,14 +10499,14 @@ fn assist_steps() -> Vec<Step> {
                     if a.dialog.is_some()
                         || a.pane.state(&a.settings) != before
                         || !app.focus.is_focused(control)
-                        || app.model.programs.sel != Default::default()
+                        || *app.model.programs.sel() != Default::default()
                     {
                         app.note =
                             format!("{label}+Enter leaked from the composer or started review");
                         break;
                     }
                 }
-                app.model.programs.sel = selection;
+                *app.model.programs.sel_mut() = selection;
             },
             check: |app| {
                 want(app.note.is_empty(), &app.note)?;
@@ -12119,7 +12119,7 @@ fn programs_step3_steps() -> Vec<Step> {
             name: "p3-tick-all",
             act: |app, cx| {
                 app.click(cx, crate::screens::TICK_ALL);
-                app.note = app.model.programs.sel.len().to_string();
+                app.note = app.model.programs.sel().len().to_string();
                 app.click(cx, crate::screens::TICK_ALL);
             },
             check: |app| {
@@ -12128,7 +12128,7 @@ fn programs_step3_steps() -> Vec<Step> {
                     app.note == pr.rows.len().to_string(),
                     format!("the tick ticked {} of {}", app.note, pr.rows.len()),
                 )?;
-                want(pr.sel.is_empty(), "a second click unticks them")?;
+                want(pr.sel().is_empty(), "a second click unticks them")?;
                 let t = app.ctl(crate::screens::TICK_ALL).ok_or("no tick")?;
                 want(
                     t.label == "Select all in this list" && t.role == Role::Check(Some(false)),
@@ -12162,7 +12162,7 @@ fn programs_step3_steps() -> Vec<Step> {
                     );
                     app.note.push_str(&format!(
                         "{:?}",
-                        app.model.programs.sel.iter().collect::<Vec<_>>()
+                        app.model.programs.sel().iter().collect::<Vec<_>>()
                     ));
                 }
             },
@@ -12192,7 +12192,7 @@ fn programs_step3_steps() -> Vec<Step> {
                         pr.tab,
                         pr.view.filters.count(),
                         pr.rows.len(),
-                        pr.sel.iter().collect::<Vec<_>>(),
+                        pr.sel().iter().collect::<Vec<_>>(),
                         pr.current()
                     ),
                 )?;
@@ -12338,7 +12338,7 @@ fn programs_step3_steps() -> Vec<Step> {
         Step {
             name: "p3-footprint-tile-inspects",
             act: |app, cx| {
-                app.note = format!("{:?}", app.model.programs.sel.iter().collect::<Vec<_>>());
+                app.note = format!("{:?}", app.model.programs.sel().iter().collect::<Vec<_>>());
                 app.click(cx, Id(crate::screens::TILE, 0));
             },
             check: |app| {
@@ -12353,7 +12353,7 @@ fn programs_step3_steps() -> Vec<Step> {
                     "the tile is the inspected one",
                 )?;
                 want(
-                    format!("{:?}", pr.sel.iter().collect::<Vec<_>>()) == app.note,
+                    format!("{:?}", pr.sel().iter().collect::<Vec<_>>()) == app.note,
                     "a tile ticks nothing",
                 )?;
                 Ok(said(app, id("DName")))
@@ -13198,8 +13198,8 @@ fn uninstall_step4_steps() -> Vec<Step> {
             },
             check: |app| {
                 want(
-                    app.model.programs.sel.len() == 3,
-                    format!("{} selected", app.model.programs.sel.len()),
+                    app.model.programs.sel().len() == 3,
+                    format!("{} selected", app.model.programs.sel().len()),
                 )?;
                 Ok("three programs ticked".to_string())
             },
@@ -13217,7 +13217,7 @@ fn uninstall_step4_steps() -> Vec<Step> {
                     f.confirm.is_some() || f.takeover.is_some() || f.page.is_busy(),
                     format!(
                         "no record, confirmation or takeover question; {} selected, toast {:?}",
-                        app.model.programs.sel.len(),
+                        app.model.programs.sel().len(),
                         app.view.toast.as_ref().map(|t| t.text.clone())
                     ),
                 )?;
@@ -13675,8 +13675,8 @@ fn uninstall_step4_steps() -> Vec<Step> {
             },
             check: |app| {
                 want(
-                    app.model.programs.sel.len() == 3,
-                    format!("{} selected", app.model.programs.sel.len()),
+                    app.model.programs.sel().len() == 3,
+                    format!("{} selected", app.model.programs.sel().len()),
                 )?;
                 Ok("three programs ticked".to_string())
             },
@@ -14296,7 +14296,7 @@ fn search_revealed_keepass(app: &PurgeApp) -> Result<(), String> {
     let list = &app.view.list;
     let rect = list.rows().rect(list.area, row);
     want(
-        pr.sel.cursor() == Some(row)
+        pr.sel().cursor() == Some(row)
             && rect.y >= list.area.y - 0.5
             && rect.bottom() <= list.area.bottom() + 0.5,
         "KeePassXC's row is not selected and wholly in view",
